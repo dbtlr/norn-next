@@ -30,6 +30,10 @@ repository = "https://github.com/dbtlr/norn"
 publish = false
 
 [workspace.dependencies]
+# The shipped CLI shares one Loom revision. Developer commands retain clap.
+loomcli-core = { git = "https://github.com/dbtlr/loomcli.git", rev = "7256f7a70a18629489576878e37d02c2c1d99995" }
+loomcli-plugins = { git = "https://github.com/dbtlr/loomcli.git", rev = "7256f7a70a18629489576878e37d02c2c1d99995" }
+loomcli-validators = { git = "https://github.com/dbtlr/loomcli.git", rev = "7256f7a70a18629489576878e37d02c2c1d99995" }
 clap = { version = "4.6.6", features = ["derive"] }
 # The local clock reading a plan fills `{{now}}`, `{{date}}` and `{{time}}`
 # from: an instant and the system time zone's offset at it, which the standard

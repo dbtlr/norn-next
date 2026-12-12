@@ -2,13 +2,13 @@
 //! The HTTP surface and the host process it runs in.
 //!
 //! `norn serve` is the one way a host process starts (ADR 0053), and [`run`]
-//! is its entry: the composition root hands it the `serve` arguments to parse
+//! is its entry: the composition root routes the invocation under its mask
 //! and runs it in its own process — a process entry, not a request.
 //!
 //! **The process, in order.** [`run`] blocks the stop signals in the main
 //! thread before anything else (`signals.rs`), so every thread spawned after
-//! inherits the mask; starts the log thread (`log.rs`), the hard-exit timer
-//! (`exit.rs`) and the signal thread; parses the arguments and reads the
+//! inherits the mask; routes the command and, for `serve`, starts the log thread (`log.rs`), the hard-exit timer
+//! (`exit.rs`) and the signal thread; reads the
 //! serving settings; then runs the start sequence (`start.rs`): the channel
 //! lock, waited for and taken over where an auto-launched host holds it, the
 //! start-bound watchdog, the token minted where the file holds none (the
@@ -31,7 +31,7 @@
 //!
 //! **Exit statuses.** 0 after a drain a signal, a drain request or the idle
 //! exit began; 1 for a refused start or an abnormal stop; 2 for a usage error
-//! (clap's); and, for a launched start only, 10 when a verified host serves
+//! from the CLI. For a launched start only, 10 when a verified host serves
 //! this channel and 11 when the channel lock is held and no verified host
 //! answers at this endpoint.
 //!
@@ -170,14 +170,23 @@ const LISTEN_BACKLOG: u32 = 64;
 /// Run the host process for this channel until a drain stops it, and answer
 /// the status it exits with (the module doc's exit statuses).
 ///
-/// The build identity is captured by the bin. The arguments are parsed only
-/// once the stop signals are blocked and the signal thread waits for them.
-pub fn run(build: &'static str, arguments: impl FnOnce() -> Serve) -> ExitCode {
+/// Route on the calling thread under the host mask. The router restores the
+/// inherited mask for a client before starting work. A host keeps stop signals
+/// pending until the signal thread takes them, including during parsing.
+pub fn run(
+    build: &'static str,
+    route: impl FnOnce(Box<dyn Fn() -> std::io::Result<()> + Send + Sync>) -> Result<Serve, ExitCode>,
+) -> ExitCode {
     // First, before any thread exists: every thread spawned from here on
     // inherits the mask.
     let mask = match signals::block() {
         Ok(mask) => mask,
         Err(error) => return refused(&Refusal::new(format!("blocking signals failed: {error}"))),
+    };
+    let inherited = mask.inherited;
+    let arguments = match route(Box::new(move || sys::restore(&inherited))) {
+        Ok(arguments) => arguments,
+        Err(exit) => return exit,
     };
     if let Err(error) = log::start() {
         return refused(&Refusal::new(format!(
@@ -216,7 +225,7 @@ fn refused(refusal: &Refusal) -> ExitCode {
 
 fn serve_channel(
     build: BuildIdentity,
-    arguments: impl FnOnce() -> Serve,
+    serve: Serve,
     exits: Arc<HardExit>,
     target: &signals::Target,
 ) -> Result<StopReason, Refusal> {
@@ -226,7 +235,6 @@ fn serve_channel(
         .build()
         .map_err(|error| Refusal::new(format!("starting the I/O runtime failed: {error}")))?;
     let stopped = runtime.block_on(async {
-        let serve = arguments();
         let settings_args = serve.clone();
         let (dirs, settings) = tokio::task::spawn_blocking(move || {
             let dirs = ConfigDirs::from_environment().map_err(|error| {

@@ -44,9 +44,24 @@ impl SignalSet {
 /// Block `set` in the calling thread, so it and every thread it spawns from
 /// now on leave those signals pending for `sigwait` rather than running their
 /// default action.
-pub(crate) fn block(set: &SignalSet) -> io::Result<()> {
-    // SAFETY: the set is initialised, and a null old-mask pointer is allowed.
-    let status = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set.0, std::ptr::null_mut()) };
+pub(crate) fn block(set: &SignalSet) -> io::Result<SignalSet> {
+    let mut inherited = MaybeUninit::uninit();
+    // SAFETY: set is initialized. On success pthread_sigmask writes the
+    // calling thread's entire previous mask into inherited.
+    unsafe {
+        let status = libc::pthread_sigmask(libc::SIG_BLOCK, &set.0, inherited.as_mut_ptr());
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        Ok(SignalSet(inherited.assume_init()))
+    }
+}
+
+/// Restore exactly what the launcher supplied, including any blocked stop signals.
+pub(crate) fn restore(inherited: &SignalSet) -> io::Result<()> {
+    // SAFETY: inherited is the initialized mask returned by block.
+    let status =
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &inherited.0, std::ptr::null_mut()) };
     if status == 0 {
         Ok(())
     } else {

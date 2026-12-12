@@ -202,12 +202,44 @@ fn the_auto_launch_marker_with_a_port_is_a_usage_error() {
     let fixture = Fixture::new("serve-usage");
     let (status, stderr) = fixture.run(&["serve", "--auto-launched", "--port", "4100"]);
     assert_eq!(status, RunStatus::Exited(2), "{stderr}");
+    let (status, stderr) = fixture.run(&["--port", "4100", "serve", "--auto-launched"]);
+    assert_eq!(status, RunStatus::Exited(2), "{stderr}");
     let (status, stderr) = fixture.run(&["serve", "--port", "0"]);
     assert_eq!(status, RunStatus::Exited(2), "{stderr}");
 }
 
-/// Until the render seam lands, `norn serve --help` is clap's stock help on
-/// stdout, and the auto-launch marker is not in it.
+#[test]
+fn bare_and_explicit_help_need_no_settings_or_host() {
+    let fixture = Fixture::new("cli-help");
+    let help = |args: &[&str]| {
+        let out = Run::new(&fixture.sandbox, &fixture.binary)
+            .args(args.iter().copied())
+            .wait()
+            .unwrap();
+        assert_eq!(out.status, RunStatus::Exited(0), "{}", out.stderr_text());
+        assert!(out.stderr_text().is_empty());
+        let text = out.stdout_text();
+        assert!(
+            !text.contains("--auto-launched") && !text.contains("--fields"),
+            "{text}"
+        );
+        text.to_string()
+    };
+    let bare = help(&[]);
+    assert!(bare.contains("serve") && bare.contains("count"), "{bare}");
+    for command in [vec![], vec!["serve"], vec!["count"]] {
+        let mut args = command;
+        args.push("-h");
+        let short = help(&args);
+        args.pop();
+        args.extend(["--config", "missing.toml", "--help"]);
+        let long = help(&args);
+        assert!(long.len() > short.len(), "{long}");
+    }
+    assert!(!fixture.tokens_file().exists());
+}
+
+/// The launch marker belongs only to the client that starts a host.
 #[test]
 fn serve_help_names_the_port_and_config_and_hides_the_marker() {
     let fixture = Fixture::new("serve-help");
@@ -276,7 +308,12 @@ fn signals_during_start_refuse_with_a_log_line() {
         let _held = ChannelLock::try_take(&fixture.dirs())
             .unwrap()
             .expect("a free lock");
-        let mut served = fixture.start(&["serve", "--port", &free_port().to_string()]);
+        let port = free_port().to_string();
+        let mut served = if signal == libc::SIGTERM {
+            fixture.start(&["--port", &port, "serve"])
+        } else {
+            fixture.start(&["serve", "--port", &port])
+        };
         served.line_starting("the channel lock in");
         let (status, lines) = served.signal(signal);
         assert_eq!(status.code(), Some(1), "{status}: {lines:?}");
@@ -724,4 +761,39 @@ fn activity_defers_the_auto_launched_hosts_idle_exit() {
         std::net::TcpStream::connect(("127.0.0.1", port))
             .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
     );
+}
+
+#[test]
+fn settings_paths_keep_their_native_bytes_in_both_positions() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let fixture = Fixture::new("serve-native-paths");
+    let words = [
+        OsString::from_vec(b"bad\xff".to_vec()),
+        OsString::from_vec(b"bad\xfe".to_vec()),
+        OsString::from("bad�"),
+        OsString::from("-settings.toml"),
+    ];
+    let ports = words.each_ref().map(|word| {
+        let port = free_port();
+        std::fs::write(
+            fixture.sandbox.work_dir().join(word),
+            format!("[endpoint]\nport = {port}\n"),
+        )
+        .unwrap();
+        port
+    });
+    for (i, word) in words.iter().enumerate() {
+        let mut host = fixture.start_with(&[], |command| {
+            if i % 2 == 0 {
+                command.arg("--config").arg(word).arg("serve");
+            } else {
+                let mut flag = OsString::from("--config=");
+                flag.push(word);
+                command.arg("serve").arg(flag);
+            }
+        });
+        assert_eq!(host.listening_port(), ports[i]);
+        assert_eq!(host.terminate().0.code(), Some(0));
+    }
 }

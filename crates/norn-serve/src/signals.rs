@@ -42,6 +42,7 @@ const LAST_LINE_WAIT: Duration = Duration::from_millis(100);
 /// The signals this process waits for, blocked in the main thread.
 pub(crate) struct Mask {
     set: SignalSet,
+    pub(crate) inherited: SignalSet,
 }
 
 /// Block SIGTERM, SIGINT and — unless it was inherited as ignored — SIGHUP in
@@ -52,8 +53,8 @@ pub(crate) fn block() -> std::io::Result<Mask> {
         signals.push(libc::SIGHUP);
     }
     let set = SignalSet::of(&signals);
-    sys::block(&set)?;
-    Ok(Mask { set })
+    let inherited = sys::block(&set)?;
+    Ok(Mask { set, inherited })
 }
 
 /// The lifecycle the signal thread acts on, once the start has built it.

@@ -1,13 +1,8 @@
 //! The hello, from the dialer's side: the first exchange of every connection
 //! this crate opens to a host, verified before a bearer is sent.
 //!
-//! **A dormant carrier for the 6.3 CLI and the stdio-MCP shim.** Both dial the
-//! channel's endpoint, and neither is built: `norn-client` carries only the
-//! `serve` grammar until the surfaces land, so nothing in the shipped binary
-//! calls [`dial`] yet. It is here now because host verification is a contract
-//! both halves must hold from the first host that answers a hello, and the
-//! `norn` package's process suite runs one relay matrix against this dialer
-//! and the serving crate's takeover dial.
+//! Every count uses this dialer. The process suite runs the same relay
+//! matrix against it and the serving crate's takeover dial.
 //!
 //! **What the two dialers share is `norn-wire`'s**: the request, the reply's
 //! reading, the body cap, the loopback test, the comparison of the answer's

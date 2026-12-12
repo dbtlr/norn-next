@@ -911,3 +911,6 @@ mod counted {
     /// an envelope whose message and detail run longer.
     const ALLOWANCE_PER_CALL: u64 = 256;
 }
+
+#[path = "serve_wire/cli.rs"]
+mod cli;

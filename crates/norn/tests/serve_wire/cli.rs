@@ -1,0 +1,260 @@
+//! Compare the installed CLI with the same host's native report.
+use super::*;
+use norn_testkit::process::{Outcome, Run, RunStatus};
+
+fn cli(fixture: &Fixture, port: u16, args: &[&str], exit: i32) -> Outcome {
+    let output = Run::new(&fixture.sandbox, &fixture.binary)
+        .args(["--port", &port.to_string()])
+        .args(args)
+        .wait()
+        .unwrap();
+    assert_eq!(
+        output.status,
+        RunStatus::Exited(exit),
+        "{args:?}: {} {}",
+        output.stdout_text(),
+        output.stderr_text()
+    );
+    output
+}
+
+#[test]
+fn named_count_reads_one_page_through_the_verified_host() {
+    let (fixture, served, port, bearer) = host("cli-count", "");
+    let root = a_vault(&fixture, "notes");
+    std::fs::write(root.join("literal.md"), "---\nstatus: 'null'\n---\n").unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let body = json!({"vault":address("notes"),"by":[{"by":"field","key":"status"}],
+        "predicates":[],"limit":null,"after":null});
+    let native = || json_of(&call::<CountParams>(port, &bearer, Verb::Count, &body));
+    support::eventually("the count to reach Ready", || {
+        native()["reading"]["trust"]["state"] == "ready"
+    });
+    let expected = native();
+    #[cfg(feature = "counters")]
+    support::settle_token_file(&fixture.tokens_file());
+    #[cfg(feature = "counters")]
+    let before = counted::counters(port, &bearer);
+    let output = cli(
+        &fixture,
+        port,
+        &[
+            "--vault", "notes", "count", "--by", "status", "--format", "json",
+        ],
+        0,
+    );
+    assert!(output.stderr.is_empty(), "{}", output.stderr_text());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        expected
+    );
+    #[cfg(feature = "counters")]
+    {
+        let after = counted::counters(port, &bearer);
+        assert_eq!(counted::delta(&before, &after, "serve.dispatches"), 1);
+        // One hello, one count, and the final counters request.
+        assert_eq!(
+            counted::delta(&before, &after, "serve.token_fingerprints"),
+            3
+        );
+        assert_eq!(counted::delta(&before, &after, "serve.token_file_reads"), 0);
+        assert_eq!(counted::delta(&before, &after, "serve.token_lookups"), 3);
+        assert_eq!(counted::delta(&before, &after, "serve.ready_retries"), 0);
+    }
+    let human = cli(
+        &fixture,
+        port,
+        &["count", "--by", "status", "--vault", "notes"],
+        0,
+    )
+    .stdout_text();
+    for value in ["draft", "(absent)", "\"null\""] {
+        assert!(human.contains(value), "{human}");
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// Reconstruct the wire answer from the tagged stream. In particular an
+/// empty page must still carry a reading, advisories and unsatisfied parts.
+fn from_lines(out: &Outcome) -> Value {
+    assert!(out.stderr.is_empty(), "{}", out.stderr_text());
+    let mut frames: Vec<Value> = out
+        .stdout_text()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let last = frames.pop().expect("a final metadata line");
+    assert_eq!(last["type"], "meta");
+    let mut answer = last["meta"].clone();
+    assert!(answer["report"].get("rows").is_none());
+    answer["report"]["rows"] = frames
+        .into_iter()
+        .map(|mut frame| {
+            assert_eq!(frame["type"], "row");
+            frame["row"].take()
+        })
+        .collect::<Vec<_>>()
+        .into();
+    answer
+}
+
+#[test]
+fn machine_pages_preserve_metadata_even_when_empty_or_unsatisfied() {
+    let (fixture, served, port, bearer) = host("cli-pages", "");
+    let root = a_vault(&fixture, "notes");
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let run = |opts: &[&str], exit| {
+        let mut args = vec![
+            "--format", "jsonl", "count", "--vault", "notes", "--by", "status",
+        ];
+        args.extend_from_slice(opts);
+        from_lines(&cli(&fixture, port, &args, exit))
+    };
+    let first = run(&["--limit", "1"], 0);
+    assert_eq!(first["report"]["rows"].as_array().unwrap().len(), 1);
+    let cursor = &first["report"]["next"];
+    assert!(!cursor.is_null());
+    let next = run(&["--cursor", &cursor.to_string()], 0);
+    assert_ne!(first["report"]["rows"], next["report"]["rows"]);
+    assert!(next["report"]["next"].is_null());
+    for (pair, exit) in [("status:unknown", 0), ("unknown:value", 3)] {
+        let answer = run(&["--eq", pair], exit);
+        assert_eq!(answer["report"]["rows"], json!([]));
+        assert_eq!(
+            answer["unsatisfied"].as_array().unwrap().is_empty(),
+            exit == 0
+        );
+        let full = cli(
+            &fixture,
+            port,
+            &[
+                "count", "--vault", "notes", "--by", "status", "--eq", pair, "--format", "json",
+            ],
+            exit,
+        );
+        assert_eq!(
+            answer,
+            serde_json::from_slice::<Value>(&full.stdout).unwrap()
+        );
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn bad_input_is_local_and_a_refusal_keeps_its_full_envelope() {
+    let (fixture, served, port, bearer) = host("cli-failure", "");
+    #[cfg(feature = "counters")]
+    let before = counted::counters(port, &bearer);
+    for bad in [
+        vec!["--fields", "rows", "count", "--by", "status"],
+        vec!["count", "--by", "status", "--fields", "rows"],
+        vec!["count", "--by", "status", "--limit", "0"],
+        vec!["count", "--by", "status", "--eq", "bad"],
+        vec!["count", "--by", ""],
+    ] {
+        let mut args = vec!["--vault", "missing", "--format", "json"];
+        args.extend(bad);
+        let out = cli(&fixture, port, &args, 2);
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr_text().lines().count(),
+            1,
+            "{}",
+            out.stderr_text()
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"]["exitCode"],
+            2
+        );
+    }
+    #[cfg(feature = "counters")]
+    assert_eq!(
+        counted::delta(
+            &before,
+            &counted::counters(port, &bearer),
+            "serve.dispatches"
+        ),
+        0
+    );
+    let reply = call::<CountParams>(
+        port,
+        &bearer,
+        Verb::Count,
+        &json!({"vault":address("missing"),"predicates":[],"by":[{"by":"field","key":"status"}],"limit":null,"after":null}),
+    );
+    assert_eq!(reply.status, 404);
+    for format in ["json", "jsonl"] {
+        let out = cli(
+            &fixture,
+            port,
+            &[
+                "count", "--by", "status", "--vault", "missing", "--format", format,
+            ],
+            21,
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.stderr_text().lines().count(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+            json!({"error":json_of(&reply),"class":"missing"})
+        );
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn interrupting_a_client_waiting_for_hello_keeps_the_host_running() {
+    use std::os::unix::process::ExitStatusExt;
+    let (fixture, mut host, _, _) = host("cli-interrupt", "");
+    let listener = support::bind_unissued();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let mut client = fixture.start(&[
+        "count", "--vault", "notes", "--by", "status", "--port", &port,
+    ]);
+    let mut pending = None;
+    support::eventually("the client to enter the hello exchange", || {
+        assert!(client.running(), "client exited before connecting");
+        pending = listener.accept().ok();
+        pending.is_some()
+    });
+    let (exit, lines) = client.signal(libc::SIGINT);
+    assert_eq!(exit.signal(), Some(libc::SIGINT), "{exit}: {lines:?}");
+    assert!(host.running());
+    assert_eq!(host.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn endpoint_overrides_only_connect_and_give_a_quoted_start_command() {
+    let fixture = Fixture::new("cli-no-host");
+    let path = fixture.sandbox.work_dir().join("a 'quoted' path.toml");
+    std::fs::write(&path, "").unwrap();
+    let port = free_port();
+    let out = cli(
+        &fixture,
+        port,
+        &[
+            "count",
+            "--by",
+            "status",
+            "--vault",
+            "notes",
+            "--config",
+            path.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        24,
+    );
+    assert!(out.stdout.is_empty());
+    assert_eq!(out.stderr_text().lines().count(), 1);
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("norn --config '")
+            && message.contains(r"a '\''quoted'\'' path.toml'")
+            && message.contains(&format!("--port {port} serve")),
+        "{message}"
+    );
+    assert!(!fixture.tokens_file().exists());
+}

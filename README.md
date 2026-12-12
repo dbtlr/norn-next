@@ -11,6 +11,31 @@ one vault without drift.
 - [Connecting an MCP client](docs/mcp.md) — the `/mcp` endpoint, its token file and its tools.
 - [Decisions](docs/decisions/README.md) — the ADR index.
 
+## Count documents by field
+
+Start the host with `norn serve`. In another terminal, select an already
+registered vault by name. For example, to count notes by their status and
+then restrict the count to articles, run
+
+```sh
+norn --vault notes count --by status
+norn count --vault notes --by status --eq type:article --format json
+```
+
+The default table quotes text. `(absent)` means the document has no scalar
+value for that field. A document with several values can appear in several
+groups, so adding the counts can overstate the number of documents.
+
+Use `--limit` to bound a page and `--cursor` to continue it. JSON includes
+the complete answer. With `--format jsonl`, each group gets one row line and
+a final metadata line completes the page, even when there are no rows. Exit 3
+means the answer includes parts of the request the host could not satisfy.
+[CLI outcomes](docs/architecture.md#cli-entry-and-grouped-count) lists the other exits.
+
+Run `norn -h` for a summary or `norn count --help` for examples. Supply
+`--config` and `--port` before or after the command to override the endpoint.
+Attach filenames beginning with a hyphen, as in `--config=-settings.toml`.
+
 ## Development process recovery
 
 `scripts/norn-process` runs Norn's non-shipping process-supervision tool. The
