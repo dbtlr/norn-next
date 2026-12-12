@@ -124,9 +124,23 @@ fn human(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
     };
     for part in &answer.unsatisfied {
         let reason = match part {
-            Unsatisfied::UnknownGroupKey { key, .. }
-            | Unsatisfied::UnknownPredicateKey { key, .. } => {
-                format!("Unknown field {}. Check its spelling.", json!(key))
+            Unsatisfied::UnknownGroupKey {
+                key, did_you_mean, ..
+            }
+            | Unsatisfied::UnknownPredicateKey {
+                key, did_you_mean, ..
+            } => {
+                let hint = if did_you_mean.is_empty() {
+                    "Check its spelling.".to_owned()
+                } else {
+                    let names = did_you_mean
+                        .iter()
+                        .map(|name| json!(name).to_string())
+                        .collect::<Vec<_>>()
+                        .join(" or ");
+                    format!("Did you mean {names}?")
+                };
+                format!("Unknown field {}. {hint}", json!(key))
             }
             _ => json!(part).to_string(),
         };

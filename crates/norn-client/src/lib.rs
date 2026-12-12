@@ -54,6 +54,10 @@ fn usage(message: impl Into<String>) -> Error {
 }
 
 /// The endpoint selected by the channel or an explicit settings file.
+///
+/// The process suite uses this seam to compare with a running host. Layer 6.3
+/// auto-launch will need the endpoint without a port override. The current
+/// connect-only client uses `resolve_endpoint` to collect warnings as well.
 pub fn endpoint(dirs: &ConfigDirs, config: Option<&Path>) -> Result<Endpoint, SettingsError> {
     resolve_endpoint(dirs, config, None).map(|(endpoint, _)| endpoint)
 }

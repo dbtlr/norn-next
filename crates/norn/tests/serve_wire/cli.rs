@@ -137,6 +137,25 @@ fn machine_pages_preserve_metadata_even_when_empty_or_unsatisfied() {
             serde_json::from_slice::<Value>(&full.stdout).unwrap()
         );
     }
+    for args in [
+        vec!["count", "--vault", "notes", "--by", "stauts"],
+        vec![
+            "count",
+            "--vault",
+            "notes",
+            "--by",
+            "status",
+            "--eq",
+            "stauts:abc",
+        ],
+    ] {
+        let output = cli(&fixture, port, &args, 3);
+        assert!(
+            output.stdout_text().contains("Did you mean \"status\"?"),
+            "{}",
+            output.stdout_text()
+        );
+    }
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
