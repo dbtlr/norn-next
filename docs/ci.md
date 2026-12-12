@@ -20,12 +20,12 @@ and doctests run on PRs in exactly one of the three jobs.
 `mio` and `smallvec`, which `norn-host`'s graph links.
 
 `norn-host` runs once on PRs, with `induced-failure` on. Every case its
-default-feature run executes also runs with the feature (2,197 cases in both runs,
-none only in the default run), and its `compile_fail` doctests do not depend on the
-feature. The feature-off build stays proven on every PR by compilation: the build job
-builds the shipped graph, and the workspace clippy compiles `norn-host`'s targets with
-the feature off. The nightly `regression.yml` still runs the default-feature suite for
-the whole workspace, `norn-host` included, so a break only the feature-off run shows is
+default-feature run executes also runs with the feature, and its `compile_fail`
+doctests do not depend on the feature. The feature-off build stays proven on
+every PR by compilation: the build job builds the shipped graph, and the
+workspace clippy compiles `norn-host`'s targets with the feature off. The
+nightly `regression.yml` still runs the default-feature suite for the whole
+workspace, `norn-host` included, so a break only the feature-off run shows is
 caught within a day.
 
 The two package shards, `build` and `build-host`, each build tests with the
@@ -70,20 +70,16 @@ retired; the workspace boundary architecture gate (`norn-testkit --test architec
 remains required on every PR and nightly run.
 
 `serve-soak.yml` is a separate `workflow_dispatch`-only real-process evidence
-run. Its recognized lane-script step enables `counters,induced-failure` and
-runs the ignored `serve_soak` target for 3,600 seconds. The 90-minute job guard
-covers compilation and attachment as well as load. Local runs can override
+run. Its lane-script step enables `counters,induced-failure` and runs the
+ignored `serve_soak` target for 3,600 seconds. The 90-minute job guard covers
+compilation and attachment as well as load. Local runs can override
 `NORN_SOAK_DURATION_SECS`. The one-watch `stream=fails` dose and its seam record
-prove recovery occurred; the pinned-candidate certification campaign stays
-separate.
+prove recovery occurred.
 
-Fault and compiled-audit cases use `fault-lane case:` and `audit-lane case:`
-ignore reasons. Lane tables and the workflow reader require wholesale adoption
-through `lane-suite.sh`, with the features each target needs. The cheap registry
-check still validates structural and mandatory sets and stale dormancy without
-building a compiled index. The dormant certification runner includes ignored fault
-carriers; reconciliation still rejects other ignored certification cases. Exact macOS native cases use `test-suite.sh` with
-`--exact --include-ignored`, so moving a fault case cannot silently skip it.
+Fault, counter, and memory cases live in ignored lane targets adopted wholesale
+through `lane-suite.sh` with the features each target needs. Exact macOS native
+cases use `test-suite.sh` with `--exact --include-ignored`, so moving a fault
+case cannot silently skip it.
 
 Full jobs keep their profiles, features, authored assertions and runaway guards.
 macOS uses `macos-15` and asserts ARM64. Host fault and counter lane steps name
@@ -196,8 +192,7 @@ Verify all of the following before accepting release evidence:
   disposition. An unrelated older green commit does not clear them.
 
 The full matrix includes all build, lint, documentation and architecture checks;
-PR merge-ref results are not substituted for exact-candidate evidence. The dormant
-pinned-candidate soak/certification campaign remains a separate obligation.
+PR merge-ref results are not substituted for exact-candidate evidence.
 
 ## Failure response and adoption
 
