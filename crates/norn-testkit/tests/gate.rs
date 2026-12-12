@@ -70,7 +70,7 @@ fn left(sandbox: &Sandbox, name: &str) -> Option<String> {
 const PROMPT: Budget = Budget::new(Duration::from_secs(20), Duration::from_secs(5));
 
 fn shell(sandbox: &Sandbox, script: &str, argument: &str) -> RunStatus {
-    let run = Run::new(sandbox, "bash").args(["-c", script, "gate-case", argument]);
+    let run = Run::new(sandbox, "bash").args(["-ec", script, "gate-case", argument]);
     run.wait().expect("running a shell probe").status
 }
 
@@ -142,8 +142,9 @@ fn a_step_past_its_jobs_guard_is_stopped_and_the_next_job_runs() {
     assert_gone(&sandbox, &left(&sandbox, "pids").expect("the step's pids"));
 }
 
-/// One step that never ends, with a child in a process group of its own,
-/// under a guard far beyond the case.
+/// One step that never ends, under a guard far beyond the case. Its child
+/// leads a process group of its own and ignores `TERM`, so stopping it takes
+/// the whole stop: the listing of the step's descendants, then the `KILL`.
 const HUNG: &str = r#"
 jobs:
   hung:
@@ -153,14 +154,15 @@ jobs:
       - name: Hang
         run: |
           set -m
-          sleep 300 &
+          (trap '' TERM; exec sleep 300) &
           set +m
           echo "$$ $!" > "$TMPDIR/pids"
           sleep 300
 "#;
 
-/// Run the gate on [`HUNG`] and send `signal` to it once its step has started.
-fn hung_gate_after(label: &str, signal: &str) -> Option<(Sandbox, Outcome)> {
+/// Run the gate on [`HUNG`] and, once its step has started, send it each of
+/// `signals` in turn, half a second apart.
+fn hung_gate_after(label: &str, signals: &[&str]) -> Option<(Sandbox, Outcome)> {
     let sandbox = sandbox(label, HUNG)?;
     let outcome = gate(&sandbox, &[])
         .wait_controlled(|group| {
@@ -171,8 +173,11 @@ fn hung_gate_after(label: &str, signal: &str) -> Option<(Sandbox, Outcome)> {
                 }
             })
             .expect("the hung step never started");
-            let script = format!("kill -{signal} -- \"-$1\"");
-            let sent = shell(&sandbox, &script, &group.to_string());
+            let sends: Vec<String> = signals
+                .iter()
+                .map(|signal| format!("kill -{signal} -- \"-$1\""))
+                .collect();
+            let sent = shell(&sandbox, &sends.join("; sleep 0.5; "), &group.to_string());
             assert_eq!(sent, RunStatus::Exited(0), "signalling the gate");
         })
         .expect("running the gate");
@@ -181,7 +186,7 @@ fn hung_gate_after(label: &str, signal: &str) -> Option<(Sandbox, Outcome)> {
 
 #[test]
 fn a_signal_that_stops_the_gate_stops_the_step_it_is_running() {
-    let Some((sandbox, outcome)) = hung_gate_after("gate-term", "TERM") else {
+    let Some((sandbox, outcome)) = hung_gate_after("gate-term", &["TERM"]) else {
         return;
     };
     let said = output(&outcome);
@@ -191,8 +196,18 @@ fn a_signal_that_stops_the_gate_stops_the_step_it_is_running() {
 }
 
 #[test]
+fn a_second_signal_does_not_cut_the_stop_short() {
+    let Some((sandbox, outcome)) = hung_gate_after("gate-twice", &["TERM", "TERM"]) else {
+        return;
+    };
+    let said = output(&outcome);
+    assert_eq!(outcome.status, RunStatus::Exited(143), "{said}");
+    assert_gone(&sandbox, &left(&sandbox, "pids").expect("the step's pids"));
+}
+
+#[test]
 fn a_gate_killed_outright_takes_its_step_with_it() {
-    let Some((sandbox, outcome)) = hung_gate_after("gate-kill", "KILL") else {
+    let Some((sandbox, outcome)) = hung_gate_after("gate-kill", &["KILL"]) else {
         return;
     };
     assert_eq!(

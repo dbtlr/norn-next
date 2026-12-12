@@ -23,8 +23,10 @@
 # descended from it, which is where a test's own child processes are. That step
 # and the job's later ones are reported as GUARD, which counts as failed, and
 # the gate goes on to the next job. A guard is a runaway bound: GUARD says the
-# job reached it, not that a step was slow. One kind of process is not stopped:
-# one that left the step's group and whose parents had all ended by then.
+# job reached it, not that a step was slow. Two kinds of process are not
+# stopped: one that left the step's group and whose parents had all ended by
+# then, and one started in a group of its own in the moment between the
+# stop's listing of the step's processes and its TERM.
 #
 # It does not run the nightly lanes (counter_gate, the compiled audits, the
 # fault lanes): regression.yml owns them. See docs/ci.md, "Local runs".
@@ -49,7 +51,7 @@
 # and runs in a process group of its own, which is what lets the guard stop it
 # whole; a signal that stops the gate (INT, TERM or HUP) stops the running step
 # the same way first, and a gate that is killed outright takes its step with it
-# within a second.
+# about a second later, or about three for a step that does not end on TERM.
 #
 # Machine policy belongs to the caller, not to this script. It writes no
 # absolute path and takes no lock. The caller supplies CARGO_TARGET_DIR, TMPDIR,
@@ -252,13 +254,24 @@ stop_step() {
   done
 }
 
+# The watchdog leaves this file when it stops a step at the guard.
+guard_reached=$scratch/guard-reached
+
 # A step runs outside this shell's process group, so a signal that ends the
-# gate would leave it running. Stop it, and the watchdog beside it, first.
+# gate would leave it running. Stop it, and the watchdog beside it, first. A
+# stop runs to its end: a second signal is ignored, and a watchdog already
+# stopping the step at its guard is waited for, because only the first listing
+# of a step's descendants finds them all.
 stopped_by() {
   local leader
-  for leader in $(jobs -p); do
-    stop_step "$leader"
-  done
+  trap '' HUP INT TERM
+  if [ -e "$guard_reached" ]; then
+    wait "$watchdog" 2>/dev/null
+  else
+    for leader in $(jobs -p); do
+      stop_step "$leader"
+    done
+  fi
   echo "gate: stopped by SIG$1" >&2
   exit "$((128 + $2))"
 }
@@ -274,9 +287,6 @@ guard_text() {
     printf '%d-second' "$1"
   fi
 }
-
-# The watchdog leaves this file when it stops a step at the guard.
-guard_reached=$scratch/guard-reached
 
 results=()
 failed=0
@@ -322,8 +332,8 @@ for i in "${selected[@]}"; do
     exec env "${assignments[@]}" bash --noprofile --norc -e -c "$command"
   ) </dev/null &
   step=$!
-  # The watchdog stops the step at the guard. It also stops it within a second
-  # of this shell ending without its traps (a KILL), so neither one outlives
+  # The watchdog stops the step at the guard. It also starts to stop it within
+  # a second of this shell ending without its traps (a KILL), so neither one outlives
   # the gate holding what the caller handed down, a lock among them. `$$` is
   # this shell's pid inside the subshell too. The watchdog holds none of the
   # gate's output, so nothing reading that output waits on it.

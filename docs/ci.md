@@ -268,15 +268,18 @@ still running when the guard is reached is stopped, with `TERM` and then with
 descended from it, which is where a test's own child processes are. That step
 and the job's later steps are reported as `GUARD`, which counts as failed, and
 the gate goes on to the next job. A guard is a runaway bound: `GUARD` says the
-job reached it, not that a step was slow. One kind of process is not stopped:
-one that left the step's group and whose parents had all ended by then.
+job reached it, not that a step was slow. Two kinds of process are not
+stopped: one that left the step's group and whose parents had all ended by
+then, and one started in a group of its own in the moment between the stop's
+listing of the step's processes and its `TERM`.
 
 Each step prints its job and name, then PASS or FAIL with its exit status and
 wall time. The gate keeps going after a failure, ends with a summary of every
 step, and exits non-zero if any step failed. A step has no input and runs in a
 process group of its own. A signal that stops the gate (`INT`, `TERM` or
 `HUP`) stops the running step the same way first, and a gate that is killed
-outright takes its step with it within a second. `--list` prints the steps and
+outright takes its step with it about a second later, or about three for a
+step that does not end on `TERM`. `--list` prints the steps and
 their environment without running them, `--job <key>` runs one job, and
 `--step <number|name>` runs one step (a name that stands in more than one job
 needs `--job`), so an edit to the script or the workflow
