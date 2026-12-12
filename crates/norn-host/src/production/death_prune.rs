@@ -349,12 +349,12 @@ mod tests {
         }
     }
 
-    /// **A pass is owed only where new work could exist.** No pass yet owes
-    /// one; then a death above the last bound, a broken finding filed since,
-    /// one discarded since, or lane 2 reading past what the last pass's
-    /// removing units were handed, where it kept a death for lane 2 alone.
+    /// **A pass is owed only where new work could exist**: no pass yet, a death
+    /// above the last bound, a broken finding filed or discarded since, or lane
+    /// 2 reading past what the last pass's removing units were handed when it
+    /// kept a death for lane 2 alone (a stalled engine makes no pass due).
     #[test]
-    fn a_pass_is_owed_only_on_its_due_cases() {
+    fn a_pass_is_owed_only_on_due_cases_and_lane_two_progress() {
         let quiet = marks(14, Some(9), (Some(8), 2));
         assert!(pass_owed(None, &quiet, None), "the first pass is owed");
         let done = last(false, Some(ReadThrough::Through(5)));
@@ -382,13 +382,7 @@ mod tests {
             pass_owed(Some(&done), &marks(14, Some(9), (None, 0)), None),
             "every broken finding discarded"
         );
-    }
 
-    /// **The third case compares against the lowest generation the removing
-    /// units were handed, and a stalled engine makes no pass due.**
-    #[test]
-    fn lane_two_owes_a_pass_only_where_it_read_on_past_what_was_kept() {
-        let quiet = marks(14, Some(9), (Some(8), 2));
         let kept = last(true, Some(ReadThrough::Through(5)));
         for stalled in [
             Some(ReadThrough::Through(5)),

@@ -43,10 +43,7 @@
 //! no document below carries grows the corpus with it.
 //!
 //! Each tree sits in a testkit sandbox, which is a unix-only harness.
-#![cfg(unix)]
-#![allow(clippy::disallowed_methods)] // Harness scaffolding: this suite's own corpus.
-
-mod attach;
+use crate::attach;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -765,7 +762,7 @@ fn finding_rows(root: &Path, document: Vec<u8>, schema: &str) -> FoundRows {
     std::fs::write(vault.join("tasks/a.md"), document).expect("writing the document");
     std::fs::create_dir_all(vault.join(".norn")).expect("creating the schema directory");
     std::fs::write(vault.join(".norn/schema.yaml"), schema).expect("writing the vault schema");
-    let vault = attach::Vault::adopt(root);
+    let vault = attach::Vault::adopt(root).unmeasured();
     let answered = {
         let host = vault.host();
         let _lease = attach::attach_and_wait(&host, vault.name());
@@ -835,7 +832,7 @@ fn derive(root: &Path, files: Vec<(&'static str, Vec<u8>)>, schema: &str) -> Der
     }
     std::fs::create_dir_all(vault.join(".norn")).expect("creating the schema directory");
     std::fs::write(vault.join(".norn/schema.yaml"), schema).expect("writing the vault schema");
-    let vault = attach::Vault::adopt(root);
+    let vault = attach::Vault::adopt(root).unmeasured();
 
     {
         let host = vault.host();

@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_ends_at_the_first_unit_boundary_past_its_budget() {
+    fn turn_respects_budget_boundaries_and_exhaustion() {
         let (units, took) = turn(25, 100);
         assert_eq!(
             units, 3,
@@ -469,18 +469,14 @@ mod tests {
             took <= Duration::from_millis(25 + 10),
             "the turn took {took:?}, more than its budget plus one unit"
         );
-    }
-
-    #[test]
-    fn a_budget_too_small_for_any_unit_runs_exactly_one() {
-        assert_eq!(turn(0, 100).0, 1);
-        assert_eq!(turn(5, 100).0, 1);
-    }
-
-    #[test]
-    fn a_turn_ends_where_no_unit_is_owed() {
-        assert_eq!(turn(1_000, 4).0, 4);
-        assert_eq!(turn(1_000, 0).0, 0);
+        for (budget_ms, owed, expected_units, label) in [
+            (0, 100, 1, "zero budget still runs one unit"),
+            (5, 100, 1, "sub-unit budget still runs one unit"),
+            (1_000, 4, 4, "stops when owed units are exhausted"),
+            (1_000, 0, 0, "runs zero units when none are owed"),
+        ] {
+            assert_eq!(turn(budget_ms, owed).0, expected_units, "{label}");
+        }
     }
 
     #[test]

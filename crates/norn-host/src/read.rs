@@ -479,11 +479,14 @@ mod tests {
     }
 
     /// **Every page of a request is read, each continuing the cursor the one
-    /// before it named, until a page names none.**
+    /// before it named, until a page names none, and a page `take` breaks on
+    /// is the last one read.**
     #[test]
-    fn every_page_reads_on_until_a_page_names_no_cursor() {
+    fn every_page_continues_cursors_and_stops_on_break() {
+        let paths = &["a.md", "b.md", "c.md", "d.md", "e.md"];
+
         let pages = Pages {
-            paths: &["a.md", "b.md", "c.md", "d.md", "e.md"],
+            paths,
             asked: RefCell::new(Vec::new()),
         };
         let mut read = Vec::new();
@@ -502,23 +505,19 @@ mod tests {
         let asked = pages.asked.borrow();
         assert_eq!(asked[0], request());
         assert_eq!(asked[2], request().with_after(cursor("d.md")));
-    }
 
-    /// **A page `take` breaks on is the last one read.**
-    #[test]
-    fn every_page_stops_where_take_breaks() {
-        let pages = Pages {
-            paths: &["a.md", "b.md", "c.md", "d.md", "e.md"],
+        let early = Pages {
+            paths,
             asked: RefCell::new(Vec::new()),
         };
         let answered = every_page(
             &request(),
-            |request| pages.page(request),
+            |request| early.page(request),
             |(rows, _)| ControlFlow::Break(rows),
         )
         .expect("the first page reads");
 
         assert_eq!(answered, (1, Some(vec!["a.md".into(), "b.md".into()])));
-        assert_eq!(pages.asked.borrow().len(), 1);
+        assert_eq!(early.asked.borrow().len(), 1);
     }
 }

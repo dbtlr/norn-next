@@ -1,0 +1,2125 @@
+//! **The `repair` verb, end to end**: `Host::repair` over a real vault and a
+//! real attachment.
+//!
+//! The verb's core is pinned over a schema declaring no fix: the findings a
+//! request selects are read in batches of whole documents in path order,
+//! every one is left alone for the reason it has, the plan that comes back is
+//! the resolved plan an apply would land (none of it), and the provenance it
+//! carries counts what remains, names where the next batch continues, and
+//! decides nothing an apply does. Declared fixes are pinned over schemas of
+//! their own: a missing required field filled from its rule default, a value
+//! outside a closed set replaced by its synonym's member (a list's elements
+//! one by one into one change), a forbidden field removed or renamed, and
+//! each reason such a fix is skipped for; a misplaced document moved into the
+//! folder its rule's route names, its move's link cascade with it, and each
+//! reason such a route is skipped for, a cascade that may respell a link a
+//! rule reads by value among them. Derived fixes are pinned over schemas of
+//! their own, each through a preview then an apply: a shape mismatch wrapped
+//! or unwrapped, a boolean spelled by case written as the boolean, a value
+//! differing from a closed set's member by case or white space written as the
+//! member, the excluded classes, the request's threshold taking effect alike
+//! in both modes, and a declared fix outranking the derived answer. Over a
+//! schema declaring every kind of fix, that the validator flags nothing a repair wrote.
+use crate::attach;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use norn_host::ReloadRefusal;
+use norn_testkit::process::Sandbox;
+use norn_testkit::wait::{Observed, wait_until};
+use norn_wire::{
+    ApplyMode, ApplyParams, ApplyReport, AuthoredValue, ChangesetOutcome, Citation, CitedFinding,
+    Confidence, Cursor, DocumentPath, ErrorDetail, ErrorEnvelope, FieldChange, FindingKind,
+    Operation, OperationId, OperationKind, PagedRows, PlanDocument, Predicate, Provenance,
+    ReasonCode, RepairParams, RequiredField, RequiredFieldHead, ResolvedPlan, SetParams, Severity,
+    SkipReason, SkippedCandidates, SkippedFinding, Unsatisfied, ValidateParams, ValidateReport,
+    ValueCandidate, ValueCandidateHead, VaultAddress, WriteTarget,
+};
+
+/// The generated profile every case here attaches.
+const PROFILE: &str = "tiny";
+
+/// The schema the batch cases pin: one rule, so a task missing its `status`
+/// or holding one outside its closed set is a finding that cites it. It
+/// declares no default, so no finding here has a fix.
+const SCHEMA: &str = "version: 1\nrules:\n  tasks:\n    severity: error\n    match: {frontmatter: {type: task}}\n    required:\n      status:\n    one_of:\n      status: {values: [todo, done]}\n";
+
+/// Where every document the cases judge stands, so a path predicate leaves
+/// the profile's own documents out.
+const FOLDER: &str = "zz-repair/";
+
+/// The documents the cases judge, in the path order a repair reads them, and
+/// the findings each one stands under:
+///
+/// - `a.md` is a task missing its `status` (`field/required-missing`) and
+///   names a document nothing holds (`link/broken`);
+/// - `b.md` is a task holding `status: stalled` (`field/not-one-of`);
+/// - `c.md` opens a frontmatter block it never closes
+///   (`document/frontmatter-unclosed`);
+/// - `d.md` is a task holding `status: stalled` and names a document nothing
+///   holds;
+/// - `e.md` has a body that is not UTF-8 (`document/body-bytes-not-utf8`).
+const DOCUMENTS: [(&str, &[u8]); 5] = [
+    ("a.md", b"---\ntype: task\n---\nSee [[nowhere-a]].\n"),
+    ("b.md", b"---\ntype: task\nstatus: stalled\n---\n# B\n"),
+    ("c.md", b"---\ntype: task\n# C\n"),
+    (
+        "d.md",
+        b"---\ntype: task\nstatus: stalled\n---\nSee [[nowhere-d]].\n",
+    ),
+    (
+        "e.md",
+        b"---\ntype: task\nstatus: done\n---\n\xff\xfe body\n",
+    ),
+];
+
+/// How many findings the documents stand under: two, one, one, two, one.
+const FINDINGS: usize = 7;
+
+/// A sandbox and a vault holding [`DOCUMENTS`] under [`SCHEMA`], attached.
+fn a_vault(label: &str) -> (Sandbox, attach::Vault, attach::ServingHost) {
+    a_vault_holding(label, &DOCUMENTS)
+}
+
+/// A sandbox and a vault holding `documents`, each named beneath [`FOLDER`],
+/// under [`SCHEMA`], attached.
+fn a_vault_holding(
+    label: &str,
+    documents: &[(&str, &[u8])],
+) -> (Sandbox, attach::Vault, attach::ServingHost) {
+    a_vault_under(label, SCHEMA, documents)
+}
+
+/// A sandbox and a vault holding `documents`, each named beneath [`FOLDER`],
+/// under `schema`, attached.
+fn a_vault_under(
+    label: &str,
+    schema: &str,
+    documents: &[(&str, &[u8])],
+) -> (Sandbox, attach::Vault, attach::ServingHost) {
+    let sandbox = Sandbox::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label).expect("a sandbox");
+    let vault = attach::Vault::generate(&sandbox.work_dir().join("attached"), PROFILE).unmeasured();
+    std::fs::write(vault.path().join(".norn/schema.yaml"), schema).expect("write the schema");
+    for (name, bytes) in documents {
+        let at = vault.path().join(FOLDER).join(name);
+        std::fs::create_dir_all(at.parent().expect("a parent folder")).expect("make the folder");
+        std::fs::write(at, bytes).expect("write a document");
+    }
+    let host = vault.host();
+    (sandbox, vault, host)
+}
+
+fn address(vault: &attach::Vault) -> VaultAddress {
+    VaultAddress::name(vault.name().clone())
+}
+
+/// A repair of the documents [`DOCUMENTS`] holds, in `mode`.
+fn repairing(vault: &attach::Vault, mode: ApplyMode) -> RepairParams {
+    RepairParams::new(address(vault), mode).with_predicates([Predicate::path(format!("{FOLDER}*"))])
+}
+
+/// The plan a repair answered, previewed or applied.
+fn planned(answered: Result<norn_host::PendingApply, ErrorEnvelope>) -> ApplyReport {
+    answered
+        .expect("the repair is answered")
+        .wait()
+        .expect("the repair answers a report")
+        .report
+}
+
+/// The resolved plan a previewed repair answered.
+fn previewed(answered: Result<norn_host::PendingApply, ErrorEnvelope>) -> ResolvedPlan {
+    match planned(answered) {
+        ApplyReport::Previewed { plan, .. } => plan,
+        other => panic!("a preview answered {other:?}"),
+    }
+}
+
+/// The provenance a plan carries.
+fn provenance(plan: &ResolvedPlan) -> &Provenance {
+    plan.provenance
+        .as_ref()
+        .expect("a repair plan carries its provenance")
+}
+
+/// The refusal a repair answered.
+fn refused(answered: Result<norn_host::PendingApply, ErrorEnvelope>) -> ErrorEnvelope {
+    match answered {
+        Ok(pending) => pending.wait().expect_err("the repair was refused"),
+        Err(refusal) => refusal,
+    }
+}
+
+/// Every finding a validate of `kinds` over the repair's documents stands
+/// under: its id, and the path and kind it is filed at. The validate is the
+/// independent account of what a repair selects.
+fn standing(
+    host: &attach::ServingHost,
+    vault: &attach::Vault,
+    narrowing: impl FnOnce(ValidateParams) -> ValidateParams,
+) -> BTreeMap<u64, (String, FindingKind)> {
+    let request = ValidateParams::new(address(vault))
+        .with_predicates([Predicate::path(format!("{FOLDER}*"))])
+        .with_limit(1000);
+    let answered = host
+        .validate(&narrowing(request))
+        .expect("a validate answers");
+    let ValidateReport::Findings { page, .. } = answered.answer.report else {
+        panic!("a validate answered a tally");
+    };
+    page.rows
+        .into_iter()
+        .map(|row| (row.id, (row.path.as_str().to_string(), row.kind)))
+        .collect()
+}
+
+/// The finding ids a plan's provenance skipped, in the order it lists them.
+fn skipped_ids(plan: &ResolvedPlan) -> Vec<u64> {
+    provenance(plan)
+        .skipped
+        .iter()
+        .map(|skipped| skipped.finding)
+        .collect()
+}
+
+/// The paths of the findings a plan skipped, resolved through `by_id`.
+fn skipped_paths(plan: &ResolvedPlan, by_id: &BTreeMap<u64, (String, FindingKind)>) -> Vec<String> {
+    skipped_ids(plan)
+        .into_iter()
+        .map(|id| {
+            by_id
+                .get(&id)
+                .unwrap_or_else(|| panic!("finding {id} is no finding of the selection"))
+                .0
+                .rsplit('/')
+                .next()
+                .expect("a file name")
+                .to_string()
+        })
+        .collect()
+}
+
+/// **A document that does not read is skipped as unreadable**: a frontmatter
+/// block that never closes, and a body that is not UTF-8, which the derivation
+/// quarantines.
+#[test]
+fn a_document_that_does_not_read_is_skipped_as_unreadable() {
+    let (_sandbox, vault, host) = a_vault("host-repair-unreadable");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let by_id = standing(&host, &vault, |request| request);
+
+    let plan = previewed(host.repair(repairing(&vault, ApplyMode::Preview)));
+
+    let unreadable: Vec<_> = provenance(&plan)
+        .skipped
+        .iter()
+        .filter(|skipped| skipped.reason == SkipReason::Unreadable)
+        .map(|skipped| by_id[&skipped.finding].clone())
+        .collect();
+    assert_eq!(
+        unreadable,
+        [
+            (format!("{FOLDER}c.md"), FindingKind::FrontmatterUnclosed),
+            (format!("{FOLDER}e.md"), FindingKind::BodyBytesNotUtf8),
+        ]
+    );
+}
+
+/// Every Markdown document under `root` and the schema, with the bytes each
+/// holds: the vault's own files, which the host's bookkeeping files beside
+/// them come and go among.
+fn tree_bytes(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, at: &Path, into: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(at).expect("read a folder") {
+            let path = entry.expect("an entry").path();
+            let kind = std::fs::symlink_metadata(&path)
+                .expect("a file's kind")
+                .file_type();
+            if kind.is_dir() {
+                walk(root, &path, into);
+            } else if kind.is_file()
+                && (path.extension().is_some_and(|ext| ext == "md")
+                    || path.ends_with(".norn/schema.yaml"))
+            {
+                let name = path
+                    .strip_prefix(root)
+                    .expect("beneath the root")
+                    .display()
+                    .to_string();
+                into.insert(name, std::fs::read(&path).expect("read a file"));
+            }
+        }
+    }
+    let mut into = BTreeMap::new();
+    walk(root, root, &mut into);
+    into
+}
+
+/// **A batch whose limit falls inside a document extends through it, the next
+/// batch begins at the next document, and across the batches every selected
+/// finding appears exactly once.**
+#[test]
+fn a_batch_never_splits_a_document_and_the_batches_cover_every_finding_once() {
+    let (_sandbox, vault, host) = a_vault("host-repair-batches");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let by_id = standing(&host, &vault, |request| request);
+
+    // A limit of one falls inside a.md's two findings.
+    let mut batches = Vec::new();
+    let mut request = repairing(&vault, ApplyMode::Preview).with_limit(1);
+    loop {
+        let plan = previewed(host.repair(request.clone()));
+        let next = provenance(&plan).cursor.clone();
+        batches.push(skipped_paths(&plan, &by_id));
+        match next {
+            Some(cursor) => request = request.with_after(*cursor),
+            None => break,
+        }
+    }
+
+    assert_eq!(
+        batches,
+        [
+            vec!["a.md", "a.md"],
+            vec!["b.md"],
+            vec!["c.md"],
+            vec!["d.md", "d.md"],
+            vec!["e.md"],
+        ]
+    );
+}
+
+/// **The first batch carries the exact count that remains after it; a
+/// continuation carries none; the last batch carries no cursor; one batch that
+/// covers everything says nothing remains and carries no cursor.**
+#[test]
+fn the_first_batch_counts_what_remains_and_the_last_names_no_cursor() {
+    let (_sandbox, vault, host) = a_vault("host-repair-remaining");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+
+    let first = previewed(host.repair(repairing(&vault, ApplyMode::Preview).with_limit(3)));
+    // a.md's two findings and b.md's: three read, and c.md, d.md and e.md's
+    // four remain.
+    assert_eq!(provenance(&first).skipped.len(), 3);
+    assert_eq!(provenance(&first).remaining, Some(4));
+    let cursor = provenance(&first)
+        .cursor
+        .clone()
+        .expect("more remain, so the batch names where the next begins");
+
+    let rest = previewed(host.repair(repairing(&vault, ApplyMode::Preview).with_after(*cursor)));
+    assert_eq!(provenance(&rest).skipped.len(), 4);
+    assert_eq!(provenance(&rest).remaining, None);
+    assert_eq!(provenance(&rest).cursor, None);
+
+    let whole = previewed(host.repair(repairing(&vault, ApplyMode::Preview)));
+    assert_eq!(provenance(&whole).skipped.len(), FINDINGS);
+    assert_eq!(provenance(&whole).remaining, Some(0));
+    assert_eq!(provenance(&whole).cursor, None);
+}
+
+/// **An apply's first batch counts what remains as its preview did, before
+/// its own writes change the findings.** a.md's missing `status` fills from
+/// its default and its broken link stays, so the first batch (a.md, at a limit
+/// of two) fixes one selected finding and skips one; the three tasks after it
+/// each stand under one. The count is the selection's total before the batch
+/// less the batch's findings, though the apply leaves the selection one
+/// smaller.
+#[test]
+fn an_applys_first_batch_counts_what_remains_before_its_own_writes() {
+    let defaulting = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      status: {default: todo}\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-remaining-before-writes",
+        defaulting,
+        &[
+            ("a.md", b"---\ntype: task\n---\nSee [[nowhere-a]].\n"),
+            ("b.md", b"---\ntype: task\n---\n"),
+            ("c.md", b"---\ntype: task\n---\n"),
+            ("d.md", b"---\ntype: task\n---\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let selected = standing(&host, &vault, |request| request).len() as u64;
+    assert_eq!(selected, 5);
+
+    let preview = previewed(host.repair(repairing(&vault, ApplyMode::Preview).with_limit(2)));
+    let ApplyReport::Applied { plan: apply, .. } =
+        planned(host.repair(repairing(&vault, ApplyMode::Apply).with_limit(2)))
+    else {
+        panic!("the repair applies");
+    };
+
+    let in_batch = |plan: &ResolvedPlan| {
+        let cited: usize = provenance(plan)
+            .citations
+            .iter()
+            .map(|citation| citation.findings.len())
+            .sum();
+        (cited + provenance(plan).skipped.len()) as u64
+    };
+    assert_eq!(in_batch(&apply), 2, "{:?}", provenance(&apply));
+    assert_eq!(provenance(&apply).remaining, provenance(&preview).remaining);
+    assert_eq!(
+        provenance(&apply).remaining,
+        Some(selected - in_batch(&apply))
+    );
+    let after = standing(&host, &vault, |request| request).len() as u64;
+    assert_eq!(after, selected - 1, "the apply changed no finding");
+}
+
+/// **A cursor survives the findings it covered being derived again.** After
+/// a batch minted its cursor at a.md, a write to a.md files its findings anew
+/// under new identities at a later generation; the continuation reads only the
+/// documents after a.md, whatever became of a.md's findings.
+#[test]
+fn a_cursor_continues_after_the_documents_before_it_are_derived_again() {
+    let (_sandbox, vault, host) = a_vault("host-repair-rederived");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let first = previewed(host.repair(repairing(&vault, ApplyMode::Preview).with_limit(2)));
+    let cursor = provenance(&first)
+        .cursor
+        .clone()
+        .expect("b.md and the rest remain");
+    let generation = provenance(&first).finding_generation;
+
+    let write = SetParams::new(
+        address(&vault),
+        ApplyMode::Apply,
+        WriteTarget::path(
+            norn_wire::DocumentPath::new(format!("{FOLDER}a.md")).expect("a document path"),
+        ),
+        vec![FieldChange::set("status", AuthoredValue::string("done"))],
+    );
+    host.set(write)
+        .expect("the write is admitted")
+        .wait()
+        .expect("a.md is written");
+    let by_id = standing(&host, &vault, |request| request);
+
+    let rest = previewed(host.repair(repairing(&vault, ApplyMode::Preview).with_after(*cursor)));
+
+    assert!(provenance(&rest).finding_generation > generation);
+    assert_eq!(
+        skipped_paths(&rest, &by_id),
+        ["b.md", "c.md", "d.md", "d.md", "e.md"]
+    );
+}
+
+/// **A validate's cursor sent as `after` is refused as naming no position
+/// among a repair's documents.**
+#[test]
+fn a_validates_cursor_is_refused_as_a_repairs_after() {
+    let (_sandbox, vault, host) = a_vault("host-repair-foreign-cursor");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let validated = host
+        .validate(
+            &ValidateParams::new(address(&vault))
+                .with_predicates([Predicate::path(format!("{FOLDER}*"))])
+                .with_limit(1),
+        )
+        .expect("a validate answers");
+    let ValidateReport::Findings { page, .. } = validated.answer.report else {
+        panic!("a validate answered a tally");
+    };
+    let foreign: Cursor = page.next.expect("more findings stand than one");
+
+    let refusal = refused(host.repair(repairing(&vault, ApplyMode::Preview).with_after(foreign)));
+
+    assert_eq!(refusal.code(), &ReasonCode::RequestCursorNotTaken);
+    assert_eq!(
+        refusal.detail(),
+        &norn_wire::ErrorDetail::cursor_not_taken(PagedRows::Finding, PagedRows::RepairDocument)
+    );
+}
+
+/// **The selection narrows to the findings it names**: a kind, a severity, a
+/// rule and a path predicate each select only theirs.
+#[test]
+fn the_selection_narrows_by_kind_severity_rule_and_path() {
+    let (_sandbox, vault, host) = a_vault("host-repair-narrowing");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let by_id = standing(&host, &vault, |request| request);
+    let paths_of = |plan: &ResolvedPlan| skipped_paths(plan, &by_id);
+
+    let by_kind = previewed(
+        host.repair(repairing(&vault, ApplyMode::Preview).with_kinds([FindingKind::NotOneOf])),
+    );
+    assert_eq!(paths_of(&by_kind), ["b.md", "d.md"]);
+
+    // Errors: the rule's two, the unclosed block and the undecodable body.
+    let by_severity = previewed(
+        host.repair(repairing(&vault, ApplyMode::Preview).with_severity(Severity::Error)),
+    );
+    assert_eq!(
+        paths_of(&by_severity),
+        ["a.md", "b.md", "c.md", "d.md", "e.md"]
+    );
+
+    // The rule's findings: a.md's missing status and the two stalled ones.
+    let by_rule = previewed(host.repair(repairing(&vault, ApplyMode::Preview).with_rule("tasks")));
+    assert_eq!(paths_of(&by_rule), ["a.md", "b.md", "d.md"]);
+
+    let by_path = previewed(
+        host.repair(
+            RepairParams::new(address(&vault), ApplyMode::Preview)
+                .with_predicates([Predicate::path(format!("{FOLDER}d.md"))]),
+        ),
+    );
+    assert_eq!(paths_of(&by_path), ["d.md", "d.md"]);
+}
+
+/// **A selection the builder cannot apply as asked is refused, in both modes,
+/// naming the part.** A read answers a predicate on a key the vault does not
+/// hold in-band and matches nothing; a repair goes no further than that
+/// nothing, so it is refused as `request/unsatisfied` with every such part,
+/// and nothing is written.
+#[test]
+fn a_selection_naming_a_key_the_vault_does_not_hold_is_refused_in_both_modes() {
+    let (_sandbox, vault, host) = a_vault("host-repair-unsatisfied");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let before = tree_bytes(vault.path());
+
+    for mode in [ApplyMode::Preview, ApplyMode::Apply] {
+        let refusal = refused(host.repair(
+            RepairParams::new(address(&vault), mode).with_predicates([
+                Predicate::path(format!("{FOLDER}*")),
+                Predicate::equal_to("stauts", "open"),
+                Predicate::equal_to("prioritee", "high"),
+            ]),
+        ));
+
+        assert_eq!(refusal.code(), &ReasonCode::RequestUnsatisfied, "{mode:?}");
+        let ErrorDetail::Unsatisfied { parts, .. } = refusal.detail() else {
+            panic!("{mode:?} refused with {:?}", refusal.detail());
+        };
+        let keys: Vec<&str> = parts
+            .iter()
+            .map(|part| match part {
+                Unsatisfied::UnknownPredicateKey { key, .. } => key.as_str(),
+                other => panic!("{mode:?} named another part: {other:?}"),
+            })
+            .collect();
+        assert_eq!(keys, ["stauts", "prioritee"], "{mode:?}");
+        assert_eq!(tree_bytes(vault.path()), before, "{mode:?} wrote");
+    }
+}
+
+/// **A vault drained in apply mode, batch by batch along each plan's cursor,
+/// covers every selected finding once.** The cursor an applied plan carries is
+/// the one that continues the repair.
+#[test]
+fn an_apply_drains_the_selection_along_its_cursors_covering_every_finding_once() {
+    let (_sandbox, vault, host) = a_vault("host-repair-apply-drain");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let by_id = standing(&host, &vault, |request| request);
+
+    let mut batches = Vec::new();
+    let mut seen = Vec::new();
+    let mut request = repairing(&vault, ApplyMode::Apply).with_limit(2);
+    // Each batch covers at least one finding, so a drain that has not ended
+    // after one batch per finding is following a cursor that does not advance.
+    for drained in 0.. {
+        assert!(
+            drained <= by_id.len(),
+            "the drain did not end after {drained} batches: {batches:?}"
+        );
+        let ApplyReport::Applied { plan, .. } = planned(host.repair(request.clone())) else {
+            panic!("an apply answered another report");
+        };
+        batches.push(skipped_paths(&plan, &by_id));
+        seen.extend(skipped_ids(&plan));
+        match provenance(&plan).cursor.clone() {
+            Some(cursor) => request = request.with_after(*cursor),
+            None => break,
+        }
+    }
+
+    assert!(
+        batches.len() >= 2,
+        "one batch drained the vault: {batches:?}"
+    );
+    seen.sort_unstable();
+    assert_eq!(seen, by_id.keys().copied().collect::<Vec<_>>());
+}
+
+/// **A block that changes nothing about what applies, shown on a real repair
+/// plan.** A repair under [`DEFAULTING`] writes two cited operations and skips
+/// a finding. Every part of its block is then altered: the generation, a
+/// citation (an operation the plan does not hold, a finding that never stood,
+/// another confidence, a value and notes), a skipped finding carrying every
+/// kind of decision data (a proposed delete included), the count and the
+/// cursor. The altered plan applies with the operations, transitions,
+/// changeset, targets and written bytes the unaltered plan does.
+#[test]
+fn a_cited_repair_plan_applies_the_same_whatever_every_part_of_its_block_says() {
+    let docs: [(&str, &[u8]); 2] = [
+        ("a.md", b"---\ntype: task\n---\nSee [[nowhere-a]].\n"),
+        ("b.md", b"---\ntype: task\n---\n# B\n"),
+    ];
+    let landing = |label: &str, alter: bool| {
+        let (_sandbox, vault, host) = a_vault_under(label, DEFAULTING, &docs);
+        let _lease = attach::attach_and_wait(&host, vault.name());
+        let mut plan = previewed(host.repair(repairing(&vault, ApplyMode::Preview)));
+        let original = provenance(&plan).clone();
+        assert_eq!(plan.operations.len(), 2, "{:?}", plan.operations);
+        assert_eq!(original.citations.len(), 2, "the plan cites: {original:?}");
+        assert!(!original.skipped.is_empty(), "the plan skips: {original:?}");
+        assert!(original.cursor.is_none());
+        if alter {
+            let cursor = provenance(&previewed(
+                host.repair(repairing(&vault, ApplyMode::Preview).with_limit(1)),
+            ))
+            .cursor
+            .clone()
+            .expect("a cursor");
+            let altered = norn_store::value_head("altered");
+            plan.provenance = Some(
+                Provenance::new(
+                    original.finding_generation.wrapping_add(1_000_000),
+                    vec![
+                        SkippedFinding::new(u64::MAX, SkipReason::Tie)
+                            .with_value(altered.clone())
+                            .with_candidates(candidates(&[("x", "nobody"), ("y", "nobody")]))
+                            .with_required_fields(
+                                RequiredFieldHead::new([RequiredField::new("ghost")], 1)
+                                    .expect("a head"),
+                            )
+                            .with_proposed(Operation::new(OperationKind::delete_document(at(
+                                "b.md",
+                            ))))
+                            .with_note("altered"),
+                    ],
+                )
+                .with_citations(vec![Citation::new(
+                    OperationId::new("repair-99").expect("an id"),
+                    vec![
+                        CitedFinding::new(u64::MAX, Confidence::Suggested)
+                            .with_value(altered)
+                            .with_notes(vec!["altered".into()]),
+                    ],
+                )])
+                .with_remaining(12345)
+                .continued_by(*cursor),
+            );
+        }
+        let applied = host
+            .apply(ApplyParams::new(
+                ApplyMode::Apply,
+                PlanDocument::resolved(plan),
+            ))
+            .expect("the plan is admitted")
+            .wait()
+            .expect("the plan applies")
+            .report;
+        let ApplyReport::Applied {
+            plan,
+            changeset,
+            targets,
+            ..
+        } = applied
+        else {
+            panic!("an apply answered {applied:?}");
+        };
+        // The plan's root is the fixture's own, so only the parts that
+        // would differ with the block are compared, not the whole plan.
+        (
+            plan.operations,
+            plan.transitions,
+            changeset,
+            targets,
+            written(&vault, "a.md"),
+            written(&vault, "b.md"),
+        )
+    };
+
+    let unaltered = landing("host-repair-block-unaltered", false);
+    let altered = landing("host-repair-block-altered", true);
+
+    assert!(unaltered.4.contains("status: todo"), "{}", unaltered.4);
+    assert!(unaltered.5.contains("status: todo"), "{}", unaltered.5);
+    assert_eq!(altered, unaltered);
+}
+
+/// The document beneath [`FOLDER`] at `name`, as a path.
+fn at(name: &str) -> DocumentPath {
+    DocumentPath::new(format!("{FOLDER}{name}")).expect("a document path")
+}
+
+/// The operation `repair-<n>`, setting `field` of the document at `name` to
+/// `value`.
+fn setting(n: usize, name: &str, field: &str, value: &str) -> Operation {
+    Operation::new(OperationKind::set_frontmatter(
+        WriteTarget::path(at(name)),
+        field,
+        AuthoredValue::string(value),
+    ))
+    .with_id(OperationId::new(format!("repair-{n}")).expect("an id"))
+}
+
+/// The id of the one finding of `kind` on `field` the validate of the
+/// repair's documents reports for the document at `name`.
+fn finding_of(
+    host: &attach::ServingHost,
+    vault: &attach::Vault,
+    name: &str,
+    kind: FindingKind,
+    field: &str,
+) -> u64 {
+    let request = ValidateParams::new(address(vault))
+        .with_predicates([Predicate::path(format!("{FOLDER}*"))])
+        .with_limit(1000);
+    let answered = host.validate(&request).expect("a validate answers");
+    let ValidateReport::Findings { page, .. } = answered.answer.report else {
+        panic!("a validate answered a tally");
+    };
+    let ids: Vec<u64> = page
+        .rows
+        .iter()
+        .filter(|row| {
+            row.path == at(name) && row.kind == kind && row.target.as_deref() == Some(field)
+        })
+        .map(|row| row.id)
+        .collect();
+    let [id] = ids.as_slice() else {
+        panic!("one {kind:?} on `{field}` of {name}: {:?}", page.rows);
+    };
+    *id
+}
+
+/// The value candidates `values` name, each with the rule proposing it.
+fn candidates(values: &[(&str, &str)]) -> SkippedCandidates {
+    SkippedCandidates::values(
+        ValueCandidateHead::new(
+            values.iter().map(|(value, rule)| {
+                ValueCandidate::new(norn_store::value_head(value)).by_rule(*rule)
+            }),
+            values.len() as u64,
+        )
+        .expect("a head"),
+    )
+}
+
+/// One rule requiring a task's `status`, defaulting it to `todo`.
+const DEFAULTING: &str = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      status: {default: todo}\n";
+
+/// **A missing required field fills from its rule default.** The preview's
+/// plan sets the default, cited at the declared level; its apply writes it,
+/// and the finding no longer stands.
+#[test]
+fn a_missing_required_field_fills_from_its_rule_default() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-default",
+        DEFAULTING,
+        &[("a.md", b"---\ntype: task\n---\n# A\n")],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let missing = finding_of(
+        &host,
+        &vault,
+        "a.md",
+        FindingKind::RequiredMissing,
+        "status",
+    );
+
+    let plan = previewed(host.repair(repairing(&vault, ApplyMode::Preview)));
+
+    assert_eq!(plan.operations, vec![setting(1, "a.md", "status", "todo")]);
+    assert_eq!(
+        provenance(&plan).citations,
+        vec![Citation::new(
+            OperationId::new("repair-1").expect("an id"),
+            vec![CitedFinding::new(missing, Confidence::Declared)]
+        )]
+    );
+    assert!(provenance(&plan).skipped.is_empty());
+
+    let ApplyReport::Applied { changeset, .. } =
+        planned(host.repair(repairing(&vault, ApplyMode::Apply)))
+    else {
+        panic!("the repair applies");
+    };
+    assert_eq!(changeset, ChangesetOutcome::Committed);
+    let written = std::fs::read_to_string(vault.path().join(FOLDER).join("a.md")).expect("read");
+    assert_eq!(written, "---\ntype: task\nstatus: todo\n---\n# A\n");
+    assert!(standing(&host, &vault, |request| request).is_empty());
+}
+
+/// The id of the one finding of `kind` on `field` the validate of the
+/// repair's documents reports for the document at `name`, offending with
+/// `value`.
+fn finding_valued(
+    host: &attach::ServingHost,
+    vault: &attach::Vault,
+    name: &str,
+    kind: FindingKind,
+    field: &str,
+    value: &str,
+) -> u64 {
+    let request = ValidateParams::new(address(vault))
+        .with_predicates([Predicate::path(format!("{FOLDER}*"))])
+        .with_limit(1000);
+    let answered = host.validate(&request).expect("a validate answers");
+    let ValidateReport::Findings { page, .. } = answered.answer.report else {
+        panic!("a validate answered a tally");
+    };
+    let ids: Vec<u64> = page
+        .rows
+        .iter()
+        .filter(|row| {
+            row.path == at(name)
+                && row.kind == kind
+                && row.target.as_deref() == Some(field)
+                && row.value.as_ref().map(|head| head.text()) == Some(value)
+        })
+        .map(|row| row.id)
+        .collect();
+    let [id] = ids.as_slice() else {
+        panic!(
+            "one {kind:?} on `{field}` of {name} offending with `{value}`: {:?}",
+            page.rows
+        );
+    };
+    *id
+}
+
+/// What the document at `name` holds now.
+fn written(vault: &attach::Vault, name: &str) -> String {
+    std::fs::read_to_string(vault.path().join(FOLDER).join(name)).expect("read a document")
+}
+
+/// The operation `repair-<n>`, setting `field` of the document at `name` to
+/// the list of strings `items`.
+fn setting_list(n: usize, name: &str, field: &str, items: &[&str]) -> Operation {
+    Operation::new(OperationKind::set_frontmatter(
+        WriteTarget::path(at(name)),
+        field,
+        AuthoredValue::List(
+            items
+                .iter()
+                .map(|item| AuthoredValue::string(*item))
+                .collect(),
+        ),
+    ))
+    .with_id(OperationId::new(format!("repair-{n}")).expect("an id"))
+}
+
+/// The citation of `repair-<n>` fixing the findings `ids`, each at the
+/// declared level.
+fn citing(n: usize, ids: &[u64]) -> Citation {
+    Citation::new(
+        OperationId::new(format!("repair-{n}")).expect("an id"),
+        ids.iter()
+            .map(|id| CitedFinding::new(*id, Confidence::Declared))
+            .collect(),
+    )
+}
+
+/// The finding `id` as a citation carries it, with its offending `value`.
+fn cited_valued(id: u64, value: &str) -> CitedFinding {
+    CitedFinding::new(id, Confidence::Declared).with_value(norn_store::value_head(value))
+}
+
+/// A list-shaped `status`, closed over `todo` and `done`, with `complete`
+/// mapped to `done`.
+const LISTED: &str = "version: 1\nfields:\n  status: {type: text, shape: list}\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    one_of:\n      status: {values: [todo, done], synonyms: {complete: done}}\n";
+
+/// **A list's element with a synonym is repaired and the element without one
+/// stands, still reported**: `status: [complete, bogus]` repairs to
+/// `[done, bogus]` in one operation, `bogus` is skipped as having no declared
+/// fix, and a validate afterwards reports it and nothing else; and
+/// `status: [todo, done]` has no finding at all.
+#[test]
+fn a_list_repairs_the_element_with_a_synonym_and_the_other_stands_reported() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-list-synonym",
+        LISTED,
+        &[
+            (
+                "a.md",
+                b"---\ntype: task\nstatus: [complete, bogus]\n---\n# A\n",
+            ),
+            ("b.md", b"---\ntype: task\nstatus: [todo, done]\n---\n# B\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let by_id = standing(&host, &vault, |request| request);
+    assert!(
+        by_id.values().all(|(path, _)| path.ends_with("a.md")),
+        "`[todo, done]` stands under no finding: {by_id:?}"
+    );
+    let complete = finding_valued(
+        &host,
+        &vault,
+        "a.md",
+        FindingKind::NotOneOf,
+        "status",
+        "complete",
+    );
+    let bogus = finding_valued(
+        &host,
+        &vault,
+        "a.md",
+        FindingKind::NotOneOf,
+        "status",
+        "bogus",
+    );
+
+    let plan = previewed(host.repair(repairing(&vault, ApplyMode::Preview)));
+
+    assert_eq!(
+        plan.operations,
+        vec![setting_list(1, "a.md", "status", &["done", "bogus"])]
+    );
+    assert_eq!(
+        provenance(&plan).citations,
+        vec![Citation::new(
+            OperationId::new("repair-1").expect("an id"),
+            vec![cited_valued(complete, "complete")]
+        )]
+    );
+    assert_eq!(
+        provenance(&plan).skipped,
+        vec![
+            SkippedFinding::new(bogus, SkipReason::NoDeclaredFix)
+                .with_value(norn_store::value_head("bogus"))
+        ]
+    );
+
+    let ApplyReport::Applied { changeset, .. } =
+        planned(host.repair(repairing(&vault, ApplyMode::Apply)))
+    else {
+        panic!("the repair applies");
+    };
+    assert_eq!(changeset, ChangesetOutcome::Committed);
+    let after = standing(&host, &vault, |request| request);
+    let still: Vec<_> = after.values().cloned().collect();
+    assert_eq!(
+        still,
+        [(format!("{FOLDER}a.md"), FindingKind::NotOneOf)],
+        "{after:?}"
+    );
+    // The finding is filed again with the re-derived document, under the value
+    // that stands.
+    finding_valued(
+        &host,
+        &vault,
+        "a.md",
+        FindingKind::NotOneOf,
+        "status",
+        "bogus",
+    );
+    assert_eq!(
+        written(&vault, "a.md"),
+        "---\ntype: task\nstatus: [done, bogus]\n---\n# A\n"
+    );
+}
+
+/// One rule fixing three forbidden fields: `scratch` is removed, `due_date`
+/// renamed to `due`, and `legacy` has no fix.
+const BANNED: &str = "version: 1\nrules:\n  bans:\n    match: {frontmatter: {type: task}}\n    forbidden:\n      scratch: remove\n      due_date: {rename_to: due}\n      legacy:\n";
+
+/// **A forbidden field a rule renames is set under the new name and removed
+/// under the old, the removal requiring the set, both cited for the
+/// finding.**
+#[test]
+fn a_forbidden_field_a_rule_renames_is_set_under_the_new_name_and_removed() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-forbidden-rename",
+        BANNED,
+        &[("a.md", b"---\ntype: task\ndue_date: soon\n---\n# A\n")],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let due_date = finding_of(&host, &vault, "a.md", FindingKind::Forbidden, "due_date");
+
+    let plan = previewed(host.repair(repairing(&vault, ApplyMode::Preview)));
+
+    let first = OperationId::new("repair-1").expect("an id");
+    assert_eq!(
+        plan.operations,
+        vec![
+            setting(1, "a.md", "due", "soon"),
+            Operation::new(OperationKind::remove_frontmatter(
+                WriteTarget::path(at("a.md")),
+                "due_date"
+            ))
+            .with_id(OperationId::new("repair-2").expect("an id"))
+            .with_requires(vec![first])
+        ]
+    );
+    assert_eq!(
+        provenance(&plan).citations,
+        vec![citing(1, &[due_date]), citing(2, &[due_date])]
+            .into_iter()
+            .map(|citation| Citation::new(citation.operation, vec![cited_valued(due_date, "soon")]))
+            .collect::<Vec<_>>()
+    );
+
+    planned(host.repair(repairing(&vault, ApplyMode::Apply)));
+    assert_eq!(
+        written(&vault, "a.md"),
+        "---\ntype: task\ndue: soon\n---\n# A\n"
+    );
+    assert!(standing(&host, &vault, |request| request).is_empty());
+}
+
+/// [`STAMPED`], its rule also routing each task into the day's folder of
+/// `log/`.
+const STAMPED_AND_ROUTED: &str = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      created: {default: '{{now}}'}\n      day: {default: '{{date}}'}\n    allowed_paths: {paths: ['zz-repair/log/**'], route: 'zz-repair/log/{{date}}/'}\n";
+
+/// **Every route and default a repair plan fills comes from one clock
+/// reading**: three clock routes and five clock defaults across three
+/// documents read the host's clock once, read off its read account, in both
+/// modes, and write one instant — each route's folder the day each `day`
+/// default writes — each noting it is the repair's time.
+#[test]
+fn every_route_and_default_a_repair_plan_fills_comes_from_one_clock_reading() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-one-clock-reading",
+        STAMPED_AND_ROUTED,
+        &[
+            ("a.md", b"---\ntype: task\n---\n"),
+            ("b.md", b"---\ntype: task\ncreated: then\n---\n"),
+            ("c.md", b"---\ntype: task\n---\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+
+    let account = host.read_evidence();
+    let plan = previewed(host.repair(repairing(&vault, ApplyMode::Preview)));
+    assert_eq!(host.read_evidence().since(account).clock_reads, 1);
+    assert_eq!(plan.operations.len(), 8, "{:?}", plan.operations);
+    let days: BTreeSet<String> = plan
+        .operations
+        .iter()
+        .filter_map(|operation| match &operation.kind {
+            OperationKind::MoveDocument { to, .. } => Some(
+                to.as_str()
+                    .split('/')
+                    .nth(2)
+                    .expect("a day's folder")
+                    .to_string(),
+            ),
+            OperationKind::SetFrontmatter { field, value, .. } if field == "day" => {
+                Some(value.scalar_text().expect("a day"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(days.len(), 1, "one day: {days:?}");
+    let created: BTreeSet<String> = plan
+        .operations
+        .iter()
+        .filter_map(|operation| match &operation.kind {
+            OperationKind::SetFrontmatter { field, value, .. } if field == "created" => {
+                Some(format!("{value:?}"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(created.len(), 1, "one instant: {created:?}");
+    for citation in &provenance(&plan).citations {
+        assert!(
+            citation.findings[0]
+                .notes
+                .iter()
+                .any(|note| note.contains("the repair's time")),
+            "{citation:?}"
+        );
+    }
+
+    let account = host.read_evidence();
+    planned(host.repair(repairing(&vault, ApplyMode::Apply)));
+    assert_eq!(host.read_evidence().since(account).clock_reads, 1);
+}
+
+/// **A repair plan filling no default that reads the clock reads it not at
+/// all.**
+#[test]
+fn a_repair_plan_filling_no_clock_default_reads_no_clock() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-no-clock-reading",
+        DEFAULTING,
+        &[("a.md", b"---\ntype: task\n---\n")],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let account = host.read_evidence();
+    let plan = previewed(host.repair(repairing(&vault, ApplyMode::Preview)));
+    assert_eq!(plan.operations.len(), 1);
+    assert_eq!(host.read_evidence().since(account).clock_reads, 0);
+}
+
+/// A repair of every document beneath [`FOLDER`], at any depth, in `mode`.
+fn repairing_beneath(vault: &attach::Vault, mode: ApplyMode) -> RepairParams {
+    RepairParams::new(address(vault), mode)
+        .with_predicates([Predicate::path(format!("{FOLDER}**"))])
+}
+
+/// Every finding a validate reports beneath [`FOLDER`], at any depth.
+fn findings_beneath(
+    host: &attach::ServingHost,
+    vault: &attach::Vault,
+) -> Vec<norn_wire::FindingRow> {
+    let request = ValidateParams::new(address(vault))
+        .with_predicates([Predicate::path(format!("{FOLDER}**"))])
+        .with_limit(1000);
+    let answered = host.validate(&request).expect("a validate answers");
+    let ValidateReport::Findings { page, .. } = answered.answer.report else {
+        panic!("a validate answered a tally");
+    };
+    page.rows
+}
+
+/// Whether a document stands at `name` beneath [`FOLDER`].
+fn stands(vault: &attach::Vault, name: &str) -> bool {
+    vault.path().join(FOLDER).join(name).exists()
+}
+
+/// The kinds of `plan`'s operations, in plan order, without their cascades.
+fn kinds(plan: &ResolvedPlan) -> Vec<OperationKind> {
+    plan.operations
+        .iter()
+        .map(|operation| operation.kind.clone())
+        .collect()
+}
+
+/// One rule placing a task in `tasks/` beneath [`FOLDER`] and routing it
+/// there.
+const TASKED: &str = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['zz-repair/tasks/**'], route: 'zz-repair/tasks/'}\n";
+
+/// One rule declaring every kind of fix a repair applies: a plain default
+/// (`status`), a default filled from a capture (`area`) and one from the
+/// clock (`created`), a synonym on a scalar (`status`) and on a list
+/// (`labels`), a forbidden field removed (`scratch`), one renamed
+/// (`due_date`), one with no fix (`legacy`), and a route into the area's
+/// `tasks/` folder; and a rule forbidding `noisy` there, so a route can be
+/// refused.
+const EVERY_FIX: &str = "version: 1\nfields:\n  labels: {type: text, shape: list}\nrules:\n  tasks:\n    match: {frontmatter: {type: task}, path: 'zz-repair/<area>/**'}\n    required:\n      status: {default: todo}\n      area: {default: '{{path.area}}'}\n      created: {default: '{{date}}'}\n    one_of:\n      status: {values: [todo, done], synonyms: {complete: done}}\n      labels: {values: [red, blue], synonyms: {crimson: red}}\n    forbidden:\n      scratch: remove\n      due_date: {rename_to: due}\n      legacy:\n    allowed_paths: {paths: ['zz-repair/*/tasks/**'], route: 'zz-repair/{{path.area}}/tasks/'}\n  quiet:\n    match: {path: 'zz-repair/home/tasks/**'}\n    forbidden:\n      noisy:\n";
+
+/// A finding as the validator reports it, apart from its identity: where it
+/// stands, its kind, its field and the value it judged.
+type Reported = (String, String, Option<String>, Option<String>);
+
+/// `row` as [`Reported`] names it, standing at `path`.
+fn reported(row: &norn_wire::FindingRow, path: &str) -> Reported {
+    (
+        path.to_string(),
+        row.kind.as_str().to_string(),
+        row.target.clone(),
+        row.value.as_ref().map(|value| value.text().to_string()),
+    )
+}
+
+/// **A configured repair never writes what the validator flags.** Over a
+/// schema declaring every kind of fix — a default, a templated default, a
+/// synonym on a scalar and on a list, a forbidden field removed and one
+/// renamed, and a route — a repair applies, and a validate afterwards
+/// reports no finding on any field or path the repair wrote but the ones it
+/// skipped, each still standing as it stood where the plan's moves left it:
+/// what is skipped is skipped, not written. Each moved document's fixes are
+/// written where it lands, and a document whose route the judge refuses at
+/// its destination (`noisy` in `home/tasks/`) stays, its finding skipped.
+#[test]
+fn a_configured_repair_never_writes_what_the_validator_flags() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-never-writes-flagged",
+        EVERY_FIX,
+        &[
+            (
+                "work/a.md",
+                b"---\ntype: task\nstatus: complete\nlabels: [crimson, bogus]\nscratch: x\ndue_date: soon\nlegacy: old\n---\n# A\n",
+            ),
+            ("home/b.md", b"---\ntype: task\n---\n# B\n"),
+            ("work/tasks/c.md", b"---\ntype: task\nstatus: complete\narea: work\ncreated: '2026-01-01'\n---\n# C\n"),
+            ("home/d.md", b"---\ntype: task\nnoisy: yes\nstatus: todo\narea: home\ncreated: '2026-01-01'\n---\n# D\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let before: BTreeMap<u64, norn_wire::FindingRow> = findings_beneath(&host, &vault)
+        .into_iter()
+        .map(|row| (row.id, row))
+        .collect();
+
+    let ApplyReport::Applied {
+        plan, changeset, ..
+    } = planned(host.repair(repairing_beneath(&vault, ApplyMode::Apply)))
+    else {
+        panic!("the repair applies");
+    };
+    assert_eq!(changeset, ChangesetOutcome::Committed);
+
+    // Every kind of fix was made: two routes, the defaults, both synonyms,
+    // the removal and the rename.
+    let mut moved: BTreeMap<String, String> = BTreeMap::new();
+    let mut wrote: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    for operation in &plan.operations {
+        match &operation.kind {
+            OperationKind::MoveDocument { from, to } => {
+                moved.insert(from.as_str().to_string(), to.as_str().to_string());
+                wrote.insert((to.as_str().to_string(), None));
+            }
+            OperationKind::SetFrontmatter {
+                target: WriteTarget::Path(at),
+                field,
+                ..
+            }
+            | OperationKind::RemoveFrontmatter {
+                target: WriteTarget::Path(at),
+                field,
+            } => {
+                wrote.insert((at.as_str().to_string(), Some(field.clone())));
+            }
+            other => panic!("a repair made {other:?}"),
+        }
+    }
+    let to = |name: &str| format!("{FOLDER}{name}");
+    assert_eq!(
+        moved,
+        BTreeMap::from([
+            (to("home/b.md"), to("home/tasks/b.md")),
+            (to("work/a.md"), to("work/tasks/a.md")),
+        ])
+    );
+    for (name, field) in [
+        ("work/tasks/a.md", "status"),
+        ("work/tasks/a.md", "labels"),
+        ("work/tasks/a.md", "scratch"),
+        ("work/tasks/a.md", "due"),
+        ("work/tasks/a.md", "due_date"),
+        ("work/tasks/a.md", "area"),
+        ("work/tasks/a.md", "created"),
+        ("home/tasks/b.md", "status"),
+        ("work/tasks/c.md", "status"),
+    ] {
+        assert!(
+            wrote.contains(&(to(name), Some(field.to_string()))),
+            "`{field}` of {name} was not written: {wrote:?}"
+        );
+    }
+
+    // What was skipped, where it stands after the plan's moves.
+    let skipped: BTreeSet<Reported> = provenance(&plan)
+        .skipped
+        .iter()
+        .map(|skipped| {
+            let row = &before[&skipped.finding];
+            let path = moved
+                .get(row.path.as_str())
+                .cloned()
+                .unwrap_or_else(|| row.path.as_str().to_string());
+            reported(row, &path)
+        })
+        .collect();
+    let expected_skips: BTreeSet<Reported> = [
+        (
+            "work/tasks/a.md",
+            "field/not-one-of",
+            Some("labels"),
+            Some("bogus"),
+        ),
+        (
+            "work/tasks/a.md",
+            "field/forbidden",
+            Some("legacy"),
+            Some("old"),
+        ),
+        ("home/d.md", "document/misplaced", None, None),
+    ]
+    .into_iter()
+    .map(|(name, kind, field, value)| {
+        (
+            to(name),
+            kind.to_string(),
+            field.map(str::to_string),
+            value.map(str::to_string),
+        )
+    })
+    .collect();
+    assert_eq!(skipped, expected_skips);
+
+    // The validator flags nothing the repair wrote: every finding standing
+    // after it is one it skipped, unchanged, and every one it skipped still
+    // stands.
+    let after: BTreeSet<Reported> = findings_beneath(&host, &vault)
+        .iter()
+        .map(|row| reported(row, row.path.as_str()))
+        .collect();
+    for finding in &after {
+        let (path, _, field, _) = finding;
+        let on_written =
+            wrote.contains(&(path.clone(), field.clone())) || wrote.contains(&(path.clone(), None));
+        assert!(
+            skipped.contains(finding),
+            "the validator flags {finding:?}, which the repair did not skip (on what it wrote: \
+             {on_written})"
+        );
+    }
+    assert_eq!(
+        after, skipped,
+        "a skipped finding no longer stands as it stood"
+    );
+    assert!(
+        written(&vault, "work/tasks/a.md").contains("labels: [red, bogus]"),
+        "{}",
+        written(&vault, "work/tasks/a.md")
+    );
+}
+
+/// **A preview's route plan lands through `apply`**: the resolved plan a
+/// repair's preview answers — two routes, their cascades, and a routed
+/// document's fix where it lands — applies as sent, and leaves no finding.
+/// (A preview and an apply of one repair plan the same operations wherever a
+/// case holds the repair to what it guarantees, the routes' cases here
+/// among them.)
+#[test]
+fn a_previews_route_plan_lands_through_apply() {
+    let schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      status: {default: todo}\n    allowed_paths: {paths: ['zz-repair/tasks/**'], route: 'zz-repair/tasks/'}\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-route-preview-applies",
+        schema,
+        &[
+            ("loose/a.md", b"---\ntype: task\n---\n# A\n"),
+            ("loose/b.md", b"---\ntype: task\nstatus: done\n---\n# B\n"),
+            (
+                "h.md",
+                b"---\nsee: \"[[zz-repair/loose/a]]\"\n---\nUp [[zz-repair/loose/b]]\n",
+            ),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let preview = previewed(host.repair(repairing_beneath(&vault, ApplyMode::Preview)));
+    assert_eq!(
+        kinds(&preview),
+        vec![
+            OperationKind::move_document(at("loose/a.md"), at("tasks/a.md")),
+            OperationKind::set_frontmatter(
+                WriteTarget::path(at("tasks/a.md")),
+                "status",
+                AuthoredValue::string("todo"),
+            ),
+            OperationKind::move_document(at("loose/b.md"), at("tasks/b.md")),
+        ]
+    );
+
+    let ApplyReport::Applied { changeset, .. } = planned(host.apply(ApplyParams::new(
+        ApplyMode::Apply,
+        PlanDocument::resolved(preview),
+    ))) else {
+        panic!("the preview's plan applies");
+    };
+    assert_eq!(changeset, ChangesetOutcome::Committed);
+    assert_eq!(
+        written(&vault, "tasks/a.md"),
+        "---\ntype: task\nstatus: todo\n---\n# A\n"
+    );
+    assert_eq!(
+        written(&vault, "h.md"),
+        "---\nsee: \"[[zz-repair/tasks/a]]\"\n---\nUp [[zz-repair/tasks/b]]\n"
+    );
+    assert!(!stands(&vault, "loose/a.md") && !stands(&vault, "loose/b.md"));
+    assert!(findings_beneath(&host, &vault).is_empty());
+}
+
+/// The operation `repair-<n>`, setting `field` of the document at `name` to
+/// `value`.
+fn setting_value(n: usize, name: &str, field: &str, value: AuthoredValue) -> Operation {
+    Operation::new(OperationKind::set_frontmatter(
+        WriteTarget::path(at(name)),
+        field,
+        value,
+    ))
+    .with_id(OperationId::new(format!("repair-{n}")).expect("an id"))
+}
+
+/// The plan `host` previews for the repair, then the one it applies, which
+/// must be the same whole plan: the planner is shared, and an apply holds no
+/// more than its preview.
+fn previewed_then_applied(
+    host: &attach::ServingHost,
+    vault: &attach::Vault,
+    request: impl Fn(RepairParams) -> RepairParams,
+) -> ResolvedPlan {
+    let preview = previewed(host.repair(request(repairing(vault, ApplyMode::Preview))));
+    let ApplyReport::Applied {
+        plan, changeset, ..
+    } = planned(host.repair(request(repairing(vault, ApplyMode::Apply))))
+    else {
+        panic!("the repair applies");
+    };
+    assert_eq!(changeset, ChangesetOutcome::Committed);
+    assert_eq!(plan, preview, "an apply plans what its preview did");
+    preview
+}
+
+/// Each repair probe previews and applies one derived operation, recording its written links.
+fn probe_repaired(
+    label: &str,
+    schema: &str,
+    document: &[u8],
+    field: &str,
+    kind: FindingKind,
+    value: AuthoredValue,
+    conditions: Vec<norn_wire::PlanCondition>,
+) {
+    let (_sandbox, vault, host) = a_vault_under(
+        label,
+        schema,
+        &[("zz-holder.md", document), ("zz-b.md", b"# B\n")],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let mismatch = finding_of(&host, &vault, "zz-holder.md", kind, field);
+    let plan = previewed_then_applied(&host, &vault, |request| request);
+    assert_eq!(
+        plan.operations,
+        vec![setting_value(1, "zz-holder.md", field, value)]
+    );
+    assert_eq!(plan.conditions, conditions);
+    let citations = &provenance(&plan).citations;
+    assert_eq!(citations.len(), 1);
+    assert_eq!(citations[0].findings.len(), 1);
+    assert_eq!(
+        (
+            citations[0].findings[0].finding,
+            citations[0].findings[0].confidence
+        ),
+        (mismatch, Confidence::Derived)
+    );
+    assert!(provenance(&plan).skipped.is_empty());
+    assert!(standing(&host, &vault, |request| request).is_empty());
+}
+
+/// **An unquoted wikilink on a link field without a shape is written as one link string.**
+#[test]
+fn probe_p01_an_unquoted_wikilink_in_a_single_link_field_is_written_as_the_link_string() {
+    probe_repaired(
+        "host-repair-p01",
+        "version: 1\nfields:\n  up: {type: link}\n",
+        b"---\nup: [[zz-b]]\n---\n",
+        "up",
+        FindingKind::TypeMismatch,
+        AuthoredValue::string("[[zz-b]]"),
+        vec![norn_wire::PlanCondition::address_resolution(
+            norn_wire::LinkKey::new(at("zz-holder.md"), norn_wire::LinkFamily::Wikilink, "zz-b"),
+            norn_wire::Resolves::one(at("zz-b.md")),
+        )],
+    );
+}
+
+/// **A derived fix below the request's threshold is skipped in both modes,
+/// carrying its value and the operation the plan would have held; the same
+/// plan at the default threshold writes it.** A declared fix is written at
+/// every threshold.
+#[test]
+fn a_derived_fix_below_the_threshold_is_skipped_in_preview_and_apply_alike() {
+    let schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    one_of:\n      status: {values: [todo, done], synonyms: {complete: done}}\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-threshold",
+        schema,
+        &[
+            ("a.md", b"---\ntype: task\nstatus: Done\n---\n# A\n"),
+            ("b.md", b"---\ntype: task\nstatus: complete\n---\n# B\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let folded = finding_valued(
+        &host,
+        &vault,
+        "a.md",
+        FindingKind::NotOneOf,
+        "status",
+        "Done",
+    );
+    let synonym = finding_valued(
+        &host,
+        &vault,
+        "b.md",
+        FindingKind::NotOneOf,
+        "status",
+        "complete",
+    );
+    let before = tree_bytes(vault.path());
+
+    let plan = previewed_then_applied(&host, &vault, |request| {
+        request.with_threshold(Confidence::Declared)
+    });
+
+    assert_eq!(plan.operations, vec![setting(1, "b.md", "status", "done")]);
+    assert_eq!(
+        provenance(&plan).citations,
+        vec![Citation::new(
+            OperationId::new("repair-1").expect("an id"),
+            vec![cited_valued(synonym, "complete")]
+        )]
+    );
+    let proposed = Operation::new(OperationKind::set_frontmatter(
+        WriteTarget::path(at("a.md")),
+        "status",
+        AuthoredValue::string("done"),
+    ));
+    assert_eq!(
+        provenance(&plan).skipped,
+        vec![
+            SkippedFinding::new(folded, SkipReason::BelowThreshold)
+                .with_value(norn_store::value_head("Done"))
+                .with_proposed(proposed)
+        ]
+    );
+    let after = tree_bytes(vault.path());
+    assert_eq!(
+        after.get(&format!("{FOLDER}a.md")),
+        before.get(&format!("{FOLDER}a.md"))
+    );
+    assert_ne!(
+        after.get(&format!("{FOLDER}b.md")),
+        before.get(&format!("{FOLDER}b.md"))
+    );
+
+    // At the default threshold the fold is written.
+    let plan = previewed_then_applied(&host, &vault, |request| request);
+    assert_eq!(plan.operations.len(), 1, "{:?}", plan.operations);
+    assert_eq!(
+        written(&vault, "a.md"),
+        "---\ntype: task\nstatus: done\n---\n# A\n"
+    );
+}
+
+/// **A declared synonym decides over the fold, and the citation notes the
+/// derived answer when it differs; a declared fix the judge refuses blocks
+/// the derived answer, and the finding skips with both candidates.**
+#[test]
+fn a_declared_fix_outranks_the_derived_answer_through_preview_then_apply() {
+    let schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    one_of:\n      status: {values: [todo, done, finished], synonyms: {Done: finished, Todo: finished}}\n  strict:\n    match: {frontmatter: {type: task, strict: yes}}\n    one_of:\n      status: {values: [todo, done]}\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-precedence",
+        schema,
+        &[
+            ("a.md", b"---\ntype: task\nstatus: Done\n---\n# A\n"),
+            (
+                "b.md",
+                b"---\ntype: task\nstrict: yes\nstatus: Todo\n---\n# B\n",
+            ),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let decided = finding_valued(
+        &host,
+        &vault,
+        "a.md",
+        FindingKind::NotOneOf,
+        "status",
+        "Done",
+    );
+    let blocked = finding_valued(
+        &host,
+        &vault,
+        "b.md",
+        FindingKind::NotOneOf,
+        "status",
+        "Todo",
+    );
+
+    let plan = previewed_then_applied(&host, &vault, |request| request);
+
+    assert_eq!(
+        plan.operations,
+        vec![setting(1, "a.md", "status", "finished")]
+    );
+    let cited = &provenance(&plan).citations[0].findings[0];
+    assert_eq!(
+        (cited.finding, cited.confidence),
+        (decided, Confidence::Declared)
+    );
+    assert_eq!(cited.notes.len(), 1, "{:?}", cited.notes);
+    assert!(cited.notes[0].contains("`done`"), "{:?}", cited.notes);
+    let skipped = &provenance(&plan).skipped;
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(
+        (skipped[0].finding, skipped[0].reason),
+        (blocked, SkipReason::JudgeWouldRefuse)
+    );
+    let Some(SkippedCandidates::Values { head, .. }) = &skipped[0].candidates else {
+        panic!("candidates: {skipped:?}");
+    };
+    let named: Vec<(String, Option<String>)> = head
+        .candidates()
+        .iter()
+        .map(|candidate| (candidate.value.text().to_string(), candidate.rule.clone()))
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            ("finished".to_string(), Some("tasks".to_string())),
+            ("todo".to_string(), None)
+        ]
+    );
+    assert_eq!(
+        written(&vault, "b.md"),
+        "---\ntype: task\nstrict: yes\nstatus: Todo\n---\n# B\n"
+    );
+}
+
+/// The refusal an apply of `plan` met, with the plan the refusal carries.
+fn apply_refused(
+    host: &attach::ServingHost,
+    mode: ApplyMode,
+    plan: &ResolvedPlan,
+) -> (ErrorEnvelope, ResolvedPlan, Vec<norn_wire::RefusedCheck>) {
+    let refusal = refused(host.apply(ApplyParams::new(mode, PlanDocument::resolved(plan.clone()))));
+    assert_eq!(refusal.code(), &ReasonCode::VaultPlanRefused, "{refusal:?}");
+    let ErrorDetail::PlanRefused { plan, checks, .. } = refusal.detail() else {
+        panic!("refused with {:?}", refusal.detail());
+    };
+    let (plan, checks) = (plan.clone(), checks.clone());
+    (refusal, plan, checks)
+}
+
+/// Whether `checks` fail the address resolution `condition`.
+fn fails(checks: &[norn_wire::RefusedCheck], condition: &norn_wire::PlanCondition) -> bool {
+    checks.iter().any(|check| {
+        matches!(check, norn_wire::RefusedCheck::ConditionFailed { condition: failed, .. } if failed == condition)
+    })
+}
+
+/// What the link judgments of a repair's preview cost on the store's
+/// resolution door, over a vault where a route moves `loose/x.md` and
+/// `holders` documents each hold a bare value of `up`: every even one naming
+/// a document of its own, every odd one a stem two documents share.
+fn link_judgments_of_a_preview(label: &str, holders: usize) -> u64 {
+    let mut documents: Vec<(String, Vec<u8>)> = vec![
+        ("loose/x.md".to_string(), b"---\ntype: task\n---\n".to_vec()),
+        ("a/zz-twin.md".to_string(), b"# A\n".to_vec()),
+        ("b/zz-twin.md".to_string(), b"# B\n".to_vec()),
+    ];
+    for at in 0..holders {
+        let up = if at % 2 == 0 {
+            documents.push((format!("zz-t{at}.md"), b"# T\n".to_vec()));
+            format!("zz-t{at}")
+        } else {
+            "zz-twin".to_string()
+        };
+        documents.push((
+            format!("h{at}.md"),
+            format!("---\nup: {up}\n---\n").into_bytes(),
+        ));
+    }
+    let documents: Vec<(&str, &[u8])> = documents
+        .iter()
+        .map(|(at, bytes)| (at.as_str(), bytes.as_slice()))
+        .collect();
+    let schema = format!("{TASKED}fields:\n  up: {{type: link}}\n");
+    let (_sandbox, vault, host) = a_vault_under(label, &schema, &documents);
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let account = host.read_evidence();
+    let plan = previewed(host.repair(repairing_beneath(&vault, ApplyMode::Preview)));
+    let judged = host.read_evidence().since(account).preview_link_judgments;
+    let written = plan
+        .operations
+        .iter()
+        .filter(|operation| matches!(operation.kind, OperationKind::SetFrontmatter { .. }))
+        .count();
+    assert_eq!(written, holders.div_ceil(2), "{plan:?}");
+    assert_eq!(
+        provenance(&plan).skipped.len(),
+        holders / 2,
+        "every odd holder's value names two documents"
+    );
+    judged.judgments
+}
+
+/// **A repair resolves every link its fixes write in one judgment, however
+/// many there are**: the preview of two link fixes and of six, beside a
+/// route, judges as often — once for the batch's links, once more for the
+/// heads of those naming several — so the cost of resolving them follows the
+/// links, never the links times the routes.
+#[test]
+fn every_link_a_repair_writes_is_resolved_in_one_judgment_however_many() {
+    let few = link_judgments_of_a_preview("host-repair-link-judgments-few", 2);
+    let many = link_judgments_of_a_preview("host-repair-link-judgments-many", 6);
+    assert_eq!(few, many);
+}
+
+/// The `link/*` findings standing over the document at `name`, in id order.
+fn link_findings_of(
+    host: &attach::ServingHost,
+    vault: &attach::Vault,
+    name: &str,
+) -> Vec<norn_wire::FindingRow> {
+    let mut rows: Vec<_> = findings_beneath(host, vault)
+        .into_iter()
+        .filter(|row| {
+            row.path == at(name)
+                && matches!(
+                    row.kind,
+                    FindingKind::Broken | FindingKind::MissingAnchor | FindingKind::Ambiguous
+                )
+        })
+        .collect();
+    rows.sort_by_key(|row| row.id);
+    rows
+}
+
+/// The schema the reload cases preview under: a task's `status` is required,
+/// defaulting to `todo`, and one of `todo` and `done`.
+const FILLING_STATUS: &str = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      status: {default: todo}\n    one_of:\n      status: {values: [todo, done]}\n";
+
+/// Rewrite the vault's schema to `schema` and wait for the host to reload it.
+fn reloaded_under(host: &attach::ServingHost, vault: &attach::Vault, schema: &str) {
+    std::fs::write(vault.path().join(".norn/schema.yaml"), schema).expect("rewrite the schema");
+    wait_until(
+        "the reload to activate the rewritten schema",
+        attach::reload_budget(attach::READY_LIMIT),
+        || match host.reload(vault.name()) {
+            Ok(_) => Observed::Met(()),
+            Err(ReloadRefusal::Unavailable(standing)) => {
+                Observed::pending(format!("the entry stands at {standing:?}"))
+            }
+            Err(refused) => panic!("the reload was refused: {refused:?}"),
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+/// The plan [`FILLING_STATUS`] previews for `vault`'s task missing its
+/// `status` (one operation, setting `status: todo`), the vault reloaded under
+/// `schema` before the plan is returned to be sent back to apply.
+fn previewed_across_a_reload_to(
+    host: &attach::ServingHost,
+    vault: &attach::Vault,
+    schema: &str,
+) -> ResolvedPlan {
+    let plan = previewed(host.repair(repairing(vault, ApplyMode::Preview)));
+    assert_eq!(plan.operations, vec![setting(1, "a.md", "status", "todo")]);
+    reloaded_under(host, vault, schema);
+    plan
+}
+
+/// A vault holding one task missing its `status`, under [`FILLING_STATUS`].
+fn a_vault_missing_a_status(label: &str) -> (Sandbox, attach::Vault, attach::ServingHost) {
+    a_vault_under(
+        label,
+        FILLING_STATUS,
+        &[("a.md", b"---\ntype: task\n---\n# A\n")],
+    )
+}
+
+/// **A repair plan previewed before a schema reload is refused where the new
+/// declaration makes the value it writes a violation.** The reload drops
+/// `todo` from the closed set, and the default that wrote it; the apply refuses
+/// with the schema violation the plan would introduce, and the document is left
+/// as it was.
+#[test]
+fn a_repair_plan_previewed_before_a_reload_is_refused_where_the_new_declaration_rejects_its_value()
+{
+    let (_sandbox, vault, host) = a_vault_missing_a_status("host-repair-reload-rejects");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let plan = previewed_across_a_reload_to(
+        &host,
+        &vault,
+        &FILLING_STATUS
+            .replace("[todo, done]", "[done]")
+            .replace(": {default: todo}", ":"),
+    );
+
+    let (_refusal, _plan, checks) = apply_refused(&host, ApplyMode::Apply, &plan);
+
+    let [norn_wire::RefusedCheck::SchemaViolation { violation, .. }] = checks.as_slice() else {
+        panic!("one introduced schema violation: {checks:?}");
+    };
+    assert_eq!(violation.path, at("a.md"));
+    assert_eq!(violation.kind, FindingKind::NotOneOf);
+    assert_eq!(violation.target.as_deref(), Some("status"));
+    assert_eq!(written(&vault, "a.md"), "---\ntype: task\n---\n# A\n");
+}
+
+/// Tag comparisons count even when the read gate finds no possible fix.
+#[test]
+fn an_unfixable_undeclared_tag_counts_each_declared_tag_the_read_gate_compares() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-unfixable-tag-reading",
+        "version: 1\ntags:\n  declared: [alpha, bravo, delta]\n  undeclared: report\n",
+        &[("a.md", b"#zzzzzz\n")],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let before = host.read_evidence();
+
+    let plan = previewed(
+        host.repair(repairing(&vault, ApplyMode::Preview).with_threshold(Confidence::Suggested)),
+    );
+
+    assert!(plan.operations.is_empty());
+    assert_eq!(
+        host.read_evidence()
+            .since(before)
+            .repair_suggestions
+            .declared_tags,
+        3
+    );
+}
+
+/// A Markdown suggestion scores the decoded anchor and rewrites its written fragment.
+#[test]
+fn a_percent_encoded_markdown_anchor_gets_its_closest_heading_fix_and_resolves() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "repair-percent-encoded-anchor",
+        "version: 1\n",
+        &[
+            ("zz-holder.md", b"[x](zz-target.md#Importnt%20Heading)\n"),
+            ("zz-target.md", b"# Important Heading\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let plan = previewed(
+        host.repair(repairing(&vault, ApplyMode::Preview).with_threshold(Confidence::Suggested)),
+    );
+
+    assert_eq!(plan.operations.len(), 1, "{plan:?}");
+    assert_eq!(
+        plan.operations[0].kind,
+        OperationKind::rewrite_anchor(
+            at("zz-holder.md"),
+            norn_wire::LinkFamily::Markdown,
+            "zz-target.md",
+            "Importnt%20Heading",
+            "important-heading",
+        )
+    );
+    assert_eq!(
+        provenance(&plan).citations[0].findings[0].confidence,
+        Confidence::Suggested
+    );
+    let report = planned(host.apply(ApplyParams::new(
+        ApplyMode::Apply,
+        PlanDocument::resolved(plan),
+    )));
+    assert!(matches!(report, ApplyReport::Applied { .. }), "{report:?}");
+    assert_eq!(
+        written(&vault, "zz-holder.md"),
+        "[x](zz-target.md#important-heading)\n"
+    );
+    assert!(standing(&host, &vault, |request| request).is_empty());
+}
+
+/// Wait until the out-of-band move has been derived and the holder is broken.
+fn moved_on_disk(host: &attach::ServingHost, vault: &attach::Vault, from: &str, to: &str) {
+    let destination = vault.path().join(FOLDER).join(to);
+    std::fs::create_dir_all(destination.parent().expect("a parent")).expect("make destination");
+    std::fs::rename(vault.path().join(FOLDER).join(from), destination).expect("move outside norn");
+    wait_until(
+        "the move and broken link are derived",
+        attach::read_budget(attach::READY_LIMIT),
+        || {
+            let mut store = vault.store();
+            let snapshot = store.begin_request();
+            let held = snapshot
+                .stored_document(&norn_store::DocumentPath::new(at(to).as_str()).expect("path"))
+                .expect("live document");
+            let dead = snapshot
+                .stored_tombstone(&norn_store::DocumentPath::new(at(from).as_str()).expect("path"))
+                .expect("death");
+            let broken = link_findings_of(host, vault, "zz-holder.md");
+            if held.is_some()
+                && dead.is_some()
+                && broken.iter().any(|row| row.kind == FindingKind::Broken)
+            {
+                Observed::Met(())
+            } else {
+                Observed::pending(format!("{held:?} {dead:?} {broken:?}"))
+            }
+        },
+    )
+    .expect("the move settles");
+}
+
+/// **A broken wikilink follows one tombstone to one live holder outside its selection.**
+#[test]
+fn a_broken_wikilink_follows_one_tombstone_to_one_live_holder() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-follow-wiki",
+        "version: 1\n",
+        &[
+            ("old.md", b"# Followed\n"),
+            ("zz-holder.md", b"See [[old#Heading|Title]] and ![[old]].\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    moved_on_disk(&host, &vault, "old.md", "new.md");
+    let findings = link_findings_of(&host, &vault, "zz-holder.md");
+    let broken: Vec<_> = findings
+        .iter()
+        .filter(|row| row.kind == FindingKind::Broken)
+        .collect();
+    assert_eq!(broken.len(), 2);
+    let strict = previewed(
+        host.repair(
+            RepairParams::new(address(&vault), ApplyMode::Preview)
+                .with_predicates([Predicate::path(format!("{FOLDER}zz-holder.md"))])
+                .with_threshold(Confidence::Declared),
+        ),
+    );
+    assert!(strict.operations.is_empty(), "{strict:?}");
+    assert_eq!(provenance(&strict).skipped.len(), 2);
+    for skipped in &provenance(&strict).skipped {
+        assert_eq!(skipped.reason, SkipReason::BelowThreshold);
+        let proposed = skipped.proposed.as_ref().expect("the derived operation");
+        assert_eq!(
+            proposed.kind,
+            OperationKind::rewrite_link(
+                at("zz-holder.md"),
+                norn_wire::LinkFamily::Wikilink,
+                "old",
+                "new"
+            )
+        );
+        assert_eq!(proposed.conditions.len(), 1);
+    }
+    let plan = previewed(
+        host.repair(
+            RepairParams::new(address(&vault), ApplyMode::Preview)
+                .with_predicates([Predicate::path(format!("{FOLDER}zz-holder.md"))]),
+        ),
+    );
+    assert_eq!(plan.operations.len(), 1, "{plan:?}");
+    let operation = &plan.operations[0];
+    assert_eq!(
+        operation.kind,
+        OperationKind::rewrite_link(
+            at("zz-holder.md"),
+            norn_wire::LinkFamily::Wikilink,
+            "old",
+            "new"
+        )
+    );
+    let hash = norn_wire::ContentHash::new(format!(
+        "sha256:{}",
+        norn_fs::ContentHash::of(b"# Followed\n").to_hex()
+    ))
+    .expect("hash");
+    assert_eq!(
+        operation.conditions,
+        vec![norn_wire::AuthorCondition::content_hash(
+            at("new.md"),
+            hash.clone()
+        )]
+    );
+    assert!(
+        plan.conditions
+            .contains(&norn_wire::PlanCondition::content_hash(at("new.md"), hash))
+    );
+    for (address, after) in [
+        ("new", norn_wire::Resolves::one(at("new.md"))),
+        ("old", norn_wire::Resolves::none()),
+    ] {
+        assert!(
+            plan.conditions
+                .contains(&norn_wire::PlanCondition::address_resolution(
+                    norn_wire::LinkKey::new(
+                        at("zz-holder.md"),
+                        norn_wire::LinkFamily::Wikilink,
+                        address
+                    ),
+                    after
+                )),
+            "{plan:?}"
+        );
+    }
+    let citations = &provenance(&plan).citations;
+    assert_eq!(citations.len(), 1);
+    let cited: BTreeSet<_> = citations[0]
+        .findings
+        .iter()
+        .map(|finding| {
+            assert_eq!(finding.confidence, Confidence::Derived);
+            finding.finding
+        })
+        .collect();
+    assert_eq!(cited, broken.iter().map(|row| row.id).collect());
+    let report = planned(host.apply(ApplyParams::new(
+        ApplyMode::Apply,
+        PlanDocument::resolved(plan),
+    )));
+    assert!(matches!(report, ApplyReport::Applied { .. }), "{report:?}");
+    assert_eq!(
+        written(&vault, "zz-holder.md"),
+        "See [[new#Heading|Title]] and ![[new]].\n"
+    );
+}
+
+/// **Wait for a live row or a death at an exact path.**
+fn wait_for_stored_path(vault: &attach::Vault, name: &str, dead: bool) {
+    wait_until(
+        "the disk change is derived",
+        attach::state_budget(attach::READY_LIMIT),
+        || {
+            let mut store = vault.store();
+            let snapshot = store.begin_request();
+            let path = norn_store::DocumentPath::new(at(name).as_str()).expect("path");
+            let present = if dead {
+                snapshot.stored_tombstone(&path).expect("death").is_some()
+            } else {
+                snapshot.stored_document(&path).expect("live row").is_some()
+            };
+            if present {
+                Observed::Met(())
+            } else {
+                Observed::pending(name)
+            }
+        },
+    )
+    .expect("the row settles");
+}
+
+/// **Run a check against a previewed follow while the attachment stays held.**
+fn with_followed_plan(
+    label: &str,
+    check: impl FnOnce(&attach::ServingHost, &attach::Vault, ResolvedPlan),
+) {
+    let (_sandbox, vault, host) = a_vault_under(
+        label,
+        "version: 1\n",
+        &[
+            ("old.md", b"# Followed\n"),
+            ("zz-holder.md", b"See [[old]].\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    moved_on_disk(&host, &vault, "old.md", "new.md");
+    let plan = previewed(host.repair(repairing(&vault, ApplyMode::Preview)));
+    assert_eq!(plan.operations.len(), 1, "{plan:?}");
+    check(&host, &vault, plan);
+}
+
+/// **Recreating the old target refuses the replaced address's recorded resolution.**
+#[test]
+fn recreating_the_old_target_between_preview_and_apply_refuses_through_the_replaced_address() {
+    with_followed_plan("host-repair-follow-recreated", |host, vault, plan| {
+        std::fs::write(vault.path().join(FOLDER).join("old.md"), b"# Recreated\n")
+            .expect("recreate old target");
+        wait_for_stored_path(vault, "old.md", false);
+        let (_, _, checks) = apply_refused(host, ApplyMode::Apply, &plan);
+        let replaced = norn_wire::PlanCondition::address_resolution(
+            norn_wire::LinkKey::new(at("zz-holder.md"), norn_wire::LinkFamily::Wikilink, "old"),
+            norn_wire::Resolves::none(),
+        );
+        assert!(fails(&checks, &replaced), "{checks:?}");
+        assert_eq!(written(vault, "zz-holder.md"), "See [[old]].\n");
+    });
+}
+
+/// **A broken wikilink suggests its best stem, guards both addresses and applies only when suggestions are admitted.**
+#[test]
+fn a_broken_wikilink_suggests_its_most_similar_stem_through_preview_then_apply() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-similarity",
+        "version: 1\n",
+        &[
+            ("abcdefghij.md", b"# Target\n"),
+            ("zz-holder.md", b"See [[abcdefghix]].\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let strict = previewed(host.repair(repairing(&vault, ApplyMode::Preview)));
+    let skipped = &provenance(&strict).skipped[0];
+    assert_eq!(skipped.reason, SkipReason::BelowThreshold);
+    assert_eq!(
+        skipped.note.as_deref(),
+        Some("similarity 0.69 (trigram, cutoff 0.50)")
+    );
+    let operation = skipped.proposed.as_ref().expect("suggested rewrite");
+    assert_eq!(
+        operation.kind,
+        OperationKind::rewrite_link(
+            at("zz-holder.md"),
+            norn_wire::LinkFamily::Wikilink,
+            "abcdefghix",
+            "abcdefghij"
+        )
+    );
+    assert!(operation.conditions.is_empty());
+    let plan = previewed(
+        host.repair(repairing(&vault, ApplyMode::Preview).with_threshold(Confidence::Suggested)),
+    );
+    assert_eq!(plan.operations.len(), 1);
+    let cited = &provenance(&plan).citations[0].findings[0];
+    assert_eq!(cited.confidence, Confidence::Suggested);
+    assert_eq!(cited.notes, vec!["similarity 0.69 (trigram, cutoff 0.50)"]);
+    for (address, after) in [
+        ("abcdefghix", norn_wire::Resolves::none()),
+        ("abcdefghij", norn_wire::Resolves::one(at("abcdefghij.md"))),
+    ] {
+        assert!(
+            plan.conditions
+                .contains(&norn_wire::PlanCondition::address_resolution(
+                    norn_wire::LinkKey::new(
+                        at("zz-holder.md"),
+                        norn_wire::LinkFamily::Wikilink,
+                        address
+                    ),
+                    after
+                ))
+        );
+    }
+    assert!(matches!(
+        planned(host.apply(ApplyParams::new(
+            ApplyMode::Apply,
+            PlanDocument::resolved(plan.clone())
+        ))),
+        ApplyReport::Applied { .. }
+    ));
+    assert_eq!(written(&vault, "zz-holder.md"), "See [[abcdefghij]].\n");
+}
+
+/// **A resolved 5C preview and an apply-mode repair write every expected fix identically.**
+#[test]
+fn a_5c_previews_plan_lands_through_apply() {
+    let (_first_box, first, first_host, first_lease) =
+        a_vault_with_every_5c_fix("repair-5c-direct");
+    let direct =
+        planned(first_host.repair(
+            repairing_beneath(&first, ApplyMode::Apply).with_threshold(Confidence::Suggested),
+        ));
+    assert!(matches!(direct, ApplyReport::Applied { .. }), "{direct:?}");
+    drop(first_lease);
+    drop(first_host);
+    let (_second_box, second, second_host, _second_lease) =
+        a_vault_with_every_5c_fix("repair-5c-resolved");
+    let preview = previewed(second_host.repair(
+        repairing_beneath(&second, ApplyMode::Preview).with_threshold(Confidence::Suggested),
+    ));
+    let sent = planned(second_host.apply(ApplyParams::new(
+        ApplyMode::Apply,
+        PlanDocument::resolved(preview),
+    )));
+    assert!(matches!(sent, ApplyReport::Applied { .. }), "{sent:?}");
+    assert_eq!(
+        std::fs::read(second.path().join(FOLDER).join("zz-holder.md")).expect("resolved holder"),
+        std::fs::read(first.path().join(FOLDER).join("zz-holder.md")).expect("direct holder"),
+    );
+    assert_eq!(
+        std::fs::read(second.path().join(FOLDER).join("zz-holder.md")).expect("repaired holder"),
+        b"---\ntype: task\nstatus: todo\n---\n[[new]] [[abcdefghij]] [[zz-target#Important Heading]] #draft\n",
+    );
+}
+
+/// One holder under one schema needs move-following and all four 5C suggestions.
+fn a_vault_with_every_5c_fix(
+    label: &str,
+) -> (
+    Sandbox,
+    attach::Vault,
+    attach::ServingHost,
+    norn_host::DemandLease<norn_host::ProductionEntryOps>,
+) {
+    let (sandbox, vault, host) = a_vault_under(
+        label,
+        "version: 1\ntags: {declared: [draft], undeclared: report}\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    one_of:\n      status: {values: [todo, done]}\n",
+        &[
+            ("old.md", b"# Unique followed document\n"),
+            ("abcdefghij.md", b"# Similar target\n"),
+            ("zz-target.md", b"# Important Heading\n"),
+            ("zz-holder.md", b"---\ntype: task\nstatus: todx\n---\n[[old]] [[abcdefghix]] [[zz-target#Important Headinh]] #darft\n"),
+        ],
+    );
+    let lease = attach::attach_and_wait(&host, vault.name());
+    moved_on_disk(&host, &vault, "old.md", "new.md");
+    (sandbox, vault, host, lease)
+}

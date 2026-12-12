@@ -699,46 +699,61 @@ mod tests {
 
     /// **A route whose cascade may respell a frontmatter wikilink in a field
     /// a rule reads by value skips as respelling a judged link, naming the
-    /// holder and the field** — whichever way the field is read: a selector
-    /// key, a closed set (through the finding a link under it is), a length
-    /// limit, a forbiddance, the tags, a type other than text or link, or a
-    /// finding standing on it.
+    /// holder and the field** — including declared non-text/non-link types with
+    /// no standing finding and `vault://` links to root documents.
     #[test]
-    fn a_route_respelling_a_frontmatter_link_in_a_field_read_by_value_skips() {
-        let cases: [(&str, &str, &str); 7] = [
+    fn routes_respelling_frontmatter_links_in_judged_fields_skip() {
+        let cases: [(&str, &str, &str, &str); 8] = [
             (
                 "a selector key",
                 "  linked:\n    match: {frontmatter: {up: '[[loose/a]]'}}\n    required:\n      up:\n",
                 "---\nup: \"[[loose/a]]\"\n---\n",
+                "up",
             ),
             (
                 "a closed set, which a link is always outside",
                 "  hubs:\n    match: {frontmatter: {type: hub}}\n    one_of:\n      up: {values: [todo]}\n",
                 "---\ntype: hub\nup: \"[[loose/a]]\"\n---\n",
+                "up",
             ),
             (
                 "a length limit",
                 "  hubs:\n    match: {frontmatter: {type: hub}}\n    max_length:\n      up: 40\n",
                 "---\ntype: hub\nup: \"[[loose/a]]\"\n---\n",
+                "up",
             ),
             (
                 "a forbiddance",
                 "  hubs:\n    match: {frontmatter: {type: hub}}\n    forbidden:\n      up:\n",
                 "---\ntype: hub\nup: \"[[loose/a]]\"\n---\n",
+                "up",
             ),
-            ("the tags", "", "---\ntags:\n  - \"[[loose/a]]\"\n---\n"),
+            (
+                "the tags",
+                "",
+                "---\ntags:\n  - \"[[loose/a]]\"\n---\n",
+                "tags",
+            ),
             (
                 "a declared type",
                 "fields:\n  up: {type: number}\n",
                 "---\nup: \"[[loose/a]]\"\n---\n",
+                "up",
             ),
             (
                 "a standing finding",
                 "fields:\n  up: {type: text, shape: list}\n",
                 "---\nup: \"[[loose/a]]\"\n---\n",
+                "up",
+            ),
+            (
+                "a tags-typed field with no standing finding",
+                "fields:\n  labels: {type: tags}\n",
+                "---\nlabels:\n  - \"[[loose/a]]\"\n---\n",
+                "labels",
             ),
         ];
-        for (read, extra, holder) in cases {
+        for (read, extra, holder, field) in cases {
             let schema = if extra.starts_with("fields") {
                 format!(
                     "version: 1\n{extra}rules:\n  tasks:\n    match: {{frontmatter: {{type: task}}}}\n    allowed_paths: {{paths: ['tasks/**'], route: 'tasks/'}}\n"
@@ -758,51 +773,24 @@ mod tests {
                 (1, SkipReason::RespellsAJudgedLink),
                 "{read}"
             );
-            let field = if read == "the tags" { "tags" } else { "up" };
             assert!(
                 note.contains("`h.md`") && note.contains(&format!("`{field}`")),
                 "{read}: {note}"
             );
         }
-    }
 
-    /// The rule limiting a hub's `up`, which reads it by value.
-    const LIMITED_UP: &str =
-        "  hubs:\n    match: {frontmatter: {type: hub}}\n    max_length:\n      up: 40\n";
-
-    /// **A bare-stem frontmatter backlink in a field read by value does not
-    /// skip the route**: the route keeps the file name, so `[[a]]` names the
-    /// moved document wherever it lands and is not respelled.
-    #[test]
-    fn a_bare_stem_backlink_in_a_field_read_by_value_does_not_skip() {
-        let planned = planned(
+        // A `vault://` wikilink names a root document by path, not stem, so moving it skips.
+        let vault_link = planned(
             &routing(LIMITED_UP),
-            &[TASK, ("h.md", "---\ntype: hub\nup: \"[[a]]\"\n---\n")],
-            &["loose/a.md"],
+            &[
+                ("a.md", "---\ntype: task\n---\n# A\n"),
+                ("h.md", "---\ntype: hub\nup: \"[[vault://a]]\"\n---\n"),
+            ],
+            &["a.md"],
         );
-
-        assert_eq!(moved(&planned), ["loose/a.md"]);
-        assert!(planned.skipped.is_empty(), "{planned:?}");
-    }
-
-    /// **A bare stem the route carries across the ambiguity-ignore set may be
-    /// respelled, so it skips**: `archive/` is kept out of every stem's
-    /// documents, so `[[a]]` would name nothing where the route lands.
-    #[test]
-    fn a_bare_stem_carried_across_the_ambiguity_ignore_set_skips() {
-        let schema = format!(
-            "version: 1\npaths:\n  ambiguity_ignore: ['archive/**']\nrules:\n  tasks:\n    match: {{frontmatter: {{type: task}}}}\n    allowed_paths: {{paths: ['archive/**'], route: 'archive/'}}\n{LIMITED_UP}"
-        );
-
-        let planned = planned(
-            &schema,
-            &[TASK, ("h.md", "---\ntype: hub\nup: \"[[a]]\"\n---\n")],
-            &["loose/a.md"],
-        );
-
-        assert!(planned.operations.is_empty(), "{planned:?}");
+        assert!(vault_link.operations.is_empty(), "{vault_link:?}");
         assert_eq!(
-            planned
+            vault_link
                 .skipped
                 .iter()
                 .map(|skip| skip.reason)
@@ -811,16 +799,24 @@ mod tests {
         );
     }
 
-    /// **Whether a route carries a stem across the ambiguity-ignore set is
-    /// the store's own rule**: a glob naming a folder keeps everything
-    /// beneath it out of a stem's documents, a glob naming a folder one
-    /// level down keeps out what stands deeper, and a document at the root
-    /// is its whole place, so a bare link names it whatever glob matches it.
-    /// Each route here carries `[[a]]`'s document out of what the stem
-    /// counts, so the hub's limited `up` would no longer name it.
+    /// The rule limiting a hub's `up`, which reads it by value.
+    const LIMITED_UP: &str =
+        "  hubs:\n    match: {frontmatter: {type: hub}}\n    max_length:\n      up: 40\n";
+
+    /// **A bare-stem backlink skips only when the route carries the stem across
+    /// the ambiguity-ignore set**, judged by the store's own glob rules.
     #[test]
-    fn a_bare_stem_crossing_the_ambiguity_ignore_set_is_read_by_the_stores_rule() {
-        let cases: [(&str, &str, &str, (&str, &str)); 3] = [
+    fn bare_stem_links_skip_only_when_crossing_the_ambiguity_ignore_set() {
+        let kept = planned(
+            &routing(LIMITED_UP),
+            &[TASK, ("h.md", "---\ntype: hub\nup: \"[[a]]\"\n---\n")],
+            &["loose/a.md"],
+        );
+        assert_eq!(moved(&kept), ["loose/a.md"]);
+        assert!(kept.skipped.is_empty(), "{kept:?}");
+
+        let cases: [(&str, &str, &str, (&str, &str)); 4] = [
+            ("a recursive glob", "archive/**", "archive/", TASK),
             ("a folder's own glob", "archive", "archive/", TASK),
             ("a one-level glob", "archive/*", "archive/old/", TASK),
             (
@@ -854,58 +850,11 @@ mod tests {
         }
     }
 
-    /// **A `vault://` wikilink may be respelled however few segments it
-    /// spells**: `[[vault://a]]` names the root document `a.md` by its path,
-    /// not by its stem, so the route moving it would respell the hub's
-    /// limited `up`.
+    /// **Unplaceable frontmatter links, unjudged fields, and body-only holders
+    /// (outside or inside the batch) never skip a route or pay rule work.**
     #[test]
-    fn a_vault_link_to_a_root_document_may_be_respelled() {
-        let planned = planned(
-            &routing(LIMITED_UP),
-            &[
-                ("a.md", "---\ntype: task\n---\n# A\n"),
-                ("h.md", "---\ntype: hub\nup: \"[[vault://a]]\"\n---\n"),
-            ],
-            &["a.md"],
-        );
-
-        assert!(planned.operations.is_empty(), "{planned:?}");
-        assert_eq!(
-            planned
-                .skipped
-                .iter()
-                .map(|skip| skip.reason)
-                .collect::<Vec<_>>(),
-            [SkipReason::RespellsAJudgedLink]
-        );
-    }
-
-    /// **A field declared a type other than text or link is read by value
-    /// even where no finding stands on it**: a `tags`-typed field holds
-    /// `[[loose/a]]` as a tag name, which the judge accepts, and a
-    /// respelling would write another name.
-    #[test]
-    fn a_field_typed_other_than_text_or_link_is_read_by_value_with_no_finding_on_it() {
-        let schema = "version: 1\nfields:\n  labels: {type: tags}\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['tasks/**'], route: 'tasks/'}\n";
-        let holder = "---\nlabels:\n  - \"[[loose/a]]\"\n---\n";
-
-        let planned = planned(schema, &[TASK, ("h.md", holder)], &["loose/a.md"]);
-
-        assert!(planned.operations.is_empty(), "{planned:?}");
-        let [(_, reason, note)] = skips(&planned)
-            .try_into()
-            .unwrap_or_else(|skips| panic!("one skip: {skips:?}"));
-        assert_eq!(reason, SkipReason::RespellsAJudgedLink);
-        assert!(note.contains("`labels`"), "{note}");
-    }
-
-    /// **A frontmatter link the text layer cannot place is never respelled,
-    /// so it never holds a route back**, wherever it stands: a flow list's
-    /// item has no bytes a rewrite can write over, so the cascade leaves it
-    /// as written and the forecast advises on it, as a Layer 4 move's does.
-    #[test]
-    fn a_frontmatter_link_the_text_layer_cannot_place_never_skips_the_route() {
-        let planned = planned(
+    fn unplaceable_unjudged_and_body_only_backlinks_never_skip_or_pay_rule_work() {
+        let unplaceable = planned(
             &routing(LIMITED_UP),
             &[
                 TASK,
@@ -913,48 +862,28 @@ mod tests {
             ],
             &["loose/a.md"],
         );
+        assert_eq!(moved(&unplaceable), ["loose/a.md"]);
+        assert!(unplaceable.skipped.is_empty(), "{unplaceable:?}");
 
-        assert_eq!(moved(&planned), ["loose/a.md"]);
-        assert!(planned.skipped.is_empty(), "{planned:?}");
-    }
-
-    /// **Two routes landing at one place are each judged on their own
-    /// document's states**: `x/a.md` and `y/a.md` both route to `tasks/a.md`,
-    /// and `x/a.md`'s own path-qualified link in its limited `up` would be
-    /// respelled past the limit by its move, so its route skips, and
-    /// `y/a.md`'s, no longer taken, moves.
-    #[test]
-    fn two_routes_landing_at_one_place_are_each_judged_on_their_own_documents_states() {
-        let schema = routing(
-            "  ups:\n    match: {frontmatter: {type: task}}\n    max_length:\n      up: 9\n",
-        );
-
-        let planned = planned(
-            &schema,
+        let unjudged_and_body = planned(
+            &routing(LIMITED_UP),
             &[
-                ("x/a.md", "---\ntype: task\nup: \"[[x/a]]\"\n---\n"),
-                ("y/a.md", "---\ntype: task\n---\n"),
+                TASK,
+                (
+                    "h.md",
+                    "---\ntype: hub\nup: \"[[a]]\"\nsee: \"[[loose/a]]\"\n---\nUp: [[loose/a]] and [a](loose/a.md)\n",
+                ),
             ],
-            &["x/a.md", "y/a.md"],
+            &["loose/a.md"],
+        );
+        assert_eq!(moved(&unjudged_and_body), ["loose/a.md"]);
+        assert!(
+            unjudged_and_body.skipped.is_empty(),
+            "{unjudged_and_body:?}"
         );
 
-        assert_eq!(moved(&planned), ["y/a.md"]);
-        let [(finding, reason, note)] = skips(&planned)
-            .try_into()
-            .unwrap_or_else(|skips| panic!("one skip: {skips:?}"));
-        assert_eq!((finding, reason), (1, SkipReason::RespellsAJudgedLink));
-        assert!(note.contains("`x/a.md`") && note.contains("`up`"), "{note}");
-    }
-
-    /// **A holder whose links a route may respell only in its body is never
-    /// judged**: the hub's rules close its `up`, but its link to the routed
-    /// document is in its body, so the plan pays no rule work for the hub —
-    /// exactly what it pays with no hub at all.
-    #[test]
-    fn a_body_only_holder_is_never_judged() {
         let schema = routing(LIMITED_UP);
         let alone = tallied(&schema, &[TASK], &["loose/a.md"]);
-
         let held = tallied(
             &schema,
             &[
@@ -966,25 +895,15 @@ mod tests {
             ],
             &["loose/a.md"],
         );
-
         assert_eq!(moved(&held.0), ["loose/a.md"]);
         assert_eq!(held.1, alone.1);
-    }
 
-    /// **A batch holder whose links to a routed document stand in its body
-    /// alone is never judged either**: `h.md` is in the batch, its own route
-    /// read and composed though skipped where it lands, which lacks the
-    /// `owner` a rule there requires, so the store hands back its body link
-    /// to `loose/a.md` as a batch document's; the plan pays the rule work it
-    /// pays where `h.md` links nothing.
-    #[test]
-    fn a_batch_holder_whose_backlinks_stand_in_its_body_alone_is_never_judged() {
-        let schema = routing(
+        let batch_schema = routing(
             "  hubs:\n    match: {frontmatter: {type: hub}}\n    allowed_paths: {paths: ['shelf/**'], route: 'shelf/'}\n  shelved:\n    match: {path: 'shelf/**'}\n    required:\n      owner:\n",
         );
         let routed = ["h.md", "loose/a.md"];
         let tally = |hub: &str| {
-            let (planned, paid) = tallied(&schema, &[TASK, ("h.md", hub)], &routed);
+            let (planned, paid) = tallied(&batch_schema, &[TASK, ("h.md", hub)], &routed);
             assert_eq!(moved(&planned), ["loose/a.md"]);
             assert_eq!(
                 skips(&planned)
@@ -995,85 +914,69 @@ mod tests {
             );
             paid
         };
-
-        let unlinked = tally("---\ntype: hub\n---\n# Hub\n");
-        let linked = tally("---\ntype: hub\n---\n# Hub\nSee [[loose/a]].\n");
-
-        assert_eq!(linked, unlinked);
-    }
-
-    /// **A body-only backlink never skips the route**, however the holder's
-    /// rules read its fields, and **a frontmatter backlink in a field no
-    /// rule reads by value does not either**.
-    #[test]
-    fn a_body_backlink_or_one_in_a_field_no_rule_reads_by_value_never_skips() {
-        let planned = planned(
-            &routing(LIMITED_UP),
-            &[
-                TASK,
-                (
-                    "h.md",
-                    "---\ntype: hub\nup: \"[[a]]\"\nsee: \"[[loose/a]]\"\n---\nUp: [[loose/a]] and [a](loose/a.md)\n",
-                ),
-            ],
-            &["loose/a.md"],
+        assert_eq!(
+            tally("---\ntype: hub\n---\n# Hub\nSee [[loose/a]].\n"),
+            tally("---\ntype: hub\n---\n# Hub\n")
         );
-
-        assert_eq!(moved(&planned), ["loose/a.md"]);
-        assert!(planned.skipped.is_empty(), "{planned:?}");
     }
 
-    /// **A holder its own route moves is judged at every state it may end
-    /// in**: `h.md` holds `up: [[loose/a]]`, which no rule reads where it
-    /// stands, but its route takes it into `shelf/`, where a rule limits
-    /// `up`, so the route moving `loose/a.md` skips whether or not `h.md`'s
-    /// own route is made; `h.md`'s does not, since nothing respells a link
-    /// to it.
+    /// **Batch holders and colliding routes are judged across every candidate
+    /// state each document may end in.**
     #[test]
-    fn a_holder_its_own_route_moves_is_judged_by_every_state_it_may_end_in() {
-        let schema = routing(
+    fn batch_holders_and_colliding_routes_are_judged_across_candidate_states() {
+        // Two routes landing at one place are each judged on their own document's states.
+        let colliding_schema = routing(
+            "  ups:\n    match: {frontmatter: {type: task}}\n    max_length:\n      up: 9\n",
+        );
+        let colliding = planned(
+            &colliding_schema,
+            &[
+                ("x/a.md", "---\ntype: task\nup: \"[[x/a]]\"\n---\n"),
+                ("y/a.md", "---\ntype: task\n---\n"),
+            ],
+            &["x/a.md", "y/a.md"],
+        );
+        assert_eq!(moved(&colliding), ["y/a.md"]);
+        let [(finding, reason, note)] = skips(&colliding)
+            .try_into()
+            .unwrap_or_else(|skips| panic!("one skip: {skips:?}"));
+        assert_eq!((finding, reason), (1, SkipReason::RespellsAJudgedLink));
+        assert!(note.contains("`x/a.md`") && note.contains("`up`"), "{note}");
+
+        // A holder moved by its own route is judged at its destination state too.
+        let moved_holder_schema = routing(
             "  hubs:\n    match: {frontmatter: {type: hub}}\n    allowed_paths: {paths: ['shelf/**'], route: 'shelf/'}\n  shelved:\n    match: {path: 'shelf/**'}\n    max_length:\n      up: 40\n",
         );
-
-        let planned = planned(
-            &schema,
+        let moved_holder = planned(
+            &moved_holder_schema,
             &[
                 TASK,
                 ("h/h.md", "---\ntype: hub\nup: \"[[loose/a]]\"\n---\n"),
             ],
             &["loose/a.md", "h/h.md"],
         );
-
-        assert_eq!(moved(&planned), ["h/h.md"]);
-        let [(finding, reason, note)] = skips(&planned)
+        assert_eq!(moved(&moved_holder), ["h/h.md"]);
+        let [(finding, reason, note)] = skips(&moved_holder)
             .try_into()
             .unwrap_or_else(|skips| panic!("one skip: {skips:?}"));
         assert_eq!((finding, reason), (2, SkipReason::RespellsAJudgedLink));
         assert!(note.contains("`h/h.md`") && note.contains("`up`"), "{note}");
-    }
 
-    /// **A routed document's own frontmatter link to another routed document
-    /// is a holder's link too**: `b.md`'s limited `up` names `a.md`, and both
-    /// are routed, so `a.md`'s route skips and `b.md`'s moves.
-    #[test]
-    fn a_routed_documents_own_frontmatter_link_to_another_routed_document_is_judged() {
-        let schema = routing(
+        // A routed document's own frontmatter link to another routed document is judged.
+        let peer_schema = routing(
             "  ups:\n    match: {frontmatter: {type: task}}\n    max_length:\n      up: 40\n",
         );
-
-        let planned = planned(
-            &schema,
+        let peer = planned(
+            &peer_schema,
             &[
                 ("loose/a.md", "---\ntype: task\nup: \"[[loose/a]]\"\n---\n"),
                 ("loose/b.md", "---\ntype: task\nup: \"[[loose/a]]\"\n---\n"),
             ],
             &["loose/a.md", "loose/b.md"],
         );
-
-        assert_eq!(moved(&planned), ["loose/b.md"]);
+        assert_eq!(moved(&peer), ["loose/b.md"]);
         assert_eq!(
-            planned
-                .skipped
+            peer.skipped
                 .iter()
                 .map(|skip| (skip.finding, skip.reason))
                 .collect::<Vec<_>>(),

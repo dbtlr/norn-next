@@ -51,10 +51,7 @@
 //! rather than as counters.
 //!
 //! The tree sits in a testkit sandbox, which is a unix-only harness.
-#![cfg(unix)]
-#![allow(clippy::disallowed_methods)] // Acceptance fixture: arranging and judging a vault tree.
-
-mod attach;
+use crate::attach;
 
 use std::path::Path;
 use std::time::Duration;

@@ -1,14 +1,11 @@
-#![cfg(any(target_os = "linux", target_os = "macos"))]
-#![allow(clippy::disallowed_methods)] // probe inspects process FDs; fixtures impersonate editors.
-
 // Compiled for one item: the budget every wait on a published label obeys. How
 // long one such look may take is a fact about this crate's host and not about
 // this suite, so it is composed where the other suites read it from.
-mod attach;
+use crate::attach;
 // The descriptor budget this file is judged against sits with the crate's other
 // authored bands, because the file that holds them is the trend's whole memory
 // and a reviewer reads it as one diff.
-mod baselines;
+use crate::baselines;
 
 use std::fs;
 use std::path::PathBuf;
@@ -54,7 +51,7 @@ fn attached_entry_has_a_bounded_vault_size_independent_fd_cost() {
     let output = Command::new(std::env::current_exe().expect("test executable"))
         .args([
             "--exact",
-            "attached_entry_has_a_bounded_vault_size_independent_fd_cost",
+            "fd_budget::attached_entry_has_a_bounded_vault_size_independent_fd_cost",
             "--nocapture",
         ])
         .env(PROBE_ENV, "1")
@@ -212,7 +209,7 @@ fn an_apply_minting_a_reader_stays_in_budget_and_accumulates_no_descriptor() {
     let output = Command::new(std::env::current_exe().expect("test executable"))
         .args([
             "--exact",
-            "an_apply_minting_a_reader_stays_in_budget_and_accumulates_no_descriptor",
+            "fd_budget::an_apply_minting_a_reader_stays_in_budget_and_accumulates_no_descriptor",
             "--nocapture",
         ])
         .env(APPLY_PROBE_ENV, "1")

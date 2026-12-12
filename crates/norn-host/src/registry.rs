@@ -877,87 +877,47 @@ mod tests {
             .map(|registration| registration.name.to_string())
     }
 
-    /// A directory under one registered root resolves to that registration
-    /// and to no other.
+    /// Containment resolves to the most specific registered root (including
+    /// exact root matches), uses whole path components so shared prefixes do
+    /// not match, and returns `None` outside all roots.
     #[test]
-    fn a_directory_resolves_to_the_registration_whose_root_contains_it() {
-        let tree = Tree::new("contained");
+    fn containing_resolves_nested_exact_prefix_and_uncontained_directories() {
+        let tree = Tree::new("containment");
         let registrations = [
             served("notes", &tree.dir("notes")),
             served("work", &tree.dir("work")),
-        ];
-        assert_eq!(
-            resolved(&registrations, &tree.dir("notes/journal/2026")),
-            Some("notes".to_owned())
-        );
-    }
-
-    /// Where registered roots nest, the most specific root containing the
-    /// directory answers, and the outer one still answers for the rest of
-    /// its tree.
-    #[test]
-    fn nested_roots_resolve_to_the_most_specific_one() {
-        let tree = Tree::new("nested");
-        let registrations = [
             served("outer", &tree.dir("vault")),
             served("inner", &tree.dir("vault/inner")),
+            served("a", &tree.dir("v/a")),
         ];
-        assert_eq!(
-            resolved(&registrations, &tree.dir("vault/inner/deep")),
-            Some("inner".to_owned())
-        );
-        assert_eq!(
-            resolved(&registrations, &tree.dir("vault/beside")),
-            Some("outer".to_owned())
-        );
-    }
-
-    /// A root contains itself: the directory a registration is rooted at
-    /// resolves to that registration rather than to one around it.
-    #[test]
-    fn a_directory_that_is_a_root_resolves_to_its_registration() {
-        let tree = Tree::new("itself");
-        let registrations = [
-            served("outer", &tree.dir("vault")),
-            served("inner", &tree.dir("vault/inner")),
+        let cases = [
+            ("contained", tree.dir("notes/journal/2026"), Some("notes")),
+            ("nested inner", tree.dir("vault/inner/deep"), Some("inner")),
+            ("nested outer", tree.dir("vault/beside"), Some("outer")),
+            ("exact root", tree.path("vault/inner"), Some("inner")),
+            ("prefix sibling", tree.dir("v/ab"), None),
+            ("prefix sibling deep", tree.dir("v/ab/deeper"), None),
+            ("uncontained", tree.dir("elsewhere"), None),
         ];
-        assert_eq!(
-            resolved(&registrations, &tree.path("vault/inner")),
-            Some("inner".to_owned())
-        );
+        for (label, dir, expected) in cases {
+            assert_eq!(
+                resolved(&registrations, &dir),
+                expected.map(str::to_owned),
+                "{label}"
+            );
+        }
     }
 
-    /// Containment is by whole components: a sibling whose name begins with
-    /// a root's name is not under that root.
+    /// Two registrations over one root refuse naming both, unless a single
+    /// more specific registration shadows the alias pair.
     #[test]
-    fn a_root_does_not_contain_a_sibling_that_shares_its_prefix() {
-        let tree = Tree::new("prefix");
-        let registrations = [served("a", &tree.dir("v/a"))];
-        assert_eq!(resolved(&registrations, &tree.dir("v/ab")), None);
-        assert_eq!(resolved(&registrations, &tree.dir("v/ab/deeper")), None);
-    }
-
-    /// A directory under no registered root resolves to none, which is an
-    /// answer rather than a refusal.
-    #[test]
-    fn a_directory_no_root_contains_resolves_to_none() {
-        let tree = Tree::new("uncontained");
-        let registrations = [served("notes", &tree.dir("notes"))];
-        assert_eq!(resolved(&registrations, &tree.dir("elsewhere")), None);
-    }
-
-    /// Two registrations whose roots are one directory name no one vault for
-    /// a directory under it, so the resolution is refused naming both.
-    #[test]
-    fn two_registrations_over_one_root_refuse_naming_both() {
+    fn containing_refuses_ambiguous_alias_roots_unless_shadowed_by_more_specific_root() {
         let tree = Tree::new("ambiguous");
         let shared = tree.dir("shared");
-        let registrations = [
-            served("beta", &tree.link("alias", &shared)),
-            served("alpha", &shared),
-        ];
+        let alias = tree.link("alias", &shared);
+        let pair = [served("beta", &alias), served("alpha", &shared)];
         assert_eq!(
-            containing(&by_name(&registrations), &tree.dir("shared/sub")),
+            containing(&by_name(&pair), &tree.dir("shared/sub")),
             Err(ResolveRefusal::AmbiguousRoot(
                 AliasConflict::new([
                     VaultName::new("alpha").unwrap(),
@@ -966,97 +926,63 @@ mod tests {
                 .unwrap()
             ))
         );
-    }
 
-    /// An alias pair is ambiguous only where it is the most specific root:
-    /// a directory under a single registration nested inside the pair
-    /// resolves to that registration.
-    #[test]
-    fn an_alias_pair_around_a_more_specific_root_does_not_refuse() {
-        let tree = Tree::new("ambiguous-outer");
-        let shared = tree.dir("shared");
-        let registrations = [
+        let with_inner = [
             served("alpha", &shared),
-            served("beta", &tree.link("alias", &shared)),
+            served("beta", &alias),
             served("inner", &tree.dir("shared/inner")),
         ];
         assert_eq!(
-            resolved(&registrations, &tree.dir("shared/inner/deep")),
+            resolved(&with_inner, &tree.dir("shared/inner/deep")),
             Some("inner".to_owned())
         );
     }
 
-    /// A directory reached through a link resolves to the registration of
-    /// the directory the link reaches.
+    /// Containment follows symlinks on both the queried directory and
+    /// registered roots, and `..` after a symlink leaves the link's target.
     #[test]
-    fn a_directory_reached_through_a_link_resolves_to_its_targets_registration() {
-        let tree = Tree::new("linked-directory");
-        let root = tree.dir("vault");
-        tree.dir("vault/sub");
-        let registrations = [served("notes", &root)];
-        let link = tree.link("shortcut", &root);
+    fn containing_follows_symlinks_on_directories_roots_and_parent_steps() {
+        let tree = Tree::new("links");
+        let root = tree.dir("elsewhere/vault");
+        tree.dir("elsewhere/vault/sub");
+        let shortcut = tree.link("shortcut", &root);
+        let target = tree.dir("target");
+        let root_link = tree.link("root-link", &target);
+        let registrations = [served("notes", &root), served("linked", &root_link)];
+
         assert_eq!(
-            resolved(&registrations, &link.join("sub")),
+            resolved(&registrations, &shortcut.join("sub")),
             Some("notes".to_owned())
         );
-    }
-
-    /// A `..` after a link steps out of the directory the link reaches, so a
-    /// directory spelled through a root's link and back out of it is not
-    /// under that root.
-    #[test]
-    fn a_parent_step_after_a_link_leaves_the_links_target() {
-        let tree = Tree::new("linked-parent");
-        let root = tree.dir("elsewhere/vault");
-        let registrations = [served("notes", &root)];
-        let link = tree.link("shortcut", &root);
-        assert_eq!(resolved(&registrations, &link.join("..")), None);
-    }
-
-    /// A root spelled through a link contains the directory the link reaches,
-    /// so a directory asked about by its own spelling resolves to it.
-    #[test]
-    fn a_root_spelled_through_a_link_contains_the_directory_it_reaches() {
-        let tree = Tree::new("linked-root");
-        let target = tree.dir("target");
-        let registrations = [served("notes", &tree.link("root-link", &target))];
+        assert_eq!(resolved(&registrations, &shortcut.join("..")), None);
         assert_eq!(
             resolved(&registrations, &tree.dir("target/sub")),
-            Some("notes".to_owned())
+            Some("linked".to_owned())
         );
     }
 
-    /// A directory that does not exist is judged on its spelling beneath what
-    /// the filesystem resolves, links included, rather than refused.
+    /// Absent directories are judged on their spelling beneath resolved
+    /// ancestors (including symlinks and `..` stepping back into a symlink).
     #[test]
-    fn a_directory_that_does_not_exist_is_judged_on_its_spelling() {
+    fn containing_judges_absent_directories_and_links_after_parent_steps() {
         let tree = Tree::new("absent");
-        let root = tree.dir("vault");
-        let registrations = [served("notes", &root)];
-        let link = tree.link("shortcut", &root);
-        assert_eq!(
-            resolved(&registrations, &tree.path("vault/not/yet")),
-            Some("notes".to_owned())
-        );
-        assert_eq!(
-            resolved(&registrations, &link.join("not-yet")),
-            Some("notes".to_owned())
-        );
-        assert_eq!(resolved(&registrations, &tree.path("nowhere/yet")), None);
-    }
-
-    /// A `..` past what exists steps back into a root, and a link named
-    /// after it is judged as the directory it reaches: into another root, or
-    /// out of every root.
-    #[test]
-    fn a_link_after_a_parent_step_past_what_exists_is_judged_as_its_target() {
-        let tree = Tree::new("absent-parent-link");
         let root = tree.dir("v/root");
         let other = tree.dir("other");
         tree.dir("other/r2/x");
+        let shortcut = tree.link("shortcut", &root);
         tree.link("v/root/sub", &tree.path("other/r2"));
         tree.link("v/root/out", &tree.dir("elsewhere"));
         let registrations = [served("root", &root), served("other", &other)];
+
+        assert_eq!(
+            resolved(&registrations, &tree.path("v/root/not/yet")),
+            Some("root".to_owned())
+        );
+        assert_eq!(
+            resolved(&registrations, &shortcut.join("not-yet")),
+            Some("root".to_owned())
+        );
+        assert_eq!(resolved(&registrations, &tree.path("nowhere/yet")), None);
         assert_eq!(
             resolved(&registrations, &root.join("notyet/../sub/x")),
             Some("other".to_owned())
@@ -1064,42 +990,38 @@ mod tests {
         assert_eq!(resolved(&registrations, &root.join("notyet/../out")), None);
     }
 
-    /// An ancestor the filesystem refuses to stat — a name beneath a file, a
-    /// link that loops — is no root, and the walk goes on to the root above
-    /// it.
+    /// Ancestors or registered roots the filesystem refuses to stat (names
+    /// beneath a regular file, symlink loops) are passed over while healthy
+    /// roots still answer.
     #[test]
-    fn an_ancestor_the_filesystem_refuses_is_passed_over() {
-        let tree = Tree::new("refused-ancestor");
-        let root = tree.dir("v");
-        std::fs::write(tree.path("v/file.md"), b"").unwrap();
-        tree.link("v/loop", &tree.path("v/loop"));
-        let registrations = [served("notes", &root)];
-        assert!(path_identity(&tree.path("v/file.md/sub")).is_err());
-        assert!(path_identity(&tree.path("v/loop")).is_err());
-        assert_eq!(
-            resolved(&registrations, &tree.path("v/file.md/sub")),
-            Some("notes".to_owned())
-        );
-        assert_eq!(
-            resolved(&registrations, &tree.path("v/loop/sub")),
-            Some("notes".to_owned())
-        );
-    }
-
-    /// A registered root the filesystem refuses to stat contains nothing, and
-    /// the other roots still answer.
-    #[test]
-    fn a_root_the_filesystem_refuses_contains_nothing_and_the_rest_answer() {
-        let tree = Tree::new("refused-root");
+    fn containing_skips_unstatable_ancestors_and_roots() {
+        let tree = Tree::new("refused");
         let root = tree.dir("vault");
-        let looping = tree.link("loop", &tree.path("loop"));
-        assert!(path_identity(&looping).is_err());
-        let registrations = [served("broken", &looping), served("notes", &root)];
+        std::fs::write(tree.path("vault/file.md"), b"").unwrap();
+        tree.link("vault/loop", &tree.path("vault/loop"));
+        let broken_root = tree.link("broken-loop", &tree.path("broken-loop"));
+
+        assert!(path_identity(&tree.path("vault/file.md/sub")).is_err());
+        assert!(path_identity(&tree.path("vault/loop")).is_err());
+        assert!(path_identity(&broken_root).is_err());
+
+        let registrations = [served("broken", &broken_root), served("notes", &root)];
+        assert_eq!(
+            resolved(&registrations, &tree.path("vault/file.md/sub")),
+            Some("notes".to_owned())
+        );
+        assert_eq!(
+            resolved(&registrations, &tree.path("vault/loop/sub")),
+            Some("notes".to_owned())
+        );
         assert_eq!(
             resolved(&registrations, &tree.dir("vault/sub")),
             Some("notes".to_owned())
         );
-        assert_eq!(resolved(&registrations, &tree.path("loop/sub")), None);
+        assert_eq!(
+            resolved(&registrations, &tree.path("broken-loop/sub")),
+            None
+        );
     }
 
     /// The registry's sanity over `registrations`, as a doctor reads it.
@@ -1111,25 +1033,30 @@ mod tests {
         VaultName::new(name).unwrap()
     }
 
-    /// **Registrations each over a root of their own, every root there and
-    /// readable, are a sound registry**, and a registry of none is sound too.
+    /// **Distinct readable roots (and empty registries) are sound; absent
+    /// roots are reported missing without affecting healthy neighbors.**
     #[test]
-    fn roots_of_their_own_that_are_there_and_readable_are_sound() {
-        let tree = Tree::new("sanity-sound");
-        let registrations = [
-            served("notes", &tree.dir("notes")),
-            served("work", &tree.dir("work")),
-        ];
-        assert_eq!(sanity_over(&registrations), RegistrySanity::sound());
+    fn sanity_accepts_distinct_readable_roots_and_reports_missing_roots() {
+        let tree = Tree::new("sanity-sound-missing");
+        let notes = tree.dir("notes");
+        let work = tree.dir("work");
+        assert_eq!(
+            sanity_over(&[served("notes", &notes), served("work", &work)]),
+            RegistrySanity::sound()
+        );
         assert_eq!(sanity_over(&[]), RegistrySanity::sound());
+        assert_eq!(
+            sanity_over(&[served("gone", &tree.path("gone")), served("notes", &notes)]),
+            RegistrySanity::problems([RegistryProblem::root_missing(name("gone"))]).unwrap()
+        );
     }
 
-    /// **Registrations reaching one root are one problem naming them all**,
-    /// however each spells the root.
+    /// **Registrations sharing a root via symlink report one duplicate-root
+    /// problem, and non-directory or looping roots report `RootUnreadable`.**
     #[cfg(unix)]
     #[test]
-    fn registrations_reaching_one_root_are_a_duplicate_naming_them_all() {
-        let tree = Tree::new("sanity-duplicate");
+    fn sanity_reports_duplicate_and_unreadable_roots() {
+        let tree = Tree::new("sanity-dup-unreadable");
         let shared = tree.dir("shared");
         let registrations = [
             served("alpha", &shared),
@@ -1143,36 +1070,13 @@ mod tests {
             )])
             .unwrap()
         );
-    }
 
-    /// **A root that is not there is missing**, and the registrations beside
-    /// it are judged on their own roots.
-    #[test]
-    fn a_root_that_is_not_there_is_missing() {
-        let tree = Tree::new("sanity-missing");
-        let registrations = [
-            served("gone", &tree.path("gone")),
-            served("notes", &tree.dir("notes")),
-        ];
-        assert_eq!(
-            sanity_over(&registrations),
-            RegistrySanity::problems([RegistryProblem::root_missing(name("gone"))]).unwrap()
-        );
-    }
-
-    /// **A root the filesystem refuses to answer for, and a root that is
-    /// there and is no directory a vault is read from, are unreadable**, each
-    /// carrying what refused.
-    #[cfg(unix)]
-    #[test]
-    fn a_root_that_refuses_or_is_no_directory_is_unreadable() {
-        let tree = Tree::new("sanity-unreadable");
         let looping = tree.link("loop", &tree.path("loop"));
         let file = tree.path("file");
         std::fs::write(&file, b"").unwrap();
-        let registrations = [served("file", &file), served("looping", &looping)];
-
-        let RegistrySanity::Problems { problems, .. } = sanity_over(&registrations) else {
+        let RegistrySanity::Problems { problems, .. } =
+            sanity_over(&[served("file", &file), served("looping", &looping)])
+        else {
             panic!("a registry over a file and a loop is sound");
         };
         let unreadable: Vec<&VaultName> = problems
@@ -1190,28 +1094,32 @@ mod tests {
         served(name, root).with_schema_source(SchemaSource::new(source).unwrap())
     }
 
-    /// **Registrations using one schema file are one problem naming them
-    /// all**, whether the file is a default in one vault and a source for
-    /// another, or reached through a link.
+    /// **Registrations reaching one schema file via symlink or hard link are
+    /// reported as a shared schema naming them all.**
     #[cfg(unix)]
     #[test]
-    fn registrations_using_one_schema_file_are_a_shared_schema_naming_them_all() {
+    fn sanity_detects_shared_schemas_across_symlinks_and_hard_links() {
         let tree = Tree::new("sanity-shared-schema");
         let (alpha, beta) = (tree.dir("alpha"), tree.dir("beta"));
         std::fs::create_dir_all(alpha.join(".norn")).unwrap();
         let schema = alpha.join(".norn/schema.yaml");
         std::fs::write(&schema, b"").unwrap();
-        let registrations = [
+        let sym_regs = [
             served("alpha", &alpha),
             sourced("beta", &beta, &tree.link("beta-schema.yaml", &schema)),
             served("gamma", &tree.dir("gamma")),
         ];
+        let expected = RegistrySanity::problems([RegistryProblem::shared_schema(
+            NameSet::new([name("alpha"), name("beta")]).unwrap(),
+        )])
+        .unwrap();
+        assert_eq!(sanity_over(&sym_regs), expected);
+
+        let hard = tree.path("hard.yaml");
+        std::fs::hard_link(&schema, &hard).unwrap();
         assert_eq!(
-            sanity_over(&registrations),
-            RegistrySanity::problems([RegistryProblem::shared_schema(
-                NameSet::new([name("alpha"), name("beta")]).unwrap()
-            )])
-            .unwrap()
+            sanity_over(&[served("alpha", &alpha), sourced("beta", &beta, &hard)]),
+            expected
         );
     }
 
@@ -1297,34 +1205,12 @@ mod tests {
         );
     }
 
-    /// **A hard link is the one spelling no path resolution unifies**, so only
-    /// the file's identity names it one file with its original.
+    /// **Absent schema sources reached through a linked ancestor or a dangling
+    /// link to another vault's default location are detected as shared.**
     #[cfg(unix)]
     #[test]
-    fn a_hard_link_to_a_schema_file_is_the_same_schema_file() {
-        let tree = Tree::new("sanity-hard-link-schema");
-        let (alpha, beta) = (tree.dir("alpha"), tree.dir("beta"));
-        std::fs::create_dir_all(alpha.join(".norn")).unwrap();
-        let schema = alpha.join(".norn/schema.yaml");
-        std::fs::write(&schema, b"").unwrap();
-        let hard = tree.path("hard.yaml");
-        std::fs::hard_link(&schema, &hard).unwrap();
-        let registrations = [served("alpha", &alpha), sourced("beta", &beta, &hard)];
-        assert_eq!(
-            sanity_over(&registrations),
-            RegistrySanity::problems([RegistryProblem::shared_schema(
-                NameSet::new([name("alpha"), name("beta")]).unwrap()
-            )])
-            .unwrap()
-        );
-    }
-
-    /// **An absent file named through a link to an existing ancestor is the
-    /// file its resolved spelling names.**
-    #[cfg(unix)]
-    #[test]
-    fn an_absent_schema_file_reached_through_a_linked_ancestor_is_shared() {
-        let tree = Tree::new("sanity-absent-linked-ancestor");
+    fn absent_and_dangling_linked_schema_sources_are_detected_as_shared() {
+        let tree = Tree::new("sanity-absent-dangling-schema");
         let (alpha, beta) = (tree.dir("alpha"), tree.dir("beta"));
         let through = tree.link("alink", &alpha).join(".norn/schema.yaml");
         assert!(
@@ -1334,18 +1220,9 @@ mod tests {
             )
             .is_err()
         );
-    }
 
-    /// **A source spelled through a link that dangles now is refused once its
-    /// target is where another registration's schema will be**, so an init
-    /// that creates the file afterwards cannot make two vaults share it.
-    #[cfg(unix)]
-    #[test]
-    fn a_source_through_a_dangling_link_is_the_file_the_link_will_reach() {
-        let tree = Tree::new("sanity-dangling-link-schema");
-        let (alpha, beta) = (tree.dir("alpha"), tree.dir("beta"));
-        let link = tree.link("link", &alpha.join(".norn"));
-        let candidate = sourced("beta", &beta, &link.join("schema.yaml"));
+        let dangling_dir = tree.link("dangling-dir", &alpha.join(".norn"));
+        let candidate = sourced("beta", &beta, &dangling_dir.join("schema.yaml"));
         assert!(unshared_schema(&[served("alpha", &alpha)], &candidate).is_err());
 
         std::fs::create_dir_all(alpha.join(".norn")).unwrap();
@@ -1404,29 +1281,23 @@ mod tests {
         );
     }
 
-    /// A root only one registration reaches is recorded as no conflict at all,
-    /// which is the same floor read off the registry rather than off a caller.
+    /// Recheck records no conflict for a lone root, reports the whole conflict
+    /// for every alias of a duplicated root, permits missing roots with no
+    /// identity, and resolves only the requested entry's identity among many.
     #[test]
-    fn a_root_one_registration_reaches_records_no_conflict() {
-        let entries = [entry("alpha", "/tmp")];
+    fn recheck_classifies_single_alias_missing_and_distinct_roots() {
         assert!(
-            recheck_over(&entries, &VaultName::new("alpha").unwrap())
+            recheck_over(&[entry("alpha", "/tmp")], &name("alpha"))
                 .unwrap()
                 .conflict
                 .is_none()
         );
-    }
 
-    #[test]
-    fn every_alias_is_refused_and_names_the_whole_conflict() {
-        let entries = [entry("alpha", "/tmp"), entry("beta", "/tmp/.")];
-        let expected = vec![
-            VaultName::new("alpha").unwrap(),
-            VaultName::new("beta").unwrap(),
-        ];
+        let aliases = [entry("alpha", "/tmp"), entry("beta", "/tmp/.")];
+        let expected = vec![name("alpha"), name("beta")];
         for requested in &expected {
             assert_eq!(
-                recheck_over(&entries, requested)
+                recheck_over(&aliases, requested)
                     .unwrap()
                     .conflict
                     .unwrap()
@@ -1435,54 +1306,47 @@ mod tests {
                 expected
             );
         }
-    }
 
-    #[test]
-    fn a_missing_root_stays_registrable() {
-        let entries = [entry("later", "/tmp/norn-host-root-that-does-not-exist")];
-        let reading = recheck_over(&entries, &VaultName::new("later").unwrap()).unwrap();
-        assert!(reading.conflict.is_none());
-        assert!(reading.identity.is_none());
-    }
+        let missing = recheck_over(
+            &[entry("later", "/tmp/norn-host-root-that-does-not-exist")],
+            &name("later"),
+        )
+        .unwrap();
+        assert!(missing.conflict.is_none());
+        assert!(missing.identity.is_none());
 
-    /// A recheck classifies every served root, and the identity it answers
-    /// with is the requested name's own. The other roots are read for the
-    /// conflict alone: a reading that carried one of them would file the
-    /// acquisition claim under a root the caller never asked about.
-    #[test]
-    fn a_recheck_resolves_the_requested_root_among_several() {
         let scratch = Scratch::new("norn-host-registry-requested-identity");
-        let base = scratch.root();
-        let alpha_root = base.join("alpha");
-        let beta_root = base.join("beta");
+        let alpha_root = scratch.root().join("alpha");
+        let beta_root = scratch.root().join("beta");
         std::fs::create_dir_all(&alpha_root).unwrap();
         std::fs::create_dir_all(&beta_root).unwrap();
-        let alpha = VaultName::new("alpha").unwrap();
-        let beta = VaultName::new("beta").unwrap();
+        let alpha = name("alpha");
+        let beta = name("beta");
         let entries = [
             Entry::new(alpha.clone(), VaultRoot::new(&alpha_root).unwrap()),
             Entry::new(beta.clone(), VaultRoot::new(&beta_root).unwrap()),
         ];
-
         let alpha_identity = path_identity(&alpha_root).unwrap();
         let beta_identity = path_identity(&beta_root).unwrap();
         assert!(
             alpha_identity.is_some() && alpha_identity != beta_identity,
             "the two roots are one root, so nothing here can tell them apart"
         );
-
-        for (requested, expected) in [(&alpha, alpha_identity), (&beta, beta_identity)] {
+        for (requested, expected_id) in [(&alpha, alpha_identity), (&beta, beta_identity)] {
             assert_eq!(
                 recheck_over(&entries, requested).unwrap().identity,
-                expected,
+                expected_id,
                 "the recheck over {requested:?} resolved another registered root"
             );
         }
     }
 
+    /// Recheck isolates an unreadable root's refusal so healthy entries still
+    /// resolve and global alias conflicts (via `.` or symlink) still classify.
     #[cfg(unix)]
     #[test]
-    fn recheck_of_a_healthy_entry_ignores_an_unrelated_identity_refusal() {
+    fn recheck_isolates_unrelated_identity_refusals_while_preserving_healthy_and_alias_classifications()
+     {
         use std::os::unix::fs::symlink;
 
         let scratch = Scratch::new("norn-host-registry-refusal-isolation");
@@ -1490,100 +1354,54 @@ mod tests {
         let healthy = base.join("healthy");
         let refused = base.join("refused");
         std::fs::create_dir_all(&healthy).unwrap();
-        std::fs::create_dir_all(&refused).unwrap();
-        let entries = [
-            Entry::new(
-                VaultName::new("healthy").unwrap(),
-                VaultRoot::new(&healthy).unwrap(),
-            ),
-            Entry::new(
-                VaultName::new("refused").unwrap(),
-                VaultRoot::new(&refused).unwrap(),
-            ),
+        symlink("refused", &refused).unwrap();
+
+        let healthy_entries = [
+            Entry::new(name("healthy"), VaultRoot::new(&healthy).unwrap()),
+            Entry::new(name("refused"), VaultRoot::new(&refused).unwrap()),
         ];
-        std::fs::remove_dir(&refused).unwrap();
-        symlink("refused", &refused).unwrap();
-
-        let healthy_reading = recheck_over(&entries, &VaultName::new("healthy").unwrap())
-            .expect("the healthy root reads");
+        let healthy_reading =
+            recheck_over(&healthy_entries, &name("healthy")).expect("the healthy root reads");
         assert!(healthy_reading.conflict.is_none());
-        assert!(
-            healthy_reading.identity.is_some(),
-            "a recheck that passed resolved the root it classified"
-        );
-        assert!(recheck_over(&entries, &VaultName::new("refused").unwrap()).is_err());
-    }
+        assert!(healthy_reading.identity.is_some());
+        assert!(recheck_over(&healthy_entries, &name("refused")).is_err());
 
-    #[cfg(unix)]
-    #[test]
-    fn a_recheck_keeps_healthy_entries_serviceable_when_another_identity_refuses() {
-        use std::os::unix::fs::symlink;
-
-        let scratch = Scratch::new("norn-host-registry-startup-refusal");
-        let base = scratch.root();
-        let healthy = base.join("healthy");
-        let healthy_alias = healthy.join(".");
-        let refused = base.join("refused");
-        std::fs::create_dir_all(&healthy).unwrap();
-        std::fs::create_dir_all(base).unwrap();
-        symlink("refused", &refused).unwrap();
-        let healthy_name = VaultName::new("healthy").unwrap();
-        let alias_name = VaultName::new("healthy-alias").unwrap();
-        let refused_name = VaultName::new("refused").unwrap();
-
-        let entries = [
-            Entry::new(healthy_name.clone(), VaultRoot::new(&healthy).unwrap()),
-            Entry::new(alias_name.clone(), VaultRoot::new(&healthy_alias).unwrap()),
-            Entry::new(refused_name.clone(), VaultRoot::new(&refused).unwrap()),
+        let dot_alias_entries = [
+            Entry::new(name("healthy"), VaultRoot::new(&healthy).unwrap()),
+            Entry::new(
+                name("healthy-alias"),
+                VaultRoot::new(healthy.join(".")).unwrap(),
+            ),
+            Entry::new(name("refused"), VaultRoot::new(&refused).unwrap()),
         ];
         assert_eq!(
-            recheck_over(&entries, &healthy_name)
+            recheck_over(&dot_alias_entries, &name("healthy"))
                 .expect("an unrelated refusal must not reach the healthy root")
                 .conflict
                 .unwrap()
                 .aliases()
                 .names(),
-            vec![healthy_name, alias_name]
+            vec![name("healthy"), name("healthy-alias")]
         );
-        assert!(recheck_over(&entries, &refused_name).is_err());
-    }
+        assert!(recheck_over(&dot_alias_entries, &name("refused")).is_err());
 
-    #[cfg(unix)]
-    #[test]
-    fn recheck_keeps_global_duplicate_classification_while_isolating_a_refusal() {
-        use std::os::unix::fs::symlink;
-
-        let scratch = Scratch::new("norn-host-registry-global-aliases");
-        let base = scratch.root();
         let shared = base.join("shared");
-        let alias = base.join("alias");
-        let refused = base.join("refused");
+        let sym_alias = base.join("alias");
         std::fs::create_dir_all(&shared).unwrap();
-        std::fs::create_dir_all(&alias).unwrap();
-        std::fs::create_dir_all(&refused).unwrap();
-        let alpha = VaultName::new("alpha").unwrap();
-        let beta = VaultName::new("beta").unwrap();
-        let entries = [
-            Entry::new(alpha.clone(), VaultRoot::new(&shared).unwrap()),
-            Entry::new(beta.clone(), VaultRoot::new(&alias).unwrap()),
-            Entry::new(
-                VaultName::new("refused").unwrap(),
-                VaultRoot::new(&refused).unwrap(),
-            ),
+        symlink(&shared, &sym_alias).unwrap();
+        let sym_entries = [
+            Entry::new(name("alpha"), VaultRoot::new(&shared).unwrap()),
+            Entry::new(name("beta"), VaultRoot::new(&sym_alias).unwrap()),
+            Entry::new(name("refused"), VaultRoot::new(&refused).unwrap()),
         ];
-        std::fs::remove_dir(&alias).unwrap();
-        symlink(&shared, &alias).unwrap();
-        std::fs::remove_dir(&refused).unwrap();
-        symlink("refused", &refused).unwrap();
-
         assert_eq!(
-            recheck_over(&entries, &alpha)
+            recheck_over(&sym_entries, &name("alpha"))
                 .unwrap()
                 .conflict
                 .unwrap()
                 .aliases()
                 .names(),
-            vec![alpha, beta]
+            vec![name("alpha"), name("beta")]
         );
     }
 }

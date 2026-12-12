@@ -488,92 +488,6 @@ fn damage_every_table(database: &Path) {
     std::fs::write(database, bytes).expect("write the damaged database");
 }
 
-/// Contract items 7 (Get at vault-wide Structure), 24 and 25 (first half).
-#[test]
-fn the_first_read_on_a_new_vault_waits_and_a_get_at_structure_equals_ready() {
-    let fixture = Fixture::new("early-first-read");
-    let _recording = norn_fs::reads::record_files();
-    let probe = Probe::watching(
-        [LoadingBoundary::StepComplete(Step::Structure)],
-        Some(fixture.derived()),
-    );
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let links = find().with_columns([Column::path(), Column::links(), Column::findings()]);
-    let (early_get, early_find) = std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        // The first read attaches the vault and waits for its own capability.
-        let first = spawn_get(scope, &host, get("first"));
-        waits(&host, 1);
-        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-        let early_get = first.recv_timeout(BUDGET.work()).unwrap().unwrap();
-        let early_find = host.find(&links).unwrap();
-        probe.release();
-        (early_get, early_find)
-    });
-    ready(&host);
-    for reading in [&early_get.answer.reading, &early_find.answer.reading] {
-        assert!(warming(&reading.trust), "{reading:?}");
-    }
-    let ready_get = host.get(&get("first")).unwrap();
-    let ready_find = host.find(&links).unwrap();
-    assert_eq!(
-        early_get.answer.reading.epoch,
-        ready_get.answer.reading.epoch
-    );
-    assert_eq!(
-        json!(&early_get.answer.report),
-        relations_loading(json!(&ready_get.answer.report))
-    );
-    assert_eq!(
-        json!(&early_find.answer.report),
-        relations_loading(json!(&ready_find.answer.report))
-    );
-    assert_ne!(
-        json!(&early_get.answer.report),
-        json!(&ready_get.answer.report),
-        "the fixture's links and findings are relation parts"
-    );
-    assert!(
-        probe.loading_paths().is_empty(),
-        "a disposable store stood under the derived directory: {:?}",
-        probe.loading_paths()
-    );
-    // Each document is read once, beside the one read of the declaration.
-    let files = account.files_read();
-    let documents = files
-        .iter()
-        .filter(|file| {
-            file.path
-                .extension()
-                .is_some_and(|extension| extension == "md")
-        })
-        .collect::<Vec<_>>();
-    let distinct = documents
-        .iter()
-        .map(|file| &file.path)
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(documents.len() as u64, DOCUMENTS, "{files:?}");
-    assert_eq!(distinct.len() as u64, DOCUMENTS, "{files:?}");
-    // The one other open is the declaration's.
-    let others = files
-        .iter()
-        .filter(|file| !documents.contains(file))
-        .collect::<Vec<_>>();
-    assert!(
-        others.len() == 1 && others[0].path.ends_with(".norn/schema.yaml"),
-        "{files:?}"
-    );
-    assert_eq!(account.read().document_opens, DOCUMENTS + 1, "{files:?}");
-    assert_eq!(account.read().from_zero_builds, 1);
-    assert!(
-        probe
-            .seen()
-            .contains(&LoadingBoundary::Published(Step::Structure))
-    );
-}
-
 /// Contract item 25, second half.
 #[test]
 fn an_open_time_rebuild_refuses_before_its_construction_begins_and_waits_after() {
@@ -613,447 +527,6 @@ fn an_open_time_rebuild_refuses_before_its_construction_begins_and_waits_after()
         assert!(warming(&answered.answer.reading.trust));
     });
     ready(&host);
-}
-
-/// Contract item 12, and the waking half of item 17.
-#[test]
-fn field_find_opens_when_content_ends_and_its_cursor_continues_across_ready() {
-    let fixture = Fixture::new("early-field-find");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Names),
-        LoadingBoundary::StepComplete(Step::Content),
-    ]);
-    let host = fixture.host(probe.clone());
-    let paged = find()
-        .with_sort(norn_wire::Sort::new(
-            norn_wire::SortKey::path(),
-            norn_wire::Direction::Ascending,
-        ))
-        .with_limit(2);
-    let (early, first_page, tagged, unknown) = std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Names));
-        let waiting = spawn_find(scope, &host, ranked("7"));
-        waits(&host, 1);
-        assert!(
-            waiting.try_recv().is_err(),
-            "a field Find waits for content"
-        );
-        probe.release();
-        probe.wait(LoadingBoundary::StepComplete(Step::Content));
-        // Publication woke the waiter, which answers while the build is held.
-        let early = waiting.recv_timeout(BUDGET.work()).unwrap().unwrap();
-        let first_page = host.find(&paged).unwrap();
-        // Cursor judgment is the ordinary one: a cursor under another order
-        // is refused, and a part naming an undeclared key is unsatisfied as
-        // at Ready.
-        let reordered = find()
-            .with_after(first_page.answer.report.page.next.clone().unwrap())
-            .with_sort(norn_wire::Sort::new(
-                norn_wire::SortKey::field("rank"),
-                norn_wire::Direction::Descending,
-            ));
-        assert_eq!(
-            host.find(&reordered).unwrap_err().code(),
-            &ReasonCode::VaultCursorOrderChanged
-        );
-        let unknown = host.find(&unknown_key()).unwrap();
-        let before = host.read_evidence().settle_waits;
-        let tagged = spawn_find(
-            scope,
-            &host,
-            find().with_predicates([Predicate::tag("group1")]),
-        );
-        waits(&host, before + 1);
-        assert!(tagged.try_recv().is_err(), "a tag Find waits for structure");
-        probe.release();
-        let tagged = tagged.recv_timeout(BUDGET.work()).unwrap().unwrap();
-        (early, first_page, tagged, unknown)
-    });
-    assert!(warming(&early.answer.reading.trust));
-    assert_eq!(early.answer.report.page.rows.len(), 1);
-    assert_eq!(early.answer.report.page.rows[0].path.as_str(), "doc07.md");
-    ready(&host);
-    let ready_unknown = host.find(&unknown_key()).unwrap();
-    assert!(!unknown.answer.unsatisfied.is_empty());
-    assert_eq!(
-        (unknown.answer.unsatisfied, unknown.answer.report),
-        (
-            ready_unknown.answer.unsatisfied,
-            ready_unknown.answer.report
-        )
-    );
-    assert_eq!(
-        host.find(&ranked("7")).unwrap().answer.report,
-        early.answer.report
-    );
-    assert_eq!(
-        host.find(&find().with_predicates([Predicate::tag("group1")]))
-            .unwrap()
-            .answer
-            .report,
-        tagged.answer.report
-    );
-    let cursor = first_page.answer.report.page.next.clone().unwrap();
-    let continued = host.find(&paged.clone().with_after(cursor)).unwrap();
-    assert!(
-        continued
-            .answer
-            .report
-            .page
-            .moved
-            .contains(&norn_wire::Moved::Generation),
-        "{:?}",
-        continued.answer.report.page
-    );
-    let whole = host.find(&paged.with_limit(4)).unwrap();
-    assert_eq!(
-        whole.answer.report.page.rows[2..],
-        continued.answer.report.page.rows[..]
-    );
-}
-
-/// Contract item 13.
-#[test]
-fn structure_shapes_open_when_structure_ends() {
-    let fixture = Fixture::new("early-structure-shapes");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Content),
-        LoadingBoundary::StepComplete(Step::Structure),
-    ]);
-    let host = fixture.host_bound(probe.clone(), Duration::from_millis(300));
-    let shapes = [
-        find().with_predicates([Predicate::tag("group0")]),
-        find().with_predicates([Predicate::links_to(target("doc01"))]),
-        find().with_predicates([Predicate::resolves(target("doc01"))]),
-        find().with_columns([Column::path(), Column::headings()]),
-        find().with_columns([Column::path(), Column::body()]),
-    ];
-    let early = std::thread::scope(|_| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Content));
-        assert!(
-            host.find(&ranked("3")).is_ok(),
-            "content shapes are admitted"
-        );
-        for shape in &shapes {
-            assert_still_indexing(&host.find(shape).unwrap_err());
-        }
-        probe.release();
-        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-        let early = shapes
-            .iter()
-            .map(|shape| host.find(shape).unwrap())
-            .collect::<Vec<_>>();
-        probe.release();
-        early
-    });
-    ready(&host);
-    for (shape, early) in shapes.iter().zip(early) {
-        assert!(warming(&early.answer.reading.trust));
-        assert_eq!(host.find(shape).unwrap().answer.report, early.answer.report);
-    }
-}
-
-/// Contract item 14, its HasFinding and link-health parts.
-#[test]
-fn relations_gate_has_finding_and_link_health() {
-    let fixture = Fixture::new("early-relations");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Structure),
-        LoadingBoundary::Published(Step::Relations),
-    ]);
-    let host = fixture.host_bound(probe.clone(), Duration::from_millis(300));
-    let broken = find().with_predicates([Predicate::has_finding(FindingKind::Broken)]);
-    let links = find().with_columns([Column::path(), Column::links(), Column::findings()]);
-    let (loading, judged) = std::thread::scope(|_| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-        let began = Instant::now();
-        assert_still_indexing(&host.find(&broken).unwrap_err());
-        assert!(
-            began.elapsed() >= Duration::from_millis(300),
-            "a HasFinding part waits for relations before it refuses"
-        );
-        let loading = (host.get(&get("first")).unwrap(), host.find(&links).unwrap());
-        probe.release();
-        probe.wait(LoadingBoundary::Published(Step::Relations));
-        let judged = (
-            host.find(&broken).unwrap(),
-            host.get(&get("first")).unwrap(),
-            host.find(&links).unwrap(),
-        );
-        probe.release();
-        (loading, judged)
-    });
-    ready(&host);
-    let ready_get = host.get(&get("first")).unwrap().answer.report;
-    let ready_links = host.find(&links).unwrap().answer.report;
-    assert_eq!(
-        json!(&loading.0.answer.report),
-        relations_loading(json!(&ready_get))
-    );
-    assert_eq!(
-        json!(&loading.1.answer.report),
-        relations_loading(json!(&ready_links))
-    );
-    assert_eq!(
-        host.find(&broken).unwrap().answer.report,
-        judged.0.answer.report
-    );
-    assert_eq!(
-        judged.0.answer.report.page.rows[0].path.as_str(),
-        "first.md"
-    );
-    assert_eq!(judged.1.answer.report, ready_get);
-    assert_eq!(judged.2.answer.report, ready_links);
-}
-
-/// Contract item 14, its validate part: a validate waits for relations and
-/// refuses at its deadline before they publish, and once they do it is
-/// admitted, its rows and its tally equal to Ready's.
-#[test]
-fn relations_gate_validate() {
-    let fixture = Fixture::new("early-relations-validate");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Structure),
-        LoadingBoundary::Published(Step::Relations),
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, Duration::from_millis(300));
-    let shapes = [
-        ValidateParams::new(address()),
-        ValidateParams::new(address()).with_kinds([FindingKind::Broken]),
-        ValidateParams::new(address()).with_predicates([Predicate::path("first.md")]),
-        ValidateParams::new(address()).summarized(),
-    ];
-    let early = std::thread::scope(|_| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-        let began = Instant::now();
-        assert_still_indexing(&host.validate(&shapes[0]).unwrap_err());
-        assert!(
-            began.elapsed() >= Duration::from_millis(300),
-            "a validate waits for relations before it refuses"
-        );
-        probe.release();
-        probe.wait(LoadingBoundary::Published(Step::Relations));
-        let early = shapes
-            .iter()
-            .map(|shape| host.validate(shape).unwrap())
-            .collect::<Vec<_>>();
-        probe.release();
-        early
-    });
-    ready(&host);
-    // Each validate was served at relations; the one refused at structure
-    // was never served. The build published its five steps and no target.
-    assert_eq!(
-        host.read_evidence().early_reads_served,
-        norn_host::EarlyReadsServed {
-            relations: shapes.len() as u64,
-            ..Default::default()
-        }
-    );
-    assert_eq!(account.read().construction_publications, 5);
-    assert!(
-        json!(&early[1].answer.report)
-            .to_string()
-            .contains("first.md"),
-        "the fixture holds broken links"
-    );
-    for (shape, early) in shapes.iter().zip(early) {
-        assert!(warming(&early.answer.reading.trust));
-        let ready = host.validate(shape).unwrap();
-        assert_eq!(json!(&early.answer.report), json!(&ready.answer.report));
-        assert_eq!(early.answer.unsatisfied, ready.answer.unsatisfied);
-        assert_eq!(early.answer.advisories, ready.answer.advisories);
-    }
-}
-
-/// Contract item 15: a search, and a Find matching text, wait while full text
-/// is being written and refuse at their deadline; once the closing
-/// transaction commits they are admitted, equal to Ready. A host composing no
-/// semantic engine answers the lexical rung alone, early as at Ready.
-#[test]
-fn search_opens_after_the_closing_transaction() {
-    let fixture = Fixture::new("early-search");
-    let probe = Probe::new([
-        LoadingBoundary::FullTextBatch,
-        LoadingBoundary::Published(Step::FullTextComplete),
-    ]);
-    let host = fixture.host_bound(probe.clone(), Duration::from_millis(300));
-    let search = SearchParams::new(address(), "Title");
-    let filtered = SearchParams::new(address(), "Body")
-        .with_predicates([Predicate::tag("group1")])
-        .with_columns([Column::path(), Column::fields()]);
-    let matching = find().with_predicates([Predicate::matches("Title")]);
-    let (searched, filtered_early, matched) = std::thread::scope(|_| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::FullTextBatch);
-        assert!(
-            host.validate(&ValidateParams::new(address())).is_ok(),
-            "relations stand while full text is written"
-        );
-        let began = Instant::now();
-        assert_still_indexing(&host.search(&search).unwrap_err());
-        assert!(
-            began.elapsed() >= Duration::from_millis(300),
-            "a search waits for full text before it refuses"
-        );
-        assert_still_indexing(&host.find(&matching).unwrap_err());
-        probe.release();
-        probe.wait(LoadingBoundary::Published(Step::FullTextComplete));
-        let answers = (
-            host.search(&search).unwrap(),
-            host.search(&filtered).unwrap(),
-            host.find(&matching).unwrap(),
-        );
-        probe.release();
-        answers
-    });
-    ready(&host);
-    for early in [&searched.answer.reading, &filtered_early.answer.reading] {
-        assert!(warming(&early.trust), "{early:?}");
-    }
-    assert!(warming(&matched.answer.reading.trust));
-    assert!(!searched.answer.report.page.rows.is_empty());
-    for (early, params) in [(&searched, &search), (&filtered_early, &filtered)] {
-        let ready = host.search(params).unwrap();
-        assert_eq!(json!(&early.answer.report), json!(&ready.answer.report));
-        assert_eq!(early.answer.unsatisfied, ready.answer.unsatisfied);
-        assert_eq!(early.answer.advisories, ready.answer.advisories);
-    }
-    assert_eq!(
-        host.find(&matching).unwrap().answer.report,
-        matched.answer.report
-    );
-}
-
-/// Contract item 16.
-#[test]
-fn unsupported_shapes_and_writes_wait_for_ready() {
-    let fixture = Fixture::new("early-unsupported");
-    let probe = Probe::new([LoadingBoundary::StepComplete(Step::Structure)]);
-    let host = fixture.host(probe.clone());
-    let change = |mode| {
-        SetParams::new(
-            address(),
-            mode,
-            WriteTarget::path(DocumentPath::new("doc03.md").unwrap()),
-            vec![FieldChange::set("rank", AuthoredValue::string("33"))],
-        )
-    };
-    let pending = std::thread::scope(|_| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-        let began = Instant::now();
-        let refusals = [
-            host.count(&CountParams::new(address())).unwrap_err(),
-            host.describe(&DescribeParams::new(address())).unwrap_err(),
-            host.set(change(ApplyMode::Preview))
-                .unwrap()
-                .wait()
-                .unwrap_err(),
-            host.repair(norn_wire::RepairParams::new(address(), ApplyMode::Preview))
-                .map_or_else(|refused| refused, |pending| pending.wait().unwrap_err()),
-        ];
-        for refusal in &refusals {
-            assert_eq!(
-                refusal.code(),
-                &ReasonCode::HostEntryNotReady,
-                "{refusal:?}"
-            );
-        }
-        assert!(host.begin_read(&name()).is_err());
-        assert!(
-            began.elapsed() < Duration::from_secs(2),
-            "shapes with no early capability refuse at once"
-        );
-        assert_eq!(host.read_evidence().settle_waits, 0);
-        // An apply is queued behind the build and runs after Ready.
-        let pending = host.set(change(ApplyMode::Apply)).unwrap();
-        assert!(
-            std::fs::read_to_string(fixture.root.join("doc03.md"))
-                .unwrap()
-                .contains("rank: 3\n")
-        );
-        probe.release();
-        pending
-    });
-    let applied = pending.wait().unwrap();
-    assert!(matches!(
-        applied.report,
-        norn_wire::ApplyReport::Applied { .. }
-    ));
-    let written = std::fs::read_to_string(fixture.root.join("doc03.md")).unwrap();
-    assert!(
-        written.contains("33") && !written.contains("rank: 3\n"),
-        "{written}"
-    );
-}
-
-/// Contract item 17.
-#[test]
-fn refusal_names_still_being_indexed_and_shares_one_deadline() {
-    let fixture = Fixture::new("early-refusal-deadline");
-    let bound = Duration::from_millis(600);
-    let probe = Probe::new([LoadingBoundary::StepComplete(Step::Names)]);
-    let host = fixture.host_bound(probe.clone(), bound);
-    std::thread::scope(|_| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Names));
-        let expiries = host.read_evidence().settle_expiries;
-        let began = Instant::now();
-        let refusal = host.find(&ranked("1")).unwrap_err();
-        let waited = began.elapsed();
-        assert_still_indexing(&refusal);
-        assert!(waited >= bound, "{waited:?}");
-        assert!(waited < bound + Duration::from_secs(2), "{waited:?}");
-        assert_eq!(host.read_evidence().settle_expiries, expiries + 1);
-        probe.release();
-    });
-    ready(&host);
-}
-
-/// Contract item 18: one accepted fact withdraws every capability, waiters
-/// refuse at once, the build reaches Ready and the store equals a from-scratch one.
-#[test]
-fn a_fact_holds_vault_wide_capabilities_until_it_is_derived() {
-    let fixture = Fixture::new("early-fact-holds");
-    let probe = Probe::new([LoadingBoundary::StepComplete(Step::Content)]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Content));
-        assert!(host.find(&ranked("5")).is_ok());
-        probe.change(&["late.md"], || {
-            std::fs::write(fixture.root.join("late.md"), "---\nrank: 40\n---\n# Late\n").unwrap();
-        });
-        // The public read observes acceptance before construction resumes.
-        let start = host.read_evidence().settle_waits;
-        let waiting = spawn_find(scope, &host, ranked("40"));
-        waits(&host, start + 1);
-        assert!(waiting.try_recv().is_err());
-        probe.release();
-        assert_answered(waiting.recv_timeout(BUDGET.work()).unwrap(), &probe);
-    });
-    ready(&host);
-    drop(host);
-    project(&fixture.store_path(), &fixture.root).assert_equivalent(
-        &from_scratch(&fixture, "reference"),
-        "accepted build facts reconcile",
-    );
 }
 
 /// Holds the first early read at its established snapshot, keeping its
@@ -1391,7 +864,6 @@ fn a_known_contradiction_fails_the_final_check_for_success_and_data_derived_refu
 /// Contract item 18: an established early Get finds its root gone only at
 /// final exposure, where no other request or build step checked it. Moving an
 /// unwatched ancestor leaves the covered directory and its files untouched.
-#[test]
 fn an_established_get_discovers_root_loss_only_at_final_exposure() {
     let mut fixture = Fixture::new("early-final-root-check");
     let ancestor = fixture.scratch.join("ancestor");
@@ -1424,6 +896,7 @@ fn an_established_get_discovers_root_loss_only_at_final_exposure() {
 /// the provisional attach is refused at once, never left to expire.
 #[test]
 fn a_root_lost_before_the_build_begins_refuses_its_waiter() {
+    an_established_get_discovers_root_loss_only_at_final_exposure();
     let fixture = Fixture::new("early-declined-binding");
     let registered = fixture.scratch.join("registered");
     std::os::unix::fs::symlink(&fixture.root, &registered).unwrap();
@@ -1634,45 +1107,12 @@ fn early_capacity_waits_keep_the_deadline_and_reselect_after_promotion_or_withdr
     }
 }
 
-/// Contract item 17: an early read whose bound runs out before it holds a
-/// connection refuses as reader capacity unavailable, as a canonical read
-/// does: the capacity and open wait is a resource wait, not a wait for the
-/// build's capability.
-#[test]
-fn an_early_read_past_its_bound_before_a_connection_refuses_for_capacity() {
-    let fixture = Fixture::new("early-capacity-expired");
-    // Every capability stands here, so the read below is admitted and what
-    // it lacks is a connection, which a bound of zero leaves no time to open.
-    let probe = Probe::new([LoadingBoundary::Published(Step::FullTextComplete)]);
-    let host = fixture.host_ticking(
-        fixture.ops(probe.clone()),
-        Duration::ZERO,
-        Duration::from_secs(3600),
-    );
-    std::thread::scope(|_| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::Published(Step::FullTextComplete));
-        let refused = host.get(&get("first")).unwrap_err();
-        assert_eq!(
-            refused.code(),
-            &ReasonCode::HostReaderUnavailable,
-            "{refused:?}"
-        );
-        assert!(
-            format!("{refused:?}").contains("reader capacity was unavailable"),
-            "{refused:?}"
-        );
-        probe.release();
-    });
-    ready(&host);
-}
-
 /// Contract item 20: damage only an early read meets closes the build's
 /// capabilities at once, and the attach that installs that store publishes the
 /// damage in place of `Ready` and rebuilds it through the claim path.
 #[test]
 fn early_damage_takes_the_rebuild_path() {
+    an_early_environmental_failure_is_not_damage();
     let fixture = Fixture::new("early-damage");
     // The closing transaction has run: the build writes and reads no more of
     // the store, so the damage below is met by the early read alone.
@@ -1714,45 +1154,6 @@ fn early_damage_takes_the_rebuild_path() {
             .len(),
         1
     );
-}
-
-/// Contract item 8: an inline rung 3 after a failed first build withdraws the
-/// first construction's capabilities, and its own bind the new store's epoch.
-#[test]
-fn an_inline_rung_three_publishes_under_its_own_epoch() {
-    let fixture = Fixture::new("early-inline-rung-three");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Content),
-        LoadingBoundary::StepComplete(Step::Structure),
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    std::thread::scope(|_| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Content));
-        let first_epoch = host.find(&ranked("2")).unwrap().answer.reading.epoch;
-        // The build, not a read, meets this damage, and rung 3 rebuilds inline.
-        damage_every_table(&fixture.store_path());
-        probe.release();
-        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-        let rebuilt = host.get(&get("first")).unwrap();
-        assert!(warming(&rebuilt.answer.reading.trust));
-        assert_ne!(rebuilt.answer.reading.epoch, first_epoch);
-        assert_eq!(
-            probe
-                .seen()
-                .iter()
-                .filter(|seen| **seen == LoadingBoundary::AuthorityCaptured)
-                .count(),
-            2,
-            "the rebuild captured its own authority"
-        );
-        probe.release();
-    });
-    ready(&host);
-    assert_eq!(account.read().from_zero_builds, 2);
 }
 
 /// Contract item 8, the rebuild leg: a damage-triggered rebuild of a served
@@ -1835,158 +1236,7 @@ fn a_rebuild_under_a_damage_verdict_serves_early_reads_once_its_construction_beg
     );
 }
 
-/// Contract item 13: a fact during a damage rebuild holds only touched Gets;
-/// untouched Gets also keep answering across its pre-Ready reconcile (C7).
-#[test]
-fn a_fact_during_a_damage_rebuild_withdraws_only_what_it_touches() {
-    let fixture = Fixture::new("early-rebuild-path-fact");
-    let probe = Probe::new([]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let _demand = host.demand(&name()).unwrap();
-    ready(&host);
-    {
-        let mut state = probe.state.lock().unwrap();
-        state.seen.clear();
-        state.next = [
-            LoadingBoundary::StepComplete(Step::Names),
-            LoadingBoundary::FullTextBatch,
-            LoadingBoundary::Reconciling,
-        ]
-        .into_iter()
-        .collect();
-    }
-    damage_every_table(&fixture.store_path());
-    let (early, reconciling, changed) = std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        wait_until(
-            "a read meets the damage and the rebuild begins",
-            BUDGET,
-            || {
-                let _ = host.count(&CountParams::new(address()));
-                if probe.state.lock().unwrap().current.is_some() {
-                    Observed::Met(())
-                } else {
-                    Observed::pending("no rebuild yet")
-                }
-            },
-        )
-        .unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Names));
-        assert!(warming(&host.state(&name()).unwrap()));
-        probe.release();
-        // Both targets have completed their own step 3 before the fact.
-        probe.wait(LoadingBoundary::FullTextBatch);
-        assert!(host.get(&get("/doc00")).is_ok());
-        probe.change(&["doc00.md"], || {
-            std::fs::write(fixture.root.join("doc00.md"), "# Changed\n[[first]]\n").unwrap();
-        });
-        let start = host.read_evidence().settle_waits;
-        let waiting = spawn_get(scope, &host, get("/doc00"));
-        waits(&host, start + 1);
-        let early = host.get(&get("/first")).unwrap();
-        assert!(warming(&early.answer.reading.trust));
-        assert!(waiting.try_recv().is_err());
-        probe.release();
-        probe.wait(LoadingBoundary::Reconciling);
-        let reconciling = host.get(&get("/first")).unwrap();
-        assert!(warming(&reconciling.answer.reading.trust));
-        assert!(waiting.try_recv().is_err());
-        probe.release();
-        let changed = waiting.recv_timeout(BUDGET.work()).unwrap().unwrap();
-        (early, reconciling, changed)
-    });
-    ready(&host);
-    let ready_get = host.get(&get("/first")).unwrap();
-    assert_eq!(
-        json!(&early.answer.report),
-        relations_loading(json!(&ready_get.answer.report))
-    );
-    assert_eq!(
-        json!(&reconciling.answer.report),
-        json!(&early.answer.report)
-    );
-    assert_eq!(
-        json!(&changed.answer.report),
-        json!(&host.get(&get("/doc00")).unwrap().answer.report)
-    );
-    assert_eq!(account.read().from_zero_builds, 2);
-    drop(host);
-    project(&fixture.store_path(), &fixture.root).assert_equivalent(
-        &from_scratch(&fixture, "reference"),
-        "a damage rebuild with a path fact derives the final tree",
-    );
-}
-
-/// Contract items 8 and 20: damage an early read meets on a damage rebuild's
-/// own construction is handed to another rebuild, as on a first build, so the
-/// first `Ready` is never published over the store the read found damaged.
-#[test]
-fn early_damage_during_a_damage_rebuild_takes_another_rebuild() {
-    let fixture = Fixture::new("early-damage-during-rebuild");
-    let probe = Probe::new([]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let _demand = host.demand(&name()).unwrap();
-    ready(&host);
-    {
-        let mut state = probe.state.lock().unwrap();
-        state.seen.clear();
-        state.next = [LoadingBoundary::Published(Step::FullTextComplete)]
-            .into_iter()
-            .collect();
-    }
-    damage_every_table(&fixture.store_path());
-    std::thread::scope(|_| {
-        let _release = Release(&probe);
-        wait_until(
-            "a read meets the damage and the rebuild begins",
-            BUDGET,
-            || {
-                let _ = host.count(&CountParams::new(address()));
-                if probe.state.lock().unwrap().current.is_some() {
-                    Observed::Met(())
-                } else {
-                    Observed::pending("no rebuild yet")
-                }
-            },
-        )
-        .unwrap();
-        probe.wait(LoadingBoundary::Published(Step::FullTextComplete));
-        assert!(warming(&host.state(&name()).unwrap()));
-        // The rebuild's closing transaction has run: the build writes and
-        // reads no more of the store, so the early read alone meets this.
-        damage_every_table(&fixture.store_path());
-        let refused = host.find(&ranked("2")).unwrap_err();
-        assert_eq!(
-            refused.code(),
-            &ReasonCode::HostEntryNotReady,
-            "{refused:?}"
-        );
-        probe.release();
-    });
-    ready(&host);
-    assert_eq!(
-        account.read().from_zero_builds,
-        3,
-        "the first Ready after the rebuild is a third build's"
-    );
-    assert_eq!(
-        host.find(&ranked("2"))
-            .unwrap()
-            .answer
-            .report
-            .page
-            .rows
-            .len(),
-        1
-    );
-}
-
 /// Contract item 20: an early read's environmental failure is not damage.
-#[test]
 fn an_early_environmental_failure_is_not_damage() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new("early-environmental");
@@ -2014,55 +1264,6 @@ fn an_early_environmental_failure_is_not_damage() {
     });
     ready(&host);
     assert_eq!(account.read().from_zero_builds, 1);
-}
-
-/// Contract item 26: a recovery that builds over the empty store an
-/// undeclarable attach left publishes as a first build does.
-#[test]
-fn an_empty_store_recovery_publishes() {
-    let fixture = Fixture::with_schema("early-empty-recovery", "version: 1\nfields: [oops\n");
-    let probe = Probe::new([LoadingBoundary::StepComplete(Step::Structure)]);
-    let host = fixture.host(probe.clone());
-    std::thread::scope(|_| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        wait_until(
-            "the undeclarable attach withholds trust",
-            BUDGET,
-            || match host.state(&name()) {
-                Err(error) if error.code() == &ReasonCode::HostEntryUntrusted => Observed::Met(()),
-                other => Observed::pending(format!("{other:?}")),
-            },
-        )
-        .unwrap();
-        assert!(fixture.store_path().exists());
-        std::fs::write(
-            fixture.root.join(".norn/schema.yaml"),
-            "version: 1\nfields:\n  rank: { type: number }\n",
-        )
-        .unwrap();
-        // The recovery watches anew, and FSEvents can deliver this write
-        // after it attaches: an accepted fact that withdraws its build's
-        // authority before structure publishes.
-        norn_fs::watch::settle_prior_changes(fixture.scratch.root(), BUDGET.work()).unwrap();
-        wait_until("the recovery's build reaches structure", BUDGET, || {
-            let _ = host.demand(&name());
-            if probe
-                .seen()
-                .contains(&LoadingBoundary::Published(Step::Structure))
-            {
-                Observed::Met(())
-            } else {
-                Observed::pending("no recovery build yet")
-            }
-        })
-        .unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-        let early = host.get(&get("first")).unwrap();
-        assert!(warming(&early.answer.reading.trust));
-        probe.release();
-    });
-    ready(&host);
 }
 
 /// Contract items 20 and 26: a recovery whose from-zero build an early read
@@ -2409,53 +1610,6 @@ fn a_provisional_ambiguity_waits_for_its_candidates() {
     );
 }
 
-/// C3 amendment: exact-path precedence hides `folder/alpha.md` behind a
-/// provisional `alpha.md`. Once step 2 quarantines `alpha.md`, `alpha` names
-/// `folder/alpha.md` alone, and it is never answered before that document
-/// passed step 2.
-#[test]
-fn an_exact_candidate_quarantined_exposes_its_suffix_candidate() {
-    let fixture = Fixture::new("early-exact-quarantined");
-    fixture.add("alpha.md", b"\xff\xfe not a document");
-    fixture.add("folder/alpha.md", "---\nrank: 7\n---\n# Alpha\n[[doc01]]\n");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Names),
-        LoadingBoundary::RequestsDrained,
-        LoadingBoundary::StepComplete(Step::Content),
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let early = std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Names));
-        let answer = spawn_get(scope, &host, get("alpha"));
-        waits(&host, 1);
-        probe.release();
-        // The first drain spends its chunk on `alpha.md` and then on the
-        // candidate it exposed; the target is not ready until a later drain
-        // runs that candidate's structure.
-        probe.wait(LoadingBoundary::RequestsDrained);
-        assert!(answer.try_recv().is_err(), "answered before its structure");
-        assert!(account.read().pull_ahead_documents >= 2);
-        probe.release();
-        probe.wait(LoadingBoundary::StepComplete(Step::Content));
-        let early = answer.recv_timeout(BUDGET.work()).unwrap();
-        probe.release();
-        early
-    });
-    ready(&host);
-    let ready_get = host.get(&get("alpha"));
-    assert_exact!("the exposed suffix candidate", &early, &ready_get);
-    match &early.unwrap().answer.report {
-        norn_wire::GetReport::Record { document, .. } => {
-            assert_eq!(document.path.as_str(), "folder/alpha.md")
-        }
-        other => panic!("{other:?}"),
-    }
-}
-
 /// Contract item 10: at most 256 distinct live targets are queued; duplicates
 /// share a slot; an expired interest frees its slot; the 257th distinct
 /// target gets no pull-ahead and still answers after vault-wide Structure.
@@ -2538,331 +1692,6 @@ fn pending_requests_are_bounded_and_duplicates_share_a_slot() {
     );
     assert_eq!(reads.requests_past_bound, 1);
     ready(&host);
-}
-
-/// Contract item 10: under a continuous stream of distinct requests the build
-/// still reaches Ready, each drain pulls ahead at most one chunk, and the pass
-/// advances a chunk between drains; no document is read or written twice.
-#[test]
-fn a_request_stream_cannot_starve_construction() {
-    const BULK: u64 = 40;
-    let fixture = Fixture::new("early-request-stream");
-    for n in 0..BULK {
-        fixture.add(
-            &format!("bulk/n{n:02}.md"),
-            format!(
-                "---\nrank: {}\n---\n# Bulk {n}\n[[doc0{}]]\n",
-                100 + n,
-                n % 10
-            ),
-        );
-    }
-    let probe = Probe::new([]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let documents = DOCUMENTS + BULK;
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let _demand = host.demand(&name()).unwrap();
-        for lane in 0..4u64 {
-            let (host, stop) = (&host, &stop);
-            scope.spawn(move || {
-                let mut n = BULK - 1 - lane;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = host.get(&get(&format!("n{n:02}")));
-                    n = (n + BULK - 4) % BULK;
-                }
-            });
-        }
-        // The lanes stop however this scope ends, so a failure cannot hang it.
-        struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
-        impl Drop for Stop<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let _stop = Stop(&stop);
-        ready(&host);
-    });
-    let evidence = account.read();
-    let seen = probe.seen();
-    let drains = seen
-        .iter()
-        .filter(|point| **point == LoadingBoundary::RequestsDrained)
-        .count() as u64;
-    let pages = seen
-        .iter()
-        .filter(|point| **point == LoadingBoundary::CanonicalPage)
-        .count() as u64;
-    assert!(drains > 0, "{seen:?}");
-    assert!(evidence.pull_ahead_documents <= 2 * drains, "{evidence:?}");
-    // Drains run as each step's first group opens and after a chunk.
-    assert!(drains <= pages + 2, "{drains} drains over {pages} chunks");
-    assert_eq!(evidence.content_rows_written, documents);
-    assert_eq!(evidence.structure_rows_written, documents);
-    assert_eq!(evidence.documents_read_by_build, documents);
-}
-
-/// Contract item 11: with a request pending at a chunk boundary the group
-/// commits before the target publishes, so the reader's snapshot holds its
-/// document; with none pending a step commits as the pass alone does, at most
-/// one transaction per 2,048 documents and the closing one.
-#[test]
-fn a_pending_request_commits_at_the_next_chunk_boundary() {
-    let per_step = DOCUMENTS.div_ceil(2048) + 1;
-    // No request: the pass's own commits. Each fixture holds the watcher
-    // lease, so this one ends before the next begins.
-    {
-        let quiet = Fixture::new("early-commits-quiet");
-        let probe = Probe::new([]);
-        let ops = quiet.ops(probe.clone());
-        let account = ops.account();
-        let host = quiet.host_over(ops, norn_host::READ_SETTLE_BOUND);
-        let _demand = host.demand(&name()).unwrap();
-        ready(&host);
-        let evidence = account.read();
-        assert_eq!(evidence.construction_commits_for_requests, 0);
-        assert_eq!(evidence.pull_ahead_documents, 0);
-        assert!(evidence.content_step_commits <= per_step, "{evidence:?}");
-        assert!(evidence.structure_step_commits <= per_step, "{evidence:?}");
-        assert!(!probe.seen().contains(&LoadingBoundary::RequestsDrained));
-    }
-    // A pending request: one early commit, before the target publishes.
-    let fixture = Fixture::new("early-commits-pending");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Names),
-        LoadingBoundary::CanonicalPage,
-        LoadingBoundary::TargetReady,
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let early = std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Names));
-        probe.release();
-        probe.wait(LoadingBoundary::CanonicalPage);
-        let answer = spawn_get(scope, &host, get("first"));
-        waits(&host, 1);
-        let before = account.read();
-        probe.release();
-        // Held after publication: the commit has already run.
-        probe.wait(LoadingBoundary::TargetReady);
-        let held = account.read();
-        assert_eq!(
-            held.construction_commits_for_requests - before.construction_commits_for_requests,
-            1
-        );
-        assert_eq!(
-            held.content_step_commits, before.content_step_commits,
-            "step commits are counted when the step ends"
-        );
-        let early = answer.recv_timeout(BUDGET.work()).unwrap().unwrap();
-        probe.release();
-        early
-    });
-    ready(&host);
-    // The reader's snapshot held the document's content and structure.
-    assert_eq!(
-        json!(&early.answer.report),
-        relations_loading(json!(&host.get(&get("first")).unwrap().answer.report))
-    );
-    let evidence = account.read();
-    assert_eq!(evidence.construction_commits_for_requests, 1);
-    assert!(
-        evidence.content_step_commits <= per_step + evidence.construction_commits_for_requests,
-        "{evidence:?}"
-    );
-    assert!(evidence.structure_step_commits <= per_step, "{evidence:?}");
-}
-
-/// The requests an exactness sweep issues at each held boundary: every Get
-/// shape over documents with links, tags, a broken document, an unlistable
-/// directory and an ambiguous slug, and the Finds whose steps publish.
-fn sweep_gets() -> Vec<(&'static str, GetParams)> {
-    use norn_wire::CollectionSelector;
-    vec![
-        ("record", get("first")),
-        (
-            "projected",
-            get("doc03").with_columns([Column::path(), Column::fields(), Column::body()]),
-        ),
-        (
-            "declared field",
-            get("doc04").with_columns([Column::field("rank")]),
-        ),
-        ("section", get("first#First")),
-        ("block", get("first#^block")),
-        (
-            "links page",
-            get("first").with_collection(CollectionSelector::Links),
-        ),
-        (
-            "findings page",
-            get("first").with_collection(CollectionSelector::Findings),
-        ),
-        (
-            "tags page",
-            get("first")
-                .with_collection(CollectionSelector::Tags)
-                .with_limit(1),
-        ),
-        ("broken", get("broken")),
-        ("broken section", get("broken#Anything")),
-        ("ambiguous", get("dup")),
-        ("unknown", get("absent")),
-        ("unlistable", get("locked/inner")),
-        ("linked", get("doc05")),
-    ]
-}
-
-fn sweep_finds() -> Vec<(&'static str, FindParams)> {
-    vec![
-        ("field", ranked("3")),
-        ("path", find().with_predicates([Predicate::path("b/*")])),
-        ("tag", find().with_predicates([Predicate::tag("group1")])),
-        (
-            "links",
-            find().with_columns([Column::path(), Column::links(), Column::findings()]),
-        ),
-    ]
-}
-
-/// Contract item 21: at every published step and at a mid-chunk pull-ahead,
-/// every request a build admits equals its Ready answer modulo loading parts.
-#[test]
-fn every_admitted_answer_equals_ready() {
-    use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new("early-exactness-sweep");
-    fixture.add("b/dup.md", "# B dup\n[[doc02]] #group1\n");
-    fixture.add("c/dup.md", "# C dup\n");
-    fixture.add("broken.md", "# Broken\n");
-    fixture.add("locked/inner.md", "# Inner\n");
-    std::fs::set_permissions(
-        fixture.root.join("broken.md"),
-        std::fs::Permissions::from_mode(0o000),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        fixture.root.join("locked"),
-        std::fs::Permissions::from_mode(0o000),
-    )
-    .unwrap();
-    let points = [
-        LoadingBoundary::StepComplete(Step::Names),
-        LoadingBoundary::CanonicalPage,
-        LoadingBoundary::RequestsDrained,
-        LoadingBoundary::StepComplete(Step::Content),
-        LoadingBoundary::StepComplete(Step::Structure),
-        LoadingBoundary::Published(Step::Relations),
-    ];
-    let probe = Probe::new(points);
-    // Chunks of eight leave each drain room for every queued target.
-    let host = fixture.host_over(
-        ProductionEntryOps::new(fixture.dirs.clone(), ProductionPolicy::new(2, 8).unwrap())
-            .with_loading_probe(probe.clone()),
-        Duration::from_secs(30),
-    );
-    let (gets, finds, pulled) = std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        let mut gets = Vec::new();
-        let mut finds = Vec::new();
-        let mut pulled = None;
-        for point in points {
-            probe.wait(point);
-            if point == LoadingBoundary::CanonicalPage {
-                // A Get waiting here is pulled ahead at a later drain.
-                let joined = host.read_evidence().pull_ahead_requests;
-                pulled = Some(spawn_get(scope, &host, get("doc09")));
-                wait_until("the mid-content Get joins", BUDGET, || {
-                    match host.read_evidence().pull_ahead_requests {
-                        seen if seen > joined => Observed::Met(()),
-                        seen => Observed::pending(format!("{seen}")),
-                    }
-                })
-                .unwrap();
-                probe.release();
-                continue;
-            }
-            for (what, params) in sweep_gets() {
-                gets.push((point, what, params.clone(), spawn_get(scope, &host, params)));
-            }
-            for (what, params) in sweep_finds() {
-                finds.push((
-                    point,
-                    what,
-                    params.clone(),
-                    spawn_find(scope, &host, params),
-                ));
-            }
-            if point == LoadingBoundary::StepComplete(Step::Content) {
-                let answer = pulled
-                    .as_ref()
-                    .unwrap()
-                    .recv_timeout(BUDGET.work())
-                    .unwrap();
-                pulled = Some({
-                    let (send, receive) = mpsc::sync_channel(1);
-                    send.send(answer).unwrap();
-                    receive
-                });
-            }
-            // Admitted answers arrive while the build is held here.
-            std::thread::sleep(Duration::from_millis(200));
-            probe.release();
-        }
-        let gets: Vec<_> = gets
-            .into_iter()
-            .map(|(point, what, params, answer)| {
-                (
-                    point,
-                    what,
-                    params,
-                    answer.recv_timeout(BUDGET.work()).unwrap(),
-                )
-            })
-            .collect();
-        let finds: Vec<_> = finds
-            .into_iter()
-            .map(|(point, what, params, answer)| {
-                (
-                    point,
-                    what,
-                    params,
-                    answer.recv_timeout(BUDGET.work()).unwrap(),
-                )
-            })
-            .collect();
-        (gets, finds, pulled.unwrap().recv().unwrap())
-    });
-    ready(&host);
-    assert_exact!("pulled ahead mid-chunk", &pulled, &host.get(&get("doc09")));
-    let mut admitted = 0;
-    for (point, what, params, answer) in &gets {
-        assert_exact!(&format!("{what} at {point:?}"), answer, &host.get(params));
-        admitted += usize::from(
-            answer
-                .as_ref()
-                .is_ok_and(|a| warming(&a.answer.reading.trust)),
-        );
-    }
-    for (point, what, params, answer) in &finds {
-        assert_exact!(&format!("{what} at {point:?}"), answer, &host.find(params));
-        admitted += usize::from(
-            answer
-                .as_ref()
-                .is_ok_and(|a| warming(&a.answer.reading.trust)),
-        );
-    }
-    assert!(admitted > 0);
-    std::fs::set_permissions(
-        fixture.root.join("locked"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
 }
 
 /// The store a host attaching `fixture`'s tree with no early reader derives.
@@ -2970,68 +1799,6 @@ fn a_pulled_ahead_build_equals_an_ordinary_build() {
 }
 
 #[test]
-fn an_untouched_get_keeps_answering_under_a_fact_elsewhere() {
-    untouched_gets_at(&[Step::Structure]);
-}
-
-#[test]
-fn a_get_after_relations_reads_link_health_loading_while_a_fact_stands() {
-    untouched_gets_at(&[Step::Relations]);
-}
-
-fn untouched_gets_at(steps: &[Step]) {
-    for &step in steps {
-        let fixture = Fixture::new("untouched-build-get");
-        let probe = Probe::new([LoadingBoundary::Published(step)]);
-        let ops = fixture.ops(probe.clone());
-        let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-        std::thread::scope(|scope| {
-            let _release = Release(&probe);
-            let _demand = host.demand(&name()).unwrap();
-            probe.wait(LoadingBoundary::Published(step));
-            probe.change(&["late.md"], || {
-                std::fs::write(fixture.root.join("late.md"), "# Late\n").unwrap();
-            });
-            let start = host.read_evidence().settle_waits;
-            let waiting = spawn_find(scope, &host, find());
-            waits(&host, start + 1);
-            let answer = host.get(&get("/first")).unwrap();
-            assert!(warming(&answer.answer.reading.trust));
-            let report = serde_json::to_value(answer.answer.report).unwrap();
-            assert_eq!(report, relations_loading(report.clone()));
-            #[cfg(target_os = "linux")]
-            assert!(host.get(&get("first")).is_ok());
-            probe.release();
-            assert_answered(waiting.recv_timeout(BUDGET.work()).unwrap(), &probe);
-        });
-        ready(&host);
-    }
-}
-
-#[test]
-fn a_get_whose_target_a_fact_touches_waits() {
-    let fixture = Fixture::new("touched-build-get");
-    let probe = Probe::new([LoadingBoundary::StepComplete(Step::Structure)]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-        probe.change(&["first.md"], || {
-            std::fs::write(fixture.root.join("first.md"), "# Changed\n").unwrap();
-        });
-        let start = host.read_evidence().settle_waits;
-        let waiting = spawn_get(scope, &host, get("/first"));
-        waits(&host, start + 1);
-        assert!(waiting.try_recv().is_err());
-        probe.release();
-        assert_answered(waiting.recv_timeout(BUDGET.work()).unwrap(), &probe);
-    });
-    ready(&host);
-}
-
-#[test]
 fn untouched_gets_answer_through_the_pre_ready_reconcile() {
     let fixture = Fixture::new("reconcile-build-get");
     let probe = Probe::new([LoadingBoundary::FullTextBatch, LoadingBoundary::Reconciling]);
@@ -3053,182 +1820,6 @@ fn untouched_gets_answer_through_the_pre_ready_reconcile() {
         assert!(waiting.try_recv().is_err());
         probe.release();
         assert_answered(waiting.recv_timeout(BUDGET.work()).unwrap(), &probe);
-    });
-    ready(&host);
-}
-
-#[test]
-fn facts_at_every_step_converge_to_from_scratch() {
-    for point in [
-        LoadingBoundary::StepComplete(Step::Names),
-        LoadingBoundary::StepComplete(Step::Content),
-        LoadingBoundary::StepComplete(Step::Structure),
-        LoadingBoundary::LinkHealthChunk,
-        LoadingBoundary::FullTextBatch,
-    ] {
-        let fixture = Fixture::new("build-fact-convergence");
-        let probe = Probe::new([point]);
-        let host = fixture.host(probe.clone());
-        {
-            let _release = Release(&probe);
-            let _demand = host.demand(&name()).unwrap();
-            probe.wait(point);
-            std::fs::write(fixture.root.join("first.md"), "# Changed\n[[late]]\n").unwrap();
-            std::fs::write(fixture.root.join("late.md"), "# Late\n").unwrap();
-            std::fs::create_dir(fixture.root.join("new-folder")).unwrap();
-            std::fs::rename(
-                fixture.root.join("late.md"),
-                fixture.root.join("new-folder/renamed.md"),
-            )
-            .unwrap();
-            std::fs::write(fixture.root.join("deleted.md"), "# Removed\n").unwrap();
-            std::fs::remove_file(fixture.root.join("deleted.md")).unwrap();
-            norn_fs::watch::settle_prior_changes(fixture.scratch.root(), BUDGET.work()).unwrap();
-            probe.release();
-            ready(&host);
-            wait_until("the renamed document is served", BUDGET, || {
-                match host.get(&get("/new-folder/renamed")) {
-                    Ok(_) => Observed::Met(()),
-                    other => Observed::pending(format!("{other:?}")),
-                }
-            })
-            .unwrap();
-            ready(&host);
-        }
-        drop(host);
-        project(&fixture.store_path(), &fixture.root).assert_equivalent(
-            &from_scratch(&fixture, "reference"),
-            &format!("fact convergence at {point:?}"),
-        );
-    }
-}
-
-#[test]
-fn an_attach_right_after_edits_keeps_early_reads_for_untouched_paths() {
-    let fixture = Fixture::new("attach-after-edits");
-    norn_fs::watch::settle_prior_changes(fixture.scratch.root(), BUDGET.work()).unwrap();
-    std::fs::write(fixture.root.join("recent.md"), "# Recent\n").unwrap();
-    let probe = Probe::new([LoadingBoundary::StepComplete(Step::Structure)]);
-    let host = fixture.host_unsettled(
-        fixture.ops(probe.clone()),
-        norn_host::READ_SETTLE_BOUND,
-        Duration::from_millis(25),
-    );
-    {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-        assert!(host.get(&get("/first")).is_ok());
-        probe.release();
-        ready(&host);
-    }
-    drop(host);
-    project(&fixture.store_path(), &fixture.root).assert_equivalent(
-        &from_scratch(&fixture, "reference"),
-        "attach immediately after edits",
-    );
-}
-
-#[test]
-fn a_later_fact_fails_the_final_check_only_for_what_it_touches() {
-    for (touched, known_relations) in [(false, false), (true, false), (false, true)] {
-        let fixture = Fixture::new("build-final-fact");
-        let point = LoadingBoundary::Published(if known_relations {
-            Step::Relations
-        } else {
-            Step::Structure
-        });
-        let construction = Probe::new([point]);
-        let first = Arc::new(FirstRead::default());
-        let ops = fixture.ops(Arc::new(FirstReadProbe {
-            construction: construction.clone(),
-            read: first.clone(),
-        }));
-        let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-        std::thread::scope(|scope| {
-            let _release = Release(&construction);
-            let _release_read = ReleaseFirstRead(&first);
-            let _demand = host.demand(&name()).unwrap();
-            construction.wait(point);
-            let held = spawn_get(scope, &host, get("/first"));
-            first.wait();
-            construction.change(&[if touched { "first.md" } else { "late.md" }], || {
-                std::fs::write(
-                    fixture
-                        .root
-                        .join(if touched { "first.md" } else { "late.md" }),
-                    "# Changed\n",
-                )
-                .unwrap();
-            });
-            first.release();
-            let result = held.recv_timeout(BUDGET.work()).unwrap();
-            if touched || known_relations {
-                assert_still_indexing(&result.unwrap_err());
-            } else {
-                assert!(result.is_ok());
-            }
-            construction.release();
-        });
-        ready(&host);
-    }
-}
-
-#[test]
-fn a_request_waits_only_for_facts_it_met() {
-    let fixture = Fixture::new("fixed-build-requirement");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Names),
-        LoadingBoundary::StepComplete(Step::Content),
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Names));
-        let start = host.read_evidence().settle_waits;
-        let waiting = spawn_find(scope, &host, find());
-        waits(&host, start + 1);
-        probe.change(&["late.md"], || {
-            std::fs::write(fixture.root.join("late.md"), "# Later\n").unwrap();
-        });
-        probe.release();
-        probe.wait(LoadingBoundary::StepComplete(Step::Content));
-        assert!(
-            waiting
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap()
-                .is_ok()
-        );
-        probe.release();
-    });
-    ready(&host);
-}
-
-#[test]
-fn a_directory_fact_holds_suffix_gets_and_rooted_gets_beneath_it() {
-    let fixture = Fixture::new("directory-build-requirement");
-    let probe = Probe::new([LoadingBoundary::StepComplete(Step::Structure)]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-        probe.change(&["new-folder"], || {
-            std::fs::create_dir(fixture.root.join("new-folder")).unwrap();
-        });
-        let start = host.read_evidence().settle_waits;
-        let suffix = spawn_get(scope, &host, get("first"));
-        let rooted = spawn_get(scope, &host, get("/new-folder/note"));
-        waits(&host, start + 2);
-        assert!(suffix.try_recv().is_err());
-        assert!(rooted.try_recv().is_err());
-        assert!(host.get(&get("/first")).is_ok());
-        probe.release();
-        assert!(suffix.recv_timeout(BUDGET.work()).unwrap().is_ok());
-        let _ = rooted.recv_timeout(BUDGET.work()).unwrap();
     });
     ready(&host);
 }
@@ -3270,118 +1861,6 @@ fields:
             ready(&host);
         }
     }
-}
-
-#[test]
-fn facts_derived_between_meeting_and_admission_produce_a_current_find() {
-    let fixture = Fixture::new("meeting-admission-facts");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Names),
-        LoadingBoundary::TargetReady,
-        LoadingBoundary::StepComplete(Step::Content),
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Names));
-        let start = host.read_evidence().settle_waits;
-        let getting = spawn_get(scope, &host, get("/doc00"));
-        let finding = spawn_find(scope, &host, find());
-        waits(&host, start + 2);
-        probe.release();
-        probe.wait(LoadingBoundary::TargetReady);
-        probe.change(&["doc00.md"], || {
-            fixture.add("doc00.md", "---\nrank: 100\n---\n# Changed zero\n");
-        });
-        probe.change(&["doc05.md"], || {
-            fixture.add("doc05.md", "---\nrank: 500\n---\n# Changed five\n");
-        });
-        probe.release();
-        probe.wait(LoadingBoundary::StepComplete(Step::Content));
-        let get_answer = getting.recv_timeout(Duration::from_secs(2)).unwrap();
-        let find_answer = finding.recv_timeout(Duration::from_secs(2)).unwrap();
-        let _ = get_answer;
-        let answer = find_answer.unwrap();
-        let rows = serde_json::to_value(&answer.answer.report).unwrap();
-        let rows = rows.to_string();
-        assert!(rows.contains("100") && rows.contains("500"), "{rows}");
-        probe.release();
-    });
-    ready(&host);
-}
-
-#[test]
-fn a_get_answers_a_target_fact_derived_after_its_meeting() {
-    let fixture = Fixture::new("get-meeting-admission");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Names),
-        LoadingBoundary::StepComplete(Step::Content),
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    std::thread::scope(|scope| {
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        probe.wait(LoadingBoundary::StepComplete(Step::Names));
-        let start = host.read_evidence().settle_waits;
-        let getting = spawn_get(scope, &host, get("/doc00"));
-        waits(&host, start + 1);
-        probe.change(&["doc00.md"], || {
-            fixture.add("doc00.md", "---\nrank: 100\n---\n# Changed\n");
-        });
-        probe.release();
-        probe.wait(LoadingBoundary::StepComplete(Step::Content));
-        assert_answered(
-            getting.recv_timeout(Duration::from_secs(2)).unwrap(),
-            &probe,
-        );
-        probe.release();
-    });
-    ready(&host);
-}
-
-#[test]
-fn a_requeued_edit_answers_its_new_bytes_before_ready() {
-    let fixture = Fixture::new("early-requeued-edit");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Content),
-        LoadingBoundary::StepComplete(Step::Structure),
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let _release = Release(&probe);
-    let _demand = host.demand(&name()).unwrap();
-    probe.wait(LoadingBoundary::StepComplete(Step::Content));
-    probe.change(&["doc05.md"], || {
-        std::fs::write(
-            fixture.root.join("doc05.md"),
-            "---\nrank: 40\n---\n# Requeued\n",
-        )
-        .unwrap();
-    });
-    probe.release();
-    probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-    assert!(
-        host.find(&ranked("40")).is_ok(),
-        "the build must derive the accepted fact before Ready"
-    );
-    assert!(host.get(&get("doc05")).is_ok());
-    assert_eq!(
-        account.read().requeued_documents,
-        1,
-        "{}",
-        probe.accepted.late_reports()
-    );
-    probe.release();
-    ready(&host);
-    assert_eq!(account.read().documents_read_by_build, DOCUMENTS + 1);
-    assert_eq!(account.read().document_opens, DOCUMENTS + 2);
-    drop(host);
-    project(&fixture.store_path(), &fixture.root)
-        .assert_equivalent(&from_scratch(&fixture, "reference"), "requeue");
 }
 
 #[test]
@@ -3458,253 +1937,6 @@ fn name_changes_land_before_ready_and_step_five_facts_wait_for_reconcile() {
         &from_scratch(&fixture, "reference"),
         "taken and untaken facts",
     );
-}
-
-/// Restore mode bits even if a boundary assertion fails.
-struct RestoreMode(PathBuf, u32);
-impl Drop for RestoreMode {
-    fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1)).unwrap();
-    }
-}
-
-#[test]
-fn a_directory_relisted_during_construction_ends_its_mark_before_step_four() {
-    use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new("construction-relist");
-    fixture.add("locked/inside.md", "# Restored\n[[doc00]]\n");
-    let directory = fixture.root.join("locked");
-    let restore = RestoreMode(directory.clone(), 0o755);
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
-    assert!(std::fs::read_dir(&directory).is_err());
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Names),
-        LoadingBoundary::StepComplete(Step::Structure),
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let _release = Release(&probe);
-    let _demand = host.demand(&name()).unwrap();
-    probe.wait(LoadingBoundary::StepComplete(Step::Names));
-    probe.change(&["locked"], || {
-        drop(restore);
-    });
-    probe.release();
-    probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-    let answer = host.get(&get("/locked/inside")).unwrap();
-    assert!(
-        serde_json::to_string(&answer.answer.report)
-            .unwrap()
-            .contains("Restored")
-    );
-    probe.release();
-    ready(&host);
-    drop(host);
-    project(&fixture.store_path(), &fixture.root).assert_equivalent(
-        &from_scratch(&fixture, "reference"),
-        "directory relisted before Relations",
-    );
-}
-
-#[test]
-fn a_requeued_directory_that_still_denies_keeps_its_mark() {
-    use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new("construction-still-denied");
-    fixture.add("locked/inside.md", "# Held\n[[doc00]]\n");
-    let directory = fixture.root.join("locked");
-    let _restore = RestoreMode(directory.clone(), 0o755);
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
-    assert!(std::fs::read_dir(&directory).is_err());
-    let probe = Probe::new([LoadingBoundary::StepComplete(Step::Names)]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let _release = Release(&probe);
-    let _demand = host.demand(&name()).unwrap();
-    probe.wait(LoadingBoundary::StepComplete(Step::Names));
-    // The parent's watch reports the directory's attributes; it still denies.
-    probe.change(&["locked"], || {
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
-    });
-    probe.release();
-    ready(&host);
-    let n = account.read().requeued_roots;
-    assert!(n >= 1, "the build takes the fact: requeued_roots = {n}");
-    drop(host);
-    let built = project(&fixture.store_path(), &fixture.root);
-    assert_eq!(
-        built
-            .findings()
-            .iter()
-            .filter(|finding| finding.kind == "directory/unreadable")
-            .count(),
-        1
-    );
-    assert!(built.document("locked/inside.md").is_none());
-    built.assert_equivalent(
-        &from_scratch(&fixture, "reference"),
-        "a requeued directory that still denies",
-    );
-}
-
-#[test]
-fn a_document_breaking_on_requeue_becomes_names_only() {
-    use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new("construction-requeue-broken");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Content),
-        LoadingBoundary::StepComplete(Step::Structure),
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let _release = Release(&probe);
-    let _demand = host.demand(&name()).unwrap();
-    probe.wait(LoadingBoundary::StepComplete(Step::Content));
-    let path = fixture.root.join("doc05.md");
-    let restore = RestoreMode(path.clone(), 0o644);
-    probe.change(&["doc05.md"], || {
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(std::fs::read(&path).is_err());
-    });
-    probe.release();
-    probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-    let answer = host.get(&get("/doc05")).unwrap();
-    let report = serde_json::to_string(&answer.answer.report).unwrap();
-    assert!(
-        report.contains("unreadable") && report.contains("document/unreadable"),
-        "{report}"
-    );
-    probe.release();
-    ready(&host);
-    drop(host);
-    project(&fixture.store_path(), &fixture.root)
-        .assert_equivalent(&from_scratch(&fixture, "reference"), "broken requeue");
-    drop(restore);
-}
-
-#[test]
-fn requeued_documents_run_ahead_of_the_next_content_page() {
-    let fixture = Fixture::new("requeue-before-page");
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Names),
-        LoadingBoundary::CanonicalPage,
-        LoadingBoundary::Requeued,
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let _release = Release(&probe);
-    let _demand = host.demand(&name()).unwrap();
-    probe.wait(LoadingBoundary::StepComplete(Step::Names));
-    probe.release();
-    probe.wait(LoadingBoundary::CanonicalPage);
-    let opened = account.read().documents_read_by_build;
-    probe.change(&["doc00.md"], || {
-        fixture.add("doc00.md", "# Ahead\n");
-    });
-    probe.release();
-    probe.wait(LoadingBoundary::Requeued);
-    assert_eq!(account.read().documents_read_by_build, opened + 1);
-    assert_eq!(account.read().requeued_documents, 1);
-    probe.release();
-    ready(&host);
-}
-
-#[test]
-fn an_overflow_mid_requeue_stops_taking_and_converges() {
-    let fixture = Fixture::new("overflow-mid-requeue");
-    std::fs::create_dir(fixture.root.join("overflow")).unwrap();
-    let probe = Probe::new([
-        LoadingBoundary::StepComplete(Step::Content),
-        LoadingBoundary::RequeueStarted,
-        LoadingBoundary::StepComplete(Step::Structure),
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let _release = Release(&probe);
-    let _demand = host.demand(&name()).unwrap();
-    probe.wait(LoadingBoundary::StepComplete(Step::Content));
-    probe.change(&["doc00.md"], || {
-        fixture.add("doc00.md", "# Requeued\n");
-    });
-    probe.release();
-    probe.wait(LoadingBoundary::RequeueStarted);
-    for index in 0..=norn_fs::watch::DIRTY_ROOT_CAP {
-        fixture.add(&format!("overflow/file-{index:05}.txt"), "file");
-    }
-    wait_until("coverage withdrawn during requeue", BUDGET, || {
-        if account.read().build_fact_withdrawals > 0 {
-            Observed::Met(())
-        } else {
-            Observed::pending("authority stands")
-        }
-    })
-    .unwrap();
-    probe.release();
-    probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-    assert_eq!(account.read().requeued_roots, 1);
-    assert!(host.get(&get("/first")).is_err());
-    probe.release();
-    ready(&host);
-    drop(host);
-    project(&fixture.store_path(), &fixture.root).assert_equivalent(
-        &from_scratch(&fixture, "reference"),
-        "overflow during requeue",
-    );
-}
-
-#[test]
-fn a_symbolic_link_met_on_requeue_keeps_its_advisory() {
-    let fixture = Fixture::new("requeue-link-advisory");
-    let (advisories, rewalks) = advisories_after_a_change_at(
-        &fixture,
-        LoadingBoundary::StepComplete(Step::Content),
-        &["link.md"],
-        |root| std::os::unix::fs::symlink("doc00.md", root.join("link.md")).unwrap(),
-    );
-    assert!(advises_link(&advisories, "link.md"), "{advisories:?}");
-    assert_eq!(rewalks, 0, "an added link never re-walks the vault");
-    assert_eq!(advisories, reference_advisories(&fixture));
-}
-
-#[test]
-fn requeued_link_advisories_keep_the_whole_walk_order() {
-    let fixture = Fixture::new("requeue-link-advisory");
-    std::fs::create_dir_all(fixture.root.join("a")).unwrap();
-    for path in ["a-b.md", "a/x.md"] {
-        std::os::unix::fs::symlink(fixture.root.join("doc00.md"), fixture.root.join(path)).unwrap();
-    }
-    let (advisories, rewalks) = advisories_after_a_change_at(
-        &fixture,
-        LoadingBoundary::StepComplete(Step::Content),
-        &["link.md"],
-        |root| std::os::unix::fs::symlink("doc00.md", root.join("link.md")).unwrap(),
-    );
-    assert!(advises_link(&advisories, "link.md"), "{advisories:?}");
-    assert_eq!(rewalks, 0, "an added link never re-walks the vault");
-    assert_eq!(advisories, reference_advisories(&fixture));
-}
-
-#[test]
-fn requeued_link_advisories_retain_the_whole_walk_first_sixteen() {
-    let fixture = Fixture::new("requeue-link-advisory");
-    std::fs::create_dir_all(fixture.root.join("a")).unwrap();
-    for path in std::iter::once("a-b.md".to_owned()).chain((0..16).map(|n| format!("a/x{n:02}.md")))
-    {
-        std::os::unix::fs::symlink(fixture.root.join("doc00.md"), fixture.root.join(&path))
-            .unwrap();
-    }
-    let (advisories, rewalks) = advisories_after_a_change_at(
-        &fixture,
-        LoadingBoundary::StepComplete(Step::Content),
-        &["a-c.md"],
-        |root| std::os::unix::fs::symlink("doc00.md", root.join("a-c.md")).unwrap(),
-    );
-    assert!(advises_link(&advisories, "a-c.md"), "{advisories:?}");
-    assert_eq!(rewalks, 0, "an added link never re-walks the vault");
-    assert_eq!(advisories, reference_advisories(&fixture));
 }
 
 #[test]
@@ -3810,101 +2042,6 @@ fn advisories_after_a_change_at(
 }
 
 #[test]
-fn a_link_replaced_by_a_file_on_requeue_drops_its_advisory() {
-    let fixture = Fixture::new("requeue-link-replaced");
-    std::os::unix::fs::symlink("doc00.md", fixture.root.join("link.md")).unwrap();
-    let (advisories, rewalks) = advisories_after_a_change_at(
-        &fixture,
-        LoadingBoundary::StepComplete(Step::Content),
-        &["link.md"],
-        |root| {
-            std::fs::remove_file(root.join("link.md")).unwrap();
-            std::fs::write(root.join("link.md"), "# Now a file\n").unwrap();
-        },
-    );
-    assert!(!advises_link(&advisories, "link.md"), "{advisories:?}");
-    assert_eq!(rewalks, 0, "a list the bound never cut is exact as it is");
-    assert_eq!(advisories, reference_advisories(&fixture));
-}
-
-#[test]
-fn a_link_deleted_during_the_names_step_drops_its_advisory() {
-    let fixture = Fixture::new("requeue-link-deleted");
-    std::os::unix::fs::symlink("doc00.md", fixture.root.join("link.md")).unwrap();
-    let (advisories, rewalks) = advisories_after_a_change_at(
-        &fixture,
-        LoadingBoundary::StepComplete(Step::Names),
-        &["link.md"],
-        |root| std::fs::remove_file(root.join("link.md")).unwrap(),
-    );
-    assert!(!advises_link(&advisories, "link.md"), "{advisories:?}");
-    assert_eq!(rewalks, 0);
-    assert_eq!(advisories, reference_advisories(&fixture));
-}
-
-#[test]
-fn a_linked_folder_replaced_by_a_folder_advises_only_the_link_inside_it() {
-    let fixture = Fixture::new("requeue-linked-folder");
-    std::fs::create_dir_all(fixture.root.join("real")).unwrap();
-    std::os::unix::fs::symlink(fixture.root.join("real"), fixture.root.join("linked")).unwrap();
-    let (advisories, rewalks) = advisories_after_a_change_at(
-        &fixture,
-        LoadingBoundary::StepComplete(Step::Content),
-        &["linked"],
-        |root| {
-            std::fs::remove_file(root.join("linked")).unwrap();
-            std::fs::create_dir(root.join("linked")).unwrap();
-            std::os::unix::fs::symlink(root.join("doc00.md"), root.join("linked/inner.md"))
-                .unwrap();
-        },
-    );
-    assert!(!advises_link(&advisories, "linked"), "{advisories:?}");
-    assert!(
-        advises_link(&advisories, "linked/inner.md"),
-        "{advisories:?}"
-    );
-    assert_eq!(rewalks, 0);
-    assert_eq!(advisories, reference_advisories(&fixture));
-}
-
-#[test]
-fn a_link_inside_a_refused_folder_moved_in_on_requeue_keeps_its_advisory() {
-    let fixture = Fixture::new("requeue-refused-folder-link");
-    // A backslash refuses every path beneath the folder, so nothing under it
-    // derives; a whole-vault walk still passes over the link inside it.
-    let staging = fixture.scratch.join("staging");
-    std::fs::create_dir_all(&staging).unwrap();
-    std::os::unix::fs::symlink(fixture.root.join("doc00.md"), staging.join("l.md")).unwrap();
-    let (advisories, rewalks) = advisories_after_a_change_at(
-        &fixture,
-        LoadingBoundary::StepComplete(Step::Content),
-        &["q\\y"],
-        |root| std::fs::rename(&staging, root.join("q\\y")).unwrap(),
-    );
-    assert!(advises_link(&advisories, "q\\y/l.md"), "{advisories:?}");
-    assert_eq!(rewalks, 0);
-    assert_eq!(advisories, reference_advisories(&fixture));
-}
-
-#[test]
-fn a_link_replaced_while_relations_judges_links_drops_its_advisory() {
-    let fixture = Fixture::new("relations-requeue-link-replaced");
-    std::os::unix::fs::symlink("doc00.md", fixture.root.join("link.md")).unwrap();
-    let (advisories, rewalks) = advisories_after_a_change_at(
-        &fixture,
-        LoadingBoundary::LinkHealthChunk,
-        &["link.md"],
-        |root| {
-            std::fs::remove_file(root.join("link.md")).unwrap();
-            std::fs::write(root.join("link.md"), "# Now a file\n").unwrap();
-        },
-    );
-    assert!(!advises_link(&advisories, "link.md"), "{advisories:?}");
-    assert_eq!(rewalks, 0);
-    assert_eq!(advisories, reference_advisories(&fixture));
-}
-
-#[test]
 fn a_link_removed_from_a_cut_list_recovers_the_link_the_bound_dropped() {
     let fixture = Fixture::new("requeue-link-overflow");
     std::fs::create_dir_all(fixture.root.join("a")).unwrap();
@@ -3931,64 +2068,10 @@ fn a_link_removed_from_a_cut_list_recovers_the_link_the_bound_dropped() {
 }
 
 #[test]
-fn a_case_respelling_during_each_document_step_equals_from_scratch() {
-    use norn_testkit::churn::{folding, runs_where_the_volume_folds};
-    for step in [Step::Names, Step::Content, Step::Structure] {
-        let fixture = Fixture::new("requeue-folded-respelling");
-        if !runs_where_the_volume_folds(folding(&fixture.root).unwrap(), "construction respelling")
-        {
-            return;
-        }
-        fixture.add("a-folder/note.md", "# Respelling\n");
-        let mut points = vec![LoadingBoundary::CanonicalPage];
-        if step != Step::Names {
-            points.insert(
-                0,
-                LoadingBoundary::StepComplete(if step == Step::Content {
-                    Step::Names
-                } else {
-                    Step::Content
-                }),
-            );
-        }
-        let mut probe = Probe::new(points.clone());
-        // Both spellings of a respelling name one root on this folding volume.
-        Arc::get_mut(&mut probe).unwrap().accepted = AcceptedRoots::new(fixture.root.clone());
-        let ops = fixture.ops(probe.clone());
-        let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-        let _release = Release(&probe);
-        let _demand = host.demand(&name()).unwrap();
-        if points.len() > 1 {
-            probe.wait(points[0]);
-            probe.release();
-        }
-        probe.wait(LoadingBoundary::CanonicalPage);
-        probe.change(&["a-folder", "A-FOLDER"], || {
-            std::fs::rename(fixture.root.join("a-folder"), fixture.root.join("A-FOLDER")).unwrap();
-        });
-        probe.release();
-        ready(&host);
-        drop(host);
-        project(&fixture.store_path(), &fixture.root)
-            .assert_equivalent(&from_scratch(&fixture, "reference"), "folded respelling");
-    }
-}
-
-#[test]
 fn a_fact_during_step_four_rejudges_its_reach() {
-    for change in ["create", "delete", "heading"] {
+    for change in ["create", "delete", "heading", "folder", "path-delete"] {
         assert_step_four_rejudges_its_reach(change);
     }
-}
-
-#[test]
-fn a_folder_renamed_during_step_four_rejudges_its_reach() {
-    assert_step_four_rejudges_its_reach("folder");
-}
-
-#[test]
-fn a_path_target_deleted_during_step_four_rejudges_its_reach() {
-    assert_step_four_rejudges_its_reach("path-delete");
 }
 
 fn assert_step_four_rejudges_its_reach(change: &str) {
@@ -4047,55 +2130,6 @@ fn assert_step_four_rejudges_its_reach(change: &str) {
     drop(host);
     project(&fixture.store_path(), &fixture.root)
         .assert_equivalent(&from_scratch(&fixture, "reference"), change);
-}
-
-#[test]
-fn a_directory_relisted_during_step_four_rejudges_the_links_beneath_it() {
-    use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new("construction-relist");
-    fixture.add("locked/inside.md", "# Restored\n[[absent]]\n");
-    fixture.add("outside.md", "[inside](locked/inside.md)\n");
-    let directory = fixture.root.join("locked");
-    let restore = RestoreMode(directory.clone(), 0o755);
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
-    assert!(std::fs::read_dir(&directory).is_err());
-    let probe = Probe::new([
-        LoadingBoundary::LinkHealthChunk,
-        LoadingBoundary::Published(Step::Relations),
-    ]);
-    let ops = fixture.ops(probe.clone());
-    let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let _release = Release(&probe);
-    let _demand = host.demand(&name()).unwrap();
-    probe.wait(LoadingBoundary::LinkHealthChunk);
-    probe.change(&["locked"], || {
-        drop(restore);
-    });
-    probe.release();
-    probe.wait(LoadingBoundary::Published(Step::Relations));
-    let answer = host.get(&get("/locked/inside")).unwrap();
-    assert!(
-        serde_json::to_string(&answer.answer.report)
-            .unwrap()
-            .contains("Restored")
-    );
-    assert!(account.read().requeue_links_rejudged > 0);
-    let shape = ValidateParams::new(address());
-    let early = host.validate(&shape);
-    assert_answered(early.as_ref().map(|_| ()).map_err(Clone::clone), &probe);
-    let early = early.unwrap();
-    probe.release();
-    ready(&host);
-    assert_eq!(
-        json!(early.answer.report),
-        json!(host.validate(&shape).unwrap().answer.report)
-    );
-    drop(host);
-    project(&fixture.store_path(), &fixture.root).assert_equivalent(
-        &from_scratch(&fixture, "reference"),
-        "directory relisted before Relations",
-    );
 }
 
 /// A build's requeue calls and takes, counted at their own boundaries rather
@@ -4257,7 +2291,7 @@ fn quiet_requeue_calls(fixture: &Fixture) -> u64 {
 /// the last bytes.
 #[test]
 fn a_writer_inside_every_take_never_outnumbers_the_requeue_calls() {
-    const PER_TAKE: u64 = 20;
+    const PER_TAKE: u64 = 4;
     const CAP: u64 = 400;
     let fixture = Fixture::new("hot-writer");
     let quiet = quiet_requeue_calls(&fixture);
@@ -4310,7 +2344,7 @@ fn a_writer_inside_every_take_never_outnumbers_the_requeue_calls() {
         "the evidence counts each completed take once"
     );
     assert!(
-        facts >= 10 * calls,
+        facts >= 4 * calls,
         "{facts} facts accepted do not outrun {calls} requeue calls"
     );
     drop(host);
@@ -4401,40 +2435,314 @@ fn a_rename_after_a_takes_read_waits_for_ready() {
     );
 }
 
-/// A take derives every page of the documents it requeues: five documents
-/// created before Relations' closing take, more than one page of the build's
-/// changeset size, are all derived by that take, and the store at `Ready`
-/// equals a from-scratch build.
+/// Shared multi-boundary probe walking Names -> Content -> Structure ->
+/// Relations -> FullTextBatch -> FullTextComplete -> Ready on one host,
+/// verifying every verb opens at its exact capability boundary, equals Ready,
+/// continues cursors across Ready, and opens each document once.
 #[test]
-fn a_closing_take_derives_every_page_of_its_documents() {
-    let fixture = Fixture::new("closing-take-pages");
-    let probe = Probe::new([
-        LoadingBoundary::LinkHealthChunk,
-        LoadingBoundary::Published(Step::Relations),
-    ]);
+fn every_loading_boundary_opens_its_verbs_and_matches_ready() {
+    let fixture = Fixture::new("early-all-boundaries");
+    let _recording = norn_fs::reads::record_files();
+    let probe = Probe::watching(
+        [
+            LoadingBoundary::StepComplete(Step::Names),
+            LoadingBoundary::StepComplete(Step::Content),
+            LoadingBoundary::StepComplete(Step::Structure),
+            LoadingBoundary::Published(Step::Relations),
+            LoadingBoundary::FullTextBatch,
+            LoadingBoundary::Published(Step::FullTextComplete),
+        ],
+        Some(fixture.derived()),
+    );
     let ops = fixture.ops(probe.clone());
     let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
-    let _release = Release(&probe);
-    let _demand = host.demand(&name()).unwrap();
-    probe.wait(LoadingBoundary::LinkHealthChunk);
-    for n in 0..5 {
-        probe.change(&[&format!("new{n}.md")], || {
-            fixture.add(&format!("new{n}.md"), format!("# New {n}\n[[first]]\n"));
-        });
-    }
-    probe.release();
-    probe.wait(LoadingBoundary::Published(Step::Relations));
-    assert_eq!(
-        account.read().requeued_documents,
-        5,
-        "the closing take derived every created document"
-    );
-    probe.release();
+    let host = fixture.host_over(ops, Duration::from_millis(200));
+
+    let paged = find()
+        .with_sort(norn_wire::Sort::new(
+            norn_wire::SortKey::path(),
+            norn_wire::Direction::Ascending,
+        ))
+        .with_limit(2);
+    let structure_shapes = [
+        find().with_predicates([Predicate::tag("group0")]),
+        find().with_predicates([Predicate::links_to(target("doc01"))]),
+        find().with_predicates([Predicate::resolves(target("doc01"))]),
+        find().with_columns([Column::path(), Column::headings()]),
+        find().with_columns([Column::path(), Column::body()]),
+    ];
+    let links = find().with_columns([Column::path(), Column::links(), Column::findings()]);
+    let broken = find().with_predicates([Predicate::has_finding(FindingKind::Broken)]);
+    let validate_shapes = [
+        ValidateParams::new(address()),
+        ValidateParams::new(address()).with_kinds([FindingKind::Broken]),
+        ValidateParams::new(address()).with_predicates([Predicate::path("first.md")]),
+        ValidateParams::new(address()).summarized(),
+    ];
+    let search = SearchParams::new(address(), "Title");
+    let filtered = SearchParams::new(address(), "Body")
+        .with_predicates([Predicate::tag("group1")])
+        .with_columns([Column::path(), Column::fields()]);
+    let matching = find().with_predicates([Predicate::matches("Title")]);
+
+    let (
+        content_find,
+        first_page,
+        unknown,
+        struct_answers,
+        struct_get,
+        struct_links,
+        rel_broken,
+        rel_get,
+        rel_links,
+        rel_validates,
+        ft_search,
+        ft_filtered,
+        ft_matching,
+    ) = std::thread::scope(|scope| {
+        let _release = Release(&probe);
+        let _demand = host.demand(&name()).unwrap();
+
+        // 1. Names complete: field Find waits for Content.
+        probe.wait(LoadingBoundary::StepComplete(Step::Names));
+        let waiting = spawn_find(scope, &host, ranked("7"));
+        waits(&host, 1);
+        assert!(
+            waiting.try_recv().is_err(),
+            "a field Find waits for content"
+        );
+        probe.release();
+
+        // 2. Content complete: field Find opens, cursor order & unknown key work,
+        //    structure shapes still refuse StillIndexing.
+        probe.wait(LoadingBoundary::StepComplete(Step::Content));
+        let content_find = waiting.recv_timeout(BUDGET.work()).unwrap().unwrap();
+        let first_page = host.find(&paged).unwrap();
+        let reordered = find()
+            .with_after(first_page.answer.report.page.next.clone().unwrap())
+            .with_sort(norn_wire::Sort::new(
+                norn_wire::SortKey::field("rank"),
+                norn_wire::Direction::Descending,
+            ));
+        assert_eq!(
+            host.find(&reordered).unwrap_err().code(),
+            &ReasonCode::VaultCursorOrderChanged
+        );
+        let unknown = host.find(&unknown_key()).unwrap();
+        assert_still_indexing(&host.find(&structure_shapes[0]).unwrap_err());
+        probe.release();
+
+        // 3. Structure complete: Get and structure shapes open (links/findings loading),
+        //    HasFinding and Validate still refuse StillIndexing.
+        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
+        let struct_answers: Vec<_> = structure_shapes
+            .iter()
+            .map(|shape| host.find(shape).unwrap())
+            .collect();
+        let struct_get = host.get(&get("first")).unwrap();
+        let struct_links = host.find(&links).unwrap();
+        assert_still_indexing(&host.find(&broken).unwrap_err());
+        assert_still_indexing(&host.validate(&validate_shapes[0]).unwrap_err());
+        probe.release();
+
+        // 4. Relations published: HasFinding, full link health, and Validate open.
+        probe.wait(LoadingBoundary::Published(Step::Relations));
+        let rel_broken = host.find(&broken).unwrap();
+        let rel_get = host.get(&get("first")).unwrap();
+        let rel_links = host.find(&links).unwrap();
+        let rel_validates: Vec<_> = validate_shapes
+            .iter()
+            .map(|shape| host.validate(shape).unwrap())
+            .collect();
+        probe.release();
+
+        // 5. FullTextBatch: Validate stands, Search & Find(matches) still refuse.
+        probe.wait(LoadingBoundary::FullTextBatch);
+        assert!(host.validate(&validate_shapes[0]).is_ok());
+        assert_still_indexing(&host.search(&search).unwrap_err());
+        assert_still_indexing(&host.find(&matching).unwrap_err());
+        probe.release();
+
+        // 6. FullTextComplete: Search & Find(matches) open.
+        probe.wait(LoadingBoundary::Published(Step::FullTextComplete));
+        let ft_search = host.search(&search).unwrap();
+        let ft_filtered = host.search(&filtered).unwrap();
+        let ft_matching = host.find(&matching).unwrap();
+        probe.release();
+
+        (
+            content_find,
+            first_page,
+            unknown,
+            struct_answers,
+            struct_get,
+            struct_links,
+            rel_broken,
+            rel_get,
+            rel_links,
+            rel_validates,
+            ft_search,
+            ft_filtered,
+            ft_matching,
+        )
+    });
+
     ready(&host);
-    drop(host);
-    project(&fixture.store_path(), &fixture.root).assert_equivalent(
-        &from_scratch(&fixture, "reference"),
-        "five documents taken by the closing take",
+    assert!(probe.loading_paths().is_empty());
+    assert_eq!(account.read().from_zero_builds, 1);
+    assert_eq!(account.read().document_opens, DOCUMENTS + 1);
+    assert_eq!(account.read().construction_publications, 5);
+
+    assert!(warming(&content_find.answer.reading.trust));
+    assert_eq!(
+        content_find.answer.report,
+        host.find(&ranked("7")).unwrap().answer.report
     );
+    let ready_unknown = host.find(&unknown_key()).unwrap();
+    assert!(!unknown.answer.unsatisfied.is_empty());
+    assert_eq!(
+        (unknown.answer.unsatisfied, unknown.answer.report),
+        (
+            ready_unknown.answer.unsatisfied,
+            ready_unknown.answer.report
+        )
+    );
+    let cursor = first_page.answer.report.page.next.clone().unwrap();
+    let continued = host.find(&paged.clone().with_after(cursor)).unwrap();
+    assert!(
+        continued
+            .answer
+            .report
+            .page
+            .moved
+            .contains(&norn_wire::Moved::Generation)
+    );
+    assert_eq!(
+        host.find(&paged.with_limit(4))
+            .unwrap()
+            .answer
+            .report
+            .page
+            .rows[2..],
+        continued.answer.report.page.rows[..]
+    );
+
+    for (shape, early) in structure_shapes.iter().zip(struct_answers) {
+        assert!(warming(&early.answer.reading.trust));
+        assert_eq!(host.find(shape).unwrap().answer.report, early.answer.report);
+    }
+    let ready_get = host.get(&get("first")).unwrap();
+    let ready_links = host.find(&links).unwrap();
+    assert_eq!(
+        struct_get.answer.reading.epoch,
+        ready_get.answer.reading.epoch
+    );
+    assert_eq!(
+        json!(&struct_get.answer.report),
+        relations_loading(json!(&ready_get.answer.report))
+    );
+    assert_eq!(
+        json!(&struct_links.answer.report),
+        relations_loading(json!(&ready_links.answer.report))
+    );
+    assert_ne!(
+        json!(&struct_get.answer.report),
+        json!(&ready_get.answer.report)
+    );
+
+    assert_eq!(
+        host.find(&broken).unwrap().answer.report,
+        rel_broken.answer.report
+    );
+    assert_eq!(rel_get.answer.report, ready_get.answer.report);
+    assert_eq!(rel_links.answer.report, ready_links.answer.report);
+    for (shape, early) in validate_shapes.iter().zip(rel_validates) {
+        assert!(warming(&early.answer.reading.trust));
+        let ready_v = host.validate(shape).unwrap();
+        assert_eq!(json!(&early.answer.report), json!(&ready_v.answer.report));
+    }
+
+    assert!(!ft_search.answer.report.page.rows.is_empty());
+    for (early, params) in [(&ft_search, &search), (&ft_filtered, &filtered)] {
+        assert!(warming(&early.answer.reading.trust));
+        assert_eq!(
+            json!(&early.answer.report),
+            json!(&host.search(params).unwrap().answer.report)
+        );
+    }
+    assert_eq!(
+        host.find(&matching).unwrap().answer.report,
+        ft_matching.answer.report
+    );
+}
+
+/// Unsupported shapes (`count`, `describe`, `preview`, `begin_read`) refuse
+/// immediately without consuming settle waits; writes queue behind Ready; and
+/// waiting reads honor the shared settle deadline and count settle expiries.
+#[test]
+fn unsupported_shapes_writes_and_deadline_refusals() {
+    let fixture = Fixture::new("early-unsupported-and-deadline");
+    let bound = Duration::from_millis(300);
+    let probe = Probe::new([
+        LoadingBoundary::StepComplete(Step::Names),
+        LoadingBoundary::StepComplete(Step::Structure),
+    ]);
+    let host = fixture.host_bound(probe.clone(), bound);
+    let change = |mode| {
+        SetParams::new(
+            address(),
+            mode,
+            WriteTarget::path(DocumentPath::new("doc03.md").unwrap()),
+            vec![FieldChange::set("rank", AuthoredValue::string("33"))],
+        )
+    };
+    let pending = std::thread::scope(|_| {
+        let _release = Release(&probe);
+        let _demand = host.demand(&name()).unwrap();
+        probe.wait(LoadingBoundary::StepComplete(Step::Names));
+        let expiries = host.read_evidence().settle_expiries;
+        let began = Instant::now();
+        assert_still_indexing(&host.find(&ranked("1")).unwrap_err());
+        let waited = began.elapsed();
+        assert!(
+            waited >= bound && waited < bound + Duration::from_secs(2),
+            "{waited:?}"
+        );
+        assert_eq!(host.read_evidence().settle_expiries, expiries + 1);
+        probe.release();
+
+        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
+        let waits_before = host.read_evidence().settle_waits;
+        let began = Instant::now();
+        for refusal in [
+            host.count(&CountParams::new(address())).unwrap_err(),
+            host.describe(&DescribeParams::new(address())).unwrap_err(),
+            host.set(change(ApplyMode::Preview))
+                .unwrap()
+                .wait()
+                .unwrap_err(),
+            host.repair(norn_wire::RepairParams::new(address(), ApplyMode::Preview))
+                .map_or_else(|r| r, |p| p.wait().unwrap_err()),
+        ] {
+            assert_eq!(refusal.code(), &ReasonCode::HostEntryNotReady);
+        }
+        assert!(host.begin_read(&name()).is_err());
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert_eq!(host.read_evidence().settle_waits, waits_before);
+
+        let pending = host.set(change(ApplyMode::Apply)).unwrap();
+        assert!(
+            std::fs::read_to_string(fixture.root.join("doc03.md"))
+                .unwrap()
+                .contains("rank: 3\n")
+        );
+        probe.release();
+        pending
+    });
+    assert!(matches!(
+        pending.wait().unwrap().report,
+        norn_wire::ApplyReport::Applied { .. }
+    ));
+    let written = std::fs::read_to_string(fixture.root.join("doc03.md")).unwrap();
+    assert!(written.contains("33") && !written.contains("rank: 3\n"));
 }

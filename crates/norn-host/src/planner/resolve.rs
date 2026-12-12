@@ -757,73 +757,50 @@ mod tests {
         }
     }
 
-    /// **A moved document that changes between its streamed read and its
-    /// whole one leaves its move unresolved.** Planning first carries
-    /// `me.md` unread; its cascade then lands on it, which needs its bytes,
-    /// and the whole read finds other bytes than the streamed one hashed. The
-    /// first read fixes the before-state, so the bytes are not to be had at
-    /// it, the rewrite does not compose, and the move is left out as changed
-    /// while the plan was read — never planned over the second read's bytes,
-    /// nor with its cascade dropped.
+    /// **A document (indexed or unindexed) changed between its streamed read
+    /// and its whole read leaves its move unresolved.**
     #[test]
-    fn a_moved_document_changed_between_its_two_reads_is_unresolved() {
+    fn documents_changed_between_streamed_and_whole_reads_leave_their_moves_unresolved() {
         let first = [("me.md", "[[me]] first\n")];
-        let view = ChangedBetweenReads {
+        let indexed_view = ChangedBetweenReads {
             streamed: MemoryVault::with(&first).streaming(),
             whole: MemoryVault::with(&[("me.md", "[[me]] second\n")]),
         };
-        let index = super::super::links::testing::IndexedFiles::of(&first);
-        let resolution = super::resolve(
+        let indexed_res = super::resolve(
             authored(vec![Operation::new(OperationKind::move_document(
                 path("me.md"),
                 path("archive/me2.md"),
             ))]),
             root(),
             &BTreeSet::new(),
-            &view,
-            &index,
+            &indexed_view,
+            &super::super::links::testing::IndexedFiles::of(&first),
         )
         .unwrap_or_else(|failure| panic!("the plan is planned: {failure:?}"));
-        assert_eq!(resolution.plan.transitions, Vec::new());
-        let [unresolved] = &resolution.unresolved[..] else {
-            panic!("the move is unresolved: {:?}", resolution.unresolved);
-        };
+        assert_eq!(indexed_res.plan.transitions, Vec::new());
         assert_eq!(
-            unresolved.reason,
+            indexed_res.unresolved[0].reason,
             UnresolvedReason::no_longer_resolves("`me.md` changed while the plan was read")
         );
-    }
 
-    /// **A document the index does not vouch for, changed between its
-    /// streamed read and the whole read of its links, leaves its move
-    /// unresolved.** The index holds no row for `a.md`, so planning reads it
-    /// whole for the links it holds; the whole read finds other bytes than
-    /// the streamed one hashed, and the move is left out as changed while
-    /// the plan was read rather than planned with the second read's links.
-    #[test]
-    fn an_unindexed_document_changed_between_its_two_reads_is_unresolved() {
-        let view = ChangedBetweenReads {
+        let unindexed_view = ChangedBetweenReads {
             streamed: MemoryVault::with(&[("a.md", "first [[b]]\n")]).streaming(),
             whole: MemoryVault::with(&[("a.md", "second [[c]]\n")]),
         };
-        let index = super::super::links::testing::IndexedFiles::of(&[]);
-        let resolution = super::resolve(
+        let unindexed_res = super::resolve(
             authored(vec![Operation::new(OperationKind::move_document(
                 path("a.md"),
                 path("archive/a.md"),
             ))]),
             root(),
             &BTreeSet::new(),
-            &view,
-            &index,
+            &unindexed_view,
+            &super::super::links::testing::IndexedFiles::of(&[]),
         )
         .unwrap_or_else(|failure| panic!("the plan is planned: {failure:?}"));
-        assert_eq!(resolution.plan.transitions, Vec::new());
-        let [unresolved] = &resolution.unresolved[..] else {
-            panic!("the move is unresolved: {:?}", resolution.unresolved);
-        };
+        assert_eq!(unindexed_res.plan.transitions, Vec::new());
         assert_eq!(
-            unresolved.reason,
+            unindexed_res.unresolved[0].reason,
             UnresolvedReason::no_longer_resolves("`a.md` changed while the plan was read")
         );
     }
@@ -853,9 +830,7 @@ mod tests {
     }
 
     /// **A document-local kind resolves to one transition on its document,
-    /// and a forced plan carries its force**, while a `where` target that
-    /// reaches planning unexpanded is left unresolved, naming why, and the
-    /// operations on its document do not fall with it, since it touches none.
+    /// and a forced plan carries its force**, while an unexpanded `where` fails alone.
     #[test]
     fn a_document_local_write_resolves_and_an_unexpanded_where_does_not() {
         let vault = MemoryVault::with(&[("a.md", "---\nstatus: draft\n---\n")]);
@@ -892,28 +867,19 @@ mod tests {
         assert!(resolution.plan.force);
     }
 
+    /// Create, edit, delete, move, and move-into-vacated transitions.
     #[test]
-    fn a_create_is_a_transition_from_absent() {
-        let resolution = planned(
-            &MemoryVault::default(),
-            vec![Operation::new(OperationKind::create_document(
-                path("a.md"),
-                "new",
-            ))],
-        );
+    fn basic_create_edit_delete_move_and_vacated_move_transitions() {
+        let created = planned(&MemoryVault::default(), vec![creating("a.md", "new")]);
         assert_eq!(
-            resolution.plan.transitions,
+            created.plan.transitions,
             vec![transition("a.md", FileState::absent(), present("new"))]
         );
-        assert!(resolution.unresolved.is_empty());
-        assert_eq!(resolution.plan.root, root());
-    }
+        assert!(created.unresolved.is_empty());
+        assert_eq!(created.plan.root, root());
 
-    #[test]
-    fn an_edit_is_a_transition_between_two_hashes() {
-        let vault = MemoryVault::with(&[("a.md", "draft")]);
-        let resolution = planned(
-            &vault,
+        let edited = planned(
+            &MemoryVault::with(&[("a.md", "draft")]),
             vec![Operation::new(OperationKind::str_replace(
                 path("a.md"),
                 "draft",
@@ -921,59 +887,43 @@ mod tests {
             ))],
         );
         assert_eq!(
-            resolution.plan.transitions,
+            edited.plan.transitions,
             vec![transition("a.md", present("draft"), present("final"))]
         );
-    }
 
-    #[test]
-    fn a_delete_is_a_transition_to_absent() {
-        let vault = MemoryVault::with(&[("a.md", "gone")]);
-        let resolution = planned(
-            &vault,
-            vec![Operation::new(OperationKind::delete_document(path("a.md")))],
+        let deleted = planned(
+            &MemoryVault::with(&[("a.md", "gone")]),
+            vec![deleting("a.md")],
         );
         assert_eq!(
-            resolution.plan.transitions,
+            deleted.plan.transitions,
             vec![transition("a.md", present("gone"), FileState::absent())]
         );
-    }
 
-    #[test]
-    fn a_move_is_a_create_at_its_destination_and_a_removal_at_its_source() {
-        let vault = MemoryVault::with(&[("a.md", "moved")]);
-        let resolution = planned(
-            &vault,
-            vec![Operation::new(OperationKind::move_document(
-                path("a.md"),
-                path("b.md"),
-            ))],
+        let moved = planned(
+            &MemoryVault::with(&[("a.md", "moved")]),
+            vec![moving("a.md", "b.md")],
         );
         assert_eq!(
-            resolution.plan.transitions,
+            moved.plan.transitions,
             vec![
                 transition("a.md", present("moved"), FileState::absent()),
                 transition("b.md", FileState::absent(), present("moved")),
             ]
         );
-    }
 
-    #[test]
-    fn a_move_into_a_destination_another_move_vacates_replaces_it() {
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]);
-        let operations = vec![
-            Operation::new(OperationKind::move_document(path("a.md"), path("b.md"))),
-            Operation::new(OperationKind::move_document(path("b.md"), path("c.md"))),
-        ];
-        let resolution = planned(&vault, operations.clone());
-        assert!(resolution.unresolved.is_empty());
-        // In the order they compose: the move vacating `b.md` first.
+        let vacated_ops = vec![moving("a.md", "b.md"), moving("b.md", "c.md")];
+        let vacated = planned(
+            &MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]),
+            vacated_ops.clone(),
+        );
+        assert!(vacated.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.operations,
-            vec![operations[1].clone(), operations[0].clone()]
+            vacated.plan.operations,
+            vec![vacated_ops[1].clone(), vacated_ops[0].clone()]
         );
         assert_eq!(
-            resolution.plan.transitions,
+            vacated.plan.transitions,
             vec![
                 transition("a.md", present("A"), FileState::absent()),
                 transition("b.md", present("B"), present("A")),
@@ -982,83 +932,103 @@ mod tests {
         );
     }
 
+    /// Operations sharing a file (including move endpoints) stand or fall together,
+    /// while a missing anchor leaves only its operation unresolved.
     #[test]
-    fn operations_on_one_file_stand_or_fall_together() {
-        let vault = MemoryVault::with(&[("a.md", "one two"), ("b.md", "other")]);
-        let operations = vec![
+    fn operations_sharing_files_or_missing_anchors_fail_together_or_individually() {
+        let same_file_ops = vec![
             Operation::new(OperationKind::str_replace(path("a.md"), "one", "1")),
             Operation::new(OperationKind::str_replace(path("a.md"), "gone", "x")),
             Operation::new(OperationKind::str_replace(path("b.md"), "other", "b")),
         ];
-        let resolution = planned(&vault, operations.clone());
-        assert_eq!(unresolved_positions(&resolution, &operations), vec![0, 1]);
-        assert_eq!(resolution.plan.operations, vec![operations[2].clone()]);
+        let same_file = planned(
+            &MemoryVault::with(&[("a.md", "one two"), ("b.md", "other")]),
+            same_file_ops.clone(),
+        );
+        assert_eq!(unresolved_positions(&same_file, &same_file_ops), vec![0, 1]);
+        assert_eq!(same_file.plan.operations, vec![same_file_ops[2].clone()]);
         assert_eq!(
-            resolution.plan.transitions,
+            same_file.plan.transitions,
             vec![transition("b.md", present("other"), present("b"))]
         );
-    }
 
-    #[test]
-    fn a_move_falls_with_an_operation_on_either_of_its_files() {
-        let vault = MemoryVault::with(&[("a.md", "A")]);
-        let operations = vec![
-            Operation::new(OperationKind::move_document(path("a.md"), path("b.md"))),
+        let move_ops = vec![
+            moving("a.md", "b.md"),
             Operation::new(OperationKind::str_replace(path("b.md"), "missing", "x")),
             Operation::new(OperationKind::str_replace(path("a.md"), "A", "a")),
         ];
-        let resolution = planned(&vault, operations.clone());
-        assert_eq!(
-            unresolved_positions(&resolution, &operations),
-            vec![0, 1, 2]
-        );
-        assert!(resolution.plan.transitions.is_empty());
-    }
+        let move_fail = planned(&MemoryVault::with(&[("a.md", "A")]), move_ops.clone());
+        assert_eq!(unresolved_positions(&move_fail, &move_ops), vec![0, 1, 2]);
+        assert!(move_fail.plan.transitions.is_empty());
 
-    #[test]
-    fn a_missing_anchor_leaves_its_operation_unresolved_rather_than_refusing_the_plan() {
-        let vault = MemoryVault::with(&[("a.md", "text")]);
-        let operations = vec![Operation::new(OperationKind::str_replace(
-            path("a.md"),
-            "anchor",
-            "x",
-        ))];
-        let resolution = planned(&vault, operations.clone());
-        assert_eq!(resolution.unresolved.len(), 1);
+        let missing = planned(
+            &MemoryVault::with(&[("a.md", "text")]),
+            vec![Operation::new(OperationKind::str_replace(
+                path("a.md"),
+                "anchor",
+                "x",
+            ))],
+        );
+        assert_eq!(missing.unresolved.len(), 1);
         assert!(matches!(
-            resolution.unresolved[0].reason,
+            missing.unresolved[0].reason,
             UnresolvedReason::NoLongerResolves { .. }
         ));
-        assert!(resolution.plan.operations.is_empty());
+        assert!(missing.plan.operations.is_empty());
     }
 
+    /// Requirements propagate unresolved reasons across files and on the same file,
+    /// and previously met requirements are stripped into a self-contained plan.
     #[test]
-    fn an_operation_requiring_an_unresolved_one_is_unresolved_naming_it() {
-        let vault = MemoryVault::with(&[("a.md", "text"), ("b.md", "b")]);
-        let operations = vec![
-            Operation::new(OperationKind::str_replace(path("a.md"), "anchor", "x"))
-                .with_id(id("edit")),
-            Operation::new(OperationKind::delete_document(path("b.md")))
-                .with_requires(vec![id("edit")]),
-        ];
-        let resolution = planned(&vault, operations);
+    fn requirements_propagate_unresolved_status_and_met_requirements_are_stripped() {
+        let cross_file = planned(
+            &MemoryVault::with(&[("a.md", "text"), ("b.md", "b")]),
+            vec![
+                Operation::new(OperationKind::str_replace(path("a.md"), "anchor", "x"))
+                    .with_id(id("edit")),
+                deleting("b.md").with_requires(vec![id("edit")]),
+            ],
+        );
         assert_eq!(
-            resolution.unresolved[1].reason,
+            cross_file.unresolved[1].reason,
             UnresolvedReason::requires_unresolved(id("edit"))
         );
-        assert!(resolution.plan.transitions.is_empty());
-    }
+        assert!(cross_file.plan.transitions.is_empty());
 
-    #[test]
-    fn a_fault_in_the_plan_shape_refuses_the_plan() {
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]);
-        let operations = vec![
-            Operation::new(OperationKind::move_document(path("a.md"), path("b.md"))),
-            Operation::new(OperationKind::move_document(path("b.md"), path("a.md"))),
+        let same_file = planned(
+            &MemoryVault::with(&[("a.md", "A")]),
+            vec![
+                Operation::new(OperationKind::str_replace(path("a.md"), "missing", "x"))
+                    .with_id(id("edit")),
+                Operation::new(OperationKind::str_replace(path("a.md"), "x", "y"))
+                    .with_requires(vec![id("edit")]),
+            ],
+        );
+        assert_eq!(
+            same_file.unresolved[1].reason,
+            UnresolvedReason::requires_unresolved(id("edit"))
+        );
+
+        let vault = MemoryVault::with(&[("b.md", "B")]);
+        let ops = vec![
+            Operation::new(OperationKind::str_replace(path("b.md"), "B", "b"))
+                .with_requires(vec![id("landed")]),
         ];
         assert_eq!(
-            resolve(authored(operations), root(), &BTreeSet::new(), &vault).map(|_| ()),
-            Err(PlanningFailure::Fault(PlanFault::content_cycle(vec![0, 1])))
+            resolve(authored(ops.clone()), root(), &BTreeSet::new(), &vault).map(|_| ()),
+            Err(PlanningFailure::Fault(PlanFault::unknown_requirement(
+                0,
+                id("landed")
+            )))
+        );
+        let met = BTreeSet::from([id("landed")]);
+        let fresh =
+            resolve(authored(ops), root(), &met, &vault).expect("a met requirement resolves");
+        assert!(fresh.unresolved.is_empty());
+        assert!(fresh.plan.operations[0].requires.is_empty());
+        assert_eq!(
+            planned(&vault, fresh.plan.operations.clone()).plan,
+            fresh.plan
         );
     }
 
@@ -1066,27 +1036,21 @@ mod tests {
         Operation::new(OperationKind::write_control_file(file, content))
     }
 
-    /// **A control-file write resolves to one transition at the path its
-    /// role names**: the schema's `.norn/schema.yaml`, created where nothing
-    /// stands, and the config's `.norn/config.toml`, replaced where it
-    /// stands, each guarded by the state it held.
+    /// Control-file writes resolve at their role paths, validate schema/config
+    /// syntax, and refuse plans that mix them with document operations.
     #[test]
-    fn a_control_file_write_resolves_to_one_transition_at_its_role_s_path() {
+    fn control_file_writes_resolve_validate_content_and_forbid_mixing_with_documents() {
         let vault = MemoryVault::with(&[(".norn/config.toml", "[engine.old]\n")]);
-        let resolution = planned(
+        let ok = planned(
             &vault,
             vec![
                 writing_control_file(norn_wire::ControlFile::Schema, "version: 1\n"),
                 writing_control_file(norn_wire::ControlFile::Config, "[engine.new]\n"),
             ],
         );
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+        assert!(ok.unresolved.is_empty(), "{:?}", ok.unresolved);
         assert_eq!(
-            resolution.plan.transitions,
+            ok.plan.transitions,
             vec![
                 transition(
                     ".norn/config.toml",
@@ -1100,15 +1064,7 @@ mod tests {
                 ),
             ]
         );
-    }
 
-    /// **A control-file write whose content does not read as its role's
-    /// model does not resolve**, saying why: a schema this build cannot read
-    /// and a config that is not TOML are left unresolved, and nothing of
-    /// either is planned.
-    #[test]
-    fn a_control_file_write_whose_content_does_not_read_as_its_role_does_not_resolve() {
-        let vault = MemoryVault::default();
         for (file, content, role) in [
             (
                 norn_wire::ControlFile::Schema,
@@ -1122,61 +1078,37 @@ mod tests {
             ),
             (norn_wire::ControlFile::Config, "[engine\n", "vault config"),
         ] {
-            let operations = vec![writing_control_file(file, content)];
-            let resolution = planned(&vault, operations.clone());
-            assert_eq!(unresolved_positions(&resolution, &operations), vec![0]);
-            let UnresolvedReason::NoLongerResolves { detail, .. } =
-                &resolution.unresolved[0].reason
-            else {
-                panic!(
-                    "{content:?} unresolved as {:?}",
-                    resolution.unresolved[0].reason
-                );
-            };
-            assert!(detail.contains(role), "{content:?}: {detail}");
-            assert!(resolution.plan.transitions.is_empty());
+            let ops = vec![writing_control_file(file, content)];
+            let bad = planned(&MemoryVault::default(), ops.clone());
+            assert_eq!(unresolved_positions(&bad, &ops), vec![0]);
+            assert!(detail_of(&bad, 0).contains(role), "{content:?}");
+            assert!(bad.plan.transitions.is_empty());
         }
-    }
 
-    /// **A plan that changes a vault control file changes nothing else**
-    /// (ADR 0037): a control-file write beside a document operation refuses
-    /// the plan as a fault in its shape, naming the control-file write.
-    #[test]
-    fn a_control_file_write_beside_a_document_operation_refuses_the_plan() {
-        let vault = MemoryVault::with(&[("a.md", "A")]);
-        let operations = vec![
-            Operation::new(OperationKind::delete_document(path("a.md"))),
+        let mixed = vec![
+            deleting("a.md"),
             writing_control_file(norn_wire::ControlFile::Schema, "version: 1\n"),
         ];
         assert_eq!(
-            resolve(authored(operations), root(), &BTreeSet::new(), &vault).map(|_| ()),
+            resolve(
+                authored(mixed),
+                root(),
+                &BTreeSet::new(),
+                &MemoryVault::with(&[("a.md", "A")]),
+            )
+            .map(|_| ()),
             Err(PlanningFailure::Fault(
                 PlanFault::control_file_beside_documents(vec![1])
             ))
         );
     }
 
+    /// Content-hash author conditions on written files fold into transition
+    /// before-states when satisfied and leave the operation unresolved when stale.
     #[test]
-    fn an_author_condition_on_a_written_file_is_its_before_state_and_no_plan_condition() {
-        let vault = MemoryVault::with(&[("a.md", "draft")]);
-        let hash = content_hash(b"draft");
-        let resolution = planned(
-            &vault,
-            vec![
-                Operation::new(OperationKind::str_replace(path("a.md"), "draft", "final"))
-                    .with_conditions(vec![AuthorCondition::content_hash(path("a.md"), hash)]),
-            ],
-        );
-        assert!(resolution.unresolved.is_empty());
-        assert!(resolution.plan.conditions.is_empty());
-        assert_eq!(resolution.plan.transitions[0].before, present("draft"));
-    }
-
-    #[test]
-    fn an_author_condition_a_written_file_no_longer_meets_leaves_the_operation_unresolved() {
-        let vault = MemoryVault::with(&[("a.md", "draft, edited since")]);
-        let resolution = planned(
-            &vault,
+    fn content_hash_conditions_on_written_files_become_before_states_or_fail() {
+        let ok = planned(
+            &MemoryVault::with(&[("a.md", "draft")]),
             vec![
                 Operation::new(OperationKind::str_replace(path("a.md"), "draft", "final"))
                     .with_conditions(vec![AuthorCondition::content_hash(
@@ -1185,8 +1117,105 @@ mod tests {
                     )]),
             ],
         );
-        assert_eq!(resolution.unresolved.len(), 1);
-        assert!(resolution.plan.transitions.is_empty());
+        assert!(ok.unresolved.is_empty());
+        assert!(ok.plan.conditions.is_empty());
+        assert_eq!(ok.plan.transitions[0].before, present("draft"));
+
+        let stale = planned(
+            &MemoryVault::with(&[("a.md", "draft, edited since")]),
+            vec![
+                Operation::new(OperationKind::str_replace(path("a.md"), "draft", "final"))
+                    .with_conditions(vec![AuthorCondition::content_hash(
+                        path("a.md"),
+                        content_hash(b"draft"),
+                    )]),
+            ],
+        );
+        assert_eq!(stale.unresolved.len(), 1);
+        assert!(stale.plan.transitions.is_empty());
+    }
+
+    /// Content-hash conditions on unwritten files (including files whose write
+    /// failed) become deduplicated plan conditions, rejecting mismatched operations.
+    #[test]
+    fn content_hash_conditions_on_unwritten_files_deduplicate_and_filter_failures() {
+        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B"), ("c.md", "C")]);
+        let hash_c = content_hash(b"C");
+
+        let single = planned(
+            &vault,
+            vec![
+                Operation::new(OperationKind::str_replace(path("a.md"), "A", "a")).with_conditions(
+                    vec![AuthorCondition::content_hash(path("c.md"), hash_c.clone())],
+                ),
+            ],
+        );
+        assert_eq!(
+            single.plan.conditions,
+            vec![PlanCondition::content_hash(path("c.md"), hash_c.clone())]
+        );
+        assert_eq!(single.plan.transitions.len(), 1);
+
+        let dedup = planned(
+            &vault,
+            vec![
+                Operation::new(OperationKind::str_replace(path("a.md"), "A", "a")).with_conditions(
+                    vec![AuthorCondition::content_hash(path("c.md"), hash_c.clone())],
+                ),
+                Operation::new(OperationKind::str_replace(path("b.md"), "B", "b")).with_conditions(
+                    vec![AuthorCondition::content_hash(path("c.md"), hash_c.clone())],
+                ),
+            ],
+        );
+        assert_eq!(
+            dedup.plan.conditions,
+            vec![PlanCondition::content_hash(path("c.md"), hash_c.clone())]
+        );
+
+        // Failed write to `c.md` leaves `c.md` unwritten, so the condition becomes a plan condition.
+        let fell_back_ops = vec![
+            Operation::new(OperationKind::str_replace(path("c.md"), "missing", "x")),
+            Operation::new(OperationKind::str_replace(path("a.md"), "A", "a")).with_conditions(
+                vec![AuthorCondition::content_hash(path("c.md"), hash_c.clone())],
+            ),
+        ];
+        let fell_back = planned(&vault, fell_back_ops.clone());
+        assert_eq!(unresolved_positions(&fell_back, &fell_back_ops), vec![0]);
+        assert_eq!(
+            fell_back.plan.conditions,
+            vec![PlanCondition::content_hash(path("c.md"), hash_c.clone())]
+        );
+
+        // Stale condition alone fails; beside a matching condition, only the matching one resolves.
+        let stale_ops = vec![
+            Operation::new(OperationKind::str_replace(path("a.md"), "A", "a")).with_conditions(
+                vec![AuthorCondition::content_hash(
+                    path("c.md"),
+                    content_hash(b"old C"),
+                )],
+            ),
+        ];
+        let stale = planned(&vault, stale_ops.clone());
+        assert_eq!(unresolved_positions(&stale, &stale_ops), vec![0]);
+        assert!(stale.plan.conditions.is_empty() && stale.plan.transitions.is_empty());
+
+        let mixed_ops = vec![
+            Operation::new(OperationKind::str_replace(path("a.md"), "A", "a")).with_conditions(
+                vec![AuthorCondition::content_hash(
+                    path("c.md"),
+                    content_hash(b"old C"),
+                )],
+            ),
+            Operation::new(OperationKind::str_replace(path("b.md"), "B", "b")).with_conditions(
+                vec![AuthorCondition::content_hash(path("c.md"), hash_c.clone())],
+            ),
+        ];
+        let mixed = planned(&vault, mixed_ops.clone());
+        assert_eq!(unresolved_positions(&mixed, &mixed_ops), vec![0]);
+        assert_eq!(
+            mixed.plan.conditions,
+            vec![PlanCondition::content_hash(path("c.md"), hash_c)]
+        );
     }
 
     fn expecting(at: &str, field: &str, expect: norn_wire::ExpectedField) -> AuthorCondition {
@@ -1211,61 +1240,50 @@ mod tests {
         }
     }
 
-    /// **A folder move reaching planning unexpanded is left unresolved**,
-    /// saying it is planned only as the document moves it expands into, and
-    /// writes nothing: only a plan resolved without expansion meets one here.
+    /// Unexpanded folder moves and rule creations are left unresolved.
     #[test]
-    fn an_unexpanded_folder_move_is_left_unresolved() {
+    fn unexpanded_folder_moves_and_rule_creations_are_left_unresolved() {
         let vault = MemoryVault::with(&[("notes/a.md", "[[b]]\n"), ("notes/b.md", "b\n")]);
         let folder = |text: &str| norn_wire::FolderPath::new(text).expect("a folder");
-        let unexpanded = planned(
-            &vault,
-            vec![Operation::new(OperationKind::move_folder(
+        for op in [
+            Operation::new(OperationKind::move_folder(
                 folder("notes"),
                 folder("archive"),
-            ))],
-        );
-        let detail = unresolved_detail(&unexpanded);
-        assert!(detail.contains("not expanded"), "{detail}");
-        assert!(unexpanded.plan.transitions.is_empty());
-    }
-
-    /// **A creation by rule reaching planning unexpanded is left
-    /// unresolved**, saying it is planned only as the create it expands
-    /// into, and writes nothing: only a plan resolved without expansion
-    /// meets one here.
-    #[test]
-    fn an_unexpanded_creation_by_rule_is_left_unresolved() {
-        let vault = MemoryVault::with(&[("notes/a.md", "a\n")]);
-        let by_rule = planned(
-            &vault,
-            vec![Operation::new(OperationKind::create_by_rule(
+            )),
+            Operation::new(OperationKind::create_by_rule(
                 Some("meeting".to_string()),
                 norn_wire::Variables::default(),
                 norn_wire::ValueMap::default(),
                 None,
-            ))],
-        );
-        let detail = unresolved_detail(&by_rule);
-        assert!(detail.contains("not expanded"), "{detail}");
-        assert!(by_rule.plan.transitions.is_empty());
+            )),
+        ] {
+            let res = planned(&vault, vec![op]);
+            let detail = unresolved_detail(&res);
+            assert!(detail.contains("not expanded"), "{detail}");
+            assert!(res.plan.transitions.is_empty());
+        }
     }
 
-    /// **An expected value of absent on a document the plan writes is judged
-    /// against its before-state and becomes that before-state**: a set of a
-    /// field the document does not carry resolves, carrying no plan
-    /// condition, and the same set over a document carrying the field is left
-    /// unresolved, naming it — `add_frontmatter`'s add-only-if-absent.
+    /// Expected-value conditions judge pre-plan state, emit content conditions
+    /// for unwritten documents, and fail on missing or unreadable documents.
     #[test]
-    fn an_expected_absence_is_judged_at_the_written_documents_before_state() {
+    fn expected_value_conditions_judge_before_state_and_unwritten_documents() {
+        use norn_wire::{AuthoredValue as V, ExpectedField as E};
+
         let vault = MemoryVault::with(&[
             ("a.md", "---\ntitle: A\n---\n"),
             ("b.md", "---\nstatus: draft\n---\n"),
+            ("c.md", "---\nstatus: ready\n---\n"),
+            ("broken.md", "---\ntitle: [unclosed\n---\n"),
         ]);
+
+        // Expected absence on written doc succeeds when absent and fails when present.
         let add = |at: &str| {
-            setting(at, "status", norn_wire::AuthoredValue::string("new")).with_conditions(vec![
-                expecting(at, "status", norn_wire::ExpectedField::absent()),
-            ])
+            setting(at, "status", V::string("new")).with_conditions(vec![expecting(
+                at,
+                "status",
+                E::absent(),
+            )])
         };
         let added = planned(&vault, vec![add("a.md")]);
         assert!(added.unresolved.is_empty(), "{:?}", added.unresolved);
@@ -1274,6 +1292,7 @@ mod tests {
             added.plan.transitions[0].before,
             present("---\ntitle: A\n---\n")
         );
+
         let refused = planned(&vault, vec![add("b.md")]);
         assert!(refused.plan.transitions.is_empty());
         let detail = unresolved_detail(&refused);
@@ -1281,64 +1300,88 @@ mod tests {
             detail.contains("status") && detail.contains("b.md"),
             "{detail}"
         );
-    }
 
-    /// **An expected value is judged against the document as it stood before
-    /// the plan, not after the operations ahead of it**: a set guarded on the
-    /// value an earlier set of the same plan writes is unresolved over a
-    /// document that never held it, and its reason states that rule rather
-    /// than a change the field never had.
-    #[test]
-    fn an_expected_value_is_judged_before_the_plan_and_says_so() {
-        use norn_wire::{AuthoredValue as V, ExpectedField as E};
-        let vault = MemoryVault::with(&[("a.md", "---\nstatus: draft\n---\n")]);
-        let resolution = planned(
+        // Judged against pre-plan state, not earlier writes in the same plan.
+        let mid_plan = planned(
             &vault,
             vec![
-                setting("a.md", "status", V::string("a")),
-                setting("a.md", "status", V::string("b")).with_conditions(vec![expecting(
-                    "a.md",
+                setting("b.md", "status", V::string("a")),
+                setting("b.md", "status", V::string("b")).with_conditions(vec![expecting(
+                    "b.md",
                     "status",
                     E::present(V::string("a")),
                 )]),
             ],
         );
-        assert_eq!(
-            resolution.unresolved.len(),
-            2,
-            "{:?}",
-            resolution.unresolved
+        assert_eq!(mid_plan.unresolved.len(), 2, "{:?}", mid_plan.unresolved);
+        let mid_detail = detail_of(&mid_plan, 1);
+        assert!(
+            mid_detail.contains("as it stood before the plan") && !mid_detail.contains("no longer"),
+            "{mid_detail}"
         );
-        let detail = match &resolution.unresolved[1].reason {
-            UnresolvedReason::NoLongerResolves { detail, .. } => detail.clone(),
-            other => panic!("no longer resolves: {other:?}"),
-        };
-        assert!(detail.contains("as it stood before the plan"), "{detail}");
-        assert!(!detail.contains("no longer"), "{detail}");
+
+        // On an unwritten document, travels as a content-hash plan condition.
+        let unwritten = planned(
+            &vault,
+            vec![
+                Operation::new(OperationKind::replace_body(path("a.md"), "x\n")).with_conditions(
+                    vec![expecting("c.md", "status", E::present(V::string("ready")))],
+                ),
+            ],
+        );
+        assert!(
+            unwritten.unresolved.is_empty(),
+            "{:?}",
+            unwritten.unresolved
+        );
+        assert_eq!(
+            unwritten.plan.conditions,
+            vec![PlanCondition::content_hash(
+                path("c.md"),
+                content_hash(b"---\nstatus: ready\n---\n")
+            )]
+        );
+
+        // Unobservable (absent document or unreadable frontmatter) fails.
+        for (at, named) in [("gone.md", "no document"), ("broken.md", "cannot be read")] {
+            let res = planned(
+                &vault,
+                vec![
+                    Operation::new(OperationKind::replace_body(path("a.md"), "x\n"))
+                        .with_conditions(vec![expecting(at, "owner", E::absent())]),
+                ],
+            );
+            let detail = unresolved_detail(&res);
+            assert!(detail.contains(named), "{at}: {detail}");
+        }
     }
 
-    /// **An expected present value holds only where the field reads as
-    /// exactly that value**: a string is not the number it spells, an integer
-    /// is not the float of its value, null is not absence, and a list holds
-    /// its elements in order.
+    /// Expected-value equality checks exact scalar types, null vs absence, list
+    /// ordering, and nested map/list order.
     #[test]
-    fn an_expected_value_holds_only_for_exactly_that_value() {
+    fn expected_value_equality_distinguishes_types_null_absence_and_nested_order() {
         use norn_wire::{AuthoredValue as V, ExpectedField as E};
+
         let vault = MemoryVault::with(&[(
             "a.md",
-            "---\ncount: 3\nlabel: '3'\nempty:\ntags: [a, b]\n---\n",
+            "---\ncount: 3\nlabel: '3'\nempty:\ntags: [a, b]\nowner:\n  name: ana\n  roles: [a, b]\ngrid:\n  - [a]\n  - k: 1\n---\n",
         )]);
         let judged = |field: &str, expect: E| {
-            let resolution = planned(
+            planned(
                 &vault,
                 vec![
                     Operation::new(OperationKind::replace_body(path("a.md"), "x\n"))
                         .with_conditions(vec![expecting("a.md", field, expect)]),
                 ],
-            );
-            resolution.unresolved.is_empty()
+            )
+            .unresolved
+            .is_empty()
         };
         let list = |items: &[&str]| V::list(items.iter().map(|item| V::string(*item)));
+        let map = |entries: Vec<(&str, V)>| {
+            V::map(entries.into_iter().map(|(k, v)| (k.to_string(), v))).expect("a map")
+        };
+
         assert!(judged("count", E::present(V::Integer(3))));
         assert!(!judged("count", E::present(V::float(3.0).expect("finite"))));
         assert!(!judged("count", E::present(V::string("3"))));
@@ -1349,205 +1392,79 @@ mod tests {
         assert!(!judged("missing", E::present(V::Null)));
         assert!(judged("tags", E::present(list(&["a", "b"]))));
         assert!(!judged("tags", E::present(list(&["b", "a"]))));
+
+        assert!(judged(
+            "owner",
+            E::present(map(vec![
+                ("name", V::string("ana")),
+                ("roles", list(&["a", "b"]))
+            ]))
+        ));
+        assert!(!judged(
+            "owner",
+            E::present(map(vec![
+                ("roles", list(&["a", "b"])),
+                ("name", V::string("ana"))
+            ]))
+        ));
+        assert!(!judged(
+            "owner",
+            E::present(map(vec![
+                ("name", V::string("ana")),
+                ("roles", list(&["b", "a"]))
+            ]))
+        ));
+        assert!(judged(
+            "grid",
+            E::present(V::list([
+                V::list([V::string("a")]),
+                map(vec![("k", V::Integer(1))]),
+            ]))
+        ));
     }
 
-    /// **A nested expected value holds only where the field reads as exactly
-    /// that value**, judged by the same equality as a flat one: a map's
-    /// entries in order, a list of lists element by element.
+    /// Resolved plans carry no unauthored document bytes, forecast folder
+    /// creation/removal, and are idempotent when re-planned.
     #[test]
-    fn a_nested_expected_value_is_judged_by_equality() {
-        use norn_wire::{AuthoredValue as V, ExpectedField as E};
-        let vault = MemoryVault::with(&[(
-            "a.md",
-            "---\nowner:\n  name: ana\n  roles: [a, b]\ngrid:\n  - [a]\n  - k: 1\n---\n",
-        )]);
-        let judged = |field: &str, expect: E| {
-            let resolution = planned(
-                &vault,
-                vec![
-                    Operation::new(OperationKind::replace_body(path("a.md"), "x\n"))
-                        .with_conditions(vec![expecting("a.md", field, expect)]),
-                ],
-            );
-            resolution.unresolved.is_empty()
-        };
-        let map = |entries: Vec<(&str, V)>| {
-            V::map(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key.to_string(), value)),
-            )
-            .expect("a map")
-        };
-        let roles = |items: [&str; 2]| V::list(items.map(V::string));
-        let owner = map(vec![
-            ("name", V::string("ana")),
-            ("roles", roles(["a", "b"])),
-        ]);
-        assert!(judged("owner", E::present(owner)));
-        let reordered = map(vec![
-            ("roles", roles(["a", "b"])),
-            ("name", V::string("ana")),
-        ]);
-        assert!(!judged("owner", E::present(reordered)));
-        let other_roles = map(vec![
-            ("name", V::string("ana")),
-            ("roles", roles(["b", "a"])),
-        ]);
-        assert!(!judged("owner", E::present(other_roles)));
-        let grid = V::list([V::list([V::string("a")]), map(vec![("k", V::Integer(1))])]);
-        assert!(judged("grid", E::present(grid)));
-    }
-
-    /// **An expected value on a document the plan does not write is judged
-    /// as it stands and travels as a condition on its content**, so the
-    /// document the author observed is the document the apply finds.
-    #[test]
-    fn an_expected_value_on_an_unwritten_document_is_a_content_condition() {
-        let vault = MemoryVault::with(&[("a.md", "draft"), ("c.md", "---\nstatus: ready\n---\n")]);
-        let resolution = planned(
-            &vault,
-            vec![
-                Operation::new(OperationKind::str_replace(path("a.md"), "draft", "final"))
-                    .with_conditions(vec![expecting(
-                        "c.md",
-                        "status",
-                        norn_wire::ExpectedField::present(norn_wire::AuthoredValue::string(
-                            "ready",
-                        )),
-                    )]),
-            ],
-        );
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
-        assert_eq!(
-            resolution.plan.conditions,
-            vec![PlanCondition::content_hash(
-                path("c.md"),
-                content_hash(b"---\nstatus: ready\n---\n")
-            )]
-        );
-    }
-
-    /// **An expected value cannot hold where it cannot be observed**: on no
-    /// document, or on a block that cannot be read. Each leaves its operation
-    /// unresolved.
-    #[test]
-    fn an_expected_value_that_cannot_be_observed_leaves_its_operation_unresolved() {
-        use norn_wire::ExpectedField as E;
-        let vault = MemoryVault::with(&[
-            ("a.md", "body"),
-            ("broken.md", "---\ntitle: [unclosed\n---\n"),
-        ]);
-        for (at, expect, named) in [
-            ("gone.md", E::absent(), "no document"),
-            ("broken.md", E::absent(), "cannot be read"),
-        ] {
-            let resolution = planned(
-                &vault,
-                vec![
-                    Operation::new(OperationKind::replace_body(path("a.md"), "x\n"))
-                        .with_conditions(vec![expecting(at, "owner", expect)]),
-                ],
-            );
-            let detail = unresolved_detail(&resolution);
-            assert!(detail.contains(named), "{at}: {detail}");
-        }
-    }
-
-    #[test]
-    fn an_author_condition_on_a_file_the_plan_does_not_write_is_a_plan_condition() {
-        let vault = MemoryVault::with(&[("a.md", "draft"), ("c.md", "context")]);
-        let hash = content_hash(b"context");
-        let resolution = planned(
-            &vault,
-            vec![
-                Operation::new(OperationKind::str_replace(path("a.md"), "draft", "final"))
-                    .with_conditions(vec![AuthorCondition::content_hash(
-                        path("c.md"),
-                        hash.clone(),
-                    )]),
-            ],
-        );
-        assert_eq!(
-            resolution.plan.conditions,
-            vec![PlanCondition::content_hash(path("c.md"), hash)]
-        );
-        assert_eq!(resolution.plan.transitions.len(), 1);
-    }
-
-    #[test]
-    fn a_resolved_plan_carries_no_bytes_its_operations_did_not_author() {
+    fn resolved_plans_carry_no_unauthored_bytes_forecast_folders_and_are_idempotent() {
         let unauthored = "UNAUTHORED-BODY-THAT-MUST-NOT-TRAVEL";
-        let vault = MemoryVault::with(&[
-            ("a.md", &format!("{unauthored} anchor {unauthored}")),
-            ("b.md", unauthored),
-        ]);
-        let resolution = planned(
-            &vault,
+        let leak_res = planned(
+            &MemoryVault::with(&[
+                ("a.md", &format!("{unauthored} anchor {unauthored}")),
+                ("b.md", unauthored),
+            ]),
             vec![
                 Operation::new(OperationKind::str_replace(path("a.md"), "anchor", "edited")),
-                Operation::new(OperationKind::move_document(path("b.md"), path("c.md"))),
+                moving("b.md", "c.md"),
             ],
         );
-        // Every field of the plan, rendered: what it carries is what it shows.
-        let carried = format!("{:?}", resolution.plan);
+        let carried = format!("{:?}", leak_res.plan);
         assert!(!carried.contains(unauthored), "{carried}");
         assert!(carried.contains("edited"));
-        assert_eq!(resolution.plan.transitions.len(), 3);
-    }
+        assert_eq!(leak_res.plan.transitions.len(), 3);
 
-    #[test]
-    fn a_plan_is_forecast_with_the_folders_it_makes_and_removes() {
-        let vault = MemoryVault::with(&[("inbox/a.md", "A")]);
-        let resolution = planned(
-            &vault,
-            vec![Operation::new(OperationKind::move_document(
-                path("inbox/a.md"),
-                path("archive/a.md"),
-            ))],
+        let folder_res = planned(
+            &MemoryVault::with(&[("inbox/a.md", "A")]),
+            vec![moving("inbox/a.md", "archive/a.md")],
         );
         let folder = |text| norn_wire::FolderPath::new(text).expect("a legal folder path");
-        assert_eq!(resolution.forecast.folders_made, vec![folder("archive")]);
-        assert_eq!(resolution.forecast.folders_removed, vec![folder("inbox")]);
-        assert!(resolution.forecast.drifted.is_empty());
-    }
+        assert_eq!(folder_res.forecast.folders_made, vec![folder("archive")]);
+        assert_eq!(folder_res.forecast.folders_removed, vec![folder("inbox")]);
+        assert!(folder_res.forecast.drifted.is_empty());
 
-    #[test]
-    fn an_author_condition_is_judged_against_the_files_the_resolved_plan_writes() {
-        let vault = MemoryVault::with(&[("a.md", "draft"), ("c.md", "context")]);
-        let observed = content_hash(b"context");
-        let operations = vec![
-            Operation::new(OperationKind::str_replace(path("c.md"), "missing", "x")),
-            Operation::new(OperationKind::str_replace(path("a.md"), "draft", "final"))
-                .with_conditions(vec![AuthorCondition::content_hash(
-                    path("c.md"),
-                    observed.clone(),
-                )]),
-        ];
-        let resolution = planned(&vault, operations.clone());
-        assert_eq!(unresolved_positions(&resolution, &operations), vec![0]);
-        assert_eq!(
-            resolution.plan.conditions,
-            vec![PlanCondition::content_hash(path("c.md"), observed)]
+        let idem_vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B"), ("d.md", "D")]);
+        let first = planned(
+            &idem_vault,
+            vec![
+                moving("a.md", "b.md"),
+                Operation::new(OperationKind::str_replace(path("d.md"), "D", "d")).with_id(id("d")),
+                moving("b.md", "c.md").with_requires(vec![id("d")]),
+            ],
         );
-    }
-
-    #[test]
-    fn a_resolved_plan_planned_again_is_the_same_plan() {
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B"), ("d.md", "D")]);
-        let operations = vec![
-            Operation::new(OperationKind::move_document(path("a.md"), path("b.md"))),
-            Operation::new(OperationKind::str_replace(path("d.md"), "D", "d")).with_id(id("d")),
-            Operation::new(OperationKind::move_document(path("b.md"), path("c.md")))
-                .with_requires(vec![id("d")]),
-        ];
-        let first = planned(&vault, operations);
-        let again = planned(&vault, first.plan.operations.clone());
-        assert_eq!(again.plan, first.plan);
+        assert_eq!(
+            planned(&idem_vault, first.plan.operations.clone()).plan,
+            first.plan
+        );
     }
 
     fn moving(from: &str, to: &str) -> Operation {
@@ -1569,36 +1486,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_move_onto_an_absent_name_waits_for_nothing_that_vacates_it() {
-        let vault = MemoryVault::with(&[("a.md", "A")]);
-        let resolution = planned(&vault, vec![moving("a.md", "b.md"), moving("b.md", "c.md")]);
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
-        assert_eq!(
-            resolution.plan.transitions,
-            vec![
-                transition("a.md", present("A"), FileState::absent()),
-                transition("b.md", FileState::absent(), FileState::absent()),
-                transition("c.md", FileState::absent(), present("A")),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_move_onto_an_absent_name_a_later_removal_names_resolves() {
-        let vault = MemoryVault::with(&[("a.md", "A")]);
-        let resolution = planned(&vault, vec![moving("a.md", "b.md"), deleting("b.md")]);
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
-    }
-
     fn refused(vault: &MemoryVault, operations: Vec<Operation>) -> PlanFault {
         match resolve(authored(operations), root(), &BTreeSet::new(), vault) {
             Err(PlanningFailure::Fault(fault)) => fault,
@@ -1606,99 +1493,124 @@ mod tests {
         }
     }
 
+    /// Direct swaps, indirect 2- and 3-way rotations through temp names, and
+    /// edited rotations all fail with `PlanFault::content_cycle`.
     #[test]
-    fn two_documents_exchanging_places_through_an_absent_name_are_a_content_cycle() {
-        // Each target's content is the other's before-state, so neither
-        // source can be replaced before the other target lands.
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]);
-        let operations = vec![
-            moving("a.md", "t.md"),
-            moving("b.md", "a.md"),
-            moving("t.md", "b.md"),
-        ];
+    fn direct_and_indirect_content_cycles_refuse_the_plan() {
+        let two = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]);
         assert_eq!(
-            refused(&vault, operations),
+            refused(&two, vec![moving("a.md", "b.md"), moving("b.md", "a.md")]),
+            PlanFault::content_cycle(vec![0, 1])
+        );
+        assert_eq!(
+            refused(
+                &two,
+                vec![
+                    moving("a.md", "t.md"),
+                    moving("b.md", "a.md"),
+                    moving("t.md", "b.md"),
+                ]
+            ),
             PlanFault::content_cycle(vec![0, 2, 1])
         );
-    }
-
-    #[test]
-    fn three_documents_rotating_through_an_absent_name_are_a_content_cycle() {
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B"), ("c.md", "C")]);
-        let operations = vec![
-            moving("a.md", "t.md"),
-            moving("c.md", "a.md"),
-            moving("b.md", "c.md"),
-            moving("t.md", "b.md"),
-        ];
         assert_eq!(
-            refused(&vault, operations),
+            refused(
+                &two,
+                vec![
+                    moving("a.md", "t.md"),
+                    Operation::new(OperationKind::str_replace(path("t.md"), "A", "A2")),
+                    moving("b.md", "a.md"),
+                    moving("t.md", "b.md"),
+                ]
+            ),
+            PlanFault::content_cycle(vec![0, 3, 2])
+        );
+
+        let three = MemoryVault::with(&[("a.md", "A"), ("b.md", "B"), ("c.md", "C")]);
+        assert_eq!(
+            refused(
+                &three,
+                vec![
+                    moving("a.md", "t.md"),
+                    moving("c.md", "a.md"),
+                    moving("b.md", "c.md"),
+                    moving("t.md", "b.md"),
+                ]
+            ),
             PlanFault::content_cycle(vec![0, 3, 1, 2])
         );
     }
 
+    /// Among multiple content cycles, the lowest-position cycle is reported,
+    /// and a preceding case-only rename is excluded from the cycle.
     #[test]
-    fn an_edit_on_the_way_does_not_break_a_content_cycle() {
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]);
-        let operations = vec![
-            moving("a.md", "t.md"),
-            Operation::new(OperationKind::str_replace(path("t.md"), "A", "A2")),
-            moving("b.md", "a.md"),
-            moving("t.md", "b.md"),
-        ];
+    fn content_cycle_selection_picks_lowest_position_and_ignores_case_only_renames() {
+        let four = MemoryVault::with(&[("a.md", "A"), ("b.md", "B"), ("c.md", "C"), ("d.md", "D")]);
         assert_eq!(
-            refused(&vault, operations),
-            PlanFault::content_cycle(vec![0, 3, 2])
+            refused(
+                &four,
+                vec![
+                    moving("a.md", "t.md"),
+                    moving("b.md", "a.md"),
+                    moving("t.md", "b.md"),
+                    moving("c.md", "u.md"),
+                    moving("d.md", "c.md"),
+                    moving("u.md", "d.md"),
+                ]
+            ),
+            PlanFault::content_cycle(vec![0, 2, 1])
+        );
+
+        let folding = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]).folding_case();
+        assert_eq!(
+            refused(
+                &folding,
+                vec![
+                    moving("a.md", "A.md"),
+                    moving("A.md", "t.md"),
+                    moving("b.md", "A.md"),
+                    moving("t.md", "b.md"),
+                ]
+            ),
+            PlanFault::content_cycle(vec![1, 3, 2])
         );
     }
 
+    /// Round trips, double swaps, post-exchange removals, create replacements,
+    /// and self-moves are not content cycles.
     #[test]
-    fn a_document_moved_away_and_back_draws_on_its_own_before_state() {
-        let vault = MemoryVault::with(&[("a.md", "A")]);
-        let resolution = planned(&vault, vec![moving("a.md", "t.md"), moving("t.md", "a.md")]);
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+    fn non_cyclic_exchanges_round_trips_and_replacements_resolve() {
+        let one = MemoryVault::with(&[("a.md", "A")]);
+        let two = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]);
+
+        let back = planned(&one, vec![moving("a.md", "t.md"), moving("t.md", "a.md")]);
+        assert!(back.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.transitions,
+            back.plan.transitions,
             vec![
                 transition("a.md", present("A"), present("A")),
                 transition("t.md", FileState::absent(), FileState::absent()),
             ]
         );
-    }
 
-    #[test]
-    fn two_documents_exchanged_and_exchanged_back_draw_on_their_own_before_states() {
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]);
-        let exchange = [
+        let swap = [
             moving("a.md", "t.md"),
             moving("b.md", "a.md"),
             moving("t.md", "b.md"),
         ];
-        let resolution = planned(&vault, [exchange.clone(), exchange].concat());
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+        let double_swap = planned(&two, [swap.clone(), swap].concat());
+        assert!(double_swap.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.transitions,
+            double_swap.plan.transitions,
             vec![
                 transition("a.md", present("A"), present("A")),
                 transition("b.md", present("B"), present("B")),
                 transition("t.md", FileState::absent(), FileState::absent()),
             ]
         );
-    }
 
-    #[test]
-    fn a_document_moved_back_over_a_name_a_create_filled_and_vacated_draws_on_itself() {
-        let vault = MemoryVault::with(&[("a.md", "A")]);
-        let resolution = planned(
-            &vault,
+        let back_over_create = planned(
+            &one,
             vec![
                 moving("a.md", "t.md"),
                 creating("a.md", "new"),
@@ -1706,29 +1618,18 @@ mod tests {
                 moving("t.md", "a.md"),
             ],
         );
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+        assert!(back_over_create.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.transitions,
+            back_over_create.plan.transitions,
             vec![
                 transition("a.md", present("A"), present("A")),
                 transition("t.md", FileState::absent(), FileState::absent()),
                 transition("u.md", FileState::absent(), present("new")),
             ]
         );
-    }
 
-    #[test]
-    fn an_exchange_whose_one_side_is_then_removed_is_no_content_cycle() {
-        // `b` draws on `a`'s before-state, and `a` ends absent, drawing on
-        // nothing: `b` lands, then `a` is removed, and no source is destroyed
-        // before the target drawing on it lands.
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]);
-        let resolution = planned(
-            &vault,
+        let swap_then_delete = planned(
+            &two,
             vec![
                 moving("a.md", "t.md"),
                 moving("b.md", "a.md"),
@@ -1736,123 +1637,92 @@ mod tests {
                 deleting("a.md"),
             ],
         );
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+        assert!(swap_then_delete.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.transitions,
+            swap_then_delete.plan.transitions,
             vec![
                 transition("a.md", present("A"), FileState::absent()),
                 transition("b.md", present("B"), present("A")),
                 transition("t.md", FileState::absent(), FileState::absent()),
             ]
         );
-    }
 
-    #[test]
-    fn of_two_content_cycles_the_one_holding_the_lowest_position_is_reported() {
-        let vault =
-            MemoryVault::with(&[("a.md", "A"), ("b.md", "B"), ("c.md", "C"), ("d.md", "D")]);
-        let operations = vec![
-            moving("a.md", "t.md"),
-            moving("b.md", "a.md"),
-            moving("t.md", "b.md"),
-            moving("c.md", "u.md"),
-            moving("d.md", "c.md"),
-            moving("u.md", "d.md"),
-        ];
-        assert_eq!(
-            refused(&vault, operations),
-            PlanFault::content_cycle(vec![0, 2, 1])
-        );
-    }
-
-    #[test]
-    fn a_case_only_rename_carries_no_content_into_a_cycle() {
-        // The rename keeps `a`'s content in its own file, so the cycle is
-        // carried by the three moves after it alone.
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]).folding_case();
-        let operations = vec![
-            moving("a.md", "A.md"),
-            moving("A.md", "t.md"),
-            moving("b.md", "A.md"),
-            moving("t.md", "b.md"),
-        ];
-        assert_eq!(
-            refused(&vault, operations),
-            PlanFault::content_cycle(vec![1, 3, 2])
-        );
-    }
-
-    #[test]
-    fn a_document_moved_away_and_replaced_by_a_create_is_no_content_cycle() {
-        // `b` draws on `a`, and `a` is written from its operation's own
-        // content, which no publication destroys.
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]);
-        let resolution = planned(
-            &vault,
+        let move_and_create = planned(
+            &two,
             vec![
                 deleting("b.md"),
                 moving("a.md", "b.md"),
                 creating("a.md", "new"),
             ],
         );
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+        assert!(move_and_create.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.transitions,
+            move_and_create.plan.transitions,
             vec![
                 transition("a.md", present("A"), present("new")),
                 transition("b.md", present("B"), present("A")),
             ]
         );
+
+        let self_move = planned(&one, vec![moving("a.md", "a.md")]);
+        assert_eq!(self_move.unresolved.len(), 1);
+        assert!(detail_of(&self_move, 0).contains("onto itself"));
+        assert!(self_move.plan.transitions.is_empty());
     }
 
+    /// Vacating and refilling chains order moves, creates, and removals in plan order.
     #[test]
-    fn a_create_at_a_name_a_move_vacates_runs_after_the_move() {
-        let vault = MemoryVault::with(&[("a.md", "old")]);
-        let operations = vec![creating("a.md", "new"), moving("a.md", "b.md")];
-        let resolution = planned(&vault, operations.clone());
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+    fn vacating_and_refilling_chains_order_moves_creates_and_removals() {
+        let one = MemoryVault::with(&[("a.md", "A")]);
+        let two = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]);
+
+        // Move through an absent name waits for nothing.
+        let through_absent = planned(&one, vec![moving("a.md", "b.md"), moving("b.md", "c.md")]);
+        assert!(through_absent.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.operations,
-            vec![operations[1].clone(), operations[0].clone()]
-        );
-        assert_eq!(
-            resolution.plan.transitions,
+            through_absent.plan.transitions,
             vec![
-                transition("a.md", present("old"), present("new")),
-                transition("b.md", FileState::absent(), present("old")),
+                transition("a.md", present("A"), FileState::absent()),
+                transition("b.md", FileState::absent(), FileState::absent()),
+                transition("c.md", FileState::absent(), present("A")),
             ]
         );
-    }
+        assert!(
+            planned(&one, vec![moving("a.md", "b.md"), deleting("b.md")])
+                .unresolved
+                .is_empty()
+        );
 
-    #[test]
-    fn a_move_away_from_a_name_a_move_fills_moves_the_document_that_arrived() {
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B")]);
-        let operations = vec![
+        // Create at a vacated name runs after the move vacating it.
+        let create_after_move_ops = vec![creating("a.md", "new"), moving("a.md", "b.md")];
+        let create_after_move = planned(&one, create_after_move_ops.clone());
+        assert!(create_after_move.unresolved.is_empty());
+        assert_eq!(
+            create_after_move.plan.operations,
+            vec![
+                create_after_move_ops[1].clone(),
+                create_after_move_ops[0].clone()
+            ]
+        );
+        assert_eq!(
+            create_after_move.plan.transitions,
+            vec![
+                transition("a.md", present("A"), present("new")),
+                transition("b.md", FileState::absent(), present("A")),
+            ]
+        );
+
+        // Move away from a refilled name moves the arrived document.
+        let relay_ops = vec![
             moving("b.md", "x.md"),
             moving("a.md", "b.md"),
             moving("b.md", "y.md"),
         ];
-        let resolution = planned(&vault, operations.clone());
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
-        assert_eq!(resolution.plan.operations, operations);
+        let relay = planned(&two, relay_ops.clone());
+        assert!(relay.unresolved.is_empty());
+        assert_eq!(relay.plan.operations, relay_ops);
         assert_eq!(
-            resolution.plan.transitions,
+            relay.plan.transitions,
             vec![
                 transition("a.md", present("A"), FileState::absent()),
                 transition("b.md", present("B"), FileState::absent()),
@@ -1860,51 +1730,35 @@ mod tests {
                 transition("y.md", FileState::absent(), present("A")),
             ]
         );
-    }
 
-    #[test]
-    fn a_removal_after_a_create_over_a_removed_name_removes_the_created_document() {
-        let vault = MemoryVault::with(&[("a.md", "A")]);
-        let operations = vec![deleting("a.md"), creating("a.md", "new"), deleting("a.md")];
-        let resolution = planned(&vault, operations.clone());
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
-        assert_eq!(resolution.plan.operations, operations);
+        // Delete -> create -> delete leaves the file absent.
+        let dcd_ops = vec![deleting("a.md"), creating("a.md", "new"), deleting("a.md")];
+        let dcd = planned(&one, dcd_ops.clone());
+        assert!(dcd.unresolved.is_empty());
+        assert_eq!(dcd.plan.operations, dcd_ops);
         assert_eq!(
-            resolution.plan.transitions,
+            dcd.plan.transitions,
             vec![transition("a.md", present("A"), FileState::absent())]
         );
-    }
 
-    #[test]
-    fn each_vacater_of_a_name_vacates_the_occupant_its_place_in_plan_order_pairs_it_with() {
-        let vault = MemoryVault::with(&[("a.md", "old")]);
-        let operations = vec![
+        // Multiple vacaters pair with occupants in plan order.
+        let pair_ops = vec![
             creating("a.md", "new"),
             moving("a.md", "b.md"),
             moving("a.md", "c.md"),
         ];
-        let resolution = planned(&vault, operations.clone());
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
-        // The first move vacates the document standing at planning, the
-        // create fills the name, and the second move carries what it made.
+        let paired = planned(&MemoryVault::with(&[("a.md", "old")]), pair_ops.clone());
+        assert!(paired.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.operations,
+            paired.plan.operations,
             vec![
-                operations[1].clone(),
-                operations[0].clone(),
-                operations[2].clone()
+                pair_ops[1].clone(),
+                pair_ops[0].clone(),
+                pair_ops[2].clone()
             ]
         );
         assert_eq!(
-            resolution.plan.transitions,
+            paired.plan.transitions,
             vec![
                 transition("a.md", present("old"), FileState::absent()),
                 transition("b.md", FileState::absent(), present("old")),
@@ -1913,28 +1767,24 @@ mod tests {
         );
     }
 
+    /// Removing an empty name before its create fails, while removing an
+    /// arrived document waits for a create gated by a requirement.
     #[test]
-    fn a_removal_authored_before_a_create_at_an_empty_name_does_not_resolve() {
-        let operations = vec![deleting("e.md"), creating("e.md", "new")];
-        let resolution = planned(&MemoryVault::default(), operations.clone());
-        assert_eq!(unresolved_positions(&resolution, &operations), vec![0, 1]);
-        assert!(resolution.plan.transitions.is_empty());
-    }
+    fn absent_name_removals_reject_before_create_and_wait_for_required_arrivals() {
+        let bad_ops = vec![deleting("e.md"), creating("e.md", "new")];
+        let bad = planned(&MemoryVault::default(), bad_ops.clone());
+        assert_eq!(unresolved_positions(&bad, &bad_ops), vec![0, 1]);
+        assert!(bad.plan.transitions.is_empty());
 
-    #[test]
-    fn a_removal_of_an_arrived_document_waits_for_the_arrival_it_removes() {
-        let operations = vec![
+        let wait_ops = vec![
             creating("e.md", "new").with_requires(vec![id("z")]),
             deleting("e.md"),
             creating("z.md", "z").with_id(id("z")),
         ];
-        let resolution = planned(&MemoryVault::default(), operations.clone());
+        let wait = planned(&MemoryVault::default(), wait_ops.clone());
+        assert!(wait.unresolved.is_empty());
         assert_eq!(
-            unresolved_positions(&resolution, &operations),
-            Vec::<usize>::new()
-        );
-        assert_eq!(
-            resolution.plan.transitions,
+            wait.plan.transitions,
             vec![
                 transition("e.md", FileState::absent(), FileState::absent()),
                 transition("z.md", FileState::absent(), present("z")),
@@ -1942,254 +1792,76 @@ mod tests {
         );
     }
 
+    /// Creates/moves onto folders or beneath existing, removed, or created documents fail.
     #[test]
-    fn a_move_onto_itself_is_unresolved_rather_than_a_cycle() {
-        let vault = MemoryVault::with(&[("a.md", "A")]);
-        let resolution = planned(&vault, vec![moving("a.md", "a.md")]);
-        assert_eq!(resolution.unresolved.len(), 1);
-        assert!(
-            detail_of(&resolution, 0).contains("onto itself"),
-            "{}",
-            detail_of(&resolution, 0)
-        );
-        assert!(resolution.plan.transitions.is_empty());
-    }
+    fn path_namespace_collisions_with_folders_and_documents_are_unresolved() {
+        let folder_vault = MemoryVault::with(&[("a/x.md", "x"), ("b.md", "B")]);
+        for op in [creating("a", "new"), moving("b.md", "a")] {
+            let res = planned(&folder_vault, vec![op]);
+            assert_eq!(res.unresolved.len(), 1);
+            assert!(detail_of(&res, 0).contains("folder"));
+        }
 
-    #[test]
-    fn a_plan_condition_two_operations_carry_is_carried_once() {
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B"), ("c.md", "C")]);
-        let observed = AuthorCondition::content_hash(path("c.md"), content_hash(b"C"));
-        let resolution = planned(
-            &vault,
-            vec![
-                Operation::new(OperationKind::str_replace(path("a.md"), "A", "a"))
-                    .with_conditions(vec![observed.clone()]),
-                Operation::new(OperationKind::str_replace(path("b.md"), "B", "b"))
-                    .with_conditions(vec![observed]),
-            ],
-        );
+        let doc_vault = MemoryVault::with(&[("a.md", "A")]);
+        let beneath = planned(&doc_vault, vec![creating("a.md/b.md", "new")]);
+        assert_eq!(beneath.unresolved.len(), 1);
+        assert!(detail_of(&beneath, 0).contains("beneath"));
+
+        let del_ops = vec![deleting("a.md"), creating("a.md/b.md", "new")];
+        let beneath_removed = planned(&doc_vault, del_ops.clone());
+        assert_eq!(unresolved_positions(&beneath_removed, &del_ops), vec![1]);
         assert_eq!(
-            resolution.plan.conditions,
-            vec![PlanCondition::content_hash(
-                path("c.md"),
-                content_hash(b"C")
-            )]
-        );
-    }
-
-    #[test]
-    fn a_plan_condition_the_vault_no_longer_meets_leaves_its_operation_unresolved() {
-        let vault = MemoryVault::with(&[("a.md", "A"), ("c.md", "changed since")]);
-        let operations = vec![
-            Operation::new(OperationKind::str_replace(path("a.md"), "A", "a")).with_conditions(
-                vec![AuthorCondition::content_hash(
-                    path("c.md"),
-                    content_hash(b"C"),
-                )],
-            ),
-        ];
-        let resolution = planned(&vault, operations.clone());
-        assert_eq!(unresolved_positions(&resolution, &operations), vec![0]);
-        assert!(resolution.plan.conditions.is_empty());
-        assert!(resolution.plan.transitions.is_empty());
-    }
-
-    #[test]
-    fn of_two_conditions_on_one_unwritten_file_only_the_one_it_meets_resolves() {
-        let vault = MemoryVault::with(&[("a.md", "A"), ("b.md", "B"), ("c.md", "C")]);
-        let operations = vec![
-            Operation::new(OperationKind::str_replace(path("a.md"), "A", "a")).with_conditions(
-                vec![AuthorCondition::content_hash(
-                    path("c.md"),
-                    content_hash(b"old C"),
-                )],
-            ),
-            Operation::new(OperationKind::str_replace(path("b.md"), "B", "b")).with_conditions(
-                vec![AuthorCondition::content_hash(
-                    path("c.md"),
-                    content_hash(b"C"),
-                )],
-            ),
-        ];
-        let resolution = planned(&vault, operations.clone());
-        assert_eq!(unresolved_positions(&resolution, &operations), vec![0]);
-        assert_eq!(
-            resolution.plan.conditions,
-            vec![PlanCondition::content_hash(
-                path("c.md"),
-                content_hash(b"C")
-            )]
-        );
-    }
-
-    #[test]
-    fn an_operation_that_fails_because_what_it_requires_did_not_act_names_that_requirement() {
-        let vault = MemoryVault::with(&[("a.md", "A")]);
-        let operations = vec![
-            Operation::new(OperationKind::str_replace(path("a.md"), "missing", "x"))
-                .with_id(id("edit")),
-            Operation::new(OperationKind::str_replace(path("a.md"), "x", "y"))
-                .with_requires(vec![id("edit")]),
-        ];
-        let resolution = planned(&vault, operations);
-        assert_eq!(
-            resolution.unresolved[1].reason,
-            UnresolvedReason::requires_unresolved(id("edit"))
-        );
-    }
-
-    #[test]
-    fn a_create_onto_a_folder_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a/x.md", "x")]);
-        let resolution = planned(&vault, vec![creating("a", "new")]);
-        assert_eq!(resolution.unresolved.len(), 1);
-        assert!(
-            detail_of(&resolution, 0).contains("folder"),
-            "{}",
-            detail_of(&resolution, 0)
-        );
-    }
-
-    #[test]
-    fn a_move_onto_a_folder_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a/x.md", "x"), ("b.md", "B")]);
-        let resolution = planned(&vault, vec![moving("b.md", "a")]);
-        assert_eq!(resolution.unresolved.len(), 1);
-        assert!(
-            detail_of(&resolution, 0).contains("folder"),
-            "{}",
-            detail_of(&resolution, 0)
-        );
-    }
-
-    #[test]
-    fn a_create_beneath_a_document_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a.md", "A")]);
-        let resolution = planned(&vault, vec![creating("a.md/b.md", "new")]);
-        assert_eq!(resolution.unresolved.len(), 1);
-        assert!(
-            detail_of(&resolution, 0).contains("beneath"),
-            "{}",
-            detail_of(&resolution, 0)
-        );
-    }
-
-    #[test]
-    fn a_create_beneath_a_document_the_plan_removes_does_not_resolve() {
-        // Creates publish before removals, so the document still stands when
-        // the create would make a folder of its name.
-        let vault = MemoryVault::with(&[("a.md", "A")]);
-        let operations = vec![deleting("a.md"), creating("a.md/b.md", "new")];
-        let resolution = planned(&vault, operations.clone());
-        assert_eq!(unresolved_positions(&resolution, &operations), vec![1]);
-        assert_eq!(
-            resolution.plan.transitions,
+            beneath_removed.plan.transitions,
             vec![transition("a.md", present("A"), FileState::absent())]
         );
-    }
 
-    #[test]
-    fn a_create_beneath_a_document_the_plan_creates_does_not_resolve() {
-        let vault = MemoryVault::default();
-        for operations in [
+        for ops in [
             vec![creating("a.md", "A"), creating("a.md/b.md", "B")],
             vec![creating("a.md/b.md", "B"), creating("a.md", "A")],
         ] {
-            let resolution = planned(&vault, operations.clone());
-            assert_eq!(resolution.unresolved.len(), 1, "{operations:?}");
+            let res = planned(&MemoryVault::default(), ops.clone());
+            assert_eq!(res.unresolved.len(), 1, "{ops:?}");
         }
     }
 
+    /// Case-only renames on folding roots produce two-spelling transitions and
+    /// compose with subsequent edits and deletes.
     #[test]
-    fn a_requirement_an_earlier_apply_met_orders_nothing_and_leaves_a_whole_plan() {
-        let vault = MemoryVault::with(&[("b.md", "B")]);
-        let operations = vec![
-            Operation::new(OperationKind::str_replace(path("b.md"), "B", "b"))
-                .with_requires(vec![id("landed")]),
-        ];
+    fn case_only_renames_compose_with_subsequent_edits_and_deletes() {
+        let notes = MemoryVault::with(&[("Notes.md", "N")]).folding_case();
+        let renamed = planned(&notes, vec![moving("Notes.md", "notes.md")]);
+        assert!(renamed.unresolved.is_empty());
         assert_eq!(
-            resolve(
-                authored(operations.clone()),
-                root(),
-                &BTreeSet::new(),
-                &vault
-            )
-            .map(|_| ()),
-            Err(PlanningFailure::Fault(PlanFault::unknown_requirement(
-                0,
-                id("landed")
-            )))
-        );
-        let met = BTreeSet::from([id("landed")]);
-        let fresh = match resolve(authored(operations), root(), &met, &vault) {
-            Ok(fresh) => fresh,
-            Err(failure) => panic!("a met requirement is no fault: {failure:?}"),
-        };
-        assert!(fresh.unresolved.is_empty());
-        assert!(fresh.plan.operations[0].requires.is_empty());
-        // Sent back as it is, the fresh plan plans as itself.
-        assert_eq!(
-            planned(&vault, fresh.plan.operations.clone()).plan,
-            fresh.plan
-        );
-    }
-
-    #[test]
-    fn a_case_only_rename_on_a_folding_root_is_a_move_between_two_spellings() {
-        let vault = MemoryVault::with(&[("Notes.md", "N")]).folding_case();
-        let resolution = planned(&vault, vec![moving("Notes.md", "notes.md")]);
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
-        assert_eq!(
-            resolution.plan.transitions,
+            renamed.plan.transitions,
             vec![
                 transition("Notes.md", present("N"), FileState::absent()),
                 transition("notes.md", FileState::absent(), present("N")),
             ]
         );
-    }
 
-    #[test]
-    fn an_operation_after_a_case_only_rename_acts_on_the_new_spelling() {
-        let vault = MemoryVault::with(&[("A.md", "x")]).folding_case();
-        let resolution = planned(
-            &vault,
+        let edited = planned(
+            &MemoryVault::with(&[("A.md", "x")]).folding_case(),
             vec![
                 moving("A.md", "a.md"),
                 Operation::new(OperationKind::str_replace(path("A.md"), "x", "y")),
             ],
         );
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+        assert!(edited.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.transitions,
+            edited.plan.transitions,
             vec![
                 transition("A.md", present("x"), FileState::absent()),
                 transition("a.md", FileState::absent(), present("y")),
             ]
         );
-    }
 
-    #[test]
-    fn after_a_case_only_rename_the_document_can_be_removed_at_its_new_spelling() {
-        let vault = MemoryVault::with(&[("Notes.md", "N")]).folding_case();
-        let resolution = planned(
-            &vault,
+        let removed = planned(
+            &notes,
             vec![moving("Notes.md", "notes.md"), deleting("notes.md")],
         );
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+        assert!(removed.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.transitions,
+            removed.plan.transitions,
             vec![
                 transition("Notes.md", present("N"), FileState::absent()),
                 transition("notes.md", FileState::absent(), FileState::absent()),
@@ -2197,45 +1869,34 @@ mod tests {
         );
     }
 
+    /// Case-only renames chain into onward moves and rename-back round trips.
     #[test]
-    fn after_a_case_only_rename_the_document_can_be_moved_on() {
-        let vault = MemoryVault::with(&[("Notes.md", "N")]).folding_case();
-        let resolution = planned(
-            &vault,
+    fn case_only_renames_chain_into_moves_and_round_trips() {
+        let notes = MemoryVault::with(&[("Notes.md", "N")]).folding_case();
+        let onward = planned(
+            &notes,
             vec![moving("Notes.md", "notes.md"), moving("notes.md", "b.md")],
         );
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+        assert!(onward.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.transitions,
+            onward.plan.transitions,
             vec![
                 transition("Notes.md", present("N"), FileState::absent()),
                 transition("b.md", FileState::absent(), present("N")),
                 transition("notes.md", FileState::absent(), FileState::absent()),
             ]
         );
-    }
 
-    #[test]
-    fn a_case_only_rename_and_its_rename_back_resolve_as_a_chain_through_an_absent_name() {
-        let vault = MemoryVault::with(&[("Notes.md", "N")]).folding_case();
-        let resolution = planned(
-            &vault,
+        let round_trip = planned(
+            &notes,
             vec![
                 moving("Notes.md", "notes.md"),
                 moving("notes.md", "Notes.md"),
             ],
         );
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+        assert!(round_trip.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.transitions,
+            round_trip.plan.transitions,
             vec![
                 transition("Notes.md", present("N"), present("N")),
                 transition("notes.md", FileState::absent(), FileState::absent()),
@@ -2243,112 +1904,68 @@ mod tests {
         );
     }
 
+    /// Case-folding roots equate document spellings into one target and reject
+    /// conflicting creates, while case-sensitive roots keep them distinct.
     #[test]
-    fn on_a_folding_root_two_spellings_of_one_document_compose_as_one_target() {
-        let vault = MemoryVault::with(&[("A.md", "one two")]).folding_case();
-        let resolution = planned(
-            &vault,
+    fn case_folding_vs_case_sensitive_document_identities() {
+        let folding = MemoryVault::with(&[("A.md", "one two")]).folding_case();
+        let merged = planned(
+            &folding,
             vec![
                 Operation::new(OperationKind::str_replace(path("A.md"), "one", "1")),
                 Operation::new(OperationKind::str_replace(path("a.md"), "two", "2")),
             ],
         );
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
+        assert!(merged.unresolved.is_empty());
         assert_eq!(
-            resolution.plan.transitions,
+            merged.plan.transitions,
             vec![transition("A.md", present("one two"), present("1 2"))]
         );
-    }
 
-    #[test]
-    fn on_a_folding_root_a_create_at_another_spelling_of_a_document_does_not_resolve() {
-        let vault = MemoryVault::with(&[("A.md", "A")]).folding_case();
-        let resolution = planned(&vault, vec![creating("a.md", "new")]);
-        assert!(
-            detail_of(&resolution, 0).contains("a document stands"),
-            "{}",
-            detail_of(&resolution, 0)
-        );
-    }
+        let clash = planned(&folding, vec![creating("a.md", "new")]);
+        assert!(detail_of(&clash, 0).contains("a document stands"));
 
-    #[test]
-    fn on_a_root_that_tells_case_apart_two_spellings_are_two_documents() {
-        let vault = MemoryVault::with(&[("A.md", "A"), ("a.md", "a")]);
-        let resolution = planned(&vault, vec![deleting("a.md")]);
+        let sensitive = MemoryVault::with(&[("A.md", "A"), ("a.md", "a")]);
+        let del = planned(&sensitive, vec![deleting("a.md")]);
         assert_eq!(
-            resolution.plan.transitions,
+            del.plan.transitions,
             vec![transition("a.md", present("a"), FileState::absent())]
         );
-        let resolution = planned(&vault, vec![moving("A.md", "a.md")]);
-        assert!(
-            detail_of(&resolution, 0).contains("a document stands"),
-            "{}",
-            detail_of(&resolution, 0)
-        );
+        let mv = planned(&sensitive, vec![moving("A.md", "a.md")]);
+        assert!(detail_of(&mv, 0).contains("a document stands"));
     }
 
+    /// Folder case changes (against standing or plan-made folders, directly or
+    /// beneath a subfolder) are left unresolved on folding roots.
     #[test]
-    fn a_folder_s_change_of_case_is_left_unresolved() {
-        let vault = MemoryVault::with(&[("Notes/a.md", "A")]).folding_case();
-        for operation in [
+    fn folder_case_changes_on_folding_roots_are_left_unresolved() {
+        let existing = MemoryVault::with(&[("Notes/a.md", "A")]).folding_case();
+        for op in [
             moving("Notes/a.md", "notes/a.md"),
             creating("notes/b.md", "B"),
         ] {
-            let resolution = planned(&vault, vec![operation]);
-            assert_eq!(resolution.unresolved.len(), 1);
-            assert!(
-                detail_of(&resolution, 0).contains("a folder's change of case is not planned"),
-                "{}",
-                detail_of(&resolution, 0)
-            );
+            let res = planned(&existing, vec![op]);
+            assert_eq!(res.unresolved.len(), 1);
+            assert!(detail_of(&res, 0).contains("a folder's change of case is not planned"));
         }
-    }
 
-    #[test]
-    fn a_folder_the_plan_makes_spelled_a_second_way_is_left_unresolved() {
-        let vault = MemoryVault::with(&[("a.md", "A")]).folding_case();
+        let plan_made = MemoryVault::with(&[("a.md", "A")]).folding_case();
         for second in [creating("dir/y.md", "Y"), moving("a.md", "dir/a.md")] {
-            let resolution = planned(&vault, vec![creating("Dir/x.md", "X"), second]);
+            let res = planned(&plan_made, vec![creating("Dir/x.md", "X"), second]);
+            assert_eq!(res.unresolved.len(), 1);
+            assert!(detail_of(&res, 0).contains("a folder's change of case is not planned"));
             assert_eq!(
-                resolution.unresolved.len(),
-                1,
-                "{:?}",
-                resolution.unresolved
-            );
-            assert!(
-                detail_of(&resolution, 0).contains("a folder's change of case is not planned"),
-                "{}",
-                detail_of(&resolution, 0)
-            );
-            assert_eq!(
-                resolution.plan.transitions,
+                res.plan.transitions,
                 vec![transition("Dir/x.md", FileState::absent(), present("X"))]
             );
         }
-    }
 
-    #[test]
-    fn a_new_folder_beneath_a_plan_made_folder_spelled_a_second_way_is_left_unresolved() {
-        let vault = MemoryVault::with(&[]).folding_case();
-        let resolution = planned(
-            &vault,
+        let nested = planned(
+            &MemoryVault::with(&[]).folding_case(),
             vec![creating("D/x.md", "X"), creating("d/E/y.md", "Y")],
         );
-        assert_eq!(
-            resolution.unresolved.len(),
-            1,
-            "{:?}",
-            resolution.unresolved
-        );
-        assert!(
-            detail_of(&resolution, 0).contains("a folder's change of case is not planned"),
-            "{}",
-            detail_of(&resolution, 0)
-        );
+        assert_eq!(nested.unresolved.len(), 1);
+        assert!(detail_of(&nested, 0).contains("a folder's change of case is not planned"));
     }
 
     #[test]

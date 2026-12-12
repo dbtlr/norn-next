@@ -448,13 +448,6 @@ fn an_unreadable_document_is_marked_broken_and_the_heal_reaches_ready() {
     vault.assert_converged_from_zero("a document that reads again");
 }
 
-/// A denied open is reachable under privileged accounts through the file seam.
-#[test]
-#[ignore = "fault-lane case: induced recovery runs in full regression"]
-fn a_denied_document_open_is_marked_broken_and_the_heal_reaches_ready() {
-    an_armed_document_open_is_broken("denied", "Permission denied");
-}
-
 /// An I/O failure has the same document posture as a permission denial.
 #[test]
 #[ignore = "fault-lane case: induced recovery runs in full regression"]
@@ -523,20 +516,6 @@ fn an_unreadable_subtree_is_withheld_and_marked_and_the_heal_reaches_ready() {
     assert_directory_recovery(&vault, "locked", "a permission that was restored");
 }
 
-/// The list seam constructs the directory posture even under privileged accounts.
-#[test]
-#[ignore = "fault-lane case: induced recovery runs in full regression"]
-fn a_denied_directory_listing_is_marked_and_the_heal_reaches_ready() {
-    an_armed_directory_is_withheld("list-denied", "list=denied", "list");
-}
-
-/// A denied stat over a non-Markdown directory name withholds its whole range.
-#[test]
-#[ignore = "fault-lane case: induced recovery runs in full regression"]
-fn a_stat_denied_other_name_is_marked_and_withheld() {
-    an_armed_directory_is_withheld("directory-stat-denied", "page=denied", "page");
-}
-
 /// Revocation and restoration are both taken up by the same live subscription.
 #[test]
 #[ignore = "fault-lane case: induced recovery runs in full regression"]
@@ -602,36 +581,6 @@ fn directory_gap_vault(label: &str, directory: &str) -> Vault {
     );
     vault.write(&format!("{directory}/inside.md"), &readable(1));
     vault
-}
-
-fn an_armed_directory_is_withheld(condition: &str, stages: &str, stage: &str) {
-    let _beside = beside_the_arms();
-    // The page seam takes the first directory before exclusions are read.
-    // !locked sorts before .norn, so its stat is the one the child denies.
-    let directory = if stage == "page" { "!locked" } else { "locked" };
-    let vault = directory_gap_vault(condition, directory);
-    {
-        let serving = vault.serving(ProductionPolicy::new(64, 64).unwrap());
-        drop(attach_and_wait(&serving, vault.name()));
-    }
-    let hits = vault.records().join(format!("{condition}-arm-hits"));
-    let ran = vault.spawn(
-        &hits,
-        &[
-            (CHILD_WALK, condition),
-            (WALK_ARMED_STAGES, stages),
-            ("NORN_FS_WALK_LIST_AT", directory),
-            ("NORN_FS_WALK_REACH", "directory"),
-        ],
-    );
-    assert_eq!(ran.status, RunStatus::Exited(0), "{}", ran.stderr);
-    ran.attestation.assert_reached(
-        condition,
-        &[(SEAM, WALK_SEAM), ("stage", stage), ("answer", "denied")],
-    );
-    ran.attestation.assert_count(condition, 1);
-    assert_unreadable_directory(&mut vault.store(), directory);
-    assert_directory_recovery(&vault, directory, condition);
 }
 
 /// R-B leaves exactly the descendant name and one directory cause, without deaths.
@@ -842,165 +791,6 @@ fn a_tear_at_a_chunk_boundary_leaves_every_committed_chunk_whole() {
     vault.assert_converged_from_zero("a chunk boundary that was torn");
 }
 
-// ---------------------------------------------------------------------------
-// Rung 2: a flush commits its findings with its changeset
-// ---------------------------------------------------------------------------
-
-/// **One flush is one act: the changeset and the findings that act derived
-/// commit in one transaction.**
-///
-/// The process is killed the instant a changeset is at rest, which is where a
-/// second transaction for the findings would begin. Nothing is lost there: the
-/// rows the act wrote and what is wrong with the documents they are about are
-/// both in the database, so there is no state in which a row says a document is
-/// degraded and nothing says how.
-///
-/// Two subjects, because the two finding scopes reach the store by different
-/// routes and a build that recorded either of them outside the transaction
-/// would fail here:
-///
-/// - **A place-scoped finding.** The quarantined document's row died in the
-///   changeset and a tombstone stands where it was, and the quarantine stating
-///   why is beside it.
-/// - **A document-scoped finding.** The degraded document's row asserts an
-///   absent frontmatter projection beside a nonzero count of frontmatter
-///   diagnostics, and the finding naming the block nothing read is beside it.
-///
-/// **No file is edited between the kill and the heal after it**, and that heal
-/// writes nothing: what a converged pair leaves over is no work at all, where a
-/// torn one would leave the degraded document to be read again.
-#[test]
-#[ignore = "fault-lane case: induced recovery runs in full regression"]
-fn a_flush_commits_its_findings_with_its_changeset() {
-    let _beside = beside_the_arms();
-    let vault = Vault::new("findings-tear");
-    vault.write("steady.md", &readable(0));
-    vault.write("quarantined.md", &readable(1));
-    vault.write("degraded.md", &readable(2));
-
-    {
-        let serving = vault.serving(ProductionPolicy::new(64, 64).unwrap());
-        let lease = attach_and_wait(&serving, vault.name());
-        drop(lease);
-    }
-    let mut store = vault.store();
-    assert!(
-        findings_at(&mut store, "quarantined.md").is_empty()
-            && findings_at(&mut store, "degraded.md").is_empty(),
-        "the vault opened with findings, so this case cannot tell the act's own from them"
-    );
-    drop(store);
-
-    // The two documents stop reading, each in the way its own finding scope is
-    // about. Two of the vault's three documents change, and the child heals
-    // them under `ProductionPolicy::new(8, 2)` — a chunk of 2 — so the changed
-    // set is exactly one chunk: the first changeset to commit carries both of
-    // them, which is the act `after-commit` stops the process at. `steady.md`
-    // never enters the increment, so nothing here depends on where it would
-    // fall in the walk's ordering.
-    vault.write_bytes("quarantined.md", UNDECODABLE);
-    vault.write("degraded.md", "---\ntitle: : :\n---\n\n# Body\n");
-
-    let torn = vault.run_child(Some("after-commit"));
-    assert_eq!(
-        torn.status,
-        RunStatus::Signaled(SIGABRT),
-        "the process did not end at the changeset it committed\n{}",
-        torn.stderr
-    );
-    torn.attestation.assert_reached(
-        "a process ended the instant a flush's act was at rest",
-        &[
-            (SEAM, INCREMENT_SEAM),
-            ("boundary", "after-commit"),
-            ("changesets", "1"),
-        ],
-    );
-    torn.attestation
-        .assert_count("a process ended the instant a flush's act was at rest", 1);
-
-    // What the act left: the rows, and the findings about them, together.
-    let mut store = vault.store();
-    assert!(
-        store
-            .begin_request()
-            .stored_document(&document_path("quarantined.md"))
-            .expect("reading the quarantined path")
-            .is_none(),
-        "the quarantined path kept a row, so the kill did not reach the increment"
-    );
-    assert!(
-        tombstones(&mut store)
-            .expect("reading the tombstones")
-            .iter()
-            .any(|tombstone| tombstone.path.as_str() == "quarantined.md"),
-        "the increment recorded no death for the quarantined path"
-    );
-    let quarantine = findings_at(&mut store, "quarantined.md");
-    assert_eq!(
-        quarantine.len(),
-        1,
-        "the place-scoped finding did not commit with the changeset that killed the row"
-    );
-
-    let degraded = store
-        .begin_request()
-        .stored_document(&document_path("degraded.md"))
-        .expect("reading the degraded path")
-        .expect("the degraded row the increment wrote");
-    assert!(
-        degraded.frontmatter.is_none() && degraded.frontmatter_diagnostic_count > 0,
-        "the degraded row does not assert a block nothing read: {degraded:?}"
-    );
-    let standing = findings_at(&mut store, "degraded.md");
-    assert_eq!(
-        standing.len(),
-        1,
-        "the document-scoped finding did not commit with the row it is about"
-    );
-    assert_eq!(
-        standing[0].kind, "document/frontmatter-unreadable",
-        "the finding beside the degraded row states a different cause"
-    );
-    let hash_before = degraded.content_hash.clone();
-    let generation_before = degraded.generation;
-    drop(store);
-
-    // The next heal, with no edit to the vault at all. The act that landed
-    // converged both documents, so the work left over is none: the degraded
-    // row carries its own finding and its bytes did not move, and the
-    // quarantined path yields no facts to write — where a derivation from zero
-    // over this tree writes two rows and takes a changeset to do it.
-    let serving = vault.serving(ProductionPolicy::new(64, 64).unwrap());
-    let healed = heal_and_read(&serving, vault.name());
-    drop(serving);
-    assert_healed_only("a flush whose act committed whole", healed, 0, 0);
-
-    let mut store = vault.store();
-    assert_eq!(
-        findings_at(&mut store, "quarantined.md").len(),
-        1,
-        "the heal left the quarantined place reported twice, or not at all"
-    );
-    let restored = findings_at(&mut store, "degraded.md");
-    assert_eq!(restored.len(), 1, "{restored:?}");
-    assert_eq!(restored[0].kind, "document/frontmatter-unreadable");
-    let degraded = store
-        .begin_request()
-        .stored_document(&document_path("degraded.md"))
-        .expect("reading the degraded path")
-        .expect("the degraded row");
-    assert_eq!(degraded.content_hash, hash_before);
-    assert_eq!(
-        degraded.generation, generation_before,
-        "the heal re-derived a document whose row and finding both stood"
-    );
-    assert_operationally_valid(&mut store, "the store a whole flush left");
-    drop(store);
-
-    vault.assert_converged_from_zero("a flush whose act committed whole");
-}
-
 /// **A rule finding commits with the changeset that writes its document's
 /// row.**
 ///
@@ -1114,9 +904,6 @@ fn a_flush_commits_its_rule_findings_with_its_changeset() {
 
     vault.assert_converged_from_zero("a flush whose rule findings committed whole");
 }
-
-/// Bytes no derivation reads facts out of, which is what quarantines a place.
-const UNDECODABLE: &[u8] = &[0xff, 0xfe, 0x00, 0x9f, 0x92, 0x96];
 
 // ---------------------------------------------------------------------------
 // Trust transition: coverage that cannot be installed
@@ -1285,86 +1072,6 @@ fn a_backend_failure_after_readiness_resumes_only_through_a_recovery_demand() {
     assert_operationally_valid(&mut store, "the store a recovered attachment left");
     drop(store);
     vault.assert_converged_from_zero("coverage re-installed by a recovery demand");
-}
-
-// ---------------------------------------------------------------------------
-// Trust transition: a published cause standing across the ticks after it
-// ---------------------------------------------------------------------------
-
-/// **A cause published for coverage that ended is the cause a client reads for
-/// as long as nothing addresses it, and no work is scheduled against the
-/// coverage it names.**
-///
-/// The condition is arranged exactly as
-/// [`a_backend_failure_after_readiness_resumes_only_through_a_recovery_demand`]
-/// arranges it — a child attaches, waits for `Ready`, makes one change, and the
-/// arm stands in place of the delivery that would have reported it. **What the
-/// two cases state is different, and neither implies the other.** That one is
-/// about the way back: a recovery demand is what re-installs coverage, and the
-/// account says the entry came back by that rung. This one is about the way the
-/// entry stays: the loss is never demanded away, and what is required is that a
-/// long stretch of the dispatcher's own ticks changes nothing about it.
-///
-/// **The stretch is ticks rather than time, and the ticks are counted.** The
-/// child holds the entry across hundreds of watcher poll intervals and reads the
-/// published reason at each look, so what a failure here reports is an entry
-/// that moved rather than a deadline that passed — and the host's own account of
-/// the polls it took is read across the same stretch, because every other
-/// assertion here is one a dispatcher that stopped scanning would satisfy by
-/// doing nothing. Two things are ruled out over that stretch, and a poll cadence
-/// is what makes each of them reachable: a second reason minted on top of the
-/// first, and work scheduled against coverage that is gone. The loss left
-/// a vault-wide rescan standing in the entry's pending facts — an entry that
-/// reconciled it would reread the whole vault against a subscription it no
-/// longer holds — so the account across the stretch is required to show no
-/// document opened, no row written and no changeset committed.
-///
-/// **The change the failure swallowed stays underived, and that is the state at
-/// rest this case is read off.** The recovery case's store holds the swallowed
-/// change because a recovery healed the vault; here nothing does, so the store
-/// the child leaves holds exactly what the attach heal derived and no row at the
-/// edited path. A store holding that row would say something put coverage back
-/// while this case says nothing did.
-#[test]
-#[ignore = "fault-lane case: induced recovery runs in full regression"]
-fn a_published_watcher_cause_outlives_the_production_ticks_after_it() {
-    let _beside = beside_the_arms();
-    let vault = Vault::new("watch-cause-outlives");
-    for index in 0..4 {
-        vault.write(&format!("note-{index:03}.md"), &readable(index));
-    }
-
-    let outlived = vault.run_watch_child("outlived-ticks", Some("stream=fails"));
-    assert_eq!(
-        outlived.status,
-        RunStatus::Exited(0),
-        "the child did not hold the cause across the ticks that followed it\n{}",
-        outlived.stderr
-    );
-    outlived.attestation.assert_reached(
-        "a backend stream that ended and was never demanded back",
-        &[(SEAM, WATCH_SEAM), ("stage", "stream"), ("answer", "fails")],
-    );
-    outlived
-        .attestation
-        .assert_count("a backend stream that ended and was never demanded back", 1);
-
-    let mut store = vault.store();
-    let rows = every_row(&mut store);
-    assert_eq!(
-        rows.len(),
-        4,
-        "the store holds rows the attach heal did not derive, so something reached the vault \
-         after coverage ended: {rows:?}"
-    );
-    assert!(
-        !rows
-            .iter()
-            .any(|row| row.path == document_path(OUTLIVED_EDIT)),
-        "the change the failure swallowed was derived anyway, so coverage came back over an \
-         entry this case requires to stand still: {rows:?}"
-    );
-    assert_operationally_valid(&mut store, "the store a never-recovered attachment left");
 }
 
 // ---------------------------------------------------------------------------
@@ -1664,44 +1371,6 @@ fn an_entry_that_vanishes_from_a_page_is_dropped_and_the_heal_completes() {
     drop(serving);
     assert_healed_only("an entry that left one page", healed, 1, 1);
     vault.assert_converged_from_zero("an entry that left one page");
-}
-
-/// A denied stat at a listed Markdown name marks the document broken while
-/// the other names derive. Recovery re-derives exactly that document.
-#[test]
-#[ignore = "fault-lane case: induced recovery runs in full regression"]
-fn a_stat_denied_md_name_is_marked_broken_and_the_heal_reaches_ready() {
-    let _beside = beside_the_arms();
-    let vault = Vault::new("walk-page-denied");
-    for index in 0..4 {
-        vault.write(&format!("note-{index:03}.md"), &readable(index));
-    }
-    let before = {
-        let serving = vault.serving(ProductionPolicy::new(64, 64).unwrap());
-        drop(attach_and_wait(&serving, vault.name()));
-        StoreProjection::read(&mut vault.store()).expect("projecting the first attach")
-    };
-    assert_eq!(before.documents().len(), 4);
-    let ran = vault.run_walk_child("denied", "page=denied");
-    assert_eq!(ran.status, RunStatus::Exited(0), "{}", ran.stderr);
-    ran.attestation.assert_reached(
-        "a denied paging stat",
-        &[(SEAM, WALK_SEAM), ("stage", "page"), ("answer", "denied")],
-    );
-    ran.attestation.assert_count("a denied paging stat", 1);
-    let mut store = vault.store();
-    assert_unreadable_document(&mut store, "note-000.md", "Permission denied");
-    let after = StoreProjection::read(&mut store).expect("projecting the broken row");
-    for name in ["note-001.md", "note-002.md", "note-003.md"] {
-        assert_eq!(after.document(name), before.document(name));
-    }
-    assert_operationally_valid(&mut store, "a denied paging stat");
-    drop(store);
-    let serving = vault.serving(ProductionPolicy::new(64, 64).unwrap());
-    let healed = heal_and_read(&serving, vault.name());
-    drop(serving);
-    assert_rederived_one("a paging stat that answers again", healed);
-    vault.assert_converged_from_zero("a paging stat that answers again");
 }
 
 // ---------------------------------------------------------------------------

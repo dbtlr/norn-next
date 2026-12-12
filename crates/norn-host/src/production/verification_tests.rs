@@ -41,9 +41,7 @@ fn damage_the_full_text_index(f: &Fixture, name: &VaultName) {
         .derived_dir(name)
         .join(STORE_FILE);
     let connection = norn_db::rusqlite::Connection::open(store).unwrap();
-    connection
-        .busy_timeout(Duration::from_secs(5))
-        .unwrap();
+    connection.busy_timeout(Duration::from_secs(5)).unwrap();
     connection
         .execute_batch(
             "INSERT INTO documents_fts (rowid, body) VALUES (99999, 'a body no document holds')",
@@ -61,9 +59,7 @@ fn damage_the_full_text_config(f: &Fixture, name: &VaultName) {
         .derived_dir(name)
         .join(STORE_FILE);
     let connection = norn_db::rusqlite::Connection::open(store).unwrap();
-    connection
-        .busy_timeout(Duration::from_secs(5))
-        .unwrap();
+    connection.busy_timeout(Duration::from_secs(5)).unwrap();
     connection
         .execute_batch("UPDATE documents_fts_config SET v = 3 WHERE k = 'version'")
         .unwrap();
@@ -115,16 +111,39 @@ fn apply_on_another_thread(
     answer.recv_timeout(Duration::from_secs(15))
 }
 
-/// **A write completes while its vault's verification is in flight**, on the
-/// lane: held with its read-only snapshot open, and again with its copy
-/// written, the verification holds no claim and no writer, so an apply
-/// takes the claim, commits and answers each time. Both holds are on a lane
-/// thread, never on a worker-pool leg.
+/// That `vault`'s next verification is a whole interval away, not the lane's
+/// retry backoff only damage over the bound lifetime earns: a sound or
+/// refused verdict that came due again each second would rewrite the store's
+/// copy every second.
+fn assert_next_due_a_whole_interval_on(
+    verifications: &crate::verification::StoreVerifications,
+    vault: &VaultName,
+    after: &str,
+) {
+    let due = verifications
+        .deadline(vault)
+        .unwrap_or_else(|| panic!("{after} left no next verification due"));
+    assert!(
+        due > Instant::now() + Duration::from_secs(60),
+        "{after} brought the next verification due within a minute, at {:?} from now",
+        due.saturating_duration_since(Instant::now())
+    );
+}
+
+/// **Attach clears any leftover crash copy, and writes complete concurrently
+/// while verification is held at both Row and CopyCheck on the lane thread.**
 #[test]
-fn a_write_completes_while_its_vaults_verification_is_in_flight() {
+fn verification_allows_concurrent_writes_and_clears_crash_copy_at_attach() {
     let f = Fixture::new("verification-write-during");
     write_a_vault_of_documents(&f, 8);
     fs::write(f.vault().join("note.md"), "status draft\n").unwrap();
+    let derived = ConfigDirs::new(f.root.join("config"), f.root.join("data"))
+        .unwrap()
+        .derived_dir(&f.registration().name);
+    fs::create_dir_all(&derived).unwrap();
+    let copy = derived.join(STORE_FILE).with_extension("verification-copy");
+    fs::write(&copy, b"a copy a crash left").unwrap();
+
     let ops = fixture_ops(&f);
     let verifications = Arc::clone(&ops.verifications);
     let (held, holding) = mpsc::channel();
@@ -146,6 +165,9 @@ fn a_write_completes_while_its_vaults_verification_is_in_flight() {
         let _ = resumed.lock().unwrap().recv_timeout(Duration::from_secs(30));
     });
     let (host, name, _lease) = ready_host(&f, ops);
+    assert_eq!(verifications.reading().runs, 0);
+    assert!(!copy.exists(), "the attach left a crash's copy");
+
     let host = Arc::new(host);
     verification_comes_due(&host, &verifications, &name);
 
@@ -186,255 +208,191 @@ fn a_write_completes_while_its_vaults_verification_is_in_flight() {
     assert_eq!(host.maintenance_reading().units, 0, "a leg ran a unit");
 }
 
-/// **Damage the verification meets schedules the rebuild once.** The store's
-/// index disagrees with its documents behind the host's back; the
-/// verification meets it on its copy, the entry judges it for the store
-/// lifetime the copy was taken from — which the ops answer for, since no
-/// engine records the entry's store reading — and the rebuild runs once. The
-/// rebuilt store verifies sound, and nothing schedules a second rebuild.
+/// **Damage (FTS index or FTS config) schedules one rebuild and verifies sound;
+/// a refused verification schedules nothing and waits a full interval.**
 #[test]
-fn damage_the_verification_meets_schedules_the_rebuild_once() {
-    damage_met_schedules_the_rebuild_once("verification-damage", damage_the_full_text_index);
-}
+fn verification_damage_rebuilds_once_and_refusal_schedules_nothing() {
+    type DamageFn = fn(&Fixture, &VaultName);
+    let damage_cases: [(&str, DamageFn); 2] = [
+        ("verification-damage", damage_the_full_text_index),
+        ("verification-config-damage", damage_the_full_text_config),
+    ];
+    for (fixture, damage) in damage_cases {
+        let f = Fixture::new(fixture);
+        write_a_vault_of_documents(&f, 8);
+        let ops = fixture_ops(&f);
+        let verifications = Arc::clone(&ops.verifications);
+        let (host, name, _lease) = ready_host(&f, ops);
+        let rebuilds_before = host.ops().evidence.read().rebuilds_run;
+        damage(&f, &name);
+        verification_comes_due(&host, &verifications, &name);
 
-/// **A damaged full-text config is damage the verification meets.** The
-/// config fails every full-text read as an ordinary error, so the
-/// verification has to call it damage itself; the rebuild then runs once, as
-/// it does for a disagreeing index.
-#[test]
-fn a_damaged_full_text_config_the_verification_meets_schedules_the_rebuild_once() {
-    damage_met_schedules_the_rebuild_once("verification-config-damage", damage_the_full_text_config);
-}
-
-/// A ready vault damaged by `damage` behind the host's back, whose due
-/// verification meets it: the rebuild runs once, the rebuilt store verifies
-/// sound, and nothing schedules a second rebuild.
-fn damage_met_schedules_the_rebuild_once(
-    fixture: &str,
-    damage: fn(&Fixture, &VaultName),
-) {
-    let f = Fixture::new(fixture);
-    write_a_vault_of_documents(&f, 8);
-    let ops = fixture_ops(&f);
-    let verifications = Arc::clone(&ops.verifications);
-    let (host, name, _lease) = ready_host(&f, ops);
-    let rebuilds_before = host.ops().evidence.read().rebuilds_run;
-    damage(&f, &name);
-    verification_comes_due(&host, &verifications, &name);
-
-    wait_until("the damage to be rebuilt", lifecycle_budget(), || {
-        let reading = verifications.reading();
-        let rebuilt = host.ops().evidence.read().rebuilds_run - rebuilds_before;
-        match host.state(&name) {
-            Ok(norn_wire::TrustState::Ready) if reading.damaged == 1 && rebuilt == 1 => {
-                Observed::Met(())
+        wait_until("the damage to be rebuilt", lifecycle_budget(), || {
+            let reading = verifications.reading();
+            let rebuilt = host.ops().evidence.read().rebuilds_run - rebuilds_before;
+            match host.state(&name) {
+                Ok(norn_wire::TrustState::Ready) if reading.damaged == 1 && rebuilt == 1 => {
+                    Observed::Met(())
+                }
+                state => Observed::Pending(format!("{state:?}, {rebuilt} rebuilt, {reading:?}")),
             }
-            state => Observed::Pending(format!("{state:?}, {rebuilt} rebuilt, {reading:?}")),
-        }
-    })
-    .unwrap_or_else(|failure| panic!("{failure}"));
+        })
+        .unwrap_or_else(|failure| panic!("{failure}"));
 
-    verification_comes_due(&host, &verifications, &name);
-    wait_until("the rebuilt store to verify", lifecycle_budget(), || {
+        verification_comes_due(&host, &verifications, &name);
+        wait_until("the rebuilt store to verify", lifecycle_budget(), || {
+            let reading = verifications.reading();
+            if reading.sound == 1 {
+                Observed::Met(())
+            } else {
+                Observed::Pending(format!("{reading:?}"))
+            }
+        })
+        .unwrap_or_else(|failure| panic!("{failure}"));
+        assert_eq!(verifications.reading().damaged, 1);
+        assert_eq!(host.ops().evidence.read().rebuilds_run - rebuilds_before, 1);
+        assert_eq!(host.state(&name), Ok(norn_wire::TrustState::Ready));
+        assert_next_due_a_whole_interval_on(&verifications, &name, "a sound verdict");
+    }
+
+    // Refused verification (copy path occupied by directory) schedules nothing.
+    {
+        let f = Fixture::new("verification-refused");
+        write_a_vault_of_documents(&f, 4);
+        let ops = fixture_ops(&f);
+        let verifications = Arc::clone(&ops.verifications);
+        let (host, name, _lease) = ready_host(&f, ops);
+        let rebuilds_before = host.ops().evidence.read().rebuilds_run;
+        let derived = ConfigDirs::new(f.root.join("config"), f.root.join("data"))
+            .unwrap()
+            .derived_dir(&name);
+        fs::create_dir_all(
+            derived
+                .join(STORE_FILE)
+                .with_extension("verification-copy")
+                .join("occupied"),
+        )
+        .unwrap();
+        verification_comes_due(&host, &verifications, &name);
+        wait_until("the verification to be refused", lifecycle_budget(), || {
+            let reading = verifications.reading();
+            if reading.refused == 1 {
+                Observed::Met(())
+            } else {
+                Observed::Pending(format!("{reading:?}"))
+            }
+        })
+        .unwrap_or_else(|failure| panic!("{failure}"));
+        assert_eq!(verifications.reading().damaged, 0);
+        assert_eq!(host.ops().evidence.read().rebuilds_run, rebuilds_before);
+        assert_eq!(host.state(&name), Ok(norn_wire::TrustState::Ready));
+        assert_next_due_a_whole_interval_on(&verifications, &name, "a refused verification");
+    }
+}
+
+/// **Rebuild, idle detach, and host shutdown each stop an in-flight
+/// verification within bound and count no verdict.**
+#[test]
+fn verification_in_flight_is_stopped_by_rebuild_detach_and_shutdown() {
+    // 1. Rebuild stops an in-flight verification and retires the old epoch.
+    {
+        let f = Fixture::new("verification-rebuild-stops");
+        write_a_vault_of_documents(&f, 8);
+        let (ops, name) = f.ops(64);
+        let ops = Arc::new(ops);
+        let progress = ProgressReporter::disconnected();
+        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+        norn_store::induced_failure::execute_out_of_band(
+            &mut attachment.store,
+            "INSERT INTO documents_fts (rowid, body) VALUES (99999, 'a body no document holds')",
+        )
+        .unwrap();
+        let epoch = attachment.store.epoch().to_string();
+        let holding = hold_until_stopped(&ops.verifications, VerificationPoint::CopyCheck);
+        ops.verifications.bring_due(&name);
+        let unit = {
+            let ops = Arc::clone(&ops);
+            let name = name.clone();
+            thread::spawn(move || ops.background_unit(&name))
+        };
+        holding
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the verification to be held");
+
+        let began = Instant::now();
+        let attachment = ops
+            .rebuild(&name, attachment, &progress)
+            .expect("rung 3 over a store whose verification is in flight");
+        assert!(began.elapsed() < HELD_UNTIL_STOPPED / 2);
+        assert_eq!(
+            unit.join().unwrap(),
+            crate::BackgroundUnit::Ran { owed: false },
+            "a stopped verification answered a verdict"
+        );
+        let reading = ops.verification_reading();
+        assert_eq!((reading.interrupted, reading.damaged), (1, 0), "{reading:?}");
+        assert!(!ops.store_lifetime_current(&name, &epoch));
+        assert!(ops.store_lifetime_current(&name, attachment.store.epoch()));
+        ops.detach(&name, attachment);
+    }
+
+    // 2. Idle detach stops an in-flight verification over a damaged store.
+    {
+        let f = Fixture::new("verification-detach-stops");
+        write_a_vault_of_documents(&f, 8);
+        let ops = fixture_ops(&f);
+        let verifications = Arc::clone(&ops.verifications);
+        let holding = hold_until_stopped(&verifications, VerificationPoint::CopyCheck);
+        let (host, name, lease) = ready_host(&f, ops);
+        let rebuilds_before = host.ops().evidence.read().rebuilds_run;
+        damage_the_full_text_index(&f, &name);
+        verification_comes_due(&host, &verifications, &name);
+        holding
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the verification to be held");
+
+        let began = Instant::now();
+        drop(lease);
+        host.reap_idle(Instant::now() + Duration::from_secs(3600))
+            .expect("an idle reap");
+        wait_state(&host, &name, norn_wire::TrustState::Unattached);
+        assert!(
+            began.elapsed() < HELD_UNTIL_STOPPED / 2,
+            "the detach waited {:?} for the verification",
+            began.elapsed()
+        );
         let reading = verifications.reading();
-        if reading.sound == 1 {
-            Observed::Met(())
-        } else {
-            Observed::Pending(format!("{reading:?}"))
-        }
-    })
-    .unwrap_or_else(|failure| panic!("{failure}"));
-    assert_eq!(verifications.reading().damaged, 1);
-    assert_eq!(host.ops().evidence.read().rebuilds_run - rebuilds_before, 1);
-    assert_eq!(host.state(&name), Ok(norn_wire::TrustState::Ready));
-    assert_next_due_a_whole_interval_on(&verifications, &name, "a sound verdict");
-}
+        assert_eq!((reading.interrupted, reading.damaged), (1, 0), "{reading:?}");
+        assert_eq!(host.ops().evidence.read().rebuilds_run, rebuilds_before);
+    }
 
-/// That `vault`'s next verification is a whole interval away, not the lane's
-/// retry backoff only damage over the bound lifetime earns: a sound or
-/// refused verdict that came due again each second would rewrite the store's
-/// copy every second.
-fn assert_next_due_a_whole_interval_on(
-    verifications: &crate::verification::StoreVerifications,
-    vault: &VaultName,
-    after: &str,
-) {
-    let due = verifications
-        .deadline(vault)
-        .unwrap_or_else(|| panic!("{after} left no next verification due"));
-    assert!(
-        due > Instant::now() + Duration::from_secs(60),
-        "{after} brought the next verification due within a minute, at {:?} from now",
-        due.saturating_duration_since(Instant::now())
-    );
-}
+    // 3. Host shutdown stops an in-flight verification without waiting it out.
+    {
+        let f = Fixture::new("verification-shutdown-stops");
+        write_a_vault_of_documents(&f, 8);
+        let ops = fixture_ops(&f);
+        let verifications = Arc::clone(&ops.verifications);
+        let holding = hold_until_stopped(&verifications, VerificationPoint::Row);
+        let (host, name, lease) = ready_host(&f, ops);
+        verification_comes_due(&host, &verifications, &name);
+        holding
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the verification to be held");
 
-/// **A refused verification schedules nothing.** The copy's place is taken
-/// by something that is not a file, so the verification is refused: no
-/// verdict, no rebuild, and the entry keeps serving.
-#[test]
-fn a_refused_verification_schedules_nothing() {
-    let f = Fixture::new("verification-refused");
-    write_a_vault_of_documents(&f, 4);
-    let ops = fixture_ops(&f);
-    let verifications = Arc::clone(&ops.verifications);
-    let (host, name, _lease) = ready_host(&f, ops);
-    let rebuilds_before = host.ops().evidence.read().rebuilds_run;
-    let derived = ConfigDirs::new(f.root.join("config"), f.root.join("data"))
-        .unwrap()
-        .derived_dir(&name);
-    fs::create_dir_all(
-        derived
-            .join(STORE_FILE)
-            .with_extension("verification-copy")
-            .join("occupied"),
-    )
-    .unwrap();
-    verification_comes_due(&host, &verifications, &name);
-    wait_until("the verification to be refused", lifecycle_budget(), || {
-        let reading = verifications.reading();
-        if reading.refused == 1 {
-            Observed::Met(())
-        } else {
-            Observed::Pending(format!("{reading:?}"))
-        }
-    })
-    .unwrap_or_else(|failure| panic!("{failure}"));
-    assert_eq!(verifications.reading().damaged, 0);
-    assert_eq!(host.ops().evidence.read().rebuilds_run, rebuilds_before);
-    assert_eq!(host.state(&name), Ok(norn_wire::TrustState::Ready));
-    assert_next_due_a_whole_interval_on(&verifications, &name, "a refused verification");
-}
-
-/// **A rebuild's discard stops a verification in flight over the store it
-/// discards, and the verdict is none.** The verification is held with its
-/// copy of a damaged store written; the rebuild retires the store lifetime
-/// before it discards the store, which stops the verification, and goes on
-/// once it has returned. Its unit reports no damage, and the rebuilt store
-/// is the lifetime the ops answer for.
-#[test]
-fn a_rebuild_stops_a_verification_in_flight_and_no_verdict_counts() {
-    let f = Fixture::new("verification-rebuild-stops");
-    write_a_vault_of_documents(&f, 8);
-    let (ops, name) = f.ops(64);
-    let ops = Arc::new(ops);
-    let progress = ProgressReporter::disconnected();
-    let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-    norn_store::induced_failure::execute_out_of_band(
-        &mut attachment.store,
-        "INSERT INTO documents_fts (rowid, body) VALUES (99999, 'a body no document holds')",
-    )
-    .unwrap();
-    let epoch = attachment.store.epoch().to_string();
-    let holding = hold_until_stopped(&ops.verifications, VerificationPoint::CopyCheck);
-    ops.verifications.bring_due(&name);
-    let unit = {
-        let ops = Arc::clone(&ops);
-        let name = name.clone();
-        thread::spawn(move || ops.background_unit(&name))
-    };
-    holding
-        .recv_timeout(Duration::from_secs(15))
-        .expect("the verification to be held");
-
-    let began = Instant::now();
-    let attachment = ops
-        .rebuild(&name, attachment, &progress)
-        .expect("rung 3 over a store whose verification is in flight");
-    assert!(began.elapsed() < HELD_UNTIL_STOPPED / 2);
-    assert_eq!(
-        unit.join().unwrap(),
-        crate::BackgroundUnit::Ran { owed: false },
-        "a stopped verification answered a verdict"
-    );
-    let reading = ops.verification_reading();
-    assert_eq!((reading.interrupted, reading.damaged), (1, 0), "{reading:?}");
-    assert!(!ops.store_lifetime_current(&name, &epoch));
-    assert!(ops.store_lifetime_current(&name, attachment.store.epoch()));
-    ops.detach(&name, attachment);
-}
-
-/// **A detach stops a verification in flight and returns within the bound.**
-/// The verification is held, with its copy of a damaged store written, until
-/// it is stopped; an idle detach retires the store lifetime, which stops it,
-/// and the entry is unattached long before the hold would have given up. The
-/// stopped verification is no verdict, and no rebuild follows.
-#[test]
-fn a_detach_stops_a_verification_in_flight_and_returns_within_the_bound() {
-    let f = Fixture::new("verification-detach-stops");
-    write_a_vault_of_documents(&f, 8);
-    let ops = fixture_ops(&f);
-    let verifications = Arc::clone(&ops.verifications);
-    let holding = hold_until_stopped(&verifications, VerificationPoint::CopyCheck);
-    let (host, name, lease) = ready_host(&f, ops);
-    let rebuilds_before = host.ops().evidence.read().rebuilds_run;
-    damage_the_full_text_index(&f, &name);
-    verification_comes_due(&host, &verifications, &name);
-    holding
-        .recv_timeout(Duration::from_secs(15))
-        .expect("the verification to be held");
-
-    let began = Instant::now();
-    drop(lease);
-    host.reap_idle(Instant::now() + Duration::from_secs(3600))
-        .expect("an idle reap");
-    wait_state(&host, &name, norn_wire::TrustState::Unattached);
-    assert!(
-        began.elapsed() < HELD_UNTIL_STOPPED / 2,
-        "the detach waited {:?} for the verification",
-        began.elapsed()
-    );
-    let reading = verifications.reading();
-    assert_eq!((reading.interrupted, reading.damaged), (1, 0), "{reading:?}");
-    assert_eq!(host.ops().evidence.read().rebuilds_run, rebuilds_before);
-}
-
-/// **Host shutdown does not wait for a full scan.** The verification is held
-/// until it is stopped; dropping the host stops it and returns long before
-/// the hold would have given up.
-#[test]
-fn host_shutdown_stops_a_verification_in_flight() {
-    let f = Fixture::new("verification-shutdown-stops");
-    write_a_vault_of_documents(&f, 8);
-    let ops = fixture_ops(&f);
-    let verifications = Arc::clone(&ops.verifications);
-    let holding = hold_until_stopped(&verifications, VerificationPoint::Row);
-    let (host, name, lease) = ready_host(&f, ops);
-    verification_comes_due(&host, &verifications, &name);
-    holding
-        .recv_timeout(Duration::from_secs(15))
-        .expect("the verification to be held");
-
-    let began = Instant::now();
-    drop(lease);
-    drop(host);
-    assert!(
-        began.elapsed() < HELD_UNTIL_STOPPED / 2,
-        "shutdown waited {:?} for the verification",
-        began.elapsed()
-    );
-    assert_eq!(verifications.reading().interrupted, 1);
+        let began = Instant::now();
+        drop(lease);
+        drop(host);
+        assert!(
+            began.elapsed() < HELD_UNTIL_STOPPED / 2,
+            "shutdown waited {:?} for the verification",
+            began.elapsed()
+        );
+        assert_eq!(verifications.reading().interrupted, 1);
+    }
 }
 
 /// **An idle vault's verification comes due again, deadline after deadline,
-/// with no wake and no poll.** Each verification moves its clock on one
-/// interval, and the lane hands the clock's next reading back to the
-/// scheduler as the turn ends, so every verification after the first starts
-/// at that deadline: nothing else asks — the watcher poll is a minute away and
-/// the vault takes no write.
-///
-/// The first verification need not start at a deadline. The clock starts when
-/// the attach binds the store, partway through the attach, and an ask made
-/// before coverage is accounted for hands the scheduler no deadline. When the
-/// attach outlasts one interval past that bind, the ask that answers the
-/// attach's last wake finds the verification already owed and starts it. So
-/// the property is one deadline for each verification after the first.
-///
-/// The case accepts one window as wall-clock starvation rather than closing
-/// it: a later verification also starts without a deadline where a step that
-/// takes well under a millisecond, such as the ask answering an attach wake
-/// or the lane's re-queue after a turn, is held off for a whole interval and
-/// finds the next clock already due.
+/// with no wake and no poll.**
 #[test]
 fn an_idle_vaults_verification_comes_due_again_at_each_deadline() {
     let f = Fixture::new("verification-due-again");
@@ -452,9 +410,6 @@ fn an_idle_vaults_verification_comes_due_again_at_each_deadline() {
         }
     })
     .unwrap_or_else(|failure| panic!("{failure}"));
-    // Read after the verifications: both counters only grow, and a deadline
-    // is counted before the verification it starts is, so a later scheduler
-    // reading holds every deadline behind the `sound` already read.
     let scheduler = host.scheduler_reading();
     assert_eq!(scheduler.wakes, wakes, "a wake asked: {scheduler:?}");
     assert!(
@@ -463,27 +418,6 @@ fn an_idle_vaults_verification_comes_due_again_at_each_deadline() {
          verifications, but {scheduler:?}"
     );
     assert_eq!(host.maintenance_reading().legs, 0);
-}
-
-/// **A copy a crash left beside the store is gone once the attach is
-/// Ready**, before any verification of the store has run: the attach clears
-/// it, rather than leaving it on disk for an hour until the first
-/// verification clears the copy's place.
-#[test]
-fn a_copy_a_crash_left_is_cleared_at_attach() {
-    let f = Fixture::new("verification-leftover-at-attach");
-    write_a_vault_of_documents(&f, 4);
-    let derived = ConfigDirs::new(f.root.join("config"), f.root.join("data"))
-        .unwrap()
-        .derived_dir(&f.registration().name);
-    fs::create_dir_all(&derived).unwrap();
-    let copy = derived.join(STORE_FILE).with_extension("verification-copy");
-    fs::write(&copy, b"a copy a crash left").unwrap();
-    let ops = fixture_ops(&f);
-    let verifications = Arc::clone(&ops.verifications);
-    let (_host, _name, _lease) = ready_host(&f, ops);
-    assert_eq!(verifications.reading().runs, 0);
-    assert!(!copy.exists(), "the attach left a crash's copy");
 }
 
 /// Production ops whose next watcher poll, once armed, reports an overflow,
@@ -630,13 +564,7 @@ fn refuses_for_an_overflow(state: &Result<norn_wire::TrustState, norn_wire::Erro
 }
 
 /// **Damage a verification brings back while an overflow's reconcile holds
-/// the entry is rebuilt once that reconcile ends.** The verification is held
-/// with its copy of a damaged store written; a watcher overflow then lands,
-/// so the entry refuses reads while its reconcile — which keeps the store
-/// lifetime the verification read — holds the claim. The verdict the
-/// verification brings back meanwhile is about the store the entry still
-/// stands on, and the reconcile's `Ready` does not answer it: the rebuild
-/// runs, once, and the entry ends `Ready` over the rebuilt store.
+/// the entry is rebuilt once that reconcile ends.**
 #[test]
 fn damage_a_verification_brings_back_during_an_overflow_is_rebuilt() {
     let f = Fixture::new("verification-damage-over-overflow");
@@ -650,7 +578,6 @@ fn damage_a_verification_brings_back_during_an_overflow_is_rebuilt() {
         if at != VerificationPoint::CopyCheck {
             return;
         }
-        // Only the first verification is held.
         let Some(held) = held.lock().unwrap().take() else {
             return;
         };
@@ -730,7 +657,5 @@ fn damage_a_verification_brings_back_during_an_overflow_is_rebuilt() {
         host.ops().inner.evidence.read().rebuilds_run - rebuilds_before,
         1
     );
-    // The verdict set aside left the verification owed, and it met the
-    // damage again once the reconcile's `Ready` let the lane feed.
     assert_eq!(verifications.reading().damaged, 2);
 }

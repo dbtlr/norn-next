@@ -543,12 +543,10 @@ mod tests {
         "---\nstatus: done\n---\n"
     }
 
-    /// **A `where` target expands into one path operation per matched
-    /// document, in the order matched, at its place in the plan**: each keeps
-    /// the original's kind and conditions, and each document is one
-    /// transition guarded by the before-state it was composed from.
+    /// **A `where` target expands in matched order and leaves gone or stale
+    /// matched documents unresolved individually.**
     #[test]
-    fn a_where_target_expands_into_one_path_operation_per_matched_document() {
+    fn where_targets_expand_in_matched_order_and_guard_against_missing_or_stale_files() {
         let vault = MemoryVault::with(&[("a.md", draft()), ("b.md", draft()), ("c.md", draft())]);
         let guard = AuthorCondition::expected_value(
             path("c.md"),
@@ -562,7 +560,6 @@ mod tests {
             vec![before.clone(), bulk],
             &Answering::paths(&["a.md", "b.md"]),
         );
-
         assert!(resolution.unresolved.is_empty());
         assert_eq!(
             resolution.plan.operations,
@@ -580,122 +577,44 @@ mod tests {
                 Transition::new(path("z.md"), FileState::absent(), present("z")),
             ]
         );
-    }
 
-    /// **A `where` matching no document is left unresolved naming its
-    /// predicates**, never a silent no-op, and the plan's other operations
-    /// still resolve.
-    #[test]
-    fn a_where_matching_no_document_is_unresolved_naming_its_predicates() {
-        let vault = MemoryVault::with(&[("a.md", draft())]);
-        let bulk = set_done(WriteTarget::matching(drafts()));
-        let single = set_done(WriteTarget::path(path("a.md")));
-        let resolution = planned(
-            &vault,
-            vec![bulk.clone(), single.clone()],
-            &Answering::paths(&[]),
-        );
-
-        assert_eq!(resolution.plan.operations, vec![single]);
-        let [left] = resolution.unresolved.as_slice() else {
-            panic!("one operation is left out: {:?}", resolution.unresolved);
-        };
-        assert_eq!(left.operation, bulk);
-        assert_eq!(
-            left.reason,
-            UnresolvedReason::no_longer_resolves(
-                r#"no document matches the `where` target [{op: eq, key: "status", value: "draft"}]"#
-            )
-        );
-    }
-
-    /// **A `where` the builder cannot apply as asked is left unresolved
-    /// naming what it reported.**
-    #[test]
-    fn a_where_the_builder_cannot_apply_is_unresolved_naming_its_report() {
-        let resolution = planned(
-            &MemoryVault::default(),
-            vec![set_done(WriteTarget::matching(drafts()))],
-            &Answering::with(Err("no document carries the key `status`".to_string())),
-        );
-
-        let [left] = resolution.unresolved.as_slice() else {
-            panic!("one operation is left out: {:?}", resolution.unresolved);
-        };
-        assert_eq!(
-            left.reason,
-            UnresolvedReason::no_longer_resolves(
-                r#"the `where` target [{op: eq, key: "status", value: "draft"}] matches no document as asked: no document carries the key `status`"#
-            )
-        );
-    }
-
-    /// **An empty `where` is left unresolved without being matched**, since
-    /// a conjunction of no predicates would match every document.
-    #[test]
-    fn an_empty_where_is_unresolved_without_being_matched() {
-        let matcher = Answering::paths(&["a.md"]);
-        let resolution = planned(
+        // Matched document no longer in files leaves only that expanded op unresolved.
+        let gone = planned(
             &MemoryVault::with(&[("a.md", draft())]),
-            vec![set_done(WriteTarget::matching(Vec::new()))],
-            &matcher,
-        );
-
-        assert_eq!(matcher.asked.get(), 0);
-        assert!(resolution.plan.transitions.is_empty());
-        assert_eq!(resolution.unresolved.len(), 1);
-    }
-
-    /// **A matched document the files no longer hold leaves its expanded
-    /// operation unresolved, and the other matched documents resolve**: the
-    /// snapshot's match can trail the files, and the files decide.
-    #[test]
-    fn a_matched_document_the_files_no_longer_hold_is_unresolved_alone() {
-        let vault = MemoryVault::with(&[("a.md", draft())]);
-        let resolution = planned(
-            &vault,
             vec![set_done(WriteTarget::matching(drafts()))],
             &Answering::paths(&["a.md", "gone.md"]),
         );
-
         assert_eq!(
-            resolution.plan.transitions,
+            gone.plan.transitions,
             vec![Transition::new(
                 path("a.md"),
                 present(draft()),
                 present(done())
             )]
         );
-        let [left] = resolution.unresolved.as_slice() else {
-            panic!("one operation is left out: {:?}", resolution.unresolved);
+        let [left] = gone.unresolved.as_slice() else {
+            panic!("one operation is left out: {:?}", gone.unresolved);
         };
         assert_eq!(left.operation, set_done(WriteTarget::path(path("gone.md"))));
-    }
 
-    /// **A matched document whose bytes are not the ones the index saw is
-    /// left unresolved alone, saying the plan should be re-sent**: the match
-    /// rests on facts the index has not taken in, and the document may no
-    /// longer match. The others resolve.
-    #[test]
-    fn a_matched_document_changed_since_the_index_saw_it_is_unresolved_alone() {
+        // Matched document changed since index saw it leaves only it unresolved and reads `a.md` once.
         let published = "---\nstatus: published\n---\n";
-        let vault = MemoryVault::with(&[("a.md", draft()), ("b.md", published)]);
-        let resolution = planned(
-            &vault,
+        let stale_vault = MemoryVault::with(&[("a.md", draft()), ("b.md", published)]);
+        let stale = planned(
+            &stale_vault,
             vec![set_done(WriteTarget::matching(drafts()))],
             &Answering::indexed(&[("a.md", draft()), ("b.md", draft())]),
         );
-
         assert_eq!(
-            resolution.plan.transitions,
+            stale.plan.transitions,
             vec![Transition::new(
                 path("a.md"),
                 present(draft()),
                 present(done())
             )]
         );
-        let [left] = resolution.unresolved.as_slice() else {
-            panic!("one operation is left out: {:?}", resolution.unresolved);
+        let [left] = stale.unresolved.as_slice() else {
+            panic!("one operation is left out: {:?}", stale.unresolved);
         };
         assert_eq!(left.operation, set_done(WriteTarget::path(path("b.md"))));
         let UnresolvedReason::NoLongerResolves { detail, .. } = &left.reason else {
@@ -705,21 +624,68 @@ mod tests {
             detail.contains("changed since the vault's index saw it") && detail.contains("re-send"),
             "{detail}"
         );
-        assert_eq!(
-            vault.reads.borrow().get("a.md"),
-            Some(&1),
-            "a matched document was judged on other bytes than it was composed from"
-        );
+        assert_eq!(stale_vault.reads.borrow().get("a.md"), Some(&1));
     }
 
-    /// **A `where` operation carrying an identifier or a requirement is a
-    /// fault in the plan**, answered before anything is matched.
+    /// **Empty, unmatched, and builder-rejected `where` targets are left unresolved.**
     #[test]
-    fn a_where_operation_with_an_id_or_a_requirement_is_a_fault() {
+    fn empty_unmatched_and_rejected_where_targets_are_unresolved() {
+        let vault = MemoryVault::with(&[("a.md", draft())]);
+        let bulk = set_done(WriteTarget::matching(drafts()));
+        let single = set_done(WriteTarget::path(path("a.md")));
+        let unmatched = planned(
+            &vault,
+            vec![bulk.clone(), single.clone()],
+            &Answering::paths(&[]),
+        );
+        assert_eq!(unmatched.plan.operations, vec![single]);
+        let [left] = unmatched.unresolved.as_slice() else {
+            panic!("one operation is left out: {:?}", unmatched.unresolved);
+        };
+        assert_eq!(left.operation, bulk);
+        assert_eq!(
+            left.reason,
+            UnresolvedReason::no_longer_resolves(
+                r#"no document matches the `where` target [{op: eq, key: "status", value: "draft"}]"#
+            )
+        );
+
+        let rejected = planned(
+            &MemoryVault::default(),
+            vec![set_done(WriteTarget::matching(drafts()))],
+            &Answering::with(Err("no document carries the key `status`".to_string())),
+        );
+        let [left] = rejected.unresolved.as_slice() else {
+            panic!("one operation is left out: {:?}", rejected.unresolved);
+        };
+        assert_eq!(
+            left.reason,
+            UnresolvedReason::no_longer_resolves(
+                r#"the `where` target [{op: eq, key: "status", value: "draft"}] matches no document as asked: no document carries the key `status`"#
+            )
+        );
+
         let matcher = Answering::paths(&["a.md"]);
-        let id = OperationId::new("bulk").unwrap();
-        let failure = resolve_expanding(
-            authored(vec![set_done(WriteTarget::matching(drafts())).with_id(id)]),
+        let empty = planned(
+            &MemoryVault::with(&[("a.md", draft())]),
+            vec![set_done(WriteTarget::matching(Vec::new()))],
+            &matcher,
+        );
+        assert_eq!(matcher.asked.get(), 0);
+        assert!(empty.plan.transitions.is_empty());
+        assert_eq!(empty.unresolved.len(), 1);
+    }
+
+    /// **Plan faults and snapshot errors refuse expansion and report authored positions.**
+    #[test]
+    fn plan_faults_and_snapshot_errors_refuse_expansion_with_authored_positions() {
+        // Ordered `where` fails before matching.
+        let matcher = Answering::paths(&["a.md"]);
+        let ordered_where = resolve_expanding(
+            authored(vec![
+                set_done(WriteTarget::matching(drafts()))
+                    .with_id(OperationId::new("bulk").unwrap()),
+            ]),
             root(),
             &MemoryVault::with(&[("a.md", draft())]),
             &matcher,
@@ -727,21 +693,105 @@ mod tests {
             &no_rules(),
         )
         .expect_err("an identified where is planned");
-
         assert_eq!(
-            failure,
+            ordered_where,
             ExpandingFailure::Planning(PlanningFailure::Fault(PlanFault::expanded_target_ordered(
                 vec![0]
             )))
         );
         assert_eq!(matcher.asked.get(), 0);
+
+        // Ordered folder move fails before matching.
+        let ordered_folder = resolve_expanding(
+            authored(vec![
+                moving_folder("notes", "archive").with_id(OperationId::new("all").unwrap()),
+            ]),
+            root(),
+            &MemoryVault::with(&[("notes/a.md", "a\n")]),
+            &Answering::paths(&[]),
+            &Untouched::new(),
+            &no_rules(),
+        )
+        .expect_err("an identified folder move is planned");
+        assert_eq!(
+            ordered_folder,
+            ExpandingFailure::Planning(PlanningFailure::Fault(PlanFault::expanded_target_ordered(
+                vec![0]
+            )))
+        );
+
+        // Authored cascade fails before matching.
+        let cascade_matcher = Answering::paths(&["a.md"]);
+        let cascade = vec![norn_wire::LinkRewrite::new(
+            path("b.md"),
+            norn_wire::LinkFamily::Wikilink,
+            "a",
+            "c",
+        )];
+        let misplaced = resolve_expanding(
+            authored(vec![
+                set_done(WriteTarget::matching(drafts())),
+                Operation::new(OperationKind::move_document(path("a.md"), path("c.md")))
+                    .with_cascade(cascade),
+            ]),
+            root(),
+            &MemoryVault::with(&[("a.md", draft())]),
+            &cascade_matcher,
+            &Untouched::new(),
+            &no_rules(),
+        )
+        .expect_err("an authored cascade is planned");
+        assert_eq!(
+            misplaced,
+            ExpandingFailure::Planning(PlanningFailure::Fault(PlanFault::misplaced_cascade(vec![
+                1
+            ])))
+        );
+        assert_eq!(cascade_matcher.asked.get(), 0);
+
+        // Fault after expansion maps back to authored positions.
+        let id = OperationId::new("twice").unwrap();
+        let create = |at: &str| {
+            Operation::new(OperationKind::create_document(path(at), "x")).with_id(id.clone())
+        };
+        let dup = resolve_expanding(
+            authored(vec![
+                set_done(WriteTarget::matching(drafts())),
+                create("y.md"),
+                create("z.md"),
+            ]),
+            root(),
+            &MemoryVault::with(&[("a.md", draft()), ("b.md", draft())]),
+            &Answering::paths(&["a.md", "b.md"]),
+            &Untouched::new(),
+            &no_rules(),
+        )
+        .expect_err("a duplicate identifier is planned");
+        assert_eq!(
+            dup,
+            ExpandingFailure::Planning(PlanningFailure::Fault(PlanFault::duplicate_id(
+                id,
+                vec![1, 2]
+            )))
+        );
+
+        // Unreadable snapshot fails planning.
+        let snapshot = resolve_expanding(
+            authored(vec![set_done(WriteTarget::matching(drafts()))]),
+            root(),
+            &MemoryVault::default(),
+            &Unreadable,
+            &Untouched::new(),
+            &no_rules(),
+        )
+        .expect_err("an unreadable snapshot planned");
+        assert_eq!(
+            snapshot,
+            ExpandingFailure::Snapshot("the store refused".to_string())
+        );
     }
 
-    /// **A control file is no document, so writing one reads no link**: a
-    /// control-file write creating the schema plans its one transition
-    /// without asking the link index or the matcher anything, though a file
-    /// appears where none stood, and a `[[link]]` its content holds is no
-    /// link the vault reads.
+    /// **A control file is no document, so writing one reads no link.**
     #[test]
     fn a_control_file_write_reads_no_link() {
         let matcher = Answering::paths(&[]);
@@ -775,92 +825,6 @@ mod tests {
         assert_eq!(matcher.asked.get(), 0);
     }
 
-    /// **An authored operation carrying a link cascade is a fault in the
-    /// plan**, answered before anything is matched: planning writes a
-    /// cascade from the links the vault holds, and an author does not.
-    #[test]
-    fn an_authored_cascade_is_a_fault() {
-        let matcher = Answering::paths(&["a.md"]);
-        let cascade = vec![norn_wire::LinkRewrite::new(
-            path("b.md"),
-            norn_wire::LinkFamily::Wikilink,
-            "a",
-            "c",
-        )];
-        let failure = resolve_expanding(
-            authored(vec![
-                set_done(WriteTarget::matching(drafts())),
-                Operation::new(OperationKind::move_document(path("a.md"), path("c.md")))
-                    .with_cascade(cascade),
-            ]),
-            root(),
-            &MemoryVault::with(&[("a.md", draft())]),
-            &matcher,
-            &Untouched::new(),
-            &no_rules(),
-        )
-        .expect_err("an authored cascade is planned");
-
-        assert_eq!(
-            failure,
-            ExpandingFailure::Planning(PlanningFailure::Fault(PlanFault::misplaced_cascade(vec![
-                1
-            ])))
-        );
-        assert_eq!(matcher.asked.get(), 0);
-    }
-
-    /// **A fault in the expanded plan names authored positions**: an
-    /// identifier carried twice, after a `where` that expanded to two
-    /// operations, is named where the author wrote it.
-    #[test]
-    fn a_fault_in_the_expanded_plan_names_authored_positions() {
-        let id = OperationId::new("twice").unwrap();
-        let create = |at: &str| {
-            Operation::new(OperationKind::create_document(path(at), "x")).with_id(id.clone())
-        };
-        let failure = resolve_expanding(
-            authored(vec![
-                set_done(WriteTarget::matching(drafts())),
-                create("y.md"),
-                create("z.md"),
-            ]),
-            root(),
-            &MemoryVault::with(&[("a.md", draft()), ("b.md", draft())]),
-            &Answering::paths(&["a.md", "b.md"]),
-            &Untouched::new(),
-            &no_rules(),
-        )
-        .expect_err("a duplicate identifier is planned");
-
-        assert_eq!(
-            failure,
-            ExpandingFailure::Planning(PlanningFailure::Fault(PlanFault::duplicate_id(
-                id,
-                vec![1, 2]
-            )))
-        );
-    }
-
-    /// **A snapshot the matcher cannot read fails planning**, as a vault the
-    /// planner cannot read does: nothing is planned.
-    #[test]
-    fn a_snapshot_the_matcher_cannot_read_fails_planning() {
-        let failure = resolve_expanding(
-            authored(vec![set_done(WriteTarget::matching(drafts()))]),
-            root(),
-            &MemoryVault::default(),
-            &Unreadable,
-            &Untouched::new(),
-            &no_rules(),
-        )
-        .expect_err("an unreadable snapshot planned");
-        assert_eq!(
-            failure,
-            ExpandingFailure::Snapshot("the store refused".to_string())
-        );
-    }
-
     fn folder(text: &str) -> FolderPath {
         FolderPath::new(text).expect("a legal folder path")
     }
@@ -884,14 +848,10 @@ mod tests {
         }
     }
 
-    /// **A folder move expands into one document move per document the
-    /// folder holds, at any depth, in path order, at its place in the
-    /// plan**: each moves its document to the same place beneath the
-    /// destination and keeps what the folder move carries beyond its kind.
-    /// Every other file the folder holds is left behind, and the forecast
-    /// names it.
+    /// **A folder move expands in path order, reports non-markdown files left
+    /// behind, and admits destinations beside the source folder.**
     #[test]
-    fn a_folder_move_expands_per_document_in_path_order() {
+    fn a_folder_move_expands_in_path_order_and_admits_sibling_destinations() {
         let vault = MemoryVault::with(&[
             ("notes/b.md", "b\n"),
             ("notes/a.md", "a\n"),
@@ -928,87 +888,7 @@ mod tests {
             resolution.forecast.left_behind,
             vec![FilePath::new("notes/img.png").expect("a file path")]
         );
-    }
 
-    /// **A folder move with an identifier or a requirement is a fault in the
-    /// plan**, as a `where` operation with one is: it expands into several
-    /// operations, from the vault as it stands before the plan.
-    #[test]
-    fn an_ordered_folder_move_is_a_fault() {
-        let failure = resolve_expanding(
-            authored(vec![
-                moving_folder("notes", "archive").with_id(OperationId::new("all").unwrap()),
-            ]),
-            root(),
-            &MemoryVault::with(&[("notes/a.md", "a\n")]),
-            &Answering::paths(&[]),
-            &Untouched::new(),
-            &no_rules(),
-        )
-        .expect_err("an identified folder move is planned");
-        assert_eq!(
-            failure,
-            ExpandingFailure::Planning(PlanningFailure::Fault(PlanFault::expanded_target_ordered(
-                vec![0]
-            )))
-        );
-    }
-
-    /// **A folder's change of case is not planned**: on a root that folds
-    /// case, a folder moved to another spelling of itself is left unresolved,
-    /// in words, and so is one moved onto exactly itself.
-    #[test]
-    fn a_folder_case_change_is_unresolved() {
-        let vault = MemoryVault::with(&[("notes/a.md", "a\n")]).folding_case();
-        let respelled = planned(
-            &vault,
-            vec![moving_folder("notes", "Notes")],
-            &Answering::paths(&[]),
-        );
-        let detail = left_in_words(&respelled);
-        assert!(detail.contains("change of case"), "{detail}");
-        assert!(respelled.plan.transitions.is_empty());
-        let onto_itself = planned(
-            &vault,
-            vec![moving_folder("notes", "notes")],
-            &Answering::paths(&[]),
-        );
-        let detail = left_in_words(&onto_itself);
-        assert!(detail.contains("onto itself"), "{detail}");
-    }
-
-    /// **A folder moved into itself is unresolved**, in words, and moves
-    /// nothing: each document would be moved beneath the folder it is
-    /// emptied from. Whether the destination lies inside is the root's own
-    /// question of identity, so on a root that folds case a destination
-    /// beneath another spelling of the folder lies inside it too.
-    #[test]
-    fn a_folder_moved_into_itself_is_unresolved() {
-        let sensitive = MemoryVault::with(&[("notes/a.md", "a\n")]);
-        let folding = MemoryVault::with(&[("notes/a.md", "a\n")]).folding_case();
-        for (vault, to) in [
-            (&sensitive, "notes/sub"),
-            (&folding, "notes/sub"),
-            (&folding, "Notes/sub"),
-            (&folding, "NOTES/deep/sub"),
-        ] {
-            let resolution = planned(
-                vault,
-                vec![moving_folder("notes", to)],
-                &Answering::paths(&[]),
-            );
-            let detail = left_in_words(&resolution);
-            assert!(detail.contains("into itself"), "{to}: {detail}");
-            assert!(resolution.plan.transitions.is_empty(), "{to}");
-        }
-    }
-
-    /// **A destination is inside a folder only beneath the same folder**: on
-    /// a case-sensitive root `Notes/sub` lies in another folder than
-    /// `notes`, and on either root a sibling sharing the folder's name as a
-    /// prefix lies beside it, so each is an ordinary folder move.
-    #[test]
-    fn a_destination_beside_the_folder_is_moved_into() {
         let sensitive = MemoryVault::with(&[("notes/a.md", "a\n")]);
         let folding = MemoryVault::with(&[("notes/a.md", "a\n")]).folding_case();
         for (vault, to) in [
@@ -1035,12 +915,34 @@ mod tests {
         }
     }
 
-    /// **A folder path keeps only its floor, so a destination can name a
-    /// folder no document path stands beneath**: a backslash or a control
-    /// character in it is refused by the document-path grammar each document
-    /// would land at, and the move is left unresolved saying why.
+    /// **Folder moves onto themselves, changing case on a folding root, or
+    /// targeting a subfolder of themselves are left unresolved.**
     #[test]
-    fn a_folder_move_to_a_folder_no_document_can_stand_in_is_unresolved() {
+    fn folder_moves_onto_or_into_themselves_and_case_changes_are_unresolved() {
+        let sensitive = MemoryVault::with(&[("notes/a.md", "a\n")]);
+        let folding = MemoryVault::with(&[("notes/a.md", "a\n")]).folding_case();
+        for (vault, to, expected) in [
+            (&folding, "Notes", "change of case"),
+            (&folding, "notes", "onto itself"),
+            (&sensitive, "notes/sub", "into itself"),
+            (&folding, "notes/sub", "into itself"),
+            (&folding, "Notes/sub", "into itself"),
+            (&folding, "NOTES/deep/sub", "into itself"),
+        ] {
+            let resolution = planned(
+                vault,
+                vec![moving_folder("notes", to)],
+                &Answering::paths(&[]),
+            );
+            let detail = left_in_words(&resolution);
+            assert!(detail.contains(expected), "{to}: {detail}");
+            assert!(resolution.plan.transitions.is_empty(), "{to}");
+        }
+    }
+
+    /// **Folder moves to illegal destinations or with no source documents are unresolved.**
+    #[test]
+    fn folder_moves_to_illegal_destinations_or_with_nothing_to_move_are_unresolved() {
         let vault = MemoryVault::with(&[("notes/a.md", "a\n")]);
         for (to, words) in [
             ("a\\b", "carries a backslash"),
@@ -1059,20 +961,15 @@ mod tests {
             );
             assert!(resolution.plan.transitions.is_empty(), "{to:?}");
         }
-    }
 
-    /// **A folder move naming no folder, or a folder holding no document,
-    /// moves nothing**, and is left unresolved saying which.
-    #[test]
-    fn a_folder_move_with_nothing_to_move_is_unresolved() {
-        let vault = MemoryVault::with(&[("files/img.png", "png"), ("a.md", "a\n")]);
+        let empty_vault = MemoryVault::with(&[("files/img.png", "png"), ("a.md", "a\n")]);
         for (from, words) in [
             ("missing", "no folder stands"),
             ("a.md", "no folder stands"),
             ("files", "holds no document"),
         ] {
             let resolution = planned(
-                &vault,
+                &empty_vault,
                 vec![moving_folder(from, "archive")],
                 &Answering::paths(&[]),
             );

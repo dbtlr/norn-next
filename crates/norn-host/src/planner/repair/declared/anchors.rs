@@ -309,62 +309,46 @@ mod tests {
         );
     }
 
-    /// A finding's span is a position in the whole file, so a body link behind
-    /// a frontmatter block is found by it and its anchor is fixed.
+    /// The closest heading is written across syntaxes, whole-file spans, and self-links,
+    /// carrying its score note and condition both when applied and when below threshold.
     #[test]
-    fn a_body_link_behind_frontmatter_is_found_by_its_whole_file_span() {
-        let planned = planned(
-            "---\ntitle: t\n---\n[[target#Important Headinh]]\n",
-            "# Important Heading\n",
-            Confidence::Suggested,
-            false,
-        );
-        assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
-        assert!(matches!(
-            &planned.operations[0].kind,
-            OperationKind::RewriteAnchor { to, .. } if to == "Important Heading"
-        ));
-    }
-
-    /// A Markdown heading with an empty slug cannot be a wire-valid proposal.
-    #[test]
-    fn a_heading_with_no_written_anchor_is_not_proposed() {
-        for threshold in [Confidence::Suggested, Confidence::DEFAULT_THRESHOLD] {
-            let planned = planned("[x](target#!!!!)\n", "# !!!\n", threshold, false);
-            assert!(
-                !planned
-                    .operations
-                    .iter()
-                    .any(|operation| matches!(operation.kind, OperationKind::RewriteAnchor { .. }))
-            );
-            assert!(planned.skipped.iter().all(|skip| skip.proposed.is_none()));
-        }
-    }
-
-    /// The closest heading is written in its syntax's form, including self-links.
-    #[test]
-    fn a_closest_heading_is_written_and_cited_at_suggested() {
-        for (source, family, to, own) in [
+    fn a_closest_heading_is_written_cited_and_gated_by_threshold() {
+        const SCORE_NOTE: &str =
+            "closest heading `Important Heading` scores 0.80 by trigram Jaccard, cutoff 0.50";
+        const MARKDOWN_SCORE_NOTE: &str =
+            "closest heading `Important Heading` scores 0.57 by trigram Jaccard, cutoff 0.50";
+        for (source, family, to, own, note) in [
             (
                 "[[target#Important Headinh|Shown]]\n",
                 LinkFamily::Wikilink,
                 "Important Heading",
                 false,
+                SCORE_NOTE,
             ),
             (
                 "[Shown](target#important-headinh)\n",
                 LinkFamily::Markdown,
                 "important-heading",
                 false,
+                MARKDOWN_SCORE_NOTE,
             ),
             (
                 "# Important Heading\n[[#Important Headinh]]\n",
                 LinkFamily::Wikilink,
                 "Important Heading",
                 true,
+                SCORE_NOTE,
+            ),
+            (
+                "---\ntitle: t\n---\n[[target#Important Headinh]]\n",
+                LinkFamily::Wikilink,
+                "Important Heading",
+                false,
+                SCORE_NOTE,
             ),
         ] {
             let planned = planned(source, "# Important Heading\n", Confidence::Suggested, own);
+            assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
             assert!(
                 matches!(&planned.operations[0].kind, OperationKind::RewriteAnchor { syntax, to: written, address, .. } if *syntax == family && written == to && address == if own { "" } else { "target" })
             );
@@ -372,12 +356,25 @@ mod tests {
                 planned.citations[0].findings[0].confidence,
                 Confidence::Suggested
             );
+            assert_eq!(planned.citations[0].findings[0].notes, [note]);
             assert_eq!(planned.operations[0].conditions.len(), 1);
             assert!(
                 matches!(&planned.operations[0].conditions[0], AuthorCondition::ContentHash { path, .. } if path.as_str() == if own { "holder.md" } else { "target.md" })
             );
-            assert!(planned.skipped.is_empty());
         }
+
+        let below = planned(
+            "[[target#Important Headinh]]\n",
+            "# Important Heading\n",
+            Confidence::DEFAULT_THRESHOLD,
+            false,
+        );
+        assert!(below.operations.is_empty());
+        assert_eq!(below.skipped[0].reason, SkipReason::BelowThreshold);
+        let proposed = below.skipped[0].proposed.as_ref().unwrap();
+        assert!(matches!(proposed.kind, OperationKind::RewriteAnchor { .. }));
+        assert_eq!(proposed.conditions.len(), 1);
+        assert_eq!(below.skipped[0].note.as_deref(), Some(SCORE_NOTE));
     }
 
     /// One anchor rewrite cites every identical broken link it respells.
@@ -423,61 +420,37 @@ mod tests {
         assert_eq!(below.skipped[0].note, below.skipped[1].note);
     }
 
-    /// Duplicate heading texts tie even though their document-order slugs differ.
+    /// Duplicate heading texts tie and empty-slug headings propose nothing.
     #[test]
-    fn equally_close_headings_skip_as_a_suggested_tie() {
-        let planned = planned(
+    fn equally_close_headings_tie_and_empty_slug_headings_are_not_proposed() {
+        let tied = planned(
             "[[target#Important Headinh]]\n",
             "# Important Heading\n# Important Heading\n",
             Confidence::Suggested,
             false,
         );
-        assert!(planned.operations.is_empty());
-        assert_eq!(planned.skipped[0].reason, SkipReason::Tie);
+        assert!(tied.operations.is_empty());
+        assert_eq!(tied.skipped[0].reason, SkipReason::Tie);
         assert_eq!(
-            planned.skipped[0].note.as_deref(),
+            tied.skipped[0].note.as_deref(),
             Some(
                 "closest heading `Important Heading` scores 0.80 by trigram Jaccard, cutoff 0.50; closest heading `Important Heading` scores 0.80 by trigram Jaccard, cutoff 0.50"
             ),
         );
-        let Some(SkippedCandidates::Values { head, .. }) = &planned.skipped[0].candidates else {
+        let Some(SkippedCandidates::Values { head, .. }) = &tied.skipped[0].candidates else {
             panic!("heading candidates");
         };
         assert_eq!(head.total(), 2);
-    }
 
-    /// The heading suggestion's score has one fixed human-readable spelling.
-    #[test]
-    fn a_closest_heading_citation_carries_its_fixed_score_note() {
-        let planned = planned(
-            "[[target#Important Headinh]]\n",
-            "# Important Heading\n",
-            Confidence::Suggested,
-            false,
-        );
-        assert_eq!(
-            planned.citations[0].findings[0].notes,
-            ["closest heading `Important Heading` scores 0.80 by trigram Jaccard, cutoff 0.50"]
-        );
-    }
-
-    /// The default threshold keeps the target hash on its proposed anchor write.
-    #[test]
-    fn a_closest_heading_below_the_default_threshold_carries_its_operation() {
-        let planned = planned(
-            "[[target#Important Headinh]]\n",
-            "# Important Heading\n",
-            Confidence::DEFAULT_THRESHOLD,
-            false,
-        );
-        assert!(planned.operations.is_empty());
-        assert_eq!(planned.skipped[0].reason, SkipReason::BelowThreshold);
-        let proposed = planned.skipped[0].proposed.as_ref().unwrap();
-        assert!(matches!(proposed.kind, OperationKind::RewriteAnchor { .. }));
-        assert_eq!(proposed.conditions.len(), 1);
-        assert_eq!(
-            planned.skipped[0].note.as_deref(),
-            Some("closest heading `Important Heading` scores 0.80 by trigram Jaccard, cutoff 0.50")
-        );
+        for threshold in [Confidence::Suggested, Confidence::DEFAULT_THRESHOLD] {
+            let empty = planned("[x](target#!!!!)\n", "# !!!\n", threshold, false);
+            assert!(
+                !empty
+                    .operations
+                    .iter()
+                    .any(|operation| matches!(operation.kind, OperationKind::RewriteAnchor { .. }))
+            );
+            assert!(empty.skipped.iter().all(|skip| skip.proposed.is_none()));
+        }
     }
 }

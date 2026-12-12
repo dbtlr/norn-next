@@ -1390,30 +1390,23 @@ mod tests {
         assert_eq!(envelope.code(), &ReasonCode::HostReaderUnavailable);
     }
 
-    /// **A root standing where its coverage proved it stands.**
+    /// **A standing root passes, a replaced root answers `vault/root-changed`,
+    /// and a vanished root answers not run with the read coverage-loss refusal.**
     #[test]
-    fn a_root_where_its_coverage_proved_it_stands() {
-        let scratch = Scratch::new("norn-host-ground-stands");
+    fn plan_ground_standing_accepts_intact_root_and_refuses_replaced_or_vanished_root() {
         let name = VaultName::new("notes").unwrap();
-        assert_eq!(ground_over(scratch.root()).standing(&name), Ok(()));
-    }
 
-    /// **A root replaced since its coverage was installed answers
-    /// `vault/root-changed`**, naming the identity the coverage proved and
-    /// the one the root's path names now.
-    #[test]
-    fn a_replaced_root_answers_root_changed() {
-        let scratch = Scratch::new("norn-host-ground-replaced");
-        let root = scratch.root().join("vault");
+        let intact = Scratch::new("norn-host-ground-stands");
+        assert_eq!(ground_over(intact.root()).standing(&name), Ok(()));
+
+        let replaced = Scratch::new("norn-host-ground-replaced");
+        let root = replaced.root().join("vault");
         std::fs::create_dir(&root).unwrap();
         let ground = ground_over(&root);
-        std::fs::rename(&root, scratch.root().join("aside")).unwrap();
+        std::fs::rename(&root, replaced.root().join("aside")).unwrap();
         std::fs::create_dir(&root).unwrap();
         let now = norn_fs::path_identity(&root).unwrap().unwrap();
-
-        let refused = ground
-            .standing(&VaultName::new("notes").unwrap())
-            .expect_err("a replaced root stood");
+        let refused = ground.standing(&name).expect_err("a replaced root stood");
         assert_eq!(refused.code(), &ReasonCode::VaultRootChanged);
         assert_eq!(
             refused.detail(),
@@ -1422,23 +1415,15 @@ mod tests {
                 RootIdentity::from_device_and_inode(now.dev, now.ino)
             )
         );
-    }
 
-    /// **A root that no longer stands answers not run, with the refusal a
-    /// read carries once the entry's watcher reports the root's coverage
-    /// lost** — the envelope, not one made up for the apply.
-    #[test]
-    fn a_vanished_root_answers_not_run_with_the_coverage_loss_a_read_carries() {
-        let scratch = Scratch::new("norn-host-ground-vanished");
-        let root = scratch.root().join("vault");
-        std::fs::create_dir(&root).unwrap();
-        let ground = ground_over(&root);
-        std::fs::remove_dir(&root).unwrap();
-        let name = VaultName::new("notes").unwrap();
-
-        let lost = TrustState::untrusted(watcher_lost(WatchError::CoverageLost(root.clone())));
+        let vanished = Scratch::new("norn-host-ground-vanished");
+        let gone = vanished.root().join("vault");
+        std::fs::create_dir(&gone).unwrap();
+        let gone_ground = ground_over(&gone);
+        std::fs::remove_dir(&gone).unwrap();
+        let lost = TrustState::untrusted(watcher_lost(WatchError::CoverageLost(gone)));
         assert_eq!(
-            ground.standing(&name),
+            gone_ground.standing(&name),
             Err(not_run(
                 ReadRefusal::NotServing(Demand::State(lost)).answer(&name),
                 None
@@ -1691,191 +1676,147 @@ mod tests {
         assert!(matches!(previewed, Ok(ApplyReport::Previewed { .. })));
     }
 
-    /// **Drift between planning and the guard answers the applier's own
-    /// refusal, not a repair defect**: the routed document is written over
-    /// after the plan was made, so the applier's check stops the plan for
-    /// drift before the schema is asked — though the plan, planned blind,
-    /// also breaks its claims.
+    /// **Drift, kernel stops, forecast failures, and failed address conditions
+    /// answer the applier's own refusal or failure, never a repair defect, even
+    /// when the plan also breaks its claims.**
     #[test]
-    fn drift_between_planning_and_the_guard_answers_the_appliers_own_refusal() {
-        let (scratch, ground, store) = routed_vault(
-            "norn-host-repair-guard-drift",
-            LIMITED_UP,
-            &[
-                ("loose/a.md", "---\ntype: task\n---\n# A\n"),
-                ("h.md", "---\ntype: hub\nup: \"[[loose/a]]\"\n---\n"),
-            ],
-        );
-        let snapshot = store.index();
-        // Blinded, the plan breaks its claims too, so only the order of the
-        // checks keeps the answer the applier's.
-        let repaired = crate::planner::repair::blinding_the_respell_check(|| {
-            routed(&ground, &snapshot, "loose/a.md")
-        })
-        .expect("the repair plans");
-        assert_eq!(repaired.plan.operations.len(), 1, "the route is planned");
+    fn applier_refusals_and_failures_precede_repair_defect_checks() {
+        // 1. Drift between planning and guard.
+        {
+            let (scratch, ground, store) = routed_vault(
+                "norn-host-repair-guard-drift",
+                LIMITED_UP,
+                &[
+                    ("loose/a.md", "---\ntype: task\n---\n# A\n"),
+                    ("h.md", "---\ntype: hub\nup: \"[[loose/a]]\"\n---\n"),
+                ],
+            );
+            let snapshot = store.index();
+            let repaired = crate::planner::repair::blinding_the_respell_check(|| {
+                routed(&ground, &snapshot, "loose/a.md")
+            })
+            .expect("the repair plans");
+            assert_eq!(repaired.plan.operations.len(), 1, "the route is planned");
 
-        std::fs::write(
-            scratch.join("loose/a.md"),
-            "---\ntype: task\n---\n# Edited\n",
-        )
-        .unwrap();
+            std::fs::write(
+                scratch.join("loose/a.md"),
+                "---\ntype: task\n---\n# Edited\n",
+            )
+            .unwrap();
 
-        let answered = guarding(repaired, &ground, &snapshot).expect("no repair defect");
-        let Err(PageRefused::Answered(refusal)) = answered else {
-            panic!("the drifted plan answered {answered:?}");
+            let answered = guarding(repaired, &ground, &snapshot).expect("no repair defect");
+            let Err(PageRefused::Answered(refusal)) = answered else {
+                panic!("the drifted plan answered {answered:?}");
+            };
+            assert_eq!(refusal.code(), &ReasonCode::VaultPlanRefused);
+            assert!(
+                !refusal.message().contains("repair defect"),
+                "{}",
+                refusal.message()
+            );
+            let ErrorDetail::PlanRefused { checks, .. } = refusal.detail() else {
+                panic!("refused with {:?}", refusal.detail());
+            };
+            assert!(
+                checks
+                    .iter()
+                    .any(|check| matches!(check, norn_wire::RefusedCheck::Drifted { .. })),
+                "{checks:?}"
+            );
+        }
+
+        let inbox_schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['tasks/**'], route: 'tasks/'}\n  inbox:\n    match: {path: 'loose/**'}\n    required:\n      triage:\n";
+        let broken_plan = |label: &str| {
+            let (scratch, ground, store) = routed_vault(
+                label,
+                inbox_schema,
+                &[("loose/a.md", "---\ntype: task\n---\n")],
+            );
+            let snapshot = store.index();
+            let mut repaired = routed(&ground, &snapshot, "loose/a.md").expect("the repair plans");
+            claiming(
+                &mut repaired,
+                &ground,
+                ("loose/a.md", b"---\ntype: task\n---\n", "triage"),
+                "tasks/a.md",
+                true,
+                false,
+            );
+            (scratch, ground, store, repaired)
         };
-        assert_eq!(refusal.code(), &ReasonCode::VaultPlanRefused);
-        assert!(
-            !refusal.message().contains("repair defect"),
-            "{}",
-            refusal.message()
-        );
-        let ErrorDetail::PlanRefused { checks, .. } = refusal.detail() else {
-            panic!("refused with {:?}", refusal.detail());
-        };
-        assert!(
-            checks
-                .iter()
-                .any(|check| matches!(check, norn_wire::RefusedCheck::Drifted { .. })),
-            "{checks:?}"
-        );
-    }
 
-    /// **A stop after the schema's judgment answers the applier's own
-    /// refusal too**: the plan claims a finding stands where its document
-    /// lands that no longer holds there, which the schema's judgment shows,
-    /// but the kernel's judgment of its targets refuses the plan, so the
-    /// answer is the kernel's, as an apply of the plan would end, never a
-    /// repair defect.
-    #[test]
-    fn a_kernel_stop_answers_the_appliers_own_refusal_though_the_plan_breaks_its_claims() {
-        let schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['tasks/**'], route: 'tasks/'}\n  inbox:\n    match: {path: 'loose/**'}\n    required:\n      triage:\n";
-        let (_scratch, ground, store) = routed_vault(
-            "norn-host-repair-guard-kernel",
-            schema,
-            &[("loose/a.md", "---\ntype: task\n---\n")],
-        );
-        let snapshot = store.index();
-        let mut repaired = routed(&ground, &snapshot, "loose/a.md").expect("the repair plans");
-        claiming(
-            &mut repaired,
-            &ground,
-            ("loose/a.md", b"---\ntype: task\n---\n", "triage"),
-            "tasks/a.md",
-            true,
-            false,
-        );
+        // 2. Kernel stop after schema judgment.
+        {
+            let (_scratch, ground, store, repaired) = broken_plan("norn-host-repair-guard-kernel");
+            let snapshot = store.index();
+            let answered =
+                crate::applier::kernel_refusing(|| guarding(repaired, &ground, &snapshot))
+                    .expect("no repair defect");
+            let Err(PageRefused::Answered(refusal)) = answered else {
+                panic!("the kernel's refusal answered {answered:?}");
+            };
+            assert!(
+                !refusal.message().contains("repair defect"),
+                "{}",
+                refusal.message()
+            );
+        }
 
-        let answered = crate::applier::kernel_refusing(|| guarding(repaired, &ground, &snapshot))
-            .expect("no repair defect");
+        // 3. Forecast failure after schema judgment.
+        {
+            let (_scratch, ground, store, repaired) =
+                broken_plan("norn-host-repair-guard-forecast");
+            let snapshot = store.index();
+            let answered =
+                crate::applier::forecast_failing(|| guarding(repaired, &ground, &snapshot))
+                    .expect("no repair defect");
+            let Err(PageRefused::Answered(refusal)) = answered else {
+                panic!("the failed forecast answered {answered:?}");
+            };
+            assert!(
+                !refusal.message().contains("repair defect")
+                    && refusal.message().contains("the forecast failed"),
+                "{}",
+                refusal.message()
+            );
+        }
 
-        let Err(PageRefused::Answered(refusal)) = answered else {
-            panic!("the kernel's refusal answered {answered:?}");
-        };
-        assert!(
-            !refusal.message().contains("repair defect"),
-            "{}",
-            refusal.message()
-        );
-    }
-
-    /// **A forecast that fails after the schema passed the plan answers the
-    /// applier's own failure too**: the plan claims a finding stands where
-    /// its document lands that no longer holds there, but the preview's
-    /// forecast fails, so the answer is the write that failed, as an apply of
-    /// the plan would end — the judgment is answered only beside a preview
-    /// it completes, never a repair defect.
-    #[test]
-    fn a_failed_forecast_answers_the_appliers_own_failure_though_the_plan_breaks_its_claims() {
-        let schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['tasks/**'], route: 'tasks/'}\n  inbox:\n    match: {path: 'loose/**'}\n    required:\n      triage:\n";
-        let (_scratch, ground, store) = routed_vault(
-            "norn-host-repair-guard-forecast",
-            schema,
-            &[("loose/a.md", "---\ntype: task\n---\n")],
-        );
-        let snapshot = store.index();
-        let mut repaired = routed(&ground, &snapshot, "loose/a.md").expect("the repair plans");
-        claiming(
-            &mut repaired,
-            &ground,
-            ("loose/a.md", b"---\ntype: task\n---\n", "triage"),
-            "tasks/a.md",
-            true,
-            false,
-        );
-
-        let answered = crate::applier::forecast_failing(|| guarding(repaired, &ground, &snapshot))
-            .expect("no repair defect");
-
-        let Err(PageRefused::Answered(refusal)) = answered else {
-            panic!("the failed forecast answered {answered:?}");
-        };
-        assert!(
-            !refusal.message().contains("repair defect")
-                && refusal.message().contains("the forecast failed"),
-            "{}",
-            refusal.message()
-        );
-    }
-
-    /// **A check the applier makes after reading the links answers the
-    /// applier's own refusal too**: the plan claims a finding stands where its
-    /// document lands that no longer holds there, but it also carries an
-    /// address resolution its after-state does not keep, so the applier
-    /// stops it for the failed condition before its schema judgment could be
-    /// held to the claims — never a repair defect.
-    #[test]
-    fn a_failed_address_condition_answers_the_appliers_own_refusal_though_the_plan_breaks_its_claims()
-     {
-        let schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['tasks/**'], route: 'tasks/'}\n  inbox:\n    match: {path: 'loose/**'}\n    required:\n      triage:\n";
-        let (_scratch, ground, store) = routed_vault(
-            "norn-host-repair-guard-condition",
-            schema,
-            &[("loose/a.md", "---\ntype: task\n---\n")],
-        );
-        let snapshot = store.index();
-        let mut repaired = routed(&ground, &snapshot, "loose/a.md").expect("the repair plans");
-        claiming(
-            &mut repaired,
-            &ground,
-            ("loose/a.md", b"---\ntype: task\n---\n", "triage"),
-            "tasks/a.md",
-            true,
-            false,
-        );
-        repaired
-            .plan
-            .conditions
-            .push(norn_wire::PlanCondition::address_resolution(
-                norn_wire::LinkKey::new(
-                    DocumentPath::new("tasks/a.md").unwrap(),
-                    norn_wire::LinkFamily::Wikilink,
-                    "nowhere",
-                ),
-                norn_wire::Resolves::one(DocumentPath::new("nowhere.md").unwrap()),
-            ));
-
-        let answered = guarding(repaired, &ground, &snapshot).expect("no repair defect");
-
-        let Err(PageRefused::Answered(refusal)) = answered else {
-            panic!("the failed condition answered {answered:?}");
-        };
-        assert_eq!(refusal.code(), &ReasonCode::VaultPlanRefused);
-        assert!(
-            !refusal.message().contains("repair defect"),
-            "{}",
-            refusal.message()
-        );
-        let ErrorDetail::PlanRefused { checks, .. } = refusal.detail() else {
-            panic!("refused with {:?}", refusal.detail());
-        };
-        assert!(
-            checks
-                .iter()
-                .any(|check| matches!(check, norn_wire::RefusedCheck::ConditionFailed { .. })),
-            "{checks:?}"
-        );
+        // 4. Failed address-resolution condition.
+        {
+            let (_scratch, ground, store, mut repaired) =
+                broken_plan("norn-host-repair-guard-condition");
+            let snapshot = store.index();
+            repaired
+                .plan
+                .conditions
+                .push(norn_wire::PlanCondition::address_resolution(
+                    norn_wire::LinkKey::new(
+                        DocumentPath::new("tasks/a.md").unwrap(),
+                        norn_wire::LinkFamily::Wikilink,
+                        "nowhere",
+                    ),
+                    norn_wire::Resolves::one(DocumentPath::new("nowhere.md").unwrap()),
+                ));
+            let answered = guarding(repaired, &ground, &snapshot).expect("no repair defect");
+            let Err(PageRefused::Answered(refusal)) = answered else {
+                panic!("the failed condition answered {answered:?}");
+            };
+            assert_eq!(refusal.code(), &ReasonCode::VaultPlanRefused);
+            assert!(
+                !refusal.message().contains("repair defect"),
+                "{}",
+                refusal.message()
+            );
+            let ErrorDetail::PlanRefused { checks, .. } = refusal.detail() else {
+                panic!("refused with {:?}", refusal.detail());
+            };
+            assert!(
+                checks
+                    .iter()
+                    .any(|check| matches!(check, norn_wire::RefusedCheck::ConditionFailed { .. })),
+                "{checks:?}"
+            );
+        }
     }
 
     /// The claims of `repaired`, one more added: `finding` 99, `field` of
@@ -1912,21 +1853,20 @@ mod tests {
         }
     }
 
-    /// **A finding an operation cites, or that planning dropped, still held
-    /// where its document lands is a repair defect**: the moved task still
-    /// lacks the `owner` its rule requires at its destination, and a claim
-    /// that the plan fixes it, or that it no longer stands, is refused,
-    /// naming the finding and which it was.
+    /// **Claim mismatches are refused as repair defects**: both when a finding
+    /// the plan claims to fix or drop still holds at its destination, and when
+    /// a finding the plan leaves standing no longer holds where its document
+    /// lands.
     #[test]
-    fn the_guard_refuses_a_plan_still_holding_a_finding_it_fixes_or_dropped() {
-        let schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['tasks/**'], route: 'tasks/'}\n    required:\n      owner:\n";
+    fn the_guard_refuses_claim_mismatches_for_fixed_dropped_and_standing_findings() {
+        let owner_schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['tasks/**'], route: 'tasks/'}\n    required:\n      owner:\n";
         for (cited, said) in [
             (true, "which the plan fixes"),
             (false, "which the plan no longer finds"),
         ] {
             let (_scratch, ground, store) = routed_vault(
                 "norn-host-repair-guard-still-held",
-                schema,
+                owner_schema,
                 &[("loose/a.md", "---\ntype: task\n---\n")],
             );
             let snapshot = store.index();
@@ -1951,18 +1891,11 @@ mod tests {
                 refusal.message()
             );
         }
-    }
 
-    /// **A finding planning left standing that no longer holds on a document
-    /// the plan writes is a repair defect**: the inbox rule requiring
-    /// `triage` reads `loose/` alone, so the moved task no longer lacks it
-    /// where it lands, and a claim that it still stands there is refused.
-    #[test]
-    fn the_guard_refuses_a_plan_no_longer_holding_a_finding_it_leaves_standing() {
-        let schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['tasks/**'], route: 'tasks/'}\n  inbox:\n    match: {path: 'loose/**'}\n    required:\n      triage:\n";
+        let triage_schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['tasks/**'], route: 'tasks/'}\n  inbox:\n    match: {path: 'loose/**'}\n    required:\n      triage:\n";
         let (_scratch, ground, store) = routed_vault(
             "norn-host-repair-guard-no-longer-held",
-            schema,
+            triage_schema,
             &[("loose/a.md", "---\ntype: task\n---\n")],
         );
         let snapshot = store.index();

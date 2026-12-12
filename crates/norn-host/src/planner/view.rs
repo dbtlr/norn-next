@@ -1344,9 +1344,11 @@ mod tests {
         view.entry(&identity).expect("a readable tree")
     }
 
+    /// Reading, streaming, entry classification, and folder/root listing on `TreeView`.
     #[test]
-    fn the_tree_view_reads_a_document_with_the_hash_of_its_bytes() {
-        let (_scratch, view) = tree();
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the tree a case reads.
+    fn the_tree_view_reads_streams_classifies_and_lists_entries() {
+        let (scratch, view) = tree();
         let Entry::Document {
             at,
             hash,
@@ -1358,15 +1360,7 @@ mod tests {
         assert_eq!(at.as_str(), "folder/a.md");
         assert_eq!(&*bytes, b"A");
         assert_eq!(hash, wire_hash(norn_fs::ContentHash::of(b"A")));
-    }
 
-    /// **A streamed read answers what a whole read does, holding no body**:
-    /// the same spelling and hash, and whether the bytes decode, for a
-    /// document that does and one that does not.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the tree a case reads.
-    fn the_tree_view_streams_a_document_as_it_reads_one_whole() {
-        let (scratch, view) = tree();
         std::fs::write(scratch.join("folder/q.md"), b"\xff\n").expect("a quarantined file");
         for (at, decodes) in [("folder/a.md", true), ("folder/q.md", false)] {
             let identity = view
@@ -1397,11 +1391,7 @@ mod tests {
             assert_eq!(streamed_decodes, decodes, "{at}");
             assert_eq!(crate::derivation::decodes(&bytes), decodes, "{at}");
         }
-    }
 
-    #[test]
-    fn the_tree_view_tells_a_folder_an_absence_and_a_blocked_name_apart() {
-        let (_scratch, view) = tree();
         assert!(matches!(entry(&view, "folder"), Entry::Folder));
         assert!(
             matches!(entry(&view, "folder/new.md"), Entry::Absent { at } if at.as_str() == "folder/new.md")
@@ -1414,16 +1404,42 @@ mod tests {
             panic!("nothing is read through a link");
         };
         assert!(detail.contains("symbolic link"), "{detail}");
+
+        let folder = view
+            .normalizer()
+            .normalize(Path::new("folder"))
+            .expect("a vault path");
+        assert!(view.folder_stands(&folder).expect("a readable tree"));
+        let mut folder_names = Vec::new();
+        view.visit_folder_names(&folder, &mut |name| {
+            folder_names.push(name.to_owned());
+            ControlFlow::Continue(())
+        })
+        .expect("a readable tree");
+        folder_names.sort();
+        assert_eq!(
+            folder_names,
+            vec![OsString::from("a.md"), OsString::from("q.md")]
+        );
+
+        let mut root_names = Vec::new();
+        view.visit_root_names(&mut |name| {
+            root_names.push(name.to_owned());
+            ControlFlow::Continue(())
+        })
+        .expect("a readable tree");
+        root_names.sort();
+        assert_eq!(
+            root_names,
+            vec![OsString::from("folder"), OsString::from("link")]
+        );
     }
 
-    /// **A control file is read at the path the host reads it at, though
-    /// the vault's walk does not enter it**: the schema's path, excluded as
-    /// the host excludes it, reads as a document nowhere and as the control
-    /// file it holds; an absent config reads as absent; and a folder at a
-    /// control file's path is a place no control file can be written.
+    /// Control files excluded from the walk still read via `control_entry`, and
+    /// schema places (default, in-vault, outside, invalid) resolve as registered.
     #[test]
     #[allow(clippy::disallowed_methods)] // Harness scaffolding: the tree a case reads.
-    fn the_tree_view_reads_a_control_file_the_walk_does_not_enter() {
+    fn the_tree_view_reads_control_files_and_schema_places() {
         let scratch = Scratch::new("planner-view-control");
         std::fs::create_dir_all(scratch.join(".norn")).expect("the control folder");
         std::fs::write(scratch.join(".norn/schema.yaml"), "version: 1\n").expect("a schema");
@@ -1471,29 +1487,19 @@ mod tests {
                 ..
             }
         ));
-    }
 
-    /// **The schema's role is read where the registration reads it** (ADR
-    /// 0034), and answered at the role's path: a `schema_source` inside the
-    /// vault at its own path, one outside it in its folder, while the
-    /// default path holds other bytes; and a source naming no file, or one
-    /// whose folder the shadow home cannot publish into, is a place no
-    /// control file is written, naming why.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the tree a case reads.
-    fn the_tree_view_reads_the_schema_where_the_registration_reads_it() {
-        let scratch = Scratch::new("planner-view-schema-place");
-        let vault = scratch.join("vault");
+        let place_scratch = Scratch::new("planner-view-schema-place");
+        let vault = place_scratch.join("vault");
         std::fs::create_dir_all(vault.join(".norn")).expect("the control folder");
         std::fs::create_dir_all(vault.join("schemas")).expect("a schema folder");
         std::fs::write(vault.join(".norn/schema.yaml"), "default\n").expect("a default");
         std::fs::write(vault.join("schemas/notes.yaml"), "inside\n").expect("a source");
-        let shared = scratch.join("shared");
+        let shared = place_scratch.join("shared");
         std::fs::create_dir_all(&shared).expect("a shared folder");
         std::fs::write(shared.join("schema.yaml"), "outside\n").expect("a source");
         let shadows = norn_fs::ShadowHome::resolve(
             &vault,
-            &scratch.join("data/tmp"),
+            &place_scratch.join("data/tmp"),
             &norn_fs::MaintainershipKey::new("norn", "notes", "base").expect("a key"),
         )
         .expect("a shadow home");
@@ -1531,7 +1537,7 @@ mod tests {
         }
         for (place, says) in [
             (SchemaPlace::NoFile(PathBuf::from("/")), "names no file"),
-            (outside(&scratch.join("gone")), "cannot be written"),
+            (outside(&place_scratch.join("gone")), "cannot be written"),
         ] {
             let Entry::Blocked {
                 detail,
@@ -1575,106 +1581,62 @@ mod tests {
         assert_eq!(vault.reads.borrow().get("a.md"), Some(&2));
     }
 
-    #[test]
-    fn the_tree_view_lists_a_folder_s_names() {
-        let (_scratch, view) = tree();
-        let folder = view
-            .normalizer()
-            .normalize(Path::new("folder"))
-            .expect("a vault path");
-        assert!(view.folder_stands(&folder).expect("a readable tree"));
-        let mut names = Vec::new();
-        view.visit_folder_names(&folder, &mut |name| {
-            names.push(name.to_owned());
-            ControlFlow::Continue(())
-        })
-        .expect("a readable tree");
-        assert_eq!(names, vec![OsString::from("a.md")]);
-    }
-
-    #[test]
-    fn the_tree_view_lists_the_root_s_names() {
-        let (_scratch, view) = tree();
-        let mut names = Vec::new();
-        view.visit_root_names(&mut |name| {
-            names.push(name.to_owned());
-            ControlFlow::Continue(())
-        })
-        .expect("a readable tree");
-        names.sort();
-        assert_eq!(
-            names,
-            vec![OsString::from("folder"), OsString::from("link")]
-        );
-    }
-
-    /// **Every read that must list or descend a folder the host cannot list
-    /// fails naming that folder** — the folder's own listing, whether a
-    /// folder beneath it stands, and a document made beneath it — so a fix
-    /// needing it can skip; the read of an unreadable document stays the
-    /// document's own, and a plain plan still refuses in the walk's words.
-    /// Skipped where this account lists a mode-000 folder.
+    /// Unlistable folders are named by every read through them, and folding
+    /// volumes resolve alternate spellings to the listed document.
     #[test]
     #[allow(clippy::disallowed_methods)] // Harness scaffolding: the tree a case reads.
-    fn a_folder_the_host_cannot_list_is_named_by_every_read_through_it() {
+    fn unlistable_folders_and_folding_volumes_report_expected_entries() {
         let (scratch, view) = tree();
         std::fs::create_dir_all(scratch.join("folder/locked/inner")).expect("a folder");
-        let Some(_denied) = denied::Unlistable::deny(&scratch.join("folder/locked")) else {
-            return;
-        };
-        let at = |spelled: &str| view.normalizer().normalize(Path::new(spelled)).unwrap();
-        let named = |error: &TreeViewError| {
-            TreeView::unlistable_folder(error).map(|folder| folder.as_path().to_owned())
-        };
-        let locked = Some(Path::new("folder/locked").to_owned());
+        if let Some(_denied) = denied::Unlistable::deny(&scratch.join("folder/locked")) {
+            let at = |spelled: &str| view.normalizer().normalize(Path::new(spelled)).unwrap();
+            let named = |error: &TreeViewError| {
+                TreeView::unlistable_folder(error).map(|folder| folder.as_path().to_owned())
+            };
+            let locked = Some(Path::new("folder/locked").to_owned());
 
-        let listed = view
-            .visit_folder_names(&at("folder/locked"), &mut |_| ControlFlow::Continue(()))
-            .expect_err("the folder does not list");
-        assert_eq!(named(&listed), locked);
-        assert!(!TreeView::is_unreadable(&listed));
-        assert!(
-            listed.to_string().starts_with("opening directory "),
-            "{listed}"
-        );
-        let stands = view
-            .folder_stands(&at("folder/locked/inner"))
-            .expect_err("nothing beneath it is known");
-        assert_eq!(named(&stands), locked);
-        let made = view
-            .streamed_entry(&at("folder/locked/inner/new.md"))
-            .expect_err("nothing beneath it is known");
-        assert_eq!(named(&made), locked);
-        assert!(
-            view.folder_stands(&at("folder/locked"))
-                .expect("the folder itself stats")
-        );
-        assert!(matches!(
-            entry(&view, "folder/a.md"),
-            Entry::Document { .. }
-        ));
-    }
-
-    /// On a volume that folds case, a spelling the fold equates is the
-    /// document at the spelling the tree lists. Binds only where the volume
-    /// folds.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the tree a case reads.
-    fn on_a_folding_tree_another_spelling_reads_the_listed_document() {
-        let scratch = Scratch::new("planner-view-folding");
-        std::fs::write(scratch.join("Note.md"), "N").expect("a document");
-        let view = TreeView::open(scratch.root(), &[], &SchemaPlace::default()).expect("a vault");
-        let folding = norn_testkit::churn::folding(scratch.root()).expect("the volume answers");
-        if !norn_testkit::churn::runs_where_the_volume_folds(
-            folding,
-            "on_a_folding_tree_another_spelling_reads_the_listed_document",
-        ) {
-            return;
+            let listed = view
+                .visit_folder_names(&at("folder/locked"), &mut |_| ControlFlow::Continue(()))
+                .expect_err("the folder does not list");
+            assert_eq!(named(&listed), locked);
+            assert!(!TreeView::is_unreadable(&listed));
+            assert!(
+                listed.to_string().starts_with("opening directory "),
+                "{listed}"
+            );
+            let stands = view
+                .folder_stands(&at("folder/locked/inner"))
+                .expect_err("nothing beneath it is known");
+            assert_eq!(named(&stands), locked);
+            let made = view
+                .streamed_entry(&at("folder/locked/inner/new.md"))
+                .expect_err("nothing beneath it is known");
+            assert_eq!(named(&made), locked);
+            assert!(
+                view.folder_stands(&at("folder/locked"))
+                    .expect("the folder itself stats")
+            );
+            assert!(matches!(
+                entry(&view, "folder/a.md"),
+                Entry::Document { .. }
+            ));
         }
-        let Entry::Document { at, .. } = entry(&view, "note.md") else {
-            panic!("the document stands at its listed spelling");
-        };
-        assert_eq!(at.as_str(), "Note.md");
+
+        let folding_scratch = Scratch::new("planner-view-folding");
+        std::fs::write(folding_scratch.join("Note.md"), "N").expect("a document");
+        let folding_view =
+            TreeView::open(folding_scratch.root(), &[], &SchemaPlace::default()).expect("a vault");
+        let folding =
+            norn_testkit::churn::folding(folding_scratch.root()).expect("the volume answers");
+        if norn_testkit::churn::runs_where_the_volume_folds(
+            folding,
+            "unlistable_folders_and_folding_volumes_report_expected_entries",
+        ) {
+            let Entry::Document { at, .. } = entry(&folding_view, "note.md") else {
+                panic!("the document stands at its listed spelling");
+            };
+            assert_eq!(at.as_str(), "Note.md");
+        }
     }
 
     /// An unreadable document is a document of the folder in any ASCII case

@@ -188,27 +188,21 @@ mod tests {
     }
 
     #[test]
-    fn a_create_makes_every_folder_above_it_that_does_not_stand() {
+    fn folders_made_and_removed_follow_creates_removals_and_remaining_contents() {
         let vault = MemoryVault::with(&[("notes/a.md", "a")]);
-        let forecast = of(&vault, &[create("notes/2024/may/b.md")]);
+        let made = of(&vault, &[create("notes/2024/may/b.md")]);
         assert_eq!(
-            forecast.folders_made,
+            made.folders_made,
             folders(&["notes/2024", "notes/2024/may"])
         );
-        assert!(forecast.folders_removed.is_empty());
-        assert!(forecast.drifted.is_empty());
-    }
+        assert!(made.folders_removed.is_empty());
+        assert!(made.drifted.is_empty());
 
-    #[test]
-    fn a_removal_takes_every_folder_above_it_that_it_leaves_empty() {
         let vault = MemoryVault::with(&[("keep.md", "k"), ("old/sub/x.md", "x")]);
-        let forecast = of(&vault, &[remove("old/sub/x.md")]);
-        assert_eq!(forecast.folders_removed, folders(&["old", "old/sub"]));
-        assert!(forecast.folders_made.is_empty());
-    }
+        let emptied = of(&vault, &[remove("old/sub/x.md")]);
+        assert_eq!(emptied.folders_removed, folders(&["old", "old/sub"]));
+        assert!(emptied.folders_made.is_empty());
 
-    #[test]
-    fn a_folder_holding_anything_the_plan_does_not_remove_stays() {
         let vault = MemoryVault::with(&[
             ("a/x.md", "x"),
             ("a/y.md", "y"),
@@ -216,11 +210,16 @@ mod tests {
             ("c/x.md", "x"),
         ])
         .with_empty_folder("b/empty");
-        let forecast = of(
+        let stayed = of(
             &vault,
             &[remove("a/x.md"), remove("b/x.md"), remove("c/x.md")],
         );
-        assert_eq!(forecast.folders_removed, folders(&["c"]));
+        assert_eq!(stayed.folders_removed, folders(&["c"]));
+
+        let vault = MemoryVault::with(&[("old/a.md", "a")]);
+        let replaced = of(&vault, &[remove("old/a.md"), create("old/b.md")]);
+        assert!(replaced.folders_removed.is_empty());
+        assert!(replaced.folders_made.is_empty());
     }
 
     /// **A folder the host cannot list is not forecast emptied, and neither
@@ -248,13 +247,5 @@ mod tests {
             .expect("an unlistable folder refuses no forecast");
 
         assert_eq!(forecast.folders_removed, folders(&["gone"]));
-    }
-
-    #[test]
-    fn a_folder_a_create_lands_in_is_not_removed() {
-        let vault = MemoryVault::with(&[("old/a.md", "a")]);
-        let forecast = of(&vault, &[remove("old/a.md"), create("old/b.md")]);
-        assert!(forecast.folders_removed.is_empty());
-        assert!(forecast.folders_made.is_empty());
     }
 }

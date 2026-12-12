@@ -577,15 +577,14 @@ mod tests {
         recompose(plan, &states, &lineage, vault).expect("an infallible view")
     }
 
-    /// On a root that folds case, two transitions sharing one identity — the
-    /// old spelling taken away, the new one written — are published as one
-    /// respell only where the operations make that case-only rename: a plan
-    /// carrying the pair beside a removal is refused.
+    /// On a root that folds case, two transitions sharing one identity are
+    /// sound only when the operations make that case-only rename; a pair
+    /// beside a removal is refused.
     #[test]
-    fn two_spellings_of_one_file_the_operations_do_not_rename_are_refused() {
+    fn case_only_rename_recomposition_accepts_resolved_rename_and_refuses_pair_beside_removal() {
         let vault = MemoryVault::with(&[("Note.md", "note")]).folding_case();
         let hash = FileState::present(content_hash(b"note"));
-        let plan = ResolvedPlan::new(
+        let bad = ResolvedPlan::new(
             vault_name(),
             root(),
             vec![Operation::new(OperationKind::delete_document(path(
@@ -597,17 +596,13 @@ mod tests {
             ],
             Vec::new(),
         );
-        match recomposed(&plan, &vault) {
+        match recomposed(&bad, &vault) {
             Recomposed::Invalid(PlanFault::TransitionsDisagree { paths, .. }) => {
                 assert_eq!(paths, vec![path("note.md")]);
             }
             _ => panic!("the plan's transitions disagree with its operations"),
         }
-    }
 
-    /// The case-only rename the planner resolves recomposes as itself.
-    #[test]
-    fn a_case_only_rename_the_planner_resolved_is_sound() {
         let vault = MemoryVault::with(&[("Note.md", "note draft")]).folding_case();
         let authored = AuthoredPlan::new(
             vault_name(),

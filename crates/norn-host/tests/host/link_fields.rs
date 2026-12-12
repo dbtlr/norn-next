@@ -1,16 +1,6 @@
 //! **A field declared `link`, end to end**: a real vault, a real attachment,
 //! and the findings and reads the host answers over documents holding link
 //! values.
-//!
-//! The type judges what a value is, never where it points. A link to nothing
-//! is still a link, so link health files its own finding for it and the field
-//! declaration files none; a value that is no link at all is the declaration's
-//! finding and link health never sees it. The reads compare a link value by
-//! the key the schema reads it into, so two aliases of one link are one value.
-#![cfg(unix)]
-#![allow(clippy::disallowed_methods)] // Harness scaffolding: this suite's own generated tree.
-
-mod attach;
 
 use std::path::Path;
 
@@ -20,6 +10,8 @@ use norn_wire::{
     Predicate, Severity, ValidateParams, ValidateReport, VaultAddress, VaultName,
 };
 
+use crate::attach;
+
 const SCHEMA: &str = "\
 version: 1
 fields:
@@ -28,8 +20,6 @@ fields:
   area: { type: link }
 ";
 
-/// The documents the cases add beside the generated tree. `zz-link-target`
-/// has a `Plan` heading, so `[[zz-link-target#Plan]]` resolves whole.
 const DOCUMENTS: &[(&str, &str)] = &[
     (
         "zz-link-target.md",
@@ -77,7 +67,7 @@ const DOCUMENTS: &[(&str, &str)] = &[
 
 fn a_link_vault(label: &str) -> (Sandbox, attach::Vault, attach::ServingHost) {
     let sandbox = Sandbox::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label).expect("a sandbox");
-    let vault = attach::Vault::generate(&sandbox.work_dir().join("attached"), "tiny");
+    let vault = attach::Vault::generate(&sandbox.work_dir().join("attached"), "tiny").unmeasured();
     std::fs::write(vault.path().join(".norn/schema.yaml"), SCHEMA).expect("write the link schema");
     for (path, text) in DOCUMENTS {
         let at = vault.path().join(path);
@@ -93,8 +83,6 @@ fn address(name: &VaultName) -> VaultAddress {
     VaultAddress::name(name.clone())
 }
 
-/// The `(kind, path, value)` of every finding of `kinds` over the documents
-/// the cases wrote under `zz-links/`.
 fn findings(
     host: &attach::ServingHost,
     vault: &attach::Vault,
@@ -136,63 +124,28 @@ fn paths_of(page: &FindReport) -> Vec<String> {
         .collect()
 }
 
+/// `describe` reports declared link fields with their shapes; valid links draw no
+/// findings, while dangling links and missing headings file link-health findings
+/// rather than type mismatches.
 #[test]
-fn a_describe_reports_a_link_field_with_its_shape() {
-    let (_sandbox, vault, host) = a_link_vault("host-link-describe");
+fn describe_and_link_health_findings_for_link_fields() {
+    let (_sandbox, vault, host) = a_link_vault("host-link-describe-and-health");
     let _lease = attach::attach_and_wait(&host, vault.name());
-    let answered = host
+
+    let described = host
         .describe(
             &DescribeParams::new(address(vault.name())).with_facets([FacetKind::DeclaredField]),
         )
         .expect("an attached vault answers a describe");
     assert_eq!(
-        answered.answer.report.rows,
+        described.answer.report.rows,
         vec![
             Facet::declared_field("area", FieldType::Link, None),
             Facet::declared_field("project", FieldType::Link, Some(FieldShape::Single)),
             Facet::declared_field("related", FieldType::Link, Some(FieldShape::List)),
         ]
     );
-}
 
-#[test]
-fn a_link_to_nothing_is_a_broken_link_and_no_type_mismatch() {
-    let (_sandbox, vault, host) = a_link_vault("host-link-broken");
-    let _lease = attach::attach_and_wait(&host, vault.name());
-    let seen = findings(
-        &host,
-        &vault,
-        &[FindingKind::Broken, FindingKind::TypeMismatch],
-    );
-    let missing: Vec<_> = seen
-        .iter()
-        .filter(|(_, path, _)| path == "zz-links/missing.md")
-        .map(|(kind, _, _)| *kind)
-        .collect();
-    assert_eq!(missing, [FindingKind::Broken]);
-}
-
-#[test]
-fn a_link_to_a_missing_heading_is_a_missing_anchor_and_no_type_mismatch() {
-    let (_sandbox, vault, host) = a_link_vault("host-link-anchor");
-    let _lease = attach::attach_and_wait(&host, vault.name());
-    let seen = findings(
-        &host,
-        &vault,
-        &[FindingKind::MissingAnchor, FindingKind::TypeMismatch],
-    );
-    let anchorless: Vec<_> = seen
-        .iter()
-        .filter(|(_, path, _)| path == "zz-links/anchorless.md")
-        .map(|(kind, _, _)| *kind)
-        .collect();
-    assert_eq!(anchorless, [FindingKind::MissingAnchor]);
-}
-
-#[test]
-fn a_bare_name_is_a_type_mismatch_and_no_link_finding() {
-    let (_sandbox, vault, host) = a_link_vault("host-link-bare");
-    let _lease = attach::attach_and_wait(&host, vault.name());
     let seen = findings(
         &host,
         &vault,
@@ -203,47 +156,75 @@ fn a_bare_name_is_a_type_mismatch_and_no_link_finding() {
             FindingKind::MissingAnchor,
         ],
     );
-    let bare: Vec<_> = seen
-        .iter()
-        .filter(|(_, path, _)| path == "zz-links/bare.md")
-        .cloned()
-        .collect();
+    let kinds_for = |target: &str| -> Vec<FindingKind> {
+        seen.iter()
+            .filter(|(_, path, _)| path == target)
+            .map(|(kind, _, _)| *kind)
+            .collect()
+    };
+    assert_eq!(kinds_for("zz-links/missing.md"), [FindingKind::Broken]);
     assert_eq!(
-        bare,
+        kinds_for("zz-links/anchorless.md"),
+        [FindingKind::MissingAnchor]
+    );
+    for clean in ["zz-links/ok.md", "zz-links/plain.md", "zz-links/aliased.md"] {
+        assert!(kinds_for(clean).is_empty(), "`{clean}` drew {seen:?}");
+    }
+}
+
+/// Bare strings draw `TypeMismatch` (no link-health finding), unquoted wikilinks
+/// draw `ShapeMismatch` under `single`, and list-of-links fields judge elements
+/// individually.
+#[test]
+fn non_link_values_unquoted_wikilinks_and_list_elements() {
+    let (_sandbox, vault, host) = a_link_vault("host-link-field-types");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+
+    let seen = findings(
+        &host,
+        &vault,
+        &[
+            FindingKind::TypeMismatch,
+            FindingKind::ShapeMismatch,
+            FindingKind::Broken,
+            FindingKind::Ambiguous,
+            FindingKind::MissingAnchor,
+        ],
+    );
+    let for_path = |target: &str| -> Vec<(FindingKind, String, Option<String>)> {
+        seen.iter()
+            .filter(|(_, path, _)| path == target)
+            .cloned()
+            .collect()
+    };
+    assert_eq!(
+        for_path("zz-links/bare.md"),
         [(
             FindingKind::TypeMismatch,
             "zz-links/bare.md".to_string(),
             Some("alpha".to_string())
         )]
     );
-}
-
-#[test]
-fn a_resolving_link_with_its_heading_draws_no_finding() {
-    let (_sandbox, vault, host) = a_link_vault("host-link-clean");
-    let _lease = attach::attach_and_wait(&host, vault.name());
-    let seen = findings(
-        &host,
-        &vault,
-        &[
-            FindingKind::TypeMismatch,
-            FindingKind::Broken,
-            FindingKind::Ambiguous,
-            FindingKind::MissingAnchor,
-        ],
+    assert_eq!(
+        for_path("zz-links/unquoted.md")
+            .into_iter()
+            .map(|(k, _, _)| k)
+            .collect::<Vec<_>>(),
+        [FindingKind::ShapeMismatch]
     );
-    for clean in ["zz-links/ok.md", "zz-links/plain.md", "zz-links/aliased.md"] {
-        assert!(
-            seen.iter().all(|(_, path, _)| path != clean),
-            "`{clean}` drew {seen:?}"
-        );
-    }
+    assert_eq!(
+        for_path("zz-links/listed.md"),
+        [(
+            FindingKind::TypeMismatch,
+            "zz-links/listed.md".to_string(),
+            Some("plain".to_string())
+        )]
+    );
 }
 
 /// A `vault://` link that names one document is a warning saying Obsidian
-/// cannot open it, and only that link: the same document named by a rooted `/`
-/// link draws nothing, a `vault://` link to a missing heading is the missing
-/// anchor alone, and one to nothing is broken.
+/// cannot open it, while rooted `/` draws nothing, missing heading draws
+/// `MissingAnchor`, and dangling draws `Broken`.
 #[test]
 fn a_vault_scheme_link_to_one_document_is_a_warning_naming_it() {
     let (_sandbox, vault, host) = a_link_vault("host-link-vault-scheme");
@@ -302,43 +283,6 @@ fn a_vault_scheme_link_to_one_document_is_a_warning_naming_it() {
                 Vec::new()
             ),
         ]
-    );
-}
-
-#[test]
-fn an_unquoted_wikilink_is_a_shape_mismatch_under_single() {
-    let (_sandbox, vault, host) = a_link_vault("host-link-unquoted");
-    let _lease = attach::attach_and_wait(&host, vault.name());
-    let seen = findings(
-        &host,
-        &vault,
-        &[FindingKind::ShapeMismatch, FindingKind::TypeMismatch],
-    );
-    let unquoted: Vec<_> = seen
-        .iter()
-        .filter(|(_, path, _)| path == "zz-links/unquoted.md")
-        .map(|(kind, _, _)| *kind)
-        .collect();
-    assert_eq!(unquoted, [FindingKind::ShapeMismatch]);
-}
-
-#[test]
-fn a_list_of_links_is_judged_by_element() {
-    let (_sandbox, vault, host) = a_link_vault("host-link-list");
-    let _lease = attach::attach_and_wait(&host, vault.name());
-    let seen = findings(&host, &vault, &[FindingKind::TypeMismatch]);
-    let listed: Vec<_> = seen
-        .iter()
-        .filter(|(_, path, _)| path == "zz-links/listed.md")
-        .cloned()
-        .collect();
-    assert_eq!(
-        listed,
-        [(
-            FindingKind::TypeMismatch,
-            "zz-links/listed.md".to_string(),
-            Some("plain".to_string())
-        )]
     );
 }
 

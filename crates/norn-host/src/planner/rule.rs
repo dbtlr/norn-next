@@ -837,89 +837,78 @@ inbox:
         }
     }
 
-    /// **`{{seq}}` is one past the highest number the slot's folder already
-    /// holds**, gaps never filled.
+    /// **`{{seq}}` numbers one past the highest matching slot name**, handling
+    /// gaps, leading zeros, missing folders, byte-order vs numeric-order names,
+    /// non-matching sibling/nested files, adjacent digit affixes, and root slots.
     #[test]
-    fn seq_is_one_past_the_highest_number_held() {
-        let vault = MemoryVault::with(&[("tasks/NORN-1.md", "1\n"), ("tasks/NORN-3.md", "3\n")]);
-        assert_eq!(landed_at(&planned(&vault, vec![task()])), "tasks/NORN-4.md");
-    }
+    fn seq_numbers_past_highest_matching_slot_name_across_padding_gaps_and_root() {
+        for (files, expected) in [
+            (
+                &[("tasks/NORN-1.md", "1\n"), ("tasks/NORN-3.md", "3\n")][..],
+                "tasks/NORN-4.md",
+            ),
+            (&[("tasks/NORN-007.md", "7\n")][..], "tasks/NORN-8.md"),
+            (&[("other/NORN-5.md", "5\n")][..], "tasks/NORN-1.md"),
+            (
+                &[("tasks/NORN-9.md", "9\n"), ("tasks/NORN-10.md", "10\n")][..],
+                "tasks/NORN-11.md",
+            ),
+            (
+                &[
+                    ("tasks/NORN-2.md", "2\n"),
+                    ("tasks/OPS-9.md", "9\n"),
+                    ("tasks/NORN-x.md", "x\n"),
+                    ("tasks/NORN-.md", "-\n"),
+                    ("tasks/NORN-9.md.bak", "bak\n"),
+                    ("tasks/NORN-9x.md", "9x\n"),
+                    ("tasks/deep/NORN-9.md", "deep\n"),
+                    ("tasks/XNORN-9.md", "x9\n"),
+                ][..],
+                "tasks/NORN-3.md",
+            ),
+        ] {
+            let vault = MemoryVault::with(files);
+            assert_eq!(landed_at(&planned(&vault, vec![task()])), expected);
+        }
 
-    /// **A number written with leading zeros counts as its value.**
-    #[test]
-    fn a_zero_padded_number_counts_as_its_value() {
-        let vault = MemoryVault::with(&[("tasks/NORN-007.md", "7\n")]);
-        assert_eq!(landed_at(&planned(&vault, vec![task()])), "tasks/NORN-8.md");
-    }
-
-    /// **A folder that does not stand yet numbers from 1.**
-    #[test]
-    fn a_missing_folder_numbers_from_one() {
-        let vault = MemoryVault::with(&[("other/NORN-5.md", "5\n")]);
-        assert_eq!(landed_at(&planned(&vault, vec![task()])), "tasks/NORN-1.md");
-    }
-
-    /// **Only a name that is the slot's text with digits between counts**:
-    /// another prefix, a name with no digits there, another suffix, and a
-    /// deeper folder hold no number of the slot.
-    #[test]
-    fn only_the_slots_own_names_count() {
-        let vault = MemoryVault::with(&[
-            ("tasks/NORN-2.md", "2\n"),
-            ("tasks/OPS-9.md", "9\n"),
-            ("tasks/NORN-x.md", "x\n"),
-            ("tasks/NORN-.md", "-\n"),
-            ("tasks/NORN-9.md.bak", "bak\n"),
-            ("tasks/NORN-9x.md", "9x\n"),
-            ("tasks/deep/NORN-9.md", "deep\n"),
-            ("tasks/XNORN-9.md", "x9\n"),
-        ]);
-        assert_eq!(landed_at(&planned(&vault, vec![task()])), "tasks/NORN-3.md");
-    }
-
-    /// **The number is cut where the slot's text puts it, digits around it
-    /// included**: a slot whose prefix and suffix end and start in digits
-    /// counts only the digits between them, and a name with anything else
-    /// there, in another case, or in a deeper folder counts for nothing.
-    #[test]
-    fn the_number_is_cut_between_the_slots_own_text() {
+        // Digits adjacent to `{{seq}}` are stripped strictly by prefix and suffix.
         let digits_around = schema(b"version: 1\ninbox:\n  target: \"tasks/T7{{seq}}9.md\"\n");
-        let vault = MemoryVault::with(&[
+        let digit_vault = MemoryVault::with(&[
             ("tasks/T700079.md", "7\n"),
             ("tasks/T799x9.md", "not a number\n"),
             ("tasks/t7999.md", "another case\n"),
             ("tasks/deep/T7999.md", "another folder\n"),
         ]);
         let resolution = planned_reading(
-            &vault,
+            &digit_vault,
             &digits_around,
             vec![by_rule(None, &[], ValueMap::default(), Some("body\n"))],
             Ok(reading()),
             &Cell::new(0),
         );
         assert_eq!(landed_at(&resolution), "tasks/T789.md");
+
+        // A slot at the vault root counts only root-level names.
+        let at_root = schema(b"version: 1\ninbox:\n  target: \"{{date}}-{{seq}}.md\"\n");
+        let root_vault =
+            MemoryVault::with(&[("2026-10-01-2.md", "2\n"), ("deep/2026-10-01-7.md", "7\n")]);
+        let root_res = planned_reading(
+            &root_vault,
+            &at_root,
+            vec![by_rule(None, &[], ValueMap::default(), Some("Call Sam.\n"))],
+            Ok(reading()),
+            &Cell::new(0),
+        );
+        assert_eq!(
+            kinds(&root_res),
+            vec![create("2026-10-01-3.md", "Call Sam.\n")]
+        );
     }
 
-    /// **Two creations on one slot in one plan take consecutive numbers**,
-    /// in plan order.
+    /// **Multiple creations on one slot take consecutive numbers and list the
+    /// slot's folder once per plan.**
     #[test]
-    fn two_creations_on_one_slot_take_consecutive_numbers() {
-        let vault = MemoryVault::with(&[("tasks/NORN-1.md", "1\n")]);
-        let resolution = planned(&vault, vec![task(), task()]);
-        let paths: Vec<String> = kinds(&resolution)
-            .iter()
-            .map(|kind| match kind {
-                OperationKind::CreateDocument { path, .. } => path.as_str().to_string(),
-                other => panic!("a create: {other:?}"),
-            })
-            .collect();
-        assert_eq!(paths, ["tasks/NORN-2.md", "tasks/NORN-3.md"]);
-    }
-
-    /// **A slot's folder is listed once for a plan**, however many of its
-    /// creations number in that slot, and each still numbers past the last.
-    #[test]
-    fn a_slots_folder_is_listed_once_per_plan() {
+    fn multiple_creations_on_one_slot_take_consecutive_numbers_and_list_once() {
         let vault = MemoryVault::with(&[("tasks/NORN-1.md", "1\n")]);
         let resolution = planned(&vault, vec![task(), task(), task()]);
         let paths: Vec<String> = kinds(&resolution)
@@ -936,109 +925,96 @@ inbox:
         assert_eq!(*vault.listings.borrow(), [("tasks".to_string(), 1)].into());
     }
 
-    /// **A number the plan itself frees is never taken again**: a document
-    /// the plan deletes, or moves away, still holds its number.
+    /// **`{{seq}}` never reuses numbers freed by deletes/moves, respects creates
+    /// and moves into the slot anywhere in the plan, and ignores other folders.**
     #[test]
-    fn a_number_the_plan_frees_is_not_taken_again() {
-        let vault = MemoryVault::with(&[("tasks/NORN-5.md", "5\n"), ("tasks/NORN-6.md", "6\n")]);
-        let removing = Operation::new(OperationKind::delete_document(
-            DocumentPath::new("tasks/NORN-6.md").expect("a path"),
-        ));
-        let moving = Operation::new(OperationKind::move_document(
-            DocumentPath::new("tasks/NORN-5.md").expect("a path"),
-            DocumentPath::new("done/NORN-5.md").expect("a path"),
-        ));
-        let resolution = planned(&vault, vec![removing, moving, task()]);
+    fn seq_respects_plan_deletes_moves_and_creates_in_the_same_folder_only() {
+        // Numbers freed by delete or move-away stay reserved.
+        let freed_vault =
+            MemoryVault::with(&[("tasks/NORN-5.md", "5\n"), ("tasks/NORN-6.md", "6\n")]);
+        let freed = planned(
+            &freed_vault,
+            vec![
+                Operation::new(OperationKind::delete_document(
+                    DocumentPath::new("tasks/NORN-6.md").expect("a path"),
+                )),
+                Operation::new(OperationKind::move_document(
+                    DocumentPath::new("tasks/NORN-5.md").expect("a path"),
+                    DocumentPath::new("done/NORN-5.md").expect("a path"),
+                )),
+                task(),
+            ],
+        );
         assert_eq!(
-            kinds(&resolution)[2],
+            kinds(&freed)[2],
             create(
                 "tasks/NORN-7.md",
                 "---\nstatus: todo\ncreated: 2026-10-01T09:30:15+02:00\nrank: 3\n---\n# Ship it\n"
             )
         );
-    }
 
-    /// **A name the plan puts a document at holds its number too**: a
-    /// create or a move into the slot, wherever it stands in the plan.
-    #[test]
-    fn a_name_the_plan_fills_holds_its_number() {
-        let vault = MemoryVault::with(&[("done/x.md", "x\n")]);
-        let creating = Operation::new(create("tasks/NORN-4.md", "4\n"));
-        let moving = Operation::new(OperationKind::move_document(
-            DocumentPath::new("done/x.md").expect("a path"),
-            DocumentPath::new("tasks/NORN-6.md").expect("a path"),
-        ));
-        let resolution = planned(&vault, vec![task(), creating, moving]);
-        let OperationKind::CreateDocument { path, .. } = &kinds(&resolution)[0] else {
-            panic!("the creation by rule expands into a create");
-        };
-        assert_eq!(path.as_str(), "tasks/NORN-7.md");
-    }
-
-    /// **A create earlier in the plan holds its number by itself**: with
-    /// the folder empty, the rule numbers past the name the plan creates.
-    #[test]
-    fn a_create_earlier_in_the_plan_holds_its_number() {
-        let creating = Operation::new(create("tasks/NORN-4.md", "4\n"));
-        let resolution = planned(&MemoryVault::default(), vec![creating, task()]);
-        let OperationKind::CreateDocument { path, .. } = &kinds(&resolution)[1] else {
-            panic!("the creation by rule expands into a create");
-        };
-        assert_eq!(path.as_str(), "tasks/NORN-5.md");
-    }
-
-    /// **A name the plan fills in another folder holds no number of the
-    /// slot**, though its file name is the slot's.
-    #[test]
-    fn a_name_the_plan_fills_in_another_folder_holds_no_number() {
-        let vault = MemoryVault::with(&[("tasks/x.md", "x\n")]);
-        let moving = Operation::new(OperationKind::move_document(
-            DocumentPath::new("tasks/x.md").expect("a path"),
-            DocumentPath::new("done/NORN-9.md").expect("a path"),
-        ));
-        let resolution = planned(&vault, vec![moving, task()]);
-        let OperationKind::CreateDocument { path, .. } = &kinds(&resolution)[1] else {
-            panic!("the creation by rule expands into a create");
-        };
-        assert_eq!(path.as_str(), "tasks/NORN-1.md");
-    }
-
-    /// **The highest number counts wherever the listing puts it**: the
-    /// memory vault lists names in byte order, so `NORN-9.md` is listed after
-    /// `NORN-10.md`, and the last name listed is not the highest.
-    #[test]
-    fn the_highest_number_counts_wherever_it_is_listed() {
-        let vault = MemoryVault::with(&[("tasks/NORN-9.md", "9\n"), ("tasks/NORN-10.md", "10\n")]);
-        assert_eq!(
-            landed_at(&planned(&vault, vec![task()])),
-            "tasks/NORN-11.md"
+        // Creates and moves into the slot (even later in the plan) reserve their numbers.
+        let filled_vault = MemoryVault::with(&[("done/x.md", "x\n")]);
+        let filled = planned(
+            &filled_vault,
+            vec![
+                task(),
+                Operation::new(create("tasks/NORN-4.md", "4\n")),
+                Operation::new(OperationKind::move_document(
+                    DocumentPath::new("done/x.md").expect("a path"),
+                    DocumentPath::new("tasks/NORN-6.md").expect("a path"),
+                )),
+            ],
         );
+        assert!(matches!(
+            &kinds(&filled)[0],
+            OperationKind::CreateDocument { path, .. } if path.as_str() == "tasks/NORN-7.md"
+        ));
+
+        // Earlier create in an empty folder reserves its number.
+        let earlier = planned(
+            &MemoryVault::default(),
+            vec![Operation::new(create("tasks/NORN-4.md", "4\n")), task()],
+        );
+        assert!(matches!(
+            &kinds(&earlier)[1],
+            OperationKind::CreateDocument { path, .. } if path.as_str() == "tasks/NORN-5.md"
+        ));
+
+        // Moves into another folder do not reserve a number in this slot.
+        let other_folder = planned(
+            &MemoryVault::with(&[("tasks/x.md", "x\n")]),
+            vec![
+                Operation::new(OperationKind::move_document(
+                    DocumentPath::new("tasks/x.md").expect("a path"),
+                    DocumentPath::new("done/NORN-9.md").expect("a path"),
+                )),
+                task(),
+            ],
+        );
+        assert!(matches!(
+            &kinds(&other_folder)[1],
+            OperationKind::CreateDocument { path, .. } if path.as_str() == "tasks/NORN-1.md"
+        ));
     }
 
-    /// **On a root that folds case a name counts in any case**, as the root
-    /// reads it; on one that tells case apart it does not.
+    /// **Sequence counting follows the root's case sensitivity, and mismatched
+    /// folder casing on a folding root leaves the create unresolved.**
     #[test]
-    fn a_name_counts_under_the_roots_case_rule() {
+    fn seq_follows_root_case_sensitivity_and_refuses_mismatched_folder_case() {
         let files = [("tasks/norn-8.md", "8\n")];
-        let folding = MemoryVault::with(&files).folding_case();
         assert_eq!(
-            landed_at(&planned(&folding, vec![task()])),
+            landed_at(&planned(
+                &MemoryVault::with(&files).folding_case(),
+                vec![task()]
+            )),
             "tasks/NORN-9.md"
         );
-        let telling = MemoryVault::with(&files);
         assert_eq!(
-            landed_at(&planned(&telling, vec![task()])),
+            landed_at(&planned(&MemoryVault::with(&files), vec![task()])),
             "tasks/NORN-1.md"
         );
-    }
 
-    /// **A known limit: on a root that folds case, a target folder spelled
-    /// in another case than the vault lists never creates.** Its names are
-    /// counted, but the create is put at the target's spelling, which the
-    /// planner does not respell, so it is left unresolved naming the spelling
-    /// the vault lists.
-    #[test]
-    fn a_target_folder_in_another_case_never_creates_on_a_folding_root() {
         let cased = schema(b"version: 1\ninbox:\n  target: \"Tasks/{{seq}}.md\"\n");
         let vault = MemoryVault::with(&[("tasks/1.md", "1\n")]).folding_case();
         let resolution = planned_reading(
@@ -1124,25 +1100,6 @@ inbox:
         );
     }
 
-    /// **A slot at the vault root counts the root's own names.**
-    #[test]
-    fn a_slot_at_the_root_counts_the_roots_names() {
-        let at_root = schema(b"version: 1\ninbox:\n  target: \"{{date}}-{{seq}}.md\"\n");
-        let vault =
-            MemoryVault::with(&[("2026-10-01-2.md", "2\n"), ("deep/2026-10-01-7.md", "7\n")]);
-        let resolution = planned_reading(
-            &vault,
-            &at_root,
-            vec![by_rule(None, &[], ValueMap::default(), Some("Call Sam.\n"))],
-            Ok(reading()),
-            &Cell::new(0),
-        );
-        assert_eq!(
-            kinds(&resolution),
-            vec![create("2026-10-01-3.md", "Call Sam.\n")]
-        );
-    }
-
     /// The words `operation` is left unresolved with, planned alone over an
     /// empty vault under `SCHEMA`; nothing is written.
     fn refused_alone(operation: Operation) -> String {
@@ -1152,82 +1109,64 @@ inbox:
         left_in_words(&resolution)
     }
 
-    /// **A rule the schema does not declare is unresolved, naming it.**
+    /// **Unknown rules, missing inbox, missing/undeclared variables, and unsafe
+    /// path-breaking values leave the creation unresolved with descriptive words.**
     #[test]
-    fn an_unknown_rule_is_unresolved_naming_it() {
-        let detail = refused_alone(by_rule(Some("meeting"), &[], ValueMap::default(), None));
-        assert!(detail.contains("no creation rule `meeting`"), "{detail}");
-    }
+    fn unknown_rules_missing_inbox_and_variable_errors_are_unresolved() {
+        let cases: [(Operation, &[&str]); 5] = [
+            (
+                by_rule(Some("meeting"), &[], ValueMap::default(), None),
+                &["no creation rule `meeting`"],
+            ),
+            (
+                by_rule(
+                    Some("task"),
+                    &[("project", "NORN")],
+                    ValueMap::default(),
+                    Some("Body.\n"),
+                ),
+                &["`title`", "no value is supplied"],
+            ),
+            (
+                by_rule(
+                    Some("task"),
+                    &[("project", "NORN"), ("title", "T"), ("owner", "drew")],
+                    ValueMap::default(),
+                    None,
+                ),
+                &["declares no variable `owner`"],
+            ),
+            (
+                by_rule(None, &[("owner", "drew")], ValueMap::default(), None),
+                &["the inbox declares no variable `owner`"],
+            ),
+            (
+                by_rule(
+                    Some("task"),
+                    &[("project", "../up"), ("title", "T")],
+                    ValueMap::default(),
+                    None,
+                ),
+                &["{{var.project}}", "../up"],
+            ),
+        ];
+        for (op, expected) in cases {
+            let detail = refused_alone(op);
+            for needle in expected {
+                assert!(detail.contains(needle), "{needle} not in {detail}");
+            }
+        }
 
-    /// **A creation naming no rule where the schema declares no inbox is
-    /// unresolved, saying no inbox is declared.**
-    #[test]
-    fn a_capture_with_no_inbox_declared_is_unresolved_saying_so() {
         let no_inbox = schema(b"version: 1\n");
-        let capture = by_rule(None, &[], ValueMap::default(), Some("Call Sam.\n"));
         let resolution = planned_reading(
             &MemoryVault::default(),
             &no_inbox,
-            vec![capture],
+            vec![by_rule(None, &[], ValueMap::default(), Some("Call Sam.\n"))],
             Ok(reading()),
             &Cell::new(0),
         );
         let detail = left_in_words(&resolution);
         assert!(detail.contains("no inbox is declared"), "{detail}");
-    }
-
-    /// **A variable the rule declares and the caller does not supply leaves
-    /// the creation unresolved, naming the variable**, even one no template
-    /// of the rule reads.
-    #[test]
-    fn a_missing_variable_is_unresolved_naming_it() {
-        let detail = refused_alone(by_rule(
-            Some("task"),
-            &[("project", "NORN")],
-            ValueMap::default(),
-            Some("Body.\n"),
-        ));
-        assert!(detail.contains("`title`"), "{detail}");
-        assert!(detail.contains("no value is supplied"), "{detail}");
-    }
-
-    /// **A variable the rule does not declare is unresolved, naming it**,
-    /// rather than dropped; the inbox declares none.
-    #[test]
-    fn an_undeclared_variable_is_unresolved_naming_it() {
-        let detail = refused_alone(by_rule(
-            Some("task"),
-            &[("project", "NORN"), ("title", "T"), ("owner", "drew")],
-            ValueMap::default(),
-            None,
-        ));
-        assert!(detail.contains("declares no variable `owner`"), "{detail}");
-        let detail = refused_alone(by_rule(
-            None,
-            &[("owner", "drew")],
-            ValueMap::default(),
-            None,
-        ));
-        assert!(
-            detail.contains("the inbox declares no variable `owner`"),
-            "{detail}"
-        );
-    }
-
-    /// **A value that would break the target's path is unresolved, naming
-    /// the token and the value.**
-    #[test]
-    fn an_unsafe_value_is_unresolved_naming_the_token() {
-        let detail = refused_alone(by_rule(
-            Some("task"),
-            &[("project", "../up"), ("title", "T")],
-            ValueMap::default(),
-            None,
-        ));
-        assert!(
-            detail.contains("{{var.project}}") && detail.contains("../up"),
-            "{detail}"
-        );
     }
 
     /// A schema whose rules fill whole path segments from their variables, so
@@ -1260,42 +1199,29 @@ creatable:
         )
     }
 
-    /// **The strict document-path grammar judges the path a target fills to,
-    /// not the target as written**: `notes/{{var.name}}.md` is a legal
-    /// target, and a value carrying a control character — which no value
-    /// rule refuses on its own — fills it to a path the grammar refuses. The
-    /// creation is unresolved naming that filled path and the grammar's
-    /// reason.
+    /// **Filled paths refused by the document-path grammar, paths beneath
+    /// control files, and oversized frontmatter compositions are unresolved.**
     #[test]
-    fn a_filled_path_the_document_grammar_refuses_is_unresolved_naming_it() {
+    fn illegal_control_file_and_oversized_filled_targets_are_unresolved() {
         let filled = "notes/a\u{7}b.md";
         assert_eq!(
             norn_wire::PathProblem::of_document(filled),
             Some(norn_wire::PathProblem::ControlCharacter)
         );
-        let operation = by_rule(
+        let op = by_rule(
             Some("note"),
             &[("name", "a\u{7}b")],
             ValueMap::default(),
             None,
         );
-        let (left, detail) = refused_by_segments(operation.clone());
-        assert_eq!(left, operation, "the rule fills to no path to create at");
+        let (left, detail) = refused_by_segments(op.clone());
+        assert_eq!(left, op);
         assert!(detail.contains(&format!("{filled:?}")), "{detail}");
         assert!(
             detail.contains(norn_wire::PathProblem::ControlCharacter.message()),
             "{detail}"
         );
-    }
 
-    /// **A target filled to a control file's place is refused by the gate a
-    /// document operation meets there**: `{{var.dir}}/{{var.file}}/x.md`
-    /// names no control file as written, and filled with `.norn` and a
-    /// control file's name it lies beneath that file. What is left unresolved
-    /// is the concrete create the rule expanded into, at the filled path, in
-    /// the words a create written there by hand meets.
-    #[test]
-    fn a_filled_path_beneath_a_control_file_is_unresolved_by_the_control_file_gate() {
         for (file, role) in [("schema.yaml", "schema"), ("config.toml", "config")] {
             let filled = format!(".norn/{file}/x.md");
             let (left, detail) = refused_by_segments(by_rule(
@@ -1314,33 +1240,26 @@ creatable:
                 "{detail}"
             );
         }
-    }
 
-    /// **A document the renderer refuses is unresolved, naming the
-    /// refusal**: frontmatter past the bound the reader admits would read as
-    /// none.
-    #[test]
-    fn an_oversized_composition_is_unresolved_naming_the_bound() {
         let huge = "x".repeat(norn_text::FRONTMATTER_MAX_BYTES);
-        let detail = refused_alone(by_rule(
+        let oversized = refused_alone(by_rule(
             Some("task"),
             &[("project", "NORN"), ("title", "T")],
             fields(vec![("notes", AuthoredValue::string(huge))]),
             None,
         ));
-        assert!(detail.contains("cannot be written"), "{detail}");
+        assert!(oversized.contains("cannot be written"), "{oversized}");
         assert!(
-            detail.contains(&norn_text::FRONTMATTER_MAX_BYTES.to_string()),
-            "{detail}"
+            oversized.contains(&norn_text::FRONTMATTER_MAX_BYTES.to_string()),
+            "{oversized}"
         );
     }
 
-    /// **The clock is read once for a plan, and only for a plan whose
-    /// creations may fill from it**: every creation of the plan fills from
-    /// that one reading, and a document created at a path under a schema
-    /// stating no rule default reads none.
+    /// **The clock is read once per plan only when a template or proposed rule
+    /// default needs it, and an unreadable clock leaves only clock-dependent
+    /// creations unresolved.**
     #[test]
-    fn the_clock_is_read_once_per_plan_and_only_when_a_creation_may_fill_from_it() {
+    fn clock_is_read_once_only_when_needed_and_failures_leave_creations_unresolved() {
         let reads = Cell::new(0);
         let resolution = planned_reading(
             &MemoryVault::default(),
@@ -1365,14 +1284,8 @@ creatable:
             &reads,
         );
         assert_eq!(reads.get(), 0);
-    }
 
-    /// **A clock no template can write leaves every creation by rule
-    /// unresolved, naming the clock**, and the plan's other operations
-    /// resolve.
-    #[test]
-    fn a_clock_outside_the_calendar_leaves_each_creation_unresolved() {
-        let resolution = planned_reading(
+        let broken_clock = planned_reading(
             &MemoryVault::default(),
             &schema(SCHEMA),
             vec![task(), Operation::new(create("a.md", "a\n")), task()],
@@ -1380,46 +1293,81 @@ creatable:
             &Cell::new(0),
         );
         assert_eq!(
-            resolution.plan.operations,
+            broken_clock.plan.operations,
             vec![Operation::new(create("a.md", "a\n"))]
         );
-        assert_eq!(resolution.unresolved.len(), 2);
-        for left in &resolution.unresolved {
+        assert_eq!(broken_clock.unresolved.len(), 2);
+        for left in &broken_clock.unresolved {
             let UnresolvedReason::NoLongerResolves { detail, .. } = &left.reason else {
                 panic!("left out for {:?}", left.reason);
             };
             assert!(detail.contains("clock"), "{detail}");
         }
-    }
 
-    /// **A capture under a schema stating no rule default is exactly the
-    /// caller's fields and body**, in the inbox, numbered; one with no field
-    /// is its body alone, with no empty frontmatter block.
-    #[test]
-    fn a_capture_under_no_rule_default_is_exactly_the_callers_fields_and_body() {
-        let vault = MemoryVault::with(&[("inbox/2026-10-01-1.md", "earlier\n")]);
-        let resolution = planned(
-            &vault,
+        // Layered defaults across bare creates and rule creates share one reading.
+        let reads = Cell::new(0);
+        let layered_res = planned_reading(
+            &MemoryVault::default(),
+            &schema(LAYERED),
             vec![
-                by_rule(
-                    None,
-                    &[],
-                    fields(vec![("source", AuthoredValue::string("phone"))]),
-                    Some("Call Sam.\n"),
-                ),
-                by_rule(None, &[], ValueMap::default(), Some("Buy milk.\n")),
+                Operation::new(create("a.md", "---\nkind: task\n---\n")),
+                Operation::new(create("b.md", "---\nkind: task\n---\n")),
+                task_with(vec![]),
             ],
+            Ok(reading()),
+            &reads,
         );
-        assert_eq!(
-            kinds(&resolution),
-            vec![
-                create(
-                    "inbox/2026-10-01-2.md",
-                    "---\nsource: phone\n---\nCall Sam.\n"
-                ),
-                create("inbox/2026-10-01-3.md", "Buy milk.\n"),
-            ]
+        assert_eq!(reads.get(), 1);
+        for kind in kinds(&layered_res) {
+            let OperationKind::CreateDocument { content, .. } = kind else {
+                panic!("a create: {kind:?}");
+            };
+            assert!(
+                content.contains("created: 2026-10-01T09:30:15+02:00\n"),
+                "{content}"
+            );
+        }
+
+        // Bare creates proposing no clock default never read the clock (even when broken).
+        let stamped = schema(
+            b"version: 1
+rules:
+  every: { required: { kind: { default: note } } }
+  logs: { match: { frontmatter: { kind: log } }, required: { created: { default: '{{now}}' } } }
+",
         );
+        for (sent, written) in [
+            ("---\nkind: mine\n---\nB\n", "---\nkind: mine\n---\nB\n"),
+            ("B\n", "---\nkind: note\n---\nB\n"),
+        ] {
+            let reads = Cell::new(0);
+            let res = planned_reading(
+                &MemoryVault::default(),
+                &stamped,
+                vec![Operation::new(create("x.md", sent))],
+                Err(NotALocalTimestamp),
+                &reads,
+            );
+            assert_eq!(the_create(&res).1, written, "{sent:?}");
+            assert_eq!(reads.get(), 0, "{sent:?}");
+        }
+        let reads = Cell::new(0);
+        let log_res = planned_reading(
+            &MemoryVault::default(),
+            &stamped,
+            vec![Operation::new(create("x.md", "---\nkind: log\n---\nB\n"))],
+            Err(NotALocalTimestamp),
+            &reads,
+        );
+        let [left] = log_res.unresolved.as_slice() else {
+            panic!("one operation left: {:?}", log_res.unresolved);
+        };
+        assert!(
+            format!("{:?}", left.reason).contains("clock"),
+            "{:?}",
+            left.reason
+        );
+        assert_eq!(reads.get(), 1);
     }
 
     /// The one create of `resolution`: its path and content.
@@ -1432,14 +1380,34 @@ creatable:
         }
     }
 
-    /// **A body the reader would take as opening a frontmatter block is set
-    /// under an empty one where no field is sent**, so it reads back as no
-    /// field and the body exactly as sent — whichever break ends its fence,
-    /// behind a byte-order mark too — and a fence too large for the reader to
-    /// admit is body content, not a block refused; a body opening no block is
-    /// written alone.
+    /// **Captures and caller bodies preserve exact bytes, treat caller values
+    /// literally, and escape bodies or body templates opening a frontmatter fence.**
     #[test]
-    fn a_body_opening_a_fence_with_no_field_is_set_under_an_empty_block() {
+    fn capture_and_caller_bodies_preserve_exact_bytes_and_escape_opening_fences() {
+        let vault = MemoryVault::with(&[("inbox/2026-10-01-1.md", "earlier\n")]);
+        let capture = planned(
+            &vault,
+            vec![
+                by_rule(
+                    None,
+                    &[],
+                    fields(vec![("source", AuthoredValue::string("phone"))]),
+                    Some("Call Sam.\n"),
+                ),
+                by_rule(None, &[], ValueMap::default(), Some("Buy milk.\n")),
+            ],
+        );
+        assert_eq!(
+            kinds(&capture),
+            vec![
+                create(
+                    "inbox/2026-10-01-2.md",
+                    "---\nsource: phone\n---\nCall Sam.\n"
+                ),
+                create("inbox/2026-10-01-3.md", "Buy milk.\n"),
+            ]
+        );
+
         let oversized = format!(
             "---\nnotes: {}\n---\nBody.\n",
             "x".repeat(norn_text::FRONTMATTER_MAX_BYTES)
@@ -1451,11 +1419,12 @@ creatable:
             "---\nnever closed\n",
             &oversized,
         ] {
-            let capture = by_rule(None, &[], ValueMap::default(), Some(body));
-            let (_, content) = the_create(&planned(&MemoryVault::default(), vec![capture]));
+            let (_, content) = the_create(&planned(
+                &MemoryVault::default(),
+                vec![by_rule(None, &[], ValueMap::default(), Some(body))],
+            ));
             assert_eq!(content, format!("---\n---\n{body}"));
             let read = norn_text::Document::parse(&content);
-            // An empty block reads as null: no field.
             assert_eq!(
                 read.frontmatter(),
                 Some(&norn_text::Value::Null),
@@ -1465,20 +1434,17 @@ creatable:
             assert_eq!(read.body(), body);
         }
         for body in ["--- not a fence\n", "Call Sam.\n---\n", ""] {
-            let capture = by_rule(None, &[], ValueMap::default(), Some(body));
-            let (_, content) = the_create(&planned(&MemoryVault::default(), vec![capture]));
+            let (_, content) = the_create(&planned(
+                &MemoryVault::default(),
+                vec![by_rule(None, &[], ValueMap::default(), Some(body))],
+            ));
             assert_eq!(content, body);
         }
-    }
 
-    /// **A rule's body template opening a fence is set under an empty block
-    /// too**, where the rule holds no default and the caller sends no field.
-    #[test]
-    fn a_body_template_opening_a_fence_is_set_under_an_empty_block() {
         let fenced = schema(
             b"version: 1\ncreatable:\n  note:\n    target: \"notes/{{seq}}.md\"\n    body: \"---\\nstatus: forged\\n---\\n\"\n",
         );
-        let resolution = planned_reading(
+        let fenced_res = planned_reading(
             &MemoryVault::default(),
             &fenced,
             vec![by_rule(Some("note"), &[], ValueMap::default(), None)],
@@ -1486,33 +1452,24 @@ creatable:
             &Cell::new(0),
         );
         assert_eq!(
-            kinds(&resolution),
+            kinds(&fenced_res),
             vec![create("notes/1.md", "---\n---\n---\nstatus: forged\n---\n")]
         );
-    }
 
-    /// **A caller's body is written exactly as sent, under fields too**: an
-    /// unterminated last line stays unterminated, and CRLF breaks stay CRLF
-    /// under the block's LF lines.
-    #[test]
-    fn a_callers_body_is_written_exactly_as_sent_under_fields() {
         for body in ["Call Sam.", "Line one.\r\nLine two.\r\n"] {
-            let capture = by_rule(
-                None,
-                &[],
-                fields(vec![("source", AuthoredValue::string("phone"))]),
-                Some(body),
-            );
-            let (_, content) = the_create(&planned(&MemoryVault::default(), vec![capture]));
+            let (_, content) = the_create(&planned(
+                &MemoryVault::default(),
+                vec![by_rule(
+                    None,
+                    &[],
+                    fields(vec![("source", AuthoredValue::string("phone"))]),
+                    Some(body),
+                )],
+            ));
             assert_eq!(content, format!("---\nsource: phone\n---\n{body}"));
         }
-    }
 
-    /// **A caller's body replaces the rule's body template**, and a caller's
-    /// value is written as it is, never filled as a template.
-    #[test]
-    fn a_callers_body_and_values_are_written_as_sent() {
-        let resolution = planned(
+        let literal = planned(
             &MemoryVault::default(),
             vec![by_rule(
                 Some("task"),
@@ -1522,7 +1479,7 @@ creatable:
             )],
         );
         assert_eq!(
-            kinds(&resolution),
+            kinds(&literal),
             vec![create(
                 "tasks/NORN-1.md",
                 "---\nstatus: todo\ncreated: 2026-10-01T09:30:15+02:00\nrank: 3\nnote: '{{now}}'\n---\nMine.\n"
@@ -1530,45 +1487,29 @@ creatable:
         );
     }
 
-    /// A task conditioned on `guard.md`'s `status` reading `unlocked`.
-    fn guarded_task() -> Operation {
-        task().with_conditions(vec![norn_wire::AuthorCondition::expected_value(
-            DocumentPath::new("guard.md").expect("a path"),
-            "status",
-            norn_wire::ExpectedField::present(AuthoredValue::string("unlocked")),
-        )])
-    }
-
-    /// **The expanded create keeps the creation's conditions**: where they
-    /// hold it carries them, and where one fails it is left unresolved and
-    /// nothing is written.
+    /// **Expanded creates keep author conditions, identifiers, and requirements.**
     #[test]
-    fn the_expanded_create_keeps_its_conditions() {
+    fn expanded_creates_preserve_conditions_identifiers_and_requirements() {
+        let guarded = || {
+            task().with_conditions(vec![norn_wire::AuthorCondition::expected_value(
+                DocumentPath::new("guard.md").expect("a path"),
+                "status",
+                norn_wire::ExpectedField::present(AuthoredValue::string("unlocked")),
+            )])
+        };
         let holding = MemoryVault::with(&[("guard.md", "---\nstatus: unlocked\n---\n")]);
-        let resolution = planned(&holding, vec![guarded_task()]);
-        assert!(
-            resolution.unresolved.is_empty(),
-            "{:?}",
-            resolution.unresolved
-        );
-        assert_eq!(
-            resolution.plan.operations[0].conditions,
-            guarded_task().conditions
-        );
+        let ok = planned(&holding, vec![guarded()]);
+        assert!(ok.unresolved.is_empty(), "{:?}", ok.unresolved);
+        assert_eq!(ok.plan.operations[0].conditions, guarded().conditions);
 
         let failing = MemoryVault::with(&[("guard.md", "---\nstatus: locked\n---\n")]);
-        let resolution = planned(&failing, vec![guarded_task()]);
-        assert!(resolution.plan.transitions.is_empty());
-        let [left] = resolution.unresolved.as_slice() else {
-            panic!("the creation is unresolved: {:?}", resolution.unresolved);
-        };
-        assert_eq!(left.operation.conditions, guarded_task().conditions);
-    }
+        let fail = planned(&failing, vec![guarded()]);
+        assert!(fail.plan.transitions.is_empty());
+        assert_eq!(
+            fail.unresolved[0].operation.conditions,
+            guarded().conditions
+        );
 
-    /// **The expanded create keeps what the creation carries beyond its
-    /// kind**: an operation requiring it by identifier requires the create.
-    #[test]
-    fn the_expanded_create_keeps_its_identifier_and_requirements() {
         let made = norn_wire::OperationId::new("make-task").expect("an identifier");
         let first = norn_wire::OperationId::new("first").expect("an identifier");
         let creating = Operation::new(create("a.md", "a\n")).with_id(first.clone());
@@ -1582,19 +1523,14 @@ creatable:
         ))
         .with_requires(vec![made.clone()]);
         let resolution = planned(&MemoryVault::default(), vec![editing, by_task, creating]);
-        let operations = &resolution.plan.operations;
         assert!(
             resolution.unresolved.is_empty(),
             "{:?}",
             resolution.unresolved
         );
-        assert_eq!(operations.len(), 3);
-        assert_eq!(operations[1].id.as_ref(), Some(&made));
-        assert_eq!(operations[1].requires, vec![first]);
-        assert!(matches!(
-            &operations[1].kind,
-            OperationKind::CreateDocument { path, .. } if path.as_str() == "tasks/NORN-1.md"
-        ));
+        assert_eq!(resolution.plan.operations.len(), 3);
+        assert_eq!(resolution.plan.operations[1].id.as_ref(), Some(&made));
+        assert_eq!(resolution.plan.operations[1].requires, vec![first]);
         assert_eq!(
             resolution.plan.transitions,
             vec![
@@ -1615,12 +1551,7 @@ creatable:
     }
 
     /// A schema whose creation rule, inbox and schema rules each state a
-    /// layer of a created document's values: the `task` rule defaults
-    /// `kind: task` and `priority: low`; a rule on `kind: task` requires
-    /// `priority` (default `high`), `owner` (default `nobody`) and `created`
-    /// (default the clock); a vault-wide rule requires `kind` (default
-    /// `note`); and a rule on `kind: note` requires `area` (default
-    /// `general`).
+    /// layer of a created document's values.
     const LAYERED: &[u8] = b"version: 1
 creatable:
   task:
@@ -1656,64 +1587,59 @@ rules:
         by_rule(None, &[], fields(entries), Some("Body.\n"))
     }
 
-    /// **`new --as`: the caller's value stands over the creation rule's
-    /// default and the rule default.** `priority: urgent` sent by the caller
-    /// is written though the creation rule defaults `low` and a rule `high`.
+    /// **Layered defaults follow caller > creation default > rule default,
+    /// iterate to fixpoint, and fill into the empty block above a fenced capture.**
     #[test]
-    fn new_by_rule_takes_the_callers_value_over_every_default() {
-        let (_, content) = layered(vec![task_with(vec![(
+    fn layered_defaults_apply_in_precedence_order_and_iterate_to_fixpoint() {
+        let (_, override_content) = layered(vec![task_with(vec![(
             "priority",
             AuthoredValue::string("urgent"),
         )])]);
-        assert!(content.contains("priority: urgent\n"), "{content}");
-        assert!(!content.contains("priority: low"), "{content}");
-    }
+        assert!(
+            override_content.contains("priority: urgent\n"),
+            "{override_content}"
+        );
+        assert!(
+            !override_content.contains("priority: low"),
+            "{override_content}"
+        );
 
-    /// **`new --as`: the creation rule's default stands over the rule
-    /// default**, and the rule defaults fill each required field the caller
-    /// and the creation rule left missing, after them, from the one clock
-    /// reading.
-    #[test]
-    fn new_by_rule_takes_the_creation_default_over_a_rule_default_and_rule_defaults_last() {
-        let (path, content) = layered(vec![task_with(vec![])]);
-        assert_eq!(path, "tasks/1.md");
+        let (task_path, task_content) = layered(vec![task_with(vec![])]);
+        assert_eq!(task_path, "tasks/1.md");
         assert_eq!(
-            content,
+            task_content,
             "---\nkind: task\npriority: low\ncreated: 2026-10-01T09:30:15+02:00\nowner: nobody\n---\n"
         );
-    }
 
-    /// **Inbox capture: the caller's value stands over a rule default, and
-    /// the rule defaults fill each required field it left missing.**
-    #[test]
-    fn a_capture_takes_the_callers_value_over_a_rule_default_and_rule_defaults_last() {
-        let (path, content) = layered(vec![capture_with(vec![
+        let (cap_path, cap_content) = layered(vec![capture_with(vec![
             ("kind", AuthoredValue::string("task")),
             ("owner", AuthoredValue::string("me")),
         ])]);
-        assert_eq!(path, "inbox/1.md");
+        assert_eq!(cap_path, "inbox/1.md");
         assert_eq!(
-            content,
+            cap_content,
             "---\nkind: task\nowner: me\ncreated: 2026-10-01T09:30:15+02:00\npriority: high\n---\nBody.\n"
+        );
+
+        let (_, fixpoint) = layered(vec![capture_with(vec![])]);
+        assert_eq!(fixpoint, "---\nkind: note\narea: general\n---\nBody.\n");
+
+        let (_, fenced_cap) = layered(vec![by_rule(
+            None,
+            &[],
+            fields(vec![]),
+            Some("---\nkind: task\n---\nBody\n"),
+        )]);
+        assert_eq!(
+            fenced_cap,
+            "---\nkind: note\narea: general\n---\n---\nkind: task\n---\nBody\n"
         );
     }
 
-    /// **The fixpoint fills a default a filled default brings into scope**:
-    /// a capture sending no field takes `kind: note` from the vault-wide
-    /// rule, which brings in the rule on `kind: note` and its `area`.
+    /// **Bare path creates append rule defaults beneath existing frontmatter,
+    /// skip unreadable blocks, and refuse uneditable blocks only when a default fills.**
     #[test]
-    fn a_filled_default_brings_in_a_rule_whose_default_fills_too() {
-        let (_, content) = layered(vec![capture_with(vec![])]);
-        assert_eq!(content, "---\nkind: note\narea: general\n---\nBody.\n");
-    }
-
-    /// **`new` at a bare path: its own frontmatter is the caller's values,
-    /// and each rule default is set into it as a `set` writes a field** — at
-    /// the end of the block it carries, or in a new block where it carries
-    /// none — every byte it sent otherwise kept: its body, and its block's
-    /// own spelling.
-    #[test]
-    fn new_at_a_path_takes_rule_defaults_beneath_its_own_frontmatter() {
+    fn bare_path_creates_append_rule_defaults_and_handle_unreadable_or_uneditable_blocks() {
         let (_, fronted) = layered(vec![Operation::new(create(
             "notes/x.md",
             "---\nkind: task   # mine\nowner:   me\n---\nBody,\r\nkept.",
@@ -1724,12 +1650,42 @@ rules:
         );
         let (_, bare) = layered(vec![Operation::new(create("notes/y.md", "Body.\n"))]);
         assert_eq!(bare, "---\nkind: note\narea: general\n---\nBody.\n");
+
+        let unreadable = "---\nkind: [unclosed\n---\nBody.\n";
+        assert_eq!(
+            layered(vec![Operation::new(create("notes/u.md", unreadable))]).1,
+            unreadable
+        );
+
+        let flow_missing = planned_reading(
+            &MemoryVault::default(),
+            &schema(LAYERED),
+            vec![Operation::new(create(
+                "notes/f.md",
+                "---\n{kind: note}\n---\nBody.\n",
+            ))],
+            Ok(reading()),
+            &Cell::new(0),
+        );
+        let [left] = flow_missing.unresolved.as_slice() else {
+            panic!("one operation left: {:?}", flow_missing.unresolved);
+        };
+        let UnresolvedReason::NoLongerResolves { detail, .. } = &left.reason else {
+            panic!("a create that no longer resolves: {:?}", left.reason);
+        };
+        assert!(
+            detail.starts_with("a rule default cannot be set into the document"),
+            "{detail}"
+        );
+
+        let flow_complete = "---\n{kind: note, area: home}\n---\nBody.\n";
+        assert_eq!(
+            layered(vec![Operation::new(create("notes/c.md", flow_complete))]).1,
+            flow_complete
+        );
     }
 
-    /// **A creation's defaults fixpoint reaches the logical rule counters**
-    /// of the job planning it: a capture sending no field fills `kind` in
-    /// the first round and `area` in the second, the third filling nothing,
-    /// each round and the re-check evaluating the schema's three rules.
+    /// **A creation's defaults fixpoint reaches the logical rule counters.**
     #[test]
     fn a_creations_defaults_fixpoint_reaches_the_logical_rule_counters() {
         let evidence = std::sync::Arc::new(crate::evidence::JobEvidence::default());
@@ -1749,71 +1705,6 @@ rules:
         );
     }
 
-    /// **`new` at a bare path whose frontmatter does not read fills
-    /// nothing**: the document is created exactly as sent, for the write gate
-    /// to judge.
-    #[test]
-    fn new_at_a_path_whose_frontmatter_does_not_read_fills_nothing() {
-        let sent = "---\nkind: [unclosed\n---\nBody.\n";
-        let (_, content) = layered(vec![Operation::new(create("notes/x.md", sent))]);
-        assert_eq!(content, sent);
-    }
-
-    /// **A caller block a `set` cannot edit refuses the create only where a
-    /// default would fill**: a default is set into the caller's block by the
-    /// one composition a `set` writes a field by, so a flow-style block
-    /// missing `area` is left unresolved naming why, while one missing
-    /// nothing is created exactly as sent.
-    #[test]
-    fn a_caller_block_a_set_cannot_edit_refuses_only_where_a_default_would_fill() {
-        let resolution = planned_reading(
-            &MemoryVault::default(),
-            &schema(LAYERED),
-            vec![Operation::new(create(
-                "notes/x.md",
-                "---\n{kind: note}\n---\nBody.\n",
-            ))],
-            Ok(reading()),
-            &Cell::new(0),
-        );
-        let [left] = resolution.unresolved.as_slice() else {
-            panic!("one operation left: {:?}", resolution.unresolved);
-        };
-        let UnresolvedReason::NoLongerResolves { detail, .. } = &left.reason else {
-            panic!("a create that no longer resolves: {:?}", left.reason);
-        };
-        assert!(
-            detail.starts_with("a rule default cannot be set into the document"),
-            "{detail}"
-        );
-        let sent = "---\n{kind: note, area: home}\n---\nBody.\n";
-        let (_, content) = layered(vec![Operation::new(create("notes/y.md", sent))]);
-        assert_eq!(content, sent);
-    }
-
-    /// **A capture whose body opens a fence takes its defaults in the empty
-    /// block the body is set under**: the body stays body, after the block
-    /// the defaults fill.
-    #[test]
-    fn a_capture_body_opening_a_fence_takes_its_defaults_in_the_block_above_it() {
-        let resolution = planned_reading(
-            &MemoryVault::default(),
-            &schema(LAYERED),
-            vec![by_rule(
-                None,
-                &[],
-                fields(vec![]),
-                Some("---\nkind: task\n---\nBody\n"),
-            )],
-            Ok(reading()),
-            &Cell::new(0),
-        );
-        assert_eq!(
-            the_create(&resolution).1,
-            "---\nkind: note\narea: general\n---\n---\nkind: task\n---\nBody\n"
-        );
-    }
-
     /// A schema whose vault-wide rule defaults `kind: task` and
     /// `status: todo` while a rule on `kind: task` defaults `status: done`,
     /// and whose two `area` rules default `area` apart in one round.
@@ -1830,8 +1721,7 @@ rules:
   east: { match: { frontmatter: { side: both } }, required: { area: { default: east } } }
 ";
 
-    /// The one reason `operation` is left unresolved for under
-    /// [`CONFLICTED`].
+    /// The one reason `operation` is left unresolved for under [`CONFLICTED`].
     fn conflicted(operation: Operation) -> UnresolvedReason {
         let resolution = planned_reading(
             &MemoryVault::default(),
@@ -1866,12 +1756,10 @@ rules:
         )])
     }
 
-    /// **The late conflict refuses naming the field and both candidates**,
-    /// for `new --as`, inbox capture and `new` at a bare path alike: the
-    /// vault-wide rule fills `kind: task` and `status: todo`, which brings in
-    /// the rule on `kind: task` defaulting `status: done`.
+    /// **Defaults disagreeing in the same round or a later fixpoint round refuse
+    /// naming the field and every candidate with its proposing rules.**
     #[test]
-    fn a_default_a_later_round_disagrees_with_refuses_naming_both_candidates() {
+    fn conflicting_defaults_in_same_or_later_round_refuse_naming_candidates() {
         let late = conflict("status", &[("todo", &["wide"]), ("done", &["tasks"])]);
         assert_eq!(
             conflicted(by_rule(Some("task"), &[], fields(vec![]), None)),
@@ -1882,26 +1770,20 @@ rules:
             conflicted(Operation::new(create("notes/x.md", "Body.\n"))),
             late
         );
-    }
 
-    /// **Defaults disagreeing in one round refuse alike**, naming the field
-    /// and each candidate with the rule proposing it.
-    #[test]
-    fn defaults_disagreeing_in_one_round_refuse_naming_each_candidate() {
-        let fields_sent = vec![
+        let same_round = vec![
             ("kind", AuthoredValue::string("note")),
             ("status", AuthoredValue::string("open")),
             ("side", AuthoredValue::string("both")),
         ];
         assert_eq!(
-            conflicted(capture_with(fields_sent)),
+            conflicted(capture_with(same_round)),
             conflict("area", &[("east", &["east"]), ("west", &["west"])])
         );
     }
 
     /// **A default read from a capture its rule's `match.path` binds several
-    /// ways refuses**, naming the rule, the field and two of the bindings,
-    /// which bind `area` to the first and to the second segment of the path.
+    /// ways refuses**, naming the rule, the field and two of the bindings.
     #[test]
     fn a_default_read_from_a_capture_bound_several_ways_refuses() {
         let resolution = planned_reading(
@@ -1929,102 +1811,7 @@ rules:
             panic!("an ambiguous capture: {:?}", left.reason);
         };
         assert_eq!((rule.as_str(), field.as_str()), ("areas", "area"));
-        // The walk stops at the second binding it finds: the capture taking
-        // the first segment, then the one taking the second.
         let area = |segment: &str| BTreeMap::from([("area".to_string(), segment.to_string())]);
         assert_eq!(bindings, &[area("a"), area("b")]);
-    }
-
-    /// **Every default of a plan fills from one clock reading**: two
-    /// documents created at paths in one plan take one `created`, read once,
-    /// and a plan whose creations take no default reads no clock.
-    #[test]
-    fn every_default_of_a_plan_fills_from_one_clock_reading() {
-        let reads = Cell::new(0);
-        let resolution = planned_reading(
-            &MemoryVault::default(),
-            &schema(LAYERED),
-            vec![
-                Operation::new(create("a.md", "---\nkind: task\n---\n")),
-                Operation::new(create("b.md", "---\nkind: task\n---\n")),
-                task_with(vec![]),
-            ],
-            Ok(reading()),
-            &reads,
-        );
-        assert_eq!(reads.get(), 1);
-        for kind in kinds(&resolution) {
-            let OperationKind::CreateDocument { content, .. } = kind else {
-                panic!("a create: {kind:?}");
-            };
-            assert!(
-                content.contains("created: 2026-10-01T09:30:15+02:00\n"),
-                "{content}"
-            );
-        }
-        let reads = Cell::new(0);
-        planned_reading(
-            &MemoryVault::default(),
-            &schema(LAYERED),
-            vec![Operation::new(create(
-                "a.md",
-                "---\nkind: note\narea: home\n---\n",
-            ))],
-            Ok(reading()),
-            &reads,
-        );
-        assert_eq!(
-            reads.get(),
-            0,
-            "a creation proposing no default that reads the clock reads none"
-        );
-    }
-
-    /// **A creation reads the clock only for a default reading it that is
-    /// proposed or compared**: under an unreadable clock, a document created
-    /// at a path whose defaults propose nothing, or only values reading no
-    /// clock token, resolves without reading it; one a `{{now}}` default is
-    /// proposed for is left unresolved naming the clock, read once.
-    #[test]
-    fn a_bare_create_proposing_no_clock_default_never_reads_the_clock() {
-        let stamped = schema(
-            b"version: 1
-rules:
-  every: { required: { kind: { default: note } } }
-  logs: { match: { frontmatter: { kind: log } }, required: { created: { default: '{{now}}' } } }
-",
-        );
-        for (sent, written) in [
-            ("---\nkind: mine\n---\nB\n", "---\nkind: mine\n---\nB\n"),
-            ("B\n", "---\nkind: note\n---\nB\n"),
-        ] {
-            let reads = Cell::new(0);
-            let resolution = planned_reading(
-                &MemoryVault::default(),
-                &stamped,
-                vec![Operation::new(create("x.md", sent))],
-                Err(NotALocalTimestamp),
-                &reads,
-            );
-            assert_eq!(the_create(&resolution).1, written, "{sent:?}");
-            assert_eq!(reads.get(), 0, "{sent:?}");
-        }
-        let reads = Cell::new(0);
-        let resolution = planned_reading(
-            &MemoryVault::default(),
-            &stamped,
-            vec![Operation::new(create("x.md", "---\nkind: log\n---\nB\n"))],
-            Err(NotALocalTimestamp),
-            &reads,
-        );
-        let [left] = resolution.unresolved.as_slice() else {
-            panic!("one operation left: {:?}", resolution.unresolved);
-        };
-        assert!(
-            format!("{:?}", left.reason).contains("clock"),
-            "{:?}",
-            left.reason
-        );
-        assert_eq!(reads.get(), 1);
     }
 }

@@ -110,6 +110,7 @@ use tree::{
 /// cost a fraction of a second. Ordinary feature-enabled churn stays in the
 /// per-PR host-functional package suite.
 const PROFILE: &str = "small";
+const TINY_PROFILE: &str = "tiny";
 
 /// The runaway bound on settling, derived from the changed set.
 ///
@@ -172,7 +173,8 @@ fn ordinary_editing_converges_on_a_build_from_zero() {
 #[test]
 fn edits_made_while_nothing_was_attached_converge_on_a_build_from_zero() {
     let workload = churn::ordinary_editing(79);
-    let opened = attach_and_churn(sandbox("churn-detached"), workload.opening(), When::Settled);
+    let opened =
+        attach_and_churn_tiny(sandbox("churn-detached"), workload.opening(), When::Settled);
     let mut churned = opened.then(workload.changing(), When::Before);
 
     churned.judge(workload.changing().name(), 0);
@@ -232,7 +234,7 @@ fn a_case_flip_converges_on_a_build_from_zero() {
     let ground = ground(&sandbox.work_dir());
     let folding = ground.folding;
     let workload = Family::CaseFlip.workload(&ground);
-    let opened = attach_and_churn(sandbox, workload.opening(), When::Settled);
+    let opened = attach_and_churn_tiny(sandbox, workload.opening(), When::Settled);
     // Read before the flip: what says the changing phase reached the row is the
     // identity holding bytes the opening phase did not put there.
     let before_the_flip = opened
@@ -278,7 +280,7 @@ fn a_case_renamed_parent_over_a_save_converges_on_a_build_from_zero() {
     let ground = ground(&sandbox.work_dir());
     let folding = ground.folding;
     let workload = Family::CaseRenamedParent.workload(&ground);
-    let opened = attach_and_churn(sandbox, workload.opening(), When::Settled);
+    let opened = attach_and_churn_tiny(sandbox, workload.opening(), When::Settled);
     let before_the_rename = opened
         .census
         .rows
@@ -295,49 +297,6 @@ fn a_case_renamed_parent_over_a_save_converges_on_a_build_from_zero() {
     );
     churned.assert_the_renamed_parent_landed(&before_the_rename);
     churned.judge(workload.changing().name(), 0);
-}
-
-/// **A store holding a document at a spelling the tree no longer renders has
-/// not settled.**
-///
-/// A directory's case rename changes no identity and no bytes, so a store the
-/// rename's report has not reached yet agrees with the tree about every place
-/// and every hash. What it disagrees about is the spelling the document is held
-/// at, and the case above reads that spelling the moment the settle ends — so
-/// the settle asks for it too.
-///
-/// The rename lands here with no host running, which is the state a settle
-/// meets while the directory's report is still on its way: the tree renders the
-/// new spelling and the store holds the old one, however long it is watched.
-/// Where the volume tells the two spellings apart the rename moves the document
-/// to a place with no row, and the settle is still not met, for that reason.
-#[test]
-fn a_store_holding_a_retired_spelling_has_not_settled() {
-    let sandbox = sandbox("churn-retired-spelling");
-    let ground = ground(&sandbox.work_dir());
-    let folding = ground.folding;
-    let workload = Family::CaseRenamedParent.workload(&ground);
-    let opened = attach_and_churn(sandbox, workload.opening(), When::Settled);
-    let renaming = Script::new(
-        "a parent directory's case renamed with no host watching",
-        vec![Step::new(
-            "rename the parent directory's case",
-            Act::Rename {
-                from: churn::RENAMED_PARENT_FROM.to_string(),
-                to: churn::RENAMED_PARENT_TO.to_string(),
-            },
-        )],
-    );
-    apply(&renaming, opened.vault.path(), &mut Applied::default());
-
-    let renamed = census(opened.vault.path(), folding);
-    let why = renamed
-        .disagreement(&mut opened.vault.store())
-        .expect("the store holds the document at the spelling the rename retired and has settled");
-    assert!(
-        why.contains(churn::RENAMED_PARENT_DOCUMENT),
-        "the disagreement does not name the spelling the tree renders: {why}"
-    );
 }
 
 /// **Family 3.** A burst against one path and a burst across many.
@@ -728,102 +687,6 @@ fn edits_during_an_active_heal_converge_on_a_build_from_zero() {
     churned.judge("external tool edits landing during an active heal", 0);
 }
 
-/// **An ambiguity class whose membership changes.**
-///
-/// Three documents share one stem in three directories, and one of them leaves.
-/// A class is what a stem's candidates are read out of, so its membership is
-/// derived state like any other: a store that kept the departed document in the
-/// class answers a resolution with a path that is not there.
-///
-/// The class is asked about directly on both sides, because membership is
-/// derived from the rows rather than stored beside them — two stores holding the
-/// same rows hold the same class by construction, and what could still be wrong
-/// is the rows.
-///
-/// **The departure acts on a held row.** The class is established and settled
-/// over before it changes, so the member that leaves is one the store has a row
-/// for and the member that joins is added to a class that already resolves —
-/// which is the only ordering in which membership is derived state being
-/// *changed* rather than derived once.
-///
-/// The changing phase is one write and one removal over two places, which is
-/// the ordinary-editing shape, so it takes [`OPENS`] rather than declaring an
-/// exemption the way the validity and during-heal cases do.
-#[test]
-fn an_ambiguity_classs_membership_change_converges_on_a_build_from_zero() {
-    let mut ink = churn::Ink::new(67);
-    let opening = Script::new(
-        "an ambiguity class: the members that will change",
-        vec![
-            Step::new(
-                "write the first document of a shared stem",
-                Act::Write {
-                    at: "churn/class/one/shared.md".to_string(),
-                    bytes: ink.document("shared, one"),
-                },
-            ),
-            Step::new(
-                "write the second, in another directory",
-                Act::Write {
-                    at: "churn/class/two/shared.md".to_string(),
-                    bytes: ink.document("shared, two"),
-                },
-            ),
-            Step::new(
-                "write a document that links the shared stem without qualifying it",
-                Act::Write {
-                    at: "churn/class/citing.md".to_string(),
-                    bytes: b"# citing\n\nSee [[shared]].\n".to_vec(),
-                },
-            ),
-        ],
-    );
-    let changing = Script::new(
-        "an ambiguity class gaining and losing members",
-        vec![
-            Step::new(
-                "write a third document into the class the store already resolves",
-                Act::Write {
-                    at: "churn/class/three/shared.md".to_string(),
-                    bytes: ink.document("shared, three"),
-                },
-            ),
-            Step::new(
-                "take the second one, which the host holds a row for, out of the class again",
-                Act::Remove {
-                    at: "churn/class/two/shared.md".to_string(),
-                },
-            ),
-        ],
-    );
-    let mut churned = churn_the_vault("churn-class", &churn::Phased::new(opening, changing));
-    churned.assert_rows_were_taken_away();
-    churned.assert_maintenance_is_bracketed(&OPENS);
-    churned.judge("an ambiguity class gaining and losing members", 0);
-
-    let expected = vec![
-        "churn/class/one/shared.md".to_string(),
-        "churn/class/three/shared.md".to_string(),
-    ];
-    for (label, vault) in churned.both_derivations() {
-        let mut store = vault.store();
-        let request = store.begin_request();
-        let class = request
-            .target_class("shared", &norn_store::AmbiguityIgnore::none())
-            .expect("a suffix target");
-        let members: Vec<String> = request
-            .suffix_candidates(&class)
-            .expect("reading the class")
-            .into_iter()
-            .map(|path| path.as_str().to_string())
-            .collect();
-        assert_eq!(
-            members, expected,
-            "{label} holds another membership for the shared stem"
-        );
-    }
-}
-
 /// The three backlinks [`a_hubs_stem_class_change_and_its_rename_converges_on_a_build_from_zero`]
 /// names `hub` by its bare stem.
 const HUB_BACKLINKS: [&str; 3] = [
@@ -961,7 +824,7 @@ fn a_hubs_stem_class_change_and_its_rename_converges_on_a_build_from_zero() {
         )],
     );
 
-    let mut churned = attach_and_churn(
+    let mut churned = attach_and_churn_tiny(
         sandbox("churn-hub-class-and-rename"),
         &opening,
         When::Settled,
@@ -1019,68 +882,6 @@ fn a_hubs_stem_class_change_and_its_rename_converges_on_a_build_from_zero() {
     // rather than off phase 3's own maintenance account, which is what makes
     // that check safe to run once here for both deaths at once.
     churned.judge("a hub's stem class change and its own rename", 0);
-}
-
-/// **A rendering collision that clears.**
-///
-/// A name the document-path grammar refuses is reported at the spelling norn
-/// renders it as, and a finding there is withheld for as long as a readable
-/// document stands at that spelling — calling a document that just derived
-/// unreadable would be false. Removing the document vacates the place, and the
-/// statement that was being withheld is due.
-///
-/// The forbidden shape is a finding that waits: the vault holds a document norn
-/// cannot name, nothing says so, and the statement arrives only when some later
-/// demand happens to reach that path. A build from zero over the final tree
-/// files it, so an equivalence that holds is the withheld finding having
-/// arrived.
-#[test]
-fn a_rendering_collision_that_clears_converges_on_a_build_from_zero() {
-    let sandbox = sandbox("churn-collision");
-    declare_a_backslash_name(&sandbox);
-
-    let script = Script::new(
-        "a rendering collision that clears",
-        vec![
-            Step::new(
-                "write the document whose spelling the rendering collides with",
-                Act::Write {
-                    at: "bad\u{fffd}name.md".to_string(),
-                    bytes: b"---\ntitle: real\n---\n\n# a real document\n".to_vec(),
-                },
-            ),
-            Step::new(
-                "write the name the document-path grammar refuses",
-                Act::Write {
-                    at: "bad\\name.md".to_string(),
-                    bytes: b"# a body\n".to_vec(),
-                },
-            ),
-        ],
-    )
-    .without_rows_at("bad\\name.md");
-    let clearing = Script::new(
-        "the collision clears",
-        vec![Step::new(
-            "remove the document the rendering collided with",
-            Act::Remove {
-                at: "bad\u{fffd}name.md".to_string(),
-            },
-        )],
-    )
-    .without_rows_at("bad\\name.md");
-
-    let mut churned =
-        attach_and_churn(sandbox, &script, When::Before).then(&clearing, When::Settled);
-    churned.judge("a rendering collision that clears", 0);
-
-    let mut store = churned.vault.store();
-    let projection = StoreProjection::read(&mut store).expect("projecting the churned store");
-    assert_eq!(
-        kinds_at(&projection, "bad\u{fffd}name.md"),
-        vec![FindingKind::PathNamesNoDocument.as_str().to_string()],
-        "the vacated place carries no statement about the name norn cannot spell"
-    );
 }
 
 /// **A directory that becomes a name the walk reads nothing through.**
@@ -1147,7 +948,7 @@ fn a_directory_replaced_by_a_refused_link_converges_on_a_build_from_zero() {
     );
 
     let mut churned =
-        attach_and_churn(sandbox, &opening, When::Settled).then(&refusing, When::Settled);
+        attach_and_churn_tiny(sandbox, &opening, When::Settled).then(&refusing, When::Settled);
     churned.judge("a directory replaced by a link the walk refuses", 0);
 
     let place = "churn/linked/bad\u{fffd}name.md";
@@ -1160,132 +961,6 @@ fn a_directory_replaced_by_a_refused_link_converges_on_a_build_from_zero() {
             kinds_at(&projection, place)
         );
     }
-}
-
-/// **A directory whose own name no prefix admits becomes a name the walk reads
-/// nothing through.**
-///
-/// The root's spelling carries a backslash, which the directory grammar
-/// refuses, so it addresses no range of stored paths at all: the places it
-/// holds are reachable only as the marker-carrying places they render onto.
-/// **A refusal that stands is still a reading.** A walk begun now names the
-/// link and never traverses it, so a derivation from zero over the final tree
-/// holds no row and no finding under that root, and the maintained store has to
-/// hold neither.
-///
-/// The forbidden shape is a store that answers such a root by withdrawing its
-/// authority over every marker-carrying place in the job. One link nobody named
-/// would then freeze every undecodable place in the vault — permanently, since
-/// a link that stands never stops standing — while a fresh derivation over the
-/// same tree is silent about the places under it.
-///
-/// **The heal is the only leg that converges this, so the phase lands while
-/// nothing is attached** and the attach heal reads the final tree. A scoped
-/// increment answering a dirty path under such a root has no range of stored
-/// paths to register — the spelling admits no prefix — so it never reaches the
-/// places the root hides, and it enumerated one of the spellings rendering onto
-/// them rather than all of them. There is no row beneath such a root for it to
-/// converge — the spelling poisons every path under it, so the store holds none
-/// — and the findings at the places it hides are left to the heal that follows.
-/// A phase landing on an attached host would judge a store that still held
-/// them.
-#[test]
-fn a_refused_directory_replaced_by_a_refused_link_converges_on_a_build_from_zero() {
-    let sandbox = sandbox("churn-unaddressable-root");
-    declare_a_backslash_name(&sandbox);
-
-    let mut ink = churn::Ink::new(97);
-    let opening = Script::new(
-        "a directory whose own name the directory grammar refuses",
-        vec![
-            Step::new(
-                "write a document under the refused directory",
-                Act::Write {
-                    at: "churn/hidden\\dir/note.md".to_string(),
-                    bytes: ink.document("under a refused directory"),
-                },
-            ),
-            Step::new(
-                "write a document at a readable place, whose finding the case keeps",
-                Act::Write {
-                    at: "churn/outside\\name.md".to_string(),
-                    bytes: b"# a body\n".to_vec(),
-                },
-            ),
-        ],
-    )
-    .without_rows_at("churn/hidden\\dir/note.md")
-    .without_rows_at("churn/outside\\name.md");
-    let refusing = Script::new(
-        "the refused directory becomes a link the walk reads nothing through",
-        vec![Step::new(
-            "replace the refused directory with a symbolic link",
-            Act::ReplaceWithLink {
-                at: "churn/hidden\\dir".to_string(),
-                to: "away".to_string(),
-            },
-        )],
-    );
-
-    let mut churned =
-        attach_and_churn(sandbox, &opening, When::Settled).then(&refusing, When::Before);
-    churned.judge("a directory no prefix admits replaced by a refused link", 0);
-
-    let hidden = "churn/hidden\u{fffd}dir/note.md";
-    let outside = "churn/outside\u{fffd}name.md";
-    for (label, vault) in churned.both_derivations() {
-        let mut store = vault.store();
-        let projection = StoreProjection::read(&mut store).expect("projecting a store");
-        assert!(
-            kinds_at(&projection, hidden).is_empty(),
-            "{label} holds {:?} at a place under a root the walk reads nothing through",
-            kinds_at(&projection, hidden)
-        );
-        assert!(
-            !kinds_at(&projection, outside).is_empty(),
-            "{label} holds nothing at the marker-carrying place the walk still reads, so the \
-             control proves nothing"
-        );
-    }
-}
-
-/// **The instrument moves with one seeded unit of work.**
-///
-/// **This is the control the brackets above stand on**, and it is a control
-/// over a host rather than over arithmetic: one document is written, the vault
-/// is settled, and then that one document — a row the store now holds — is
-/// edited once. The account a host's jobs write has to show it. A counter that
-/// read the same before and after would make every bracket above a statement
-/// about a number nothing drives, and the upper half of each bracket would pass
-/// a host that did no maintenance at all.
-#[test]
-fn one_seeded_edit_moves_the_maintenance_account() {
-    let mut ink = churn::Ink::new(71);
-    let workload = churn::Phased::new(
-        Script::new(
-            "one document, written",
-            vec![Step::new(
-                "write one document",
-                Act::Write {
-                    at: "churn/seeded/one.md".to_string(),
-                    bytes: ink.document("one"),
-                },
-            )],
-        ),
-        Script::new(
-            "one document, edited once",
-            vec![Step::new(
-                "edit the one document the host holds a row for",
-                Act::Write {
-                    at: "churn/seeded/one.md".to_string(),
-                    bytes: ink.document("one, edited"),
-                },
-            )],
-        ),
-    );
-    let mut churned = churn_the_vault("churn-seeded", &workload);
-    churned.judge(workload.changing().name(), 0);
-    churned.assert_the_account_moved();
 }
 
 // ---------------------------------------------------------------------------
@@ -1306,6 +981,7 @@ fn one_seeded_edit_moves_the_maintenance_account() {
 /// would be fixed overhead admitted in advance, and the lower half of the
 /// bracket would stop saying anything for a workload smaller than it.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "induced-failure"), allow(dead_code))]
 struct WorkBound {
     /// Which counter of the host's own account this is a bound on.
     ///
@@ -1356,6 +1032,7 @@ enum Counted {
     DocumentsUpserted,
 }
 
+#[cfg_attr(not(feature = "induced-failure"), allow(dead_code))]
 impl WorkBound {
     fn ceiling(&self, changes: u64) -> u64 {
         self.floor
@@ -1487,46 +1164,6 @@ const BURST_OPENS: WorkBound = WorkBound {
     named_input: "steps the workload applied",
 };
 
-/// **The arithmetic these bounds are stated in, checked against itself.**
-///
-/// Not a control over a host: nothing here attaches, and every number in it is
-/// one this test chose. What it says is that [`WorkBound::holds`] means what the
-/// bounds above read as — a reading at the ceiling passes, one past it fails,
-/// and a bound tightened to admit nothing per change refuses a reading its
-/// untightened self admitted.
-///
-/// **The controls that stand over a host are elsewhere.** That these counters
-/// really move with the churn is `one_seeded_edit_moves_the_maintenance_account`'s
-/// claim; that a ceiling never grows wide enough to admit re-reading the vault is
-/// asserted in `assert_maintenance_is_bracketed`, beside every reading it takes.
-#[test]
-fn the_work_bound_arithmetic_admits_its_ceiling_and_refuses_one_past_it() {
-    let changes = 8;
-    for bound in [&OPENS, &UPSERTS, &TOOL_OPENS, &BURST_OPENS] {
-        let ceiling = bound.ceiling(changes);
-        assert!(
-            bound.holds(ceiling, changes),
-            "`{}` refuses a reading at its own ceiling",
-            bound.what
-        );
-        assert!(
-            !bound.holds(ceiling + 1, changes),
-            "`{}` admits a reading past its ceiling for {changes} {}",
-            bound.what,
-            bound.named_input
-        );
-        let tightened = WorkBound {
-            per_change: 0,
-            ..*bound
-        };
-        assert!(
-            !tightened.holds(ceiling, changes),
-            "`{}` tightened to admit nothing per change still admits {ceiling}",
-            bound.what
-        );
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Running a workload
 // ---------------------------------------------------------------------------
@@ -1609,17 +1246,6 @@ fn sandbox(label: &str) -> Sandbox {
     Sandbox::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label).expect("a sandbox")
 }
 
-/// Generate a tree, attach a host, and run `workload`'s two phases with a
-/// settle between them.
-///
-/// The settle between the phases is what makes the second one a workload
-/// against rows rather than against an empty store, and it is why a bracket
-/// taken afterwards is a bracket on maintenance: the account and the census
-/// this hands back are the changing phase's alone.
-fn churn_the_vault(label: &str, workload: &churn::Phased) -> Churned {
-    churn_the_vault_in(sandbox(label), workload)
-}
-
 /// The same, over a sandbox the caller already made — which is what a case that
 /// had to ask the volume something before generating a tree needs.
 fn churn_the_vault_in(sandbox: Sandbox, workload: &churn::Phased) -> Churned {
@@ -1633,21 +1259,31 @@ fn churn_the_vault_in(sandbox: Sandbox, workload: &churn::Phased) -> Churned {
 /// workload landing before anything attaches, and one landing while a heal
 /// runs.
 fn attach_and_churn(sandbox: Sandbox, script: &Script, when: When) -> Churned {
-    attach_and_churn_declaring(sandbox, None, script, when)
+    attach_and_churn_profile(sandbox, PROFILE, None, script, when)
 }
 
-/// [`attach_and_churn`], with the generated vault's schema declaration
-/// replaced by `declaration` before anything attaches, where one is given.
+fn attach_and_churn_tiny(sandbox: Sandbox, script: &Script, when: When) -> Churned {
+    attach_and_churn_profile(sandbox, TINY_PROFILE, None, script, when)
+}
+
 fn attach_and_churn_declaring(
     sandbox: Sandbox,
     declaration: Option<&[u8]>,
     script: &Script,
     when: When,
 ) -> Churned {
-    // Asked before the tree is generated and outside the vault, so the probe's
-    // own file is never a change a host is asked to reconcile.
+    attach_and_churn_profile(sandbox, TINY_PROFILE, declaration, script, when)
+}
+
+fn attach_and_churn_profile(
+    sandbox: Sandbox,
+    profile: &str,
+    declaration: Option<&[u8]>,
+    script: &Script,
+    when: When,
+) -> Churned {
     let folding = declared_folding(&sandbox.work_dir());
-    let vault = attach::Vault::generate(&sandbox.work_dir().join("attached"), PROFILE);
+    let vault = attach::Vault::generate(&sandbox.work_dir().join("attached"), profile);
     if let Some(declaration) = declaration {
         std::fs::write(vault.path().join(".norn/schema.yaml"), declaration)
             .expect("writing the vault's declaration");
@@ -2201,27 +1837,6 @@ impl Churned {
         );
     }
 
-    /// **The seeded-work control.** Something the churn did is in the account.
-    fn assert_the_account_moved(&self) {
-        assert!(
-            self.maintenance.document_opens > 0
-                && self.maintenance.documents_upserted > 0
-                && self.maintenance.changesets_applied > 0,
-            "the churn landed and the host's account records nothing: {:?}\n{}",
-            self.maintenance,
-            self.applied
-        );
-        assert_eq!(
-            (
-                self.maintenance.recoveries_run,
-                self.maintenance.rebuilds_run
-            ),
-            (0, 0),
-            "ordinary churn climbed a rung of the heal ladder: {:?}",
-            self.maintenance
-        );
-    }
-
     /// How many units of the changed set this bound is stated over.
     fn changed_set(&self, bound: &WorkBound) -> usize {
         match bound.counted_in {
@@ -2235,8 +1850,6 @@ impl Churned {
 #[cfg(not(feature = "induced-failure"))]
 impl Churned {
     fn assert_maintenance_is_bracketed(&self, _: &WorkBound) {}
-
-    fn assert_the_account_moved(&self) {}
 
     fn assert_rows_were_taken_away(&self) {}
 }

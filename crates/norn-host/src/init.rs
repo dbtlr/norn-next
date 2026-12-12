@@ -436,30 +436,25 @@ mod tests {
         }
     }
 
-    /// **A vault with no documents gets the header and the version alone**,
-    /// which read as the declaration that declares nothing.
+    /// **An empty vault gets the header and version alone; observed fields are
+    /// listed one comment line each in key order with document counts and
+    /// shapes**, and in both cases the starter parses as declaring nothing.
     #[test]
-    fn a_starter_for_a_vault_with_no_documents_is_its_header_and_version_alone() {
-        let starter = starter_schema(&[]);
-        assert_eq!(starter, HEADER);
-        assert!(starter.ends_with("version: 1\n"));
+    fn starter_schema_formats_empty_and_observed_fields() {
+        let empty = starter_schema(&[]);
+        assert_eq!(empty, HEADER);
+        assert!(empty.ends_with("version: 1\n"));
         assert_eq!(
-            VaultSchema::parse(starter.as_bytes()).expect("the starter parses"),
+            VaultSchema::parse(empty.as_bytes()).expect("the starter parses"),
             VaultSchema::default()
         );
-    }
 
-    /// **Each observed field is one comment line, in key order, naming how
-    /// many documents carry it and every shape its values take**, and the
-    /// starter still declares nothing.
-    #[test]
-    fn a_starter_lists_each_observed_field_with_its_count_and_shapes() {
-        let starter = starter_schema(&[
+        let observed = starter_schema(&[
             key("status", 3, &[ContainerKind::Scalar]),
             key("tags", 1, &[ContainerKind::Scalar, ContainerKind::Sequence]),
         ]);
         assert_eq!(
-            starter,
+            observed,
             format!(
                 "{HEADER}\n# Observed fields: the key, how many documents carry it, and its shapes.\n\
                  # \"status\": 3 documents; scalar\n\
@@ -467,20 +462,17 @@ mod tests {
             )
         );
         assert_eq!(
-            VaultSchema::parse(starter.as_bytes()).expect("the starter parses"),
+            VaultSchema::parse(observed.as_bytes()).expect("the starter parses"),
             VaultSchema::default()
         );
     }
 
-    /// **Every character outside YAML's printable set is escaped**, whichever
-    /// excluded class it falls in — the C0 controls but tab, line feed and
-    /// carriage return; delete and the C1 controls but next line; and the
-    /// noncharacters U+FFFE and U+FFFF, which a YAML reader refuses even
-    /// inside a comment — so a key holding any of them still leaves a starter
-    /// that parses and declares nothing, the character written as `\uXXXX`;
-    /// and the printable set's bounds are written as they are.
+    /// **Every character outside YAML's printable set and every character a
+    /// comment line cannot hold whole is escaped**, while the printable set's
+    /// bounds stay verbatim, so the starter still has one comment line per key
+    /// and parses as declaring nothing.
     #[test]
-    fn every_character_outside_yaml_s_printable_set_is_escaped() {
+    fn starter_schema_escapes_nonprintable_and_comment_breaking_characters() {
         let excluded = [
             (0x00..=0x08),
             (0x0b..=0x0c),
@@ -519,14 +511,7 @@ mod tests {
             );
             VaultSchema::parse(starter.as_bytes()).expect("the starter parses");
         }
-    }
 
-    /// **A key a comment line cannot hold whole is escaped**: a line break of
-    /// every kind YAML reads as one, a tab, a quote and a backslash stay
-    /// inside the key's one comment line, so the starter still has exactly
-    /// one line per key and declares nothing.
-    #[test]
-    fn a_key_a_comment_cannot_hold_whole_is_escaped_and_declares_nothing() {
         let keys = [
             "a\nversion: 2",
             "b\r\nfields:",
