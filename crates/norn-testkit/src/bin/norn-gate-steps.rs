@@ -2,8 +2,8 @@
 //!
 //! The output is one NUL-delimited record per step, in file order, so a shell
 //! can read a multi-line command back whole: the job key, the job's display
-//! name, the step name, the count of environment entries, each entry as
-//! `KEY=value`, and the command.
+//! name, the job's guard in seconds (its `timeout-minutes`), the step name, the
+//! count of environment entries, each entry as `KEY=value`, and the command.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -30,6 +30,7 @@ fn records(steps: &[GateStep]) -> Vec<u8> {
         let mut fields = vec![
             step.job.clone(),
             step.job_name.clone(),
+            step.guard_seconds.to_string(),
             step.name.clone(),
             step.env.len().to_string(),
         ];

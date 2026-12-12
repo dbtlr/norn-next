@@ -15,10 +15,18 @@
 # a runner file such as `GITHUB_ENV`, a job `container`, `needs` or `strategy`)
 # stops the gate with an error rather than running differently.
 #
-# One thing is neither honored nor refused: a job's `timeout-minutes`. In CI it
-# is a runaway guard that cancels a hung job. The gate sets no deadline, so a
-# step that hangs here hangs the gate until it is interrupted, and a job that
-# would outrun its guard in CI is not failed for it here.
+# A job's `timeout-minutes` is its guard here as in CI, where it cancels a hung
+# job (GitHub's 360 minutes where a job sets none). The job's steps share it:
+# the clock starts with the first of them this run selects. A step still
+# running when the guard is reached is stopped, first with TERM and then with
+# KILL: every process in its process group, and in the group of each process
+# descended from it, which is where a test's own child processes are. That step
+# and the job's later ones are reported as GUARD, which counts as failed, and
+# the gate goes on to the next job. A guard is a runaway bound: GUARD says the
+# job reached it, not that a step was slow. Two kinds of process are not
+# stopped: one that left the step's group and whose parents had all ended by
+# then, and one started in a group of its own in the moment between the
+# stop's listing of the step's processes and its TERM.
 #
 # It does not run the nightly lanes (counter_gate, the compiled audits, the
 # fault lanes): regression.yml owns them. See docs/ci.md, "Local runs".
@@ -39,7 +47,11 @@
 # step runs in its own `bash -e`, which is how CI runs a step that names no
 # shell, with only its own workflow environment added to the caller's, so
 # nothing leaks from one step to the next. A step that names a shell is refused
-# by the reader, because CI runs it under other options.
+# by the reader, because CI runs it under other options. A step has no input
+# and runs in a process group of its own, which is what lets the guard stop it
+# whole; a signal that stops the gate (INT, TERM or HUP) stops the running step
+# the same way first, and a gate that is killed outright takes its step with it
+# about a second later, or about three for a step that does not end on TERM.
 #
 # Machine policy belongs to the caller, not to this script. It writes no
 # absolute path and takes no lock. The caller supplies CARGO_TARGET_DIR, TMPDIR,
@@ -102,27 +114,31 @@ fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 
 # The workflow's steps, as NUL-delimited records (see norn-gate-steps).
-records=$(mktemp) || exit 2
-trap 'rm -f "$records"' EXIT
+scratch=$(mktemp -d) || exit 2
+trap 'rm -r "$scratch"' EXIT
+records=$scratch/records
 if ! cargo run --locked --quiet -p norn-testkit --bin norn-gate-steps -- "$workflow" >"$records"; then
   echo "gate: could not read the steps of $workflow" >&2
   exit 2
 fi
 mapfile -d '' -t fields <"$records"
 
-# Index every step: job key, job name, step name, and where its record starts.
+# Index every step: job key, job name, the job's guard in seconds, step name,
+# and where its record starts.
 jobs=()
 job_names=()
+guards=()
 names=()
 starts=()
 at=0
 while [ "$at" -lt "${#fields[@]}" ]; do
-  env_count=${fields[at + 3]}
+  env_count=${fields[at + 4]}
   jobs+=("${fields[at]}")
   job_names+=("${fields[at + 1]}")
-  names+=("${fields[at + 2]}")
+  guards+=("${fields[at + 2]}")
+  names+=("${fields[at + 3]}")
   starts+=("$at")
-  at=$((at + 5 + env_count))
+  at=$((at + 6 + env_count))
 done
 
 # The steps this invocation selects. Each keeps the number --step selects it
@@ -158,7 +174,7 @@ fi
 # Print the command of step $1, indented.
 show_command() {
   local start=${starts[$1]}
-  local command=${fields[start + 4 + ${fields[start + 3]}]}
+  local command=${fields[start + 5 + ${fields[start + 4]}]}
   printf '%s\n' "${command%$'\n'}" | sed 's/^/    /'
 }
 
@@ -167,33 +183,190 @@ if [ "$list_only" -eq 1 ]; then
     i=${selected[at]}
     printf '%d. %s (%s) / %s\n' "${numbers[at]}" "${jobs[i]}" "${job_names[i]}" "${names[i]}"
     start=${starts[i]}
-    for ((e = 0; e < fields[start + 3]; e++)); do
-      printf '    env %s\n' "${fields[start + 4 + e]}"
+    for ((e = 0; e < fields[start + 4]; e++)); do
+      printf '    env %s\n' "${fields[start + 5 + e]}"
     done
     show_command "$i"
   done
   exit 0
 fi
 
+# How long the processes of a stopped step get to end on TERM, in seconds.
+grace=2
+
+# The gate's own process group, which stop_step never signals.
+own_group=$(ps -o pgid= -p "$$" | tr -d ' ')
+
+# The process groups a step holds, one to a line: its own, which its leader $1
+# names, and the group of every process descended from that leader. A test's
+# child processes lead groups of their own (norn-testkit's `process::Run`), so
+# the step's group alone does not hold them. A process whose parents have all
+# ended is no longer a descendant, and is not found.
+groups_of() {
+  ps -A -o pid= -o ppid= -o pgid= | awk -v step="$1" -v own="$own_group" '
+    { parent[$1] = $2; group[$1] = $3 }
+    END {
+      under[step] = 1
+      seen[step] = 1
+      seen[own] = 1
+      print step
+      do {
+        grew = 0
+        for (pid in parent) {
+          if (!(pid in under) && (parent[pid] in under)) {
+            under[pid] = 1
+            grew = 1
+          }
+        }
+      } while (grew)
+      for (pid in under) {
+        if ((pid in group) && !(group[pid] in seen)) {
+          seen[group[pid]] = 1
+          print group[pid]
+        }
+      }
+    }'
+}
+
+# Send signal $1 to every process group named after it. It fails where no
+# group took the signal, which is when all of them are empty.
+signal_groups() {
+  local signal=$1 group reached=1
+  shift
+  for group in "$@"; do
+    kill "-$signal" -- "-$group" 2>/dev/null && reached=0
+  done
+  return "$reached"
+}
+
+# Stop the step that $1 leads: every process in its groups gets TERM, then
+# KILL for what outlives the grace. It returns once the groups are empty, or a
+# grace after the KILL.
+stop_step() {
+  local groups signal polls
+  mapfile -t groups < <(groups_of "$1")
+  for signal in TERM KILL; do
+    signal_groups "$signal" "${groups[@]}" || return 0
+    for ((polls = 0; polls < grace * 5; polls++)); do
+      signal_groups 0 "${groups[@]}" || return 0
+      sleep 0.2
+    done
+  done
+}
+
+# The watchdog leaves this file when it stops a step at the guard.
+guard_reached=$scratch/guard-reached
+
+# A step runs outside this shell's process group, so a signal that ends the
+# gate would leave it running. Stop it, and the watchdog beside it, first. A
+# stop runs to its end: a second signal is ignored, and a watchdog already
+# stopping the step at its guard is waited for, because only the first listing
+# of a step's descendants finds them all.
+stopped_by() {
+  local leader
+  trap '' HUP INT TERM
+  if [ -e "$guard_reached" ]; then
+    wait "$watchdog" 2>/dev/null
+  else
+    for leader in $(jobs -p); do
+      stop_step "$leader"
+    done
+  fi
+  echo "gate: stopped by SIG$1" >&2
+  exit "$((128 + $2))"
+}
+trap 'stopped_by HUP 1' HUP
+trap 'stopped_by INT 2' INT
+trap 'stopped_by TERM 15' TERM
+
+# A guard of $1 seconds, said in the workflow's unit where it is whole minutes.
+guard_text() {
+  if (($1 % 60 == 0)); then
+    printf '%d-minute' "$(($1 / 60))"
+  else
+    printf '%d-second' "$1"
+  fi
+}
+
 results=()
 failed=0
 gate_started=$SECONDS
 number=0
+job=
 for i in "${selected[@]}"; do
   number=$((number + 1))
   start=${starts[i]}
-  env_count=${fields[start + 3]}
-  assignments=("${fields[@]:start + 4:env_count}")
-  command=${fields[start + 4 + env_count]}
+  env_count=${fields[start + 4]}
+  assignments=("${fields[@]:start + 5:env_count}")
+  command=${fields[start + 5 + env_count]}
   label="${jobs[i]} / ${names[i]}"
+  guard=$(guard_text "${guards[i]}")
+
+  # A job's steps share its guard, from the first one this run selects.
+  # SECONDS counts whole seconds, so one more keeps the stop from coming early.
+  if [ "${jobs[i]}" != "$job" ]; then
+    job=${jobs[i]}
+    deadline=$((SECONDS + guards[i] + 1))
+  fi
 
   printf '\n===== [%d/%d] %s =====\n' "$number" "${#selected[@]}" "$label"
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    failed=$((failed + 1))
+    printf '===== GUARD %s (not run: the job reached its %s guard) =====\n' "$label" "$guard"
+    results+=("GUARD not run  $label")
+    continue
+  fi
   show_command "$i"
   began=$SECONDS
-  # A subshell-free `env` keeps the step's variables out of this shell and of
-  # every later step.
-  env "${assignments[@]}" bash --noprofile --norc -e -c "$command"
+  # Job control makes each background command the leader of a process group of
+  # its own, which is what stop_step signals. It is on for the two launches
+  # only, so nothing this shell runs in the foreground takes the terminal.
+  set -m
+  # `env` keeps the step's variables out of this shell and of every later
+  # step. A step outside the terminal's foreground group would be suspended
+  # for reading the terminal, or for writing it under `stty tostop`; with the
+  # two signals ignored the read fails instead, as it does in CI, and the
+  # write goes through.
+  (
+    trap '' TTIN TTOU
+    exec env "${assignments[@]}" bash --noprofile --norc -e -c "$command"
+  ) </dev/null &
+  step=$!
+  # The watchdog stops the step at the guard. It also starts to stop it within
+  # a second of this shell ending without its traps (a KILL), so neither one outlives
+  # the gate holding what the caller handed down, a lock among them. `$$` is
+  # this shell's pid inside the subshell too. The watchdog holds none of the
+  # gate's output, so nothing reading that output waits on it.
+  (
+    while [ "$SECONDS" -lt "$deadline" ] && kill -0 "$$" 2>/dev/null; do
+      sleep 1
+    done
+    ! kill -0 "$$" 2>/dev/null || : >"$guard_reached"
+    stop_step "$step"
+  ) </dev/null >/dev/null 2>&1 &
+  watchdog=$!
+  set +m
+  # Discarding this shell's own errors keeps its note that the step, or the
+  # watchdog, ended on a signal out of the report.
+  wait "$step" 2>/dev/null
   status=$?
+  # A watchdog that reached the guard is left to finish: it alone listed the
+  # step's descendants while their parents still ran.
+  [ -e "$guard_reached" ] || kill -KILL -- "-$watchdog" 2>/dev/null
+  wait "$watchdog" 2>/dev/null
+  if [ -e "$guard_reached" ]; then
+    # A watchdog that reached the guard just as it was dismissed did not
+    # finish, so what is left in the step's own group is stopped here.
+    stop_step "$step"
+    rm "$guard_reached"
+    # Every later step of this job finds the guard already reached.
+    deadline=$SECONDS
+    failed=$((failed + 1))
+    took=$((SECONDS - began))
+    printf '===== GUARD %s (stopped at the job'\''s %s guard, %ds) =====\n' "$label" "$guard" "$took"
+    results+=("GUARD stopped ${took}s  $label")
+    continue
+  fi
   took=$((SECONDS - began))
   if [ "$status" -eq 0 ]; then
     verdict=PASS
