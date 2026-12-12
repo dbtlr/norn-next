@@ -1169,9 +1169,49 @@ mod tests {
     use norn_wire::{GroupKey, VaultAddress, VaultName};
 
     #[test]
-    fn an_empty_multi_key_selection_reclaims_expired_results() {
+    fn reservations_storage_error_and_empty_selection_reclaim() {
         use crate::{Change, DocumentFacts, DocumentPath, FrontmatterValue, IncrementProvenance};
         use norn_wire::Predicate;
+
+        // SQLITE_FULL keeps the storage-full refusal in every phase.
+        let error = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        );
+        assert_eq!(scratch_error(error), PageRefusal::CountResultStorageFull);
+
+        // Reservations price inflight slots and bytes and release on drop.
+        let owner = Arc::new(CountResults::new(CountRetentionPolicy {
+            max_results: 2,
+            max_result_bytes: Some(16384),
+            total_bytes: Some(24576),
+            ..CountRetentionPolicy::default()
+        }));
+        let time = CountTime::new(Instant::now());
+        let first = owner.reserve(time).unwrap();
+        let second = owner.reserve(time).unwrap();
+        assert_eq!(first.limit, Some(16384));
+        assert_eq!(second.limit, Some(8192));
+        assert!(matches!(
+            owner.reserve(time),
+            Err(PageRefusal::CountResultCapacity { .. })
+        ));
+        drop(first);
+        let replacement = owner.reserve(time).unwrap();
+        assert_eq!(replacement.limit, Some(16384));
+        drop((second, replacement));
+        assert_eq!(owner.lock().unwrap().occupied, 0);
+        assert_eq!(owner.lock().unwrap().slots, 0);
+        let too_small = Arc::new(CountResults::new(CountRetentionPolicy {
+            max_result_bytes: Some(4096),
+            ..CountRetentionPolicy::default()
+        }));
+        assert!(matches!(
+            too_small.reserve(time),
+            Err(PageRefusal::CountResultTooLarge { max_bytes: 4096 })
+        ));
+
+        // An empty multi-key selection reclaims expired retained results.
         let scratch = Scratch::new("count-empty-expiry");
         let mut store = Store::open(
             scratch.join("store.sqlite3"),
@@ -1235,157 +1275,115 @@ mod tests {
     }
 
     #[test]
-    fn a_full_scratch_statement_keeps_the_storage_remedy_in_every_phase() {
-        let error = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
-            None,
-        );
-        assert_eq!(scratch_error(error), PageRefusal::CountResultStorageFull);
-    }
-
-    #[test]
-    fn reservations_price_inflight_slots_and_bytes_and_release_on_failure() {
-        let owner = Arc::new(CountResults::new(CountRetentionPolicy {
-            max_results: 2,
-            max_result_bytes: Some(16384),
-            total_bytes: Some(24576),
-            ..CountRetentionPolicy::default()
-        }));
-        let time = CountTime::new(Instant::now());
-        let first = owner.reserve(time).unwrap();
-        let second = owner.reserve(time).unwrap();
-        assert_eq!(first.limit, Some(16384));
-        assert_eq!(second.limit, Some(8192));
-        assert!(matches!(
-            owner.reserve(time),
-            Err(PageRefusal::CountResultCapacity { .. })
-        ));
-        drop(first);
-        let replacement = owner.reserve(time).unwrap();
-        assert_eq!(replacement.limit, Some(16384));
-        drop((second, replacement));
-        assert_eq!(owner.lock().unwrap().occupied, 0);
-        assert_eq!(owner.lock().unwrap().slots, 0);
-        let too_small = Arc::new(CountResults::new(CountRetentionPolicy {
-            max_result_bytes: Some(4096),
-            ..CountRetentionPolicy::default()
-        }));
-        assert!(matches!(
-            too_small.reserve(time),
-            Err(PageRefusal::CountResultTooLarge { max_bytes: 4096 })
-        ));
-    }
-
-    #[test]
-    fn an_unavailable_scratch_result_cannot_prevent_a_fresh_source_page() {
-        let scratch = Scratch::new("count-unavailable-first-page");
-        let store = Store::open(
-            scratch.join("store.sqlite3"),
-            StoredPathOrder::Sensitive,
-            DerivationVersion::new(1),
-        )
-        .unwrap();
-        let reader = Arc::new(store.open_reader().reader.unwrap());
-        let snapshot = reader.try_take().unwrap().establish().unwrap();
+    fn unavailable_and_broken_scratch_results_do_not_damage_the_source() {
         let model = ContentModel::none();
         let base = CountParams::new(VaultAddress::name(VaultName::new("test").unwrap()));
-        let reading = snapshot.count(&base, &model).unwrap().snapshot;
-        let params = base.with_by([GroupKey::field("one"), GroupKey::field("two")]);
-        let owner = snapshot.count_results();
-        let result = owner
-            .reserve(CountTime::new(Instant::now()))
-            .unwrap()
-            .commit(
-                BuiltResult {
-                    database: TemporaryDatabase::open(64, None).unwrap(),
-                    bytes: 0,
-                    id: "unavailable".to_string(),
-                },
-                binding(&params),
-                CountOrigin {
-                    snapshot: reading,
-                    unsatisfied: Vec::new(),
-                    advisories: Vec::new(),
-                },
-                vec![Order::Raw, Order::Raw],
-                None,
-                Instant::now() + Duration::from_secs(600),
-            );
-        // A lost scratch table exercises the same generic failure as CANTOPEN.
-        owner
-            .lock()
-            .unwrap()
-            .entries
-            .insert(result.id.clone(), Arc::clone(&result));
-        let answer = snapshot
-            .count(&params, &model)
-            .expect("a fresh first page falls back to its source");
-        assert!(answer.tallies.is_empty());
-        assert!(!result.healthy.load(Ordering::Acquire));
-    }
 
-    #[test]
-    fn a_broken_result_is_discarded_without_damaging_the_source() {
-        let scratch = Scratch::new("count-broken-result");
-        let store = Store::open(
-            scratch.join("store.sqlite3"),
-            StoredPathOrder::Sensitive,
-            DerivationVersion::new(1),
-        )
-        .unwrap();
-        let reader = Arc::new(store.open_reader().reader.unwrap());
-        let snapshot = reader.try_take().unwrap().establish().unwrap();
-        let params = CountParams::new(VaultAddress::name(VaultName::new("test").unwrap()))
-            .with_by([GroupKey::field("one"), GroupKey::field("two")])
-            .with_limit(1);
-        let owner = snapshot.count_results();
-        let db = TemporaryDatabase::open(64, None).unwrap();
-        let origin = CountOrigin {
-            snapshot: Reading::new("epoch", 0, None, None),
-            unsatisfied: Vec::new(),
-            advisories: Vec::new(),
-        };
-        let result = owner
-            .reserve(CountTime::new(Instant::now()))
-            .unwrap()
-            .commit(
-                BuiltResult {
-                    database: db,
-                    bytes: 0,
-                    id: "broken".to_string(),
-                },
-                binding(&params),
-                origin,
-                vec![Order::Raw, Order::Raw],
-                None,
-                Instant::now() + Duration::from_secs(600),
+        // Unavailable scratch result falls back to a fresh source page.
+        {
+            let scratch = Scratch::new("count-unavailable-first-page");
+            let store = Store::open(
+                scratch.join("store.sqlite3"),
+                StoredPathOrder::Sensitive,
+                DerivationVersion::new(1),
+            )
+            .unwrap();
+            let reader = Arc::new(store.open_reader().reader.unwrap());
+            let snapshot = reader.try_take().unwrap().establish().unwrap();
+            let reading = snapshot.count(&base, &model).unwrap().snapshot;
+            let params = base
+                .clone()
+                .with_by([GroupKey::field("one"), GroupKey::field("two")]);
+            let owner = snapshot.count_results();
+            let result = owner
+                .reserve(CountTime::new(Instant::now()))
+                .unwrap()
+                .commit(
+                    BuiltResult {
+                        database: TemporaryDatabase::open(64, None).unwrap(),
+                        bytes: 0,
+                        id: "unavailable".to_string(),
+                    },
+                    binding(&params),
+                    CountOrigin {
+                        snapshot: reading,
+                        unsatisfied: Vec::new(),
+                        advisories: Vec::new(),
+                    },
+                    vec![Order::Raw, Order::Raw],
+                    None,
+                    Instant::now() + Duration::from_secs(600),
+                );
+            owner
+                .lock()
+                .unwrap()
+                .entries
+                .insert(result.id.clone(), Arc::clone(&result));
+            let answer = snapshot
+                .count(&params, &model)
+                .expect("a fresh first page falls back to its source");
+            assert!(answer.tallies.is_empty());
+            assert!(!result.healthy.load(Ordering::Acquire));
+        }
+
+        // Broken retained result fails the cursor, expires it, and leaves source reads intact.
+        {
+            let scratch = Scratch::new("count-broken-result");
+            let store = Store::open(
+                scratch.join("store.sqlite3"),
+                StoredPathOrder::Sensitive,
+                DerivationVersion::new(1),
+            )
+            .unwrap();
+            let reader = Arc::new(store.open_reader().reader.unwrap());
+            let snapshot = reader.try_take().unwrap().establish().unwrap();
+            let params = base
+                .clone()
+                .with_by([GroupKey::field("one"), GroupKey::field("two")])
+                .with_limit(1);
+            let owner = snapshot.count_results();
+            let result = owner
+                .reserve(CountTime::new(Instant::now()))
+                .unwrap()
+                .commit(
+                    BuiltResult {
+                        database: TemporaryDatabase::open(64, None).unwrap(),
+                        bytes: 0,
+                        id: "broken".to_string(),
+                    },
+                    binding(&params),
+                    CountOrigin {
+                        snapshot: Reading::new("epoch", 0, None, None),
+                        unsatisfied: Vec::new(),
+                        advisories: Vec::new(),
+                    },
+                    vec![Order::Raw, Order::Raw],
+                    None,
+                    Instant::now() + Duration::from_secs(600),
+                );
+            let cursor = Cursor::retained_count(
+                result.origin.snapshot.clone(),
+                vec![None, None],
+                &result.id,
+                &result.digest,
             );
-        let cursor = Cursor::retained_count(
-            result.origin.snapshot.clone(),
-            vec![None, None],
-            &result.id,
-            &result.digest,
-        );
-        owner
-            .lock()
-            .unwrap()
-            .entries
-            .insert(result.id.clone(), Arc::clone(&result));
-        let params = params.with_after(cursor);
-        assert!(matches!(
-            snapshot.count(&params, &ContentModel::none()),
-            Err(PageRefusal::CountResultFailed { .. })
-        ));
-        assert!(matches!(
-            snapshot.count(&params, &ContentModel::none()),
-            Err(PageRefusal::CountCursorExpired)
-        ));
-        assert!(
-            snapshot
-                .count(&CountParams::new(params.vault), &ContentModel::none())
-                .is_ok()
-        );
-        drop(result);
-        assert_eq!(owner.lock().unwrap().slots, 0);
+            owner
+                .lock()
+                .unwrap()
+                .entries
+                .insert(result.id.clone(), Arc::clone(&result));
+            let params = params.with_after(cursor);
+            assert!(matches!(
+                snapshot.count(&params, &model),
+                Err(PageRefusal::CountResultFailed { .. })
+            ));
+            assert!(matches!(
+                snapshot.count(&params, &model),
+                Err(PageRefusal::CountCursorExpired)
+            ));
+            assert!(snapshot.count(&base, &model).is_ok());
+            drop(result);
+            assert_eq!(owner.lock().unwrap().slots, 0);
+        }
     }
 }

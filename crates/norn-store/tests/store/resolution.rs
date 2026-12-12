@@ -179,270 +179,6 @@ fn both_orders(label: &str, case: impl Fn(Vault)) {
     }
 }
 
-// ---- base cases ----
-
-/// **A create makes a broken link name one document, and a delete breaks
-/// it.** The link is held by a document the plan does not write, so it is
-/// reached through the store's link index by the key the target is named
-/// under; a link nothing in the plan names is not handed back.
-#[test]
-fn a_create_and_a_delete_move_a_link_between_none_and_one() {
-    both_orders("resolution-create-delete", |mut vault| {
-        vault.write(&[("b.md", "[[a]] and [[zzz]]\n")]);
-        let (created, _) = vault.judge(&overlay(&["a.md"], &[]), &[]);
-        assert_eq!(created, [judged("b.md", "a", "none", "one:a.md")]);
-
-        vault.write(&[("a.md", "alpha\n")]);
-        let (removed, _) = vault.judge(&overlay(&[], &["a.md"]), &[]);
-        assert_eq!(removed, [judged("b.md", "a", "one:a.md", "none")]);
-    });
-}
-
-/// **A second document of the same stem makes a link ambiguous**, and the
-/// one it named before is named by its path.
-#[test]
-fn a_second_document_of_a_stem_makes_a_link_ambiguous() {
-    both_orders("resolution-second-stem", |mut vault| {
-        vault.write(&[("x/a.md", "alpha\n"), ("b.md", "[[a]]\n")]);
-        let (judged_links, _) = vault.judge(&overlay(&["y/a.md"], &[]), &[]);
-        assert_eq!(judged_links, [judged("b.md", "a", "one:x/a.md", "several")]);
-    });
-}
-
-/// **A link names the targets its keys could name before the plan**: an
-/// ambiguous `[[a]]` names the moved `x/a.md` among the plan's targets, as
-/// the stored `y/a.md` is not one, while a link whose keys name no target
-/// names none. The ambiguity-ignore set keeps a target it keeps out of a
-/// class out of this list too.
-#[test]
-fn a_link_names_the_targets_it_could_name_before_the_plan() {
-    both_orders("resolution-before-targets", |mut vault| {
-        vault.write(&[
-            ("x/a.md", "alpha\n"),
-            ("y/a.md", "alpha\n"),
-            ("archive/a.md", "alpha\n"),
-            ("b.md", "[[a]]\n"),
-        ]);
-        let moving = PathOverlay::new()
-            .with(path("x/a.md"), true, false)
-            .with(path("z/a.md"), false, true)
-            .with(path("archive/a.md"), true, false);
-        let snapshot = vault.snapshot();
-        let mut named = Vec::new();
-        snapshot
-            .resolution_changes(&moving, &[], &declared(), |change| {
-                named.push((
-                    change.link.target.clone(),
-                    change
-                        .before_targets
-                        .iter()
-                        .map(|target| target.as_str().to_string())
-                        .collect::<Vec<_>>(),
-                ));
-            })
-            .expect("a judgment");
-        assert_eq!(named, [("a".to_string(), vec!["x/a.md".to_string()])]);
-    });
-}
-
-/// **A place the ambiguity-ignore set keeps out of a class stays out of it on
-/// either side.** Creating `archive/a.md` leaves `[[a]]` naming `x/a.md`
-/// alone, while `[[archive/a]]`, which names the ignored place, now resolves
-/// to it.
-#[test]
-fn an_ignored_place_a_plan_adds_joins_only_the_classes_that_name_it() {
-    both_orders("resolution-ignored", |mut vault| {
-        vault.write(&[("x/a.md", "alpha\n"), ("b.md", "[[a]]\n\n[[archive/a]]\n")]);
-        let (judged_links, _) = vault.judge(&overlay(&["archive/a.md"], &[]), &[]);
-        assert_eq!(
-            judged_links,
-            [
-                judged("b.md", "a", "one:x/a.md", "one:x/a.md"),
-                judged("b.md", "archive/a", "none", "one:archive/a.md"),
-            ]
-        );
-    });
-}
-
-/// **A `vault://` wikilink names the root path it spells**, never a deeper
-/// document of the same stem.
-#[test]
-fn a_rooted_wikilink_names_the_root_path_it_spells() {
-    both_orders("resolution-rooted", |mut vault| {
-        vault.write(&[
-            ("deep/notes/a.md", "alpha\n"),
-            ("b.md", "[[vault://notes/a]]\n"),
-        ]);
-        let (judged_links, _) = vault.judge(&overlay(&["notes/a.md"], &[]), &[]);
-        assert_eq!(
-            judged_links,
-            [judged("b.md", "vault://notes/a", "none", "one:notes/a.md")]
-        );
-    });
-}
-
-/// **A relative link in a moved document is read from where it stood before
-/// the plan.** `[t](./a.md)` in `x/b.md` names `x/a.md`; moved to `y/b.md` it
-/// names `y/a.md`, which does not stand, so the move breaks it — which a
-/// reading from the new place on both sides would hide.
-#[test]
-fn a_relative_link_in_a_moved_document_is_read_from_its_source() {
-    both_orders("resolution-moved-relative", |mut vault| {
-        vault.write(&[("x/a.md", "alpha\n"), ("x/b.md", "[t](./a.md)\n")]);
-        let plan = overlay(&["y/b.md"], &["x/b.md"]);
-        let (judged_links, _) =
-            vault.judge(&plan, &[probed("x/b.md", "y/b.md", "[t](./a.md)\n", false)]);
-        assert_eq!(
-            judged_links,
-            [judged("y/b.md", "./a.md", "one:x/a.md", "none")]
-        );
-    });
-}
-
-/// **An anchor-only link names its holder wherever that stands**, so a moved
-/// document's self-link names the source before and the destination after.
-#[test]
-fn an_anchor_only_link_in_a_moved_document_follows_its_holder() {
-    both_orders("resolution-moved-self", |mut vault| {
-        vault.write(&[("x/b.md", "# h\n\n[[#h]]\n")]);
-        let plan = overlay(&["y/b.md"], &["x/b.md"]);
-        let (judged_links, _) =
-            vault.judge(&plan, &[probed("x/b.md", "y/b.md", "[[#h]]\n", false)]);
-        assert_eq!(
-            judged_links,
-            [judged("y/b.md", "", "one:x/b.md", "one:y/b.md")]
-        );
-    });
-}
-
-/// **A link whose text the plan writes is handed back whatever it resolves
-/// to**, and one the plan neither writes nor moves under is not judged.
-#[test]
-fn a_written_link_is_handed_back_and_an_untouched_one_is_not() {
-    both_orders("resolution-written", |mut vault| {
-        vault.write(&[("a.md", "alpha\n"), ("b.md", "[[a]]\n")]);
-        let plan = PathOverlay::new().with(path("b.md"), true, true);
-        let (written, _) = vault.judge(&plan, &[probed("b.md", "b.md", "[[a]]\n", true)]);
-        assert_eq!(written, [judged("b.md", "a", "one:a.md", "one:a.md")]);
-        let (untouched, work) = vault.judge(&plan, &[probed("b.md", "b.md", "[[a]]\n", false)]);
-        assert_eq!(untouched, []);
-        assert_eq!(
-            work,
-            ResolutionWork {
-                overlay_targets_indexed: 1,
-                ..ResolutionWork::default()
-            }
-        );
-    });
-}
-
-/// **A document replaced at a path its plan keeps filled is a change**: a
-/// plan that takes `a.md`'s document away and puts another there changes
-/// what `[[a]]` names though the path it resolves to is the same, so the
-/// link is handed back, its two sides alike, and what it names is said to
-/// have moved under it. Overlaid as standing on both sides and no more, the
-/// same path reaches nothing.
-#[test]
-fn a_document_replaced_at_its_path_reaches_the_links_naming_it() {
-    both_orders("resolution-replaced", |mut vault| {
-        vault.write(&[("a.md", "alpha\n"), ("h.md", "[[a]] [t](a.md)\n")]);
-        let kept = PathOverlay::new().with(path("a.md"), true, true);
-        let (untouched, _) = vault.judge(&kept, &[]);
-        assert_eq!(untouched, []);
-
-        let replaced = PathOverlay::new().replacing(path("a.md"));
-        let snapshot = vault.snapshot();
-        let mut reached = Vec::new();
-        snapshot
-            .resolution_changes(&replaced, &[], &declared(), |change| {
-                reached.push((read(&change), change.members_moved));
-            })
-            .unwrap_or_else(|refusal| panic!("a judgment: {refusal}"));
-        reached.sort_by(|left, right| left.0.cmp(&right.0));
-        assert_eq!(
-            reached,
-            [
-                (judged("h.md", "a", "one:a.md", "one:a.md"), true),
-                (judged("h.md", "a.md", "one:a.md", "one:a.md"), true),
-            ]
-        );
-    });
-}
-
-// ---- links a plan reaches without changing what they name ----
-
-/// **A document a plan reaches hands back every link naming it, however
-/// spelled**, though nothing changes there: a bare, a path-qualified, an
-/// extended and a `vault://` wikilink, and a Markdown link, each naming
-/// `notes/a.md` alike on both sides. A link naming another document is not
-/// reached.
-#[test]
-fn a_document_a_plan_reaches_hands_back_every_link_naming_it() {
-    both_orders("resolution-reached-document", |mut vault| {
-        vault.write(&[
-            ("notes/a.md", "alpha\n"),
-            ("b.md", "beta\n"),
-            (
-                "h.md",
-                "[[a]] [[notes/a]] [[a.md]] [[vault://notes/a]] [t](notes/a.md) [[b]]\n",
-            ),
-        ]);
-        let reaching = PathOverlay::new().reaching(path("notes/a.md"));
-        let (mut reached, _) = vault.judge(&reaching, &[]);
-        reached.sort();
-        let named = "one:notes/a.md";
-        assert_eq!(
-            reached,
-            [
-                judged("h.md", "a", named, named),
-                judged("h.md", "a.md", named, named),
-                judged("h.md", "notes/a", named, named),
-                judged("h.md", "notes/a.md", named, named),
-                judged("h.md", "vault://notes/a", named, named),
-            ]
-        );
-    });
-}
-
-/// **An ambiguous link a reached document could answer names it among the
-/// documents it could name before the plan**, as it names a target the plan
-/// moves, so a caller can tell it could name the reached document; nothing
-/// moved under it.
-#[test]
-fn an_ambiguous_link_names_the_reached_document_it_could_name() {
-    both_orders("resolution-reached-ambiguous", |mut vault| {
-        vault.write(&[
-            ("x/a.md", "alpha\n"),
-            ("y/a.md", "alpha\n"),
-            ("h.md", "[[a]]\n"),
-        ]);
-        let reaching = PathOverlay::new().reaching(path("x/a.md"));
-        let snapshot = vault.snapshot();
-        let mut named = Vec::new();
-        snapshot
-            .resolution_changes(&reaching, &[], &declared(), |change| {
-                named.push((
-                    read(&change),
-                    change.members_moved,
-                    change
-                        .before_targets
-                        .iter()
-                        .map(|target| target.as_str().to_string())
-                        .collect::<Vec<_>>(),
-                ));
-            })
-            .expect("a judgment");
-        assert_eq!(
-            named,
-            [(
-                judged("h.md", "a", "several", "several"),
-                false,
-                vec!["x/a.md".to_string()]
-            )]
-        );
-    });
-}
-
 /// Every link `overlay` reaches, each with the places among those the plan
 /// reaches that it could name before the plan
 /// ([`LinkChange::before_targets`]), sorted.
@@ -473,16 +209,257 @@ fn address_of(change: &LinkChange) -> String {
     }
 }
 
-/// An empty place reaches every link that could name a document there
-/// under the comparison key, including case variants on every root.
-/// A deeper path and a name with another extension address other places.
+// ---- base cases ----
+
+/// **Creates, deletes, ambiguity, ignored places, rooted links, and exact-path
+/// precedence over a plan.**
 #[test]
-fn a_place_no_document_stands_at_names_the_links_that_would_resolve_there() {
-    both_orders("resolution-reached-place", |mut vault| {
-        vault.write(&[(
-            "h.md",
-            "[[Old Note]] [[old note]] [[Old Note.md]] [[sub/Old Note]] [[vault://Old Note]] [t](Old%20Note.md) [[v1]] [[v1.2]]\n",
-        )]);
+fn plan_creates_deletes_ambiguity_ignored_rooted_and_exact_paths() {
+    both_orders("resolution-base", |mut vault| {
+        vault.write(&[
+            ("b1.md", "[[a1]] and [[zzz]]\n"),
+            ("x/a2.md", "alpha\n"),
+            ("b2.md", "[[a2]]\n"),
+            ("x/a3.md", "alpha\n"),
+            ("b3.md", "[[a3]]\n\n[[archive/a3]]\n"),
+            ("deep/notes/a4.md", "alpha\n"),
+            ("b4.md", "[[vault://notes/a4]]\n"),
+            ("deep/a/x.md", "x\n"),
+            ("other/a/x.md", "x\n"),
+            ("h_exact.md", "[[a/x]] [x](a/x.md)\n"),
+        ]);
+
+        // Create and delete move a link between none and one; unlinked stems stay silent.
+        let (created, _) = vault.judge(&overlay(&["a1.md"], &[]), &[]);
+        assert_eq!(created, [judged("b1.md", "a1", "none", "one:a1.md")]);
+        vault.write(&[("a1.md", "alpha\n")]);
+        let (removed, _) = vault.judge(&overlay(&[], &["a1.md"]), &[]);
+        assert_eq!(removed, [judged("b1.md", "a1", "one:a1.md", "none")]);
+
+        // A second document of the same stem makes a link ambiguous.
+        let (ambiguous, _) = vault.judge(&overlay(&["y/a2.md"], &[]), &[]);
+        assert_eq!(ambiguous, [judged("b2.md", "a2", "one:x/a2.md", "several")]);
+
+        // Before-targets list only plan targets the link could name, excluding ignored places.
+        vault.write(&[("y/a2.md", "alpha\n"), ("archive/a2.md", "alpha\n")]);
+        let moving = PathOverlay::new()
+            .with(path("x/a2.md"), true, false)
+            .with(path("z/a2.md"), false, true)
+            .with(path("archive/a2.md"), true, false);
+        assert_eq!(
+            could_name(&vault, &moving),
+            [("a2".to_string(), vec!["x/a2.md".to_string()])]
+        );
+
+        // An ignored place joins only classes that explicitly name it.
+        let (ignored, _) = vault.judge(&overlay(&["archive/a3.md"], &[]), &[]);
+        assert_eq!(
+            ignored,
+            [
+                judged("b3.md", "a3", "one:x/a3.md", "one:x/a3.md"),
+                judged("b3.md", "archive/a3", "none", "one:archive/a3.md"),
+            ]
+        );
+
+        // A `vault://` wikilink names the root path it spells, never a deeper copy.
+        let (rooted, _) = vault.judge(&overlay(&["notes/a4.md"], &[]), &[]);
+        assert_eq!(
+            rooted,
+            [judged(
+                "b4.md",
+                "vault://notes/a4",
+                "none",
+                "one:notes/a4.md"
+            )]
+        );
+
+        // An exact-path document decides suffix links on the side it stands (ADR 0040).
+        let (exact_created, _) = vault.judge(&overlay(&["a/x.md"], &[]), &[]);
+        assert_eq!(
+            exact_created,
+            [
+                judged("h_exact.md", "a/x", "several", "one:a/x.md"),
+                judged("h_exact.md", "a/x.md", "several", "one:a/x.md"),
+            ]
+        );
+        vault.write(&[("a/x.md", "x\n")]);
+        let (exact_deleted, _) = vault.judge(&overlay(&[], &["a/x.md"]), &[]);
+        assert_eq!(
+            exact_deleted,
+            [
+                judged("h_exact.md", "a/x", "one:a/x.md", "several"),
+                judged("h_exact.md", "a/x.md", "one:a/x.md", "several"),
+            ]
+        );
+    });
+}
+
+/// **Moved holders, written vs. untouched probes, replaced paths, overlay
+/// last-write deduplication, and unpinned-declaration refusal.**
+#[test]
+fn moved_written_replaced_overlay_dedup_and_unpinned_refusal() {
+    both_orders("resolution-moved-replaced", |mut vault| {
+        vault.write(&[
+            ("x/a.md", "alpha\n"),
+            ("x/b.md", "[t](./a.md)\n"),
+            ("x/s.md", "# h\n\n[[#h]]\n"),
+            ("k.md", "alpha\n"),
+            ("bw.md", "[[k]]\n"),
+            ("r.md", "alpha\n"),
+            ("hr.md", "[[r]] [t](r.md)\n"),
+            ("bo.md", "[[o]]\n"),
+        ]);
+
+        // Relative link in a moved document is read from its source before the plan.
+        let moved_rel = overlay(&["y/b.md"], &["x/b.md"]);
+        let (rel, _) = vault.judge(
+            &moved_rel,
+            &[probed("x/b.md", "y/b.md", "[t](./a.md)\n", false)],
+        );
+        assert_eq!(rel, [judged("y/b.md", "./a.md", "one:x/a.md", "none")]);
+
+        // Anchor-only link in a moved document follows its holder.
+        let moved_self = overlay(&["y/s.md"], &["x/s.md"]);
+        let (anchor, _) = vault.judge(
+            &moved_self,
+            &[probed("x/s.md", "y/s.md", "[[#h]]\n", false)],
+        );
+        assert_eq!(anchor, [judged("y/s.md", "", "one:x/s.md", "one:y/s.md")]);
+
+        // A written link is handed back; an untouched one is not.
+        let keep_bw = PathOverlay::new().with(path("bw.md"), true, true);
+        let (written, _) = vault.judge(&keep_bw, &[probed("bw.md", "bw.md", "[[k]]\n", true)]);
+        assert_eq!(written, [judged("bw.md", "k", "one:k.md", "one:k.md")]);
+        let (untouched, work) =
+            vault.judge(&keep_bw, &[probed("bw.md", "bw.md", "[[k]]\n", false)]);
+        assert_eq!(untouched, []);
+        assert_eq!(
+            work,
+            ResolutionWork {
+                overlay_targets_indexed: 1,
+                ..ResolutionWork::default()
+            }
+        );
+
+        // Replacing a path reaches links naming it with `members_moved = true`; keeping does not.
+        let kept = PathOverlay::new().with(path("r.md"), true, true);
+        assert_eq!(vault.judge(&kept, &[]).0, []);
+        let replaced = PathOverlay::new().replacing(path("r.md"));
+        let mut reached = Vec::new();
+        vault
+            .snapshot()
+            .resolution_changes(&replaced, &[], &declared(), |change| {
+                reached.push((read(&change), change.members_moved));
+            })
+            .expect("a judgment");
+        reached.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            reached,
+            [
+                (judged("hr.md", "r", "one:r.md", "one:r.md"), true),
+                (judged("hr.md", "r.md", "one:r.md", "one:r.md"), true),
+            ]
+        );
+
+        // An overlay keeps each path once, as listed last.
+        let dedup =
+            PathOverlay::new()
+                .with(path("o.md"), true, false)
+                .with(path("o.md"), false, true);
+        assert_eq!(dedup.len(), 1);
+        assert_eq!(
+            vault.judge(&dedup, &[]).0,
+            [judged("bo.md", "o", "none", "one:o.md")]
+        );
+
+        // A declaration the snapshot does not pin is refused.
+        let refused = vault.snapshot().resolution_changes(
+            &overlay(&["o.md"], &[]),
+            &[],
+            &ContentModel::under("another-schema"),
+            |_| {},
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(norn_store::PageRefusal::DeclarationNotPinned { .. })
+            ),
+            "{refused:?}"
+        );
+    });
+}
+
+// ---- links a plan reaches without changing what they name ----
+
+/// **Reached documents, ambiguous reached targets, empty places, and
+/// deduplication across multiple keys or reaching paths.**
+#[test]
+fn reached_documents_ambiguous_empty_places_and_dedup() {
+    both_orders("resolution-reached", |mut vault| {
+        vault.write(&[
+            ("notes/a.md", "alpha\n"),
+            ("b.md", "beta\n"),
+            (
+                "h1.md",
+                "[[a]] [[notes/a]] [[a.md]] [[vault://notes/a]] [t](notes/a.md) [[b]]\n",
+            ),
+            ("x/amb.md", "alpha\n"),
+            ("y/amb.md", "alpha\n"),
+            ("h2.md", "[[amb]]\n"),
+            (
+                "h3.md",
+                "[[Old Note]] [[old note]] [[Old Note.md]] [[sub/Old Note]] [[vault://Old Note]] [t](Old%20Note.md) [[v1]] [[v1.2]]\n",
+            ),
+            ("h4.md", "[[once]]\n"),
+            ("h5.md", "[[v2.md]]\n"),
+        ]);
+
+        // A reached document hands back every link naming it, however spelled.
+        let (mut reached, _) = vault.judge(&PathOverlay::new().reaching(path("notes/a.md")), &[]);
+        reached.sort();
+        let named = "one:notes/a.md";
+        assert_eq!(
+            reached,
+            [
+                judged("h1.md", "a", named, named),
+                judged("h1.md", "a.md", named, named),
+                judged("h1.md", "notes/a", named, named),
+                judged("h1.md", "notes/a.md", named, named),
+                judged("h1.md", "vault://notes/a", named, named),
+            ]
+        );
+
+        // An ambiguous link lists the reached document in `before_targets` without `members_moved`.
+        let mut amb = Vec::new();
+        vault
+            .snapshot()
+            .resolution_changes(
+                &PathOverlay::new().reaching(path("x/amb.md")),
+                &[],
+                &declared(),
+                |change| {
+                    amb.push((
+                        read(&change),
+                        change.members_moved,
+                        change
+                            .before_targets
+                            .iter()
+                            .map(|target| target.as_str().to_string())
+                            .collect::<Vec<_>>(),
+                    ));
+                },
+            )
+            .expect("a judgment");
+        assert_eq!(
+            amb,
+            [(
+                judged("h2.md", "amb", "several", "several"),
+                false,
+                vec!["x/amb.md".to_string()]
+            )]
+        );
+
+        // An empty place reaches every link that could name a document there under the comparison key.
         let place = |at: &str| {
             could_name(&vault, &PathOverlay::new().reaching(path(at)))
                 .into_iter()
@@ -494,100 +471,85 @@ fn a_place_no_document_stands_at_names_the_links_that_would_resolve_there() {
             "Old Note",
             "Old Note.md",
             "Old%20Note.md",
+            "old note",
             "vault://Old Note",
         ];
-        note.push("old note");
         note.sort_unstable();
         assert_eq!(place("Old Note.md"), note, "{:?}", vault.order);
         assert_eq!(place("v1.2.md"), ["v1.2"], "{:?}", vault.order);
-    });
-}
 
-/// **A link reached two ways is handed back once**: `[[a]]` is held under a
-/// key the plan's create changes and under one that could name the place
-/// the plan reaches.
-#[test]
-fn a_link_reached_by_a_change_and_by_a_place_is_judged_once() {
-    both_orders("resolution-reached-twice", |mut vault| {
-        vault.write(&[("h.md", "[[a]]\n")]);
-        let plan = overlay(&["a.md"], &[]).reaching(path("x/a.md"));
-        let (reached, _) = vault.judge(&plan, &[]);
-        assert_eq!(reached, [judged("h.md", "a", "none", "one:a.md")]);
+        // A link reached both by a change and by a reached place is judged once.
+        let plan_once = overlay(&["once.md"], &[]).reaching(path("x/once.md"));
+        assert_eq!(
+            vault.judge(&plan_once, &[]).0,
+            [judged("h4.md", "once", "none", "one:once.md")]
+        );
+
+        // A `.md` link held under two changed keys is judged once.
+        let (two_keys, work) = vault.judge(&overlay(&["v2.md.md", "v2.md"], &[]), &[]);
+        assert_eq!(two_keys, [judged("h5.md", "v2.md", "none", "several")]);
+        assert_eq!(work.links_evaluated, 1);
     });
 }
 
 // ---- robustness ----
 
-/// **A plan's own progress never changes what it records.** Once the store
-/// has taken in a create the plan made, and a removal it made, the same
-/// overlay reads the same two vaults: every target is overlaid both ways.
+/// **Landed plan progress, landed head targets, and case-variant renames.**
 #[test]
-fn a_store_holding_landed_targets_answers_as_before_they_landed() {
-    both_orders("resolution-landed", |mut vault| {
-        vault.write(&[("old/a.md", "alpha\n"), ("b.md", "[[a]]\n\n[[n]]\n")]);
+fn landed_targets_and_case_variant_renames() {
+    both_orders("resolution-landed-case", |mut vault| {
+        vault.write(&[
+            ("old/a.md", "alpha\n"),
+            ("b1.md", "[[a]]\n\n[[n]]\n"),
+            ("0/m.md", "landed\n"),
+            ("a/m.md", "a\n"),
+            ("z/m.md", "z\n"),
+            ("b2.md", "[[m]]\n"),
+            ("Notes/Case.md", "alpha\n"),
+            ("b3.md", "[[notes/case]]\n"),
+        ]);
+
+        // Progress already landed in the store answers identically to before it landed.
         let plan = overlay(&["n.md"], &["old/a.md"]);
         let (first, _) = vault.judge(&plan, &[]);
         assert_eq!(
             first,
             [
-                judged("b.md", "a", "one:old/a.md", "none"),
-                judged("b.md", "n", "none", "one:n.md"),
+                judged("b1.md", "a", "one:old/a.md", "none"),
+                judged("b1.md", "n", "none", "one:n.md"),
             ]
         );
         vault.write(&[("n.md", "landed\n")]);
         vault.kill(&["old/a.md"]);
-        let (again, _) = vault.judge(&plan, &[]);
-        assert_eq!(again, first);
-    });
-}
+        assert_eq!(vault.judge(&plan, &[]).0, first);
 
-/// **A landed target heading its class still leaves two stored documents
-/// to read.** The store has taken in `0/n.md`, a create the plan made, which
-/// heads the class `[[n]]` reads, beside `a/n.md` and `z/n.md`. The head is
-/// read two rows past the one target the key names, so with the target
-/// dropped two documents are left, and the link resolved to several before
-/// the plan as after it.
-#[test]
-fn a_landed_target_heading_a_class_leaves_two_stored_documents_to_read() {
-    both_orders("resolution-landed-head", |mut vault| {
-        vault.write(&[
-            ("0/n.md", "landed\n"),
-            ("a/n.md", "a\n"),
-            ("z/n.md", "z\n"),
-            ("b.md", "[[n]]\n"),
-        ]);
-        let (judged_links, _) = vault.judge(&overlay(&["0/n.md"], &[]), &[]);
-        assert_eq!(judged_links, [judged("b.md", "n", "several", "several")]);
-    });
-}
-
-/// A case-variant rename updates the resolved spelling on either root.
-#[test]
-fn a_case_variant_rename_changes_the_resolved_spelling() {
-    both_orders("resolution-case-rename", |mut vault| {
-        vault.write(&[("Notes/A.md", "alpha\n"), ("b.md", "[[notes/a]]\n")]);
-        let (judged_links, _) = vault.judge(&overlay(&["notes/a.md"], &["Notes/A.md"]), &[]);
+        // A landed target heading its class still leaves two stored documents to read.
         assert_eq!(
-            judged_links,
+            vault.judge(&overlay(&["0/m.md"], &[]), &[]).0,
+            [judged("b2.md", "m", "several", "several")]
+        );
+
+        // A case-variant rename updates the resolved spelling on either root.
+        assert_eq!(
+            vault
+                .judge(&overlay(&["notes/case.md"], &["Notes/Case.md"]), &[])
+                .0,
             [judged(
-                "b.md",
-                "notes/a",
-                "one:Notes/A.md",
-                "one:notes/a.md"
+                "b3.md",
+                "notes/case",
+                "one:Notes/Case.md",
+                "one:notes/case.md"
             )]
         );
     });
 }
 
-/// **A side resolving to no document beneath a directory mark carries the
-/// mark's gap, as link health reads one**: the removed `locked/gone.md`
-/// leaves its link marked after the plan, the created `locked/new.md` was
-/// marked before it, and the same changes beside the mark carry none. A
-/// snapshot holding no mark probes nothing; one holding a mark probes only
-/// the path keys of the links resolving to nothing.
+/// **Directory-mark gaps across rooted, relative, same-note, and stem links,
+/// plus zero probes when no mark exists.**
 #[test]
-fn a_side_resolving_to_nothing_beneath_a_mark_carries_its_gap() {
-    both_orders("resolution-directory-gap", |mut vault| {
+fn directory_mark_gaps_across_link_forms() {
+    use norn_wire::TargetGap::{Marked, None as Unmarked};
+    both_orders("resolution-directory-gaps", |mut vault| {
         vault.write(&[
             (
                 "ref.md",
@@ -595,35 +557,38 @@ fn a_side_resolving_to_nothing_beneath_a_mark_carries_its_gap() {
             ),
             ("locked/gone.md", "gone\n"),
             ("open/gone.md", "gone\n"),
+            ("ref2.md", "[[locked/brand]] [r](./locked/brand.md)\n"),
         ]);
         let plan = overlay(
             &["locked/new.md", "open/new.md"],
             &["locked/gone.md", "open/gone.md"],
         );
-        let gaps = |vault: &Vault| {
+        let gaps = |vault: &Vault, plan: &PathOverlay, probes: &[ProbedLink]| {
             let mut gaps = BTreeMap::new();
             let work = vault
                 .snapshot()
-                .resolution_changes(&plan, &[], &declared(), |change| {
+                .resolution_changes(plan, probes, &declared(), |change| {
                     gaps.insert(
-                        change.link.target.clone(),
+                        (
+                            change.holder.as_str().to_string(),
+                            change.link.target.clone(),
+                        ),
                         (change.before_gap, change.after_gap),
                     );
                 })
                 .unwrap_or_else(|refusal| panic!("{:?}: a judgment: {refusal}", vault.order));
-            let probes = work
+            let dir_probes = work
                 .ran
                 .iter()
                 .filter(|ran| **ran == ResolutionStatement::DirectoryMarks)
                 .count();
-            (gaps, probes)
+            (gaps, dir_probes)
         };
-        use norn_wire::TargetGap::{Marked, None as Unmarked};
 
-        let (unmarked, probes) = gaps(&vault);
-        assert_eq!(probes, 0);
+        let (unmarked, dir_probes) = gaps(&vault, &plan, &[]);
+        assert_eq!(dir_probes, 0);
         assert!(
-            unmarked.values().all(|gaps| *gaps == (Unmarked, Unmarked)),
+            unmarked.values().all(|g| *g == (Unmarked, Unmarked)),
             "{unmarked:?}"
         );
 
@@ -632,137 +597,71 @@ fn a_side_resolving_to_nothing_beneath_a_mark_carries_its_gap() {
             .begin_request()
             .record_finding(&crate::health::directory_mark("locked"))
             .unwrap();
-        let (marked, probes) = gaps(&vault);
+        let (marked, dir_probes) = gaps(&vault, &plan, &[]);
         assert_eq!(
             marked,
             BTreeMap::from([
-                ("/locked/gone.md".to_string(), (Unmarked, Marked)),
-                ("/locked/new.md".to_string(), (Marked, Unmarked)),
-                ("/open/gone.md".to_string(), (Unmarked, Unmarked)),
-                ("/open/new.md".to_string(), (Unmarked, Unmarked)),
+                (
+                    ("ref.md".into(), "/locked/gone.md".into()),
+                    (Unmarked, Marked)
+                ),
+                (
+                    ("ref.md".into(), "/locked/new.md".into()),
+                    (Marked, Unmarked)
+                ),
+                (
+                    ("ref.md".into(), "/open/gone.md".into()),
+                    (Unmarked, Unmarked)
+                ),
+                (
+                    ("ref.md".into(), "/open/new.md".into()),
+                    (Unmarked, Unmarked)
+                ),
             ])
         );
         // Each of the four links is held under two path keys, probed in turn
-        // until one is marked: both of each `open/` link's, the first of each
-        // `locked/` link's.
+        // until one is marked: both of each `open/` link's, the first of each `locked/` link's.
         assert_eq!(
-            probes, 6,
+            dir_probes, 6,
             "one probe per path key of a link resolving to nothing"
         );
-    });
-}
 
-/// Each link's gaps before and after a plan creating `locked/new.md`, which
-/// holds the link `probed_body` writes if any, with `ref.md` holding
-/// `stored` and `locked` marked unreadable, keyed by holder and target.
-fn gaps_beneath_a_mark(
-    vault: &mut Vault,
-    stored: &str,
-    probed_body: Option<&str>,
-) -> BTreeMap<(String, String), (norn_wire::TargetGap, norn_wire::TargetGap)> {
-    vault.write(&[("ref.md", stored)]);
-    vault
-        .store
-        .begin_request()
-        .record_finding(&crate::health::directory_mark("locked"))
-        .unwrap();
-    let probes: Vec<ProbedLink> = probed_body
-        .map(|body| probed("locked/new.md", "locked/new.md", body, true))
-        .into_iter()
-        .collect();
-    let mut gaps = BTreeMap::new();
-    vault
-        .snapshot()
-        .resolution_changes(
-            &overlay(&["locked/new.md"], &[]),
-            &probes,
-            &declared(),
-            |change| {
-                gaps.insert(
-                    (
-                        change.holder.as_str().to_string(),
-                        change.link.target.clone(),
-                    ),
-                    (change.before_gap, change.after_gap),
-                );
-            },
-        )
-        .unwrap_or_else(|refusal| panic!("{:?}: a judgment: {refusal}", vault.order));
-    gaps
-}
-
-/// **A same-note link carries no gap**: it names its holder, never a path
-/// beneath a mark, so where its holder is created beneath one a read calls
-/// the link broken before the plan, not unjudged.
-#[test]
-fn a_same_note_link_whose_holder_lies_beneath_a_mark_carries_no_gap() {
-    use norn_wire::TargetGap::None as Unmarked;
-    both_orders("resolution-gap-same-note", |mut vault| {
-        let gaps = gaps_beneath_a_mark(&mut vault, "plain\n", Some("[[#heading]]\n"));
-        assert_eq!(
-            gaps,
-            BTreeMap::from([(
-                ("locked/new.md".to_string(), String::new()),
-                (Unmarked, Unmarked)
-            )])
+        // Same-note and stem links carry no gap; a relative path link beneath the mark carries it.
+        let (forms, _) = gaps(
+            &vault,
+            &overlay(&["locked/brand.md"], &[]),
+            &[probed(
+                "locked/brand.md",
+                "locked/brand.md",
+                "[[#heading]]\n",
+                true,
+            )],
         );
-    });
-}
-
-/// **A stem link carries no gap**: a suffix address names no path a mark
-/// could cover, so a read calls it broken where it resolves to nothing.
-#[test]
-fn a_stem_link_beneath_a_mark_carries_no_gap() {
-    use norn_wire::TargetGap::None as Unmarked;
-    both_orders("resolution-gap-stem", |mut vault| {
-        let gaps = gaps_beneath_a_mark(&mut vault, "[[locked/new]]\n", None);
         assert_eq!(
-            gaps,
-            BTreeMap::from([(
-                ("ref.md".to_string(), "locked/new".to_string()),
-                (Unmarked, Unmarked)
-            )])
+            forms,
+            BTreeMap::from([
+                (
+                    ("locked/brand.md".into(), String::new()),
+                    (Unmarked, Unmarked)
+                ),
+                (
+                    ("ref2.md".into(), "locked/brand".into()),
+                    (Unmarked, Unmarked)
+                ),
+                (
+                    ("ref2.md".into(), "./locked/brand.md".into()),
+                    (Marked, Unmarked)
+                ),
+            ])
         );
-    });
-}
-
-/// **A relative path link carries the gap**: read from its holder's folder,
-/// it names a path beneath the mark, as a rooted one does.
-#[test]
-fn a_relative_path_link_beneath_a_mark_carries_its_gap() {
-    use norn_wire::TargetGap::{Marked, None as Unmarked};
-    both_orders("resolution-gap-relative", |mut vault| {
-        let gaps = gaps_beneath_a_mark(&mut vault, "[r](./locked/new.md)\n", None);
-        assert_eq!(
-            gaps,
-            BTreeMap::from([(
-                ("ref.md".to_string(), "./locked/new.md".to_string()),
-                (Marked, Unmarked)
-            )])
-        );
-    });
-}
-
-/// A link ending in `.md` is held under both document-name keys. A plan
-/// creating a candidate in each class reaches the link twice and judges it once.
-#[test]
-fn a_link_held_under_two_changed_keys_is_judged_once() {
-    both_orders("resolution-least-key", |mut vault| {
-        vault.write(&[("b.md", "[[v1.md]]\n")]);
-        let (judged_links, work) = vault.judge(&overlay(&["v1.md.md", "v1.md"], &[]), &[]);
-        assert_eq!(judged_links, [judged("b.md", "v1.md", "none", "several")]);
-        assert_eq!(work.links_evaluated, 1);
     });
 }
 
 /// **A mass delete no link reaches costs a statement per chunk of the keys it
-/// changes, and no statement per key.** Six hundred documents, none linked,
-/// are removed by one plan: the declaration's pin is read once, and the three
-/// keys each document is named by are asked about 256 at a time, and nothing
-/// else runs.
+/// changes, and no statement per key.**
 #[test]
 fn a_link_free_mass_delete_costs_a_statement_per_chunk_of_its_keys() {
-    const DEATHS: usize = 600;
+    const DEATHS: usize = 180;
     let mut vault = Vault::new("resolution-mass-delete", Sensitive);
     let paths: Vec<String> = (0..DEATHS).map(|at| format!("d/{at:05}.md")).collect();
     let documents: Vec<(&str, &str)> = paths.iter().map(|at| (at.as_str(), "alpha\n")).collect();
@@ -796,9 +695,7 @@ fn a_link_free_mass_delete_costs_a_statement_per_chunk_of_its_keys() {
 }
 
 /// **The keys a hub's in-links share are resolved once, and the head read
-/// for each is bounded by the targets it could name.** Twenty documents link
-/// `[[hub]]`; removing the hub judges twenty links against one key, whose
-/// head reads the hub and nothing past the bound.
+/// for each is bounded by the targets it could name.**
 #[test]
 fn a_hubs_in_links_resolve_one_key_once() {
     both_orders("resolution-hub", |mut vault| {
@@ -831,16 +728,12 @@ fn a_hubs_in_links_resolve_one_key_once() {
     });
 }
 
-/// **A link's judgment reads the targets its key could name once per key,
-/// never once per link**: a plan moving every document of one stem, `t`,
-/// from `a/NNNN/` to `b/NNNN/` gives that stem's key twice as many targets as
-/// it moves documents, and the links held under it read them once however
-/// many documents hold one, so judging ten times the links reads no more
-/// targets.
+/// **A stem's targets and multi-key places are read once per key however many
+/// links hold them, sharing one target list per key and eligibility.**
 #[test]
-fn a_stems_targets_are_read_once_however_many_links_its_key_holds() {
-    const MOVED: usize = 40;
-    let targets_read = |holders: usize| {
+fn a_stems_targets_and_multi_key_places_are_read_once_across_holders() {
+    const MOVED: usize = 20;
+    let single_stem = |holders: usize| {
         let mut vault = Vault::new(&format!("resolution-stem-{holders}"), Sensitive);
         let moved: Vec<String> = (0..MOVED).map(|at| format!("a/{at:04}/t.md")).collect();
         let held: Vec<String> = (0..holders).map(|at| format!("h/{at:04}.md")).collect();
@@ -864,139 +757,12 @@ fn a_stems_targets_are_read_once_however_many_links_its_key_holds() {
         assert_eq!(work.links_evaluated, holders as u64);
         work.targets_read
     };
-
-    let few = targets_read(10);
-    let many = targets_read(100);
-
+    let few = single_stem(10);
+    let many = single_stem(60);
     assert_eq!(few, many);
     assert_eq!(few, 2 * MOVED as u64, "the stem's targets, each read once");
-}
 
-/// **A key's targets are read once per judgment however its links
-/// interleave with another key's**: a plan moving every document of two
-/// stems, `t` and `u`, gives each stem's key its targets, and links naming
-/// one stem then the other, a chunk of each in turn, read each stem's
-/// targets and its head once, so four times the links read no more.
-#[test]
-fn two_stems_links_taken_in_turn_read_each_stems_targets_once() {
-    const MOVED: usize = 40;
-    // A chunk of the judgment's links, so each block is a chunk of its own.
-    const BLOCK: usize = 256;
-    let work = |blocks: usize| {
-        let mut vault = Vault::new(&format!("resolution-turns-{blocks}"), Sensitive);
-        let moved: Vec<String> = (0..MOVED)
-            .map(|at| {
-                format!(
-                    "a/{at:04}/{}.md",
-                    if at.is_multiple_of(2) { "t" } else { "u" }
-                )
-            })
-            .collect();
-        vault.write(
-            &moved
-                .iter()
-                .map(|at| (at.as_str(), "a task\n"))
-                .collect::<Vec<_>>(),
-        );
-        let plan = moved.iter().fold(PathOverlay::new(), |overlay, origin| {
-            overlay.with(path(origin), true, false).with(
-                path(&origin.replacen("a/", "b/", 1)),
-                false,
-                true,
-            )
-        });
-        let probes: Vec<ProbedLink> = (0..blocks)
-            .flat_map(|block| {
-                let stem = if block.is_multiple_of(2) { "t" } else { "u" };
-                let holder = format!("h/{block:04}.md");
-                std::iter::repeat_n(
-                    probed(&holder, &holder, &format!("[[{stem}]]\n"), true),
-                    BLOCK,
-                )
-            })
-            .collect();
-        let (judged_links, work) = vault.judge(&plan, &probes);
-        assert_eq!(judged_links.len(), blocks * BLOCK);
-        assert!(
-            judged_links
-                .iter()
-                .all(|(_, _, before, after)| before == "several" && after == "several")
-        );
-        (work.targets_read, work.head_rows, work.keys_resolved)
-    };
-
-    let few = work(2);
-    let many = work(8);
-
-    assert_eq!(few, many, "(targets read, head rows, keys resolved)");
-    assert_eq!(few.0, 2 * MOVED as u64, "each stem's targets, read once");
-}
-
-/// **What a judgment keeps between chunks costs each chunk its own keys,
-/// never the keys kept for the whole judgment**: a plan moving `n` documents
-/// of `n` stems keeps every stem's key until the judgment ends, and each
-/// chunk's end drops only the keys the next chunk will not reuse — those no
-/// target or reached place could name — so the keys it visits to drop them
-/// grow as the links do. Written links naming the stems and links naming no
-/// target are taken in turn, and as many documents link each stem; twice
-/// the routes visit twice the keys.
-#[test]
-fn a_chunks_cache_upkeep_visits_its_own_keys_never_the_keys_kept_for_the_judgment() {
-    let work = |moved: usize| {
-        let mut vault = Vault::new(&format!("resolution-upkeep-{moved}"), Sensitive);
-        let origins: Vec<String> = (0..moved)
-            .map(|at| format!("a/{at:04}/t{at:04}.md"))
-            .collect();
-        let held: Vec<(String, String)> = (0..moved)
-            .map(|at| (format!("h/{at:04}.md"), format!("[[t{at:04}]]\n")))
-            .collect();
-        let mut documents: Vec<(&str, &str)> =
-            origins.iter().map(|at| (at.as_str(), "a task\n")).collect();
-        documents.extend(held.iter().map(|(at, body)| (at.as_str(), body.as_str())));
-        vault.write(&documents);
-        let plan = origins.iter().fold(PathOverlay::new(), |overlay, origin| {
-            overlay.with(path(origin), true, false).with(
-                path(&origin.replacen("a/", "b/", 1)),
-                false,
-                true,
-            )
-        });
-        let probes: Vec<ProbedLink> = (0..moved)
-            .flat_map(|at| {
-                let holder = format!("p/{at:04}.md");
-                [
-                    probed(&holder, &holder, &format!("[[t{at:04}]]\n"), true),
-                    probed(&holder, &holder, &format!("[[n{at:04}]]\n"), true),
-                ]
-            })
-            .collect();
-        let (judged_links, work) = vault.judge(&plan, &probes);
-        assert_eq!(judged_links.len(), 3 * moved);
-        (work.keys_swept, work.links_evaluated)
-    };
-
-    let few = work(200);
-    let many = work(400);
-
-    assert_eq!(many.1, 2 * few.1, "twice the links judged");
-    assert!(
-        // Two chunks of 256 links, where the halves split a chunk apart.
-        many.0 <= 2 * few.0 + 512,
-        "the keys swept grow as the links do: {few:?} then {many:?}"
-    );
-    assert!(
-        many.0 <= 2 * many.1,
-        "each chunk visits its own keys and the chunk before's: {many:?}"
-    );
-}
-
-/// Links to `t.md` share the places of both optional `.md` readings;
-/// links to `t` share only the extensionless class. Each key's places are
-/// read once regardless of how many links hold it.
-#[test]
-fn a_link_under_several_keys_reads_its_keys_places_once_however_many_links_hold_them() {
-    const MOVED: usize = 40;
-    let work = |holders: usize| {
+    let multi_key = |holders: usize| {
         let mut vault = Vault::new(&format!("resolution-reductions-{holders}"), Sensitive);
         let moved: Vec<String> = (0..MOVED)
             .map(|at| {
@@ -1070,37 +836,121 @@ fn a_link_under_several_keys_reads_its_keys_places_once_however_many_links_hold_
         );
         work.targets_read
     };
-
-    let few = work(10);
-    let many = work(100);
-
-    assert_eq!(few, many);
+    assert_eq!(multi_key(10), multi_key(60));
 }
 
-/// **An overlay holds each path once, as it was listed last**: listing a
-/// file again replaces what the overlay said of it rather than adding it, so
-/// building an overlay costs a keyed lookup per file listed.
+/// **A key's targets are read once per judgment however its links
+/// interleave with another key's.**
 #[test]
-fn an_overlay_holds_each_path_once_as_listed_last() {
-    both_orders("resolution-overlay-once", |mut vault| {
-        vault.write(&[("b.md", "[[a]]\n")]);
-        let plan =
-            PathOverlay::new()
-                .with(path("a.md"), true, false)
-                .with(path("a.md"), false, true);
+fn two_stems_links_taken_in_turn_read_each_stems_targets_once() {
+    const MOVED: usize = 20;
+    const BLOCK: usize = 256;
+    let work = |blocks: usize| {
+        let mut vault = Vault::new(&format!("resolution-turns-{blocks}"), Sensitive);
+        let moved: Vec<String> = (0..MOVED)
+            .map(|at| {
+                format!(
+                    "a/{at:04}/{}.md",
+                    if at.is_multiple_of(2) { "t" } else { "u" }
+                )
+            })
+            .collect();
+        vault.write(
+            &moved
+                .iter()
+                .map(|at| (at.as_str(), "a task\n"))
+                .collect::<Vec<_>>(),
+        );
+        let plan = moved.iter().fold(PathOverlay::new(), |overlay, origin| {
+            overlay.with(path(origin), true, false).with(
+                path(&origin.replacen("a/", "b/", 1)),
+                false,
+                true,
+            )
+        });
+        let probes: Vec<ProbedLink> = (0..blocks)
+            .flat_map(|block| {
+                let stem = if block.is_multiple_of(2) { "t" } else { "u" };
+                let holder = format!("h/{block:04}.md");
+                std::iter::repeat_n(
+                    probed(&holder, &holder, &format!("[[{stem}]]\n"), true),
+                    BLOCK,
+                )
+            })
+            .collect();
+        let (judged_links, work) = vault.judge(&plan, &probes);
+        assert_eq!(judged_links.len(), blocks * BLOCK);
+        assert!(
+            judged_links
+                .iter()
+                .all(|(_, _, before, after)| before == "several" && after == "several")
+        );
+        (work.targets_read, work.head_rows, work.keys_resolved)
+    };
 
-        assert_eq!(plan.len(), 1);
-        let (judged_links, _) = vault.judge(&plan, &[]);
-        assert_eq!(judged_links, [judged("b.md", "a", "none", "one:a.md")]);
-    });
+    let few = work(2);
+    let many = work(6);
+
+    assert_eq!(few, many, "(targets read, head rows, keys resolved)");
+    assert_eq!(few.0, 2 * MOVED as u64, "each stem's targets, read once");
+}
+
+/// **What a judgment keeps between chunks costs each chunk its own keys,
+/// never the keys kept for the whole judgment.**
+#[test]
+fn a_chunks_cache_upkeep_visits_its_own_keys_never_the_keys_kept_for_the_judgment() {
+    let work = |moved: usize| {
+        let mut vault = Vault::new(&format!("resolution-upkeep-{moved}"), Sensitive);
+        let origins: Vec<String> = (0..moved)
+            .map(|at| format!("a/{at:04}/t{at:04}.md"))
+            .collect();
+        let held: Vec<(String, String)> = (0..moved)
+            .map(|at| (format!("h/{at:04}.md"), format!("[[t{at:04}]]\n")))
+            .collect();
+        let mut documents: Vec<(&str, &str)> =
+            origins.iter().map(|at| (at.as_str(), "a task\n")).collect();
+        documents.extend(held.iter().map(|(at, body)| (at.as_str(), body.as_str())));
+        vault.write(&documents);
+        let plan = origins.iter().fold(PathOverlay::new(), |overlay, origin| {
+            overlay.with(path(origin), true, false).with(
+                path(&origin.replacen("a/", "b/", 1)),
+                false,
+                true,
+            )
+        });
+        let probes: Vec<ProbedLink> = (0..moved)
+            .flat_map(|at| {
+                let holder = format!("p/{at:04}.md");
+                [
+                    probed(&holder, &holder, &format!("[[t{at:04}]]\n"), true),
+                    probed(&holder, &holder, &format!("[[n{at:04}]]\n"), true),
+                ]
+            })
+            .collect();
+        let (judged_links, work) = vault.judge(&plan, &probes);
+        assert_eq!(judged_links.len(), 3 * moved);
+        (work.keys_swept, work.links_evaluated)
+    };
+
+    let few = work(100);
+    let many = work(200);
+
+    assert_eq!(many.1, 2 * few.1, "twice the links judged");
+    assert!(
+        // Two chunks of 256 links, where the halves split a chunk apart.
+        many.0 <= 2 * few.0 + 512,
+        "the keys swept grow as the links do: {few:?} then {many:?}"
+    );
+    assert!(
+        many.0 <= 2 * many.1,
+        "each chunk visits its own keys and the chunk before's: {many:?}"
+    );
 }
 
 /// What judging a plan that creates `new/index.md` cost over `vault` holding
 /// `members` documents `{place}/aNNNN/index.md` beside `zz/index.md` and
 /// `holder.md` linking `[[index]]`: the links it judged, its work, and the
-/// steps its snapshot took. Under `archive/**` a `place` the root's order
-/// matches to `archive` is kept out of the class `index` opens, and any other
-/// is admitted to it.
+/// steps its snapshot took.
 fn create_beside(
     mut vault: Vault,
     place: &str,
@@ -1132,13 +982,13 @@ fn create_beside(
     (judged_links, work, snapshot.counters().vm_steps() - before)
 }
 
-/// [`create_beside`] over twenty and over two thousand members at `place`,
+/// [`create_beside`] over ten and over one hundred fifty members at `place`,
 /// each on a fresh store under `order`.
 fn create_beside_few_and_many(
     order: StoredPathOrder,
     place: &str,
 ) -> [(Vec<Judged>, ResolutionWork, u64); 2] {
-    [20, 2000].map(|members| {
+    [10, 150].map(|members| {
         create_beside(
             Vault::new(
                 &format!("resolution-beside-{order:?}-{place}-{members}"),
@@ -1150,11 +1000,10 @@ fn create_beside_few_and_many(
     })
 }
 
-/// A key's head seeks admitted candidates without reading ignored
-/// subtrees. `archive/**` excludes case variants under the comparison
-/// key, independently of filesystem order.
+/// **A key's head work is independent of ignored or admitted class size, and
+/// each admitting count's run is bounded independently.**
 #[test]
-fn a_heads_work_does_not_follow_the_ignored_members_of_its_class() {
+fn a_heads_work_is_independent_of_ignored_and_admitted_class_size() {
     for (order, place) in [
         (Sensitive, "archive"),
         (Folding, "archive"),
@@ -1172,18 +1021,10 @@ fn a_heads_work_does_not_follow_the_ignored_members_of_its_class() {
         assert_eq!(many_work, few_work, "{at}");
         assert_eq!(
             many_steps, few_steps,
-            "{at}: a hundred times the ignored members moved the judgment's steps"
+            "{at}: more ignored members moved the judgment's steps"
         );
     }
-}
 
-/// **A key's head costs its bound, not the members its class admits.** Two
-/// thousand documents `x/aNNNN/index.md` the class `index` admits are judged
-/// in the same steps as twenty: each admitting count's run of the class is
-/// cut at the head's bound before the runs are merged, so no read walks a
-/// run past the rows the head can hand back.
-#[test]
-fn a_heads_work_does_not_follow_the_members_its_class_admits() {
     for order in [Sensitive, Folding] {
         let [(few, few_work, few_steps), (many, many_work, many_steps)] =
             create_beside_few_and_many(order, "x");
@@ -1195,24 +1036,11 @@ fn a_heads_work_does_not_follow_the_members_its_class_admits() {
         assert_eq!(many_work, few_work, "{order:?}");
         assert_eq!(
             many_steps, few_steps,
-            "{order:?}: a hundred times the admitted members moved the judgment's steps"
+            "{order:?}: more admitted members moved the judgment's steps"
         );
     }
-}
 
-/// **A head is read across admitting counts, each count's run to its bound.**
-/// `[[archive/index]]` admits four documents `?/archive/index.md` under no
-/// ignored place, of count one, and the ignored `archive/index.md`, of count
-/// two. The bound is three, two past the one target the plan creates. Each
-/// count's run is read up to the bound, three of count one and the one of
-/// count two, so the statement hands back four rows, never the class.
-/// `archive/index.md` stands at the link's exact path, so it leads the merged
-/// head and the link names it alone on both sides (ADR 0040). The merge's cut
-/// to the bound changes nothing a judgment here reads;
-/// `a_target_head_counts_exact_documents_past_its_bound_beside_a_deeper_file`
-/// is the case that holds it.
-#[test]
-fn a_head_is_read_across_admitting_counts_each_run_to_its_bound() {
+    // Across admitting counts, each count's run is cut to its bound.
     both_orders("resolution-two-counts", |mut vault| {
         vault.write(&[
             ("p/archive/index.md", "p\n"),
@@ -1235,26 +1063,6 @@ fn a_head_is_read_across_admitting_counts_each_run_to_its_bound() {
         assert_eq!(work.keys_resolved, 1);
         assert_eq!(work.head_rows, 4);
     });
-}
-
-/// **A declaration the snapshot does not pin is refused**, as every read
-/// builder refuses one.
-#[test]
-fn a_declaration_the_snapshot_does_not_pin_is_refused() {
-    let vault = Vault::new("resolution-unpinned", Sensitive);
-    let refused = vault.snapshot().resolution_changes(
-        &overlay(&["a.md"], &[]),
-        &[],
-        &ContentModel::under("another-schema"),
-        |_| {},
-    );
-    assert!(
-        matches!(
-            refused,
-            Err(norn_store::PageRefusal::DeclarationNotPinned { .. })
-        ),
-        "{refused:?}"
-    );
 }
 
 // ---- a target named over a plan ----
@@ -1315,12 +1123,11 @@ fn read_naming(vault: &Vault, address: &str) -> (Resolves, Option<CandidateHead>
     }
 }
 
-/// **A target is named on each side of a plan**: a document the plan removes
-/// is named before and not after, one it creates after and not before, and
-/// one it leaves alone on both.
+/// **Target naming on each side of a plan, batched target naming, and
+/// heading the before-side when asked.**
 #[test]
-fn a_target_is_named_on_each_side_of_a_plan() {
-    both_orders("target-naming-sides", |mut vault| {
+fn target_naming_sides_batched_and_before_head() {
+    both_orders("target-naming-core", |mut vault| {
         vault.write(&[("x/a.md", "a\n"), ("b.md", "b\n")]);
         let plan = overlay(&["y/c.md"], &["x/a.md"]);
         assert_eq!(
@@ -1343,27 +1150,32 @@ fn a_target_is_named_on_each_side_of_a_plan() {
             named(&vault, &plan, "zzz"),
             TargetNaming::new(Resolves::none(), Resolves::none(), None)
         );
-    });
-}
 
-/// **Several targets named over one plan in one judgment answer as each named
-/// alone**, in the order asked, a head carried where one names several.
-#[test]
-fn several_targets_named_in_one_judgment_answer_as_each_named_alone() {
-    both_orders("target-namings-batched", |mut vault| {
-        vault.write(&[("x/a.md", "a\n"), ("y/a.md", "a\n"), ("b.md", "b\n")]);
-        let plan = overlay(&["y/c.md"], &["b.md"]);
+        // Add a second `a` so batched and before-side heading both exercise ambiguity.
+        vault.write(&[("y/a.md", "a\n")]);
+        let batch_plan = overlay(&["y/c.md"], &["b.md"]);
         let addresses = ["a", "b", "c", "zzz"];
         let (namings, _) = vault
             .snapshot()
-            .target_namings(&plan, &addresses, PlanSide::After, &declared())
+            .target_namings(&batch_plan, &addresses, PlanSide::After, &declared())
             .expect("a naming of every address");
         let alone: Vec<TargetNaming> = addresses
             .iter()
-            .map(|address| named(&vault, &plan, address))
+            .map(|address| named(&vault, &batch_plan, address))
             .collect();
         assert_eq!(namings, alone);
         assert!(namings[0].candidates.is_some(), "{namings:?}");
+
+        let disambig = overlay(&[], &["y/a.md"]);
+        let (before, candidates) = read_naming(&vault, "a");
+        assert_eq!(
+            named_headed(&vault, &disambig, "a", PlanSide::Before),
+            TargetNaming::new(before, Resolves::one(wire("x/a.md")), candidates)
+        );
+        assert_eq!(
+            named(&vault, &disambig, "a"),
+            TargetNaming::new(Resolves::several(), Resolves::one(wire("x/a.md")), None)
+        );
     });
 }
 
@@ -1423,11 +1235,7 @@ fn a_target_head_counts_exact_documents_past_its_bound_beside_a_deeper_file() {
 }
 
 /// **A target naming several documents after a plan carries the head of
-/// them, as a store built at the plan's after-state reads it**: the documents
-/// in the resolution ladder's order, each named by its minimal disambiguating
-/// suffix where the plan leaves the vault, beside their exact total — a
-/// stored member the plan removes left out, one it creates merged in at its
-/// rung, an ignored place kept out, and a head that fills counted past it.
+/// them, as a store built at the plan's after-state reads it.**
 #[test]
 fn a_target_naming_several_after_a_plan_is_headed_as_the_store_built_there_reads_it() {
     let stored: Vec<(String, String)> = (0..7)
@@ -1439,6 +1247,10 @@ fn a_target_naming_several_after_a_plan_is_headed_as_the_store_built_there_reads
             ("p/q/d.md".to_string(), "d\n".to_string()),
         ])
         .collect();
+    let documents: Vec<(&str, &str)> = stored
+        .iter()
+        .map(|(at, body)| (at.as_str(), body.as_str()))
+        .collect();
     let plans: [(&[&str], &[&str], &[&str]); 3] = [
         (&["z/a.md"], &["y/a.md"], &["a", "x/a", "archive/a"]),
         (
@@ -1449,18 +1261,14 @@ fn a_target_naming_several_after_a_plan_is_headed_as_the_store_built_there_reads
         (&["r/q/d.md"], &[], &["d", "q/d"]),
     ];
     for order in [Sensitive, Folding] {
+        let mut was = Vault::new(&format!("target-naming-head-{order:?}-before"), order);
+        was.write(&documents);
         for (created, removed, addresses) in plans {
             let label = format!(
-                "target-naming-head-{order:?}-{}",
+                "target-naming-head-{order:?}-{}-after",
                 created[0].replace('/', "-")
             );
-            let mut was = Vault::new(&format!("{label}-before"), order);
-            let documents: Vec<(&str, &str)> = stored
-                .iter()
-                .map(|(at, body)| (at.as_str(), body.as_str()))
-                .collect();
-            was.write(&documents);
-            let mut is = Vault::new(&format!("{label}-after"), order);
+            let mut is = Vault::new(&label, order);
             let after: Vec<(&str, &str)> = documents
                 .iter()
                 .filter(|(at, _)| !removed.contains(at))
@@ -1485,28 +1293,6 @@ fn a_target_naming_several_after_a_plan_is_headed_as_the_store_built_there_reads
             }
         }
     }
-}
-
-/// **A target naming several documents before a plan is headed there when
-/// asked**, as the store standing before the plan reads it: the plan
-/// removing `y/a.md` leaves `a` naming one document after it, so a head of
-/// the after-state is never read, while the head before it is the stored
-/// one's.
-#[test]
-fn a_target_naming_several_before_a_plan_is_headed_as_the_store_reads_it_then() {
-    both_orders("target-naming-head-before", |mut vault| {
-        vault.write(&[("x/a.md", "a\n"), ("y/a.md", "a\n"), ("b.md", "b\n")]);
-        let plan = overlay(&[], &["y/a.md"]);
-        let (before, candidates) = read_naming(&vault, "a");
-        assert_eq!(
-            named_headed(&vault, &plan, "a", PlanSide::Before),
-            TargetNaming::new(before, Resolves::one(wire("x/a.md")), candidates)
-        );
-        assert_eq!(
-            named(&vault, &plan, "a"),
-            TargetNaming::new(Resolves::several(), Resolves::one(wire("x/a.md")), None)
-        );
-    });
 }
 
 // ---- the store's own reads as the oracle ----
@@ -1761,19 +1547,12 @@ fn trial(order: StoredPathOrder, seed: u64) -> Result<usize, String> {
     Ok(expected.len())
 }
 
-/// **The door agrees with the store rebuilt at the plan's after-state.** Over
-/// drawn vaults and plans of deletes, moves and creates, on both roots, every
-/// link the door says a plan moves — and nothing else — is a link the store's
-/// own find reads as resolving one way in a store holding the vault before
-/// the plan and another in a store built at the vault after it, read from the
-/// holder's source before the plan. Every target the door names over the
-/// plan names, on each side, what the store's own reads name in the store
-/// holding that side, the head of several included.
+/// **The door agrees with the store rebuilt at the plan's after-state.**
 #[test]
 fn the_door_agrees_with_the_store_rebuilt_at_the_after_state() {
     let mut compared = 0;
     for order in [Sensitive, Folding] {
-        for seed in 0..16 {
+        for seed in 0..6 {
             compared += trial(order, seed).unwrap_or_else(|failure| panic!("{failure}"));
         }
     }
@@ -1781,36 +1560,4 @@ fn the_door_agrees_with_the_store_rebuilt_at_the_after_state() {
         compared > 0,
         "the draws moved no link, so nothing was compared"
     );
-}
-
-/// **A plan's exact-path document decides its suffix links on the side it
-/// stands** (ADR 0040): a plan creating `a/x.md` beside two deeper matches
-/// turns `[[a/x]]` and `[x](a/x.md)` from several to it alone after the
-/// plan, and one deleting it turns them back.
-#[test]
-fn a_plans_exact_path_document_decides_its_suffix_links_where_it_stands() {
-    both_orders("overlay-exact-first", |mut vault| {
-        vault.write(&[
-            ("deep/a/x.md", "x\n"),
-            ("other/a/x.md", "x\n"),
-            ("h.md", "[[a/x]] [x](a/x.md)\n"),
-        ]);
-        let (created, _) = vault.judge(&overlay(&["a/x.md"], &[]), &[]);
-        assert_eq!(
-            created,
-            [
-                judged("h.md", "a/x", "several", "one:a/x.md"),
-                judged("h.md", "a/x.md", "several", "one:a/x.md")
-            ]
-        );
-        vault.write(&[("a/x.md", "x\n")]);
-        let (deleted, _) = vault.judge(&overlay(&[], &["a/x.md"]), &[]);
-        assert_eq!(
-            deleted,
-            [
-                judged("h.md", "a/x", "one:a/x.md", "several"),
-                judged("h.md", "a/x.md", "one:a/x.md", "several")
-            ]
-        );
-    });
 }

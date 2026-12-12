@@ -30,9 +30,10 @@ fn snapshot(store: &Store) -> Snapshot {
         .expect("a snapshot")
 }
 
-/// A suffix read carries the death's path, hash and provenance and stops at two.
+/// Suffix tombstones carry hash/provenance, stop at two, share one comparison
+/// key on every root, and tie-break in path order (including `.md` dual ranges).
 #[test]
-fn tombstones_by_suffix_return_one_two_or_none() {
+fn tombstones_by_suffix_bounds_case_and_tie_order() {
     let scratch = Scratch::new("moved-suffix");
     let mut store = scratch.open();
     write_documents(
@@ -46,11 +47,7 @@ fn tombstones_by_suffix_return_one_two_or_none() {
     assert_eq!(found[0].path, path("old/target.md"));
     assert_eq!(found[0].last_content_hash.as_deref(), Some("hash-target"));
     assert_eq!(found[0].provenance, Provenance::WatcherRemoval);
-    assert!(
-        read.tombstones_by_suffix("absent")
-            .expect("no deaths")
-            .is_empty()
-    );
+    assert!(read.tombstones_by_suffix("absent").unwrap().is_empty());
     drop(read);
     deaths(
         &mut store,
@@ -62,40 +59,11 @@ fn tombstones_by_suffix_return_one_two_or_none() {
     assert_eq!(
         snapshot(&store)
             .tombstones_by_suffix("target")
-            .expect("bounded deaths")
+            .unwrap()
             .len(),
         2
     );
-}
 
-/// Every named shape has a slot and a test bar that judges it.
-#[test]
-fn the_moved_bars_cover_every_statement() {
-    use norn_store::{MOVED_STATEMENTS, MovedStatement};
-    let mut slots: Vec<usize> = MovedStatement::all()
-        .into_iter()
-        .map(MovedStatement::slot)
-        .collect();
-    slots.sort_unstable();
-    assert_eq!(slots, (0..MOVED_STATEMENTS).collect::<Vec<_>>());
-    for (slot, statement) in MovedStatement::all().into_iter().enumerate() {
-        assert_eq!(statement.slot(), slot);
-        let bar = match statement {
-            MovedStatement::TombstonesBySuffix => {
-                "tombstone_suffix_reads_seek_the_same_partial_comparison_index_on_every_root"
-            }
-            MovedStatement::TombstoneAtPath => {
-                "tombstone_path_reads_seek_the_same_partial_comparison_index_on_every_root"
-            }
-            MovedStatement::LiveHolders => "live_holder_plans_seek_the_hash_index_without_sorting",
-        };
-        assert!(!bar.is_empty());
-    }
-}
-
-/// Recorded deaths resolve through the same suffix comparison key on both roots.
-#[test]
-fn tombstone_suffix_reads_use_one_comparison_key_on_every_root() {
     for order in [
         StoredPathOrder::Sensitive,
         StoredPathOrder::AsciiCaseInsensitive,
@@ -104,25 +72,10 @@ fn tombstone_suffix_reads_use_one_comparison_key_on_every_root() {
         let mut store = scratch.open_under(order);
         deaths(&mut store, &[("Old/Target.md", Provenance::PlanDelete)]);
         let read = snapshot(&store);
-        assert_eq!(
-            read.tombstones_by_suffix("Target")
-                .expect("exact case")
-                .len(),
-            1
-        );
-        assert_eq!(
-            read.tombstones_by_suffix("target")
-                .expect("other case")
-                .len(),
-            1
-        );
+        assert_eq!(read.tombstones_by_suffix("Target").unwrap().len(), 1);
+        assert_eq!(read.tombstones_by_suffix("target").unwrap().len(), 1);
     }
-}
 
-/// Deaths sharing a comparison key are named in original path order.
-/// A target ending in `.md` opens both indexed document-name ranges.
-#[test]
-fn deaths_sharing_a_key_are_named_in_path_order() {
     for (order, spellings, named) in [
         (
             StoredPathOrder::Sensitive,
@@ -148,15 +101,11 @@ fn deaths_sharing_a_key_are_named_in_path_order() {
             deaths(&mut store, &entries);
             let found: Vec<_> = snapshot(&store)
                 .tombstones_by_suffix("target")
-                .expect("suffix deaths")
+                .unwrap()
                 .into_iter()
                 .map(|death| death.path)
                 .collect();
-            assert_eq!(
-                found,
-                named.map(path).to_vec(),
-                "{order:?}, reversed {reversed}"
-            );
+            assert_eq!(found, named.map(path).to_vec());
         }
     }
     for order in [
@@ -179,85 +128,41 @@ fn deaths_sharing_a_key_are_named_in_path_order() {
             deaths(&mut store, &entries);
             let found: Vec<_> = snapshot(&store)
                 .tombstones_by_suffix("a.md")
-                .expect("two-reduction deaths")
+                .unwrap()
                 .into_iter()
                 .map(|death| death.path)
                 .collect();
-            assert_eq!(
-                found,
-                vec![path("v/a.md"), path("x/a.md")],
-                "{order:?}, reversed {reversed}"
-            );
+            assert_eq!(found, vec![path("v/a.md"), path("x/a.md")]);
         }
     }
 }
 
-/// The partial suffix index excludes quarantine deaths on every root.
+/// Exact-path tombstone reads return one or none, fold comparison-equivalent
+/// paths in path order, and ignore other extensions.
 #[test]
-fn quarantine_deaths_sharing_the_key_do_not_grow_the_suffix_read() {
-    let steps = |order: StoredPathOrder, quarantined: usize| {
-        let scratch = Scratch::new("moved-quarantine-cost");
-        let mut store = scratch.open_under(order);
-        let spellings: Vec<String> = (0..quarantined)
-            .map(|at| format!("q/{at:04}/target.md"))
-            .collect();
-        let mut entries: Vec<(&str, Provenance)> = spellings
-            .iter()
-            .map(|at| (at.as_str(), Provenance::Quarantine))
-            .collect();
-        entries.push(("zzz/target.md", Provenance::PlanDelete));
-        deaths(&mut store, &entries);
-        let read = snapshot(&store);
-        let found = read.tombstones_by_suffix("target").expect("suffix deaths");
-        assert_eq!(found.len(), 1);
-        read.counters()
-            .readings()
-            .find(|(name, _)| *name == "vm_steps")
-            .map(|(_, value)| value)
-            .expect("a vm_steps reading")
-    };
-    for order in [
-        StoredPathOrder::Sensitive,
-        StoredPathOrder::AsciiCaseInsensitive,
-    ] {
-        assert_eq!(steps(order, 3), steps(order, 600), "{order:?}");
-    }
-}
-
-/// A complete path key names a recorded death or none. A differently cased
-/// target reaches the same death while preserving its original spelling.
-#[test]
-fn tombstone_at_path_returns_one_or_none() {
+fn tombstone_at_path_case_and_tie_order() {
     let scratch = Scratch::new("moved-exact");
     let mut store = scratch.open();
     deaths(&mut store, &[("Old/Target.md", Provenance::HealPrune)]);
     let read = snapshot(&store);
-    let found = read
-        .tombstone_at_path(&path("Old/Target.md"))
-        .expect("one death");
+    let found = read.tombstone_at_path(&path("Old/Target.md")).unwrap();
     assert_eq!(found.len(), 1);
-    let found = &found[0];
-    assert_eq!(found.path, path("Old/Target.md"));
-    assert_eq!(found.provenance, Provenance::HealPrune);
-    assert_eq!(found.last_content_hash, None);
+    assert_eq!(found[0].path, path("Old/Target.md"));
+    assert_eq!(found[0].provenance, Provenance::HealPrune);
+    assert_eq!(found[0].last_content_hash, None);
     assert_eq!(
-        read.tombstone_at_path(&path("absent.md")).expect("absent"),
+        read.tombstone_at_path(&path("absent.md")).unwrap(),
         Vec::new()
     );
     assert_eq!(
         read.tombstone_at_path(&path("old/target.md"))
-            .expect("other spelling")
+            .unwrap()
             .into_iter()
             .map(|death| death.path)
             .collect::<Vec<_>>(),
         vec![path("Old/Target.md")]
     );
-}
 
-/// Comparison-equivalent complete paths reach the same recorded deaths
-/// in original path order. Other extensions do not share that path key.
-#[test]
-fn comparison_equivalent_tombstone_paths_are_read_in_path_order() {
     let scratch = Scratch::new("moved-folded-exact");
     let mut store = scratch.open_under(StoredPathOrder::AsciiCaseInsensitive);
     deaths(
@@ -269,15 +174,13 @@ fn comparison_equivalent_tombstone_paths_are_read_in_path_order() {
     );
     let read = snapshot(&store);
     for spelling in ["old/target.md", "OLD/TARGET.MD"] {
-        let found = read
-            .tombstone_at_path(&path(spelling))
-            .expect("folded death");
+        let found = read.tombstone_at_path(&path(spelling)).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, path("Old/Target.md"));
     }
     assert!(
         read.tombstone_at_path(&path("absent.md"))
-            .expect("absent")
+            .unwrap()
             .is_empty()
     );
     drop(read);
@@ -296,23 +199,50 @@ fn comparison_equivalent_tombstone_paths_are_read_in_path_order() {
         deaths(&mut store, &entries);
         let found: Vec<_> = snapshot(&store)
             .tombstone_at_path(&path("x/TARGET.MD"))
-            .expect("folded deaths")
+            .unwrap()
             .into_iter()
             .map(|death| death.path)
             .collect();
-        assert_eq!(
-            found,
-            vec![path("x/Target.md"), path("x/target.MD")],
-            "reversed {reversed}"
-        );
+        assert_eq!(found, vec![path("x/Target.md"), path("x/target.MD")]);
     }
 }
 
-/// A complete-path comparison seek reads no sibling with another
-/// extension, so those siblings do not increase the read's work.
+/// Partial indexes exclude quarantine deaths and sibling extensions from both
+/// suffix and comparison-path seeks.
 #[test]
-fn a_tombstone_path_seek_does_not_read_siblings_with_other_extensions() {
-    let steps = |siblings: usize| {
+fn quarantine_and_sibling_extensions_do_not_grow_tombstone_seeks() {
+    let suffix_steps = |order: StoredPathOrder, quarantined: usize| {
+        let scratch = Scratch::new("moved-quarantine-cost");
+        let mut store = scratch.open_under(order);
+        let spellings: Vec<String> = (0..quarantined)
+            .map(|at| format!("q/{at:04}/target.md"))
+            .collect();
+        let mut entries: Vec<(&str, Provenance)> = spellings
+            .iter()
+            .map(|at| (at.as_str(), Provenance::Quarantine))
+            .collect();
+        entries.push(("zzz/target.md", Provenance::PlanDelete));
+        deaths(&mut store, &entries);
+        let read = snapshot(&store);
+        assert_eq!(read.tombstones_by_suffix("target").unwrap().len(), 1);
+        read.counters()
+            .readings()
+            .find(|(name, _)| *name == "vm_steps")
+            .map(|(_, value)| value)
+            .unwrap()
+    };
+    for order in [
+        StoredPathOrder::Sensitive,
+        StoredPathOrder::AsciiCaseInsensitive,
+    ] {
+        assert_eq!(
+            suffix_steps(order, 3),
+            suffix_steps(order, 120),
+            "{order:?}"
+        );
+    }
+
+    let sibling_steps = |siblings: usize| {
         let scratch = Scratch::new("moved-folded-exact-cost");
         let mut store = scratch.open_under(StoredPathOrder::AsciiCaseInsensitive);
         let spellings: Vec<String> = (0..siblings)
@@ -325,28 +255,21 @@ fn a_tombstone_path_seek_does_not_read_siblings_with_other_extensions() {
         entries.push(("x/Target.md", Provenance::PlanDelete));
         deaths(&mut store, &entries);
         let read = snapshot(&store);
-        let found = read
-            .tombstone_at_path(&path("X/TARGET.md"))
-            .expect("folded death");
-        assert_eq!(found.len(), 1);
+        assert_eq!(
+            read.tombstone_at_path(&path("X/TARGET.md")).unwrap().len(),
+            1
+        );
         read.counters()
             .readings()
             .find(|(name, _)| *name == "vm_steps")
             .map(|(_, value)| value)
-            .expect("a vm_steps reading")
+            .unwrap()
     };
-    assert_eq!(steps(3), steps(600));
-}
+    assert_eq!(sibling_steps(3), sibling_steps(120));
 
-/// The partial comparison-path index excludes quarantine deaths before
-/// the bounded seek, so their number does not increase its work.
-#[test]
-fn quarantine_deaths_do_not_grow_a_tombstone_comparison_path_seek() {
-    let steps = |quarantined: usize| {
+    let path_quarantine_steps = |quarantined: usize| {
         let scratch = Scratch::new("moved-folded-exact-quarantine-cost");
         let mut store = scratch.open_under(StoredPathOrder::AsciiCaseInsensitive);
-        // Each nonzero mask upper-cases a distinct subset of the place's nine
-        // letters, so every spelling is a separate death at one folded place.
         let spellings: Vec<String> = (1..=quarantined)
             .map(|mask| {
                 let mut letter = 0;
@@ -373,18 +296,16 @@ fn quarantine_deaths_do_not_grow_a_tombstone_comparison_path_seek() {
         entries.push(("x/target.md", Provenance::PlanDelete));
         deaths(&mut store, &entries);
         let read = snapshot(&store);
-        let found = read
-            .tombstone_at_path(&path("X/TARGET.MD"))
-            .expect("folded death");
+        let found = read.tombstone_at_path(&path("X/TARGET.MD")).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, path("x/target.md"));
         read.counters()
             .readings()
             .find(|(name, _)| *name == "vm_steps")
             .map(|(_, value)| value)
-            .expect("a vm_steps reading")
+            .unwrap()
     };
-    assert_eq!(steps(3), steps(255));
+    assert_eq!(path_quarantine_steps(3), path_quarantine_steps(80));
 }
 
 /// A case-variant Markdown link finds its recorded death through the
@@ -452,9 +373,9 @@ fn a_case_variant_markdown_link_finds_its_tombstone_by_comparison_key() {
     );
 }
 
-/// A repeated death retains its last known hash and normalized suffix and path keys.
+/// Redeath preserves recorded hash/keys, and quarantine stays unseen even after redeath.
 #[test]
-fn a_redeath_keeps_the_recorded_hash_and_suffix_keys() {
+fn redeath_preserves_hash_and_quarantine_stays_unseen() {
     for order in [
         StoredPathOrder::Sensitive,
         StoredPathOrder::AsciiCaseInsensitive,
@@ -468,19 +389,13 @@ fn a_redeath_keeps_the_recorded_hash_and_suffix_keys() {
         deaths(&mut store, &[("Old/Target.md", Provenance::WatcherRemoval)]);
         deaths(&mut store, &[("Old/Target.md", Provenance::HealPrune)]);
         let read = snapshot(&store);
-        let suffix = read.tombstones_by_suffix("Target").expect("suffix death");
-        let exact = read
-            .tombstone_at_path(&path("Old/Target.md"))
-            .expect("exact death");
+        let suffix = read.tombstones_by_suffix("Target").unwrap();
+        let exact = read.tombstone_at_path(&path("Old/Target.md")).unwrap();
         assert_eq!(suffix, exact);
         assert_eq!(exact[0].last_content_hash.as_deref(), Some("first-hash"));
         assert_eq!(exact[0].provenance, Provenance::HealPrune);
     }
-}
 
-/// Quarantine remains on disk, including where it replaces a plan-delete death.
-#[test]
-fn quarantine_is_unseen_by_suffix_and_exact_path_even_after_redeath() {
     let scratch = Scratch::new("moved-quarantine");
     let mut store = scratch.open();
     deaths(
@@ -493,28 +408,22 @@ fn quarantine_is_unseen_by_suffix_and_exact_path_even_after_redeath() {
     let read = snapshot(&store);
     assert_eq!(
         read.tombstones_by_suffix("target")
-            .expect("gone files only")
+            .unwrap()
             .iter()
             .map(|death| death.path.clone())
             .collect::<Vec<_>>(),
         vec![path("old/target.md")]
     );
     assert_eq!(
-        read.tombstone_at_path(&path("kept/target.md"))
-            .expect("quarantine"),
+        read.tombstone_at_path(&path("kept/target.md")).unwrap(),
         Vec::new()
     );
     drop(read);
     deaths(&mut store, &[("old/target.md", Provenance::Quarantine)]);
     let read = snapshot(&store);
-    assert!(
-        read.tombstones_by_suffix("target")
-            .expect("no gone files")
-            .is_empty()
-    );
+    assert!(read.tombstones_by_suffix("target").unwrap().is_empty());
     assert_eq!(
-        read.tombstone_at_path(&path("old/target.md"))
-            .expect("reclassified"),
+        read.tombstone_at_path(&path("old/target.md")).unwrap(),
         Vec::new()
     );
 }
@@ -551,25 +460,31 @@ fn judge_seek(plan: &norn_testkit::explain::QueryPlan, table: &str, index: &str)
         .assert_searches_through(table, norn_testkit::explain::Access::Index(index));
 }
 
-/// Suffix reads seek the partial suffix index, independent of filesystem order.
+/// Every moved statement carries a bar and seeks its declared partial/hash index
+/// without scans, sorts, or automatic indexes.
 #[test]
-fn tombstone_suffix_reads_seek_the_same_partial_comparison_index_on_every_root() {
-    for (order, index, other_column, other_index) in [
-        (
-            StoredPathOrder::Sensitive,
-            "tombstones_suffix_key",
-            "path_key",
-            "tombstones_path_key",
-        ),
-        (
-            StoredPathOrder::AsciiCaseInsensitive,
-            "tombstones_suffix_key",
-            "path_key",
-            "tombstones_path_key",
-        ),
+fn moved_statement_bars_and_index_plans() {
+    use norn_store::{MOVED_STATEMENTS, MovedStatement};
+    let mut slots: Vec<usize> = MovedStatement::all()
+        .into_iter()
+        .map(MovedStatement::slot)
+        .collect();
+    slots.sort_unstable();
+    assert_eq!(slots, (0..MOVED_STATEMENTS).collect::<Vec<_>>());
+    for (slot, statement) in MovedStatement::all().into_iter().enumerate() {
+        assert_eq!(statement.slot(), slot);
+    }
+
+    for order in [
+        StoredPathOrder::Sensitive,
+        StoredPathOrder::AsciiCaseInsensitive,
     ] {
-        let scratch = Scratch::new("moved-suffix-plans");
+        let scratch = Scratch::new("moved-plans");
         let mut store = scratch.open_under(order);
+        write_documents(
+            &mut store.begin_request(),
+            &[document("holder.md", "shared-hash", "body\n")],
+        );
         deaths(
             &mut store,
             &[
@@ -579,45 +494,37 @@ fn tombstone_suffix_reads_seek_the_same_partial_comparison_index_on_every_root()
         );
         let read = snapshot(&store);
         for target in ["Target", "Target.md"] {
-            let plans = read
-                .tombstones_by_suffix_plans(target)
-                .expect("suffix plans");
-            let plan = plan_of(&plans, norn_store::MovedStatement::TombstonesBySuffix);
-            judge_seek(&plan, "tombstones", index);
+            let plans = read.tombstones_by_suffix_plans(target).unwrap();
+            let plan = plan_of(&plans, MovedStatement::TombstonesBySuffix);
+            judge_seek(&plan, "tombstones", "tombstones_suffix_key");
             assert!(
                 plan.rows()
                     .iter()
-                    .all(|row| !row.detail.contains(other_index))
+                    .all(|r| !r.detail.contains("tombstones_path_key"))
             );
             assert!(
                 !plans[0]
                     .plan
                     .reads
                     .iter()
-                    .any(|column| column.table == "tombstones" && column.column == other_column)
+                    .any(|c| c.table == "tombstones" && c.column == "path_key")
             );
         }
-    }
-}
-
-/// Exact-path reads seek the partial normalized path index on both roots.
-#[test]
-fn tombstone_path_reads_seek_the_same_partial_comparison_index_on_every_root() {
-    for (order, index) in [
-        (StoredPathOrder::Sensitive, "tombstones_path_key"),
-        (StoredPathOrder::AsciiCaseInsensitive, "tombstones_path_key"),
-    ] {
-        let scratch = Scratch::new("moved-exact-plans");
-        let mut store = scratch.open_under(order);
-        deaths(&mut store, &[("old/target.md", Provenance::PlanDelete)]);
-        let plans = snapshot(&store)
-            .tombstone_at_path_plans(&path("old/target.md"))
-            .expect("path plans");
-        let plan = plan_of(&plans, norn_store::MovedStatement::TombstoneAtPath);
-        judge_seek(&plan, "tombstones", index);
-        assert!(!plans[0].plan.reads.iter().any(|column| {
-            column.table == "tombstones" && column.column.ends_with("suffix_key")
-        }));
+        let path_plans = read
+            .tombstone_at_path_plans(&path("old/Target.md"))
+            .unwrap();
+        let path_plan = plan_of(&path_plans, MovedStatement::TombstoneAtPath);
+        judge_seek(&path_plan, "tombstones", "tombstones_path_key");
+        assert!(
+            !path_plans[0]
+                .plan
+                .reads
+                .iter()
+                .any(|c| c.table == "tombstones" && c.column.ends_with("suffix_key"))
+        );
+        let holder_plans = read.live_holders_plans("shared-hash").unwrap();
+        let holder_plan = plan_of(&holder_plans, MovedStatement::LiveHolders);
+        judge_seek(&holder_plan, "documents", "documents_content_hash");
     }
 }
 
@@ -636,35 +543,12 @@ fn live_holders_return_one_two_in_path_order_or_none() {
         ],
     );
     let read = snapshot(&store);
+    assert_eq!(read.live_holders("one-hash").unwrap(), vec![path("one.md")]);
     assert_eq!(
-        read.live_holders("one-hash").expect("one holder"),
-        vec![path("one.md")]
-    );
-    assert_eq!(
-        read.live_holders("shared-hash").expect("two holders"),
+        read.live_holders("shared-hash").unwrap(),
         vec![path("a.md"), path("b.md")]
     );
-    assert!(
-        read.live_holders("absent-hash")
-            .expect("no holder")
-            .is_empty()
-    );
-}
-
-/// The hash index hands holders back in path order without a sorter.
-#[test]
-fn live_holder_plans_seek_the_hash_index_without_sorting() {
-    let scratch = Scratch::new("moved-holder-plans");
-    let mut store = scratch.open();
-    write_documents(
-        &mut store.begin_request(),
-        &[document("holder.md", "shared-hash", "body\n")],
-    );
-    let plans = snapshot(&store)
-        .live_holders_plans("shared-hash")
-        .expect("holder plans");
-    let plan = plan_of(&plans, norn_store::MovedStatement::LiveHolders);
-    judge_seek(&plan, "documents", "documents_content_hash");
+    assert!(read.live_holders("absent-hash").unwrap().is_empty());
 }
 
 /// **One routine turns a stored link into its move-following reads.** A

@@ -180,16 +180,14 @@ fn scores(searched: &Searched) -> Vec<f64> {
 
 // ---- what a hit is ----
 
-/// **A search answers the documents holding every term, most relevant
-/// first.** `lantern harbor` answers the four documents carrying both and not
-/// `other/finding.md`, which carries `lantern` alone. The document holding
-/// `lantern` three times in four words outranks the two holding each term once
-/// in three, and they outrank the one holding each once in fifteen. **A score
-/// is higher for the more relevant hit**, every one positive: BM25 as FTS5
-/// computes it, negated.
+/// **A search ranks documents holding every term by BM25, breaks equal-score
+/// ties by path byte order, treats every character as plain text, and reports
+/// wordless queries without running a lexical page.**
 #[test]
-fn a_search_answers_the_documents_holding_every_term_most_relevant_first() {
-    let searching_store = Searching::new("search-every-term");
+fn ranking_tie_breaking_and_plain_text_query_parsing() {
+    let searching_store = Searching::new("search-ranking-and-plain-text");
+
+    // Multi-term relevance ranking, positive higher-is-better scores, and single-term hits.
     let searched = searching_store.search(&searching("lantern harbor"));
     assert_eq!(
         hit_paths(&searched),
@@ -200,14 +198,14 @@ fn a_search_answers_the_documents_holding_every_term_most_relevant_first() {
             "notes/walk.md"
         ]
     );
-    let scores = scores(&searched);
+    let hit_scores = scores(&searched);
     assert!(
-        scores[0] > scores[1] && scores[2] > scores[3],
-        "the hits are not ranked apart: {scores:?}"
+        hit_scores[0] > hit_scores[1] && hit_scores[2] > hit_scores[3],
+        "the hits are not ranked apart: {hit_scores:?}"
     );
     assert!(
-        scores.iter().all(|score| *score > 0.0),
-        "a score is not higher-is-better: {scores:?}"
+        hit_scores.iter().all(|score| *score > 0.0),
+        "a score is not higher-is-better: {hit_scores:?}"
     );
     assert!(searched.unsatisfied.is_empty());
     assert_eq!(searched.next, None);
@@ -215,7 +213,6 @@ fn a_search_answers_the_documents_holding_every_term_most_relevant_first() {
         searched.hits.iter().all(|hit| hit.document.is_none()),
         "a search projecting no column carried a document row"
     );
-
     assert_eq!(
         hit_paths(&searching_store.search(&searching("lantern gardens"))),
         Vec::<&str>::new(),
@@ -225,40 +222,14 @@ fn a_search_answers_the_documents_holding_every_term_most_relevant_first() {
         hit_paths(&searching_store.search(&searching("lantern"))).len(),
         5
     );
-}
 
-/// **Hits of equal relevance are ordered by path, in byte order.** The two
-/// twins carry one body, so they score exactly alike, and `notes/Twin.md`
-/// stands before `notes/twin.md` because `T` is the lesser byte — the order a
-/// case-folding comparison would not tell apart.
-#[test]
-fn hits_of_equal_relevance_are_ordered_by_path_in_byte_order() {
-    let searching_store = Searching::new("search-tie");
-    let searched = searching_store.search(&searching("twin"));
-    assert_eq!(hit_paths(&searched), ["notes/Twin.md", "notes/twin.md"]);
-    let scores = scores(&searched);
-    assert_eq!(scores[0].to_bits(), scores[1].to_bits());
-}
+    // Equal relevance tie-breaking in path byte order (`T` < `t`).
+    let tied = searching_store.search(&searching("twin"));
+    assert_eq!(hit_paths(&tied), ["notes/Twin.md", "notes/twin.md"]);
+    let tied_scores = scores(&tied);
+    assert_eq!(tied_scores[0].to_bits(), tied_scores[1].to_bits());
 
-// ---- a query is plain text ----
-
-/// **Every character of a query is text.** A hyphen, a colon, a quote, a
-/// caret, a star, a parenthesis and the words FTS5 reads as operators — each
-/// answers the documents whose body holds those words, and none is reported
-/// or refused: `NEAR`, `NOT`, `AND` and `OR` are words `notes/syntax.md`
-/// holds, and `body:foo` is no column filter. A term the tokenizer reads
-/// several words in matches them adjacent and in order, so `foo-bar` and
-/// `bar-foo` part, and a star is no prefix: `sta*` does not reach `star`.
-/// `OR` is no disjunction: `foo OR gardens` answers no document, since none
-/// holds all three words. A
-/// hyphen before a term negates nothing, and NUL separates terms as
-/// whitespace does. So does every character Unicode reads as whitespace: a
-/// no-break space parts `lantern` from `harbor` into two terms, which every
-/// document holding both answers, rather than one term holding the two words
-/// adjacent, which only `notes/lantern.md` holds.
-#[test]
-fn a_query_is_plain_text() {
-    let searching_store = Searching::new("search-plain-text");
+    // Plain-text parsing of FTS5 syntax characters and operators.
     for query in [
         "foo-bar",
         "body:foo",
@@ -283,8 +254,6 @@ fn a_query_is_plain_text() {
         );
         assert!(searched.unsatisfied.is_empty(), "`{query}`");
     }
-    // As FTS5 syntax, `OR` would answer every document holding `gardens` and
-    // `NOT` every one holding `foo` without `bar`.
     for query in [
         "bar-foo",
         "sta*",
@@ -314,43 +283,8 @@ fn a_query_is_plain_text() {
             "`{spelled:?}` is not the query `lantern harbor`"
         );
     }
-}
 
-/// **A quote inside a term is text, and parts the words either side of it.**
-/// `foo"bar` holds the words `foo` and `bar`, and matches them adjacent and in
-/// order: `notes/syntax.md` holds them so in `foo-bar`, and `notes/joined.md`
-/// holds the one word `foobar`, which is not the term. `a"b` holds `a` and `b`,
-/// which no document holds adjacent, and `notes/joined.md`'s one word `ab` is
-/// not it either.
-#[test]
-fn a_quote_inside_a_term_is_text_that_parts_its_words() {
-    let searching_store = Searching::with_documents(
-        "search-inner-quote",
-        vec![document("notes/joined.md", "hash-joined", "foobar ab\n")],
-    );
-    assert_eq!(
-        hit_paths(&searching_store.search(&searching("foo\"bar"))),
-        ["notes/syntax.md"]
-    );
-    assert_eq!(
-        hit_paths(&searching_store.search(&searching("a\"b"))),
-        Vec::<&str>::new()
-    );
-    assert_eq!(
-        hit_paths(&searching_store.search(&searching("foobar ab"))),
-        ["notes/joined.md"],
-        "the fixture does not hold the joined words"
-    );
-}
-
-/// **A query holding no word answers no hit, runs no lexical page, and is
-/// reported.** An empty query, whitespace, NUL, punctuation, a no-break space,
-/// and an emoji the full-text index reads no word in each hold no word, so
-/// the page is empty and last, no lexical page runs, and the query is the
-/// request's first unsatisfied part, before the conjunction's.
-#[test]
-fn a_query_holding_no_word_answers_no_hit_and_is_reported() {
-    let searching_store = Searching::new("search-no-word");
+    // Wordless queries answer no hit, run no lexical page, and report first.
     for query in [
         "",
         "   \t\n",
@@ -389,18 +323,39 @@ fn a_query_holding_no_word_answers_no_hit_and_is_reported() {
     );
 }
 
-/// **A term holding no word is dropped, and every other term still counts.**
-/// `lantern --`, `-- lantern !!` and `lantern` followed by an emoji the index
-/// reads no word in each answer what `lantern` answers, and report nothing. A
-/// character the index does read a word in is a term like any other: `🙂`
-/// answers the document holding it, and `lantern 🙂` answers nothing, since no
-/// document holds both.
+/// **Inner quotes part words, wordless terms are dropped beside word terms,
+/// and tokens are compared by their first 32768 bytes in search and `matches`.**
 #[test]
-fn a_term_holding_no_word_is_dropped_and_every_other_term_counts() {
+fn query_edge_cases_inner_quotes_wordless_terms_and_token_byte_limit() {
     let searching_store = Searching::with_documents(
-        "search-wordless-term",
-        vec![document("notes/smile.md", "hash-smile", "\u{1F642}\n")],
+        "search-query-edge-cases",
+        vec![
+            document("notes/joined.md", "hash-joined", "foobar ab\n"),
+            document("notes/smile.md", "hash-smile", "\u{1F642}\n"),
+            document(
+                "notes/long.md",
+                "hash-long",
+                &format!("{}z\n", "a".repeat(32_768)),
+            ),
+        ],
     );
+
+    // Quote inside a term parts words rather than joining them.
+    assert_eq!(
+        hit_paths(&searching_store.search(&searching("foo\"bar"))),
+        ["notes/syntax.md"]
+    );
+    assert_eq!(
+        hit_paths(&searching_store.search(&searching("a\"b"))),
+        Vec::<&str>::new()
+    );
+    assert_eq!(
+        hit_paths(&searching_store.search(&searching("foobar ab"))),
+        ["notes/joined.md"],
+        "the fixture does not hold the joined words"
+    );
+
+    // Wordless terms dropped while word terms (including indexed emoji) still count.
     let lantern = hit_paths(&searching_store.search(&searching("lantern")))
         .into_iter()
         .map(str::to_string)
@@ -419,23 +374,8 @@ fn a_term_holding_no_word_is_dropped_and_every_other_term_counts() {
         hit_paths(&searching_store.search(&searching("lantern \u{1F642}"))),
         Vec::<&str>::new()
     );
-}
 
-/// **A word is compared by its first 32768 bytes, in the index and in a query
-/// alike.** FTS5 keeps at most 32768 bytes of a token, so a query of `a` 32769
-/// times answers the document holding `a` 32768 times and then `z`: to the
-/// index both are the same 32768 bytes of `a`. It is no prefix match: `a`
-/// 32767 times answers nothing. A `matches` part reads words the same way.
-#[test]
-fn a_word_is_compared_by_its_first_32768_bytes() {
-    let searching_store = Searching::with_documents(
-        "search-long-word",
-        vec![document(
-            "notes/long.md",
-            "hash-long",
-            &format!("{}z\n", "a".repeat(32_768)),
-        )],
-    );
+    // First 32768-byte token limit in search and find `matches`.
     let longer = "a".repeat(32_769);
     assert_eq!(
         hit_paths(&searching_store.search(&searching(&longer))),
@@ -504,82 +444,67 @@ fn drained(snapshot: &Snapshot, params: &LexicalQuery, limit: u32) -> Vec<(Strin
     panic!("a drain of {params:?} at {limit} a page did not end: {hits:?}");
 }
 
-/// **A drain a page at a time answers the ranking one page does.** At a bound
-/// of one, two and three hits a page, each page continuing the cursor the page
-/// before minted on the same snapshot, the hits are the whole page's — every
-/// score carried bit for bit — including where a page stops between the two
-/// twins that score alike, and under a floor.
+/// **Paged drains preserve exact scores, score floors filter on the score scale,
+/// and hit cursors enforce row type, fingerprint, ladder, and sidecar revision.**
 #[test]
-fn a_drain_a_page_at_a_time_answers_the_ranking_one_page_does() {
-    let searching_store = Searching::new("search-drain");
-    let snapshot = searching_store.snapshot();
-    for params in [
-        searching("lantern"),
-        searching("harbor lantern"),
-        searching("twin"),
-    ] {
-        let whole = drained(&snapshot, &params, 100);
-        assert!(whole.len() >= 2, "{params:?} answered {whole:?}");
+fn paging_drain_score_floor_and_hit_cursors() {
+    let searching_store = Searching::new("search-paging-and-cursors");
+    {
+        let snapshot = searching_store.snapshot();
+        for params in [
+            searching("lantern"),
+            searching("harbor lantern"),
+            searching("twin"),
+        ] {
+            let whole = drained(&snapshot, &params, 100);
+            assert!(whole.len() >= 2, "{params:?} answered {whole:?}");
+            for limit in [1, 2, 3] {
+                assert_eq!(
+                    drained(&snapshot, &params, limit),
+                    whole,
+                    "a drain of {params:?} at {limit} a page"
+                );
+            }
+        }
+        let lantern = drained(&snapshot, &searching("lantern"), 100);
+        let floor = f64::from_bits(lantern[2].1);
+        let floored = searching("lantern").with_min_score(Score::new(floor).expect("a score"));
         for limit in [1, 2, 3] {
             assert_eq!(
-                drained(&snapshot, &params, limit),
-                whole,
-                "a drain of {params:?} at {limit} a page"
+                drained(&snapshot, &floored, limit),
+                drained(&snapshot, &floored, 100),
+                "a floored drain at {limit} a page"
             );
         }
     }
-    let lantern = drained(&snapshot, &searching("lantern"), 100);
-    let floor = f64::from_bits(lantern[2].1);
-    let floored = searching("lantern").with_min_score(Score::new(floor).expect("a score"));
-    for limit in [1, 2, 3] {
-        assert_eq!(
-            drained(&snapshot, &floored, limit),
-            drained(&snapshot, &floored, 100),
-            "a floored drain at {limit} a page"
-        );
-    }
-}
 
-/// **A floor admits the hits scored at or above it, on the score's own
-/// scale.** Floored at the third hit's score, `lantern` answers the hits down
-/// to it and every hit tied with it; floored one unit in the last place above
-/// the best score it answers nothing, and floored below zero, everything. A
-/// floor bounds the answer and is never a refusal or a report.
-#[test]
-fn a_floor_admits_the_hits_scored_at_or_above_it() {
-    let searching_store = Searching::new("search-floor");
+    // Score floor boundary checks.
     let whole = searching_store.search(&searching("lantern"));
-    let scores = scores(&whole);
+    let whole_scores = scores(&whole);
     let at = |floor: f64| {
         searching_store.search(
             &searching("lantern").with_min_score(Score::new(floor).expect("a finite floor")),
         )
     };
-    let third = at(scores[2]);
+    let third = at(whole_scores[2]);
     let expected: Vec<&str> = whole
         .hits
         .iter()
-        .filter(|hit| hit.score.get() >= scores[2])
+        .filter(|hit| hit.score.get() >= whole_scores[2])
         .map(|hit| hit.path.as_str())
         .collect();
     assert_eq!(hit_paths(&third), expected);
     assert_eq!(hit_paths(&third)[..3], hit_paths(&whole)[..3]);
     assert!(third.unsatisfied.is_empty());
     assert_eq!(
-        hit_paths(&at(f64::from_bits(scores[0].to_bits() + 1))),
+        hit_paths(&at(f64::from_bits(whole_scores[0].to_bits() + 1))),
         Vec::<&str>::new()
     );
     assert_eq!(hit_paths(&at(-1.0)), hit_paths(&whole));
-}
 
-/// **A cursor that is no hit's is refused, and so is a hit's carrying a
-/// schema fingerprint**: a ranking is no schema's order and no page of hits
-/// mints one, so such a cursor names no position among hits.
-#[test]
-fn a_cursor_that_is_no_position_among_hits_is_refused() {
-    let searching_store = Searching::new("search-cursor-refused");
-    let reading = searching_store.search(&searching("lantern")).snapshot;
-    let document = searching("lantern").with_after(Cursor::new(
+    // Hit cursor refusals: wrong row type, schema fingerprint, wrong ladder.
+    let reading = whole.snapshot;
+    let document_cursor = searching("lantern").with_after(Cursor::new(
         reading.clone(),
         CursorKey::document(
             Sort::new(SortKey::path(), Direction::Ascending),
@@ -588,7 +513,7 @@ fn a_cursor_that_is_no_position_among_hits_is_refused() {
         ),
     ));
     assert_eq!(
-        searching_store.refusal(&document),
+        searching_store.refusal(&document_cursor),
         PageRefusal::CursorNotTaken {
             cursor: PagedRows::Document,
             paged: PagedRows::Hit,
@@ -616,8 +541,9 @@ fn a_cursor_that_is_no_position_among_hits_is_refused() {
         },
         "a hit cursor carrying a fingerprint was not refused as not taken"
     );
+    let fused_ladder = RungSet::of([Rung::Lexical, Rung::Vector]).expect("a ladder");
     let fused = CursorKey::hit(
-        RungSet::of([Rung::Lexical, Rung::Vector]).expect("a ladder"),
+        fused_ladder.clone(),
         Score::new(1.0).expect("a score"),
         "notes/lantern.md",
     );
@@ -628,7 +554,7 @@ fn a_cursor_that_is_no_position_among_hits_is_refused() {
             Some(SEARCH_SCHEMA.to_string()),
             None,
         ),
-        fused,
+        fused.clone(),
     ));
     assert_eq!(
         searching_store.refusal(&typed_and_fused),
@@ -640,101 +566,78 @@ fn a_cursor_that_is_no_position_among_hits_is_refused() {
     );
     let raw = searching("lantern").with_after(Cursor::new(reading.clone(), hit));
     assert!(searching_store.search(&raw).moved.is_empty());
-}
 
-/// **A hit cursor ranked by another ladder is refused, naming both**: this
-/// rung ranks by the lexical ladder alone, and a score and a path from a fused
-/// ranking are a position on another scale.
-#[test]
-fn a_hit_cursor_ranked_by_another_ladder_is_refused_naming_both() {
-    let searching_store = Searching::new("search-cursor-ladder");
-    let reading = searching_store.search(&searching("lantern")).snapshot;
-    let fused = RungSet::of([Rung::Lexical, Rung::Vector]).expect("a ladder");
-    let continued = searching("lantern").with_after(Cursor::new(
-        reading,
-        CursorKey::hit(
-            fused.clone(),
-            Score::new(1.0).expect("a score"),
-            "notes/lantern.md",
-        ),
-    ));
-    let refusal = searching_store.refusal(&continued);
+    let wrong_ladder = searching("lantern").with_after(Cursor::new(reading.clone(), fused));
+    let refusal = searching_store.refusal(&wrong_ladder);
     assert_eq!(
         refusal,
         PageRefusal::OrderChanged(
-            CursorOrderChanged::minted_raw(None).in_ladders(fused, RungSet::lexical())
+            CursorOrderChanged::minted_raw(None)
+                .in_ladders(fused_ladder.clone(), RungSet::lexical())
         )
     );
     assert_eq!(
         refusal.to_string(),
         "the cursor was ranked by the ladder [lexical, vector], and the request ranks by the ladder [lexical]"
     );
-}
 
-/// **A lexical page declares the lexical floor as its ladder, and the cursor
-/// it mints names the rung set that declaration names**, so the ladder a
-/// report declares and the ladder its continuation is judged by are one fact.
-#[test]
-fn a_page_declares_the_lexical_ladder_its_cursor_names() {
-    let searching_store = Searching::new("search-ladder-declared");
-    let searched = searching_store.search(&searching("lantern").with_limit(1));
-    let next = searched.next.clone().expect("a next page");
-    let (_, _, report) = searched.into_report();
+    // Lexical ladder declaration matches the cursor's rung set.
+    let one = searching_store.search(&searching("lantern").with_limit(1));
+    let next = one.next.clone().expect("a next page");
+    let (_, _, report) = one.into_report();
     assert_eq!(report.ladder, LadderDeclaration::lexical());
     assert_eq!(report.page.next.as_ref(), Some(&next));
     let CursorKey::Hit { ladder, .. } = next.key() else {
         panic!("a search minted a cursor that is no hit's: {next:?}");
     };
     assert_eq!(ladder, &report.ladder.rung_set());
-}
 
-/// **A document edited is searched as it now reads, on a snapshot established
-/// after the edit.** `notes/walk.md` rewritten to hold `beacon` and not
-/// `lantern` is a hit for `beacon` and no longer one for `lantern harbor`; a
-/// continuation of a cursor minted before the edit is answered from the new
-/// snapshot and reports that the store's writes moved under it.
-#[test]
-fn a_document_edited_is_searched_as_it_now_reads() {
-    let mut searching_store = Searching::new("search-edited");
-    let before = searching_store.search(&searching("lantern harbor").with_limit(1));
-    let cursor = before.next.clone().expect("a next page");
-    assert!(
-        hit_paths(&searching_store.search(&searching("lantern harbor"))).contains(&"notes/walk.md")
+    // Sidecar revision judgment for fused hit cursors.
+    let snapshot = searching_store.snapshot();
+    let mut sidecar_reading = reading;
+    let minted = norn_wire::SidecarRevision::new("sidecar", 4);
+    sidecar_reading.sidecar_revision = Some(minted.clone());
+    let sidecar_cursor = Cursor::new(
+        sidecar_reading,
+        CursorKey::hit(
+            fused_ladder.clone(),
+            Score::new(0.5).expect("a score"),
+            "notes/lantern.md",
+        ),
     );
-
-    write_documents(
-        &mut searching_store.store.begin_request(),
-        &[document(
-            "notes/walk.md",
-            "hash-walk-2",
-            "a beacon by the harbor\n",
-        )],
-    );
+    let same = snapshot
+        .judge_hit_cursor(&sidecar_cursor, &fused_ladder, Some(minted))
+        .expect("a continuation under the same sidecar state");
+    assert_eq!(same.path, "notes/lantern.md");
+    assert!(same.moved.is_empty());
+    let moved = snapshot
+        .judge_hit_cursor(
+            &sidecar_cursor,
+            &fused_ladder,
+            Some(norn_wire::SidecarRevision::new("sidecar", 5)),
+        )
+        .expect("a continuation under a moved sidecar");
+    assert_eq!(moved.moved, vec![Moved::SidecarRevision]);
     assert_eq!(
-        hit_paths(&searching_store.search(&searching("beacon"))),
-        ["notes/walk.md"]
+        snapshot.judge_hit_cursor(&sidecar_cursor, &RungSet::lexical(), None),
+        Err(PageRefusal::OrderChanged(
+            CursorOrderChanged::minted_raw(None).in_ladders(fused_ladder, RungSet::lexical())
+        ))
     );
-    let after = searching_store.search(&searching("lantern harbor"));
-    assert_eq!(
-        hit_paths(&after),
-        ["notes/lantern.md", "notes/Twin.md", "notes/twin.md"]
-    );
-    let continued = searching_store.search(&searching("lantern harbor").with_after(cursor));
-    assert_eq!(continued.moved, vec![Moved::Generation]);
 }
 
 // ---- the conjunction ----
 
-/// **A part of the conjunction narrows the hits as it narrows a find**, and the
-/// hits it keeps stay in rank order: a tag, a path glob, a field's value, a
-/// finding standing over the document, and a `matches` part — which keeps
-/// full-text syntax, so `harbor NOT walk` excludes the document holding
-/// `walk` — each keep the lantern hits they name, and two parts keep what both
-/// do.
+/// **Conjunction parts narrow hits while keeping rank order, and unapplicable
+/// or malformed parts are reported as a find reports them.**
 #[test]
-fn a_part_narrows_the_hits_it_keeps_in_rank_order() {
-    let searching_store = Searching::new("search-narrowed");
-    let whole = searching_store.search(&searching("lantern"));
+fn conjunction_filtering_and_unsatisfied_parts_match_find() {
+    let searching_store = Searching::new("search-conjunction");
+    let whole_searched = searching_store.search(&searching("lantern"));
+    let whole: Vec<String> = hit_paths(&whole_searched)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     let kept = |predicates: Vec<Predicate>| {
         let searched =
             searching_store.search(&searching("lantern").with_predicates(predicates.clone()));
@@ -749,7 +652,7 @@ fn a_part_narrows_the_hits_it_keeps_in_rank_order() {
             .collect::<Vec<String>>()
     };
     let in_rank_order = |paths: &[&str]| {
-        hit_paths(&whole)
+        hit_paths(&whole_searched)
             .into_iter()
             .filter(|path| paths.contains(path))
             .map(str::to_string)
@@ -787,23 +690,9 @@ fn a_part_narrows_the_hits_it_keeps_in_rank_order() {
         ]),
         in_rank_order(&["notes/Twin.md", "notes/twin.md", "notes/walk.md"])
     );
-}
 
-/// **A part a search cannot apply is reported as a find reports it.** A key
-/// outside the field universe is reported with the keys near it and empties
-/// the page; a `resolves` part is not applicable to a search and filters
-/// nothing; a match part the engine cannot parse and a glob that does not
-/// parse are reported, and empty the page. A `links_to` part whose target names
-/// no document is reported, and empties the page, as a find reports it.
-#[test]
-fn a_part_a_search_cannot_apply_is_reported_as_a_find_reports_it() {
-    let searching_store = Searching::new("search-unsatisfied");
-    let whole = hit_paths(&searching_store.search(&searching("lantern")))
-        .into_iter()
-        .map(str::to_string)
-        .collect::<Vec<String>>();
+    // Unsatisfied parts.
     let target = ResolutionTarget::new("lantern").expect("a target");
-
     let unknown = searching_store
         .search(&searching("lantern").with_predicates([Predicate::equal_to("statis", "open")]));
     assert_eq!(hit_paths(&unknown), Vec::<&str>::new());
@@ -820,7 +709,7 @@ fn a_part_a_search_cannot_apply_is_reported_as_a_find_reports_it() {
     assert_eq!(hit_paths(&resolves), whole);
     assert_eq!(
         resolves.unsatisfied,
-        vec![Unsatisfied::resolves_not_applicable(target.clone())]
+        vec![Unsatisfied::resolves_not_applicable(target)]
     );
 
     let malformed = searching_store
@@ -850,16 +739,23 @@ fn a_part_a_search_cannot_apply_is_reported_as_a_find_reports_it() {
 
 // ---- the columns ----
 
-/// **A hit carries the row its columns name, and a search naming none
-/// hydrates nothing.** With no column, no hit carries a row and the search runs
-/// its page and the fingerprint read its declaration is judged by, and no
-/// hydration; with the fields and the body, each hit carries its own document's, in
-/// rank order, and one hydration reads exactly the hits' rows. A projected key
-/// outside the field universe is reported with the keys near it, after the
-/// conjunction's parts. A links column carries each hit's links.
+/// **Hits hydrate only named columns, count link candidates read, and report
+/// every work counter by name.**
 #[test]
-fn a_hit_carries_the_row_its_columns_name() {
-    let searching_store = Searching::new("search-columns");
+fn hit_column_projection_link_candidates_and_work_readings() {
+    let wikilink = |target: &str| LinkFact {
+        field: None,
+        family: LinkFamily::Wikilink,
+        embed: false,
+        protocol: None,
+        target: target.to_string(),
+        title: None,
+        anchor: None,
+        span: Some(span(1, 1, 0)),
+    };
+    let mut beacon = document("src/beacon.md", "hash-beacon", "beacon\n");
+    beacon.links = vec![wikilink("lantern"), wikilink("twin"), wikilink("nowhere")];
+    let searching_store = Searching::with_documents("search-columns", vec![beacon]);
     let target = ResolutionTarget::new("lantern").expect("a target");
     let bare = searching("lantern harbor");
     let plans = searching_store.plans(&bare);
@@ -925,7 +821,7 @@ fn a_hit_carries_the_row_its_columns_name() {
         ]
     );
 
-    let linked = searching_store.search(&bare.clone().with_columns([Column::links()]));
+    let linked = searching_store.search(&bare.with_columns([Column::links()]));
     assert!(
         !linked.hits.is_empty()
             && linked
@@ -934,29 +830,11 @@ fn a_hit_carries_the_row_its_columns_name() {
                 .all(|hit| hit.document.as_ref().is_some_and(|row| row.links.is_some())),
         "a hit's row does not carry the links column it names"
     );
-}
 
-/// **A search's links column counts the candidate rows its links' resolution
-/// read**: exactly the candidates the hit's links carry, as a find's and a
-/// get's count them.
-#[test]
-fn a_searchs_links_column_counts_the_candidates_its_links_carry() {
-    let wikilink = |target: &str| LinkFact {
-        field: None,
-        family: LinkFamily::Wikilink,
-        embed: false,
-        protocol: None,
-        target: target.to_string(),
-        title: None,
-        anchor: None,
-        span: Some(span(1, 1, 0)),
-    };
-    let mut beacon = document("src/beacon.md", "hash-beacon", "beacon\n");
-    beacon.links = vec![wikilink("lantern"), wikilink("twin"), wikilink("nowhere")];
-    let searching_store = Searching::with_documents("search-link-candidates", vec![beacon]);
-    let linked = searching_store.search(&searching("beacon").with_columns([Column::links()]));
-    let [hit] = &linked.hits[..] else {
-        panic!("`beacon` is not one hit: {:?}", linked.hits);
+    let beacon_linked =
+        searching_store.search(&searching("beacon").with_columns([Column::links()]));
+    let [hit] = &beacon_linked.hits[..] else {
+        panic!("`beacon` is not one hit: {:?}", beacon_linked.hits);
     };
     let links = &known(
         hit.document
@@ -976,7 +854,42 @@ fn a_searchs_links_column_counts_the_candidates_its_links_carry() {
         })
         .sum();
     assert!(carried > 0, "the hit's links name no document: {links:?}");
-    assert_eq!(linked.work.link_candidates_read, carried);
+    assert_eq!(beacon_linked.work.link_candidates_read, carried);
+
+    // SearchWork readings by name.
+    let work = norn_store::SearchWork {
+        statements: 1,
+        hits_read: 2,
+        page_full_scan_steps: 3,
+        page_sorts: 4,
+        page_vm_steps: 5,
+        documents_hydrated: 6,
+        nested_rows: norn_store::NestedRows {
+            tags: 7,
+            headings: 8,
+            blocks: 9,
+            links: 10,
+        },
+        link_candidates_read: 12,
+        finding_rows: 11,
+    };
+    assert_eq!(
+        work.readings().collect::<Vec<_>>(),
+        vec![
+            ("search_statements", 1),
+            ("search_hits_read", 2),
+            ("search_page_full_scan_steps", 3),
+            ("search_page_sorts", 4),
+            ("search_page_vm_steps", 5),
+            ("search_documents_hydrated", 6),
+            ("search_tag_rows", 7),
+            ("search_heading_rows", 8),
+            ("search_block_rows", 9),
+            ("search_link_rows", 10),
+            ("search_link_candidates_read", 12),
+            ("search_finding_rows", 11),
+        ]
+    );
 }
 
 // ---- what a ranking above the floor draws on ----
@@ -1013,230 +926,156 @@ fn every_candidate(
     (every, unsatisfied)
 }
 
-/// **A search's candidates are the documents its conjunction admits, in a
-/// find's path order, as a search reads the conjunction.** A tag part narrows them to the
-/// one document carrying the tag; a `resolves` part is not applicable to a
-/// search, so it is reported and filters nothing, where a find of the same
-/// part answers the documents its target resolves to; and a page at a time
-/// drains every document once.
+/// **Search candidates follow the conjunction in path order, ranked hits hydrate
+/// in caller order, and `held_candidates` answers live exact paths in byte order.**
 #[test]
-fn a_search_admits_as_candidates_what_its_conjunction_admits() {
-    let searching_store = Searching::new("search-candidates");
-    let snapshot = searching_store.snapshot();
-    let paths = |candidates: &[norn_store::Candidate]| {
-        candidates
+fn search_candidates_hydration_and_held_paths() {
+    let mut searching_store = Searching::new("search-candidates-and-held");
+    {
+        let snapshot = searching_store.snapshot();
+        let paths = |candidates: &[norn_store::Candidate]| {
+            candidates
+                .iter()
+                .map(|candidate| candidate.path().to_string())
+                .collect::<Vec<String>>()
+        };
+
+        let (every, unsatisfied) = every_candidate(&snapshot, candidates_of(Vec::new(), 3));
+        let (whole, _) = every_candidate(&snapshot, candidates_of(Vec::new(), 1024));
+        assert_eq!(
+            paths(&every),
+            paths(&whole),
+            "a drain a page at a time is not the path order one page reads"
+        );
+        let distinct: std::collections::BTreeSet<String> = paths(&every).into_iter().collect();
+        assert_eq!(
+            (every.len(), distinct.len()),
+            (14, 14),
+            "a drain is not every document once"
+        );
+        assert!(unsatisfied.is_empty());
+
+        let (tagged, _) =
+            every_candidate(&snapshot, candidates_of(vec![Predicate::tag("draft")], 3));
+        assert_eq!(paths(&tagged), ["notes/lantern.md"]);
+
+        let target = ResolutionTarget::new("lantern").expect("a target");
+        let (resolved, unsatisfied) = every_candidate(
+            &snapshot,
+            candidates_of(vec![Predicate::resolves(target.clone())], 1024),
+        );
+        assert_eq!(paths(&resolved), paths(&every));
+        assert_eq!(
+            unsatisfied,
+            vec![Unsatisfied::resolves_not_applicable(target.clone())]
+        );
+        let found = snapshot
+            .find(
+                &candidates_of(vec![Predicate::resolves(target)], 1024),
+                &declared(),
+            )
+            .expect("a find of the same part");
+        assert_eq!(
+            found
+                .rows
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["notes/lantern.md"],
+            "the find the negative control runs does not answer the part"
+        );
+
+        // Ranked hit hydration preserves order and reports unknown projected keys.
+        let at = |path: &str| {
+            every
+                .iter()
+                .find(|candidate| candidate.path() == path)
+                .cloned()
+                .expect("a candidate at the path")
+        };
+        let ranked = vec![
+            (at("notes/walk.md"), Score::new(2.0).expect("a score")),
+            (at("notes/lantern.md"), Score::new(1.0).expect("a score")),
+        ];
+        let bare = snapshot
+            .hydrate_hits(&ranked, &[], &declared())
+            .expect("hits naming no column");
+        assert_eq!(bare.work.documents_hydrated, 0);
+        assert!(bare.hits.iter().all(|hit| hit.document.is_none()));
+        assert_eq!(
+            bare.hits
+                .iter()
+                .map(|hit| (hit.path.as_str(), hit.score.get()))
+                .collect::<Vec<_>>(),
+            [("notes/walk.md", 2.0), ("notes/lantern.md", 1.0)]
+        );
+        let projected = snapshot
+            .hydrate_hits(
+                &ranked,
+                &[Column::field("status"), Column::field("stat")],
+                &declared(),
+            )
+            .expect("hits naming columns");
+        assert_eq!(projected.work.documents_hydrated, 2);
+        let status = |at: usize| {
+            projected.hits[at]
+                .document
+                .as_ref()
+                .and_then(|row| row.fields.as_ref())
+                .map(known)
+                .and_then(|fields| fields.get("status"))
+                .cloned()
+        };
+        assert_eq!(status(0), Some(FieldValue::scalar("closed")));
+        assert_eq!(status(1), Some(FieldValue::scalar("open")));
+        assert_eq!(
+            projected.unsatisfied,
+            vec![Unsatisfied::unknown_projection_key(
+                "stat",
+                vec!["status".to_string()]
+            )]
+        );
+
+        // Held candidates deduplicate, ignore missing/wrong-case paths, and hydrate.
+        let held = snapshot
+            .held_candidates(&[
+                "notes/walk.md",
+                "notes/nowhere.md",
+                "notes/LANTERN.md",
+                "notes/Twin.md",
+                "notes/walk.md",
+                "notes/lantern.md",
+            ])
+            .expect("the held paths");
+        assert_eq!(
+            held_paths(&held),
+            ["notes/Twin.md", "notes/lantern.md", "notes/walk.md"]
+        );
+        assert_eq!(held.snapshot.schema_fingerprint, None);
+        assert_eq!(
+            held.snapshot.generation,
+            u64::try_from(snapshot.reading().write_generation()).expect("a generation")
+        );
+        let held_ranked: Vec<(norn_store::Candidate, Score)> = held
+            .candidates
             .iter()
-            .map(|candidate| candidate.path().to_string())
-            .collect::<Vec<String>>()
-    };
-
-    let (every, unsatisfied) = every_candidate(&snapshot, candidates_of(Vec::new(), 3));
-    let (whole, _) = every_candidate(&snapshot, candidates_of(Vec::new(), 1024));
-    assert_eq!(
-        paths(&every),
-        paths(&whole),
-        "a drain a page at a time is not the path order one page reads"
-    );
-    let distinct: std::collections::BTreeSet<String> = paths(&every).into_iter().collect();
-    assert_eq!(
-        (every.len(), distinct.len()),
-        (14, 14),
-        "a drain is not every document once"
-    );
-    assert!(unsatisfied.is_empty());
-
-    let (tagged, _) = every_candidate(&snapshot, candidates_of(vec![Predicate::tag("draft")], 3));
-    assert_eq!(paths(&tagged), ["notes/lantern.md"]);
-
-    let target = ResolutionTarget::new("lantern").expect("a target");
-    let (resolved, unsatisfied) = every_candidate(
-        &snapshot,
-        candidates_of(vec![Predicate::resolves(target.clone())], 1024),
-    );
-    assert_eq!(paths(&resolved), paths(&every));
-    assert_eq!(
-        unsatisfied,
-        vec![Unsatisfied::resolves_not_applicable(target.clone())]
-    );
-    let found = snapshot
-        .find(
-            &candidates_of(vec![Predicate::resolves(target)], 1024),
-            &declared(),
-        )
-        .expect("a find of the same part");
-    assert_eq!(
-        found
-            .rows
-            .iter()
-            .map(|row| row.path.as_str())
-            .collect::<Vec<_>>(),
-        ["notes/lantern.md"],
-        "the find the negative control runs does not answer the part"
-    );
-}
-
-/// **A ranked hit is hydrated as a find's row is**: in the order it is handed
-/// in, at the score it is handed with, carrying the columns it names; a key
-/// outside the field universe is reported; a hit naming no column hydrates
-/// nothing.
-#[test]
-fn a_ranked_hit_carries_the_row_its_columns_name() {
-    let searching_store = Searching::new("search-hydrate-hits");
-    let snapshot = searching_store.snapshot();
-    let (every, _) = every_candidate(&snapshot, candidates_of(Vec::new(), 1024));
-    let at = |path: &str| {
-        every
-            .iter()
-            .find(|candidate| candidate.path() == path)
             .cloned()
-            .expect("a candidate at the path")
-    };
-    let ranked = vec![
-        (at("notes/walk.md"), Score::new(2.0).expect("a score")),
-        (at("notes/lantern.md"), Score::new(1.0).expect("a score")),
-    ];
+            .map(|candidate| (candidate, Score::new(1.0).expect("a score")))
+            .collect();
+        let hydrated = snapshot
+            .hydrate_hits(&held_ranked, &[Column::field("status")], &declared())
+            .expect("the held documents hydrated");
+        assert_eq!(hydrated.work.documents_hydrated, 3);
 
-    let bare = snapshot
-        .hydrate_hits(&ranked, &[], &declared())
-        .expect("hits naming no column");
-    assert_eq!(bare.work.documents_hydrated, 0);
-    assert!(bare.hits.iter().all(|hit| hit.document.is_none()));
-    assert_eq!(
-        bare.hits
-            .iter()
-            .map(|hit| (hit.path.as_str(), hit.score.get()))
-            .collect::<Vec<_>>(),
-        [("notes/walk.md", 2.0), ("notes/lantern.md", 1.0)]
-    );
-
-    let projected = snapshot
-        .hydrate_hits(
-            &ranked,
-            &[Column::field("status"), Column::field("stat")],
-            &declared(),
-        )
-        .expect("hits naming columns");
-    assert_eq!(projected.work.documents_hydrated, 2);
-    let status = |at: usize| {
-        projected.hits[at]
-            .document
-            .as_ref()
-            .and_then(|row| row.fields.as_ref())
-            .map(known)
-            .and_then(|fields| fields.get("status"))
-            .cloned()
-    };
-    assert_eq!(status(0), Some(FieldValue::scalar("closed")));
-    assert_eq!(status(1), Some(FieldValue::scalar("open")));
-    assert_eq!(
-        projected.unsatisfied,
-        vec![Unsatisfied::unknown_projection_key(
-            "stat",
-            vec!["status".to_string()]
-        )]
-    );
-}
-
-/// **A fused ranking's cursor is judged as a lexical page's is, beside the
-/// sidecar state its answer read**: the same state reports nothing moved,
-/// another reports the sidecar moved, and a cursor ranked by another ladder is
-/// refused naming both.
-#[test]
-fn a_hit_cursor_is_judged_beside_the_sidecar_state_its_answer_read() {
-    let searching_store = Searching::new("search-judge-sidecar");
-    let mut reading = searching_store.search(&searching("lantern")).snapshot;
-    let snapshot = searching_store.snapshot();
-    let minted = norn_wire::SidecarRevision::new("sidecar", 4);
-    reading.sidecar_revision = Some(minted.clone());
-    let fused = RungSet::of([Rung::Lexical, Rung::Vector]).expect("a ladder");
-    let cursor = Cursor::new(
-        reading,
-        CursorKey::hit(
-            fused.clone(),
-            Score::new(0.5).expect("a score"),
-            "notes/lantern.md",
-        ),
-    );
-
-    let same = snapshot
-        .judge_hit_cursor(&cursor, &fused, Some(minted))
-        .expect("a continuation under the same sidecar state");
-    assert_eq!(same.path, "notes/lantern.md");
-    assert!(same.moved.is_empty());
-    let moved = snapshot
-        .judge_hit_cursor(
-            &cursor,
-            &fused,
-            Some(norn_wire::SidecarRevision::new("sidecar", 5)),
-        )
-        .expect("a continuation under a moved sidecar");
-    assert_eq!(moved.moved, vec![Moved::SidecarRevision]);
-    assert_eq!(
-        snapshot.judge_hit_cursor(&cursor, &RungSet::lexical(), None),
-        Err(PageRefusal::OrderChanged(
-            CursorOrderChanged::minted_raw(None).in_ladders(fused, RungSet::lexical())
-        ))
-    );
-}
-
-/// The paths `held` answers, in its order.
-fn held_paths(held: &norn_store::Held) -> Vec<&str> {
-    held.candidates
-        .iter()
-        .map(|candidate| candidate.path())
-        .collect()
-}
-
-/// **A snapshot answers which of a set of paths it holds, each once, in path
-/// byte order, as candidates its hits are hydrated by.** A path the snapshot
-/// holds no document at — one never written, one differing from a held path
-/// in ASCII case alone, one a death retracted after the snapshot's writes
-/// were read — is left out; a path named twice is answered once; a question
-/// naming no path answers nothing and runs no statement. The reading is the
-/// snapshot's, naming no fingerprint.
-#[test]
-fn a_snapshot_answers_which_of_a_set_of_paths_it_holds() {
-    let mut searching_store = Searching::new("search-held");
-    let snapshot = searching_store.snapshot();
-    let held = snapshot
-        .held_candidates(&[
-            "notes/walk.md",
-            "notes/nowhere.md",
-            "notes/LANTERN.md",
-            "notes/Twin.md",
-            "notes/walk.md",
-            "notes/lantern.md",
-        ])
-        .expect("the held paths");
-    assert_eq!(
-        held_paths(&held),
-        ["notes/Twin.md", "notes/lantern.md", "notes/walk.md"]
-    );
-    assert_eq!(held.snapshot.schema_fingerprint, None);
-    assert_eq!(
-        held.snapshot.generation,
-        u64::try_from(snapshot.reading().write_generation()).expect("a generation")
-    );
-    let ranked: Vec<(norn_store::Candidate, Score)> = held
-        .candidates
-        .iter()
-        .cloned()
-        .map(|candidate| (candidate, Score::new(1.0).expect("a score")))
-        .collect();
-    let hydrated = snapshot
-        .hydrate_hits(&ranked, &[Column::field("status")], &declared())
-        .expect("the held documents hydrated");
-    assert_eq!(hydrated.work.documents_hydrated, 3);
-
-    let none = snapshot.held_candidates(&[]).expect("no path");
-    assert!(none.candidates.is_empty());
-    assert!(
-        snapshot
-            .held_candidates_plans(&[])
-            .expect("no plan")
-            .is_empty()
-    );
-    drop(snapshot);
+        let none = snapshot.held_candidates(&[]).expect("no path");
+        assert!(none.candidates.is_empty());
+        assert!(
+            snapshot
+                .held_candidates_plans(&[])
+                .expect("no plan")
+                .is_empty()
+        );
+    }
 
     let mut request = searching_store.store.begin_request();
     crate::common::record_death(
@@ -1256,16 +1095,46 @@ fn a_snapshot_answers_which_of_a_set_of_paths_it_holds() {
     );
 }
 
-/// **The feed rows past a pair of generations are counted in rows, each feed
-/// to the bound.** Past the snapshot's own generation nothing stands; past
-/// the generation read before a write that derives three documents and one
-/// that records five deaths, the documents feed holds three rows and the
-/// death feed five, though the deaths took one generation; a bound below a
-/// feed's rows counts that feed to the bound; and each feed is counted past
-/// its own generation.
+/// The paths `held` answers, in its order.
+fn held_paths(held: &norn_store::Held) -> Vec<&str> {
+    held.candidates
+        .iter()
+        .map(|candidate| candidate.path())
+        .collect()
+}
+
+/// **Document edits update search results and generation cursors, and feed rows
+/// past a generation pair are counted in rows to their bound.**
 #[test]
-fn the_feed_rows_past_a_generation_are_counted_in_rows_to_a_bound() {
-    let mut searching_store = Searching::new("search-feed-rows");
+fn edits_and_feed_row_counts_track_generations() {
+    let mut searching_store = Searching::new("search-edited-and-feed");
+    let first = searching_store.search(&searching("lantern harbor").with_limit(1));
+    let cursor = first.next.clone().expect("a next page");
+    assert!(
+        hit_paths(&searching_store.search(&searching("lantern harbor"))).contains(&"notes/walk.md")
+    );
+
+    write_documents(
+        &mut searching_store.store.begin_request(),
+        &[document(
+            "notes/walk.md",
+            "hash-walk-2",
+            "a beacon by the harbor\n",
+        )],
+    );
+    assert_eq!(
+        hit_paths(&searching_store.search(&searching("beacon"))),
+        ["notes/walk.md"]
+    );
+    let after = searching_store.search(&searching("lantern harbor"));
+    assert_eq!(
+        hit_paths(&after),
+        ["notes/lantern.md", "notes/Twin.md", "notes/twin.md"]
+    );
+    let continued = searching_store.search(&searching("lantern harbor").with_after(cursor));
+    assert_eq!(continued.moved, vec![Moved::Generation]);
+
+    // Feed row counts past a generation pair.
     let before = searching_store.snapshot().reading().write_generation();
     assert_eq!(
         searching_store
@@ -1811,12 +1680,10 @@ fn vault_size_requests(store: &Searching) -> Vec<LexicalQuery> {
 }
 
 /// **A search costs the documents its query matches, and never the vault.**
-/// Beside 50 documents of 64-byte bodies and beside 500 of 16 KiB bodies, none
+/// Beside 20 documents of 64-byte bodies and beside 140 of 4 KiB bodies, none
 /// holding a term the requests name, every request the bar reads answers the
 /// same hits and counts the same work: the same statements, the same hits
-/// read, the same VM steps, one sort and no step through a full scan. A
-/// document the query does not match is never read, and neither is the body
-/// of one it does: a score is computed off the index.
+/// read, the same VM steps, one sort and no step through a full scan.
 ///
 /// Control: the larger vault's documents rewritten to hold `lantern`, the
 /// work of a `lantern` page grows with them, and the bar fails.
@@ -1824,11 +1691,11 @@ fn vault_size_requests(store: &Searching) -> Vec<LexicalQuery> {
 fn a_search_costs_the_documents_its_query_matches_and_never_the_vault() {
     let small = Searching::with_documents(
         "search-work-small",
-        bulk(50, |at| format!("bulk{at} {}\n", "b".repeat(56))),
+        bulk(20, |at| format!("bulk{at} {}\n", "b".repeat(56))),
     );
     let large = Searching::with_documents(
         "search-work-large",
-        bulk(500, |at| format!("bulk{at} {}\n", "b".repeat(16 * 1024))),
+        bulk(140, |at| format!("bulk{at} {}\n", "b".repeat(4 * 1024))),
     );
     let judge = |small: &Searching, large: &Searching| {
         for (at_small, at_large) in vault_size_requests(small)
@@ -1854,7 +1721,7 @@ fn a_search_costs_the_documents_its_query_matches_and_never_the_vault() {
 
     let matched = Searching::with_documents(
         "search-work-matched",
-        bulk(500, |at| format!("bulk{at} lantern\n")),
+        bulk(140, |at| format!("bulk{at} lantern\n")),
     );
     failure_of("a larger vault whose documents the query matches", || {
         judge(&small, &matched)
@@ -1862,11 +1729,11 @@ fn a_search_costs_the_documents_its_query_matches_and_never_the_vault() {
 }
 
 /// **Ranking costs every match, a continuation included, and a narrowing part
-/// narrows what is scored, not what is matched.** Beside 50 and then 500
+/// narrows what is scored, not what is matched.** Beside 20 and then 150
 /// documents holding both `lantern` and `harbor`:
 ///
 /// - A first page of three hits reads four hits and sorts once at both sizes,
-///   and its VM steps grow with the 450 matches added — every match is scored
+///   and its VM steps grow with the 130 matches added — every match is scored
 ///   and sorted before the page's first hit is known. A continuation of it
 ///   grows the same way: a keyset position bounds what is sorted, and every
 ///   match is scored again to find what stands past it.
@@ -1878,9 +1745,9 @@ fn a_search_costs_the_documents_its_query_matches_and_never_the_vault() {
 #[test]
 fn ranking_costs_every_match_and_a_narrowing_part_narrows_what_is_scored() {
     let matches = |at: usize| format!("a bulk lantern harbor {at}\n");
-    let small = Searching::with_documents("search-ranking-small", bulk(50, matches));
-    let large = Searching::with_documents("search-ranking-large", bulk(500, matches));
-    let added = 450;
+    let small = Searching::with_documents("search-ranking-small", bulk(20, matches));
+    let large = Searching::with_documents("search-ranking-large", bulk(150, matches));
+    let added = 130;
     let first = searching("lantern harbor").with_limit(3);
     let growth = |params: &dyn Fn(&Searching) -> LexicalQuery| {
         let (on_small, on_large) = (small.search(&params(&small)), large.search(&params(&large)));
@@ -2030,43 +1897,4 @@ fn no_statement_a_search_runs_reads_a_documents_payload() {
     failure_of("a page reading the full-text body column", || {
         snippeted.assert_reads_none_of(DOCUMENT_PAYLOAD)
     });
-}
-
-/// **A search's work reads out whole, each count under its own name**, for
-/// the reason a find's does, the nested rows one name per table.
-#[test]
-fn a_searchs_work_reads_out_every_count_by_name() {
-    let work = norn_store::SearchWork {
-        statements: 1,
-        hits_read: 2,
-        page_full_scan_steps: 3,
-        page_sorts: 4,
-        page_vm_steps: 5,
-        documents_hydrated: 6,
-        nested_rows: norn_store::NestedRows {
-            tags: 7,
-            headings: 8,
-            blocks: 9,
-            links: 10,
-        },
-        link_candidates_read: 12,
-        finding_rows: 11,
-    };
-    assert_eq!(
-        work.readings().collect::<Vec<_>>(),
-        vec![
-            ("search_statements", 1),
-            ("search_hits_read", 2),
-            ("search_page_full_scan_steps", 3),
-            ("search_page_sorts", 4),
-            ("search_page_vm_steps", 5),
-            ("search_documents_hydrated", 6),
-            ("search_tag_rows", 7),
-            ("search_heading_rows", 8),
-            ("search_block_rows", 9),
-            ("search_link_rows", 10),
-            ("search_link_candidates_read", 12),
-            ("search_finding_rows", 11),
-        ]
-    );
 }

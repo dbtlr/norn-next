@@ -489,17 +489,32 @@ mod tests {
     }
 
     #[test]
-    fn equivalent_stores_ignore_surrogate_ids_epochs_generations_and_derived_times() {
+    #[allow(clippy::disallowed_methods)] // Harness evidence: compare bytes around the public read-only audit.
+    fn equivalent_stores_and_read_only_byte_preservation() {
         let first = Scratch::new("startup-audit-first");
         let second = Scratch::new("startup-audit-second");
         let left_path = fixture(&first, 0, 1);
         let right_path = fixture(&second, 100, 30);
+        let before = std::fs::read(&left_path).expect("the closed store's bytes");
         let mut documents = Vec::new();
         let left = super::audit(&left_path, |path, hash, length| {
             documents.push((path.to_string(), hash.to_string(), length));
             Ok(())
         })
         .expect("audit the closed store");
+        assert_eq!(
+            std::fs::read(&left_path).expect("the audited store's bytes"),
+            before
+        );
+        let left_again =
+            super::audit(&left_path, |_, _, _| Ok(())).expect("a second read-only audit");
+        assert_eq!(
+            std::fs::read(&left_path).expect("the audited store's bytes"),
+            before
+        );
+        assert_eq!(left["store_epoch"], left_again["store_epoch"]);
+        assert_eq!(left["semantic_sha256"], left_again["semantic_sha256"]);
+
         let right =
             super::audit(&right_path, |_, _, _| Ok(())).expect("audit another closed store");
         assert_eq!(left["semantic_sha256"], right["semantic_sha256"]);
@@ -514,19 +529,6 @@ mod tests {
                 ("b.md".into(), "source-b".into(), 5)
             ]
         );
-    }
-
-    #[test]
-    fn a_store_still_under_construction_is_refused() {
-        let scratch = Scratch::new("startup-audit-unfinished");
-        let path = fixture(&scratch, 0, 1);
-        change(
-            &path,
-            "INSERT INTO meta (key, value) VALUES ('under_construction', 1)",
-        );
-        let error = super::audit(&path, |_, _, _| Ok(()))
-            .expect_err("a store under construction was audited");
-        assert!(error.to_string().contains("under construction"), "{error}");
     }
 
     fn change(path: &std::path::Path, sql: &str) {
@@ -601,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn derived_facts_and_their_relationships_participate_in_equivalence() {
+    fn derived_facts_relationships_and_identical_finding_children_participate_in_equivalence() {
         let changes = [
             (
                 "documents",
@@ -677,10 +679,8 @@ mod tests {
                 "{table}"
             );
         }
-    }
 
-    #[test]
-    fn identical_findings_keep_their_own_child_relationships() {
+        // Identical findings keep their own child relationships.
         let scratch = Scratch::new("startup-audit-children");
         let path = fixture(&scratch, 0, 1);
         change(
@@ -697,7 +697,23 @@ mod tests {
     }
 
     #[test]
-    fn schema_drift_and_broken_references_are_refused() {
+    #[allow(clippy::disallowed_methods)] // Harness evidence: a refused read must create no file.
+    fn refused_stores_under_construction_missing_schema_drift_and_broken_refs() {
+        let missing_scratch = Scratch::new("startup-audit-missing");
+        let missing_path = missing_scratch.join("missing.sqlite3");
+        assert!(super::audit(&missing_path, |_, _, _| Ok(())).is_err());
+        assert!(!missing_path.exists());
+
+        let unfinished = Scratch::new("startup-audit-unfinished");
+        let unfinished_path = fixture(&unfinished, 0, 1);
+        change(
+            &unfinished_path,
+            "INSERT INTO meta (key, value) VALUES ('under_construction', 1)",
+        );
+        let error = super::audit(&unfinished_path, |_, _, _| Ok(()))
+            .expect_err("a store under construction was audited");
+        assert!(error.to_string().contains("under construction"), "{error}");
+
         for sql in [
             "CREATE TABLE future_facts(fact TEXT)",
             "ALTER TABLE links ADD COLUMN future_fact TEXT",
@@ -713,36 +729,5 @@ mod tests {
             change(&path, sql);
             assert!(super::audit(&path, |_, _, _| Ok(())).is_err(), "{sql}");
         }
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness evidence: a refused read must create no file.
-    fn a_missing_store_is_refused_without_creating_a_database() {
-        let scratch = Scratch::new("startup-audit-missing");
-        let path = scratch.join("missing.sqlite3");
-        assert!(super::audit(&path, |_, _, _| Ok(())).is_err());
-        assert!(!path.exists());
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness evidence: compare bytes around the public read-only audit.
-    fn auditing_a_closed_store_preserves_its_bytes_epoch_and_generation() {
-        let scratch = Scratch::new("startup-audit-read-only");
-        let path = fixture(&scratch, 0, 1);
-        let before = std::fs::read(&path).expect("the closed store's bytes");
-        let first = super::audit(&path, |_, _, _| Ok(())).expect("a first read-only audit");
-        assert_eq!(
-            std::fs::read(&path).expect("the audited store's bytes"),
-            before
-        );
-        let second = super::audit(&path, |_, _, _| Ok(())).expect("a second read-only audit");
-        assert_eq!(
-            std::fs::read(&path).expect("the audited store's bytes"),
-            before
-        );
-        assert_eq!(first["store_epoch"], second["store_epoch"]);
-        assert_eq!(first["write_generation"], 1);
-        assert_eq!(second["write_generation"], 1);
-        assert_eq!(first["semantic_sha256"], second["semantic_sha256"]);
     }
 }

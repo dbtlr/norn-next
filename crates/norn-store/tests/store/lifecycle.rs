@@ -42,10 +42,25 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The first open creates, the second reuses, and the parent directory is
-/// prepared rather than required.
+/// The first open creates, the second reuses, the parent directory is prepared
+/// rather than required, the schema version and DDL fingerprint are pinned, and
+/// a durable store keeps its file across close.
 #[test]
-fn a_first_open_creates_and_a_second_reuses() {
+fn open_creates_reuses_pins_schema_and_keeps_durable_file() {
+    assert_eq!(ddl::STORE_SCHEMA_VERSION, 5);
+    let fingerprint = ddl::fingerprint();
+    assert_eq!(
+        fingerprint.len(),
+        16,
+        "`{fingerprint}` is not 16 hex digits"
+    );
+    assert!(
+        fingerprint.chars().all(|digit| digit.is_ascii_hexdigit()),
+        "`{fingerprint}` is not hex"
+    );
+    assert_eq!(fingerprint, ddl::fingerprint(), "it is not deterministic");
+    assert!(ddl::statements().len() > 20, "the statement list is short");
+
     let scratch = Scratch::new("create");
     let database = scratch.database();
     assert!(!exists(&database), "the file exists before any open");
@@ -67,21 +82,21 @@ fn a_first_open_creates_and_a_second_reuses() {
     store
         .finish_construction()
         .expect("finishing the seed's construction");
-    drop(store);
+    store.close().expect("closing a durable store");
 
     assert!(exists(&database));
     let reopened =
         Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("reopening a store");
     assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
+    reopened.close().expect("closing a reused durable store");
+    assert!(exists(&database));
 }
 
-/// **An epoch is minted at create and stands for as long as the database does.**
-/// It is what a change-feed consumer keys its recorded progress by, so an epoch
-/// that moved under a database nothing discarded would send every consumer back
-/// to a rescan it did not need, and one that stood across a discard would let a
-/// cursor into a sequence that no longer exists.
+/// **An epoch is minted at create, survives every reopen and write, moves on
+/// every discard or rebuild, and an absent epoch is damage that rebuilds from
+/// zero.**
 #[test]
-fn an_epoch_is_minted_at_create_and_survives_every_reopen() {
+fn epoch_survives_reopen_moves_on_rebuild_and_absent_epoch_rebuilds() {
     let scratch = Scratch::new("epoch");
     let database = scratch.database();
 
@@ -104,50 +119,76 @@ fn an_epoch_is_minted_at_create_and_survives_every_reopen() {
         "reopening one database handed back a second epoch, so every consumer's cursor would \
          read as stale"
     );
-    // Readable straight off the open, because a consumer compares its recorded
-    // epoch against the store's before it decides whether its cursor means
-    // anything — which is ahead of the first read it takes.
     drop(reopened);
 
     let mut store =
         Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("reopening a store");
+    let subject = path("glossary.md");
     write_document(
         &mut store.begin_request(),
-        &document("glossary.md", "hash-1", "a body\n"),
+        &document(subject.as_str(), "hash-1", "a body\n"),
     );
     assert_eq!(store.epoch(), minted, "a write moved the epoch");
     drop(store);
 
-    let written = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+    let mut written = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
         .expect("reopening after a write");
     assert_eq!(written.epoch(), minted, "a write moved the epoch at rest");
-}
 
-/// **A discard is a new epoch, whichever route reaches it.** Both are the same
-/// act — the file goes and the statement list runs again — so a consumer that
-/// held a cursor across either finds an epoch it does not recognize and rescans.
-#[test]
-fn a_database_built_again_carries_an_epoch_of_its_own() {
-    let scratch = Scratch::new("epoch-rebuild");
-    let database = scratch.database();
+    // Removing the epoch while leaving version, fingerprint, and schema digest
+    // intact is damage and triggers a rebuild from zero with a new epoch.
+    let recorded = written
+        .recorded_store_schema()
+        .expect("the recorded schema");
+    induced_failure::execute_out_of_band(
+        &mut written,
+        "DELETE FROM meta WHERE key = 'store_epoch'",
+    )
+    .expect("removing the epoch");
+    assert_eq!(
+        written
+            .recorded_store_schema()
+            .expect("the recorded schema"),
+        recorded,
+        "removing the epoch moved a value one of the earlier gates reads"
+    );
+    drop(written);
 
-    // The deliberate route: damage found after the open.
-    let store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    let first = store.epoch().to_string();
-    let replaced = store
+    let mut rebuilt =
+        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("reopening a store");
+    match rebuilt.open_outcome() {
+        OpenOutcome::RebuiltFromZero(RebuildReason::Damaged { detail }) => {
+            assert!(detail.contains("store epoch"), "{detail}");
+        }
+        other => panic!("the store opened as {other:?} rather than rebuilding"),
+    }
+    let after_absent = rebuilt.epoch().to_string();
+    assert!(!after_absent.is_empty(), "the rebuilt store minted none");
+    assert_ne!(
+        after_absent, minted,
+        "the rebuilt store adopted the epoch the damaged database lost"
+    );
+    assert_eq!(
+        rebuilt
+            .begin_request()
+            .stored_document(&subject)
+            .expect("reading a document"),
+        None,
+        "a rebuild from zero kept derived state from the database it discarded"
+    );
+
+    // Deliberate discard and open-time rung-3 rebuild each mint a fresh epoch.
+    let replaced = rebuilt
         .discard_and_reopen(StoredPathOrder::Sensitive)
         .expect("discarding and reopening");
     let second = replaced.epoch().to_string();
     assert_ne!(
-        first, second,
+        after_absent, second,
         "a discarded database's replacement carries its epoch, so a cursor into the discarded \
          sequence reads as a position in the new one"
     );
     drop(replaced);
 
-    // The open's own route: heal rung 3, reached by a store schema this build
-    // did not write.
     let mut store =
         Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("reopening a store");
     induced_failure::record_store_schema_out_of_band(
@@ -171,269 +212,183 @@ fn a_database_built_again_carries_an_epoch_of_its_own() {
     );
 }
 
-/// **A store with no epoch is damage, not an old store to adopt.** Create writes
-/// one, so a database that agrees with this build about its version, its
-/// fingerprint and the schema it holds and records no epoch was written by
-/// something else — and adopting it would let a cursor from a discarded database
-/// read as a position in this one.
+/// **The schema-side rung-3 triggers**: a DDL fingerprint this build did not
+/// write, a store schema version that is not pinned, or a dropped schema object
+/// whose digest disagrees with what was recorded all rebuild from zero and drop
+/// derived state.
 #[test]
-fn a_database_recording_no_epoch_is_rebuilt_from_zero() {
-    let scratch = Scratch::new("epoch-absent");
-    let database = scratch.database();
-    let subject = path("glossary.md");
-
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    write_document(
-        &mut store.begin_request(),
-        &document(subject.as_str(), "hash-1", "a body\n"),
-    );
-    store
-        .finish_construction()
-        .expect("finish before damaging a completed store");
-    let recorded = store.recorded_store_schema().expect("the recorded schema");
-    let discarded = store.epoch().to_string();
-    induced_failure::execute_out_of_band(&mut store, "DELETE FROM meta WHERE key = 'store_epoch'")
-        .expect("removing the epoch");
-    // The three gates ahead of it still pass, which is the point: nothing else
-    // an open reads notices a row leaving `meta`.
-    assert_eq!(
-        store.recorded_store_schema().expect("the recorded schema"),
-        recorded,
-        "removing the epoch moved a value one of the earlier gates reads"
-    );
-    drop(store);
-
-    let mut rebuilt =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("reopening a store");
-    match rebuilt.open_outcome() {
-        OpenOutcome::RebuiltFromZero(RebuildReason::Damaged { detail }) => {
-            assert!(detail.contains("store epoch"), "{detail}");
-        }
-        other => panic!("the store opened as {other:?} rather than rebuilding"),
-    }
-    assert!(!rebuilt.epoch().is_empty(), "the rebuilt store minted none");
-    assert_ne!(
-        rebuilt.epoch(),
-        discarded,
-        "the rebuilt store adopted the epoch the damaged database lost"
-    );
-    assert_eq!(
-        rebuilt
-            .begin_request()
-            .stored_document(&subject)
-            .expect("reading a document"),
-        None,
-        "a rebuild from zero kept derived state from the database it discarded"
-    );
-}
-
-/// The schema version identifies the current key columns, and the fingerprint covers every DDL statement.
-#[test]
-fn the_store_schema_version_is_pinned_and_the_fingerprint_is_the_statement_list() {
-    assert_eq!(ddl::STORE_SCHEMA_VERSION, 5);
-
-    let fingerprint = ddl::fingerprint();
-    assert_eq!(
-        fingerprint.len(),
-        16,
-        "`{fingerprint}` is not 16 hex digits"
-    );
-    assert!(
-        fingerprint.chars().all(|digit| digit.is_ascii_hexdigit()),
-        "`{fingerprint}` is not hex"
-    );
-    assert_eq!(fingerprint, ddl::fingerprint(), "it is not deterministic");
-    assert!(ddl::statements().len() > 20, "the statement list is short");
-}
-
-/// **The pre-release rung-3 trigger.** A database recording a store schema this
-/// build did not write is discarded and rebuilt, and what was in it goes with
-/// it: the derived state was derived under a shape that no longer exists.
-#[test]
-fn a_ddl_fingerprint_this_build_did_not_write_is_rebuilt_from_zero() {
-    let scratch = Scratch::new("fingerprint");
-    let database = scratch.database();
+fn schema_version_fingerprint_and_digest_mismatch_rebuild_from_zero() {
     let document_path = path("docs/norn/glossary.md");
 
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    write_document(
-        &mut store.begin_request(),
-        &document(document_path.as_str(), "hash-1", "a body\n"),
-    );
-    induced_failure::record_store_schema_out_of_band(
-        &mut store,
-        ddl::STORE_SCHEMA_VERSION,
-        "0000000000000000",
-    )
-    .expect("recording a store schema this build did not write");
-    drop(store);
+    // 1. Unrecognized DDL fingerprint.
+    {
+        let scratch = Scratch::new("fingerprint");
+        let database = scratch.database();
+        let mut store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("creating a store");
+        write_document(
+            &mut store.begin_request(),
+            &document(document_path.as_str(), "hash-1", "a body\n"),
+        );
+        induced_failure::record_store_schema_out_of_band(
+            &mut store,
+            ddl::STORE_SCHEMA_VERSION,
+            "0000000000000000",
+        )
+        .expect("recording a store schema this build did not write");
+        drop(store);
 
-    let mut rebuilt =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("reopening a store");
-    match rebuilt.open_outcome() {
-        OpenOutcome::RebuiltFromZero(RebuildReason::DdlFingerprint { expected, found }) => {
-            assert_eq!(*expected, ddl::fingerprint());
-            assert_eq!(found.as_deref(), Some("0000000000000000"));
+        let mut rebuilt = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("reopening a store");
+        match rebuilt.open_outcome() {
+            OpenOutcome::RebuiltFromZero(RebuildReason::DdlFingerprint { expected, found }) => {
+                assert_eq!(*expected, ddl::fingerprint());
+                assert_eq!(found.as_deref(), Some("0000000000000000"));
+            }
+            other => panic!("the store opened as {other:?} rather than rebuilding"),
         }
-        other => panic!("the store opened as {other:?} rather than rebuilding"),
+        let recorded = rebuilt
+            .recorded_store_schema()
+            .expect("the recorded schema");
+        assert_eq!(recorded.version, Some(ddl::STORE_SCHEMA_VERSION));
+        assert_eq!(recorded.ddl_fingerprint, Some(ddl::fingerprint()));
+        assert_eq!(
+            rebuilt
+                .begin_request()
+                .stored_document(&document_path)
+                .expect("reading a document"),
+            None,
+            "a rebuild from zero kept derived state from the shape it discarded"
+        );
+        rebuilt.verify_integrity().expect("a rebuilt store");
     }
-    let recorded = rebuilt
-        .recorded_store_schema()
-        .expect("the recorded schema");
-    assert_eq!(recorded.version, Some(ddl::STORE_SCHEMA_VERSION));
-    assert_eq!(recorded.ddl_fingerprint, Some(ddl::fingerprint()));
-    assert_eq!(
-        rebuilt
-            .begin_request()
-            .stored_document(&document_path)
-            .expect("reading a document"),
-        None,
-        "a rebuild from zero kept derived state from the shape it discarded"
-    );
-    rebuilt.verify_integrity().expect("a rebuilt store");
+
+    // 2. Unpinned store schema version.
+    {
+        let scratch = Scratch::new("version");
+        let database = scratch.database();
+        let mut store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("creating a store");
+        induced_failure::record_store_schema_out_of_band(&mut store, 7, &ddl::fingerprint())
+            .expect("recording another version");
+        drop(store);
+
+        let rebuilt = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("reopening a store");
+        match rebuilt.open_outcome() {
+            OpenOutcome::RebuiltFromZero(RebuildReason::StoreSchemaVersion { expected, found }) => {
+                assert_eq!(*expected, ddl::STORE_SCHEMA_VERSION);
+                assert_eq!(*found, Some(7));
+            }
+            other => panic!("the store opened as {other:?} rather than rebuilding"),
+        }
+    }
+
+    // 3. Dropped schema object detected via schema digest.
+    {
+        let scratch = Scratch::new("dropped-index");
+        let database = scratch.database();
+        let mut store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("creating a store");
+        write_document(
+            &mut store.begin_request(),
+            &document(document_path.as_str(), "hash-1", "a body\n"),
+        );
+        store
+            .finish_construction()
+            .expect("finish before damaging a completed store");
+        let recorded = store.recorded_store_schema().expect("the recorded schema");
+
+        induced_failure::execute_out_of_band(&mut store, "DROP INDEX documents_path")
+            .expect("dropping an index");
+        assert_eq!(
+            store.recorded_store_schema().expect("the recorded schema"),
+            recorded,
+            "dropping an index moved the recorded pair, so it was not blind to one after all"
+        );
+        assert_ne!(
+            store.schema_digest().expect("the schema digest"),
+            recorded.schema_digest.clone().expect("a recorded digest"),
+            "the digest of the schema in front of the reader did not move"
+        );
+        drop(store);
+
+        let mut rebuilt = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("reopening a store");
+        match rebuilt.open_outcome() {
+            OpenOutcome::RebuiltFromZero(RebuildReason::Damaged { detail }) => {
+                assert!(detail.contains("changed or removed"), "{detail}");
+            }
+            other => panic!("the store opened as {other:?} rather than rebuilding"),
+        }
+        assert_eq!(
+            rebuilt
+                .begin_request()
+                .stored_document(&document_path)
+                .expect("reading a document"),
+            None
+        );
+        rebuilt.verify_integrity().expect("a rebuilt store");
+    }
 }
 
-/// The version branch of the same trigger. It does not move through the
-/// pre-release build, which is exactly why a database claiming another version
-/// is not a database this build reads.
+/// **File-level corruption at open**: a non-database file or a store whose
+/// schema pages were overwritten is rebuilt from zero as damaged state.
 #[test]
-fn a_store_schema_version_that_is_not_pinned_is_rebuilt_from_zero() {
-    let scratch = Scratch::new("version");
-    let database = scratch.database();
+fn non_database_and_overwritten_header_pages_rebuild_from_zero() {
+    // 1. A file that is not a database at all.
+    {
+        let scratch = Scratch::new("garbage");
+        let database = scratch.database();
+        write_file(&database, b"this is not a database\n");
 
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    induced_failure::record_store_schema_out_of_band(&mut store, 7, &ddl::fingerprint())
-        .expect("recording another version");
-    drop(store);
-
-    let rebuilt =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("reopening a store");
-    match rebuilt.open_outcome() {
-        OpenOutcome::RebuiltFromZero(RebuildReason::StoreSchemaVersion { expected, found }) => {
-            assert_eq!(*expected, ddl::STORE_SCHEMA_VERSION);
-            assert_eq!(*found, Some(7));
+        let store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("opening over a file that is not a database");
+        match store.open_outcome() {
+            OpenOutcome::RebuiltFromZero(RebuildReason::Damaged { detail }) => {
+                assert!(!detail.is_empty(), "the damage was not named");
+            }
+            other => panic!("the store opened as {other:?} rather than rebuilding"),
         }
-        other => panic!("the store opened as {other:?} rather than rebuilding"),
+        store.verify_integrity().expect("a rebuilt store");
+    }
+
+    // 2. A SQLite header intact, schema pages behind it overwritten.
+    {
+        let scratch = Scratch::new("corrupt");
+        let database = scratch.database();
+
+        let mut store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("creating a store");
+        write_document(
+            &mut store.begin_request(),
+            &document("glossary.md", "hash-1", "a body\n"),
+        );
+        drop(store);
+
+        let mut bytes = read_file(&database);
+        for byte in bytes.iter_mut().skip(100) {
+            *byte = 0x5a;
+        }
+        write_file(&database, &bytes);
+
+        let store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("opening over a corrupt database");
+        match store.open_outcome() {
+            OpenOutcome::RebuiltFromZero(RebuildReason::Damaged { detail }) => {
+                assert!(!detail.is_empty(), "the damage was not named");
+            }
+            other => panic!("the store opened as {other:?} rather than rebuilding"),
+        }
+        store.verify_integrity().expect("a rebuilt store");
     }
 }
 
-/// **The fingerprint is compared against a self-report, so it cannot see a
-/// dropped object.** The schema digest is what does: an index removed behind the
-/// store's back leaves the version and the fingerprint intact while the database
-/// can no longer keep the promise the index carried, and the next open rebuilds.
+/// **Rung 3 is for damaged state, never for a hostile environment or a caller
+/// error**: an unpreparable parent, non-file names, a bound refusal, and a
+/// read-only connection report no damage and never discard.
 #[test]
-fn a_schema_that_no_longer_holds_what_it_was_created_with_is_rebuilt_from_zero() {
-    let scratch = Scratch::new("dropped-index");
-    let database = scratch.database();
-    let subject = path("docs/norn/glossary.md");
-
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    write_document(
-        &mut store.begin_request(),
-        &document(subject.as_str(), "hash-1", "a body\n"),
-    );
-    store
-        .finish_construction()
-        .expect("finish before damaging a completed store");
-    let recorded = store.recorded_store_schema().expect("the recorded schema");
-
-    // The unique index on `path` is what makes a path one document. Without it a
-    // re-derivation inserts a second row rather than updating the first.
-    induced_failure::execute_out_of_band(&mut store, "DROP INDEX documents_path")
-        .expect("dropping an index");
-    assert_eq!(
-        store.recorded_store_schema().expect("the recorded schema"),
-        recorded,
-        "dropping an index moved the recorded pair, so it was not blind to one after all"
-    );
-    assert_ne!(
-        store.schema_digest().expect("the schema digest"),
-        recorded.schema_digest.clone().expect("a recorded digest"),
-        "the digest of the schema in front of the reader did not move"
-    );
-    drop(store);
-
-    let mut rebuilt =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("reopening a store");
-    match rebuilt.open_outcome() {
-        OpenOutcome::RebuiltFromZero(RebuildReason::Damaged { detail }) => {
-            assert!(detail.contains("changed or removed"), "{detail}");
-        }
-        other => panic!("the store opened as {other:?} rather than rebuilding"),
-    }
-    assert_eq!(
-        rebuilt
-            .begin_request()
-            .stored_document(&subject)
-            .expect("reading a document"),
-        None
-    );
-    rebuilt.verify_integrity().expect("a rebuilt store");
-}
-
-/// The other trigger, and the one that outlives the pre-release build: a file
-/// that is not a database at all.
-#[test]
-fn a_file_that_is_not_a_database_is_rebuilt_from_zero() {
-    let scratch = Scratch::new("garbage");
-    let database = scratch.database();
-    write_file(&database, b"this is not a database\n");
-
-    let store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect("opening over a file that is not a database");
-    match store.open_outcome() {
-        OpenOutcome::RebuiltFromZero(RebuildReason::Damaged { detail }) => {
-            assert!(!detail.is_empty(), "the damage was not named");
-        }
-        other => panic!("the store opened as {other:?} rather than rebuilding"),
-    }
-    store.verify_integrity().expect("a rebuilt store");
-}
-
-/// A store whose pages have been overwritten is damaged rather than merely
-/// out of date, and the same rung resolves it.
-#[test]
-fn a_store_whose_pages_were_overwritten_is_rebuilt_from_zero() {
-    let scratch = Scratch::new("corrupt");
-    let database = scratch.database();
-
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    write_document(
-        &mut store.begin_request(),
-        &document("glossary.md", "hash-1", "a body\n"),
-    );
-    drop(store);
-
-    // The header stays a SQLite header and the schema pages behind it do not,
-    // which is the shape corruption takes: the file opens and then cannot be
-    // read.
-    let mut bytes = read_file(&database);
-    for byte in bytes.iter_mut().skip(100) {
-        *byte = 0x5a;
-    }
-    write_file(&database, &bytes);
-
-    let store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect("opening over a corrupt database");
-    match store.open_outcome() {
-        OpenOutcome::RebuiltFromZero(RebuildReason::Damaged { detail }) => {
-            assert!(!detail.is_empty(), "the damage was not named");
-        }
-        other => panic!("the store opened as {other:?} rather than rebuilding"),
-    }
-    store.verify_integrity().expect("a rebuilt store");
-}
-
-/// **Rung 3 is for damaged state, never for a hostile environment.** A parent
-/// that cannot be prepared is reported, and nothing is discarded — there is
-/// nothing wrong with the stored state to discard.
-#[test]
-fn an_environment_that_cannot_hold_a_database_is_refused_rather_than_rebuilt() {
+fn environment_and_caller_refusals_do_not_report_damage_or_rebuild() {
     let scratch = Scratch::new("hostile");
     let blocker = scratch.database();
     write_file(&blocker, b"a file where a directory would go\n");
@@ -448,6 +403,35 @@ fn an_environment_that_cannot_hold_a_database_is_refused_rather_than_rebuilt() {
         panic!("the environment failed as {error:?} rather than as a lifecycle refusal");
     };
     assert!(operation.contains("preparing"), "{operation}");
+
+    for name in [":memory:", ""] {
+        let error = Store::open(name, StoredPathOrder::Sensitive, DERIVATION)
+            .expect_err("a name that is not a file");
+        let StoreError::Lifecycle { operation, .. } = &error else {
+            panic!("`{name}` was refused as {error:?} rather than as a lifecycle refusal");
+        };
+        assert!(operation.contains("opening"), "{operation}");
+    }
+
+    let scratch = Scratch::new("no-damage");
+    let mut store = scratch.open();
+
+    let error = store
+        .begin_request()
+        .stored_documents_after_ordered(None, 0, StoredPathOrder::Sensitive)
+        .expect_err("a page bound of zero");
+    assert_eq!(error.damage(), None, "{error:?}");
+
+    induced_failure::execute_out_of_band(&mut store, "PRAGMA query_only = ON")
+        .expect("arranging a connection that cannot write");
+    let error = store
+        .verify_integrity()
+        .expect_err("a verification that cannot write its full-text check");
+    assert_eq!(
+        error.damage(),
+        None,
+        "a database nothing can write to was reported as damaged state"
+    );
 }
 
 /// **Damage an open cannot see is damage a later operation meets, and it is
@@ -525,48 +509,6 @@ fn a_corrupt_page_an_open_never_reads_is_damage_at_the_read_that_meets_it() {
     rebuilt.verify_integrity().expect("a rebuilt store");
 }
 
-/// A store the environment refuses is not discarded by the same route: a
-/// refusal that is not damage leaves [`StoreError::damage`] answering nothing,
-/// which is what keeps a sound database out of rung 3.
-#[test]
-fn a_refusal_that_is_not_damage_reports_no_damage() {
-    let scratch = Scratch::new("no-damage");
-    let mut store = scratch.open();
-
-    let error = store
-        .begin_request()
-        .stored_documents_after_ordered(None, 0, StoredPathOrder::Sensitive)
-        .expect_err("a page bound of zero");
-    assert_eq!(error.damage(), None, "{error:?}");
-
-    induced_failure::execute_out_of_band(&mut store, "PRAGMA query_only = ON")
-        .expect("arranging a connection that cannot write");
-    let error = store
-        .verify_integrity()
-        .expect_err("a verification that cannot write its full-text check");
-    assert_eq!(
-        error.damage(),
-        None,
-        "a database nothing can write to was reported as damaged state"
-    );
-}
-
-/// A name SQLite reads as something other than the file it spells is a caller
-/// error, and it is refused as one. It is emphatically not a verdict about
-/// stored state: the file-lifecycle operations would otherwise be removing a
-/// path nothing was ever written to and reporting success.
-#[test]
-fn a_name_that_is_not_a_file_is_refused_as_a_caller_error() {
-    for name in [":memory:", ""] {
-        let error = Store::open(name, StoredPathOrder::Sensitive, DERIVATION)
-            .expect_err("a name that is not a file");
-        let StoreError::Lifecycle { operation, .. } = &error else {
-            panic!("`{name}` was refused as {error:?} rather than as a lifecycle refusal");
-        };
-        assert!(operation.contains("opening"), "{operation}");
-    }
-}
-
 /// **URI filenames are off**, so a path that looks like one is a filename. A
 /// store whose path begins `file:` is a file called that, which is what makes
 /// removing it at rung 3 remove the database that was written.
@@ -602,11 +544,10 @@ fn a_path_that_looks_like_a_uri_is_a_filename() {
     assert!(!exists(&uri_shaped), "the discard removed another file");
 }
 
-/// A throwaway store's file does not outlive it, whether it is closed or
-/// dropped, so the ephemeral stores tests derive into do not accumulate on
-/// disk.
+/// **Throwaway stores tear their files down on close or drop, and a durable
+/// open adopts the leftovers of a dead throwaway store.**
 #[test]
-fn a_throwaway_store_tears_its_file_down() {
+fn throwaway_tears_down_and_durable_adopts_leftovers() {
     let scratch = Scratch::new("throwaway");
     let database = scratch.database();
 
@@ -622,106 +563,9 @@ fn a_throwaway_store_tears_its_file_down() {
     assert!(exists(&database));
     drop(store);
     assert!(!exists(&database), "a drop left the file behind");
-}
 
-/// **A throwaway open over a durable store is refused.** Adopting it would arm a
-/// teardown that deletes a registered vault's whole derived state when the store
-/// drops, with nothing said about it.
-#[test]
-fn a_throwaway_store_refuses_to_adopt_a_durable_one() {
-    let scratch = Scratch::new("throwaway-over-durable");
-    let database = scratch.database();
-    let subject = path("docs/norn/glossary.md");
-
-    let mut durable = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect("creating a durable store");
-    write_document(
-        &mut durable.begin_request(),
-        &document(subject.as_str(), "hash-1", "a body\n"),
-    );
-    durable
-        .finish_construction()
-        .expect("finishing the seed's construction");
-    drop(durable);
-
-    let error = Store::open_throwaway(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect_err("a throwaway over a durable store");
-    let StoreError::Lifecycle { operation, .. } = &error else {
-        panic!("it was refused as {error:?} rather than as a lifecycle refusal");
-    };
-    assert!(operation.contains("throwaway"), "{operation}");
-
-    assert!(exists(&database), "the refused open removed the file");
-    let mut reopened = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect("reopening the durable store");
-    assert!(
-        reopened
-            .begin_request()
-            .stored_document(&subject)
-            .expect("reading a document")
-            .is_some(),
-        "the refused open took the durable store's derived state with it"
-    );
-}
-
-/// **A `store_mode` row that is absent or unreadable refuses a throwaway open,
-/// exactly as a recorded durable store does.** Create always records the
-/// mode, so a missing row is out-of-band tampering rather than a database
-/// this crate ever produced, and the conservative reading is the same
-/// refusal: adopting would arm delete-on-drop over a database whose own
-/// record does not say it is disposable.
-#[test]
-fn a_throwaway_store_refuses_to_adopt_an_unrecorded_mode() {
-    let scratch = Scratch::new("throwaway-over-unrecorded");
-    let database = scratch.database();
-    let subject = path("docs/norn/glossary.md");
-
-    let mut store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect("creating a durable store");
-    write_document(
-        &mut store.begin_request(),
-        &document(subject.as_str(), "hash-1", "a body\n"),
-    );
-    induced_failure::execute_out_of_band(&mut store, "DELETE FROM meta WHERE key = 'store_mode'")
-        .expect("deleting the store_mode row");
-    store
-        .finish_construction()
-        .expect("finishing the seed's construction");
-    drop(store);
-
-    let error = Store::open_throwaway(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect_err("a throwaway over an unrecorded mode");
-    let StoreError::Lifecycle {
-        operation, message, ..
-    } = &error
-    else {
-        panic!("it was refused as {error:?} rather than as a lifecycle refusal");
-    };
-    assert!(operation.contains("throwaway"), "{operation}");
-    assert!(message.contains("does not record itself"), "{message}");
-
-    assert!(exists(&database), "the refused open removed the file");
-    let mut reopened = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect("reopening the durable store");
-    assert!(
-        reopened
-            .begin_request()
-            .stored_document(&subject)
-            .expect("reading a document")
-            .is_some(),
-        "the refused open took the durable store's derived state with it"
-    );
-}
-
-/// The other direction is adoption. The leftovers of a throwaway store are
-/// rebuildable derived state at a path a durable store was asked for, so the
-/// durable store takes the file over — and it is a durable store afterwards.
-#[test]
-fn a_durable_store_adopts_the_leftovers_of_a_throwaway_one() {
-    let scratch = Scratch::new("durable-over-throwaway");
-    let database = scratch.database();
-
-    // A process that died rather than closing leaves the file behind.
+    // A process that died rather than closing leaves the file behind; a durable
+    // open adopts it and keeps it as durable afterwards.
     let mut leftover = Store::open_throwaway(&database, StoredPathOrder::Sensitive, DERIVATION)
         .expect("creating a throwaway store");
     leftover
@@ -739,15 +583,80 @@ fn a_durable_store_adopts_the_leftovers_of_a_throwaway_one() {
         .expect_err("a throwaway open over what is now a durable store");
 }
 
-/// A durable store's file does outlive it, which is the whole difference.
+/// **A throwaway open refuses a durable store, an absent `store_mode`, or a
+/// non-text `store_mode`**, keeping the database and its rows intact; a durable
+/// open adopts an unrecognized mode and records itself.
 #[test]
-fn a_durable_store_keeps_its_file() {
-    let scratch = Scratch::new("durable");
-    let database = scratch.database();
-    let store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    store.close().expect("closing a store");
-    assert!(exists(&database));
+fn throwaway_refuses_durable_unrecorded_or_non_text_mode() {
+    let subject = path("docs/norn/glossary.md");
+
+    for (label, tamper, expect_unrecorded_msg) in [
+        ("durable", None, false),
+        (
+            "unrecorded",
+            Some("DELETE FROM meta WHERE key = 'store_mode'"),
+            true,
+        ),
+        (
+            "non-text",
+            Some("UPDATE meta SET value = 1 WHERE key = 'store_mode'"),
+            true,
+        ),
+    ] {
+        let scratch = Scratch::new(&format!("throwaway-over-{label}"));
+        let database = scratch.database();
+
+        let mut store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("creating a durable store");
+        write_document(
+            &mut store.begin_request(),
+            &document(subject.as_str(), "hash-1", "a body\n"),
+        );
+        if let Some(sql) = tamper {
+            induced_failure::execute_out_of_band(&mut store, sql)
+                .expect("tampering with store_mode");
+        }
+        store
+            .finish_construction()
+            .expect("finishing the seed's construction");
+        drop(store);
+
+        let error = Store::open_throwaway(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect_err("a throwaway over a durable or unrecorded mode");
+        let StoreError::Lifecycle {
+            operation, message, ..
+        } = &error
+        else {
+            panic!("{label}: it was refused as {error:?} rather than as a lifecycle refusal");
+        };
+        assert!(operation.contains("throwaway"), "{label}: {operation}");
+        if expect_unrecorded_msg {
+            assert!(
+                message.contains("does not record itself"),
+                "{label}: {message}"
+            );
+        }
+
+        assert!(
+            exists(&database),
+            "{label}: the refused open removed the file"
+        );
+        let mut reopened = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("reopening the durable store");
+        assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
+        assert_eq!(reopened.mode(), StoreMode::Durable);
+        assert_eq!(
+            stored_paths(&mut reopened),
+            [subject.as_str()],
+            "{label}: the refused open took the durable store's derived state with it"
+        );
+        drop(reopened);
+
+        if label == "non-text" {
+            Store::open_throwaway(&database, StoredPathOrder::Sensitive, DERIVATION)
+                .expect_err("a throwaway open over what the durable open recorded");
+        }
+    }
 }
 
 /// Rung 3 reached deliberately: the store discards its own file, and the next
@@ -815,15 +724,12 @@ const ORDER_PAIRS: [(StoredPathOrder, StoredPathOrder); 2] = [
     ),
 ];
 
-/// **A store derived under one case behaviour is rebuilt from zero when its root
-/// proves the other.** The order a store's rows were derived under decides which
-/// spellings are one document and which suffix key a finding's class is spelled
-/// in, so rows derived under the other order are not rows this root could have
-/// produced, and the open discards them rather than serving them.
+/// **A store keeps its rows when opened under the same path order, and rebuilds
+/// from zero when its root proves the other order.**
 #[test]
-fn a_store_opened_under_another_path_order_is_rebuilt_from_zero() {
+fn path_order_reuse_and_mismatch_rebuild() {
     for (derived, proven) in ORDER_PAIRS {
-        let scratch = Scratch::new(&format!("order-moved-{}", derived.as_str()));
+        let scratch = Scratch::new(&format!("order-kept-{}", derived.as_str()));
         let database = scratch.database();
 
         let mut store = Store::open(&database, derived, DERIVATION).expect("creating a store");
@@ -835,9 +741,20 @@ fn a_store_opened_under_another_path_order_is_rebuilt_from_zero() {
                 document("b/foo.md", "hash-2", "a body\n"),
             ],
         );
+        store
+            .finish_construction()
+            .expect("finishing the seed's construction");
         let epoch = store.epoch().to_string();
         drop(store);
 
+        // Same order reuses everything derived under it.
+        let mut reopened = Store::open(&database, derived, DERIVATION).expect("reopening a store");
+        assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
+        assert_eq!(reopened.path_order(), derived);
+        assert_eq!(stored_paths(&mut reopened), ["a/Foo.md", "b/foo.md"]);
+        drop(reopened);
+
+        // Moving to the other order rebuilds from zero and records the new order.
         let mut rebuilt = Store::open(&database, proven, DERIVATION).expect("reopening a store");
         let OpenOutcome::RebuiltFromZero(RebuildReason::Client { detail }) = rebuilt.open_outcome()
         else {
@@ -871,38 +788,10 @@ fn a_store_opened_under_another_path_order_is_rebuilt_from_zero() {
     }
 }
 
-/// **The same order across opens keeps everything derived under it.**
+/// **A missing, unknown-text, or non-text `path_order` rebuilds from zero**
+/// under every proven order and records the proven order on rebuild.
 #[test]
-fn a_store_opened_under_the_order_it_was_derived_under_is_reused() {
-    for (order, _) in ORDER_PAIRS {
-        let scratch = Scratch::new(&format!("order-kept-{}", order.as_str()));
-        let database = scratch.database();
-
-        let mut store = Store::open(&database, order, DERIVATION).expect("creating a store");
-        write_document(
-            &mut store.begin_request(),
-            &document("a/Foo.md", "hash-1", "a body\n"),
-        );
-        store
-            .finish_construction()
-            .expect("finishing the seed's construction");
-        drop(store);
-
-        let mut reopened = Store::open(&database, order, DERIVATION).expect("reopening a store");
-        assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
-        assert_eq!(reopened.path_order(), order);
-        assert_eq!(stored_paths(&mut reopened), ["a/Foo.md"]);
-    }
-}
-
-/// **A store that records no order is rebuilt from zero, whichever order it is
-/// opened under.** Nothing says which order its rows were derived under, so
-/// nothing says they are rows the root could have produced: the rebuild's
-/// reason says the store records none and names the order the root proves,
-/// and the rebuilt store records that order, so the next open under it reuses
-/// the store.
-#[test]
-fn a_store_recording_no_path_order_is_rebuilt_from_zero() {
+fn missing_or_invalid_path_order_rebuilds_from_zero() {
     for (_, proven) in ORDER_PAIRS {
         let scratch = Scratch::new(&format!("order-unrecorded-{}", proven.as_str()));
         let database = scratch.database();
@@ -950,134 +839,64 @@ fn a_store_recording_no_path_order_is_rebuilt_from_zero() {
             "the rebuild did not record the order it was opened under"
         );
     }
+
+    for (label, value, expected_detail) in [
+        ("unreadable", "'sideways'", "`sideways`"),
+        ("not-text", "1", "`integer`"),
+    ] {
+        let scratch = Scratch::new(&format!("order-{label}"));
+        let database = scratch.database();
+
+        let mut store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("creating a store");
+        write_document(
+            &mut store.begin_request(),
+            &document("a/Foo.md", "hash-1", "a body\n"),
+        );
+        induced_failure::execute_out_of_band(
+            &mut store,
+            &format!("UPDATE meta SET value = {value} WHERE key = 'path_order'"),
+        )
+        .expect("recording an invalid path_order");
+        drop(store);
+
+        let mut rebuilt = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("reopening a store");
+        let OpenOutcome::RebuiltFromZero(RebuildReason::Client { detail }) = rebuilt.open_outcome()
+        else {
+            panic!("{label}: opened as {:?}", rebuilt.open_outcome());
+        };
+        assert!(
+            detail.contains(expected_detail)
+                && detail.contains(&format!("`{}`", StoredPathOrder::Sensitive.as_str())),
+            "{label}: unexpected reason: {detail}"
+        );
+        assert!(
+            stored_paths(&mut rebuilt).is_empty(),
+            "{label}: the rebuild kept rows no recorded order vouches for"
+        );
+        rebuilt
+            .finish_construction()
+            .expect("finishing the seed's construction");
+        drop(rebuilt);
+
+        let reopened = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+            .expect("reopening a store");
+        assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
+    }
 }
 
-/// **A recorded order no build writes is rebuilt from zero.** The rows are a
-/// projection of the vault, so a value nothing can read them under costs a
-/// derivation rather than a refusal.
+/// **The mode is judged before the order** (a throwaway open over a durable
+/// store under another order refuses without discarding), and **a deliberate
+/// discard reopens under the supplied order and its existing derivation
+/// version**.
 #[test]
-fn a_path_order_no_build_records_is_rebuilt_from_zero() {
-    let scratch = Scratch::new("order-unreadable");
-    let database = scratch.database();
-
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    induced_failure::execute_out_of_band(
-        &mut store,
-        "UPDATE meta SET value = 'sideways' WHERE key = 'path_order'",
-    )
-    .expect("recording an order no build writes");
-    drop(store);
-
-    let rebuilt =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("reopening a store");
-    let OpenOutcome::RebuiltFromZero(RebuildReason::Client { detail }) = rebuilt.open_outcome()
-    else {
-        panic!("an unreadable order opened as {:?}", rebuilt.open_outcome());
-    };
-    assert!(detail.contains("`sideways`"), "{detail}");
-}
-
-/// **A recorded order that is not text is rebuilt from zero**, exactly as a
-/// spelling no build writes is: no build records one, and the open that reads
-/// it rebuilds rather than failing, so the rebuild the order promises is
-/// reachable from every value the row can hold.
-#[test]
-fn a_path_order_recorded_as_another_type_is_rebuilt_from_zero() {
-    let scratch = Scratch::new("order-not-text");
-    let database = scratch.database();
-
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    write_document(
-        &mut store.begin_request(),
-        &document("a/Foo.md", "hash-1", "a body\n"),
-    );
-    induced_failure::execute_out_of_band(
-        &mut store,
-        "UPDATE meta SET value = 1 WHERE key = 'path_order'",
-    )
-    .expect("recording an order as an integer");
-    drop(store);
-
-    let mut rebuilt =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("reopening a store");
-    let OpenOutcome::RebuiltFromZero(RebuildReason::Client { detail }) = rebuilt.open_outcome()
-    else {
-        panic!("an integer order opened as {:?}", rebuilt.open_outcome());
-    };
-    assert!(
-        detail.contains("`integer`")
-            && detail.contains(&format!("`{}`", StoredPathOrder::Sensitive.as_str())),
-        "the reason does not name the recorded type and the proven order: {detail}"
-    );
-    assert!(
-        stored_paths(&mut rebuilt).is_empty(),
-        "the rebuild kept rows no recorded order vouches for"
-    );
-    rebuilt
-        .finish_construction()
-        .expect("finishing the seed's construction");
-    drop(rebuilt);
-
-    let reopened =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("reopening a store");
-    assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
-}
-
-/// **A recorded mode that is not text reads as an unrecognized mode**: a
-/// throwaway open refuses it, and a durable open adopts the database and
-/// records itself, so neither open fails on the value's type.
-#[test]
-fn a_store_mode_recorded_as_another_type_reads_as_unrecognized() {
-    let scratch = Scratch::new("mode-not-text");
-    let database = scratch.database();
-    let subject = path("docs/norn/glossary.md");
-
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    write_document(
-        &mut store.begin_request(),
-        &document(subject.as_str(), "hash-1", "a body\n"),
-    );
-    induced_failure::execute_out_of_band(
-        &mut store,
-        "UPDATE meta SET value = 1 WHERE key = 'store_mode'",
-    )
-    .expect("recording a mode as an integer");
-    store
-        .finish_construction()
-        .expect("finishing the seed's construction");
-    drop(store);
-
-    let error = Store::open_throwaway(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect_err("a throwaway over a mode recorded as an integer");
-    let StoreError::Lifecycle { message, .. } = &error else {
-        panic!("it was refused as {error:?} rather than as a lifecycle refusal");
-    };
-    assert!(message.contains("does not record itself"), "{message}");
-
-    let mut adopted = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect("a durable open adopts it");
-    assert_eq!(*adopted.open_outcome(), OpenOutcome::Reused);
-    assert_eq!(adopted.mode(), StoreMode::Durable);
-    assert_eq!(stored_paths(&mut adopted), [subject.as_str()]);
-    drop(adopted);
-
-    Store::open_throwaway(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect_err("a throwaway open over what the durable open recorded");
-}
-
-/// **The mode is judged before the order**, so a throwaway open over a durable
-/// store derived under the other order is the refusal it always is, and the
-/// durable store's rows survive it.
-#[test]
-fn a_throwaway_open_under_another_order_is_refused_before_it_rebuilds() {
-    let scratch = Scratch::new("order-throwaway");
+fn throwaway_refusal_precedes_order_and_discard_reopens_with_order_and_derivation() {
+    let scratch = Scratch::new("order-throwaway-and-discard");
     let database = scratch.database();
 
     let mut durable =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
+        Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY).expect("creating a store");
     write_document(
         &mut durable.begin_request(),
         &document("a/Foo.md", "hash-1", "a body\n"),
@@ -1087,51 +906,38 @@ fn a_throwaway_open_under_another_order_is_refused_before_it_rebuilds() {
         .expect("finishing the seed's construction");
     drop(durable);
 
-    let error = Store::open_throwaway(&database, StoredPathOrder::AsciiCaseInsensitive, DERIVATION)
+    let error = Store::open_throwaway(&database, StoredPathOrder::AsciiCaseInsensitive, DERIVED_BY)
         .expect_err("a throwaway over a durable store");
     assert!(matches!(error, StoreError::Lifecycle { .. }), "{error:?}");
 
-    let mut reopened = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
+    let mut reopened = Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY)
         .expect("reopening the durable store");
     assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
     assert_eq!(stored_paths(&mut reopened), ["a/Foo.md"]);
-}
 
-/// **A deliberate discard reopens under the order it is handed**, which is how
-/// a store is rebuilt for a root whose case behaviour moved while it was open.
-#[test]
-fn a_discard_reopens_under_the_order_it_is_handed() {
-    let scratch = Scratch::new("order-discard");
-    let database = scratch.database();
-
-    let store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    let mut replaced = store
+    let mut replaced = reopened
         .discard_and_reopen(StoredPathOrder::AsciiCaseInsensitive)
         .expect("discarding and reopening");
     assert_eq!(replaced.path_order(), StoredPathOrder::AsciiCaseInsensitive);
+    assert_eq!(replaced.derivation_version(), DERIVED_BY);
     replaced
         .finish_construction()
         .expect("finishing the seed's construction");
     drop(replaced);
 
-    let reopened = Store::open(&database, StoredPathOrder::AsciiCaseInsensitive, DERIVATION)
+    let reused = Store::open(&database, StoredPathOrder::AsciiCaseInsensitive, DERIVED_BY)
         .expect("reopening a store");
-    assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
+    assert_eq!(*reused.open_outcome(), OpenOutcome::Reused);
 }
 
 /// A derivation version, and the one a later build of the deriver names.
 const DERIVED_BY: DerivationVersion = DerivationVersion::new(3);
 const LATER: DerivationVersion = DerivationVersion::new(4);
 
-/// **A store derived by another derivation is rebuilt from zero.** What
-/// derivation writes for unchanged input is a rebuild input beside the DDL
-/// fingerprint: rows an earlier derivation wrote are not rows this one would
-/// write, and no later increment converges them, so the open discards them and
-/// the reason names the version the store records and the one it is opened
-/// under.
+/// **A store keeps its rows under the same derivation version and rebuilds
+/// from zero under another.**
 #[test]
-fn a_store_opened_under_another_derivation_version_is_rebuilt_from_zero() {
+fn derivation_version_reuse_and_mismatch_rebuild() {
     let scratch = Scratch::new("derivation-moved");
     let database = scratch.database();
 
@@ -1142,8 +948,18 @@ fn a_store_opened_under_another_derivation_version_is_rebuilt_from_zero() {
         &mut store.begin_request(),
         &document("a/Foo.md", "hash-1", "a body\n"),
     );
+    store
+        .finish_construction()
+        .expect("finishing the seed's construction");
     let epoch = store.epoch().to_string();
     drop(store);
+
+    let mut same =
+        Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY).expect("reopening a store");
+    assert_eq!(*same.open_outcome(), OpenOutcome::Reused);
+    assert_eq!(same.derivation_version(), DERIVED_BY);
+    assert_eq!(stored_paths(&mut same), ["a/Foo.md"]);
+    drop(same);
 
     let mut rebuilt =
         Store::open(&database, StoredPathOrder::Sensitive, LATER).expect("reopening a store");
@@ -1178,89 +994,36 @@ fn a_store_opened_under_another_derivation_version_is_rebuilt_from_zero() {
     );
 }
 
-/// **The same derivation across opens keeps everything it derived.**
+/// **A missing or unreadable derivation version (text, leading zero, integer,
+/// or null) rebuilds from zero** and records this build's version.
 #[test]
-fn a_store_opened_under_the_derivation_version_it_was_derived_by_is_reused() {
-    let scratch = Scratch::new("derivation-kept");
-    let database = scratch.database();
-
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY).expect("creating a store");
-    write_document(
-        &mut store.begin_request(),
-        &document("a/Foo.md", "hash-1", "a body\n"),
-    );
-    store
-        .finish_construction()
-        .expect("finishing the seed's construction");
-    drop(store);
-
-    let mut reopened =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY).expect("reopening a store");
-    assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
-    assert_eq!(reopened.derivation_version(), DERIVED_BY);
-    assert_eq!(stored_paths(&mut reopened), ["a/Foo.md"]);
-}
-
-/// **A store that records no derivation version is rebuilt from zero.**
-/// Nothing says which derivation wrote its rows, so nothing says they are rows
-/// this one would write.
-#[test]
-fn a_store_recording_no_derivation_version_is_rebuilt_from_zero() {
-    let scratch = Scratch::new("derivation-unrecorded");
-    let database = scratch.database();
-
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY).expect("creating a store");
-    write_document(
-        &mut store.begin_request(),
-        &document("a/Foo.md", "hash-1", "a body\n"),
-    );
-    induced_failure::execute_out_of_band(
-        &mut store,
-        "DELETE FROM meta WHERE key = 'derivation_version'",
-    )
-    .expect("deleting the derivation_version row");
-    drop(store);
-
-    let mut rebuilt =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY).expect("reopening a store");
-    let OpenOutcome::RebuiltFromZero(RebuildReason::Client { detail }) = rebuilt.open_outcome()
-    else {
-        panic!(
-            "a store recording no derivation version opened as {:?}",
-            rebuilt.open_outcome()
-        );
-    };
-    assert!(
-        detail.contains("records no derivation version")
-            && detail.contains(&format!("`{DERIVED_BY}`")),
-        "the reason does not say the store records none and name this build's: {detail}"
-    );
-    assert!(
-        stored_paths(&mut rebuilt).is_empty(),
-        "the rebuild kept rows no recorded derivation vouches for"
-    );
-    rebuilt
-        .finish_construction()
-        .expect("finishing the seed's construction");
-    drop(rebuilt);
-
-    let reopened =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY).expect("reopening a store");
-    assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
-}
-
-/// **A recorded derivation version no build writes, text or not, is rebuilt
-/// from zero**: the open that reads it rebuilds rather than failing, so the
-/// rebuild the version promises is reachable from every value the row can hold.
-#[test]
-fn a_derivation_version_no_build_records_is_rebuilt_from_zero() {
-    for (label, value, named) in [
-        ("text", "'sideways'", "`sideways`"),
-        ("leading-zero", "'03'", "`03`"),
-        ("integer", "3", "`integer`"),
-        ("null", "NULL", "`null`"),
+fn missing_or_invalid_derivation_version_rebuilds_from_zero() {
+    for (label, sql, named) in [
+        (
+            "unrecorded",
+            "DELETE FROM meta WHERE key = 'derivation_version'",
+            "records no derivation version",
+        ),
+        (
+            "text",
+            "UPDATE meta SET value = 'sideways' WHERE key = 'derivation_version'",
+            "`sideways`",
+        ),
+        (
+            "leading-zero",
+            "UPDATE meta SET value = '03' WHERE key = 'derivation_version'",
+            "`03`",
+        ),
+        (
+            "integer",
+            "UPDATE meta SET value = 3 WHERE key = 'derivation_version'",
+            "`integer`",
+        ),
+        (
+            "null",
+            "UPDATE meta SET value = NULL WHERE key = 'derivation_version'",
+            "`null`",
+        ),
     ] {
         let scratch = Scratch::new(&format!("derivation-unreadable-{label}"));
         let database = scratch.database();
@@ -1271,11 +1034,8 @@ fn a_derivation_version_no_build_records_is_rebuilt_from_zero() {
             &mut store.begin_request(),
             &document("a/Foo.md", "hash-1", "a body\n"),
         );
-        induced_failure::execute_out_of_band(
-            &mut store,
-            &format!("UPDATE meta SET value = {value} WHERE key = 'derivation_version'"),
-        )
-        .expect("recording a derivation version no build writes");
+        induced_failure::execute_out_of_band(&mut store, sql)
+            .expect("tampering with derivation_version");
         drop(store);
 
         let mut rebuilt = Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY)
@@ -1293,70 +1053,99 @@ fn a_derivation_version_no_build_records_is_rebuilt_from_zero() {
             stored_paths(&mut rebuilt).is_empty(),
             "{label}: the rebuild kept rows no recorded derivation vouches for"
         );
+        if label == "unrecorded" {
+            rebuilt
+                .finish_construction()
+                .expect("finishing the seed's construction");
+            drop(rebuilt);
+
+            let reopened = Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY)
+                .expect("reopening a store");
+            assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
+        }
     }
 }
 
-/// **A store whose order and derivation both moved names both in its one
-/// rebuild reason**, so a reader is told everything that disagreed.
+/// **Multiple client-side mismatches (order + derivation, or unfinished
+/// construction + order) rebuild once and name every input that disagreed.**
 #[test]
-fn a_store_whose_order_and_derivation_both_moved_names_both() {
-    let scratch = Scratch::new("derivation-and-order-moved");
-    let database = scratch.database();
+fn combined_client_mismatches_name_every_reason_in_one_rebuild() {
+    {
+        let scratch = Scratch::new("derivation-and-order-moved");
+        let database = scratch.database();
 
-    drop(Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY).expect("creating a store"));
-    let rebuilt = Store::open(&database, StoredPathOrder::AsciiCaseInsensitive, LATER)
-        .expect("reopening a store");
-    let OpenOutcome::RebuiltFromZero(RebuildReason::Client { detail }) = rebuilt.open_outcome()
-    else {
-        panic!("the store opened as {:?}", rebuilt.open_outcome());
-    };
-    assert!(
-        detail.contains(&format!("`{}`", StoredPathOrder::Sensitive.as_str()))
-            && detail.contains(&format!("`{DERIVED_BY}`"))
-            && detail.contains(&format!("`{LATER}`")),
-        "the reason does not name both moved inputs: {detail}"
-    );
+        drop(
+            Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY)
+                .expect("creating a store"),
+        );
+        let rebuilt = Store::open(&database, StoredPathOrder::AsciiCaseInsensitive, LATER)
+            .expect("reopening a store");
+        let OpenOutcome::RebuiltFromZero(RebuildReason::Client { detail }) = rebuilt.open_outcome()
+        else {
+            panic!("the store opened as {:?}", rebuilt.open_outcome());
+        };
+        assert!(
+            detail.contains(&format!("`{}`", StoredPathOrder::Sensitive.as_str()))
+                && detail.contains(&format!("`{DERIVED_BY}`"))
+                && detail.contains(&format!("`{LATER}`")),
+            "the reason does not name both moved inputs: {detail}"
+        );
+    }
+
+    {
+        let scratch = Scratch::new("construction-and-order");
+        let database = scratch.database();
+
+        drop(Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating"));
+        let rebuilt = Store::open(&database, StoredPathOrder::AsciiCaseInsensitive, DERIVATION)
+            .expect("reopening a store");
+        let OpenOutcome::RebuiltFromZero(RebuildReason::Client { detail }) = rebuilt.open_outcome()
+        else {
+            panic!("the store opened as {:?}", rebuilt.open_outcome());
+        };
+        assert!(
+            detail.contains("construction")
+                && detail.contains(&format!("`{}`", StoredPathOrder::Sensitive.as_str())),
+            "the reason does not name both inputs: {detail}"
+        );
+    }
 }
 
-/// **A deliberate discard reopens under the derivation the store was opened
-/// under**: a build's derivation does not move while it runs, so rung 3 records
-/// the one this store was already judged against.
+/// **A created or discarded store is under construction until its build
+/// finishes**, and finishing construction is idempotent and moves neither
+/// epoch nor write generation.
 #[test]
-fn a_discard_reopens_under_the_derivation_version_it_held() {
-    let scratch = Scratch::new("derivation-discard");
-    let database = scratch.database();
-
-    let store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY).expect("creating a store");
-    let mut replaced = store
-        .discard_and_reopen(StoredPathOrder::Sensitive)
-        .expect("discarding and reopening");
-    assert_eq!(replaced.derivation_version(), DERIVED_BY);
-    replaced
-        .finish_construction()
-        .expect("finishing the seed's construction");
-    drop(replaced);
-
-    let reopened =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVED_BY).expect("reopening a store");
-    assert_eq!(*reopened.open_outcome(), OpenOutcome::Reused);
-}
-
-/// **A store is under construction from the transaction that creates it** and
-/// stays so until the build that fills it says it is done. Every store a from-zero
-/// build fills — a create, an open-time rebuild, a deliberate discard — is
-/// marked, and a store opened over a finished one is not.
-#[test]
-fn a_created_store_is_under_construction_until_its_build_finishes() {
-    let scratch = Scratch::new("construction-created");
+fn under_construction_lifecycle_and_finish_invariants() {
+    let scratch = Scratch::new("construction-lifecycle");
     let database = scratch.database();
 
     let mut store =
         Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
     assert_eq!(*store.open_outcome(), OpenOutcome::Created);
     assert!(store.under_construction(), "a created store is not marked");
+    write_document(
+        &mut store.begin_request(),
+        &document("a/Foo.md", "hash-1", "a body\n"),
+    );
+    let epoch = store.epoch().to_string();
+    let generation = store
+        .begin_request()
+        .write_generation()
+        .expect("the write generation");
+
     store.finish_construction().expect("finishing construction");
+    store
+        .finish_construction()
+        .expect("finishing a finished store");
     assert!(!store.under_construction());
+    assert_eq!(store.epoch(), epoch);
+    assert_eq!(
+        store
+            .begin_request()
+            .write_generation()
+            .expect("the write generation"),
+        generation
+    );
     drop(store);
 
     let reopened =
@@ -1366,23 +1155,35 @@ fn a_created_store_is_under_construction_until_its_build_finishes() {
         !reopened.under_construction(),
         "a store adopted as finished reports itself under construction"
     );
+
+    let replaced = reopened
+        .discard_and_reopen(StoredPathOrder::Sensitive)
+        .expect("discarding and reopening");
+    assert_eq!(*replaced.open_outcome(), OpenOutcome::Created);
+    assert!(replaced.under_construction());
 }
 
-/// **A store whose construction never finished is rebuilt from zero**, through
-/// the ceremony a fingerprint mismatch uses, and the reason says why.
+/// **An unfinished store refuses throwaway opens without discarding, rebuilds
+/// from zero on durable reopen (saying why), and treats a mark of any SQLite
+/// type as unfinished.**
 #[test]
-fn a_store_whose_construction_never_finished_is_rebuilt_from_zero_and_says_why() {
+fn unfinished_construction_rebuilds_any_mark_and_refuses_throwaway() {
     let scratch = Scratch::new("construction-unfinished");
     let database = scratch.database();
 
-    let mut store =
+    let mut durable =
         Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
     write_document(
-        &mut store.begin_request(),
+        &mut durable.begin_request(),
         &document("a/Foo.md", "hash-1", "a body\n"),
     );
-    let first = store.epoch().to_string();
-    drop(store);
+    let first = durable.epoch().to_string();
+    drop(durable);
+
+    let error = Store::open_throwaway(&database, StoredPathOrder::Sensitive, DERIVATION)
+        .expect_err("a throwaway over an unfinished durable store");
+    assert!(matches!(error, StoreError::Lifecycle { .. }), "{error:?}");
+    assert!(exists(&database), "the refusal removed the file");
 
     let mut rebuilt = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
         .expect("reopening an unfinished store");
@@ -1400,65 +1201,8 @@ fn a_store_whose_construction_never_finished_is_rebuilt_from_zero_and_says_why()
         stored_paths(&mut rebuilt).is_empty(),
         "the rebuild resumed over rows a build left"
     );
-}
+    drop(rebuilt);
 
-/// **An unfinished store whose order also moved is rebuilt once**, for one
-/// reason that names every input that disagreed.
-#[test]
-fn an_unfinished_store_under_another_order_is_rebuilt_once_naming_both() {
-    let scratch = Scratch::new("construction-and-order");
-    let database = scratch.database();
-
-    drop(Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating"));
-    let rebuilt = Store::open(&database, StoredPathOrder::AsciiCaseInsensitive, DERIVATION)
-        .expect("reopening a store");
-    let OpenOutcome::RebuiltFromZero(RebuildReason::Client { detail }) = rebuilt.open_outcome()
-    else {
-        panic!("the store opened as {:?}", rebuilt.open_outcome());
-    };
-    assert!(
-        detail.contains("construction")
-            && detail.contains(&format!("`{}`", StoredPathOrder::Sensitive.as_str())),
-        "the reason does not name both inputs: {detail}"
-    );
-}
-
-/// **A throwaway open over an unfinished durable store is refused** like any
-/// throwaway open over a durable one: nothing is discarded.
-#[test]
-fn a_throwaway_open_over_an_unfinished_durable_store_is_refused_and_discards_nothing() {
-    let scratch = Scratch::new("construction-throwaway");
-    let database = scratch.database();
-
-    let mut durable =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    write_document(
-        &mut durable.begin_request(),
-        &document("a/Foo.md", "hash-1", "a body\n"),
-    );
-    let epoch = durable.epoch().to_string();
-    drop(durable);
-
-    let error = Store::open_throwaway(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect_err("a throwaway over an unfinished durable store");
-    assert!(matches!(error, StoreError::Lifecycle { .. }), "{error:?}");
-    assert!(exists(&database), "the refusal removed the file");
-
-    let mut again = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
-        .expect("reopening the durable store");
-    // Still marked, so this open is the rebuild — and it is the durable open's, not the refusal's.
-    assert!(matches!(
-        again.open_outcome(),
-        OpenOutcome::RebuiltFromZero(_)
-    ));
-    assert_ne!(again.epoch(), epoch);
-    assert!(stored_paths(&mut again).is_empty());
-}
-
-/// **A mark of any type is a mark**: the open asks whether the key is set, not
-/// what it holds.
-#[test]
-fn a_mark_of_any_type_is_unfinished() {
     for (label, value) in [("text", "'yes'"), ("blob", "x'00ff'"), ("null", "NULL")] {
         let scratch = Scratch::new(&format!("construction-{label}"));
         let database = scratch.database();
@@ -1484,57 +1228,4 @@ fn a_mark_of_any_type_is_unfinished() {
             reopened.open_outcome()
         );
     }
-}
-
-/// **Finishing construction is a single-row delete.** It is not a changeset, so
-/// neither the epoch nor the write generation moves, and finishing a finished
-/// store is nothing.
-#[test]
-fn finishing_construction_moves_neither_epoch_nor_write_generation() {
-    let scratch = Scratch::new("construction-finish");
-    let database = scratch.database();
-
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    write_document(
-        &mut store.begin_request(),
-        &document("a/Foo.md", "hash-1", "a body\n"),
-    );
-    let epoch = store.epoch().to_string();
-    let generation = store
-        .begin_request()
-        .write_generation()
-        .expect("the write generation");
-
-    store.finish_construction().expect("finishing construction");
-    store
-        .finish_construction()
-        .expect("finishing a finished store");
-
-    assert_eq!(store.epoch(), epoch);
-    assert_eq!(
-        store
-            .begin_request()
-            .write_generation()
-            .expect("the write generation"),
-        generation
-    );
-    assert!(!store.under_construction());
-}
-
-/// **A deliberate discard hands back a store under construction**, because its
-/// next act is deriving the vault again.
-#[test]
-fn a_store_discarded_and_reopened_is_under_construction() {
-    let scratch = Scratch::new("construction-discard");
-    let database = scratch.database();
-
-    let mut store =
-        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
-    store.finish_construction().expect("finishing construction");
-    let replaced = store
-        .discard_and_reopen(StoredPathOrder::Sensitive)
-        .expect("discarding and reopening");
-    assert_eq!(*replaced.open_outcome(), OpenOutcome::Created);
-    assert!(replaced.under_construction());
 }

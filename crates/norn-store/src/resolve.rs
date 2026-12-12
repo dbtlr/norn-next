@@ -785,12 +785,10 @@ mod tests {
         )
     }
 
-    /// A target reaches an ignored place when the segments it spells run up to
-    /// the place's last segment, and not one segment short of it; a
-    /// one-segment target spells the stem alone and reaches no ignored place
-    /// below the root.
+    /// Targets reach ignored places from their last segment down, and root-level
+    /// ignored documents are reached by their own name.
     #[test]
-    fn a_target_reaches_an_ignored_place_from_its_last_segment_down() {
+    fn ambiguity_ignore_admits_from_last_segment_and_root_documents() {
         let nested = ignoring(&["**/drafts/**"]);
         assert!(nested.admits("notes/drafts/x.md", 2));
         assert!(!nested.admits("notes/drafts/x.md", 1));
@@ -800,24 +798,16 @@ mod tests {
         let leaf = ignoring(&["attachments/*"]);
         assert!(leaf.admits("attachments/image.md", 2));
         assert!(!leaf.admits("attachments/image.md", 1));
-    }
 
-    /// **A document at the root that a glob ignores is reached by its own
-    /// name.** The place is the document, and a one-segment target naming it
-    /// names the whole place, so it resolves.
-    #[test]
-    fn a_root_level_ignored_document_is_reached_by_its_own_name() {
         let root = ignoring(&["glossary.md"]);
         assert!(root.admits("glossary.md", 1));
         assert!(root.admits("docs/glossary.md", 1), "a path no glob matches");
     }
 
-    /// **The admitting count is the shortest target that keeps a place in
-    /// its class**: one for a place under no glob and for an ignored document
-    /// at the root, the segments from the ignored place to the leaf below it,
-    /// and two at least for an ignored place below the root.
+    /// Admitting segment counts and shallowest ignored places match the glob
+    /// set under comparison-key folding.
     #[test]
-    fn a_place_is_admitted_from_the_fewest_segments_that_name_it() {
+    fn admitting_segments_and_shallowest_ignored_place() {
         let set = ignoring(&["archive/**", "attachments/*", "glossary.md"]);
         for (path, segments) in [
             ("notes/glossary.md", 1),
@@ -830,16 +820,13 @@ mod tests {
             assert!(set.admits(path, segments), "{path}");
             assert!(!set.admits(path, segments - 1), "{path}");
         }
-    }
 
-    #[test]
-    fn a_place_is_under_the_shallowest_spelling_a_glob_matches() {
-        let set = ignoring(&["archive/**", "attachments/*", "**/drafts/**"]);
-        assert_eq!(set.ignored_place("archive/deep/glossary.md"), Some(1));
-        assert_eq!(set.ignored_place("attachments/image.md"), Some(2));
-        assert_eq!(set.ignored_place("notes/drafts/x.md"), Some(2));
-        assert_eq!(set.ignored_place("notes/glossary.md"), None);
-        assert_eq!(set.ignored_place("Archive/glossary.md"), Some(1));
-        assert_eq!(set.ignored_place("notes/Drafts/x.md"), Some(2));
+        let places = ignoring(&["archive/**", "attachments/*", "**/drafts/**"]);
+        assert_eq!(places.ignored_place("archive/deep/glossary.md"), Some(1));
+        assert_eq!(places.ignored_place("attachments/image.md"), Some(2));
+        assert_eq!(places.ignored_place("notes/drafts/x.md"), Some(2));
+        assert_eq!(places.ignored_place("notes/glossary.md"), None);
+        assert_eq!(places.ignored_place("Archive/glossary.md"), Some(1));
+        assert_eq!(places.ignored_place("notes/Drafts/x.md"), Some(2));
     }
 }

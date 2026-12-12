@@ -19,14 +19,21 @@ use norn_store::{
 };
 use norn_wire::{LinkAddressKind, LinkHealth};
 
-/// One of every fact shape, written and read back unchanged — including the
-/// optional fields that are absent, which is where a column that quietly
-/// substitutes a default shows up.
+/// One of every fact shape, derived path forms, and `byte_length` vs
+/// `body_offset` all survive the round trip unchanged.
 #[test]
-fn every_fact_shape_survives_the_round_trip() {
+fn every_fact_shape_path_forms_and_byte_length_survive_round_trip() {
     let scratch = Scratch::new("round-trip");
     let mut store = scratch.open();
     let facts = document_with_every_fact("docs/norn/glossary.md", "hash-1");
+    assert!(
+        facts.byte_length > facts.body_offset,
+        "the fixture stores a document shorter than the frame its body starts at"
+    );
+    assert_eq!(
+        facts.byte_length,
+        facts.body_offset + facts.body.len() as u64
+    );
 
     let mut request = store.begin_request();
     write_document(&mut request, &facts);
@@ -36,6 +43,9 @@ fn every_fact_shape_survives_the_round_trip() {
         .expect("a document that was just written");
 
     assert_eq!(stored.document.path, facts.path);
+    assert_eq!(stored.document.path.suffix_key(), "glossary/norn/docs/");
+    assert_eq!(stored.document.path.stem(), "glossary");
+    assert_eq!(stored.document.path.depth(), 3);
     assert_eq!(
         stored.document.content_hash,
         Some(facts.content_hash.clone())
@@ -59,26 +69,8 @@ fn every_fact_shape_survives_the_round_trip() {
         Some(r#"{"draft":false,"title":"Norn"}"#)
     );
 
+    request.finish();
     store.verify_integrity().expect("a store just written to");
-}
-
-/// The derived path forms come back as the same type that produced them, so a
-/// reader gets the suffix key and the stem without recomputing either.
-#[test]
-fn a_stored_document_carries_the_derived_path_forms() {
-    let scratch = Scratch::new("derived-path");
-    let mut store = scratch.open();
-    let facts = document("docs/norn/glossary.md", "hash-1", "a body\n");
-
-    let mut request = store.begin_request();
-    write_document(&mut request, &facts);
-    let stored = request
-        .stored_document(&facts.path)
-        .expect("reading a document")
-        .expect("a document that was just written");
-    assert_eq!(stored.path.suffix_key(), "glossary/norn/docs/");
-    assert_eq!(stored.path.stem(), "glossary");
-    assert_eq!(stored.path.depth(), 3);
 }
 
 /// A document with no frontmatter block projects `NULL`, and one with an empty
@@ -321,136 +313,122 @@ fn a_links_address_column_agrees_with_link_health_of_link() {
     store.verify_integrity().expect("a store just written to");
 }
 
-/// Links are held under normalized suffix or complete-path keys (ADR 0052,
-/// ADR 0040): an unprefixed target in either family by the classes it opens,
-/// a `./`, `../`, `/` or `vault://` target by the paths it names. Only `.md`
-/// opens two readings, of either kind; other extensions remain in the leaf.
+/// **Links are held under normalized suffix or complete-path keys (ADR 0052,
+/// ADR 0040), replaced on re-derivation, and constrained at rest to belong to
+/// their own link's document.**
 #[test]
-fn a_link_is_held_under_the_keys_a_links_to_seek_reads() {
-    let scratch = Scratch::new("link-keys");
-    let mut store = scratch.open();
-    let mut facts = document("a/b/doc.md", "hash-1", "a body\n");
-    facts.links = vec![
-        link(LinkFamily::Wikilink, None, "norn/Glossary.md"),
-        link(LinkFamily::Wikilink, None, "Notes"),
-        link(LinkFamily::Markdown, None, "../x/My%20Note.md"),
-        link(LinkFamily::Markdown, None, "foo"),
-        link(LinkFamily::Markdown, None, "/top.md"),
-        link(LinkFamily::Markdown, None, "../../../escape.md"),
-        link(LinkFamily::Wikilink, None, ""),
-        link(LinkFamily::Markdown, Some("https"), "example.com/page.md"),
-        link(LinkFamily::Wikilink, None, "picture.png"),
-        link(LinkFamily::Wikilink, None, "../relative"),
-        link(LinkFamily::Markdown, Some("vault"), "notes/X.md?raw=1"),
-        link(LinkFamily::Markdown, None, "mailto:someone@example.com"),
-        link(LinkFamily::Markdown, None, "sub%2Fc.md"),
-        link(LinkFamily::Markdown, None, "q.md?x=1"),
-        link(LinkFamily::Wikilink, Some("vault"), "Notes/v1.2"),
-    ];
-    let mut request = store.begin_request();
-    write_document(&mut request, &facts);
-    let stored = request
-        .stored_facts(&facts.path)
-        .expect("reading a document")
-        .expect("a document");
-    let key = |link: u64, _folded: &str, segments: Option<u64>| StoredLinkKey {
-        link,
-        key: _folded.to_string(),
-        segments,
-    };
-    assert_eq!(
-        stored.link_keys,
-        vec![
-            key(0, "glossary.md/norn/", Some(2)),
-            key(0, "glossary/norn/", Some(2)),
-            key(1, "notes/", Some(1)),
-            key(2, "a/x/my note.md", None),
-            key(2, "a/x/my note.md.md", None),
-            key(3, "foo/", Some(1)),
-            key(4, "top.md", None),
-            key(4, "top.md.md", None),
-            key(6, "a/b/doc.md", None),
-            key(8, "picture.png/", Some(1)),
-            key(9, "a/relative.md", None),
-            key(10, "notes/x.md", None),
-            key(10, "notes/x.md.md", None),
-            key(13, "q.md/", Some(1)),
-            key(13, "q/", Some(1)),
-            key(14, "notes/v1.2", None),
-            key(14, "notes/v1.2.md", None),
-        ]
-    );
+fn link_keys_follow_resolution_seeks_and_belong_to_their_document() {
+    // Normalized suffix and path keys + replacement on re-derivation.
+    {
+        let scratch = Scratch::new("link-keys");
+        let mut store = scratch.open();
+        let mut facts = document("a/b/doc.md", "hash-1", "a body\n");
+        facts.links = vec![
+            link(LinkFamily::Wikilink, None, "norn/Glossary.md"),
+            link(LinkFamily::Wikilink, None, "Notes"),
+            link(LinkFamily::Markdown, None, "../x/My%20Note.md"),
+            link(LinkFamily::Markdown, None, "foo"),
+            link(LinkFamily::Markdown, None, "/top.md"),
+            link(LinkFamily::Markdown, None, "../../../escape.md"),
+            link(LinkFamily::Wikilink, None, ""),
+            link(LinkFamily::Markdown, Some("https"), "example.com/page.md"),
+            link(LinkFamily::Wikilink, None, "picture.png"),
+            link(LinkFamily::Wikilink, None, "../relative"),
+            link(LinkFamily::Markdown, Some("vault"), "notes/X.md?raw=1"),
+            link(LinkFamily::Markdown, None, "mailto:someone@example.com"),
+            link(LinkFamily::Markdown, None, "sub%2Fc.md"),
+            link(LinkFamily::Markdown, None, "q.md?x=1"),
+            link(LinkFamily::Wikilink, Some("vault"), "Notes/v1.2"),
+        ];
+        let mut request = store.begin_request();
+        write_document(&mut request, &facts);
+        let stored = request
+            .stored_facts(&facts.path)
+            .expect("reading a document")
+            .expect("a document");
+        let key = |link: u64, _folded: &str, segments: Option<u64>| StoredLinkKey {
+            link,
+            key: _folded.to_string(),
+            segments,
+        };
+        assert_eq!(
+            stored.link_keys,
+            vec![
+                key(0, "glossary.md/norn/", Some(2)),
+                key(0, "glossary/norn/", Some(2)),
+                key(1, "notes/", Some(1)),
+                key(2, "a/x/my note.md", None),
+                key(2, "a/x/my note.md.md", None),
+                key(3, "foo/", Some(1)),
+                key(4, "top.md", None),
+                key(4, "top.md.md", None),
+                key(6, "a/b/doc.md", None),
+                key(8, "picture.png/", Some(1)),
+                key(9, "a/relative.md", None),
+                key(10, "notes/x.md", None),
+                key(10, "notes/x.md.md", None),
+                key(13, "q.md/", Some(1)),
+                key(13, "q/", Some(1)),
+                key(14, "notes/v1.2", None),
+                key(14, "notes/v1.2.md", None),
+            ]
+        );
 
-    // A re-derivation replaces the keys with the links they are keys of.
-    facts.links.truncate(1);
-    write_document(&mut request, &facts);
-    let again = request
-        .stored_facts(&facts.path)
-        .expect("reading a document")
-        .expect("a document");
-    assert_eq!(again.link_keys.len(), 2, "{:?}", again.link_keys);
-    request.finish();
-    store.verify_integrity().expect("a store holding link keys");
-}
+        facts.links.truncate(1);
+        write_document(&mut request, &facts);
+        let again = request
+            .stored_facts(&facts.path)
+            .expect("reading a document")
+            .expect("a document");
+        assert_eq!(again.link_keys.len(), 2, "{:?}", again.link_keys);
+        request.finish();
+        store.verify_integrity().expect("a store holding link keys");
+    }
 
-/// A key's kind is its shape: a suffix key ends in the separator and carries
-/// the segments its target spells, and a path's key does neither. The table
-/// refuses a row whose two halves disagree.
-#[test]
-fn a_link_key_carries_segments_exactly_where_it_is_a_suffix_key() {
-    let declared = ddl::statements()
-        .into_iter()
-        .find(|statement| statement.contains("CREATE TABLE link_keys"))
-        .expect("the link key table");
-    assert!(
-        declared.contains("CHECK ((segments IS NULL) = (substr(key, -1) <> '/'))"),
-        "{declared}"
-    );
-}
-
-/// **A link key belongs to its link's document**: the document a key is held
-/// beside is the one holding the link it is a key of, so a key moved onto
-/// another document, or written for another document's link, is refused at
-/// rest, while a key left on its own link's document is kept.
-#[test]
-fn a_link_key_is_held_beside_its_links_own_document() {
-    let scratch = Scratch::new("link-key-document");
-    let mut store = scratch.open();
-    let mut holder = document("a.md", "hash-a", "a body\n");
-    holder.links = vec![link(LinkFamily::Wikilink, None, "b")];
-    let other = document("b.md", "hash-b", "a body\n");
-    let mut request = store.begin_request();
-    write_document(&mut request, &holder);
-    write_document(&mut request, &other);
-    request.finish();
-    let other_document = "(SELECT id FROM documents WHERE path = 'b.md')";
-    induced_failure::execute_out_of_band(&mut store, "UPDATE link_keys SET document = document")
+    // A link key belongs to its link's document at rest.
+    {
+        let scratch = Scratch::new("link-key-document");
+        let mut store = scratch.open();
+        let mut holder = document("a.md", "hash-a", "a body\n");
+        holder.links = vec![link(LinkFamily::Wikilink, None, "b")];
+        let other = document("b.md", "hash-b", "a body\n");
+        let mut request = store.begin_request();
+        write_document(&mut request, &holder);
+        write_document(&mut request, &other);
+        request.finish();
+        let other_document = "(SELECT id FROM documents WHERE path = 'b.md')";
+        induced_failure::execute_out_of_band(
+            &mut store,
+            "UPDATE link_keys SET document = document",
+        )
         .expect("a key on its own link's document is kept");
-    induced_failure::execute_out_of_band(
-        &mut store,
-        &format!("UPDATE link_keys SET document = {other_document}"),
-    )
-    .expect_err("a key moved onto another document is kept");
-    induced_failure::execute_out_of_band(
-        &mut store,
-        &format!(
-            "INSERT INTO link_keys (link, document, key, segments)
-             SELECT link, {other_document}, 'c/', 1 FROM link_keys"
-        ),
-    )
-    .expect_err("a key written for another document's link is kept");
+        induced_failure::execute_out_of_band(
+            &mut store,
+            &format!("UPDATE link_keys SET document = {other_document}"),
+        )
+        .expect_err("a key moved onto another document is kept");
+        induced_failure::execute_out_of_band(
+            &mut store,
+            &format!(
+                "INSERT INTO link_keys (link, document, key, segments)
+                 SELECT link, {other_document}, 'c/', 1 FROM link_keys"
+            ),
+        )
+        .expect_err("a key written for another document's link is kept");
+    }
 }
 
-/// Ordinals are dense and ascending because the store assigns them from the
-/// emission order it was handed. `UNIQUE(document, ordinal)` is what keeps that
-/// true of the rows at rest, and it is declared for every fact table.
+/// **Fact emission ordinals, tag homes/folding, spanless blocks, and
+/// monotonically ascending write generations all round-trip cleanly.**
 #[test]
-fn fact_rows_keep_the_emission_order_they_were_handed() {
-    let scratch = Scratch::new("ordinals");
+fn fact_ordinals_tags_blocks_and_write_generations_round_trip() {
+    let scratch = Scratch::new("fact-round-trips");
     let mut store = scratch.open();
+    let mut request = store.begin_request();
 
-    let mut facts = document("notes.md", "hash-1", "a body\n");
-    facts.links = (0..8)
+    // Link emission ordinals (idempotent on re-write).
+    let mut link_doc = document("notes.md", "hash-1", "a body\n");
+    link_doc.links = (0..8)
         .map(|index| LinkFact {
             field: None,
             family: if index % 2 == 0 {
@@ -460,72 +438,151 @@ fn fact_rows_keep_the_emission_order_they_were_handed() {
             },
             embed: false,
             protocol: None,
-            // Every link addresses the same target from the same byte, so the
-            // only thing that can order the rows is the order they arrived in.
             target: format!("target-{index}"),
             title: None,
             anchor: None,
             span: Some(span(1, 1, 0)),
         })
         .collect();
-
-    let mut request = store.begin_request();
-    write_document(&mut request, &facts);
+    write_document(&mut request, &link_doc);
     let stored = request
-        .stored_facts(&facts.path)
+        .stored_facts(&link_doc.path)
         .expect("reading a document")
         .expect("a document");
-    assert_eq!(written_links(&stored), facts.links);
-
-    // Writing the same document again produces the same rows rather than a
-    // second copy of them.
-    write_document(&mut request, &facts);
+    assert_eq!(written_links(&stored), link_doc.links);
+    write_document(&mut request, &link_doc);
     let again = request
-        .stored_facts(&facts.path)
+        .stored_facts(&link_doc.path)
         .expect("reading a document")
         .expect("a document");
-    assert_eq!(written_links(&again), facts.links);
+    assert_eq!(written_links(&again), link_doc.links);
+
+    // Tags stored as written with their home and fold.
+    let mut tag_doc = document("tags.md", "hash-1", "a body\n");
+    tag_doc.tags = vec![
+        TagFact {
+            name: "Work".to_string(),
+            source: TagSource::Body,
+            span: Some(span(1, 1, 0)),
+        },
+        TagFact {
+            name: "work".to_string(),
+            source: TagSource::Frontmatter,
+            span: None,
+        },
+        TagFact {
+            name: "Area/Sub-Project".to_string(),
+            source: TagSource::Body,
+            span: Some(span(2, 3, 20)),
+        },
+        TagFact {
+            name: "Über".to_string(),
+            source: TagSource::Body,
+            span: Some(span(3, 1, 40)),
+        },
+    ];
+    write_document(&mut request, &tag_doc);
+    let stored_tags = request
+        .stored_facts(&tag_doc.path)
+        .expect("reading a document")
+        .expect("a document");
+    assert_eq!(written_tags(&stored_tags), tag_doc.tags);
+    assert_eq!(
+        stored_tags
+            .tags
+            .iter()
+            .map(|tag| tag.folded_name.as_str())
+            .collect::<Vec<&str>>(),
+        ["work", "work", "area/sub-project", "über"]
+    );
+
+    // Block ids with and without spans.
+    let mut block_doc = document("blocks.md", "hash-1", "a body\n");
+    block_doc.blocks = vec![
+        BlockFact {
+            block_id: "with".to_string(),
+            span: Some(span(4, 1, 30)),
+        },
+        BlockFact {
+            block_id: "without".to_string(),
+            span: None,
+        },
+    ];
+    write_document(&mut request, &block_doc);
+    let stored_blocks = request
+        .stored_facts(&block_doc.path)
+        .expect("reading a document")
+        .expect("a document");
+    assert_eq!(stored_blocks.blocks, block_doc.blocks);
+
+    // Generations ascend across consecutive writes.
+    let mut generations = Vec::new();
+    for (index, name) in ["one.md", "two.md", "three.md"].iter().enumerate() {
+        write_document(
+            &mut request,
+            &document(name, &format!("hash-{index}"), "a body\n"),
+        );
+        generations.push(
+            request
+                .stored_document(&path(name))
+                .expect("reading a document")
+                .expect("a document")
+                .generation,
+        );
+    }
+    assert!(
+        generations.windows(2).all(|pair| pair[0] < pair[1]),
+        "{generations:?} is not ascending"
+    );
 }
 
-/// The guard behind that: every fact table declares its ordinal unique within a
-/// document, so a second row claiming one position cannot be at rest whatever
-/// the crate's own write loop does.
+/// **DDL structural invariants: link-key suffix check, unique ordinals per
+/// fact table, candidate-rank bound, finding class/path tables, and whole
+/// nullable span triples.**
 #[test]
-fn every_fact_table_declares_its_ordinal_unique_within_a_document() {
-    let declared: Vec<String> = ddl::statements()
-        .into_iter()
+fn ddl_check_constraints_ordinals_spans_and_finding_key_tables() {
+    let declared = ddl::statements();
+
+    // Link key segments <-> suffix separator check.
+    let link_keys = declared
+        .iter()
+        .find(|statement| statement.contains("CREATE TABLE link_keys"))
+        .expect("the link key table");
+    assert!(
+        link_keys.contains("CHECK ((segments IS NULL) = (substr(key, -1) <> '/'))"),
+        "{link_keys}"
+    );
+
+    // Unique (document, ordinal) on every fact table.
+    let unique_indexes: Vec<&String> = declared
+        .iter()
         .filter(|statement| statement.contains("UNIQUE INDEX"))
         .collect();
     for table in ["links", "headings", "blocks", "document_tags"] {
         let needle = format!("ON {table}(document, ordinal)");
         assert!(
-            declared.iter().any(|statement| statement.contains(&needle)),
-            "`{table}` does not declare `{needle}`: {declared:?}"
+            unique_indexes
+                .iter()
+                .any(|statement| statement.contains(&needle)),
+            "`{table}` does not declare `{needle}`: {unique_indexes:?}"
         );
     }
-}
 
-/// The bound the API states and the bound the schema enforces are one number,
-/// because the statement builds its `CHECK` out of the constant.
-#[test]
-fn the_candidate_rank_check_is_built_from_the_bound_the_api_states() {
-    let declared = ddl::statements()
-        .into_iter()
+    // Candidate rank check built from CANDIDATE_HEAD.
+    let candidates = declared
+        .iter()
         .find(|statement| statement.contains("CREATE TABLE finding_candidates"))
         .expect("the candidate table");
     assert!(
-        declared.contains(&format!(
+        candidates.contains(&format!(
             "CHECK (rank BETWEEN 0 AND {})",
             norn_store::CANDIDATE_HEAD - 1
         )),
-        "{declared}"
+        "{candidates}"
     );
-}
 
-/// Class memberships are a set, so every reading reaches the finding once.
-#[test]
-fn a_findings_class_membership_is_a_set_of_rows() {
-    let declared = ddl::statements();
+    // Finding class memberships and path keys live in dedicated WITHOUT ROWID
+    // cascading tables with indexes.
     let findings = declared
         .iter()
         .find(|statement| statement.contains("CREATE TABLE findings "))
@@ -534,73 +591,39 @@ fn a_findings_class_membership_is_a_set_of_rows() {
         !findings.contains("class_key"),
         "`findings` carries a single-valued class column: {findings}"
     );
-
     let membership = declared
         .iter()
         .find(|statement| statement.contains("CREATE TABLE finding_classes "))
         .expect("the class membership table");
-    // One row per pair, and the pair is the row rather than a payload beside one.
     assert!(
         membership.contains("PRIMARY KEY (finding, class_key)")
-            && membership.contains("WITHOUT ROWID"),
+            && membership.contains("WITHOUT ROWID")
+            && membership.contains("REFERENCES findings(id) ON DELETE CASCADE")
+            && !membership.contains("path_key"),
         "{membership}"
     );
-    // A finding's memberships are parts of it, so they go when it goes.
-    assert!(
-        membership.contains("REFERENCES findings(id) ON DELETE CASCADE"),
-        "{membership}"
-    );
-    assert!(
-        declared
-            .iter()
-            .any(|statement| statement.contains("INDEX finding_classes_class_key ")),
-        "the class direction of findings maintenance has no index to seek through"
-    );
-}
-
-/// **A finding's path keys are rows in a table of their own.** A class discard
-/// is a prefix range, and a path key such as `glossary/x.md` sorts inside the
-/// range the class `glossary/` opens, so path keys held beside class keys would
-/// be taken by a class no change to them moves. The table is `WITHOUT ROWID`
-/// with the pair as its key, cascades from the finding, and is indexed by the
-/// key the path discard seeks.
-#[test]
-fn a_findings_path_keys_are_rows_in_their_own_table() {
-    let declared = ddl::statements();
     let paths = declared
         .iter()
         .find(|statement| statement.contains("CREATE TABLE finding_paths "))
         .expect("the path-key table");
     assert!(
-        paths.contains("PRIMARY KEY (finding, path_key)") && paths.contains("WITHOUT ROWID"),
+        paths.contains("PRIMARY KEY (finding, path_key)")
+            && paths.contains("WITHOUT ROWID")
+            && paths.contains("REFERENCES findings(id) ON DELETE CASCADE"),
         "{paths}"
-    );
-    assert!(
-        paths.contains("REFERENCES findings(id) ON DELETE CASCADE"),
-        "{paths}"
-    );
-    let classes = declared
-        .iter()
-        .find(|statement| statement.contains("CREATE TABLE finding_classes "))
-        .expect("the class membership table");
-    assert!(
-        !classes.contains("path_key"),
-        "`finding_classes` holds path keys beside class keys: {classes}"
     );
     assert!(
         declared
             .iter()
-            .any(|statement| statement.contains("INDEX finding_paths_path_key ")),
-        "the path direction of findings maintenance has no index to seek through"
+            .any(|statement| statement.contains("INDEX finding_classes_class_key "))
     );
-}
+    assert!(
+        declared
+            .iter()
+            .any(|statement| statement.contains("INDEX finding_paths_path_key "))
+    );
 
-/// A nullable span triple is all three columns or none. The reader turns a
-/// partial triple into no span at all, so a row carrying one would be a position
-/// silently thrown away — the `CHECK` is what means the writer cannot make one.
-#[test]
-fn a_nullable_span_triple_is_declared_whole() {
-    let declared = ddl::statements();
+    // Nullable span triples are all-or-none.
     for table in ["blocks", "document_tags", "findings"] {
         let statement = declared
             .iter()
@@ -647,19 +670,11 @@ fn index_shape(declared: &[String], index: &str) -> (String, Option<String>) {
     (columns, predicate)
 }
 
-/// Each field-pillar index holds only the rows its reads can match: a value
-/// seek never walks presence rows, a presence seek never walks value rows, and
-/// a field sort pages the marker rows alone. The predicate is what a seek on
-/// the index is allowed to skip, so dropping one widens every read of it. A
-/// value and a presence index carry the path in the answer's order after the
-/// key and the value or the container, so a page a part drives seeks its
-/// documents from where it resumes (NORN-390).
+/// **Field-pillar partial indexes hold only matching rows, derived path forms
+/// live in one home, and only read indexes are declared.**
 #[test]
-fn a_field_index_holds_only_the_rows_its_reads_match() {
+fn ddl_field_partial_indexes_and_single_home_derived_columns() {
     let declared = ddl::statements();
-    // The negative control: an index over every row reads as having no
-    // predicate, so the check below is known to tell a partial index from a
-    // whole one rather than finding a predicate everywhere.
     assert_eq!(
         index_shape(&declared, "documents_path"),
         ("path".to_string(), None),
@@ -703,20 +718,11 @@ fn a_field_index_holds_only_the_rows_its_reads_match() {
             "`{index}` is not declared over `({columns}) WHERE {predicate}`"
         );
     }
-}
 
-/// The columns nothing reads are not columns. The stem and the segment count are
-/// functions of the path, derived where the path is read, so a second home for
-/// either is a spelling that can disagree with it.
-#[test]
-fn a_derived_path_form_has_one_home() {
-    let declared = ddl::statements();
     let documents = declared
         .iter()
         .find(|statement| statement.contains("CREATE TABLE documents "))
         .expect("the documents table");
-    // The positive control: a column the table does carry, so the check above
-    // is known to be able to find one rather than vacuously finding none.
     assert!(
         declares_column(documents, "path"),
         "the column detector cannot find `path`, which `documents` does carry: {documents}"
@@ -735,7 +741,6 @@ fn a_derived_path_form_has_one_home() {
         !declares_column(tombstones, "stem"),
         "`tombstones` carries a `stem` column: {tombstones}"
     );
-    // And no index stands over a column no statement reads.
     for absent in [
         "documents_stem",
         "tombstones_stem",
@@ -753,16 +758,6 @@ fn a_derived_path_form_has_one_home() {
             "`{absent}` is declared, and no statement in this build reads it"
         );
     }
-    // The fifteen that stay, because a statement in this build reads each: the
-    // resolution ladder's suffix and path comparison seeks, the order a heal's page seeks on a vault that
-    // folds ASCII case, the class and path directions of findings maintenance, the
-    // schema-key discard's two ranges, the two change feeds, each of which is
-    // answered out of its own index without the row being read at all, the
-    // documents a find's tag part names, the links a links-to part seeks under
-    // its comparison key, a link's own keys, which a links-to part reads beside
-    // the one it sought and a link row's discard cascades through, and the
-    // heading readings, slugs and block identifiers the anchor predicate
-    // seeks in one document.
     for present in [
         "document_tags_folded_name",
         "documents_suffix_key",
@@ -789,103 +784,94 @@ fn a_derived_path_form_has_one_home() {
     }
 }
 
-/// A delete is hard: the document row goes, the cascade takes everything derived
-/// from it, and a tombstone records the death in the same transaction.
+/// **Hard deletes cascade derived rows and record tombstones, including for
+/// underived paths and quarantine provenance.**
 #[test]
-fn a_delete_takes_the_derived_rows_and_leaves_a_tombstone() {
-    let scratch = Scratch::new("delete");
-    let mut store = scratch.open();
-    let facts = document_with_every_fact("docs/norn/glossary.md", "hash-1");
+fn deletes_underived_deaths_and_quarantine_provenance_record_tombstones() {
+    // Hard delete cascades derived rows and leaves tombstone with hash.
+    {
+        let scratch = Scratch::new("delete");
+        let mut store = scratch.open();
+        let facts = document_with_every_fact("docs/norn/glossary.md", "hash-1");
 
-    let mut request = store.begin_request();
-    write_document(&mut request, &facts);
-    let deletion = record_death(&mut request, &facts.path, Provenance::HealPrune);
-    assert_eq!(deletion.documents_deleted, 1);
-    assert_eq!(deletion.tombstones_recorded, 1);
+        let mut request = store.begin_request();
+        write_document(&mut request, &facts);
+        let deletion = record_death(&mut request, &facts.path, Provenance::HealPrune);
+        assert_eq!(deletion.documents_deleted, 1);
+        assert_eq!(deletion.tombstones_recorded, 1);
 
-    assert_eq!(
-        request
-            .stored_facts(&facts.path)
-            .expect("reading a document"),
-        None
-    );
-    let tombstone = request
-        .stored_tombstone(&facts.path)
-        .expect("reading a tombstone")
-        .expect("a tombstone");
-    assert_eq!(tombstone.path, facts.path);
-    assert_eq!(tombstone.last_content_hash.as_deref(), Some("hash-1"));
-    assert_eq!(tombstone.provenance, Provenance::HealPrune);
-    assert_eq!(Some(tombstone.generation), deletion.generation);
+        assert_eq!(
+            request
+                .stored_facts(&facts.path)
+                .expect("reading a document"),
+            None
+        );
+        let tombstone = request
+            .stored_tombstone(&facts.path)
+            .expect("reading a tombstone")
+            .expect("a tombstone");
+        assert_eq!(tombstone.path, facts.path);
+        assert_eq!(tombstone.last_content_hash.as_deref(), Some("hash-1"));
+        assert_eq!(tombstone.provenance, Provenance::HealPrune);
+        assert_eq!(Some(tombstone.generation), deletion.generation);
 
-    let pillars = request.pillars().expect("a pillar report");
-    assert_eq!(pillars.documents, 0);
-    assert_eq!(pillars.tombstones, 1);
+        let pillars = request.pillars().expect("a pillar report");
+        assert_eq!(pillars.documents, 0);
+        assert_eq!(pillars.tombstones, 1);
 
-    request.finish();
-    // The cascade left nothing referencing a document that is not there.
-    store.verify_integrity().expect("a store after a delete");
+        request.finish();
+        store.verify_integrity().expect("a store after a delete");
+    }
+
+    // Underived path death records a hash-less tombstone with documents_deleted = 0.
+    {
+        let scratch = Scratch::new("unknown-delete");
+        let mut store = scratch.open();
+        let missing = path("never/derived.md");
+
+        let mut request = store.begin_request();
+        let deletion = record_death(&mut request, &missing, Provenance::WatcherRemoval);
+        assert_eq!(deletion.documents_deleted, 0);
+        assert_eq!(deletion.tombstones_recorded, 1);
+
+        let tombstone = request
+            .stored_tombstone(&missing)
+            .expect("reading a tombstone")
+            .expect("a tombstone");
+        assert_eq!(tombstone.last_content_hash, None);
+        assert_eq!(tombstone.provenance, Provenance::WatcherRemoval);
+        assert_eq!(request.counters().get("documents_deleted"), Some(0));
+        assert_eq!(request.counters().get("tombstones_recorded"), Some(1));
+    }
+
+    // Quarantine death records under Provenance::Quarantine and passes integrity.
+    {
+        let scratch = Scratch::new("quarantine-provenance");
+        let mut store = scratch.open();
+        let subject = path("undecodable.md");
+
+        let mut request = store.begin_request();
+        write_document(&mut request, &document(subject.as_str(), "hash-1", "one\n"));
+        record_death(&mut request, &subject, Provenance::Quarantine);
+
+        let tombstone = request
+            .stored_tombstone(&subject)
+            .expect("reading a tombstone")
+            .expect("a tombstone");
+        assert_eq!(tombstone.provenance, Provenance::Quarantine);
+        assert_eq!(tombstone.last_content_hash.as_deref(), Some("hash-1"));
+
+        request.finish();
+        store
+            .verify_integrity()
+            .expect("a store after a quarantine");
+    }
 }
 
-/// A death entered for a path nothing had derived is still recorded, without
-/// a hash. The entry does not check that a row stood: every producer enters a
-/// death only where it found a stored document row (see
-/// [`norn_store::Change::Death`]), so this pins the entry's own contract, not a
-/// state a producer reaches.
+/// **Tombstones hold the most recent death, retain the recorded hash across a
+/// hash-less re-death, and are cleared by an upsert.**
 #[test]
-fn a_death_learned_for_an_underived_path_is_still_recorded() {
-    let scratch = Scratch::new("unknown-delete");
-    let mut store = scratch.open();
-    let missing = path("never/derived.md");
-
-    let mut request = store.begin_request();
-    let deletion = record_death(&mut request, &missing, Provenance::WatcherRemoval);
-    assert_eq!(deletion.documents_deleted, 0);
-    assert_eq!(deletion.tombstones_recorded, 1);
-
-    let tombstone = request
-        .stored_tombstone(&missing)
-        .expect("reading a tombstone")
-        .expect("a tombstone");
-    assert_eq!(tombstone.last_content_hash, None);
-    assert_eq!(tombstone.provenance, Provenance::WatcherRemoval);
-    assert_eq!(request.counters().get("documents_deleted"), Some(0));
-    assert_eq!(request.counters().get("tombstones_recorded"), Some(1));
-}
-
-/// A quarantine is a death of the derived row and not of the file, so it is its
-/// own provenance: reading it back as a prune or a removal would say the path
-/// left the vault.
-#[test]
-fn a_quarantine_death_is_recorded_under_its_own_provenance() {
-    let scratch = Scratch::new("quarantine-provenance");
-    let mut store = scratch.open();
-    let subject = path("undecodable.md");
-
-    let mut request = store.begin_request();
-    write_document(&mut request, &document(subject.as_str(), "hash-1", "one\n"));
-    record_death(&mut request, &subject, Provenance::Quarantine);
-
-    let tombstone = request
-        .stored_tombstone(&subject)
-        .expect("reading a tombstone")
-        .expect("a tombstone");
-    assert_eq!(tombstone.provenance, Provenance::Quarantine);
-    assert_eq!(tombstone.last_content_hash.as_deref(), Some("hash-1"));
-
-    request.finish();
-    // The closed vocabulary is checked rather than trusted, so a provenance the
-    // store writes has to be one the integrity check admits.
-    store
-        .verify_integrity()
-        .expect("a store after a quarantine");
-}
-
-/// One row per path, holding the most recent death — and an upsert clears the
-/// same-path tombstone, so the two pillars stay disjoint over stored paths: a
-/// path holds a document row, or a tombstone, or neither, never both.
-#[test]
-fn a_tombstone_holds_the_most_recent_death_and_an_upsert_clears_it() {
+fn tombstone_re_death_hash_retention_and_upsert_clear() {
     let scratch = Scratch::new("re-death");
     let mut store = scratch.open();
     let subject = path("glossary.md");
@@ -894,27 +880,20 @@ fn a_tombstone_holds_the_most_recent_death_and_an_upsert_clears_it() {
     write_document(&mut request, &document(subject.as_str(), "hash-1", "one\n"));
     let first = record_death(&mut request, &subject, Provenance::WatcherRemoval);
 
-    write_document(&mut request, &document(subject.as_str(), "hash-2", "two\n"));
-    let second = record_death(&mut request, &subject, Provenance::PlanDelete);
-
-    let tombstone = request
+    // Hash-less re-death keeps the recorded hash while updating provenance & generation.
+    let again = record_death(&mut request, &subject, Provenance::HealPrune);
+    assert_eq!(again.documents_deleted, 0);
+    let retained = request
         .stored_tombstone(&subject)
         .expect("reading a tombstone")
         .expect("a tombstone");
-    assert_eq!(tombstone.last_content_hash.as_deref(), Some("hash-2"));
-    assert_eq!(tombstone.provenance, Provenance::PlanDelete);
-    assert_eq!(Some(tombstone.generation), second.generation);
-    assert!(second.generation > first.generation);
-    assert_eq!(request.pillars().expect("a pillar report").tombstones, 1);
+    assert_eq!(retained.last_content_hash.as_deref(), Some("hash-1"));
+    assert_eq!(retained.provenance, Provenance::HealPrune);
+    assert_eq!(Some(retained.generation), again.generation);
+    assert!(again.generation > first.generation);
 
-    // Recreated, the path holds a document row and nothing else: the upsert
-    // clears the tombstone its earlier death left. The live row reaches the feed
-    // at a newer generation, so the death feed stops replaying a death the path
-    // has outlived.
-    write_document(
-        &mut request,
-        &document(subject.as_str(), "hash-3", "three\n"),
-    );
+    // Revival clears the tombstone; subsequent death records the new hash.
+    write_document(&mut request, &document(subject.as_str(), "hash-2", "two\n"));
     assert!(
         request
             .stored_document(&subject)
@@ -925,115 +904,47 @@ fn a_tombstone_holds_the_most_recent_death_and_an_upsert_clears_it() {
         request
             .stored_tombstone(&subject)
             .expect("reading a tombstone")
-            .is_none(),
-        "the upsert did not clear the tombstone the path's earlier death left"
+            .is_none()
     );
-    assert_eq!(
-        request.pillars().expect("a pillar report").tombstones,
-        0,
-        "the tombstone pillar still holds a death for a path that is live"
-    );
-}
+    assert_eq!(request.pillars().expect("a pillar report").tombstones, 0);
 
-/// **A re-death keeps the hash already recorded.** The hash is what
-/// move-following matches a live holder by, and a death learned from a path
-/// that is already absent has nothing to hash — so overwriting with nothing
-/// would leave a tombstone no move could be followed through.
-#[test]
-fn a_re_death_with_no_hash_of_its_own_keeps_the_one_recorded() {
-    let scratch = Scratch::new("re-death-hash");
-    let mut store = scratch.open();
-    let subject = path("glossary.md");
-
-    let mut request = store.begin_request();
-    write_document(&mut request, &document(subject.as_str(), "hash-1", "one\n"));
-    record_death(&mut request, &subject, Provenance::WatcherRemoval);
-
-    // A second death for the same path, learned when nothing is there to hash:
-    // the heal found it absent after the watcher had already reported it gone.
-    let again = record_death(&mut request, &subject, Provenance::HealPrune);
-    assert_eq!(
-        again.documents_deleted, 0,
-        "there was a document row to remove"
-    );
-
+    let second = record_death(&mut request, &subject, Provenance::PlanDelete);
     let tombstone = request
         .stored_tombstone(&subject)
         .expect("reading a tombstone")
         .expect("a tombstone");
-    assert_eq!(
-        tombstone.last_content_hash.as_deref(),
-        Some("hash-1"),
-        "the re-death overwrote the hash move-following matches a holder by"
-    );
-    // Everything the second death did know is the most recent answer.
-    assert_eq!(tombstone.provenance, Provenance::HealPrune);
-    assert_eq!(Some(tombstone.generation), again.generation);
+    assert_eq!(tombstone.last_content_hash.as_deref(), Some("hash-2"));
+    assert_eq!(tombstone.provenance, Provenance::PlanDelete);
+    assert_eq!(Some(tombstone.generation), second.generation);
+    assert!(second.generation > again.generation);
+    assert_eq!(request.pillars().expect("a pillar report").tombstones, 1);
 
-    // A revival and a later death record the newer hash — through a fresh
-    // insert, not the write's replace-with-newer arm: the revival cleared the
-    // tombstone, so this death conflicts with nothing. A standing tombstone is
-    // only ever reached by a hash-less re-death, which is what keeps that arm
-    // vacuous — see `Change::Death`.
-    write_document(&mut request, &document(subject.as_str(), "hash-2", "two\n"));
-    record_death(&mut request, &subject, Provenance::PlanDelete);
-    assert_eq!(
+    write_document(
+        &mut request,
+        &document(subject.as_str(), "hash-3", "three\n"),
+    );
+    assert!(
         request
             .stored_tombstone(&subject)
             .expect("reading a tombstone")
-            .expect("a tombstone")
-            .last_content_hash
-            .as_deref(),
-        Some("hash-2")
+            .is_none()
     );
+    assert_eq!(request.pillars().expect("a pillar report").tombstones, 0);
 }
 
-/// `byte_length` is the whole document's size, which for a document with a
-/// frontmatter block is not its body's. The store takes it rather than deriving
-/// one, so a caller that named a frame named the size that goes with it.
+/// **Documents with mismatched frame/body byte lengths and unnormalized paths
+/// are refused.**
 #[test]
-fn byte_length_is_the_document_and_not_the_body() {
-    let scratch = Scratch::new("byte-length");
-    let mut store = scratch.open();
-    let facts = document_with_every_fact("docs/norn/glossary.md", "hash-1");
-    assert!(
-        facts.byte_length > facts.body_offset,
-        "the fixture stores a document shorter than the frame its body starts at"
-    );
-    assert_eq!(
-        facts.byte_length,
-        facts.body_offset + facts.body.len() as u64
-    );
+fn invalid_document_sizes_and_unnormalized_paths_are_refused() {
+    assert!(norn_store::DocumentPath::new("../escape.md").is_err());
+    let ok = DocumentFacts::new(path("docs/note.md"), "hash-1", "a body\n", 7);
+    assert_eq!(ok.byte_length, 7);
 
-    let mut request = store.begin_request();
-    write_document(&mut request, &facts);
-    let stored = request
-        .stored_document(&facts.path)
-        .expect("reading a document")
-        .expect("a document");
-    assert_eq!(stored.byte_length, Some(facts.byte_length));
-    assert_eq!(stored.body_offset, Some(facts.body_offset));
-}
-
-/// **A document whose frame and body do not account for its size is refused.**
-/// The body runs to the end of the document, so the three numbers are checkable
-/// against one another — and a body offset past the end of the document would
-/// turn every span stored beside it into an offset outside the file. This is the
-/// one write path for a document row, so it is where the check lives.
-#[test]
-fn a_document_whose_numbers_do_not_add_up_is_refused() {
     let scratch = Scratch::new("document-size");
     let mut store = scratch.open();
     let subject = path("docs/norn/glossary.md");
 
-    for (body_offset, byte_length) in [
-        // A frame past the end of the document it claims to be inside.
-        (1_000, 3),
-        // A document larger than the frame and body that account for it.
-        (0, 4_096),
-        // And smaller.
-        (4, 5),
-    ] {
+    for (body_offset, byte_length) in [(1_000, 3), (0, 4_096), (4, 5)] {
         let mut facts = document(subject.as_str(), "hash-1", "a body\n");
         facts.body_offset = body_offset;
         facts.byte_length = byte_length;
@@ -1063,116 +974,4 @@ fn a_document_whose_numbers_do_not_add_up_is_refused() {
         None,
         "a refused document reached the table"
     );
-}
-
-/// Generations order every write in the store, across documents and across
-/// kinds of write. A clock does not.
-#[test]
-fn every_write_takes_the_next_generation() {
-    let scratch = Scratch::new("generations");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-
-    let mut generations = Vec::new();
-    for (index, name) in ["one.md", "two.md", "three.md"].iter().enumerate() {
-        write_document(
-            &mut request,
-            &document(name, &format!("hash-{index}"), "a body\n"),
-        );
-        generations.push(
-            request
-                .stored_document(&path(name))
-                .expect("reading a document")
-                .expect("a document")
-                .generation,
-        );
-    }
-    assert!(
-        generations.windows(2).all(|pair| pair[0] < pair[1]),
-        "{generations:?} is not ascending"
-    );
-}
-
-/// A path the filesystem seam would never produce is refused before it reaches a
-/// column, so the index cannot hold a key that addresses the wrong documents.
-#[test]
-fn a_document_facts_value_cannot_be_built_from_an_unnormalized_path() {
-    assert!(norn_store::DocumentPath::new("../escape.md").is_err());
-    let ok = DocumentFacts::new(path("docs/note.md"), "hash-1", "a body\n", 7);
-    assert_eq!(ok.byte_length, 7);
-}
-
-/// Tags are recorded as written, from both homes, each beside its fold: the
-/// written name is what a report shows, and the fold is what a comparison
-/// reads, so `#Work` and `#work` are two rows of one tag.
-#[test]
-fn a_tag_is_stored_as_written_and_says_which_home_it_came_from() {
-    let scratch = Scratch::new("tags");
-    let mut store = scratch.open();
-    let mut facts = document("notes.md", "hash-1", "a body\n");
-    facts.tags = vec![
-        TagFact {
-            name: "Work".to_string(),
-            source: TagSource::Body,
-            span: Some(span(1, 1, 0)),
-        },
-        TagFact {
-            name: "work".to_string(),
-            source: TagSource::Frontmatter,
-            span: None,
-        },
-        TagFact {
-            name: "Area/Sub-Project".to_string(),
-            source: TagSource::Body,
-            span: Some(span(2, 3, 20)),
-        },
-        TagFact {
-            name: "Über".to_string(),
-            source: TagSource::Body,
-            span: Some(span(3, 1, 40)),
-        },
-    ];
-
-    let mut request = store.begin_request();
-    write_document(&mut request, &facts);
-    let stored = request
-        .stored_facts(&facts.path)
-        .expect("reading a document")
-        .expect("a document");
-    assert_eq!(written_tags(&stored), facts.tags);
-    assert_eq!(
-        stored
-            .tags
-            .iter()
-            .map(|tag| tag.folded_name.as_str())
-            .collect::<Vec<&str>>(),
-        ["work", "work", "area/sub-project", "über"]
-    );
-}
-
-/// A block id with no locatable position is stored with none, rather than with a
-/// position that was invented for it.
-#[test]
-fn a_block_id_with_no_span_is_stored_without_one() {
-    let scratch = Scratch::new("blocks");
-    let mut store = scratch.open();
-    let mut facts = document("notes.md", "hash-1", "a body\n");
-    facts.blocks = vec![
-        BlockFact {
-            block_id: "with".to_string(),
-            span: Some(span(4, 1, 30)),
-        },
-        BlockFact {
-            block_id: "without".to_string(),
-            span: None,
-        },
-    ];
-
-    let mut request = store.begin_request();
-    write_document(&mut request, &facts);
-    let stored = request
-        .stored_facts(&facts.path)
-        .expect("reading a document")
-        .expect("a document");
-    assert_eq!(stored.blocks, facts.blocks);
 }

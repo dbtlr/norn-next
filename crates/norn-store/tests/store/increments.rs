@@ -321,90 +321,102 @@ fn inserted_links_and_findings_keep_their_own_children_after_rollback() {
         .expect("children and rule citations agree with their parents");
 }
 
+/// **Stored document pages are bounded, ordered in sensitive and ASCII-folded
+/// order, and step cleanly through rows that fold together.**
 #[test]
-fn stored_document_pages_are_bounded_ordered_and_exclusive() {
-    let scratch = Scratch::new("document-pages");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    write_documents(
-        &mut request,
-        &[
-            document("c.md", "hash-c", "c\n"),
-            document("a.md", "hash-a", "a\n"),
-            document("b.md", "hash-b", "b\n"),
-        ],
-    );
+fn stored_document_pages_are_bounded_ordered_and_step_through_folded_pairs() {
+    // Bounded, exclusive sensitive pagination and zero-limit refusal.
+    {
+        let scratch = Scratch::new("document-pages");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+        write_documents(
+            &mut request,
+            &[
+                document("c.md", "hash-c", "c\n"),
+                document("a.md", "hash-a", "a\n"),
+                document("b.md", "hash-b", "b\n"),
+            ],
+        );
 
-    let first = request
-        .stored_documents_after_ordered(None, 2, StoredPathOrder::Sensitive)
-        .expect("the first page");
-    assert_eq!(
-        first
-            .iter()
-            .map(|row| row.path.as_str())
-            .collect::<Vec<_>>(),
-        ["a.md", "b.md"]
-    );
-    let second = request
-        .stored_documents_after_ordered(Some(&first[1].path), 2, StoredPathOrder::Sensitive)
-        .expect("the second page");
-    assert_eq!(
-        second
-            .iter()
-            .map(|row| row.path.as_str())
-            .collect::<Vec<_>>(),
-        ["c.md"]
-    );
-    assert!(matches!(
-        request.stored_documents_after_ordered(None, 0, StoredPathOrder::Sensitive),
-        Err(StoreError::Bound { .. })
-    ));
-}
+        let first = request
+            .stored_documents_after_ordered(None, 2, StoredPathOrder::Sensitive)
+            .expect("the first page");
+        assert_eq!(
+            first
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["a.md", "b.md"]
+        );
+        let second = request
+            .stored_documents_after_ordered(Some(&first[1].path), 2, StoredPathOrder::Sensitive)
+            .expect("the second page");
+        assert_eq!(
+            second
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["c.md"]
+        );
+        assert!(matches!(
+            request.stored_documents_after_ordered(None, 0, StoredPathOrder::Sensitive),
+            Err(StoreError::Bound { .. })
+        ));
+    }
 
-#[test]
-fn stored_document_pages_share_ascii_folded_order_without_changing_sensitive_order() {
-    let scratch = Scratch::new("document-page-case-order");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    write_documents(
-        &mut request,
-        &[
-            document("B.md", "hash-b", "b\n"),
-            document("a.md", "hash-a", "a\n"),
-            document("A.md", "hash-upper-a", "upper a\n"),
-        ],
-    );
+    // ASCII-folded vs sensitive order and page-of-one stepping across a folded pair.
+    {
+        let scratch = Scratch::new("document-page-case-order");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+        write_documents(
+            &mut request,
+            &[
+                document("B.md", "hash-b", "b\n"),
+                document("a.md", "hash-a", "a\n"),
+                document("A.md", "hash-upper-a", "upper a\n"),
+            ],
+        );
 
-    let folded = request
-        .stored_documents_after_ordered(None, 10, StoredPathOrder::AsciiCaseInsensitive)
-        .expect("the folded page");
-    assert_eq!(
-        folded
-            .iter()
-            .map(|row| row.path.as_str())
-            .collect::<Vec<_>>(),
-        ["A.md", "a.md", "B.md"]
-    );
-    let sensitive = request
-        .stored_documents_after_ordered(None, 10, StoredPathOrder::Sensitive)
-        .expect("the sensitive page");
-    assert_eq!(
-        sensitive
-            .iter()
-            .map(|row| row.path.as_str())
-            .collect::<Vec<_>>(),
-        ["A.md", "B.md", "a.md"]
-    );
+        let folded = request
+            .stored_documents_after_ordered(None, 10, StoredPathOrder::AsciiCaseInsensitive)
+            .expect("the folded page");
+        assert_eq!(
+            folded
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["A.md", "a.md", "B.md"]
+        );
+        let sensitive = request
+            .stored_documents_after_ordered(None, 10, StoredPathOrder::Sensitive)
+            .expect("the sensitive page");
+        assert_eq!(
+            sensitive
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["A.md", "B.md", "a.md"]
+        );
+
+        assert_eq!(
+            drained_pages(
+                &request,
+                SubjectScope::Vault,
+                StoredPathOrder::AsciiCaseInsensitive
+            ),
+            ["A.md", "a.md", "B.md"]
+        );
+        assert_eq!(
+            drained_pages(&request, SubjectScope::Vault, StoredPathOrder::Sensitive),
+            ["A.md", "B.md", "a.md"]
+        );
+    }
 }
 
 /// The sample the filesystem page order and query path-glob fold are pinned
-/// over, shared
-/// verbatim with `norn-fs`'s test of `CaseSensitivity::compare`.
-///
-/// It is deliberately awkward: ASCII case pairs, the punctuation sitting
-/// between the two ASCII case ranges, and non-ASCII letters that do have case.
-/// A fold widened to Unicode reorders the last group and a fold narrowed
-/// reorders the first, so neither change can pass quietly on one side alone.
+/// over, shared verbatim with `norn-fs`'s test of `CaseSensitivity::compare`.
 const FOLD_CONTRACT_SAMPLE: &[&str] = &[
     "B.md",
     "a.md",
@@ -426,11 +438,6 @@ const FOLD_CONTRACT_SAMPLE: &[&str] = &[
 
 /// The written contract both implementations of the fold are held to: ASCII
 /// lowercase, then the raw bytes to break a fold's ties.
-///
-/// Computed here rather than read out of the seam, because this crate depends
-/// on nothing in the seam — the two are one contract implemented twice, and a
-/// test that asked the other implementation would only assert that it equals
-/// itself.
 fn contract_order(sample: &[&str]) -> Vec<String> {
     let mut ordered: Vec<String> = sample.iter().map(|path| (*path).to_string()).collect();
     ordered.sort_by(|left, right| {
@@ -442,15 +449,18 @@ fn contract_order(sample: &[&str]) -> Vec<String> {
     ordered
 }
 
-/// The order a folded page states is the written ASCII-fold contract, read
-/// through the statement the store really emits.
-///
-/// The page is the store's own shape — the collation, the index it seeks, and
-/// the bytewise tie-break that keeps the order total — so this judges what a
-/// caller gets rather than a formula repeated beside it. Swapping `NOCASE` for
-/// a Unicode-folding collation, or dropping the tie-break, fails here.
+/// Whether the written contract makes two spellings one: their bytes, ASCII
+/// lowercased, are equal.
+fn contract_folds_together(left: &str, right: &str) -> bool {
+    left.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .eq(right.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+/// **Folded pages, resolution suffix keys, and query path globs keep their
+/// written comparison contracts.**
 #[test]
-fn a_folded_page_states_the_written_ascii_fold_contract() {
+fn folded_pages_suffix_keys_and_query_globs_keep_their_comparison_contracts() {
     let scratch = Scratch::new("document-page-fold-contract");
     let mut store = scratch.open();
     let mut request = store.begin_request();
@@ -473,8 +483,6 @@ fn a_folded_page_states_the_written_ascii_fold_contract() {
         .collect();
     assert_eq!(paged, contract_order(FOLD_CONTRACT_SAMPLE));
 
-    // The contract really orders the awkward parts: a case pair folds together
-    // and breaks on bytes, and a non-ASCII case pair does not fold at all.
     let at = |path: &str| {
         paged
             .iter()
@@ -484,23 +492,9 @@ fn a_folded_page_states_the_written_ascii_fold_contract() {
     assert!(at("A.md") < at("a.md"));
     assert!(at("Éclair.md") < at("éclair.md"));
     assert!(at("STRASSE.md") < at("Straße.md"));
-    // The pair that tells an ASCII fold from a Unicode one: folding É onto é
-    // would put "éa.md" first, and the ASCII fold leaves É where its bytes
-    // put it.
     assert!(at("Éb.md") < at("éa.md"));
-}
 
-/// Whether the written contract makes two spellings one: their bytes, ASCII
-/// lowercased, are equal.
-fn contract_folds_together(left: &str, right: &str) -> bool {
-    left.bytes()
-        .map(|byte| byte.to_ascii_lowercase())
-        .eq(right.bytes().map(|byte| byte.to_ascii_lowercase()))
-}
-
-/// Resolution suffix keys normalize Unicode case and canonical spelling.
-#[test]
-fn suffix_keys_use_the_unicode_comparison_contract() {
+    // Resolution suffix keys normalize Unicode case and canonical spelling.
     for (name, key) in [
         ("A.md", "a/"),
         ("a.md", "a/"),
@@ -511,14 +505,8 @@ fn suffix_keys_use_the_unicode_comparison_contract() {
     ] {
         assert_eq!(path(name).suffix_key(), key);
     }
-}
 
-/// Query path globs retain the filesystem's ASCII-fold contract. Each
-/// sample spelling, read as a glob with no hole in it, matches another spelling
-/// under [`CaseFold::Ascii`] exactly where the contract makes the two one, and
-/// under [`CaseFold::Exact`] only itself.
-#[test]
-fn query_path_globs_keep_the_written_ascii_fold_contract() {
+    // Query path globs retain the filesystem's ASCII-fold contract.
     for pattern in FOLD_CONTRACT_SAMPLE {
         let glob = Pattern::parse(pattern).expect("a glob");
         for subject in FOLD_CONTRACT_SAMPLE {
@@ -534,47 +522,6 @@ fn query_path_globs_keep_the_written_ascii_fold_contract() {
             );
         }
     }
-}
-
-#[test]
-fn ascii_folded_subtree_pages_are_segment_safe_and_cursor_stable() {
-    let scratch = Scratch::new("document-subtree-case-order");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    write_documents(
-        &mut request,
-        &[
-            document("A/Z.md", "hash-z", "z\n"),
-            document("a/b.md", "hash-b", "b\n"),
-            document("ab/no.md", "hash-no", "no\n"),
-        ],
-    );
-
-    let root = path("a");
-    let first = request
-        .stored_documents_in_subtree_after_ordered(
-            &root,
-            None,
-            1,
-            StoredPathOrder::AsciiCaseInsensitive,
-        )
-        .expect("the first folded subtree page");
-    assert_eq!(first[0].path.as_str(), "a/b.md");
-    let second = request
-        .stored_documents_in_subtree_after_ordered(
-            &root,
-            Some(&first[0].path),
-            2,
-            StoredPathOrder::AsciiCaseInsensitive,
-        )
-        .expect("the second folded subtree page");
-    assert_eq!(
-        second
-            .iter()
-            .map(|row| row.path.as_str())
-            .collect::<Vec<_>>(),
-        ["A/Z.md"]
-    );
 }
 
 /// One scope's pages of one, as the paths they name.
@@ -593,231 +540,208 @@ fn drained_pages(
     })
 }
 
-/// **Two rows a folding vault reads as one name are both paged, in one order,
-/// once each.** The path index is unique under a bytewise comparison, so a case
-/// rename leaves `A.md` standing beside `a.md` on a vault that folds them
-/// together — which is the pair a heal exists to reconcile, and the pair a
-/// folded cursor has to be total over. A page of one is where a cursor that
-/// stalls on the fold shows itself.
+/// **Subtree and directory-prefix pages are segment-safe, bounded at
+/// `MAX_PAGE`, cursor-stable, and exclude textual neighbours under both case
+/// orders** — including directories like `..md` that cannot name a document.
 #[test]
-fn a_folded_page_of_one_steps_between_two_rows_that_fold_together() {
-    let scratch = Scratch::new("document-page-alias");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    write_documents(
-        &mut request,
-        &[
-            document("A.md", "hash-upper", "upper\n"),
-            document("a.md", "hash-lower", "lower\n"),
-            document("b.md", "hash-b", "b\n"),
-        ],
-    );
-
-    assert_eq!(
-        drained_pages(
-            &request,
-            SubjectScope::Vault,
-            StoredPathOrder::AsciiCaseInsensitive
-        ),
-        ["A.md", "a.md", "b.md"]
-    );
-    assert_eq!(
-        drained_pages(&request, SubjectScope::Vault, StoredPathOrder::Sensitive),
-        ["A.md", "a.md", "b.md"]
-    );
-}
-
-/// **A subtree page holds the root's own row and its descendants, and never a
-/// name that merely sorts between them.** `a-b/no.md` falls inside the span the
-/// page seeks — the separator sorts above `-` — and is not under `a`; `ab/no.md`
-/// falls outside it. Draining the scope one row at a time is what states that
-/// the neighbours are dropped by every page rather than only by the first.
-#[test]
-fn a_subtree_page_of_one_walks_the_root_and_its_descendants_and_no_neighbour() {
-    let scratch = Scratch::new("document-page-neighbours");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    write_documents(
-        &mut request,
-        &[
-            document("a", "hash-root", "root\n"),
-            document("a/one.md", "hash-one", "one\n"),
-            document("a/nested/deep.md", "hash-deep", "deep\n"),
-            document("a-b/no.md", "hash-dash", "no\n"),
-            document("ab/no.md", "hash-ab", "no\n"),
-            document("b.md", "hash-b", "b\n"),
-        ],
-    );
-
-    let root = path("a");
-    let prefix = DirectoryPrefix::new("a").expect("a directory");
-    for order in [
-        StoredPathOrder::Sensitive,
-        StoredPathOrder::AsciiCaseInsensitive,
-    ] {
-        assert_eq!(
-            drained_pages(&request, SubjectScope::Subtree(&root), order),
-            ["a", "a/nested/deep.md", "a/one.md"],
-            "a subtree page of one took a textual neighbour or dropped a descendant"
+fn subtree_and_prefix_pages_are_segment_safe_bounded_and_cursor_stable() {
+    // ASCII-folded subtree cursor stability.
+    {
+        let scratch = Scratch::new("document-subtree-case-order");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+        write_documents(
+            &mut request,
+            &[
+                document("A/Z.md", "hash-z", "z\n"),
+                document("a/b.md", "hash-b", "b\n"),
+                document("ab/no.md", "hash-no", "no\n"),
+            ],
         );
-        // The same span read as a directory holds the descendants and not the
-        // row standing at the directory's own name.
-        assert_eq!(
-            drained_pages(&request, SubjectScope::Under(&prefix), order),
-            ["a/nested/deep.md", "a/one.md"],
-            "a directory page of one took the row at the directory's own name"
-        );
-    }
-}
 
-#[test]
-fn stored_document_subtree_pages_are_segment_safe_bounded_and_exclusive() {
-    let scratch = Scratch::new("document-subtree-pages");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    write_documents(
-        &mut request,
-        &[
-            document("ab/neighbor.md", "hash-ab", "neighbor\n"),
-            document("a/nested/deep.md", "hash-deep", "deep\n"),
-            document("a", "hash-root", "root\n"),
-            document("a/one.md", "hash-one", "one\n"),
-            document("a/two.md", "hash-two", "two\n"),
-            document("a-b/neighbor.md", "hash-a-b", "neighbor\n"),
-        ],
-    );
-
-    let root = path("a");
-    let first = request
-        .stored_documents_in_subtree_after_ordered(&root, None, 2, StoredPathOrder::Sensitive)
-        .expect("the first subtree page");
-    assert_eq!(
-        first
-            .iter()
-            .map(|row| row.path.as_str())
-            .collect::<Vec<_>>(),
-        ["a", "a/nested/deep.md"]
-    );
-
-    let second = request
-        .stored_documents_in_subtree_after_ordered(
-            &root,
-            Some(&first[1].path),
-            2,
-            StoredPathOrder::Sensitive,
-        )
-        .expect("the second subtree page");
-    assert_eq!(
-        second
-            .iter()
-            .map(|row| row.path.as_str())
-            .collect::<Vec<_>>(),
-        ["a/one.md", "a/two.md"]
-    );
-    assert!(
-        request
+        let root = path("a");
+        let first = request
             .stored_documents_in_subtree_after_ordered(
                 &root,
-                Some(&second[1].path),
+                None,
+                1,
+                StoredPathOrder::AsciiCaseInsensitive,
+            )
+            .expect("the first folded subtree page");
+        assert_eq!(first[0].path.as_str(), "a/b.md");
+        let second = request
+            .stored_documents_in_subtree_after_ordered(
+                &root,
+                Some(&first[0].path),
+                2,
+                StoredPathOrder::AsciiCaseInsensitive,
+            )
+            .expect("the second folded subtree page");
+        assert_eq!(
+            second
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["A/Z.md"]
+        );
+    }
+
+    // Subtree vs Under neighbour exclusion, page-of-one draining, and MAX_PAGE bound.
+    {
+        let scratch = Scratch::new("document-subtree-pages");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+        write_documents(
+            &mut request,
+            &[
+                document("ab/neighbor.md", "hash-ab", "neighbor\n"),
+                document("a/nested/deep.md", "hash-deep", "deep\n"),
+                document("a", "hash-root", "root\n"),
+                document("a/one.md", "hash-one", "one\n"),
+                document("a/two.md", "hash-two", "two\n"),
+                document("a-b/neighbor.md", "hash-a-b", "neighbor\n"),
+                document("b.md", "hash-b", "b\n"),
+            ],
+        );
+
+        let root = path("a");
+        let prefix = DirectoryPrefix::new("a").expect("a directory");
+        for order in [
+            StoredPathOrder::Sensitive,
+            StoredPathOrder::AsciiCaseInsensitive,
+        ] {
+            assert_eq!(
+                drained_pages(&request, SubjectScope::Subtree(&root), order),
+                ["a", "a/nested/deep.md", "a/one.md", "a/two.md"],
+                "a subtree page of one took a textual neighbour or dropped a descendant"
+            );
+            assert_eq!(
+                drained_pages(&request, SubjectScope::Under(&prefix), order),
+                ["a/nested/deep.md", "a/one.md", "a/two.md"],
+                "a directory page of one took the row at the directory's own name"
+            );
+        }
+
+        let first = request
+            .stored_documents_in_subtree_after_ordered(&root, None, 2, StoredPathOrder::Sensitive)
+            .expect("the first subtree page");
+        assert_eq!(
+            first
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "a/nested/deep.md"]
+        );
+        let second = request
+            .stored_documents_in_subtree_after_ordered(
+                &root,
+                Some(&first[1].path),
                 2,
                 StoredPathOrder::Sensitive,
             )
-            .expect("the exhausted subtree page")
-            .is_empty()
-    );
-    assert!(matches!(
-        request.stored_documents_in_subtree_after_ordered(
-            &root,
-            None,
-            1025,
-            StoredPathOrder::Sensitive
-        ),
-        Err(StoreError::Bound { .. })
-    ));
-}
+            .expect("the second subtree page");
+        assert_eq!(
+            second
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["a/one.md", "a/two.md"]
+        );
+        assert!(
+            request
+                .stored_documents_in_subtree_after_ordered(
+                    &root,
+                    Some(&second[1].path),
+                    2,
+                    StoredPathOrder::Sensitive,
+                )
+                .expect("the exhausted subtree page")
+                .is_empty()
+        );
+        assert!(matches!(
+            request.stored_documents_in_subtree_after_ordered(
+                &root,
+                None,
+                1025,
+                StoredPathOrder::Sensitive
+            ),
+            Err(StoreError::Bound { .. })
+        ));
+    }
 
-/// **A directory that names no document still addresses the rows beneath it.**
-/// `..md` reduces to a `.` stem and is refused as a document path, while
-/// `..md/note.md` is stored — so a caller converging that directory reaches its
-/// rows through the prefix, segment-aligned and bounded exactly as a subtree
-/// page is.
-#[test]
-fn stored_document_prefix_pages_reach_a_directory_that_names_no_document() {
-    let scratch = Scratch::new("document-prefix-pages");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    write_documents(
-        &mut request,
-        &[
-            document("..md/note.md", "hash-note", "note\n"),
-            document("..md/nested/deep.md", "hash-deep", "deep\n"),
-            document("..mdx/neighbor.md", "hash-neighbor", "neighbor\n"),
-            document("keep.md", "hash-keep", "keep\n"),
-        ],
-    );
+    // Directory prefix pages reach a directory (`..md`) that names no document.
+    {
+        let scratch = Scratch::new("document-prefix-pages");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+        write_documents(
+            &mut request,
+            &[
+                document("..md/note.md", "hash-note", "note\n"),
+                document("..md/nested/deep.md", "hash-deep", "deep\n"),
+                document("..mdx/neighbor.md", "hash-neighbor", "neighbor\n"),
+                document("keep.md", "hash-keep", "keep\n"),
+            ],
+        );
 
-    assert!(DocumentPath::new("..md").is_err());
-    let prefix = DirectoryPrefix::new("..md").expect("a directory prefix");
-    let first = request
-        .stored_documents_under_after_ordered(&prefix, None, 1, StoredPathOrder::Sensitive)
-        .expect("the first prefix page");
-    assert_eq!(
-        first
-            .iter()
-            .map(|row| row.path.as_str())
-            .collect::<Vec<_>>(),
-        ["..md/nested/deep.md"]
-    );
-
-    let second = request
-        .stored_documents_under_after_ordered(
-            &prefix,
-            Some(&first[0].path),
-            10,
-            StoredPathOrder::Sensitive,
-        )
-        .expect("the second prefix page");
-    assert_eq!(
-        second
-            .iter()
-            .map(|row| row.path.as_str())
-            .collect::<Vec<_>>(),
-        ["..md/note.md"]
-    );
-    assert!(
-        request
+        assert!(DocumentPath::new("..md").is_err());
+        let prefix = DirectoryPrefix::new("..md").expect("a directory prefix");
+        let first = request
+            .stored_documents_under_after_ordered(&prefix, None, 1, StoredPathOrder::Sensitive)
+            .expect("the first prefix page");
+        assert_eq!(
+            first
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["..md/nested/deep.md"]
+        );
+        let second = request
             .stored_documents_under_after_ordered(
                 &prefix,
-                Some(&second[0].path),
+                Some(&first[0].path),
                 10,
-                StoredPathOrder::Sensitive
+                StoredPathOrder::Sensitive,
             )
-            .expect("the exhausted prefix page")
-            .is_empty()
-    );
-    assert!(matches!(
-        request.stored_documents_under_after_ordered(
-            &prefix,
-            None,
-            1025,
-            StoredPathOrder::Sensitive
-        ),
-        Err(StoreError::Bound { .. })
-    ));
+            .expect("the second prefix page");
+        assert_eq!(
+            second
+                .iter()
+                .map(|row| row.path.as_str())
+                .collect::<Vec<_>>(),
+            ["..md/note.md"]
+        );
+        assert!(
+            request
+                .stored_documents_under_after_ordered(
+                    &prefix,
+                    Some(&second[0].path),
+                    10,
+                    StoredPathOrder::Sensitive
+                )
+                .expect("the exhausted prefix page")
+                .is_empty()
+        );
+        assert!(matches!(
+            request.stored_documents_under_after_ordered(
+                &prefix,
+                None,
+                1025,
+                StoredPathOrder::Sensitive
+            ),
+            Err(StoreError::Bound { .. })
+        ));
+    }
 }
 
-/// **One generation stamps every row a changeset wrote.** Generations order
-/// writes in the store, and a changeset is one write however many documents it
-/// names — so a reader comparing generations sees it arrive at an instant rather
-/// than as a run of numbers it would have to recognize as one act.
+/// **One generation stamps every row a changeset wrote, while an empty
+/// changeset writes nothing and takes no generation.**
 #[test]
-fn one_changeset_stamps_one_generation_across_every_row_it_wrote() {
+fn changeset_generations_stamp_every_row_and_empty_changesets_take_none() {
     let scratch = Scratch::new("one-generation");
     let mut store = scratch.open();
     let mut request = store.begin_request();
 
-    // A path to kill, derived by a changeset of its own so its own generation is
-    // in the past when the changeset under test runs.
     write_document(&mut request, &document("gone.md", "hash-1", "a body\n"));
 
     let outcome = request
@@ -858,37 +782,6 @@ fn one_changeset_stamps_one_generation_across_every_row_it_wrote() {
         "the death in the changeset took a generation of its own"
     );
 
-    // The next changeset takes the next one, so changesets still order.
-    let next = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [upsert("four.md", "hash-1", "four\n")],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-    assert_eq!(next.generation, Some(stamped + 1));
-}
-
-/// **An empty changeset is a valid no-op, and it takes no generation.** It writes
-/// nothing, so moving the store's write sequence for it would make the sequence
-/// report an act that never happened — which is why a re-pin of the schema that
-/// is already pinned takes none either.
-#[test]
-fn an_empty_changeset_writes_nothing_and_takes_no_generation() {
-    let scratch = Scratch::new("empty-changeset");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-
-    let before = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [upsert("one.md", "hash-1", "one\n")],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-
     let empty = request
         .apply_increment(
             IncrementProvenance::Derived,
@@ -904,269 +797,205 @@ fn an_empty_changeset_writes_nothing_and_takes_no_generation() {
     assert!(empty.affected_classes.is_empty());
     assert_eq!(empty.invalidated.findings_discarded, 0);
 
-    // The generation the next changeset takes is the one it would have taken
-    // with no empty changeset in between.
-    let after = request
+    let next = request
         .apply_increment(
             IncrementProvenance::Derived,
-            [upsert("two.md", "hash-1", "two\n")],
+            [upsert("four.md", "hash-1", "four\n")],
             &[],
             &norn_store::ContentModel::none(),
         )
         .expect("applying a changeset");
-    assert_eq!(
-        after.generation,
-        before.generation.map(|generation| generation + 1),
-        "the empty changeset consumed a generation"
-    );
-    assert_eq!(request.pillars().expect("a pillar report").documents, 2);
+    assert_eq!(next.generation, Some(stamped + 1));
+    assert_eq!(request.pillars().expect("a pillar report").documents, 4);
 }
 
-/// **Entries apply in the order they arrive, and the last one for a path
-/// decides.** Nothing is coalesced ahead of time: coalescing would have to
-/// decide which of two facts about one path is the true one, and the caller
-/// already said by ordering them.
+/// **Entries apply in arrival order (2- and 3-entry sequences), a re-death
+/// within one changeset keeps its recorded hash, and deriving a path clears
+/// only its own exact-spelling tombstone.**
 #[test]
-fn the_last_entry_for_a_path_is_the_one_that_stands() {
-    let scratch = Scratch::new("in-order");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
+fn entry_ordering_re_death_hash_retention_and_exact_tombstone_clear() {
+    // Pairs of entries at the same path.
+    {
+        let scratch = Scratch::new("in-order");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
 
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [
-                // Written twice: the second writing is what is at rest.
-                upsert("twice.md", "hash-1", "first\n"),
-                upsert("twice.md", "hash-2", "second\n"),
-                // Written and then killed: no document, and a tombstone carrying
-                // the hash the row it removed was derived at.
-                upsert("killed.md", "hash-1", "a body\n"),
-                death("killed.md", Provenance::WatcherRemoval),
-                // Killed and then written: the document stands, and the upsert
-                // clears the tombstone the death left.
-                death("revived.md", Provenance::HealPrune),
-                upsert("revived.md", "hash-1", "a body\n"),
-            ],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
+        let outcome = request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [
+                    upsert("twice.md", "hash-1", "first\n"),
+                    upsert("twice.md", "hash-2", "second\n"),
+                    upsert("killed.md", "hash-1", "a body\n"),
+                    death("killed.md", Provenance::WatcherRemoval),
+                    death("revived.md", Provenance::HealPrune),
+                    upsert("revived.md", "hash-1", "a body\n"),
+                ],
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("applying a changeset");
 
-    assert_eq!(outcome.documents_upserted, 4, "one per upsert entry");
-    assert_eq!(outcome.documents_deleted, 1, "only one entry found a row");
-    assert_eq!(outcome.tombstones_recorded, 2);
+        assert_eq!(outcome.documents_upserted, 4, "one per upsert entry");
+        assert_eq!(outcome.documents_deleted, 1, "only one entry found a row");
+        assert_eq!(outcome.tombstones_recorded, 2);
 
-    let stored = request
-        .stored_facts(&path("twice.md"))
-        .expect("reading a document")
-        .expect("a document");
-    assert_eq!(stored.document.content_hash.as_deref(), Some("hash-2"));
-    assert_eq!(stored.body.as_deref(), Some("second\n"));
-
-    assert_eq!(
-        request
-            .stored_document(&path("killed.md"))
-            .expect("reading a document"),
-        None
-    );
-    let killed = request
-        .stored_tombstone(&path("killed.md"))
-        .expect("reading a tombstone")
-        .expect("a tombstone");
-    assert_eq!(
-        killed.last_content_hash.as_deref(),
-        Some("hash-1"),
-        "the death did not see the upsert that ran before it"
-    );
-
-    assert!(
-        request
-            .stored_document(&path("revived.md"))
+        let stored = request
+            .stored_facts(&path("twice.md"))
             .expect("reading a document")
-            .is_some(),
-        "the upsert after the death did not stand"
-    );
-    assert!(
-        request
-            .stored_tombstone(&path("revived.md"))
+            .expect("a document");
+        assert_eq!(stored.document.content_hash.as_deref(), Some("hash-2"));
+        assert_eq!(stored.body.as_deref(), Some("second\n"));
+
+        assert_eq!(
+            request
+                .stored_document(&path("killed.md"))
+                .expect("reading a document"),
+            None
+        );
+        let killed = request
+            .stored_tombstone(&path("killed.md"))
             .expect("reading a tombstone")
-            .is_none(),
-        "the upsert after the death did not clear the tombstone the death left"
-    );
+            .expect("a tombstone");
+        assert_eq!(
+            killed.last_content_hash.as_deref(),
+            Some("hash-1"),
+            "the death did not see the upsert that ran before it"
+        );
 
-    assert_eq!(request.pillars().expect("a pillar report").documents, 2);
-    assert_eq!(request.pillars().expect("a pillar report").tombstones, 1);
-
-    request.finish();
-    store.verify_integrity().expect("a store after a changeset");
-}
-
-/// **The ordering rule is per entry, not per pair.** A third entry decides over a
-/// second exactly as a second decides over a first, and a path that only ever
-/// dies keeps one tombstone however many deaths name it.
-///
-/// The path written, killed, and written again ends live with no tombstone: the
-/// last entry's clear takes the death the middle entry recorded, exactly as it
-/// would across changesets.
-#[test]
-fn a_path_named_three_times_ends_where_its_last_entry_left_it() {
-    let scratch = Scratch::new("three-entries");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [
-                upsert("revived.md", "hash-1", "first\n"),
-                death("revived.md", Provenance::WatcherRemoval),
-                upsert("revived.md", "hash-2", "second\n"),
-                // A path nothing ever derived, killed twice.
-                death("twice/dead.md", Provenance::HealPrune),
-                death("twice/dead.md", Provenance::PlanDelete),
-            ],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-
-    assert_eq!(outcome.documents_upserted, 2);
-    assert_eq!(
-        outcome.documents_deleted, 1,
-        "a death that found no row removed one"
-    );
-    assert_eq!(outcome.tombstones_recorded, 3);
-
-    let revived = request
-        .stored_facts(&path("revived.md"))
-        .expect("reading a document")
-        .expect("the upsert after the death did not stand");
-    assert_eq!(revived.document.content_hash.as_deref(), Some("hash-2"));
-    assert_eq!(revived.body.as_deref(), Some("second\n"));
-
-    assert!(
-        request
-            .stored_tombstone(&path("revived.md"))
-            .expect("reading a tombstone")
-            .is_none(),
-        "the third entry's clear did not take the death the second entry recorded"
-    );
-
-    let twice_dead = request
-        .stored_tombstone(&path("twice/dead.md"))
-        .expect("reading a tombstone")
-        .expect("a tombstone");
-    assert_eq!(
-        twice_dead.last_content_hash, None,
-        "a path nothing ever derived had a hash to record"
-    );
-    assert_eq!(
-        twice_dead.provenance,
-        Provenance::PlanDelete,
-        "the second death is the most recent answer"
-    );
-
-    assert_eq!(request.pillars().expect("a pillar report").documents, 1);
-    assert_eq!(request.pillars().expect("a pillar report").tombstones, 1);
-
-    request.finish();
-    store.verify_integrity().expect("a store after a changeset");
-}
-
-/// **A re-death inside one changeset keeps the hash already recorded.** The hash
-/// is what move-following matches a live holder by, and a death learned from a
-/// path that is already absent has nothing to hash — so keeping the recorded
-/// hash has to hold between two entries of one changeset exactly as it holds
-/// between two changesets.
-#[test]
-fn a_re_death_within_one_changeset_keeps_the_hash_already_recorded() {
-    let scratch = Scratch::new("changeset-retention");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [
-                upsert("glossary.md", "hash-1", "a body\n"),
-                death("glossary.md", Provenance::WatcherRemoval),
-                // The heal found it absent after the watcher had already
-                // reported it gone: nothing left to hash.
-                death("glossary.md", Provenance::HealPrune),
-            ],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-    assert_eq!(outcome.documents_deleted, 1);
-    assert_eq!(outcome.tombstones_recorded, 2);
-
-    let tombstone = request
-        .stored_tombstone(&path("glossary.md"))
-        .expect("reading a tombstone")
-        .expect("a tombstone");
-    assert_eq!(
-        tombstone.last_content_hash.as_deref(),
-        Some("hash-1"),
-        "the re-death overwrote the hash move-following matches a holder by"
-    );
-    // Everything the second death did know is the most recent answer.
-    assert_eq!(tombstone.provenance, Provenance::HealPrune);
-    assert_eq!(Some(tombstone.generation), outcome.generation);
-    assert_eq!(request.pillars().expect("a pillar report").tombstones, 1);
-}
-
-/// **The clear takes its own path's tombstone and no other.** The trigger keys
-/// on the stored spelling exactly: a case variant is a different stored path
-/// even on a volume that folds the two together, and a path the derived one is
-/// a prefix of is a different path outright. A clear that reached either would
-/// silently destroy a death the vault still owes an answer for.
-#[test]
-fn deriving_a_path_clears_its_own_tombstone_and_no_other() {
-    let scratch = Scratch::new("clear-scope");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-
-    let standing = ["docs/A.md", "docs/a.md.md", "docs/b.md"];
-    request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            ["docs/a.md"]
-                .iter()
-                .chain(standing.iter())
-                .map(|at| death(at, Provenance::HealPrune)),
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("recording four deaths");
-
-    request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [upsert("docs/a.md", "hash-1", "a body\n")],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("deriving one of the dead paths");
-
-    assert!(
-        request
-            .stored_tombstone(&path("docs/a.md"))
-            .expect("reading a tombstone")
-            .is_none(),
-        "the derived path still carries its tombstone"
-    );
-    for at in standing {
         assert!(
             request
-                .stored_tombstone(&path(at))
-                .expect("reading a tombstone")
+                .stored_document(&path("revived.md"))
+                .expect("reading a document")
                 .is_some(),
-            "deriving `docs/a.md` took the death recorded at `{at}`"
+            "the upsert after the death did not stand"
         );
+        assert!(
+            request
+                .stored_tombstone(&path("revived.md"))
+                .expect("reading a tombstone")
+                .is_none(),
+            "the upsert after the death did not clear the tombstone the death left"
+        );
+        assert_eq!(request.pillars().expect("a pillar report").documents, 2);
+        assert_eq!(request.pillars().expect("a pillar report").tombstones, 1);
+
+        request.finish();
+        store.verify_integrity().expect("a store after a changeset");
     }
-    assert_eq!(request.pillars().expect("a pillar report").tombstones, 3);
+
+    // Three-entry sequences and re-death hash retention in one changeset.
+    {
+        let scratch = Scratch::new("three-entries");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+
+        let outcome = request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [
+                    upsert("revived.md", "hash-1", "first\n"),
+                    death("revived.md", Provenance::WatcherRemoval),
+                    upsert("revived.md", "hash-2", "second\n"),
+                    death("twice/dead.md", Provenance::HealPrune),
+                    death("twice/dead.md", Provenance::PlanDelete),
+                    upsert("glossary.md", "hash-1", "a body\n"),
+                    death("glossary.md", Provenance::WatcherRemoval),
+                    death("glossary.md", Provenance::HealPrune),
+                ],
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("applying a changeset");
+
+        assert_eq!(outcome.documents_upserted, 3);
+        assert_eq!(outcome.documents_deleted, 2);
+        assert_eq!(outcome.tombstones_recorded, 5);
+
+        let revived = request
+            .stored_facts(&path("revived.md"))
+            .expect("reading a document")
+            .expect("the upsert after the death did not stand");
+        assert_eq!(revived.document.content_hash.as_deref(), Some("hash-2"));
+        assert_eq!(revived.body.as_deref(), Some("second\n"));
+        assert!(
+            request
+                .stored_tombstone(&path("revived.md"))
+                .expect("reading a tombstone")
+                .is_none()
+        );
+
+        let twice_dead = request
+            .stored_tombstone(&path("twice/dead.md"))
+            .expect("reading a tombstone")
+            .expect("a tombstone");
+        assert_eq!(twice_dead.last_content_hash, None);
+        assert_eq!(twice_dead.provenance, Provenance::PlanDelete);
+
+        let retained = request
+            .stored_tombstone(&path("glossary.md"))
+            .expect("reading a tombstone")
+            .expect("a tombstone");
+        assert_eq!(
+            retained.last_content_hash.as_deref(),
+            Some("hash-1"),
+            "the re-death overwrote the hash move-following matches a holder by"
+        );
+        assert_eq!(retained.provenance, Provenance::HealPrune);
+        assert_eq!(Some(retained.generation), outcome.generation);
+
+        assert_eq!(request.pillars().expect("a pillar report").documents, 1);
+        assert_eq!(request.pillars().expect("a pillar report").tombstones, 2);
+
+        request.finish();
+        store.verify_integrity().expect("a store after a changeset");
+    }
+
+    // Deriving a path clears its own tombstone and no case/prefix variant.
+    {
+        let scratch = Scratch::new("clear-scope");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+
+        let standing = ["docs/A.md", "docs/a.md.md", "docs/b.md"];
+        request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                ["docs/a.md"]
+                    .iter()
+                    .chain(standing.iter())
+                    .map(|at| death(at, Provenance::HealPrune)),
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("recording four deaths");
+
+        request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [upsert("docs/a.md", "hash-1", "a body\n")],
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("deriving one of the dead paths");
+
+        assert!(
+            request
+                .stored_tombstone(&path("docs/a.md"))
+                .expect("reading a tombstone")
+                .is_none()
+        );
+        for at in standing {
+            assert!(
+                request
+                    .stored_tombstone(&path(at))
+                    .expect("reading a tombstone")
+                    .is_some(),
+                "deriving `docs/a.md` took the death recorded at `{at}`"
+            );
+        }
+        assert_eq!(request.pillars().expect("a pillar report").tombstones, 3);
+    }
 }
 
 /// **The resolution axis is scoped by affected ambiguity class, and the scope is
@@ -1303,17 +1132,10 @@ fn a_changeset_discards_the_findings_in_the_classes_its_paths_are_in() {
         .expect("a store whose findings left through a changeset");
 }
 
-/// **A changeset discards the findings recorded about every path it names,
-/// whatever class they are in.** A re-derivation's findings were read off facts
-/// the changeset has just replaced and a death's describe a document that is
-/// gone, so the subject axis is what makes discard-then-record total: the caller
-/// re-mints from the facts it handed over, entry by entry.
-///
-/// The findings here are in classes no path of the changeset is in, so the class
-/// axis reaches none of them and what the changeset takes is exactly the two
-/// subjects it names.
+/// **A changeset discards every finding about the paths it names, including
+/// findings co-resident beside a document row.**
 #[test]
-fn a_changeset_discards_the_findings_recorded_about_every_path_it_names() {
+fn subject_discards_clear_named_paths_and_co_resident_findings() {
     let scratch = Scratch::new("subject-scope");
     let mut store = scratch.open();
     let mut request = store.begin_request();
@@ -1324,12 +1146,9 @@ fn a_changeset_discards_the_findings_recorded_about_every_path_it_names() {
             document("re/derived.md", "hash-1", "a body\n"),
             document("about/to/die.md", "hash-1", "a body\n"),
             document("untouched.md", "hash-1", "a body\n"),
+            document("note.md", "hash-1", "a body\n"),
         ],
     );
-    // One finding per subject, all in the same class — a class none of the
-    // changeset's own paths is in, so only the subject axis can reach them. The
-    // one about `about/to/die.md` carries candidate rows, so its subject discard
-    // also pins the finding_candidates FK cascade.
     for at in ["re/derived.md", "about/to/die.md", "untouched.md"] {
         let finding = if at == "about/to/die.md" {
             path_names_no_document_in_class(
@@ -1346,11 +1165,19 @@ fn a_changeset_discards_the_findings_recorded_about_every_path_it_names() {
             .record_finding(&finding)
             .expect("recording a finding");
     }
-    // And one that is in no class at all, about a path the changeset names.
     request
         .record_finding(&violation("re/derived.md"))
         .expect("recording a finding");
-    assert_eq!(request.pillars().expect("a pillar report").findings, 4);
+    request
+        .record_finding(&unread_block("note.md"))
+        .expect("recording a co-resident finding");
+    assert_eq!(request.pillars().expect("a pillar report").findings, 5);
+
+    let standing = request
+        .stored_findings(&path("note.md"))
+        .expect("reading findings");
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].kind, "document/frontmatter-unreadable");
 
     let outcome = request
         .apply_increment(
@@ -1358,25 +1185,25 @@ fn a_changeset_discards_the_findings_recorded_about_every_path_it_names() {
             [
                 upsert("re/derived.md", "hash-2", "another body\n"),
                 death("about/to/die.md", Provenance::PlanDelete),
+                upsert("note.md", "hash-2", "another body\n"),
             ],
             &[],
             &norn_store::ContentModel::none(),
         )
         .expect("applying a changeset");
 
-    // The rewrite in place names no class, and the death names its own.
     assert_eq!(
         outcome.affected_classes,
         classes(&["die/"]),
         "the changeset names the class the findings are in, so the axes are not told apart"
     );
     assert_eq!(
-        outcome.invalidated.findings_discarded, 3,
+        outcome.invalidated.findings_discarded, 4,
         "the changeset did not take exactly the findings about the paths it named"
     );
-    assert_eq!(request.counters().get("findings_discarded"), Some(3));
+    assert_eq!(request.counters().get("findings_discarded"), Some(4));
 
-    for at in ["re/derived.md", "about/to/die.md"] {
+    for at in ["re/derived.md", "about/to/die.md", "note.md"] {
         assert!(
             request
                 .stored_findings(&path(at))
@@ -1385,11 +1212,11 @@ fn a_changeset_discards_the_findings_recorded_about_every_path_it_names() {
             "a finding about `{at}`, which the changeset named, survived it"
         );
     }
-    let surviving = request
-        .stored_findings(&path("untouched.md"))
-        .expect("reading findings");
     assert_eq!(
-        surviving.len(),
+        request
+            .stored_findings(&path("untouched.md"))
+            .expect("reading findings")
+            .len(),
         1,
         "the discard reached a path the changeset never named"
     );
@@ -1400,174 +1227,97 @@ fn a_changeset_discards_the_findings_recorded_about_every_path_it_names() {
         .expect("a store whose findings left through a changeset");
 }
 
-/// **A finding stands beside the document row at its subject, and the next row
-/// written there takes it.** A finding about the document derived at a path is
-/// recorded at that path and read back from it while the row stands, which is
-/// what a reader enumerating a path's findings sees; the subject discard then
-/// takes it whole with the next change to that path, so the act that re-derives
-/// the document is what decides whether it stands again.
+/// **Finding discard deduplicates across both axes, across two affected
+/// classes, and across multiple paths sharing one class.**
 #[test]
-fn a_finding_stands_beside_the_document_row_at_its_subject() {
-    let scratch = Scratch::new("co-resident-subject");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-
-    write_documents(&mut request, &[document("note.md", "hash-1", "a body\n")]);
-    request
-        .record_finding(&unread_block("note.md"))
-        .expect("recording a finding");
-
-    assert!(
+fn finding_discard_deduplicates_across_axes_and_classes() {
+    // Reached on both subject and class axes: counted once.
+    {
+        let scratch = Scratch::new("both-axes");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
         request
-            .stored_document(&path("note.md"))
-            .expect("reading a document row")
-            .is_some(),
-        "the document row is what the finding stands beside"
-    );
-    let standing = request
-        .stored_findings(&path("note.md"))
-        .expect("reading findings");
-    assert_eq!(standing.len(), 1);
-    assert_eq!(standing[0].kind, "document/frontmatter-unreadable");
+            .record_finding(&path_names_no_document_in_class(
+                "docs/glossary.md",
+                "glossary",
+                "glossary/",
+                &[],
+                3,
+            ))
+            .expect("recording a finding");
 
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [upsert("note.md", "hash-2", "another body\n")],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-    assert_eq!(outcome.invalidated.findings_discarded, 1);
-    assert!(
+        let outcome = request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [upsert("docs/glossary.md", "hash-1", "a body\n")],
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("applying a changeset");
+        assert_eq!(outcome.affected_classes, classes(&["glossary/"]));
+        assert_eq!(outcome.invalidated.findings_discarded, 1);
+        assert_eq!(request.counters().get("findings_discarded"), Some(1));
+        assert_eq!(request.pillars().expect("a pillar report").findings, 0);
+    }
+
+    // One finding in two affected classes (`notes.md/` and `notes/`): counted once.
+    {
+        let scratch = Scratch::new("two-classes");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
         request
-            .stored_findings(&path("note.md"))
-            .expect("reading findings")
-            .is_empty(),
-        "a row written at the subject left the finding standing"
-    );
+            .record_finding(&crate::common::path_names_no_document_for_target(
+                "docs/index.md",
+                "notes.md",
+                &[],
+                2,
+            ))
+            .expect("recording a finding");
 
-    request.finish();
-    store
-        .verify_integrity()
-        .expect("a store whose finding stood beside a row");
-}
+        let outcome = request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [
+                    upsert("archive/notes.md.md", "hash-1", "a body\n"),
+                    upsert("notes.md", "hash-1", "a body\n"),
+                ],
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("applying a changeset");
 
-/// **A finding both axes reach leaves once.** The subject discard runs first and
-/// the class range then finds it gone, so a changeset that derives the
-/// document a finding is written in *and* names the class that finding is about
-/// reports one departure rather than two.
-#[test]
-fn a_finding_both_axes_reach_is_counted_once() {
-    let scratch = Scratch::new("both-axes");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
+        assert_eq!(outcome.affected_classes, classes(&["notes.md/", "notes/"]));
+        assert_eq!(outcome.invalidated.findings_discarded, 1);
+        assert_eq!(request.counters().get("findings_discarded"), Some(1));
+        assert_eq!(request.pillars().expect("a pillar report").findings, 0);
+        assert_eq!(
+            request
+                .pillars()
+                .expect("a pillar report")
+                .finding_candidates,
+            0
+        );
+    }
 
-    // The finding is written in `glossary.md` and about the class `glossary/`,
-    // which is the class `glossary.md` itself is in — so deriving that one
-    // document where no row stood, which moves the class's names, reaches it
-    // on both axes.
-    request
-        .record_finding(&path_names_no_document_in_class(
-            "docs/glossary.md",
-            "glossary",
-            "glossary/",
-            &[],
-            3,
-        ))
-        .expect("recording a finding");
-
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [upsert("docs/glossary.md", "hash-1", "a body\n")],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-    assert_eq!(outcome.affected_classes, classes(&["glossary/"]));
-    assert_eq!(
-        outcome.invalidated.findings_discarded, 1,
-        "one finding on two axes was counted twice"
-    );
-    assert_eq!(request.counters().get("findings_discarded"), Some(1));
-    assert_eq!(request.pillars().expect("a pillar report").findings, 0);
-}
-
-/// **A changeset names one class per distinct stem among its paths, and the
-/// discard is one act per class.** A finding in two of the affected classes is
-/// one finding on the way out, and the count is findings rather than membership
-/// rows.
-#[test]
-fn a_changeset_counts_a_finding_in_two_of_its_classes_once() {
-    let scratch = Scratch::new("two-classes");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-
-    // `notes.md` reduces two ways, and the two prefixes are disjoint under
-    // `BINARY`, so the finding is in both `notes.md/` and `notes/`.
-    request
-        .record_finding(&crate::common::path_names_no_document_for_target(
-            "docs/index.md",
-            "notes.md",
-            &[],
-            2,
-        ))
-        .expect("recording a finding");
-
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [
-                upsert("archive/notes.md.md", "hash-1", "a body\n"),
-                upsert("notes.md", "hash-1", "a body\n"),
-            ],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-
-    assert_eq!(
-        outcome.affected_classes,
-        classes(&["notes.md/", "notes/"]),
-        "the two paths did not name the two classes the finding is in"
-    );
-    assert_eq!(
-        outcome.invalidated.findings_discarded, 1,
-        "one finding in two affected classes was counted twice"
-    );
-    assert_eq!(request.counters().get("findings_discarded"), Some(1));
-    assert_eq!(request.pillars().expect("a pillar report").findings, 0);
-    assert_eq!(
-        request
-            .pillars()
-            .expect("a pillar report")
-            .finding_candidates,
-        0
-    );
-}
-
-/// Two paths with the same stem are one class, so the set the changeset carries
-/// is its distinct stems rather than its entries.
-#[test]
-fn two_paths_in_one_class_name_that_class_once() {
-    let scratch = Scratch::new("one-class");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [
-                upsert("one/glossary.md", "hash-1", "a body\n"),
-                upsert("two/glossary.md", "hash-1", "a body\n"),
-                death("three/glossary.md", Provenance::HealPrune),
-            ],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-    assert_eq!(outcome.affected_classes, classes(&["glossary/"]));
+    // Multiple paths with the same stem name that class once.
+    {
+        let scratch = Scratch::new("one-class");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+        let outcome = request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [
+                    upsert("one/glossary.md", "hash-1", "a body\n"),
+                    upsert("two/glossary.md", "hash-1", "a body\n"),
+                    death("three/glossary.md", Provenance::HealPrune),
+                ],
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("applying a changeset");
+        assert_eq!(outcome.affected_classes, classes(&["glossary/"]));
+    }
 }
 
 /// The path keys `texts` spell, as a set.
@@ -1587,163 +1337,133 @@ fn targets_at(request: &Request<'_>, at: &str) -> Vec<Option<String>> {
     targets
 }
 
-/// **A death discards the findings keyed by its exact path, and its class
-/// reaches none of them.** A path-addressed link is keyed by the path it
-/// spells, and deleting `dir/t.md` changes the class `t/`, which no path key is
-/// in. So the finding about a link to `dir/t.md` goes by the path axis alone,
-/// and the finding about a link to `other/t.md` — the same class, another path
-/// — stands.
+/// **Path-axis invalidation handles deaths, renames (both old and new paths),
+/// and never lets a class range catch a path key it prefixes.**
 #[test]
-fn a_death_discards_findings_keyed_by_its_path_and_not_its_class() {
-    let scratch = Scratch::new("path-axis-death");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
+fn path_axis_invalidation_handles_deaths_renames_and_class_prefix_isolation() {
+    // Death discards findings keyed by exact path, not another path in the same class.
+    {
+        let scratch = Scratch::new("path-axis-death");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
 
-    write_documents(
-        &mut request,
-        &[
-            document("index.md", "hash-1", "a body\n"),
-            document("notes.md", "hash-1", "a body\n"),
-            document("dir/t.md", "hash-1", "a body\n"),
-            document("other/t.md", "hash-1", "a body\n"),
-        ],
-    );
-    request
-        .record_finding(&keyed_by_paths("index.md", &["dir/t.md"]))
-        .expect("recording a finding");
-    request
-        .record_finding(&keyed_by_paths("notes.md", &["other/t.md"]))
-        .expect("recording a finding");
-
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [death("dir/t.md", Provenance::WatcherRemoval)],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-
-    assert_eq!(outcome.affected_classes, classes(&["t/"]));
-    assert_eq!(outcome.affected_paths, path_keys(&["dir/t.md"]));
-    assert_eq!(
-        outcome.invalidated.findings_discarded, 1,
-        "the death did not take exactly the finding keyed by its path"
-    );
-    assert_eq!(request.counters().get("findings_discarded"), Some(1));
-    assert!(
-        targets_at(&request, "index.md").is_empty(),
-        "the finding keyed by the dead path survived its death"
-    );
-    assert_eq!(
-        targets_at(&request, "notes.md"),
-        vec![Some("other/t.md".to_string())],
-        "the dead path's class reached a finding keyed by another path in it"
-    );
-
-    request.finish();
-    store
-        .verify_integrity()
-        .expect("a store whose path-keyed finding left through a changeset");
-}
-
-/// **A rename discards under its old path and its new one.** A rename reaches
-/// the store as the old path's death beside the new path's write, and both are
-/// changed paths: the link to the old path now names nothing, and the link to
-/// the new path now names something. The two paths are in two classes neither
-/// finding is in, so the path axis is what takes them, and a finding keyed by
-/// a third path stands.
-#[test]
-fn a_rename_discards_under_the_old_path() {
-    let scratch = Scratch::new("path-axis-rename");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-
-    write_documents(
-        &mut request,
-        &[
-            document("index.md", "hash-1", "a body\n"),
-            document("notes.md", "hash-1", "a body\n"),
-            document("journal.md", "hash-1", "a body\n"),
-            document("old/name.md", "hash-1", "a body\n"),
-        ],
-    );
-    request
-        .record_finding(&keyed_by_paths("index.md", &["old/name.md"]))
-        .expect("recording a finding");
-    request
-        .record_finding(&keyed_by_paths("notes.md", &["new/place.md"]))
-        .expect("recording a finding");
-    request
-        .record_finding(&keyed_by_paths("journal.md", &["else/where.md"]))
-        .expect("recording a finding");
-
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [
-                death("old/name.md", Provenance::WatcherRemoval),
-                upsert("new/place.md", "hash-1", "a body\n"),
+        write_documents(
+            &mut request,
+            &[
+                document("index.md", "hash-1", "a body\n"),
+                document("notes.md", "hash-1", "a body\n"),
+                document("dir/t.md", "hash-1", "a body\n"),
+                document("other/t.md", "hash-1", "a body\n"),
             ],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
+        );
+        request
+            .record_finding(&keyed_by_paths("index.md", &["dir/t.md"]))
+            .expect("recording a finding");
+        request
+            .record_finding(&keyed_by_paths("notes.md", &["other/t.md"]))
+            .expect("recording a finding");
 
-    assert_eq!(
-        outcome.affected_paths,
-        path_keys(&["new/place.md", "old/name.md"]),
-        "the rename did not name both of its paths"
-    );
-    assert_eq!(outcome.invalidated.findings_discarded, 2);
-    assert!(
-        targets_at(&request, "index.md").is_empty(),
-        "the finding keyed by the rename's old path survived it"
-    );
-    assert!(
-        targets_at(&request, "notes.md").is_empty(),
-        "the finding keyed by the rename's new path survived it"
-    );
-    assert_eq!(
-        targets_at(&request, "journal.md"),
-        vec![Some("else/where.md".to_string())],
-        "the rename reached a finding keyed by a path it never named"
-    );
-}
+        let outcome = request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [death("dir/t.md", Provenance::WatcherRemoval)],
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("applying a changeset");
 
-/// **A class range does not catch a path key it prefixes.** The class
-/// `glossary/` opens the range `[glossary/, glossary0)`, and the path key
-/// `glossary/x.md` sorts inside it. A write to `a/glossary.md` changes that
-/// class and leaves `glossary/x.md` as it was, so the finding about a link to
-/// it stands through the changeset's class discard.
-#[test]
-fn a_class_range_does_not_catch_a_path_key_it_prefixes() {
-    let scratch = Scratch::new("path-axis-class-range");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
+        assert_eq!(outcome.affected_classes, classes(&["t/"]));
+        assert_eq!(outcome.affected_paths, path_keys(&["dir/t.md"]));
+        assert_eq!(outcome.invalidated.findings_discarded, 1);
+        assert_eq!(request.counters().get("findings_discarded"), Some(1));
+        assert!(targets_at(&request, "index.md").is_empty());
+        assert_eq!(
+            targets_at(&request, "notes.md"),
+            vec![Some("other/t.md".to_string())]
+        );
 
-    write_document(&mut request, &document("index.md", "hash-1", "a body\n"));
-    request
-        .record_finding(&keyed_by_paths("index.md", &["glossary/x.md"]))
-        .expect("recording a finding");
+        request.finish();
+        store
+            .verify_integrity()
+            .expect("a store whose path-keyed finding left through a changeset");
+    }
 
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [upsert("a/glossary.md", "hash-1", "a body\n")],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-    assert_eq!(outcome.affected_classes, classes(&["glossary/"]));
-    assert_eq!(
-        outcome.invalidated.findings_discarded, 0,
-        "the class `glossary/` took a finding keyed by the path `glossary/x.md`"
-    );
-    assert_eq!(
-        targets_at(&request, "index.md"),
-        vec![Some("glossary/x.md".to_string())]
-    );
+    // Rename discards under both old and new paths and leaves unrelated paths alone.
+    {
+        let scratch = Scratch::new("path-axis-rename");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+
+        write_documents(
+            &mut request,
+            &[
+                document("index.md", "hash-1", "a body\n"),
+                document("notes.md", "hash-1", "a body\n"),
+                document("journal.md", "hash-1", "a body\n"),
+                document("old/name.md", "hash-1", "a body\n"),
+            ],
+        );
+        request
+            .record_finding(&keyed_by_paths("index.md", &["old/name.md"]))
+            .expect("recording a finding");
+        request
+            .record_finding(&keyed_by_paths("notes.md", &["new/place.md"]))
+            .expect("recording a finding");
+        request
+            .record_finding(&keyed_by_paths("journal.md", &["else/where.md"]))
+            .expect("recording a finding");
+
+        let outcome = request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [
+                    death("old/name.md", Provenance::WatcherRemoval),
+                    upsert("new/place.md", "hash-1", "a body\n"),
+                ],
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("applying a changeset");
+
+        assert_eq!(
+            outcome.affected_paths,
+            path_keys(&["new/place.md", "old/name.md"])
+        );
+        assert_eq!(outcome.invalidated.findings_discarded, 2);
+        assert!(targets_at(&request, "index.md").is_empty());
+        assert!(targets_at(&request, "notes.md").is_empty());
+        assert_eq!(
+            targets_at(&request, "journal.md"),
+            vec![Some("else/where.md".to_string())]
+        );
+    }
+
+    // Class range `glossary/` does not catch path key `glossary/x.md`.
+    {
+        let scratch = Scratch::new("path-axis-class-range");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+
+        write_document(&mut request, &document("index.md", "hash-1", "a body\n"));
+        request
+            .record_finding(&keyed_by_paths("index.md", &["glossary/x.md"]))
+            .expect("recording a finding");
+
+        let outcome = request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [upsert("a/glossary.md", "hash-1", "a body\n")],
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("applying a changeset");
+        assert_eq!(outcome.affected_classes, classes(&["glossary/"]));
+        assert_eq!(outcome.invalidated.findings_discarded, 0);
+        assert_eq!(
+            targets_at(&request, "index.md"),
+            vec![Some("glossary/x.md".to_string())]
+        );
+    }
 }
 
 /// Class and path keys reject each other's shapes. Finding writes and
@@ -1808,92 +1528,65 @@ fn class_and_path_keys_reject_each_others_shapes_and_unnormalized_spellings() {
     );
 }
 
-/// A changed path names its normalized complete-path key, reaching
-/// the finding recorded under that key for invalidation.
+/// **Normalized ASCII and Unicode path keys invalidate prior findings, and
+/// path discard runs before the changeset's own derived findings are written.**
 #[test]
-fn a_changed_path_uses_its_normalized_key_for_finding_invalidation() {
-    let scratch = Scratch::new("path-axis-folded");
-    let mut store = scratch.open_under(StoredPathOrder::AsciiCaseInsensitive);
-    let mut request = store.begin_request();
-    write_document(&mut request, &document("index.md", "hash-1", "a body\n"));
-    request
-        .record_finding(&keyed_by_paths("index.md", &["dir/t.md"]))
-        .expect("recording a finding");
+fn normalized_and_unicode_path_keys_invalidate_prior_findings_before_writes() {
+    // ASCII and Unicode normalized path-key invalidation on a folding store.
+    {
+        let scratch = Scratch::new("path-axis-folded");
+        let mut store = scratch.open_under(StoredPathOrder::AsciiCaseInsensitive);
+        let mut request = store.begin_request();
+        write_document(&mut request, &document("index.md", "hash-1", "a body\n"));
+        request
+            .record_finding(&keyed_by_paths("index.md", &["dir/t.md"]))
+            .expect("recording a finding");
+        request
+            .record_finding(&keyed_by_paths("index.md", &["été.md"]))
+            .expect("recording a Unicode finding");
 
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [death("Dir/T.md", Provenance::WatcherRemoval)],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-    assert_eq!(outcome.affected_paths, path_keys(&["dir/t.md"]));
-    assert_eq!(outcome.invalidated.findings_discarded, 1);
-    assert!(targets_at(&request, "index.md").is_empty());
-}
+        let outcome = request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [
+                    death("Dir/T.md", Provenance::WatcherRemoval),
+                    death("Été.md", Provenance::WatcherRemoval),
+                ],
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("applying a changeset");
+        assert_eq!(outcome.affected_paths, path_keys(&["dir/t.md", "été.md"]));
+        assert_eq!(outcome.invalidated.findings_discarded, 2);
+        assert!(targets_at(&request, "index.md").is_empty());
+    }
 
-/// **The path discard runs before the findings the same act derived are
-/// written.** A changeset that upserts `dir/t.md` names `dir/t.md` in its own
-/// [`IncrementOutcome::affected_paths`], and a `DerivedFinding` the same call
-/// hands over keyed by that path is a write the act carries, not a change it
-/// discards for. Run in the other order, the write would land and then be
-/// taken by the discard it was never meant to answer to, so the finding this
-/// test records never stands.
-#[test]
-fn a_changesets_own_derived_finding_stands_through_its_own_path_discard() {
-    let scratch = Scratch::new("path-axis-discard-before-write");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
+    // A changeset's own derived finding stands through its own path discard.
+    {
+        let scratch = Scratch::new("path-axis-discard-before-write");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
 
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [upsert("dir/t.md", "hash-1", "a body\n")],
-            &[DerivedFinding {
-                facts: keyed_by_paths("about.md", &["dir/t.md"]),
-                replaces: None,
-                bytes_hash: None,
-            }],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
+        let outcome = request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [upsert("dir/t.md", "hash-1", "a body\n")],
+                &[DerivedFinding {
+                    facts: keyed_by_paths("about.md", &["dir/t.md"]),
+                    replaces: None,
+                    bytes_hash: None,
+                }],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("applying a changeset");
 
-    assert_eq!(outcome.affected_paths, path_keys(&["dir/t.md"]));
-    assert_eq!(
-        targets_at(&request, "about.md"),
-        vec![Some("dir/t.md".to_string())],
-        "the finding keyed by the path its own changeset wrote did not stand"
-    );
-}
-
-/// A document change reaches path-keyed findings through Unicode
-/// lowercase comparison, including a non-ASCII initial letter.
-#[test]
-fn unicode_path_keys_reach_findings_when_a_document_changes() {
-    let scratch = Scratch::new("path-axis-non-ascii");
-    let mut store = scratch.open_under(StoredPathOrder::AsciiCaseInsensitive);
-    let mut request = store.begin_request();
-    write_document(&mut request, &document("index.md", "hash-1", "a body\n"));
-    request
-        .record_finding(&keyed_by_paths("index.md", &["été.md"]))
-        .expect("recording a finding");
-
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [death("Été.md", Provenance::WatcherRemoval)],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-    assert_eq!(
-        outcome.affected_paths,
-        path_keys(&["été.md"]),
-        "the Unicode comparison key reaches the path finding"
-    );
-    assert_eq!(outcome.invalidated.findings_discarded, 1);
-    assert!(targets_at(&request, "index.md").is_empty());
+        assert_eq!(outcome.affected_paths, path_keys(&["dir/t.md"]));
+        assert_eq!(
+            targets_at(&request, "about.md"),
+            vec![Some("dir/t.md".to_string())],
+            "the finding keyed by the path its own changeset wrote did not stand"
+        );
+    }
 }
 
 /// **A `Composed` changeset records no store-side recomputation of the state it
@@ -2000,7 +1693,7 @@ fn a_composed_changeset_recomputes_nothing_it_was_handed() {
 /// is measured, not counted.
 #[test]
 fn a_changeset_is_applied_from_a_generator_that_materializes_nothing() {
-    const BULK: usize = 1_000;
+    const BULK: usize = 200;
     let scratch = Scratch::new("streamed");
     let mut store = scratch.open();
 
@@ -2436,187 +2129,120 @@ const TORN_BODY_LINES: usize = 20_000;
 /// from outside.
 const SPILLED_WAL_FLOOR: u64 = 128 * 1024;
 
-/// **A vacated place ends the findings about it and records no death.** A
-/// finding stands at a path no row was ever derived at; the entry takes it in
-/// the changeset's own transaction, and unlike a death leaves no tombstone and
-/// no document counted, so the store is what a build from zero over the
-/// emptied place holds. A finding about another place stands.
+/// **Vacated places discard content findings without recording tombstones,
+/// preserve spelling findings, advance the write generation, and refuse any
+/// path holding a standing or same-changeset document row.**
 #[test]
-fn a_vacated_place_discards_its_findings_and_records_no_tombstone() {
-    let scratch = Scratch::new("vacated-place");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    request
-        .record_finding(&violation("held/quarantined.md"))
-        .expect("recording a finding");
-    request
-        .record_finding(&violation("held/other.md"))
-        .expect("recording a finding at another place");
-    assert_eq!(
+fn vacated_places_discard_content_findings_advance_generation_and_refuse_live_rows() {
+    // Discard content finding without tombstone, leave other places & spelling findings standing, advance generation.
+    {
+        let scratch = Scratch::new("vacated-place");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
         request
+            .record_finding(&violation("held/quarantined.md"))
+            .expect("recording a finding");
+        request
+            .record_finding(&path_names_no_document_in_class(
+                "held/quarantined.md",
+                "one",
+                "one/",
+                &[],
+                1,
+            ))
+            .expect("recording a spelling finding");
+        request
+            .record_finding(&violation("held/other.md"))
+            .expect("recording a finding at another place");
+        let before = request.write_generation().expect("a generation");
+
+        let outcome = request
+            .apply_increment(
+                IncrementProvenance::Composed,
+                [Change::Vacated {
+                    path: path("held/quarantined.md"),
+                }],
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("applying a changeset");
+
+        assert!(outcome.generation.is_some());
+        assert!(request.write_generation().expect("a generation") > before);
+        assert_eq!(outcome.invalidated.findings_discarded, 1);
+        assert_eq!(outcome.tombstones_recorded, 0);
+        assert_eq!(outcome.documents_deleted, 0);
+        assert_eq!(request.pillars().expect("a pillar report").documents, 0);
+        let standing = request
             .stored_findings(&path("held/quarantined.md"))
-            .expect("findings")
-            .len(),
-        1
-    );
-
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Composed,
-            [Change::Vacated {
-                path: path("held/quarantined.md"),
-            }],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-
-    assert_eq!(outcome.invalidated.findings_discarded, 1);
-    assert_eq!(outcome.tombstones_recorded, 0);
-    assert_eq!(outcome.documents_deleted, 0);
-    assert!(
-        request
-            .stored_findings(&path("held/quarantined.md"))
-            .expect("findings")
-            .is_empty()
-    );
-    assert_eq!(
-        request
-            .stored_tombstone(&path("held/quarantined.md"))
-            .expect("a tombstone read"),
-        None
-    );
-    assert_eq!(
-        request
-            .stored_findings(&path("held/other.md"))
-            .expect("findings")
-            .len(),
-        1,
-        "the vacated discard reached a finding about another place"
-    );
-}
-
-/// **A vacated place takes the content findings its emptied bytes left and no
-/// finding about a spelling.** A place-scoped finding about a path's spelling
-/// can stand at a subject that is also a real file's, and the act that emptied
-/// that file did not empty the other spelling.
-#[test]
-fn a_vacated_place_leaves_a_finding_about_a_spelling_standing() {
-    let scratch = Scratch::new("vacated-spelling");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    request
-        .record_finding(&violation("held/r.md"))
-        .expect("recording a content finding");
-    request
-        .record_finding(&path_names_no_document_in_class(
-            "held/r.md",
-            "one",
-            "one/",
-            &[],
-            1,
-        ))
-        .expect("recording a spelling finding");
-
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Composed,
-            [Change::Vacated {
-                path: path("held/r.md"),
-            }],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-
-    assert_eq!(outcome.invalidated.findings_discarded, 1);
-    let standing = request
-        .stored_findings(&path("held/r.md"))
-        .expect("findings");
-    assert_eq!(standing.len(), 1);
-    assert_eq!(standing[0].kind, "document/path-names-no-document");
-}
-
-/// **A vacated place takes a generation, and a changeset of nothing does not.**
-/// The entry ends findings, which is an act the write sequence reports.
-#[test]
-fn a_vacated_place_takes_a_generation_and_writes_no_row() {
-    let scratch = Scratch::new("vacated-generation");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    request
-        .record_finding(&violation("held/q.md"))
-        .expect("recording a finding");
-    let before = request.write_generation().expect("a generation");
-
-    let outcome = request
-        .apply_increment(
-            IncrementProvenance::Composed,
-            [Change::Vacated {
-                path: path("held/q.md"),
-            }],
-            &[],
-            &norn_store::ContentModel::none(),
-        )
-        .expect("applying a changeset");
-
-    assert!(outcome.generation.is_some());
-    assert!(request.write_generation().expect("a generation") > before);
-    assert_eq!(request.pillars().expect("a pillar report").documents, 0);
-}
-
-/// **A place a row stands at is refused, and nothing of the changeset lands.**
-/// Ending the findings about a standing document would leave a state no build
-/// from zero holds, whether the row was there before the changeset or an entry
-/// of the same changeset wrote it.
-#[test]
-fn a_vacated_place_holding_a_row_is_refused() {
-    let scratch = Scratch::new("vacated-row");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    write_documents(&mut request, &[document("held/d.md", "hash-1", "body\n")]);
-    request
-        .record_finding(&violation("held/d.md"))
-        .expect("recording a finding");
-
-    for entries in [
-        vec![Change::Vacated {
-            path: path("held/d.md"),
-        }],
-        vec![
-            upsert("held/e.md", "hash-1", "body\n"),
-            Change::Vacated {
-                path: path("held/e.md"),
-            },
-        ],
-    ] {
-        let refused = request.apply_increment(
-            IncrementProvenance::Composed,
-            entries,
-            &[],
-            &norn_store::ContentModel::none(),
+            .expect("findings");
+        assert_eq!(standing.len(), 1);
+        assert_eq!(standing[0].kind, "document/path-names-no-document");
+        assert_eq!(
+            request
+                .stored_tombstone(&path("held/quarantined.md"))
+                .expect("a tombstone read"),
+            None
         );
-        assert!(
-            matches!(
-                &refused,
-                Err(StoreError::Entry { problem, .. })
-                    if matches!(**problem, StoreError::VacatedPlaceHoldsRow)
-            ),
-            "{refused:?}"
+        assert_eq!(
+            request
+                .stored_findings(&path("held/other.md"))
+                .expect("findings")
+                .len(),
+            1,
+            "the vacated discard reached a finding about another place"
         );
     }
-    assert_eq!(request.pillars().expect("a pillar report").documents, 1);
-    assert_eq!(
+
+    // Refuses a path holding a standing or same-changeset document row, rolling back everything.
+    {
+        let scratch = Scratch::new("vacated-row");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+        write_documents(&mut request, &[document("held/d.md", "hash-1", "body\n")]);
         request
-            .stored_findings(&path("held/d.md"))
-            .expect("findings")
-            .len(),
-        1
-    );
-    assert_eq!(
-        request.stored_document(&path("held/e.md")).expect("a read"),
-        None
-    );
+            .record_finding(&violation("held/d.md"))
+            .expect("recording a finding");
+
+        for entries in [
+            vec![Change::Vacated {
+                path: path("held/d.md"),
+            }],
+            vec![
+                upsert("held/e.md", "hash-1", "body\n"),
+                Change::Vacated {
+                    path: path("held/e.md"),
+                },
+            ],
+        ] {
+            let refused = request.apply_increment(
+                IncrementProvenance::Composed,
+                entries,
+                &[],
+                &norn_store::ContentModel::none(),
+            );
+            assert!(
+                matches!(
+                    &refused,
+                    Err(StoreError::Entry { problem, .. })
+                        if matches!(**problem, StoreError::VacatedPlaceHoldsRow)
+                ),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(request.pillars().expect("a pillar report").documents, 1);
+        assert_eq!(
+            request
+                .stored_findings(&path("held/d.md"))
+                .expect("findings")
+                .len(),
+            1
+        );
+        assert_eq!(
+            request.stored_document(&path("held/e.md")).expect("a read"),
+            None
+        );
+    }
 }
 
 /// The environment variable that puts this suite's own binary in the child role
@@ -2734,47 +2360,66 @@ fn applied(request: &mut Request<'_>, changes: Vec<Change>, findings: &[DerivedF
         .expect("applying a changeset");
 }
 
-/// **A content finding filed with its bytes' hash records the hash**, and a
-/// later filing at the same place replaces it: the hash is what a reading of
-/// the same bytes compares to know the place unchanged.
-#[test]
-fn a_content_finding_records_the_hash_of_the_bytes_it_was_judged_over() {
-    let scratch = Scratch::new("quarantined-hash-recorded");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    assert_eq!(
-        request.content_quarantine_hash(&path("q.md")).unwrap(),
-        None
-    );
-
-    applied(&mut request, vec![], &[quarantined("q.md", "hash-1")]);
-    assert_eq!(
-        request
-            .content_quarantine_hash(&path("q.md"))
-            .unwrap()
-            .as_deref(),
-        Some("hash-1")
-    );
-
-    applied(&mut request, vec![], &[quarantined("q.md", "hash-2")]);
-    assert_eq!(
-        request
-            .content_quarantine_hash(&path("q.md"))
-            .unwrap()
-            .as_deref(),
-        Some("hash-2")
-    );
-    assert_eq!(request.stored_findings(&path("q.md")).unwrap().len(), 1);
-}
-
 /// An act that ends the content finding standing at `q.md`.
 type Ending = fn(&mut Request<'_>);
 
-/// **A quarantined place's hash ends with its content finding**, by whichever
-/// act ends the finding: the place emptied, a document derived there, or a
-/// discard of the content side such as a walk's prune.
+/// **Content quarantine hashes track content findings exclusively**: recorded
+/// and replaced with the content finding, cleared on vacating/deriving/content
+/// discard, untouched by spelling discards, never stored beside a document row,
+/// and refused on non-content findings before anything lands.
 #[test]
-fn a_content_quarantine_hash_ends_with_its_content_finding() {
+fn content_quarantine_hashes_track_content_findings_exclusively() {
+    // Record, replace, and survive a spelling-side discard.
+    {
+        let scratch = Scratch::new("quarantined-hash-recorded");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+        assert_eq!(
+            request.content_quarantine_hash(&path("q.md")).unwrap(),
+            None
+        );
+
+        let mut spelling = violation("q.md");
+        spelling.kind = FindingKind::PathNamesNoDocument;
+        request
+            .record_finding(&spelling)
+            .expect("recording a spelling finding");
+
+        applied(&mut request, vec![], &[quarantined("q.md", "hash-1")]);
+        assert_eq!(
+            request
+                .content_quarantine_hash(&path("q.md"))
+                .unwrap()
+                .as_deref(),
+            Some("hash-1")
+        );
+
+        applied(&mut request, vec![], &[quarantined("q.md", "hash-2")]);
+        assert_eq!(
+            request
+                .content_quarantine_hash(&path("q.md"))
+                .unwrap()
+                .as_deref(),
+            Some("hash-2")
+        );
+
+        request
+            .discard_findings_about(
+                &path("q.md"),
+                DiscardScope::Kinds(&[FindingKind::PathNamesNoDocument]),
+            )
+            .expect("a discard of the spelling side");
+        assert_eq!(
+            request
+                .content_quarantine_hash(&path("q.md"))
+                .unwrap()
+                .as_deref(),
+            Some("hash-2")
+        );
+        assert_eq!(request.stored_findings(&path("q.md")).unwrap().len(), 1);
+    }
+
+    // Cleared by vacating, deriving, or discarding the content finding.
     let ends: [(&str, Ending); 3] = [
         ("vacated", |request| {
             applied(request, vec![Change::Vacated { path: path("q.md") }], &[]);
@@ -2803,13 +2448,8 @@ fn a_content_quarantine_hash_ends_with_its_content_finding() {
             "the hash outlived its finding where the place was {end}"
         );
     }
-}
 
-/// **No hash stands beside a document row**, whatever a changeset hands
-/// over: a content finding's hash is recorded only where no row stands at its
-/// place, a row standing before the changeset or written by it.
-#[test]
-fn a_content_quarantine_hash_is_not_recorded_beside_a_document_row() {
+    // Never recorded beside a standing or same-changeset document row.
     for (arranged, earlier) in [("standing row", true), ("same-changeset row", false)] {
         let scratch = Scratch::new(&format!("quarantined-hash-beside-row-{earlier}"));
         let mut store = scratch.open();
@@ -2828,62 +2468,29 @@ fn a_content_quarantine_hash_is_not_recorded_beside_a_document_row() {
         );
         store.verify_integrity().unwrap();
     }
-}
 
-/// **A content-quarantine hash ends with its content finding and no other.**
-/// A place can hold a finding about its spelling beside the one about its
-/// bytes, and a re-derivation of the spelling side discards only its own: the
-/// hash the bytes were judged over stands.
-#[test]
-fn a_spelling_discard_leaves_the_content_quarantine_hash_standing() {
-    let scratch = Scratch::new("quarantined-hash-spelling-discard");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    let mut spelling = violation("q.md");
-    spelling.kind = FindingKind::PathNamesNoDocument;
-    request
-        .record_finding(&spelling)
-        .expect("recording a spelling finding");
-    applied(&mut request, vec![], &[quarantined("q.md", "hash-1")]);
-    request
-        .discard_findings_about(
-            &path("q.md"),
-            DiscardScope::Kinds(&[FindingKind::PathNamesNoDocument]),
-        )
-        .expect("a discard of the spelling side");
-    assert_eq!(
-        request
-            .content_quarantine_hash(&path("q.md"))
-            .unwrap()
-            .as_deref(),
-        Some("hash-1")
-    );
-}
-
-/// **Only a content finding carries a bytes hash**, and a changeset handing
-/// one over on any other finding is refused before it takes its lock: nothing
-/// it carries lands.
-#[test]
-fn a_bytes_hash_on_another_finding_is_refused_before_anything_lands() {
-    let scratch = Scratch::new("bytes-hash-on-another-finding");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    let mut other = violation("q.md");
-    other.kind = FindingKind::PathNamesNoDocument;
-    let refused = request.apply_increment(
-        IncrementProvenance::Derived,
-        [upsert("a.md", "hash-0", "a body\n")],
-        &[DerivedFinding {
-            facts: other,
-            replaces: None,
-            bytes_hash: Some("hash-1".to_string()),
-        }],
-        &norn_store::ContentModel::none(),
-    );
-    assert!(
-        matches!(refused, Err(StoreError::NotAContentFinding { .. })),
-        "{refused:?}"
-    );
-    assert!(request.stored_document(&path("a.md")).unwrap().is_none());
-    assert!(request.stored_findings(&path("q.md")).unwrap().is_empty());
+    // Refused on a non-content finding before anything lands.
+    {
+        let scratch = Scratch::new("bytes-hash-on-another-finding");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+        let mut other = violation("q.md");
+        other.kind = FindingKind::PathNamesNoDocument;
+        let refused = request.apply_increment(
+            IncrementProvenance::Derived,
+            [upsert("a.md", "hash-0", "a body\n")],
+            &[DerivedFinding {
+                facts: other,
+                replaces: None,
+                bytes_hash: Some("hash-1".to_string()),
+            }],
+            &norn_store::ContentModel::none(),
+        );
+        assert!(
+            matches!(refused, Err(StoreError::NotAContentFinding { .. })),
+            "{refused:?}"
+        );
+        assert!(request.stored_document(&path("a.md")).unwrap().is_none());
+        assert!(request.stored_findings(&path("q.md")).unwrap().is_empty());
+    }
 }

@@ -147,57 +147,12 @@ fn orders() -> Vec<FindParams> {
     .collect()
 }
 
-/// **A page's cursor continues exactly against the same snapshot.** Every
-/// order, drained two rows at a time on one snapshot, yields the rows one page
-/// holds, with nothing moved at any step; the last page mints no cursor. A
-/// cursor carries the reading it was minted under, and names a schema
-/// fingerprint exactly where the page ran in a typed order — here the one the
-/// fixture pins.
+/// **A page's cursor continues exactly against the snapshot it was minted on,
+/// every row carries its indexed content hash, and a continuation after a write
+/// reports the generation moved and resumes after its position.**
 #[test]
-fn a_cursor_continues_exactly_against_the_snapshot_it_was_minted_on() {
-    let seeded = Seeded::new("find-cursor-exact");
-    for params in orders() {
-        let whole = paths(&seeded.found(&params));
-        assert_eq!(whole.len(), 5);
-
-        let snapshot = seeded.snapshot();
-        let mut drained = Vec::new();
-        let mut after: Option<Cursor> = None;
-        let typed = matches!(&params.sort, Some(sort) if sort.key == SortKey::field("count"));
-        loop {
-            let mut page = params.clone().with_limit(2);
-            if let Some(cursor) = after.take() {
-                page = page.with_after(cursor);
-            }
-            let found = snapshot.find(&page, &declared()).expect("a page");
-            assert!(found.moved.is_empty(), "{params:?}: {:?}", found.moved);
-            assert_eq!(
-                found.snapshot.schema_fingerprint,
-                typed.then(|| SEED_SCHEMA.to_string()),
-                "{params:?} mints under the wrong order"
-            );
-            drained.extend(paths(&found));
-            match found.next {
-                Some(cursor) => {
-                    assert_eq!(cursor.snapshot(), &found.snapshot);
-                    after = Some(cursor);
-                }
-                None => break,
-            }
-        }
-        assert_eq!(
-            drained, whole,
-            "{params:?} drained other rows than one page holds"
-        );
-    }
-}
-
-/// **Every row a find answers carries, beside it and off the wire, the
-/// content hash its document was indexed under**, in every order and in both
-/// a field order's sections, one per row in row order.
-#[test]
-fn every_found_row_carries_the_content_hash_its_document_was_indexed_under() {
-    let seeded = Seeded::new("find-indexed-hash");
+fn a_cursor_continues_exactly_carries_content_hashes_and_reports_generation_moves() {
+    let mut seeded = Seeded::new("find-cursor-exact");
     let indexed = |at: &str| match at {
         "notes/a.md" => "hash-a",
         "notes/B.md" => "hash-b",
@@ -206,42 +161,55 @@ fn every_found_row_carries_the_content_hash_its_document_was_indexed_under() {
         "other/v1.2.md" => "hash-v",
         other => panic!("the fixture holds no {other}"),
     };
-    let snapshot = seeded.snapshot();
-    for params in orders() {
-        let mut after: Option<Cursor> = None;
-        loop {
-            let mut page = params.clone().with_limit(2);
-            if let Some(cursor) = after.take() {
-                page = page.with_after(cursor);
+    {
+        let snapshot = seeded.snapshot();
+        for params in orders() {
+            let whole = paths(&snapshot.find(&params, &declared()).expect("a whole page"));
+            assert_eq!(whole.len(), 5);
+
+            let mut drained = Vec::new();
+            let mut after: Option<Cursor> = None;
+            let typed = matches!(&params.sort, Some(sort) if sort.key == SortKey::field("count"));
+            loop {
+                let mut page = params.clone().with_limit(2);
+                if let Some(cursor) = after.take() {
+                    page = page.with_after(cursor);
+                }
+                let found = snapshot.find(&page, &declared()).expect("a page");
+                assert!(found.moved.is_empty(), "{params:?}: {:?}", found.moved);
+                assert_eq!(
+                    found.snapshot.schema_fingerprint,
+                    typed.then(|| SEED_SCHEMA.to_string()),
+                    "{params:?} mints under the wrong order"
+                );
+                assert_eq!(found.content_hashes.len(), found.rows.len(), "{params:?}");
+                for (row, hash) in found.rows.iter().zip(found.content_hashes.iter()) {
+                    assert_eq!(
+                        hash.as_deref()
+                            .expect("a readable document has a content hash"),
+                        indexed(row.path.as_str()),
+                        "{params:?}: {}",
+                        row.path.as_str()
+                    );
+                }
+                drained.extend(paths(&found));
+                match found.next {
+                    Some(cursor) => {
+                        assert_eq!(cursor.snapshot(), &found.snapshot);
+                        after = Some(cursor);
+                    }
+                    None => break,
+                }
             }
-            let found = snapshot.find(&page, &declared()).expect("a page");
-            let carried: Vec<(String, String)> = found
-                .rows
-                .iter()
-                .map(|row| row.path.as_str().to_string())
-                .zip(found.content_hashes.iter().map(|hash| {
-                    hash.clone()
-                        .expect("a readable document has a content hash")
-                }))
-                .collect();
-            assert_eq!(found.content_hashes.len(), found.rows.len(), "{params:?}");
-            for (at, hash) in carried {
-                assert_eq!(hash, indexed(&at), "{params:?}: {at}");
-            }
-            match found.next {
-                Some(cursor) => after = Some(cursor),
-                None => break,
-            }
+            assert_eq!(
+                drained, whole,
+                "{params:?} drained other rows than one page holds"
+            );
         }
     }
-}
 
-/// **A continuation after a write reports the generation moved, and resumes
-/// after its own position.** A document written before the position is not
-/// read again and one written after it is.
-#[test]
-fn a_continuation_after_a_write_reports_the_generation_moved() {
-    let mut seeded = Seeded::new("find-cursor-moved");
+    // Continuation after a write reports the generation moved and resumes after
+    // its position (skipping `notes/aa.md` before it, reading `notes/d.md` after).
     let first = seeded.found(&request().with_limit(2));
     assert_eq!(paths(&first), ["notes/a.md", "notes/B.md"]);
     let cursor = first.next.expect("a next page");
@@ -255,88 +223,42 @@ fn a_continuation_after_a_write_reports_the_generation_moved() {
     assert_eq!(paths(&second), ["notes/c.md", "notes/d.md"]);
 }
 
-/// **A typed cursor refuses once its fingerprint no longer stands; a raw one
-/// survives a re-pin that leaves its key untyped.** The refusal is the wire's,
-/// naming both fingerprints and the one sort both pages name. A raw cursor
-/// over `count` goes on in the raw order after a re-pin whose declaration still
-/// orders `count` by its text, because the order it names a position in has
-/// not moved; continued under a declaration that gives `count` a type, it is
-/// refused, because the request's order is now the typed one.
-#[test]
-fn a_typed_cursor_refuses_after_a_re_pin_and_a_raw_one_survives_it() {
-    let mut seeded = Seeded::new("find-cursor-re-pin");
-    seeded.pin("schema-1");
-    let by_count = sorted(SortKey::field("count"), Direction::Ascending).with_limit(2);
-    let typed = seeded.found_under(&by_count, &declared_under("schema-1"));
-    assert_eq!(
-        typed.snapshot.schema_fingerprint.as_deref(),
-        Some("schema-1")
-    );
-    let typed_cursor = typed.next.expect("a next page");
-
-    let raw = seeded.found_under(&by_count, &declared_raw_under("schema-1"));
-    assert_eq!(raw.snapshot.schema_fingerprint, None);
-    // Raw ascending: the documents with no value first, then "10", "3", "nine".
-    assert_eq!(paths(&raw), ["other/glossary.md", "other/v1.2.md"]);
-    let raw_cursor = raw.next.expect("a next page");
-
-    seeded.pin("schema-2");
-    let refused = |cursor: &Cursor, declared: &ContentModel| {
-        seeded
-            .snapshot()
-            .find(&by_count.clone().with_after(cursor.clone()), declared)
-            .expect_err("a cursor that is no position in the request's order")
+/// The order `params` names, run the other way.
+fn reversed(params: &FindParams) -> FindParams {
+    let order = order_of(params);
+    let direction = match order.direction {
+        Direction::Ascending => Direction::Descending,
+        _ => Direction::Ascending,
     };
-    let count_ascending = || order_of(&by_count);
-    assert_eq!(
-        refused(&typed_cursor, &declared_under("schema-2")),
-        PageRefusal::OrderChanged(
-            CursorOrderChanged::new("schema-1", Some("schema-2".to_string()))
-                .in_orders(count_ascending(), count_ascending())
-        )
-    );
-    assert_eq!(
-        refused(&raw_cursor, &declared_under("schema-2")),
-        PageRefusal::OrderChanged(
-            CursorOrderChanged::minted_raw(Some("schema-2".to_string()))
-                .in_orders(count_ascending(), count_ascending())
-        )
-    );
-
-    let survived = seeded.found_under(
-        &by_count.with_limit(10).with_after(raw_cursor),
-        &declared_raw_under("schema-2"),
-    );
-    assert_eq!(survived.moved, [Moved::Generation]);
-    assert_eq!(
-        paths(&survived),
-        ["notes/B.md", "notes/a.md", "notes/c.md"],
-        "the continuation left the raw order it was minted in"
-    );
-    assert_eq!(survived.snapshot.schema_fingerprint, None);
+    params.clone().with_sort(Sort::new(order.key, direction))
 }
 
-/// **A cursor is judged against the order its request names, on one
-/// snapshot.** The fixture's declaration orders `count` by a type and `status`
-/// by its text. A raw cursor continued in a typed order, a typed one continued
-/// in a raw order or a path order, a raw one continued in a path order, and a
-/// path order's cursor continued in a raw field order are each refused with the
-/// wire's order change, naming both fingerprints and both orders.
+/// **A cursor is refused whenever it names another order, key, direction, sort
+/// value on a path order, or non-document rows, and an order change names what
+/// changed.**
 #[test]
-fn a_cursor_minted_in_another_order_than_the_requests_is_refused() {
-    let seeded = Seeded::new("find-cursor-other-order");
-    let cursor = |params: FindParams| {
+fn cursor_order_type_and_row_refusals_enforce_minted_order_and_format() {
+    let seeded = Seeded::new("find-cursor-refusals");
+    let cursor_under = |params: &FindParams, declared: &ContentModel| {
         seeded
-            .found(&params.with_limit(1))
+            .found_under(&params.clone().with_limit(1), declared)
             .next
             .expect("a next page")
     };
+    let refusal_under = |params: &FindParams, cursor: &Cursor, declared: &ContentModel| {
+        seeded
+            .snapshot()
+            .find(&params.clone().with_after(cursor.clone()), declared)
+            .expect_err("a cursor that is no position in the request's order")
+    };
+
+    // Another order on one snapshot (path / raw / typed combinations).
     let by_path = request().with_sort(Sort::new(SortKey::path(), Direction::Ascending));
     let by_status = sorted(SortKey::field("status"), Direction::Descending);
     let by_count = sorted(SortKey::field("count"), Direction::Ascending);
-    let path_cursor = cursor(by_path.clone());
-    let raw_cursor = cursor(by_status.clone());
-    let typed_cursor = cursor(by_count.clone());
+    let path_cursor = cursor_under(&by_path, &declared());
+    let raw_cursor = cursor_under(&by_status, &declared());
+    let typed_cursor = cursor_under(&by_count, &declared());
     assert!(path_cursor.snapshot().schema_fingerprint.is_none());
     assert!(matches!(
         raw_cursor.key(),
@@ -348,12 +270,6 @@ fn a_cursor_minted_in_another_order_than_the_requests_is_refused() {
         Some(SEED_SCHEMA)
     );
 
-    let refusal = |params: &FindParams, cursor: &Cursor| {
-        seeded
-            .snapshot()
-            .find(&params.clone().with_after(cursor.clone()), &declared())
-            .expect_err("a cursor that is no position in the request's order")
-    };
     let seed = || Some(SEED_SCHEMA.to_string());
     for (params, (cursor, minted_in), changed) in [
         (
@@ -388,47 +304,15 @@ fn a_cursor_minted_in_another_order_than_the_requests_is_refused() {
         ),
     ] {
         assert_eq!(
-            refusal(params, cursor),
+            refusal_under(params, cursor, &declared()),
             PageRefusal::OrderChanged(changed.in_orders(order_of(minted_in), order_of(params))),
             "{params:?} continuing {cursor:?}"
         );
     }
-}
 
-/// The order `params` names, run the other way.
-fn reversed(params: &FindParams) -> FindParams {
-    let order = order_of(params);
-    let direction = match order.direction {
-        Direction::Ascending => Direction::Descending,
-        _ => Direction::Ascending,
-    };
-    params.clone().with_sort(Sort::new(order.key, direction))
-}
-
-/// **A cursor names the sort key and direction it was minted in, and a
-/// continuation in another is refused.** Every order's cursor names its own
-/// order, and continued in the same order reversed it is refused, with the
-/// fingerprints unchanged and the two orders named. Under a declaration that
-/// orders both keys by their text, a cursor minted by `status` is refused
-/// by `count`, though both orders are raw and read no fingerprint.
-#[test]
-fn a_cursor_continued_in_another_key_or_direction_is_refused() {
-    let seeded = Seeded::new("find-cursor-other-key");
-    let cursor = |params: &FindParams, declared: &ContentModel| {
-        seeded
-            .found_under(&params.clone().with_limit(1), declared)
-            .next
-            .expect("a next page")
-    };
-    let refusal = |params: &FindParams, cursor: &Cursor, declared: &ContentModel| {
-        seeded
-            .snapshot()
-            .find(&params.clone().with_after(cursor.clone()), declared)
-            .expect_err("a cursor that is no position in the request's order")
-    };
-
+    // Reversed direction in every order, and another raw key.
     for params in orders() {
-        let minted = cursor(&params, &declared());
+        let minted = cursor_under(&params, &declared());
         let CursorKey::Document { order, .. } = minted.key() else {
             panic!("a find mints a document cursor: {minted:?}");
         };
@@ -440,33 +324,25 @@ fn a_cursor_continued_in_another_key_or_direction_is_refused() {
         };
         let back = reversed(&params);
         assert_eq!(
-            refusal(&back, &minted, &declared()),
+            refusal_under(&back, &minted, &declared()),
             PageRefusal::OrderChanged(unchanged.in_orders(order_of(&params), order_of(&back))),
             "{params:?} continued reversed"
         );
     }
-
-    let by_status = sorted(SortKey::field("status"), Direction::Ascending);
-    let by_count = sorted(SortKey::field("count"), Direction::Ascending);
-    let minted = cursor(&by_status, &declared_raw_under(SEED_SCHEMA));
-    assert_eq!(minted.snapshot().schema_fingerprint, None);
+    let by_status_asc = sorted(SortKey::field("status"), Direction::Ascending);
+    let minted_raw = cursor_under(&by_status_asc, &declared_raw_under(SEED_SCHEMA));
+    assert_eq!(minted_raw.snapshot().schema_fingerprint, None);
     assert_eq!(
-        refusal(&by_count, &minted, &declared_raw_under(SEED_SCHEMA)),
+        refusal_under(&by_count, &minted_raw, &declared_raw_under(SEED_SCHEMA)),
         PageRefusal::OrderChanged(
             CursorOrderChanged::minted_raw(None)
-                .in_orders(order_of(&by_status), order_of(&by_count))
+                .in_orders(order_of(&by_status_asc), order_of(&by_count))
         )
     );
-}
 
-/// **An order change says what changed.** A cursor continued in another key
-/// or direction is refused naming both orders; one continued in its own order
-/// under another schema, naming both fingerprints; and one that names no
-/// position in its own order, naming that order.
-#[test]
-fn an_order_change_names_what_changed() {
+    // OrderChange display strings.
     let due = |direction| Sort::new(SortKey::field("due"), direction);
-    let path = Sort::new(SortKey::path(), Direction::Ascending);
+    let path_sort = Sort::new(SortKey::path(), Direction::Ascending);
     for (changed, account) in [
         (
             CursorOrderChanged::minted_raw(None)
@@ -474,7 +350,8 @@ fn an_order_change_names_what_changed() {
             "the cursor was minted in `due` ascending, and the request reads `due` descending",
         ),
         (
-            CursorOrderChanged::minted_raw(None).in_orders(path.clone(), due(Direction::Ascending)),
+            CursorOrderChanged::minted_raw(None)
+                .in_orders(path_sort.clone(), due(Direction::Ascending)),
             "the cursor was minted in the path ascending, and the request reads `due` ascending",
         ),
         (
@@ -486,114 +363,17 @@ fn an_order_change_names_what_changed() {
     ] {
         assert_eq!(PageRefusal::OrderChanged(changed).to_string(), account);
     }
-}
 
-/// **A cursor minted while its sort key was unknown names the path order its
-/// page was read in, and is refused once the key is known.** A sort key no
-/// document carries and no declaration names orders the page by path,
-/// ascending, whatever direction the request asked for, and the cursor names
-/// that order: continued while the key is still unknown it goes on in path
-/// order, exactly. Once a document carries the key, the request's order is the
-/// key's, and the cursor is no position in it.
-#[test]
-fn a_cursor_minted_while_its_sort_key_was_unknown_is_refused_once_it_is_known() {
-    let mut seeded = Seeded::new("find-cursor-key-known");
-    let by_priority = sorted(SortKey::field("priority"), Direction::Descending).with_limit(2);
-    let first = seeded.found(&by_priority);
-    assert_eq!(paths(&first), ["notes/a.md", "notes/B.md"]);
-    let minted = first.next.expect("a next page");
-    let by_path = Sort::new(SortKey::path(), Direction::Ascending);
-    assert!(
-        matches!(minted.key(), CursorKey::Document { order, .. } if *order == by_path),
-        "the cursor names another order than its page was read in: {minted:?}"
-    );
-
-    let continued = seeded.found(&by_priority.clone().with_after(minted.clone()));
-    assert!(continued.moved.is_empty());
-    assert_eq!(paths(&continued), ["notes/c.md", "other/glossary.md"]);
-
-    seeded.write(&[document("notes/d.md", "hash-d", "a body\n")
-        .with_frontmatter(Some(map(vec![("priority", string("high"))])), &declared())]);
-    assert_eq!(
-        seeded
-            .snapshot()
-            .find(&by_priority.clone().with_after(minted), &declared())
-            .expect_err("a cursor minted in the path order, continued in the key's"),
-        PageRefusal::OrderChanged(
-            CursorOrderChanged::minted_raw(None).in_orders(by_path, order_of(&by_priority))
-        )
-    );
-}
-
-/// **A cursor is judged by the order its page was read in, not the one its
-/// request named.** Two requests by a key no document carries both read the
-/// path ascending, whatever direction each names, so a cursor minted by one
-/// goes on exactly under the other. A cursor minted while a document carried
-/// the key is refused once none does: its page was read in the key's order,
-/// and the request's now reads the path's.
-#[test]
-fn a_cursor_is_judged_by_the_order_its_page_was_read_in() {
-    let mut seeded = Seeded::new("find-cursor-read-order");
-    let priority = |direction| sorted(SortKey::field("priority"), direction).with_limit(2);
-    let by_path = Sort::new(SortKey::path(), Direction::Ascending);
-
-    let minted = seeded
-        .found(&priority(Direction::Descending))
-        .next
-        .expect("a next page");
-    let continued = seeded.found(&priority(Direction::Ascending).with_after(minted));
-    assert!(continued.moved.is_empty());
-    assert_eq!(paths(&continued), ["notes/c.md", "other/glossary.md"]);
-
-    let prioritized = |frontmatter| {
-        document("notes/d.md", "hash-d", "a body\n").with_frontmatter(frontmatter, &declared())
-    };
-    seeded.write(&[prioritized(Some(map(vec![("priority", string("high"))])))]);
-    let known = seeded
-        .found(&priority(Direction::Descending))
-        .next
-        .expect("a next page");
-    assert!(
-        matches!(known.key(), CursorKey::Document { order, .. } if *order == order_of(&priority(Direction::Descending))),
-        "the cursor names another order than its page was read in: {known:?}"
-    );
-    seeded.write(&[prioritized(None)]);
-    assert_eq!(
-        seeded
-            .snapshot()
-            .find(
-                &priority(Direction::Descending).with_after(known),
-                &declared()
-            )
-            .expect_err("a cursor minted in the key's order, continued in the path's"),
-        PageRefusal::OrderChanged(
-            CursorOrderChanged::minted_raw(None)
-                .in_orders(order_of(&priority(Direction::Descending)), by_path)
-        )
-    );
-}
-
-/// **A path order's cursor carries no sort value.** One that carries a value
-/// names the request's order and its fingerprint, and is no position among
-/// the documents the request pages: it is refused as such, not as an order
-/// change.
-#[test]
-fn a_path_order_cursor_carrying_a_sort_value_is_refused() {
-    let seeded = Seeded::new("find-cursor-path-value");
-    let by_path = request().with_limit(1);
-    let minted = seeded.found(&by_path).next.expect("a next page");
-    let CursorKey::Document { order, path, .. } = minted.key() else {
-        panic!("a find mints a document cursor: {minted:?}");
+    // A path order's cursor carrying a sort value is refused as CursorNotTaken.
+    let CursorKey::Document { order, path, .. } = path_cursor.key() else {
+        panic!("a find mints a document cursor: {path_cursor:?}");
     };
     let forged = Cursor::new(
-        minted.snapshot().clone(),
+        path_cursor.snapshot().clone(),
         CursorKey::document(order.clone(), Some("zzzz".to_string()), path.clone()),
     );
     assert_eq!(
-        seeded
-            .snapshot()
-            .find(&by_path.clone().with_after(forged), &declared())
-            .expect_err("a path order's cursor carrying a sort value"),
+        refusal_under(&request().with_limit(1), &forged, &declared()),
         PageRefusal::CursorNotTaken {
             cursor: PagedRows::Document,
             paged: PagedRows::Document,
@@ -607,14 +387,143 @@ fn a_path_order_cursor_carrying_a_sort_value_is_refused() {
         .to_string(),
         "the cursor names no position among documents the request pages"
     );
+
+    // A cursor among non-document rows is refused.
+    let ordinal_cursor = Cursor::new(
+        WireSnapshot::new(seeded.snapshot().epoch(), 1, None, None),
+        CursorKey::ordinal(CollectionSelector::Headings, 3),
+    );
+    assert_eq!(
+        refusal_under(&request(), &ordinal_cursor, &declared()),
+        PageRefusal::CursorNotTaken {
+            cursor: PagedRows::Collection {
+                of: CollectionSelector::Headings
+            },
+            paged: PagedRows::Document,
+        }
+    );
 }
 
-/// **A find's declaration is the one the snapshot pins.** A declaration read
-/// from another schema than the pinned one — or from any schema where none is
-/// pinned, or from none where one is — is refused, naming both fingerprints,
-/// before any page is read.
+/// **Cursors across schema re-pins and unknown-to-known sort key transitions.**
 #[test]
-fn a_declaration_read_from_another_schema_than_the_pinned_one_is_refused() {
+fn cursor_lifecycle_across_schema_repins_and_unknown_sort_keys() {
+    // Unknown sort key reads as path ascending, continues across direction changes
+    // while unknown, refuses once a document carries the key, and a cursor minted
+    // while known refuses once no document carries the key.
+    let mut seeded = Seeded::new("find-cursor-key-known");
+    let priority = |direction| sorted(SortKey::field("priority"), direction).with_limit(2);
+    let by_path = Sort::new(SortKey::path(), Direction::Ascending);
+
+    let first = seeded.found(&priority(Direction::Descending));
+    assert_eq!(paths(&first), ["notes/a.md", "notes/B.md"]);
+    let minted = first.next.expect("a next page");
+    assert!(
+        matches!(minted.key(), CursorKey::Document { order, .. } if *order == by_path),
+        "the cursor names another order than its page was read in: {minted:?}"
+    );
+    for direction in [Direction::Descending, Direction::Ascending] {
+        let continued = seeded.found(&priority(direction).with_after(minted.clone()));
+        assert!(continued.moved.is_empty());
+        assert_eq!(paths(&continued), ["notes/c.md", "other/glossary.md"]);
+    }
+
+    let prioritized = |frontmatter| {
+        document("notes/d.md", "hash-d", "a body\n").with_frontmatter(frontmatter, &declared())
+    };
+    seeded.write(&[prioritized(Some(map(vec![("priority", string("high"))])))]);
+    assert_eq!(
+        seeded
+            .snapshot()
+            .find(
+                &priority(Direction::Descending).with_after(minted),
+                &declared()
+            )
+            .expect_err("a cursor minted in the path order, continued in the key's"),
+        PageRefusal::OrderChanged(
+            CursorOrderChanged::minted_raw(None)
+                .in_orders(by_path.clone(), order_of(&priority(Direction::Descending)))
+        )
+    );
+    let known_cursor = seeded
+        .found(&priority(Direction::Descending))
+        .next
+        .expect("a next page");
+    assert!(
+        matches!(known_cursor.key(), CursorKey::Document { order, .. } if *order == order_of(&priority(Direction::Descending))),
+        "the cursor names another order than its page was read in: {known_cursor:?}"
+    );
+    seeded.write(&[prioritized(None)]);
+    assert_eq!(
+        seeded
+            .snapshot()
+            .find(
+                &priority(Direction::Descending).with_after(known_cursor),
+                &declared()
+            )
+            .expect_err("a cursor minted in the key's order, continued in the path's"),
+        PageRefusal::OrderChanged(
+            CursorOrderChanged::minted_raw(None)
+                .in_orders(order_of(&priority(Direction::Descending)), by_path)
+        )
+    );
+
+    // Typed cursor refuses after a schema re-pin; raw cursor survives under raw
+    // declaration and refuses under a newly typed declaration.
+    let mut repin = Seeded::new("find-cursor-re-pin");
+    repin.pin("schema-1");
+    let by_count = sorted(SortKey::field("count"), Direction::Ascending).with_limit(2);
+    let typed = repin.found_under(&by_count, &declared_under("schema-1"));
+    assert_eq!(
+        typed.snapshot.schema_fingerprint.as_deref(),
+        Some("schema-1")
+    );
+    let typed_cursor = typed.next.expect("a next page");
+
+    let raw = repin.found_under(&by_count, &declared_raw_under("schema-1"));
+    assert_eq!(raw.snapshot.schema_fingerprint, None);
+    assert_eq!(paths(&raw), ["other/glossary.md", "other/v1.2.md"]);
+    let raw_cursor = raw.next.expect("a next page");
+
+    repin.pin("schema-2");
+    let refused = |cursor: &Cursor, declared: &ContentModel| {
+        repin
+            .snapshot()
+            .find(&by_count.clone().with_after(cursor.clone()), declared)
+            .expect_err("a cursor that is no position in the request's order")
+    };
+    let count_ascending = || order_of(&by_count);
+    assert_eq!(
+        refused(&typed_cursor, &declared_under("schema-2")),
+        PageRefusal::OrderChanged(
+            CursorOrderChanged::new("schema-1", Some("schema-2".to_string()))
+                .in_orders(count_ascending(), count_ascending())
+        )
+    );
+    assert_eq!(
+        refused(&raw_cursor, &declared_under("schema-2")),
+        PageRefusal::OrderChanged(
+            CursorOrderChanged::minted_raw(Some("schema-2".to_string()))
+                .in_orders(count_ascending(), count_ascending())
+        )
+    );
+
+    let survived = repin.found_under(
+        &by_count.with_limit(10).with_after(raw_cursor),
+        &declared_raw_under("schema-2"),
+    );
+    assert_eq!(survived.moved, [Moved::Generation]);
+    assert_eq!(
+        paths(&survived),
+        ["notes/B.md", "notes/a.md", "notes/c.md"],
+        "the continuation left the raw order it was minted in"
+    );
+    assert_eq!(survived.snapshot.schema_fingerprint, None);
+}
+
+/// **A find's declaration must match the pinned schema; an unpinned store mints
+/// cursors under no fingerprint and still finds unpinned findings.**
+#[test]
+fn declaration_pinning_and_unpinned_store_cursors() {
     let mut seeded = Seeded::new("find-declaration-not-pinned");
     let refusal = |seeded: &Seeded, declared: &ContentModel| {
         seeded
@@ -649,16 +558,6 @@ fn a_declaration_read_from_another_schema_than_the_pinned_one_is_refused() {
             pinned: None,
         }
     );
-}
-
-/// **A store with no schema pinned mints every cursor under no fingerprint.**
-/// Its declaration declares nothing, so no key has a typed order: a field sort
-/// runs in the raw order, and neither it nor a path order names a fingerprint.
-/// A finding recorded there is stamped with the empty fingerprint, and a
-/// finding part still finds it.
-#[test]
-fn a_store_with_no_schema_pinned_mints_cursors_under_no_fingerprint() {
-    let unpinned = Unpinned::new("find-no-pin");
     for key in [SortKey::path(), SortKey::field("count")] {
         for direction in [Direction::Ascending, Direction::Descending] {
             let params = sorted(key.clone(), direction).with_limit(1);
@@ -685,62 +584,27 @@ fn a_store_with_no_schema_pinned_mints_cursors_under_no_fingerprint() {
     assert_eq!(paths(&with_finding), ["notes/a.md"]);
 }
 
-/// A cursor among rows that are not documents names no place in a find.
-#[test]
-fn a_cursor_among_other_rows_is_refused() {
-    let seeded = Seeded::new("find-cursor-other-rows");
-    let cursor = Cursor::new(
-        WireSnapshot::new(seeded.snapshot().epoch(), 1, None, None),
-        CursorKey::ordinal(CollectionSelector::Headings, 3),
-    );
-    assert_eq!(
-        seeded
-            .snapshot()
-            .find(&request().with_after(cursor), &declared())
-            .expect_err("an ordinal cursor"),
-        PageRefusal::CursorNotTaken {
-            cursor: PagedRows::Collection {
-                of: CollectionSelector::Headings
-            },
-            paged: PagedRows::Document,
-        }
-    );
-}
-
 // ---- what a row costs ----
 
-/// **A snapshot counts the steps of every statement a find runs on it.** The
-/// page statement's steps are the find's own page counts; the fingerprint
-/// read beside it is a statement the page counts do not hold and the
-/// snapshot's do.
+/// **A snapshot counts every statement a find steps, a page hydrates only its
+/// bound and named tables, work counts read out by name, and rows carry their
+/// projected columns.**
 #[test]
-fn a_snapshot_counts_every_statement_a_find_steps() {
-    let seeded = Seeded::new("find-snapshot-steps");
-    let snapshot = seeded.snapshot();
-    let before = snapshot.counters();
-    let found = snapshot.find(&request(), &declared()).expect("a page");
-    let after = snapshot.counters();
-    assert!(
-        after.vm_steps() - before.vm_steps() > found.work.page_vm_steps,
-        "the snapshot counted {} steps and the page statement alone ran {}",
-        after.vm_steps() - before.vm_steps(),
-        found.work.page_vm_steps
-    );
-}
-
-/// **A page of `limit` rows hydrates exactly `limit` document rows, and reads
-/// no table whose column was not named.** The page statement reads one key
-/// past the bound, which is how it knows a next page exists; the hydration
-/// reads the bound, a path part narrowing the page included: the glob is a
-/// filter inside the page statement, so it narrows the keys the bound counts
-/// rather than voiding the bound. A path alone is carried by the keys and
-/// hydrates nothing.
-/// Each nested collection reads its own table and no other, and the work
-/// instrument's statements are the snapshot counter's, among them the one
-/// point read of the active fingerprint every find judges its declaration by.
-#[test]
-fn a_page_of_limit_rows_hydrates_limit_rows_and_reads_no_unnamed_table() {
+fn hydration_work_step_accounting_and_column_projection() {
     let seeded = Seeded::new("find-hydration-work");
+    {
+        let snapshot = seeded.snapshot();
+        let before = snapshot.counters();
+        let found = snapshot.find(&request(), &declared()).expect("a page");
+        let after = snapshot.counters();
+        assert!(
+            after.vm_steps() - before.vm_steps() > found.work.page_vm_steps,
+            "the snapshot counted {} steps and the page statement alone ran {}",
+            after.vm_steps() - before.vm_steps(),
+            found.work.page_vm_steps
+        );
+    }
+
     let work = |params: &FindParams| {
         let snapshot = seeded.snapshot();
         let before = snapshot.counters().statements_executed();
@@ -749,8 +613,6 @@ fn a_page_of_limit_rows_hydrates_limit_rows_and_reads_no_unnamed_table() {
             found.work.statements,
             snapshot.counters().statements_executed() - before
         );
-        // The virtual-machine steps are SQLite's own count of its operations,
-        // which no case here states; the size-independence pair reads them.
         let work = FindWork {
             page_vm_steps: 0,
             ..found.work
@@ -798,7 +660,6 @@ fn a_page_of_limit_rows_hydrates_limit_rows_and_reads_no_unnamed_table() {
             }
         )
     );
-    // Three documents stand under `notes/`; the page holds two of them.
     assert_eq!(
         work(
             &request()
@@ -812,8 +673,6 @@ fn a_page_of_limit_rows_hydrates_limit_rows_and_reads_no_unnamed_table() {
                 statements: 3,
                 keys_read: 3,
                 page_full_scan_steps: 0,
-                // The path part's folded range hands the page its documents
-                // in the answer's path order, so nothing sorts.
                 page_sorts: 0,
                 page_vm_steps: 0,
                 documents_hydrated: 2,
@@ -844,7 +703,6 @@ fn a_page_of_limit_rows_hydrates_limit_rows_and_reads_no_unnamed_table() {
             }
         )
     );
-    // `notes/a.md` carries the one tag; the page is it and `notes/B.md`.
     assert_eq!(
         work(&request().with_limit(2).with_columns([Column::tags()])),
         (
@@ -863,9 +721,6 @@ fn a_page_of_limit_rows_hydrates_limit_rows_and_reads_no_unnamed_table() {
         )
     );
 
-    // The plans name the same statements: a named collection's head, no
-    // total where no head filled the ceiling, and nothing of a table no column
-    // named.
     let statements: Vec<ReadStatement> = seeded
         .plans(&request().with_columns([Column::tags()]))
         .into_iter()
@@ -894,14 +749,9 @@ fn a_page_of_limit_rows_hydrates_limit_rows_and_reads_no_unnamed_table() {
             "{unnamed:?} in {statements:?}"
         );
     }
-}
 
-/// **A find's work reads out whole, each count under its own name.** A
-/// harness compares two finds name by name, so every count is present at
-/// whatever value it holds, the nested rows one name per table.
-#[test]
-fn a_finds_work_reads_out_every_count_by_name() {
-    let work = FindWork {
+    // FindWork readings by name.
+    let sample_work = FindWork {
         statements: 1,
         keys_read: 2,
         page_full_scan_steps: 3,
@@ -918,7 +768,7 @@ fn a_finds_work_reads_out_every_count_by_name() {
         finding_rows: 10,
     };
     assert_eq!(
-        work.readings().collect::<Vec<_>>(),
+        sample_work.readings().collect::<Vec<_>>(),
         vec![
             ("find_statements", 1),
             ("find_keys_read", 2),
@@ -934,16 +784,8 @@ fn a_finds_work_reads_out_every_count_by_name() {
             ("find_finding_rows", 10),
         ]
     );
-}
 
-/// **A row carries the columns it names, and a field is read off the
-/// projection.** A scalar crosses as the text the pillar holds for it — a
-/// number as its digits, a string without quotes — a sequence as its items,
-/// and a key the document does not carry as absent. A row that names no
-/// column but its path carries nothing else.
-#[test]
-fn a_row_carries_the_columns_it_names_read_off_the_projection() {
-    let seeded = Seeded::new("find-projection");
+    // Projection of fields, body, tags, and bare row.
     let found = seeded.found(&request().with_columns([
         Column::fields(),
         Column::field("status"),
@@ -1006,27 +848,13 @@ fn a_row_carries_the_columns_it_names_read_off_the_projection() {
     );
 }
 
-/// **A row's findings column carries the findings standing at its path, each
-/// the row `validate` answers for it**: the same head, total and hint. The
-/// column reads them in `(position, kind, id)` order, where a validate
-/// narrowed to that path reads them kind first, `(kind, position, id)`: at
-/// `notes/a.md` a `link/broken` finding about link 0 and a `link/ambiguous`
-/// finding about link 1 stand after the two findings about the document, and
-/// the column holds link 0's before link 1's where the validate holds them
-/// the other way round. So the column is the validate's findings put in the
-/// column's order. A document with no finding carries an empty collection of
-/// none. **The column is bounded by the per-row ceiling and says how many
-/// stood**: a document with more findings than [`NESTED_ROW_CEILING`] carries
-/// the first that-many and the whole count, and the head statement read no
-/// more than it kept. Under no schema pinned, a row carries the findings
-/// recorded under none.
+/// **A row's findings column matches `validate` in column order and truncates
+/// at the per-row ceiling, and body and nested collections truncate at their
+/// ceilings while reporting true totals.**
 #[test]
-fn a_rows_findings_column_carries_what_validate_answers_at_its_path() {
-    let mut seeded = Seeded::new("find-findings-column");
+fn findings_column_and_row_ceilings_truncate_with_true_totals() {
+    let mut seeded = Seeded::new("find-findings-and-ceilings");
     seeded.write(&[document("long/doc.md", "hash-long", "a body\n")]);
-    // The link each finding at `notes/a.md` is about, by its kind; every
-    // other finding here is about its document. A finding about a link is
-    // the store's own to file, so each stands through the fenced door.
     let about_links = [(FindingKind::Broken, 0), (FindingKind::Ambiguous, 1)];
     let about_link = |kind: FindingKind, ordinal: u64| {
         let mut finding = unread_block("notes/a.md");
@@ -1051,11 +879,13 @@ fn a_rows_findings_column_carries_what_validate_answers_at_its_path() {
         induced_failure::record_finding_out_of_band(&mut seeded.store, &finding)
             .expect("recording a finding");
     }
-    let mut writing = seeded.store.begin_request();
-    for _ in 0..NESTED_ROW_CEILING + 3 {
-        writing
-            .record_finding(&violation("long/doc.md"))
-            .expect("recording a finding");
+    {
+        let mut writing = seeded.store.begin_request();
+        for _ in 0..NESTED_ROW_CEILING + 3 {
+            writing
+                .record_finding(&violation("long/doc.md"))
+                .expect("recording a finding");
+        }
     }
 
     let found = seeded.found(&request().with_columns([Column::findings()]));
@@ -1077,8 +907,6 @@ fn a_rows_findings_column_carries_what_validate_answers_at_its_path() {
             Validation::Findings { rows, .. } => rows,
             Validation::Summary { .. } => panic!("a page answered a summary"),
         };
-        // The validate's findings in the column's order: by the link each is
-        // about, a finding about the document first, then by kind and id.
         validated.sort_by_key(|finding| {
             let ordinal = about_links
                 .iter()
@@ -1136,8 +964,6 @@ fn a_rows_findings_column_carries_what_validate_answers_at_its_path() {
         "the findings about the document, then link 0's, then link 1's"
     );
     assert_eq!(crate::common::known(&a).items[1].head.total(), 3);
-    // Only the ambiguous link's finding carries a hint, though link 0's and
-    // the document's stand in a class too.
     assert_eq!(
         crate::common::known(&a)
             .items
@@ -1185,25 +1011,15 @@ fn a_rows_findings_column_carries_what_validate_answers_at_its_path() {
             ("notes/c.md".to_string(), 0),
         ]
     );
-}
 
-/// **A row cut by a ceiling says how much the whole held.** A collection
-/// longer than [`NESTED_ROW_CEILING`] carries its first that-many items in
-/// document order and its whole count; one exactly at the ceiling carries all
-/// of it and says so. A body longer than [`BODY_ROW_CEILING`] is cut back to
-/// the last whole character — here a two-byte character straddles the
-/// ceiling, so the head is one byte short of it — and carries the whole
-/// body's length.
-#[test]
-fn a_row_cut_by_a_ceiling_says_how_much_the_whole_held() {
-    let mut seeded = Seeded::new("find-ceilings");
+    // Body and nested-collection ceilings on `long/doc.md` rewritten with full facts.
     let body = format!(
         "{}é{}",
         "a".repeat(BODY_ROW_CEILING - 1),
         "b".repeat(70_000 - BODY_ROW_CEILING - 1)
     );
     assert_eq!(body.len(), 70_000);
-    let mut long = document("long/doc.md", "hash-long", &body);
+    let mut long = document("long/doc.md", "hash-long-ceilings", &body);
     long.tags = (0..300)
         .map(|index| TagFact {
             name: format!("t{index:03}"),
@@ -1232,8 +1048,6 @@ fn a_row_cut_by_a_ceiling_says_how_much_the_whole_held() {
             span: None,
         })
         .collect();
-    // Links written with a protocol name no document, so a row carries them
-    // without resolving any: what this case measures is the cut.
     long.links = (0..NESTED_ROW_CEILING + 2)
         .map(|index| LinkFact {
             field: None,
@@ -1296,7 +1110,6 @@ fn a_row_cut_by_a_ceiling_says_how_much_the_whole_held() {
     assert_eq!(text.text().len(), BODY_ROW_CEILING - 1);
     assert!(text.text().bytes().all(|byte| byte == b'a'));
     assert!(text.is_truncated());
-    // The nested rows read are the heads, never the whole.
     assert_eq!(
         found.work.nested_rows,
         NestedRows {
@@ -1316,16 +1129,56 @@ fn declaring_due() -> ContentModel {
     declared().declare("due")
 }
 
-/// **Every unknown key is reported with the keys near it, and never applied in
-/// silence.** An unknown sort key orders the rows by path, ascending, whatever
-/// direction was asked; an unknown projected key carries nothing; an unknown
-/// predicate key's part matches no document, so the page is empty and the
-/// report says why. The suggestions are drawn from the
-/// field universe — `priority` only a document carries, `due` only the
-/// declaration names — by the one rule: within two edits, case folded.
+/// **Unknown keys are reported with suggestions, unmatchable path parts are
+/// reported while matching-nothing paths are not, and `into_report` wraps the
+/// unsatisfied parts, advisories, and page.**
 #[test]
-fn every_unknown_key_is_reported_with_the_keys_near_it() {
-    let mut seeded = Seeded::new("find-unknown-keys");
+fn unsatisfied_keys_path_parts_and_handler_report() {
+    let mut seeded = Seeded::new("find-unsatisfied");
+
+    // Path parts on the base fixture before adding `notes/d.md`.
+    let with = |glob: &str| seeded.found(&request().with_predicates([Predicate::path(glob)]));
+    let bare = with("notes");
+    assert!(bare.rows.is_empty());
+    assert_eq!(bare.unsatisfied, [Unsatisfied::bare_directory("notes")]);
+
+    for impossible in ["notes//*.md", "/notes/*.md", "notes/./*.md", "*/../x.md"] {
+        let found = with(impossible);
+        assert!(found.rows.is_empty());
+        assert_eq!(
+            found.unsatisfied,
+            [Unsatisfied::impossible_path(impossible)],
+            "{impossible}"
+        );
+    }
+    for nothing in ["nowhere/x.md", "archive", "notes/a.md/deeper"] {
+        let found = with(nothing);
+        assert!(found.rows.is_empty(), "{nothing}");
+        assert!(
+            found.unsatisfied.is_empty(),
+            "{nothing}: {:?}",
+            found.unsatisfied
+        );
+    }
+    let exact = with("notes/a.md");
+    assert_eq!(paths(&exact), ["notes/a.md"]);
+    assert!(exact.unsatisfied.is_empty());
+
+    // Handler report wrapping.
+    let wrapped = seeded.found(&sorted(SortKey::field("nope"), Direction::Ascending).with_limit(1));
+    let next = wrapped.next.clone();
+    let rows = wrapped.rows.clone();
+    let (unsatisfied, advisories, report) = wrapped.into_report();
+    assert_eq!(
+        unsatisfied,
+        [Unsatisfied::unknown_sort_key("nope", Vec::new())]
+    );
+    assert!(advisories.is_empty(), "{advisories:?}");
+    assert_eq!(report.page.rows, rows);
+    assert_eq!(report.page.next, next);
+    assert!(report.page.moved.is_empty());
+
+    // Unknown sort, predicate, and projection keys with field-universe suggestions.
     seeded.write(&[document("notes/d.md", "hash-d", "a body\n")
         .with_frontmatter(Some(map(vec![("priority", string("high"))])), &declared())]);
     let every = [
@@ -1383,17 +1236,13 @@ fn every_unknown_key_is_reported_with_the_keys_near_it() {
         )]
     );
 
-    // A key only a document carries, and one only the declaration names, are
-    // known: applied, and not reported.
-    let known = found(
+    let known_keys = found(
         sorted(SortKey::field("due"), Direction::Ascending)
             .with_predicates([Predicate::equal_to("priority", "high")]),
     );
-    assert_eq!(paths(&known), ["notes/d.md"]);
-    assert!(known.unsatisfied.is_empty());
+    assert_eq!(paths(&known_keys), ["notes/d.md"]);
+    assert!(known_keys.unsatisfied.is_empty());
 
-    // Every place at once: reported in the request's order, sort then parts
-    // then columns, and the universe read once for all of them.
     let all = request()
         .with_sort(Sort::new(SortKey::field("stat"), Direction::Ascending))
         .with_predicates([Predicate::missing("nothing")])
@@ -1428,8 +1277,6 @@ fn every_unknown_key_is_reported_with_the_keys_near_it() {
         )
     };
     assert_eq!(probes(&all), (3, 1));
-    // The happy path asks one seek for the key only a document carries, and
-    // never walks the universe.
     assert_eq!(
         probes(&request().with_predicates([Predicate::equal_to("priority", "high")])),
         (1, 0)
@@ -1438,62 +1285,4 @@ fn every_unknown_key_is_reported_with_the_keys_near_it() {
         probes(&sorted(SortKey::field("due"), Direction::Ascending)),
         (0, 0)
     );
-}
-
-/// **A path part that cannot match by construction is reported, and one that
-/// matches nothing is answered with nothing.** A glob with no wildcard at which
-/// no document stands and under which some do is a bare directory; a glob no
-/// document path can spell is impossible. A literal path with nothing at it
-/// and nothing under it can be applied, and matches no document: an empty
-/// page, and no report.
-#[test]
-fn a_path_part_that_cannot_match_is_reported_and_one_matching_nothing_is_not() {
-    let seeded = Seeded::new("find-path-parts");
-    let with = |glob: &str| seeded.found(&request().with_predicates([Predicate::path(glob)]));
-
-    let bare = with("notes");
-    assert!(bare.rows.is_empty());
-    assert_eq!(bare.unsatisfied, [Unsatisfied::bare_directory("notes")]);
-
-    for impossible in ["notes//*.md", "/notes/*.md", "notes/./*.md", "*/../x.md"] {
-        let found = with(impossible);
-        assert!(found.rows.is_empty());
-        assert_eq!(
-            found.unsatisfied,
-            [Unsatisfied::impossible_path(impossible)],
-            "{impossible}"
-        );
-    }
-
-    for nothing in ["nowhere/x.md", "archive", "notes/a.md/deeper"] {
-        let found = with(nothing);
-        assert!(found.rows.is_empty(), "{nothing}");
-        assert!(
-            found.unsatisfied.is_empty(),
-            "{nothing}: {:?}",
-            found.unsatisfied
-        );
-    }
-    let exact = with("notes/a.md");
-    assert_eq!(paths(&exact), ["notes/a.md"]);
-    assert!(exact.unsatisfied.is_empty());
-}
-
-/// A find hands a handler the unsatisfied parts, the advisories and the page
-/// it wraps.
-#[test]
-fn a_find_is_the_report_a_handler_wraps() {
-    let seeded = Seeded::new("find-report");
-    let found = seeded.found(&sorted(SortKey::field("nope"), Direction::Ascending).with_limit(1));
-    let next = found.next.clone();
-    let rows = found.rows.clone();
-    let (unsatisfied, advisories, report) = found.into_report();
-    assert_eq!(
-        unsatisfied,
-        [Unsatisfied::unknown_sort_key("nope", Vec::new())]
-    );
-    assert!(advisories.is_empty(), "{advisories:?}");
-    assert_eq!(report.page.rows, rows);
-    assert_eq!(report.page.next, next);
-    assert!(report.page.moved.is_empty());
 }

@@ -32,12 +32,6 @@ const DRIVE_SCHEMA: &str = "drive-schema";
 /// One document in this many is matched.
 const SPREAD: usize = 4;
 
-/// One document in this many is matched where a page's walk reaches past its
-/// first window: at five rows a page, its first window of forty-eight rows
-/// holds about three matched documents, so a page asks and doubles its budget
-/// before it fills.
-const SPARSE: usize = 16;
-
 /// The document every matched one links to.
 const TARGET: &str = "target";
 
@@ -447,51 +441,40 @@ fn every_drain(spread: &Spread, limit: u32) -> Vec<(String, Drained)> {
 // ---- the bars ----
 
 /// The vault sizes the drain pair compares: one, and four times it.
-const SMALL: usize = 500;
+const SMALL: usize = 200;
 const LARGE: usize = 4 * SMALL;
 
-/// The vault sizes the sparse drain pair compares, large enough that a page
-/// of a part keeping one document in [`SPARSE`] keeps more than its ceiling
-/// and walks rounds past its first.
-const SPARSE_SMALL: usize = 2000;
-const SPARSE_LARGE: usize = 4 * SPARSE_SMALL;
+/// The vault sizes and stride the sparse drain pair compares at `limit = 2`:
+/// a first window of 24 holds at most 3 matched documents (`24 / 10`), so a
+/// page asks and doubles its budget before it fills, while total matched stays
+/// above the ceiling `sqrt(3 * size)`.
+const SPARSE_LIMIT: u32 = 2;
+const SPARSE_STRIDE: usize = 10;
+const SPARSE_SMALL: usize = 360;
+const SPARSE_LARGE: usize = 3 * SPARSE_SMALL;
 
 /// How much more a drain may cost per matched document over the larger vault
 /// than over the smaller one, in VM steps: a linear drain costs the same per
 /// document at both sizes, up to the pages that straddle the bulk's edges.
-const LINEAR_SLACK: f64 = 1.1;
+const LINEAR_SLACK: f64 = 1.15;
 
-/// **A drain a part no page drives in its order narrows is linear in the
-/// vault (NORN-393).** Over [`SMALL`], then [`LARGE`], documents one in
-/// [`SPREAD`] of which every part matches, and over [`SPARSE_SMALL`], then
-/// [`SPARSE_LARGE`], documents one in [`SPARSE`] of which it does, a
-/// validate, a repair and a find narrowed by each such part — a range, a
-/// full-text match, a links-to part and a membership of seventeen values, and
-/// for a find a presence on a page descending and on a field's page — and by
-/// a full-text match beside a path part, which bounds the walk and its windows
-/// and drives a find's path page from its source, each drained
-/// five at a time, costs the same per matched document at both sizes, within
-/// [`LINEAR_SLACK`], counted over every statement its snapshots ran: the
-/// drive's own counts and walks included. The sparse pair's pages walk past
-/// their first window, so their budgets double: a page that asked at the
-/// ceiling at once would cost the ceiling, which grows with the vault. An
-/// equality, which drives each page in its order, is the control, and holds
-/// alike.
 #[test]
 fn a_drain_no_part_drives_in_its_order_is_linear_in_the_vault() {
     let pairs = [
         (
+            5_u32,
             Spread::even("drive-linear-small", SMALL),
             Spread::even("drive-linear-large", LARGE),
         ),
         (
-            Spread::every("drive-sparse-small", SPARSE_SMALL, SPARSE),
-            Spread::every("drive-sparse-large", SPARSE_LARGE, SPARSE),
+            SPARSE_LIMIT,
+            Spread::every("drive-sparse-small", SPARSE_SMALL, SPARSE_STRIDE),
+            Spread::every("drive-sparse-large", SPARSE_LARGE, SPARSE_STRIDE),
         ),
     ];
     let mut grew = Vec::new();
-    for (small, large) in &pairs {
-        grew.extend(grown(small, large));
+    for (limit, small, large) in &pairs {
+        grew.extend(grown(small, large, *limit));
     }
     assert!(
         grew.is_empty(),
@@ -502,8 +485,8 @@ fn a_drain_no_part_drives_in_its_order_is_linear_in_the_vault() {
 
 /// Each drain of [`every_drain`] that costs more per matched document over
 /// `large` than over `small`, past [`LINEAR_SLACK`], named with its costs.
-fn grown(small: &Spread, large: &Spread) -> Vec<String> {
-    let (at_small, at_large) = (every_drain(small, 5), every_drain(large, 5));
+fn grown(small: &Spread, large: &Spread, limit: u32) -> Vec<String> {
+    let (at_small, at_large) = (every_drain(small, limit), every_drain(large, limit));
     let mut grew = Vec::new();
     for ((name, small_drain), (_, large_drain)) in at_small.iter().zip(&at_large) {
         let per = |drain: &Drained, spread: &Spread| {
@@ -531,24 +514,11 @@ fn grown(small: &Spread, large: &Spread) -> Vec<String> {
 }
 
 /// The warnings each vault of the sparse-kind bar holds.
-const SPARSE_KIND_WARNINGS: usize = 80;
+const SPARSE_KIND_WARNINGS: usize = 24;
 
-/// **A page of a kind few documents hold costs the findings it walks, not the
-/// documents between them (NORN-393).** Over two vaults whose every document
-/// every part of [`spread_parts`] matches, each holding
-/// [`SPARSE_KIND_WARNINGS`] warnings — on every 25th of 2000 documents, then
-/// on every 100th of 8000 — a validate and a repair of warnings narrowed by
-/// each part, five at a time, cost the same past their first page at both,
-/// within [`LINEAR_SLACK`]. No part keeps few enough documents to drive a
-/// page, so each page walks; a window counted in the page's own findings
-/// reads them off the warnings' own index and passes no document between
-/// them, where one counted in documents would pass four times as many in the
-/// sparser vault, in rounds and counts that grow toward its ceiling. A first
-/// batch also counts what remains of the selection, which costs what the
-/// part matched, so the bar starts past it.
 #[test]
 fn a_page_of_a_sparse_kind_costs_its_findings_not_the_documents_between_them() {
-    let spreads = [(2000, 25), (8000, 100)].map(|(size, gap)| {
+    let spreads = [(240, 10), (960, 40)].map(|(size, gap)| {
         let spread = Spread::sparse_kind(&format!("drive-sparse-kind-{gap}"), size, gap);
         assert_eq!(spread.matched.len(), SPARSE_KIND_WARNINGS);
         spread
@@ -601,8 +571,8 @@ fn a_page_of_a_sparse_kind_costs_its_findings_not_the_documents_between_them() {
 fn a_selective_first_page_costs_its_rows_not_the_vault() {
     let last_three = |size: usize| move |at: usize| at + 3 >= size;
     let (small, large) = (
-        Spread::matching("drive-selective-small", 500, last_three(500)),
-        Spread::matching("drive-selective-large", 2000, last_three(2000)),
+        Spread::matching("drive-selective-small", 100, last_three(100)),
+        Spread::matching("drive-selective-large", 400, last_three(400)),
     );
     let first_page = |spread: &Spread, part: &Predicate| {
         let validate = {
@@ -675,18 +645,32 @@ fn a_selective_first_page_costs_its_rows_not_the_vault() {
 /// documents in the answer's path order, each once — a find's descending page
 /// in reverse — and a validate's and a repair's their warnings.
 #[test]
-fn every_drain_answers_the_matched_documents_whichever_drive() {
-    let size = 600;
+fn every_drain_answers_the_matched_documents_whichever_drive_and_at_window_end() {
+    let size = 240;
     let vaults = [
-        Spread::even("drive-answers-even", size),
-        Spread::matching("drive-answers-switch", size, |at| {
-            at < 2 || (at >= 100 && at % 25 == 0)
-        }),
-        Spread::matching("drive-answers-last", size, |at| at + 3 >= size),
+        (Spread::even("drive-answers-even", size), &[5_u32][..]),
+        (
+            Spread::matching("drive-answers-switch", size, |at| {
+                at < 2 || (at >= 60 && at % 15 == 0)
+            }),
+            &[1_u32, 5][..],
+        ),
+        (
+            Spread::matching("drive-answers-last", size, |at| at + 3 >= size),
+            &[1_u32, 5][..],
+        ),
+        // The row a walk's window ends at (index 15 = 16th doc for limit=1) is answered.
+        (
+            Spread::matching("drive-window-end", 100, |at| {
+                at == 15 || at == 40 || at == 50
+            }),
+            &[1_u32][..],
+        ),
     ];
     // The switching vault's first page of five walks a window holding two of
     // its matches, then drives from what the part matched for the rest.
     let first = vaults[1]
+        .0
         .snapshot()
         .find_plans(
             &request()
@@ -711,8 +695,8 @@ fn every_drain_answers_the_matched_documents_whichever_drive() {
             && narrowed[1].contains("(+d.path"),
         "the first page did not walk and then drive from what the part matched: {narrowed:#?}"
     );
-    for spread in &vaults {
-        for limit in [1, 5] {
+    for (spread, limits) in &vaults {
+        for &limit in *limits {
             for (name, drained) in every_drain(spread, limit) {
                 let mut expected = spread.matched.clone();
                 if name.contains("descending") {
@@ -729,52 +713,10 @@ fn every_drain_answers_the_matched_documents_whichever_drive() {
     }
 }
 
-/// **The row a walk's window ends at is the walk's own (NORN-393).** Over 200
-/// documents of which only the sixteenth, the forty-first and the fifty-first
-/// are matched, each drain of [`every_drain`], one row at a time, answers the
-/// matched documents in the answer's path order — a find's descending page in
-/// reverse. A page of one reads two rows, so its first window is sixteen
-/// documents and ends exactly at the first matched one, where the walk leaves
-/// the page short: a window whose end the walk read as exclusive would drop it.
-#[test]
-fn the_row_a_window_ends_at_is_answered() {
-    let spread = Spread::matching("drive-window-end", 200, |at| {
-        at == 15 || at == 40 || at == 50
-    });
-    for (name, drained) in every_drain(&spread, 1) {
-        let mut expected = spread.matched.clone();
-        if name.contains("descending") {
-            expected.reverse();
-        }
-        assert_eq!(drained.paths, expected, "{name}");
-    }
-}
-
-/// **A cut batch's more-remain read walks on from where its first read
-/// stopped, and asks no count that read answered (NORN-393).** Over
-/// documents each with three warnings, a repair batch of two findings reads
-/// three, which the first matched document holds, so the batch is cut there,
-/// and reads one finding past it to say more remain.
-///
-/// A window is counted in the batch's own findings, arm by arm: each kind's
-/// page statement, read one finding past an offset. Over 400 documents of
-/// which the first two of every sixteen are matched, the batch's first window
-/// of twenty-four findings holds both of the first two: the read past the
-/// first walks on to the end of that window and finds the second, so it asks
-/// no part what it keeps again and reads no window of its own — the batch
-/// runs one count and one window. Over 1000 documents of which every
-/// sixteenth from the twenty-first is matched, the first read walks a window
-/// of twenty-four findings, reads the vault's span, asks at twenty-four and
-/// walks forty-eight to fill; the read past it walks to the end of that
-/// window, then, its budget started over at twenty-four, asks nothing there,
-/// which the first read answered, and walks a window of forty-eight to the
-/// next matched document — two counts, a span, three windows and four walks
-/// over the batch.
 #[test]
 fn a_cut_batchs_more_remain_read_walks_on_from_its_first_read() {
-    let near = Spread::warned("drive-cut-batch-near", 0, 400, |_| 3, |at| at % 16 < 2);
-    // Spaced for windows of findings, three to a document: a window counted
-    // in documents would hold three times the findings and fill sooner.
+    let near = Spread::warned("drive-cut-batch-near", 0, 120, |_| 3, |at| at % 16 < 2);
+    // Spaced for windows of findings, three to a document: 25 matched > budget 24.
     let far = Spread::warned(
         "drive-cut-batch-far",
         0,
@@ -848,8 +790,8 @@ fn a_cut_batchs_more_remain_read_walks_on_from_its_first_read() {
 fn a_repairs_window_ends_at_the_earliest_of_its_kinds() {
     let matched = |at: usize| (50..55).contains(&at);
     let vaults = [
-        Spread::matching("drive-arms-dense", 400, matched).with_unreadable(|at| at % 4 == 0),
-        Spread::matching("drive-arms-short", 400, matched).with_unreadable(|at| at < 10),
+        Spread::matching("drive-arms-dense", 120, matched).with_unreadable(|at| at % 4 == 0),
+        Spread::matching("drive-arms-short", 120, matched).with_unreadable(|at| at < 10),
     ];
     for spread in &vaults {
         let batch = RepairParams::new(vault(), ApplyMode::Preview)

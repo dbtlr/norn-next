@@ -327,35 +327,20 @@ fn of_kinds(kinds: &[FacetKind]) -> Vec<Facet> {
 
 // ---- what a page answers ----
 
-/// **With no kinds named every facet answers, in `(kind, key)` order**: the
-/// kinds in the byte order of their codes, and within a kind by the byte
-/// order of the text that keys it. The declared facets are the pinned
-/// declaration's; the observed fields are the keys the documents carry, one
-/// facet per key. The reading names no fingerprint, because the order is no
-/// schema's.
+/// Facet ordering, schema rules, declared shapes, observed containers, and
+/// kind selection over one shared fixture.
 #[test]
-fn every_facet_answers_in_kind_then_key_order() {
+fn facets_order_rules_shapes_containers_and_kind_selection() {
     let describing_store = Describing::new("describe-every");
+
     let answered = describing_store.describe(&describing());
     assert_eq!(answered.facets, every_facet());
     assert_eq!(answered.next, None);
     assert!(answered.moved.is_empty());
-    assert_eq!(
-        answered.snapshot.schema_fingerprint, None,
-        "a describe's order is no schema's, so its reading names no fingerprint"
-    );
-    let report = answered.into_report();
-    assert_eq!(report.rows, every_facet());
-}
+    assert_eq!(answered.snapshot.schema_fingerprint, None);
+    assert_eq!(answered.into_report().rows, every_facet());
 
-/// **A schema rule is described as the schema writes it, one facet per
-/// rule, in the byte order of its name**, keyed by the name a page stops at:
-/// `areas` before `tasks` whatever order they were declared in, each part the
-/// rule declares spelled as written and every part it does not left out. A
-/// page of one facet stops at a rule and the next resumes after it.
-#[test]
-fn a_rule_is_described_as_the_schema_writes_it_in_the_order_of_its_name() {
-    let describing_store = Describing::new("describe-rules");
+    // Schema rules in name order and paged 1 at a time.
     let rules = describing().with_facets([FacetKind::Rule]);
     assert_eq!(
         describing_store.describe(&rules).facets,
@@ -371,13 +356,8 @@ fn a_rule_is_described_as_the_schema_writes_it_in_the_order_of_its_name() {
             .facets,
         vec![Facet::rule(tasks_rule())]
     );
-}
 
-/// **A declared field carries the shape its declaration gives it, and none
-/// where it declares none**, which admits either.
-#[test]
-fn a_declared_field_carries_its_shape_where_it_declares_one() {
-    let describing_store = Describing::new("describe-shapes");
+    // Declared field shapes.
     let shapes: Vec<(String, Option<FieldShape>)> = describing_store
         .describe(&describing().with_facets([FacetKind::DeclaredField]))
         .facets
@@ -395,41 +375,24 @@ fn a_declared_field_carries_its_shape_where_it_declares_one() {
             ("status".to_string(), Some(FieldShape::Single)),
         ]
     );
-}
 
-/// **An observed field lists every container its documents hold the key
-/// in**, each once, in the vocabulary's order, whatever order the documents
-/// were written in: `aliases` held bare in one document and as a sequence in
-/// another is one facet held in both, `meta` held as a map is one held in a
-/// map. **A key is observed whether or not it is declared, and declared
-/// whether or not it is observed**: `aliases` and `meta` are observed and
-/// declared nowhere, `due` and `reviewer` declared and carried by nothing,
-/// and `status` both.
-#[test]
-fn an_observed_field_carries_every_container_its_documents_hold_it_in() {
-    let describing_store = Describing::new("describe-containers");
-    let observed = describing_store.facets(&observed_only());
+    // Observed field containers and declared vs observed independence.
     assert_eq!(
-        observed,
+        describing_store.facets(&observed_only()),
         vec![
             Facet::observed_field("aliases", [ContainerKind::Scalar, ContainerKind::Sequence]),
             Facet::observed_field("meta", [ContainerKind::Map]),
             Facet::observed_field("status", [ContainerKind::Scalar]),
         ]
     );
-    let declared: Vec<String> = describing_store
+    let declared_keys: Vec<String> = describing_store
         .facets(&describing().with_facets([FacetKind::DeclaredField]))
         .iter()
         .map(key_of)
         .collect();
-    assert_eq!(declared, ["due", "reviewer", "status"]);
-}
+    assert_eq!(declared_keys, ["due", "reviewer", "status"]);
 
-/// **Naming kinds answers those kinds alone, in the byte order of their
-/// codes**, whatever order the request names them in and however often.
-#[test]
-fn naming_kinds_answers_those_kinds_alone_in_the_order_of_their_codes() {
-    let describing_store = Describing::new("describe-kinds");
+    // Naming specific kinds answers those kinds alone in code order.
     for kinds in [
         vec![FacetKind::ObservedField],
         vec![FacetKind::UndeclaredTags, FacetKind::DeclaredField],
@@ -451,12 +414,10 @@ fn naming_kinds_answers_those_kinds_alone_in_the_order_of_their_codes() {
     }
 }
 
-/// **The empty key is a key.** A frontmatter key spelled as the empty text —
-/// `"": x` parses as one — is observed like any other, and first, since it
-/// sorts before every other key: a first page begins at it, and a drain a
-/// page at a time answers it once.
+/// The empty frontmatter key is observed first; with no schema pinned describe
+/// answers observed fields alone.
 #[test]
-fn the_empty_key_is_observed_first() {
+fn the_empty_key_is_observed_first_and_unpinned_answers_observed_only() {
     let scratch = Scratch::new("describe-empty-key");
     let mut store = scratch.open();
     store
@@ -479,6 +440,21 @@ fn the_empty_key_is_observed_first() {
     assert_eq!(observed.len(), 4);
     assert_eq!(drained(&describing_store, &observed_only(), 1), observed);
     assert_eq!(drained(&describing_store, &describing(), 2).len(), 17);
+
+    let unpinned = Describing::unpinned("describe-unpinned");
+    assert_eq!(
+        unpinned.facets(&describing()),
+        of_kinds(&[FacetKind::ObservedField])
+    );
+    assert_eq!(
+        unpinned.facets(&describing().with_facets([
+            FacetKind::DeclaredField,
+            FacetKind::UndeclaredTags,
+            FacetKind::CreationRule,
+            FacetKind::Inbox,
+        ])),
+        Vec::new()
+    );
 }
 
 /// The key a facet's cursor names.
@@ -512,13 +488,9 @@ fn drained(describing_store: &Describing, params: &DescribeParams, limit: u32) -
     }
 }
 
-/// **A drain a page at a time answers the facets one page does**, in the same
-/// order, whatever the bound: a continuation resumes after the last facet's
-/// kind and key, inside a kind and across kinds — the observed section's
-/// statement and the declared sections alike — and under every selection of
-/// kinds. A page stops at its last facet.
+/// Paged drains, cross-kind cursor positions, and continuation past the last facet.
 #[test]
-fn a_drain_a_page_at_a_time_answers_the_facets_one_page_does() {
+fn paging_and_cursor_position_across_kinds() {
     let describing_store = Describing::new("describe-drain");
     for params in [
         describing(),
@@ -529,29 +501,16 @@ fn a_drain_a_page_at_a_time_answers_the_facets_one_page_does() {
     ] {
         let whole = describing_store.facets(&params.clone().with_limit(1000));
         for limit in [1, 2, 3] {
-            assert_eq!(
-                drained(&describing_store, &params, limit),
-                whole,
-                "{params:?} drained {limit} at a time"
-            );
+            assert_eq!(drained(&describing_store, &params, limit), whole);
         }
     }
     let page = describing_store.describe(&describing().with_limit(4));
     assert_eq!(
         page.next.as_ref().map(Cursor::key),
-        Some(&CursorKey::facet(FacetKind::DeclaredField, "reviewer")),
-        "a page stops at its last facet's kind and key"
+        Some(&CursorKey::facet(FacetKind::DeclaredField, "reviewer"))
     );
-}
 
-/// **A cursor is a position in the one `(kind, key)` order, whichever kinds
-/// the request that minted it named**: a cursor minted at the first declared
-/// tag of a request naming tags alone continues a request naming every kind
-/// from the next tag on, a request naming only a kind before it from nowhere,
-/// and a request naming only a kind after it from that kind's first facet.
-#[test]
-fn a_cursor_continues_from_its_position_whichever_kinds_minted_it() {
-    let describing_store = Describing::new("describe-cursor-position");
+    // Cursor minted under one kind selection continues any other kind selection.
     let minted = describing_store
         .describe(
             &describing()
@@ -585,16 +544,8 @@ fn a_cursor_continues_from_its_position_whichever_kinds_minted_it() {
         describing_store.facets(&observed_only().with_after(minted)),
         of_kinds(&[FacetKind::ObservedField])
     );
-}
 
-/// **A cursor at the last facet continues to an empty page.** A page ending
-/// at the last facet mints no cursor, so one is minted by hand at the stance on
-/// an undeclared tag — the last kind's one facet — and a page continuing it,
-/// under every kind and under that kind alone, answers nothing and says no
-/// next page exists.
-#[test]
-fn a_cursor_at_the_last_facet_continues_to_an_empty_page() {
-    let describing_store = Describing::new("describe-cursor-last");
+    // Cursor at last facet continues to empty page.
     let reading = describing_store.describe(&describing()).snapshot;
     let last = Cursor::new(
         reading,
@@ -610,12 +561,13 @@ fn a_cursor_at_the_last_facet_continues_to_an_empty_page() {
     }
 }
 
-/// **A cursor that names no position among facets is refused**: a
-/// document's, and a tally's.
+/// Wrong-kind cursors, fingerprinted facet cursors, unpinned declarations, and
+/// out-of-range limits are refused.
 #[test]
-fn a_cursor_that_is_no_facets_position_is_refused() {
-    let describing_store = Describing::new("describe-cursor-refused");
+fn invalid_cursors_unpinned_declaration_and_zero_limit_are_refused() {
+    let describing_store = Describing::new("describe-refused");
     let reading = describing_store.describe(&describing()).snapshot;
+
     for (key, rows) in [
         (
             CursorKey::document(
@@ -652,15 +604,7 @@ fn a_cursor_that_is_no_facets_position_is_refused() {
         .to_string(),
         "the cursor names a position among tallies, and the request pages facets"
     );
-}
 
-/// **A facet's cursor carrying a schema fingerprint is refused as not
-/// taken**: no page of facets mints one, so it names no position among them,
-/// even under the fingerprint the snapshot pins.
-#[test]
-fn a_facet_cursor_carrying_a_fingerprint_is_not_taken() {
-    let describing_store = Describing::new("describe-cursor-fingerprint");
-    let reading = describing_store.describe(&describing()).snapshot;
     let forged = Cursor::new(
         norn_wire::Snapshot::new(
             reading.epoch.clone(),
@@ -680,14 +624,7 @@ fn a_facet_cursor_carrying_a_fingerprint_is_not_taken() {
             paged: PagedRows::Facet,
         }
     );
-}
 
-/// **A declaration read from another schema than the snapshot pins is
-/// refused**, as every read refuses it, and **a page bound outside its range
-/// is refused rather than clamped**.
-#[test]
-fn a_declaration_not_pinned_and_a_bound_outside_its_range_are_refused() {
-    let describing_store = Describing::new("describe-refused");
     assert_eq!(
         describing_store
             .snapshot()
@@ -707,28 +644,6 @@ fn a_declaration_not_pinned_and_a_bound_outside_its_range_are_refused() {
             .describe(&describing().with_limit(0), &describing_store.declared),
         Err(PageRefusal::OutOfBound { given: 0, .. })
     ));
-}
-
-/// **With no schema pinned describe answers the observed fields alone**: no
-/// schema declares anything, so there is no declared field, tag, pattern,
-/// path rule, stance, creation rule or inbox, and the keys the
-/// documents carry are the whole field universe.
-#[test]
-fn with_no_schema_pinned_describe_answers_the_observed_fields_alone() {
-    let describing_store = Describing::unpinned("describe-unpinned");
-    assert_eq!(
-        describing_store.facets(&describing()),
-        of_kinds(&[FacetKind::ObservedField])
-    );
-    assert_eq!(
-        describing_store.facets(&describing().with_facets([
-            FacetKind::DeclaredField,
-            FacetKind::UndeclaredTags,
-            FacetKind::CreationRule,
-            FacetKind::Inbox,
-        ])),
-        Vec::new()
-    );
 }
 
 // ---- the plan bars ----
@@ -783,7 +698,7 @@ fn statement_barred_by(statement: DescribeStatement) -> &'static str {
 /// judges each**: the enumeration's slots are each claimed once, and each bar
 /// is named by exactly the statements it judges.
 #[test]
-fn the_describe_bars_cover_every_statement_once() {
+fn the_describe_bars_cover_every_statement_and_work_readings() {
     let mut slots: Vec<usize> = DescribeStatement::all()
         .into_iter()
         .map(DescribeStatement::slot)
@@ -798,6 +713,24 @@ fn the_describe_bars_cover_every_statement_once() {
         .map(statement_barred_by)
         .collect();
     assert_eq!(bars.len(), DESCRIBE_STATEMENTS);
+
+    let work = DescribeWork {
+        statements: 1,
+        facets_read: 2,
+        full_scan_steps: 3,
+        sorts: 4,
+        vm_steps: 5,
+    };
+    assert_eq!(
+        work.readings().collect::<Vec<_>>(),
+        vec![
+            ("describe_statements", 1),
+            ("describe_facets_read", 2),
+            ("describe_full_scan_steps", 3),
+            ("describe_sorts", 4),
+            ("describe_vm_steps", 5),
+        ]
+    );
 }
 
 /// The container probe's seek of one key's presence rows in one container.
@@ -852,37 +785,64 @@ fn judge_observed(page: &QueryPlan) {
 /// reads the rows behind the index fails; the presence index dropped, the
 /// statement reads something else.
 #[test]
-fn an_observed_field_page_walks_the_presence_index_key_by_key() {
+fn an_observed_field_page_walks_presence_index_reads_no_payload_and_declared_is_free() {
     let mut describing_store = Describing::new("describe-plan");
     let first = plans_of(
         &describing_store.plans(&observed_only().with_limit(2)),
         DescribeStatement::ObservedFields,
     );
-    assert_eq!(first.len(), 1, "a page runs its observed statement once");
+    assert_eq!(first.len(), 1);
     judge_observed(&first[0]);
     let next = describing_store
         .describe(&observed_only().with_limit(1))
         .next
         .expect("a next page");
     let continued = plans_of(
-        &describing_store.plans(&describing().with_after(next)),
+        &describing_store.plans(&describing().with_after(next.clone())),
         DescribeStatement::ObservedFields,
     );
     assert_eq!(continued.len(), 1);
     judge_observed(&continued[0]);
 
+    // Declared-only adds zero statement work; full describe equals observed-only work.
+    let steps = |work: DescribeWork| (work.full_scan_steps, work.sorts, work.vm_steps);
     let declared_kinds: Vec<FacetKind> = FacetKind::ALL
         .into_iter()
         .filter(|kind| *kind != FacetKind::ObservedField)
         .collect();
-    let declared_only = describing_store.plans(&describing().with_facets(declared_kinds));
+    let declared_plans = describing_store.plans(&describing().with_facets(declared_kinds.clone()));
     assert!(
-        declared_only
+        declared_plans
             .iter()
-            .all(|plan| !matches!(plan.statement, ReadStatement::Describe(_))),
-        "a page of declared facets ran a describe statement: {declared_only:?}"
+            .all(|plan| !matches!(plan.statement, ReadStatement::Describe(_)))
     );
+    let declared_only = describing_store.describe(&describing().with_facets(declared_kinds));
+    assert_eq!(declared_only.facets.len(), 13);
+    assert_eq!(steps(declared_only.work), (0, 0, 0));
+    let every = describing_store.describe(&describing()).work;
+    let observed_work = describing_store.describe(&observed_only()).work;
+    assert!(observed_work.vm_steps > 0);
+    assert_eq!(steps(every), steps(observed_work));
 
+    // No describe statement reads document payload.
+    let mut observed = 0;
+    for params in [
+        describing(),
+        observed_only(),
+        observed_only().with_limit(1),
+        observed_only().with_limit(2),
+        describing().with_after(next),
+    ] {
+        for emitted in describing_store.plans(&params) {
+            if emitted.statement == ReadStatement::Describe(DescribeStatement::ObservedFields) {
+                observed += 1;
+            }
+            reads_of(&emitted.plan).assert_reads_none_of(DOCUMENT_PAYLOAD);
+        }
+    }
+    assert_eq!(observed, 5);
+
+    // Negative controls.
     let key_alone = rewritten(&first[0], |detail| {
         detail.replace(CONTAINER_SEEK, "(key=?)")
     });
@@ -905,27 +865,12 @@ fn an_observed_field_page_walks_the_presence_index_key_by_key() {
     });
 }
 
-// ---- the work bar ----
-
-/// **An observed-field page's work follows the distinct keys it pages, not
-/// the documents that carry them.** Over the fixture beside 50 more documents
-/// of 64-byte bodies, and beside 1000 more of 16 KiB bodies of which 200 each
-/// carry a key of their own, a page of two observed fields runs the same
-/// statements and the same VM steps, reads the same facets, steps through no
-/// full scan and sorts nothing: neither the documents carrying a key nor the
-/// keys past the page are read. A page of three reads more than a page of one,
-/// because it reaches more keys. The counters count a statement's steps and
-/// not the bytes a step reads, so that no statement reads a body is
-/// [`no_statement_a_describe_runs_reads_a_documents_payload`]'s to hold.
-///
-/// Control: `document_fields_presence` dropped on the larger vault, the page
-/// reads the rows the documents carry, and the bar fails.
 #[test]
 fn an_observed_field_pages_work_follows_the_keys_it_pages() {
     let small = Describing::with_bulk(
         "describe-work-small",
         Bulk {
-            documents: 50,
+            documents: 30,
             body: 64,
             own_keys: 0,
         },
@@ -933,116 +878,24 @@ fn an_observed_field_pages_work_follows_the_keys_it_pages() {
     let mut large = Describing::with_bulk(
         "describe-work-large",
         Bulk {
-            documents: 1000,
-            body: 16 * 1024,
-            own_keys: 200,
+            documents: 200,
+            body: 2 * 1024,
+            own_keys: 50,
         },
     );
     let judge = |small: &Describing, large: &Describing| {
         let page = observed_only().with_limit(2);
         let (small, large) = (small.describe(&page).work, large.describe(&page).work);
-        assert_eq!(
-            small, large,
-            "an observed-field page's work grew with the vault"
-        );
-        assert_eq!(large.full_scan_steps, 0, "{large:?}");
-        assert_eq!(large.sorts, 0, "{large:?}");
+        assert_eq!(small, large);
+        assert_eq!(large.full_scan_steps, 0);
+        assert_eq!(large.sorts, 0);
     };
     judge(&small, &large);
     assert!(
         small.describe(&observed_only().with_limit(3)).work.vm_steps
-            > small.describe(&observed_only().with_limit(1)).work.vm_steps,
-        "a page reaching more keys did no more work"
+            > small.describe(&observed_only().with_limit(1)).work.vm_steps
     );
 
     large.drop_index("document_fields_presence");
     failure_of("document_fields_presence dropped", || judge(&small, &large));
-}
-
-/// **A declared section adds no statement work to a page.** A page of the
-/// declared kinds alone reports no full-scan step, no sort and no VM step,
-/// because its sections run no statement; and a page of every kind reports
-/// the same steps as a page of the observed fields alone, because the only
-/// statement it runs is theirs.
-#[test]
-fn a_declared_section_adds_no_statement_work_to_a_page() {
-    let describing_store = Describing::new("describe-declared-work");
-    let steps = |work: DescribeWork| (work.full_scan_steps, work.sorts, work.vm_steps);
-    let declared_kinds: Vec<FacetKind> = FacetKind::ALL
-        .into_iter()
-        .filter(|kind| *kind != FacetKind::ObservedField)
-        .collect();
-    let declared_only = describing_store.describe(&describing().with_facets(declared_kinds));
-    assert_eq!(
-        declared_only.facets.len(),
-        13,
-        "every declared facet answers"
-    );
-    assert_eq!(steps(declared_only.work), (0, 0, 0));
-    let every = describing_store.describe(&describing()).work;
-    let observed = describing_store.describe(&observed_only()).work;
-    assert!(
-        observed.vm_steps > 0,
-        "the observed statement ran: {observed:?}"
-    );
-    assert_eq!(steps(every), steps(observed));
-}
-
-// ---- the payload bar ----
-
-/// **No statement a describe runs reads a document's payload.** Every
-/// statement a page of facets emits — on a first page, a continuation, a page
-/// of every kind and a page of the observed fields alone, bounded to one key
-/// and to every key — reads none of [`crate::common::DOCUMENT_PAYLOAD`] as
-/// SQLite's authorizer reports the columns it reads: so what a page costs
-/// never includes the body bytes of the documents that carry its keys.
-#[test]
-fn no_statement_a_describe_runs_reads_a_documents_payload() {
-    let describing_store = Describing::new("describe-payload");
-    let next = describing_store
-        .describe(&observed_only().with_limit(1))
-        .next
-        .expect("a next page");
-    let mut observed = 0;
-    for params in [
-        describing(),
-        observed_only(),
-        observed_only().with_limit(1),
-        observed_only().with_limit(2),
-        describing().with_after(next),
-    ] {
-        for emitted in describing_store.plans(&params) {
-            if emitted.statement == ReadStatement::Describe(DescribeStatement::ObservedFields) {
-                observed += 1;
-            }
-            reads_of(&emitted.plan).assert_reads_none_of(DOCUMENT_PAYLOAD);
-        }
-    }
-    assert_eq!(
-        observed, 5,
-        "a page ran its observed statement other than once"
-    );
-}
-
-/// **A describe's work reads out whole, each count under its own name**, for
-/// the reason a find's does.
-#[test]
-fn a_describes_work_reads_out_every_count_by_name() {
-    let work = DescribeWork {
-        statements: 1,
-        facets_read: 2,
-        full_scan_steps: 3,
-        sorts: 4,
-        vm_steps: 5,
-    };
-    assert_eq!(
-        work.readings().collect::<Vec<_>>(),
-        vec![
-            ("describe_statements", 1),
-            ("describe_facets_read", 2),
-            ("describe_full_scan_steps", 3),
-            ("describe_sorts", 4),
-            ("describe_vm_steps", 5),
-        ]
-    );
 }

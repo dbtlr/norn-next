@@ -562,14 +562,10 @@ mod tests {
         .collect()
     }
 
-    /// **A `vault://` link is a path from the root in both families**, named
-    /// by the one naming rule: `.md` appended and, where the leaf already
-    /// carries an extension, the path itself, with no other extension removed. A
-    /// wikilink's target is read as written and a Markdown destination's
-    /// decoded; `.` and `..` fold, and a climb above the root or a folder
-    /// leaf names nothing.
+    /// **Vault-scheme root keying, suffix-address spelled places, and
+    /// unprefixed Markdown suffix keying.**
     #[test]
-    fn a_vault_link_is_keyed_by_the_root_paths_its_target_names() {
+    fn vault_and_suffix_link_keying() {
         use crate::facts::LinkFamily::{Markdown, Wikilink};
         for (family, target, keys) in [
             (Wikilink, "Notes", &["notes.md"][..]),
@@ -593,14 +589,7 @@ mod tests {
         ] {
             assert_eq!(rooted_keys(family, target), keys, "{family:?} `{target}`");
         }
-    }
 
-    /// **The place a suffix address spells is itself where its leaf carries
-    /// the document extension, and itself with the extension appended
-    /// otherwise**: a dotted leaf is never stripped to a shorter stem, and an
-    /// address the wikilink grammar refuses spells none.
-    #[test]
-    fn a_suffix_address_spells_the_place_its_whole_name_names() {
         for (address, place) in [
             ("Old Note", Some("Old Note.md")),
             ("Old Note.md", Some("Old Note.md")),
@@ -617,13 +606,29 @@ mod tests {
                 "`{address}`"
             );
         }
+
+        let holder = at("a/b/doc.md");
+        for target in ["dir/t.md", "t", "my%20note.md"] {
+            let keys = link_keys(&written(Markdown, None, target), &holder);
+            assert!(
+                !keys.is_empty() && keys.iter().all(|key| key.segments.is_some()),
+                "`{target}` is keyed {keys:?}"
+            );
+        }
+        assert_eq!(
+            link_keys(&written(Markdown, None, "dir/t.md"), &holder),
+            link_keys(&written(Wikilink, None, "dir/t.md"), &holder)
+        );
+        assert_eq!(
+            link_keys(&written(Markdown, None, "my%20note"), &holder),
+            link_keys(&written(Wikilink, None, "my note"), &holder)
+        );
     }
 
-    /// **A segment that decodes to `.` or `..` is data**: it is decoded after
-    /// the path is split, so it names neither the directory it stands in nor
-    /// its parent, and the link names no document.
+    /// **Markdown path forms join to their folder or root, and percent-decoded
+    /// dot segments name no document.**
     #[test]
-    fn a_segment_decoding_to_a_dot_name_names_no_document() {
+    fn markdown_path_forms_and_decoded_dot_segments() {
         let holder = at("a/b/doc.md");
         for target in [
             "%2E%2E/c.md",
@@ -637,18 +642,7 @@ mod tests {
             assert_eq!(named(&holder, target), Vec::<String>::new(), "`{target}`");
         }
         assert_eq!(named(&holder, "./sub/../c"), ["a/b/c.md"]);
-    }
 
-    /// **A path form is joined to where it is read from and named by the
-    /// naming rule.** A destination whose first segment is `.` or `..` is
-    /// read from its document's folder and one opening with `/` from the
-    /// vault root, split before it is decoded and its query cut off; it
-    /// names the joined path with `.md` appended, and the joined path itself
-    /// where its leaf carries an extension. A climb above the root, a folder leaf
-    /// and a decoded separator name nothing.
-    #[test]
-    fn a_markdown_path_form_names_the_paths_it_joins_to() {
-        let holder = at("a/b/doc.md");
         for (target, paths) in [
             ("./c.md", &["a/b/c.md.md", "a/b/c.md"][..]),
             ("./c", &["a/b/c.md"]),
@@ -680,40 +674,10 @@ mod tests {
         assert_eq!(named(&at("top.md"), "./x"), ["x.md"]);
     }
 
-    /// **An unprefixed Markdown destination is a suffix address**, keyed by
-    /// the classes it opens like a wikilink's, never joined to its
-    /// document's folder.
+    /// **Relative and rooted spellings round-trip, preserve optional `.md`,
+    /// and retain percent-encoding style.**
     #[test]
-    fn an_unprefixed_markdown_destination_is_keyed_as_a_suffix() {
-        use crate::facts::LinkFamily::{Markdown, Wikilink};
-        let holder = at("a/b/doc.md");
-        for target in ["dir/t.md", "t", "my%20note.md"] {
-            let keys = link_keys(&written(Markdown, None, target), &holder);
-            assert!(
-                !keys.is_empty() && keys.iter().all(|key| key.segments.is_some()),
-                "`{target}` is keyed {keys:?}"
-            );
-        }
-        assert_eq!(
-            link_keys(&written(Markdown, None, "dir/t.md"), &holder),
-            link_keys(&written(Wikilink, None, "dir/t.md"), &holder)
-        );
-        assert_eq!(
-            link_keys(&written(Markdown, None, "my%20note"), &holder),
-            link_keys(&written(Wikilink, None, "my note"), &holder)
-        );
-    }
-
-    /// **A relative spelling reads back as the path it names.** From the
-    /// holder's directory it climbs to the deepest folder shared with the path
-    /// and down again, opens with `./` where it does not climb — an
-    /// unprefixed destination would be read as a suffix — keeps a query as
-    /// written, and escapes the three characters a destination cannot hold
-    /// as themselves; each spelling is read back through the reader a
-    /// Markdown link is resolved by. A path no spelling reaches — one the
-    /// store's grammar refuses — has none.
-    #[test]
-    fn a_relative_spelling_reads_back_as_the_path_it_names() {
+    fn relative_and_rooted_spellings_keep_extensions_and_encoding_style() {
         let holder = at("a/b/doc.md");
         for (path, written, spelling) in [
             ("a/b/c.md", "old.md", "./c.md"),
@@ -729,6 +693,11 @@ mod tests {
             ("a/b/what?.md", "old.md", "./what%3F.md"),
             ("a/b/c#1.md", "old.md", "./c%231.md"),
             ("a/b/diagram.png", "old.png", "./diagram.png"),
+            ("a/b/new name.md", "my%20old.md", "./new%20name.md"),
+            ("a/b/new name.md", "old.md", "./new name.md"),
+            ("a/b/café.md", "my%20old.md", "./caf%C3%A9.md"),
+            ("a/b/café.md", "old.md", "./café.md"),
+            ("a/b/(x).md", "a%20b.md", "./%28x%29.md"),
         ] {
             assert_eq!(
                 relative_spelling(&holder, path, written).as_deref(),
@@ -750,72 +719,32 @@ mod tests {
             relative_spelling(&at("top.md"), "x/y.md", "old.md").as_deref(),
             Some("./x/y.md")
         );
-    }
 
-    #[test]
-    fn markdown_path_spellings_keep_the_optional_document_extension() {
-        let holder = at("a/h.md");
+        let ah = at("a/h.md");
+        for (target, written, rel, rooted) in [
+            ("b/new.md", "./old.%6Dd", "../b/new.md", None),
+            ("b/new.md", "/old.%6Dd", "", Some("/b/new.md")),
+            ("b/new.md", "./old", "../b/new", None),
+            ("b/new.md", "/old", "", Some("/b/new")),
+            ("b/new.md", "./old.md", "../b/new.md", None),
+            ("b/new.md", "/old.md", "", Some("/b/new.md")),
+            ("b/new.png", "./old", "../b/new.png", None),
+            ("b/new.png", "/old", "", Some("/b/new.png")),
+        ] {
+            if let Some(expected) = rooted {
+                assert_eq!(rooted_spelling(target, written).as_deref(), Some(expected));
+            } else {
+                assert_eq!(
+                    relative_spelling(&ah, target, written).as_deref(),
+                    Some(rel)
+                );
+            }
+        }
         assert_eq!(
-            relative_spelling(&holder, "b/new.md", "./old.%6Dd").as_deref(),
-            Some("../b/new.md")
-        );
-        assert_eq!(
-            rooted_spelling("b/new.md", "/old.%6Dd").as_deref(),
-            Some("/b/new.md")
-        );
-        assert_eq!(
-            relative_wikilink_spelling(&holder, "b/new.MD", "./old"),
+            relative_wikilink_spelling(&ah, "b/new.MD", "./old"),
             "../b/new"
         );
-        assert_eq!(
-            relative_spelling(&holder, "b/new.md", "./old").as_deref(),
-            Some("../b/new")
-        );
-        assert_eq!(
-            rooted_spelling("b/new.md", "/old").as_deref(),
-            Some("/b/new")
-        );
-        assert_eq!(
-            relative_spelling(&holder, "b/new.md", "./old.md").as_deref(),
-            Some("../b/new.md")
-        );
-        assert_eq!(
-            rooted_spelling("b/new.md", "/old.md").as_deref(),
-            Some("/b/new.md")
-        );
-        assert_eq!(
-            relative_spelling(&holder, "b/new.png", "./old").as_deref(),
-            Some("../b/new.png")
-        );
-        assert_eq!(
-            rooted_spelling("b/new.png", "/old").as_deref(),
-            Some("/b/new.png")
-        );
-    }
 
-    /// **The written link's escaping style is kept.** A destination written
-    /// with a percent escape is spelled with every byte outside the
-    /// unreserved set escaped, a non-ASCII character by its UTF-8 bytes; one
-    /// written without escapes keeps its characters as themselves. A path
-    /// from the root keeps the leading separator a root-relative destination
-    /// carries and a `vault://` one does not.
-    #[test]
-    fn percent_encoding_style_is_kept() {
-        let holder = at("a/b/doc.md");
-        for (path, written, spelling) in [
-            ("a/b/new name.md", "my%20old.md", "./new%20name.md"),
-            ("a/b/new name.md", "old.md", "./new name.md"),
-            ("a/b/café.md", "my%20old.md", "./caf%C3%A9.md"),
-            ("a/b/café.md", "old.md", "./café.md"),
-            ("a/b/(x).md", "a%20b.md", "./%28x%29.md"),
-        ] {
-            assert_eq!(
-                relative_spelling(&holder, path, written).as_deref(),
-                Some(spelling),
-                "`{path}` written as `{written}`"
-            );
-            assert!(named(&holder, spelling).iter().any(|named| named == path));
-        }
         for (path, written, spelling) in [
             ("x/new name.md", "/my%20old.md", "/x/new%20name.md"),
             ("x/new name.md", "/old.md?q", "/x/new name.md?q"),
@@ -829,10 +758,10 @@ mod tests {
         }
     }
 
-    /// Path-addressed links name complete paths by the naming rule, in both
-    /// families. Suffix links name documents through class probes.
+    /// Path-addressed links name complete paths by the naming rule, and query
+    /// leaves match each family's decoding rules.
     #[test]
-    fn named_paths_are_the_paths_a_link_reads_to() {
+    fn named_paths_and_query_leaf() {
         use crate::facts::LinkFamily::{Markdown, Wikilink};
         let holder = at("a/b/doc.md");
         assert_eq!(
@@ -862,28 +791,30 @@ mod tests {
         assert!(named_paths(&written(Wikilink, None, "x"), &holder).is_empty());
         assert!(named_paths(&written(Markdown, None, "x.md"), &holder).is_empty());
         assert!(named_paths(&written(Markdown, Some("https"), "x.md"), &holder).is_empty());
-    }
 
-    /// A similarity query reads the leaf as its family takes it: a Markdown
-    /// destination decoded and without its query, a wikilink's as written.
-    #[test]
-    fn a_query_leaf_is_the_leaf_its_family_reads() {
-        use norn_wire::LinkFamily::{Markdown, Wikilink};
         for (family, target, leaf) in [
-            (Markdown, "../t/space%20name.md?x=1", "space name"),
-            (Wikilink, "t/space%20name", "space%20name"),
-            (Markdown, "a%2Fb.md", "a%2Fb"),
+            (
+                norn_wire::LinkFamily::Markdown,
+                "../t/space%20name.md?x=1",
+                "space name",
+            ),
+            (
+                norn_wire::LinkFamily::Wikilink,
+                "t/space%20name",
+                "space%20name",
+            ),
+            (norn_wire::LinkFamily::Markdown, "a%2Fb.md", "a%2Fb"),
         ] {
-            let holder = norn_wire::DocumentPath::new("h.md").expect("a document path");
-            let link = norn_wire::LinkKey::new(holder, family, target);
+            let h = norn_wire::DocumentPath::new("h.md").expect("a document path");
+            let link = norn_wire::LinkKey::new(h, family, target);
             assert_eq!(query_leaf(&link), leaf, "{family:?} `{target}`");
         }
     }
 
-    /// A document is named by normalized suffix prefixes and its complete
-    /// path comparison key. Original path case does not select another key.
+    /// Documents and path-addressed links share normalized suffix prefixes and
+    /// complete-path comparison keys across ASCII and Unicode case.
     #[test]
-    fn a_document_is_named_by_normalized_suffix_prefixes_and_its_complete_path_key() {
+    fn document_keys_and_path_addressed_comparison_keys() {
         let document = at("Docs/Norn/Glossary.md");
         assert_eq!(
             keys_naming(&document, SuffixKey::Comparison),
@@ -894,12 +825,7 @@ mod tests {
                 "docs/norn/glossary.md"
             ]
         );
-    }
 
-    /// A rooted Markdown path and a rooted wikilink naming the same document
-    /// record its normalized path key. Changeset maintenance uses that key too.
-    #[test]
-    fn path_addressed_links_and_documents_share_the_same_comparison_key() {
         let holder = at("holder.md");
         for (path, stem) in [("Dir/T.md", "Dir/T"), ("Été/Ü.md", "Été/Ü")] {
             let document = at(path);

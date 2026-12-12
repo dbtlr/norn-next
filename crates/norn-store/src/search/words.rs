@@ -707,7 +707,7 @@ mod tests {
                 last,
                 last.saturating_add(1),
             ] {
-                if candidate >= 1 && candidate <= 0x10FFFF && char::from_u32(candidate).is_some() {
+                if (1..=0x10FFFF).contains(&candidate) && char::from_u32(candidate).is_some() {
                     samples.insert(candidate);
                 }
             }
@@ -809,15 +809,11 @@ mod tests {
         }
     }
 
-    /// **A match expression holds a word exactly where one of its phrases
-    /// does**, past `AND`, `OR`, `NOT`, `NEAR`, a prefix `*` and a `column:`
-    /// filter, which are syntax rather than a phrase's own content. Every
-    /// expression here is one FTS5's own parser reads: [`holds_word`]'s
-    /// tests already pin the tokenizer table this rule stands on, so this
-    /// test is of the phrase reading alone, not of parsing.
+    /// **Phrase word detection across boolean/column/NEAR syntax, ASCII
+    /// whitespace token splitting, and case-sensitive operators.**
     #[test]
-    fn an_expression_holds_a_word_exactly_where_one_of_its_phrases_does() {
-        let holding = [
+    fn expression_phrases_near_whitespace_and_case_sensitivity() {
+        for expression in [
             "foo",
             "\"foo\"",
             "\"foo\" AND \"!!!\"",
@@ -830,14 +826,25 @@ mod tests {
             "body:\"foo\"",
             "foo{body}:\"!!!\"",
             "foo {body}: \"!!!\"",
-        ];
-        for expression in holding {
+            "NEAR(alpha beta, 5)",
+            "5",
+            "\"!!!\" 5",
+            "NEAR",
+            "NEAR + \"!!!\"",
+            "\"!!!\" NEAR",
+            "NEAR  (\"foo\")",
+            "\u{a0}AND",
+            "and",
+            "or",
+            "not",
+            "near",
+        ] {
             assert!(
                 expression_holds_word(expression),
                 "{expression:?} was read as holding no word"
             );
         }
-        let wordless = [
+        for expression in [
             "",
             "   ",
             "\"!!!\"",
@@ -845,11 +852,12 @@ mod tests {
             "\"!!!\" OR \"???\"",
             "\"!!!\" NOT \"???\"",
             "NEAR(\"!!!\" \"???\")",
+            "NEAR(\"!!!\" \"???\", 5)",
+            "NEAR(\"!!!\" \"???\",5)",
             "\"!!!\"*",
             "body:\"!!!\"",
             "\"\" \"!!!\"",
-        ];
-        for expression in wordless {
+        ] {
             assert!(
                 !expression_holds_word(expression),
                 "{expression:?} was read as holding a word"
@@ -857,14 +865,9 @@ mod tests {
         }
     }
 
-    /// **A brace column filter is syntax, and `{` ends the bareword before
-    /// it.** FTS5 reads `anchor{body}:"!!!"` as the word `anchor` and then a
-    /// filter over a phrase holding no word, which it drops, so the
-    /// expression matches `anchor` with or without space around the group;
-    /// a group over phrases holding no word alone matches nothing and holds
-    /// no word.
+    /// **Brace column filters and read-past spellings agree with FTS5.**
     #[test]
-    fn a_brace_column_filter_is_syntax_and_ends_the_word_before_it() {
+    fn brace_column_filters_and_read_past_spellings_agree_with_fts5() {
         let probe = Probe::new();
         for expression in [
             "anchor{body}:\"!!!\"",
@@ -886,15 +889,6 @@ mod tests {
                 "{expression:?} was read as holding a word"
             );
         }
-    }
-
-    /// **Where FTS5 reads an expression as matching nothing and this rule
-    /// reads a word in it, the rule errs toward the word**, so the read
-    /// answers the index's empty match rather than a report: the spellings
-    /// [`expression_holds_word`] names.
-    #[test]
-    fn the_spellings_read_past_err_toward_a_word() {
-        let probe = Probe::new();
         for expression in [
             "body : \"!!!\"",
             "\"body\": \"!!!\"",
@@ -909,63 +903,5 @@ mod tests {
             );
         }
         assert_eq!(probe.matched("anchor \"!!!\""), 1);
-    }
-
-    /// **A `NEAR` group's distance is syntax, not a phrase.** In
-    /// `NEAR(phrases, N)` the `N` after the comma names no token FTS5 reads,
-    /// so a group whose phrases hold no word holds none with or without its
-    /// distance; a number standing anywhere else is a word.
-    #[test]
-    fn a_near_groups_distance_is_not_a_phrase() {
-        for expression in ["NEAR(\"!!!\" \"???\", 5)", "NEAR(\"!!!\" \"???\",5)"] {
-            assert!(
-                !expression_holds_word(expression),
-                "{expression:?} was read as holding a word"
-            );
-        }
-        for expression in ["NEAR(alpha beta, 5)", "5", "\"!!!\" 5"] {
-            assert!(
-                expression_holds_word(expression),
-                "{expression:?} was read as holding no word"
-            );
-        }
-    }
-
-    /// **`NEAR` is an operator only where `(` follows it, whitespace
-    /// allowed between.** Standing anywhere else it is an ordinary bareword,
-    /// the same as any other letters: FTS5 parses `NEAR`, `NEAR + "!!!"` and
-    /// `"!!!" NEAR` and matches a row holding "near" against each.
-    #[test]
-    fn near_is_an_operator_only_directly_before_a_group() {
-        for expression in ["NEAR", "NEAR + \"!!!\"", "\"!!!\" NEAR", "NEAR  (\"foo\")"] {
-            assert!(
-                expression_holds_word(expression),
-                "{expression:?} was read as holding no word"
-            );
-        }
-        assert!(!expression_holds_word("NEAR(\"!!!\" \"???\")"));
-    }
-
-    /// **The expression splits into tokens at ASCII whitespace alone, the
-    /// space FTS5's own parser splits at.** A no-break space does not
-    /// separate a bareword from what follows it, so `\u{a0}AND` is one token
-    /// FTS5 reads as the word "and", never the bareword `AND` split off and
-    /// misread as the operator.
-    #[test]
-    fn only_ascii_whitespace_splits_a_bare_token_from_what_precedes_it() {
-        assert!(expression_holds_word("\u{a0}AND"));
-    }
-
-    /// **FTS5's operator keywords are case-sensitive.** Lowercase `and`,
-    /// `or`, `not` and `near` are ordinary barewords, each an FTS5 phrase in
-    /// its own right, never operators.
-    #[test]
-    fn a_lowercase_operator_keyword_is_an_ordinary_word() {
-        for expression in ["and", "or", "not", "near"] {
-            assert!(
-                expression_holds_word(expression),
-                "{expression:?} was read as holding no word"
-            );
-        }
     }
 }
