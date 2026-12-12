@@ -61,9 +61,6 @@ jobs:
       - name: Lint the performance worker
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: cargo clippy --locked -p norn-host --test performance -- -D warnings
-      - name: Lint startup profiling
-        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
-        run: cargo clippy --locked -p norn-host --test performance --features induced-failure -- -D warnings
       - name: Test the performance harness
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: python3 -m unittest discover -s scripts/performance -v
@@ -75,34 +72,22 @@ jobs:
         run: cargo clippy --locked -p norn-db -p norn-fs -p norn-store --lib -- -D warnings
       - name: Lint the induced-failure targets
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
-        run: cargo clippy --locked -p norn-host --all-targets --features induced-failure -- -D warnings
-      - name: Lint the drain holds
-        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
-        run: cargo clippy --locked -p norn --test serve_drain --features induced-failure -- -D warnings
-      # The counters build: the counters route, its unit tests, the token
-      # counter bar and the wire and MCP counter bars compile only with the feature
-      # on, as ci.yml's lint job explains.
+        run: cargo clippy --locked -p norn-host -p norn --all-targets --features norn-host/induced-failure,norn/induced-failure -- -D warnings
       - name: Lint the counters build
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: cargo clippy --locked --workspace --all-targets --features norn/counters -- -D warnings
       - name: Token counter bar
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn --features counters --test serve_counters
-      - name: Counters route
+      - name: Counters route unit tests
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn-serve --features counters --lib http::tests::the_counters_route_answers_the_token_counters_behind_the_bearer -- --exact
-      - name: Counters route alive tasks
-        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn-serve --features counters --lib http::tests::the_counters_route_answers_the_runtimes_alive_tasks -- --exact
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn-serve --features counters --lib -- --exact http::tests::the_counters_route_answers_the_token_counters_behind_the_bearer http::tests::the_counters_route_answers_the_runtimes_alive_tasks http::tests::wire::every_wire_answer_carries_the_host_time_under_the_counters_feature
       - name: Wire counter bars
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn --features counters --test serve_wire
       - name: MCP counter bars
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn --features counters --test serve_mcp
-      - name: Wire host time
-        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn-serve --features counters --lib http::tests::wire::every_wire_answer_carries_the_host_time_under_the_counters_feature -- --exact
       - name: Document
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: cargo doc --locked --workspace --no-deps --document-private-items

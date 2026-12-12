@@ -1,52 +1,18 @@
 # PR/main functional gate lane.
 #
-# CI is two-tier: structure and counters gate correctness, clocks trend in
-# certify.yml.
-# No wall-clock pass/fail ever runs in this lane — see docs/architecture.md.
-# "Counters" names the measurement gates in the correctness tier; a
-# gate that asserts structure rather than a number belongs here too, on the
-# same terms.
+# CI is two-tier: functional correctness and structure gate per PR, while
+# heavy counter, memory, fault, and nightly performance lanes live in
+# regression.yml. See docs/ci.md.
 #
-# The timeout-minutes below are not an exception to that. A timeout is a
-# runaway guard: it bounds what a hung job can cost, and it is set loose
-# enough that a job approaching it is broken rather than slow. The deadlines
-# the suites here carry in-test — how long a child process may run, how long
-# an attachment may take to converge — are the same species, set the same way
-# and reported the same way: a run that reaches one is stuck rather than slow,
-# and it fails naming what it last saw instead of naming a duration.
-# Performance clocks — the bars that fail when a number drifts — live in
-# certify.yml.
+# **Every suite here runs through the flake tripwire.**
+# `.github/scripts/flake-tripwire.sh` runs the suite, matches a failing run's
+# output against `.github/flake-ledger`, and writes annotations without
+# changing exit codes or retrying.
 #
-# **Every suite here runs through the flake tripwire.** This is the lane a
-# failure gets rerun on, and a rerun of a failure this workspace has already
-# ruled on leaves nothing behind. `.github/scripts/flake-tripwire.sh` runs the
-# suite, matches a failing run's output against the entries in
-# `.github/flake-ledger`, and writes each match into the run as an annotation
-# and a job-summary block naming the ruling. It changes no verdict and retries
-# nothing: the suite's own exit status is the step's.
-#
-# A step that reaches its suite through another script is wrapped on the
-# outside of it. `lane-suite.sh` runs `cargo test -- --ignored` and fails a step
-# that ran no case, so it is a suite step like any other and its output — the
-# suite's, and the script's own error — is what the tripwire scans.
-#
-# The dormant soak tier does not wrap its steps the same way. Every one of its
-# suite logs is kept and its record is a typed artifact, so a recurrence there
-# is already written down; what the wrapper removes is the quiet rerun, which
-# is this lane's hazard.
-#
-# A job whose name carries a "(placeholder — ...)" suffix is structure only:
-# it passes trivially so the lane exists, triggers, and is reviewable before
-# it has teeth, and it is filled by whatever its comment names — a task where
-# one exists, and otherwise the layer that brings the missing subject.
-# The suffix drops when the real gate lands, so a green check on a job
-# without one is a gate that actually ran.
-#
-# Dedicated full fault suites, compiled audits, counter matrices and memory
-# bars run only in regression.yml among the active workflows. This gate keeps
-# ordinary functional coverage and focused macOS filesystem evidence, including
-# the folding-root spelling bar. docs/ci.md governs cadence and the required
-# checks in the `main` ruleset.
+# Dedicated full fault suites, counter matrices, serving counters, and memory
+# bars run in regression.yml. This gate keeps ordinary functional coverage and
+# focused macOS filesystem/architecture evidence. docs/ci.md governs cadence
+# and the required checks in the `main` ruleset.
 name: ci
 
 on:
@@ -67,11 +33,8 @@ concurrency:
 
 jobs:
   # The workspace compiles clean; ordinary tests and doctests outside the named
-  # shard pass. The corpus suite is dormant — no command is activated —
-  # while its data and the registry's structure remain checked here.
-  # Compiled registry carriers and inventory reconciliation run in full
-  # regression: keeping that build/listing work there avoids rebuilding and
-  # listing every cited test target inside this job's workspace test step.
+  # shard pass. Bundled SQLite compiles at opt-level 3 so store and semantic
+  # suites run fast without changing any test semantics.
   build:
     name: build and test
     runs-on: ubuntu-latest
@@ -86,10 +49,12 @@ jobs:
           rustc --version
           cargo --version
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: sqlite-opt3
       - name: Build
         run: cargo build --locked --workspace
       - name: Test
-        run: .github/scripts/flake-tripwire.sh cargo test --locked --workspace --exclude norn-host --exclude norn-testkit --exclude norn-serve
+        run: .github/scripts/flake-tripwire.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace --exclude norn-host --exclude norn-testkit --exclude norn-serve
 
   # `build and test (norn-host and norn-testkit)` is a required check in the `main` ruleset,
   # and the name predates the job's current packages: norn-host is tested in
@@ -133,59 +98,25 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Lint the performance worker
         run: cargo clippy --locked -p norn-host --test performance -- -D warnings
-      - name: Lint startup profiling
-        run: cargo clippy --locked -p norn-host --test performance --features induced-failure -- -D warnings
       - name: Test the performance harness
         run: python3 -m unittest discover -s scripts/performance -v
       - name: Test the dogfood sampler
         run: python3 -m unittest discover -s scripts/dogfood -v
-      # The lint above never sees norn-db's, norn-fs's or norn-store's library
-      # with the feature off. norn-fs and norn-store are each their own
-      # dev-dependency with `induced-failure` on, and norn-store forwards the
-      # feature to norn-db, so `--all-targets` pulls the dev graph in and cargo
-      # unifies the feature to on for every target in the run — including the
-      # libraries. The shipped build is the feature-off one, and the items each
-      # fault seam leaves behind there are held clean by `cfg_attr` allows that
-      # nothing else checks. This step is the lane that checks them: the
-      # libraries alone, no dev targets, no feature.
+      # Check shipped libraries with fault features off, plus induced-failure
+      # and counters feature graphs. Heavy serving counter/memory bars run
+      # nightly in regression.yml.
       - name: Lint the shipped libraries
         run: cargo clippy --locked -p norn-db -p norn-fs -p norn-store --lib -- -D warnings
-      # The workspace lint above builds norn-host's targets with its
-      # `induced-failure` feature off, and that crate's lockdown, soak-load and
-      # crash-convergence suites are whole files behind the feature: with it off
-      # they compile to nothing, so no lint ever reads them. This step is the
-      # lane that does — the same reason the test job below names the feature
-      # for that crate.
       - name: Lint the induced-failure targets
-        run: cargo clippy --locked -p norn-host --all-targets --features induced-failure -- -D warnings
-      # The drain-hold cases and their helpers compile only with `norn`'s
-      # `induced-failure` feature, which no other lint step turns on.
-      - name: Lint the drain holds
-        run: cargo clippy --locked -p norn --test serve_drain --features induced-failure -- -D warnings
-      # The `counters` feature compiles the counters route into norn-serve and
-      # the token and MCP counter bars into the `norn` package's tests; with it off,
-      # both compile to nothing, so neither the lint above nor the build job
-      # reads them. These steps are the lane that does: the lint, the
-      # bars, the wire and MCP counter bars, the wire host-time header, and
-      # norn-serve's unit tests of the counters route, named exactly.
-      # test-suite.sh rejects a run that executes no case, which is what a
-      # missing feature or a renamed test would produce.
+        run: cargo clippy --locked -p norn-host -p norn --all-targets --features norn-host/induced-failure,norn/induced-failure -- -D warnings
       - name: Lint the counters build
         run: cargo clippy --locked --workspace --all-targets --features norn/counters -- -D warnings
-      - name: Token counter bar
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn --features counters --test serve_counters
-      - name: Counters route
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-serve --features counters --lib http::tests::the_counters_route_answers_the_token_counters_behind_the_bearer -- --exact
-      - name: Counters route alive tasks
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-serve --features counters --lib http::tests::the_counters_route_answers_the_runtimes_alive_tasks -- --exact
+      - name: Counters route unit tests
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-serve --features counters --lib -- --exact http::tests::the_counters_route_answers_the_token_counters_behind_the_bearer http::tests::the_counters_route_answers_the_runtimes_alive_tasks http::tests::wire::every_wire_answer_carries_the_host_time_under_the_counters_feature
       - name: Wire counter bars
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn --features counters --test serve_wire
       - name: MCP counter bars
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn --features counters --test serve_mcp
-      - name: Wire host time
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-serve --features counters --lib http::tests::wire::every_wire_answer_carries_the_host_time_under_the_counters_feature -- --exact
-      - name: Serving memory bars
-        run: .github/scripts/flake-tripwire.sh .github/scripts/lane-suite.sh norn serve_memory --nocapture --test-threads=1
       # rustdoc is its own compiler pass: a public doc that links a private
       # item, or an intra-doc link that resolves to nothing, is a warning only
       # this pass sees, and no lint above reads it. Denied here so the doc
@@ -291,10 +222,11 @@ jobs:
         run: .github/scripts/flake-tripwire.sh cargo test --locked -p norn-fs
       # The measuring launcher's pre-main initializer and spawn path are
       # platform-specific; this runs its process tests on macOS on every PR.
+      # Full norn-host unit tests run on Linux per PR and on macOS nightly in
+      # regression.yml; macOS PR focuses on filesystem, FSEvents, and BSD
+      # socket boundary suites.
       - name: Measuring launcher
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-testkit --lib process
-      - name: Host library contracts
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-host --features induced-failure --lib
       # test-suite.sh judges one libtest target's summary, so each target is its own step.
       - name: Early host reads
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-host --features induced-failure --test early_reads
@@ -333,17 +265,10 @@ jobs:
   # allowlist and crate list against the tables in that document; it refuses a
   # local crate the workspace does not hold as a member; and it holds the
   # invariant-to-mechanism mapping to the boundary lints configured in
-  # clippy.toml. The lints themselves bind in the lint job, where clippy runs.
-  # The shard certification beside it holds the three PR test jobs to testing
-  # every package exactly once, and the two package-shard jobs to building every
-  # package's tests with the whole-workspace feature set.
+  # clippy.toml.
   #
   # It also lints the workflows themselves with actionlint, whose image carries
-  # shellcheck for every `run:` script: an unknown runner label, a bad
-  # expression or a shell error in a workflow fails here, on the PR that
-  # introduces it. Self-hosted runner labels are declared in
-  # .github/actionlint.yaml. The lint reads files, not a suite's run, so it does
-  # not go through the flake tripwire.
+  # shellcheck for every `run:` script.
   architecture:
     name: architecture gate
     runs-on: ubuntu-latest
