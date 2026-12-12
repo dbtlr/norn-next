@@ -15,18 +15,20 @@ fn one_page() -> SliceBudget {
     SliceBudget::pages(NonZeroUsize::new(1).expect("one is not zero"))
 }
 
-/// Write `count` documents `docs/0000.md`, `docs/0001.md`, … into `store`.
+/// Write `count` documents `docs/0000.md`, `docs/0001.md`, … into `store` in one changeset.
 fn write_numbered(store: &mut Store, count: usize) {
-    for serial in 0..count {
-        write_document(
-            store,
-            &document(
-                &format!("docs/{serial:04}.md"),
-                &format!("hash-{serial}"),
-                &format!("body {serial}\n"),
-            ),
-        );
-    }
+    crate::common::apply_changes(
+        store,
+        (0..count)
+            .map(|serial| {
+                norn_store::Change::Upsert(document(
+                    &format!("docs/{serial:04}.md"),
+                    &format!("hash-{serial}"),
+                    &format!("body {serial}\n"),
+                ))
+            })
+            .collect(),
+    );
 }
 
 /// The counts a from-zero recompute gives over `store` as it stands and the
@@ -35,12 +37,13 @@ fn write_numbered(store: &mut Store, count: usize) {
 fn recount(store: &mut Store, engine: &Engine) -> Coverage {
     let readable = recompute(store, &norn_embed::StubEmbedder::new());
     let held = engine.projection().expect("a projection");
+    let held_set: std::collections::HashSet<(&str, &str)> = held
+        .iter()
+        .map(|kept| (kept.path.as_str(), kept.input_hash.as_str()))
+        .collect();
     let embedded = readable
         .iter()
-        .filter(|row| {
-            held.iter()
-                .any(|kept| kept.path == row.path && kept.input_hash == row.input_hash)
-        })
+        .filter(|row| held_set.contains(&(row.path.as_str(), row.input_hash.as_str())))
         .count();
     Coverage {
         embedded: embedded as u64,
@@ -396,19 +399,20 @@ fn one_step(engine: &mut Engine, store: &mut Store) {
     }
 }
 
-/// Write `count` documents `burst/0000.md`, … into `store`: more than one
-/// census page when `count` exceeds it.
+/// Write `count` documents `burst/0000.md`, … into `store` in one changeset.
 fn write_burst(store: &mut Store, count: usize) {
-    for serial in 0..count {
-        write_document(
-            store,
-            &document(
-                &format!("burst/{serial:04}.md"),
-                &format!("burst-{serial}"),
-                &format!("burst {serial}\n"),
-            ),
-        );
-    }
+    crate::common::apply_changes(
+        store,
+        (0..count)
+            .map(|serial| {
+                norn_store::Change::Upsert(document(
+                    &format!("burst/{serial:04}.md"),
+                    &format!("burst-{serial}"),
+                    &format!("burst {serial}\n"),
+                ))
+            })
+            .collect(),
+    );
 }
 
 /// **A rescan answers no count until the new store epoch is counted

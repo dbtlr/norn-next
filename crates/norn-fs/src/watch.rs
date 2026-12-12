@@ -1110,6 +1110,19 @@ impl OwnWrites {
         Ok(())
     }
 
+    /// Clears every recorded own-write entry so tests can exercise ledger
+    /// expiry without sleeping for [`OWN_WRITE_TTL`].
+    #[cfg(feature = "test-support")]
+    pub fn expire_all(&self) {
+        if let Some(ledger) = self.ledger.upgrade() {
+            ledger
+                .lock()
+                .expect("own-write ledger poisoned")
+                .entries
+                .clear();
+        }
+    }
+
     fn record(&self, path: NormalizedPath, expected: Expected) {
         let Some(ledger) = self.ledger.upgrade() else {
             return;

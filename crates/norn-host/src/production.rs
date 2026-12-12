@@ -24420,7 +24420,7 @@ mod tests {
             if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
                 meanwhile();
             }
-            thread::sleep(norn_fs::OWN_WRITE_TTL + Duration::from_millis(500));
+            attachment.own_writes.expire_all();
             ended
         }
     }

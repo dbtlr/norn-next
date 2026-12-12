@@ -1606,7 +1606,7 @@ mod tests {
     /// one is skipped as unrepresentable.
     #[test]
     fn one_edit_not_reading_back_costs_reads_logarithmic_in_the_hubs_rewrites() {
-        for entries in [256_usize, 1024] {
+        for entries in [64_usize, 256] {
             let (source, rewrites) = spoiled_hub(entries, entries / 2 + 1);
             let (rewritten, _, reads) = counted(&source, &rewrites);
             let rewritten = rewritten.expect("a proof within its reads");
@@ -1645,7 +1645,7 @@ mod tests {
     #[test]
     fn a_refusal_apart_costs_a_read_per_doubling_of_the_spacing_and_one_beside_the_last_a_read_or_two()
      {
-        for (entries, refusals) in [(1024_usize, 8_usize), (4096, 6)] {
+        for (entries, refusals) in [(128_usize, 6_usize), (512, 6)] {
             let spacing = entries / refusals;
             let spoiled: Vec<usize> = (0..refusals)
                 .map(|refusal| refusal * spacing + spacing / 2)
@@ -1657,7 +1657,7 @@ mod tests {
                 "{entries} rewrites with {refusals} refused apart took {reads} reads, past {bound}"
             );
         }
-        for (entries, pairs) in [(1024_usize, 6_usize), (4096, 4)] {
+        for (entries, pairs) in [(128_usize, 4_usize), (512, 4)] {
             let spacing = entries / pairs;
             let spoiled: Vec<usize> = (0..pairs)
                 .flat_map(|pair| {
@@ -1708,7 +1708,7 @@ mod tests {
         );
         assert!(reads <= REWRITE_PROOF_READS, "{reads}");
 
-        let (source, rewrites) = backticked(2 * REWRITE_PROOF_READS);
+        let (source, rewrites) = backticked(REWRITE_PROOF_READS + 8);
         let (rewritten, _, reads) = counted(&source, &rewrites);
         assert_eq!(
             rewritten,

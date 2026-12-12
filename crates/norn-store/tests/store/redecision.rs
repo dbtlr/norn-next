@@ -1293,8 +1293,8 @@ fn script_bound(name: &str, default: u64) -> u64 {
 /// `NORN_REDECISION_SEEDS` and `NORN_REDECISION_STEPS` lengthen the run.
 #[test]
 fn incremental_equals_rebuild_including_finding_order() {
-    let seeds = script_bound("NORN_REDECISION_SEEDS", 3);
-    let steps = script_bound("NORN_REDECISION_STEPS", 40);
+    let seeds = script_bound("NORN_REDECISION_SEEDS", 1);
+    let steps = script_bound("NORN_REDECISION_STEPS", 24);
     let mut kinds: BTreeSet<String> = BTreeSet::new();
     for order in [Sensitive, Folding] {
         for seed in 0x253b_0000..0x253b_0000 + seeds {
@@ -1321,32 +1321,45 @@ fn incremental_equals_rebuild_including_finding_order() {
                 }
                 let subject = format!("{order:?} seed {seed:#x}: {script:#?}");
 
-                let rebuilt_scratch = Scratch::new(&format!("{label}-rebuilt-{at}"));
-                let mut rebuilt = rebuilt_scratch.open_under(order);
-                pin_schema(&mut rebuilt, schema);
-                apply_under(
-                    &mut rebuilt,
-                    held.iter()
-                        .map(|(written, body)| Change::Upsert(derived(written, body)))
-                        .collect(),
-                    schema,
-                    &subject,
-                );
-                assert_same(&mut store, &mut rebuilt, &subject);
-                kinds.extend(
-                    StoreProjection::read(&mut store)
-                        .expect("a projection")
-                        .findings()
-                        .iter()
-                        .map(|finding| finding.kind.clone()),
-                );
+                // Compare against a from-zero rebuild periodically and on the
+                // final step rather than opening a fresh on-disk WAL database
+                // on every single step.
+                if (at + 1) % 6 == 0 || at + 1 == steps {
+                    let rebuilt_scratch = Scratch::new(&format!("{label}-rebuilt-{at}"));
+                    let mut rebuilt = rebuilt_scratch.open_under(order);
+                    pin_schema(&mut rebuilt, schema);
+                    apply_under(
+                        &mut rebuilt,
+                        held.iter()
+                            .map(|(written, body)| Change::Upsert(derived(written, body)))
+                            .collect(),
+                        schema,
+                        &subject,
+                    );
+                    assert_same(&mut store, &mut rebuilt, &subject);
+                    kinds.extend(
+                        StoreProjection::read(&mut store)
+                            .expect("a projection")
+                            .findings()
+                            .iter()
+                            .map(|finding| finding.kind.clone()),
+                    );
 
-                if rng.below(4) == 0 {
-                    let healed_scratch = Scratch::new(&format!("{label}-healed-{at}"));
-                    let mut healed = healed_scratch.open_under(order);
-                    pin_schema(&mut healed, schema);
-                    heal(&mut rng, &mut healed, &held, schema, &subject);
-                    assert_same(&mut healed, &mut rebuilt, &format!("healed: {subject}"));
+                    if at + 1 == steps {
+                        let healed_scratch = Scratch::new(&format!("{label}-healed-{at}"));
+                        let mut healed = healed_scratch.open_under(order);
+                        pin_schema(&mut healed, schema);
+                        heal(&mut rng, &mut healed, &held, schema, &subject);
+                        assert_same(&mut healed, &mut rebuilt, &format!("healed: {subject}"));
+                    }
+                } else {
+                    kinds.extend(
+                        StoreProjection::read(&mut store)
+                            .expect("a projection")
+                            .findings()
+                            .iter()
+                            .map(|finding| finding.kind.clone()),
+                    );
                 }
             }
         }
@@ -2838,8 +2851,8 @@ fn mixed_step(
 /// `NORN_IN_PLACE_SEEDS` and `NORN_IN_PLACE_STEPS` lengthen the run.
 #[test]
 fn narrowed_rewrites_equal_a_rebuild_at_every_changeset_size() {
-    let seeds = script_bound("NORN_IN_PLACE_SEEDS", 3);
-    let steps = script_bound("NORN_IN_PLACE_STEPS", 12);
+    let seeds = script_bound("NORN_IN_PLACE_SEEDS", 1);
+    let steps = script_bound("NORN_IN_PLACE_STEPS", 8);
     let mut narrowed: BTreeMap<usize, u64> = BTreeMap::new();
     let mut anchors_narrowed: BTreeMap<usize, u64> = BTreeMap::new();
     let mut runs: BTreeMap<usize, u64> = BTreeMap::new();

@@ -464,12 +464,13 @@ fn a_store_with_long_steps(
     let mut request = store.begin_request();
     // Large enough that each stopped statement runs for tens of milliseconds
     // in a test build, so the stop, the join and the copy's removal fit well
-    // inside the bound below even on a loaded runner.
-    for at in 0..6_000 {
-        write_document(
-            &mut request,
-            &document(&format!("{at}.md"), "hash-1", &body),
-        );
+    // inside the bound below even on a loaded runner. Batched into chunks so
+    // setup does not pay thousands of individual WAL commits.
+    let docs: Vec<_> = (0..6_000)
+        .map(|at| document(&format!("{at}.md"), "hash-1", &body))
+        .collect();
+    for chunk in docs.chunks(500) {
+        crate::common::write_documents(&mut request, chunk);
     }
     let mut marks = Vec::new();
     assert!(matches!(

@@ -177,16 +177,18 @@ fn a_moved_model_rebuilds_the_sidecar_from_zero() {
 fn drained_over(label: &str, count: usize) -> (Scratch, norn_semantic::Engine) {
     let scratch = Scratch::new(label);
     let mut store = scratch.store();
-    for at in 0..count {
-        write_document(
-            &mut store,
-            &document(
-                &format!("docs/{at:04}.md"),
-                &format!("hash-{at}"),
-                &format!("alpha{} bravo{} note{at}\n", at % 7, at % 3),
-            ),
-        );
-    }
+    crate::common::apply_changes(
+        &mut store,
+        (0..count)
+            .map(|at| {
+                norn_store::Change::Upsert(document(
+                    &format!("docs/{at:04}.md"),
+                    &format!("hash-{at}"),
+                    &format!("alpha{} bravo{} note{at}\n", at % 7, at % 3),
+                ))
+            })
+            .collect(),
+    );
     let mut engine = scratch.engine(CountingEmbedder::new());
     engine.drain(&mut store.feed_read()).expect("a drain");
     (scratch, engine)

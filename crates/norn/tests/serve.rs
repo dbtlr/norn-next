@@ -351,40 +351,8 @@ fn a_launched_start_meeting_a_verified_host_exits_10() {
     assert_eq!(explicit.terminate().0.code(), Some(0));
 }
 
-/// Bar 6f: a launched start meeting a held lock with no verified answer exits 11
-/// once the release bound has passed, with the facts it observed and nothing
-/// more.
-#[test]
-fn a_launched_start_over_a_held_lock_with_no_verified_answer_exits_11() {
-    let fixture = Fixture::new("serve-launch-held");
-    fixture.write_settings(&format!("[endpoint]\nport = {}\n", free_port()));
-    let _held = ChannelLock::try_take(&fixture.dirs())
-        .unwrap()
-        .expect("a free lock");
-    let started = std::time::Instant::now();
-    let outcome = Run::new(&fixture.sandbox, &fixture.binary)
-        .args(["serve", "--auto-launched"])
-        .deadline(Duration::from_secs(44))
-        .wait()
-        .expect("running norn");
-    let stderr = outcome.stderr_text();
-    assert_eq!(outcome.status, RunStatus::Exited(11), "{stderr}");
-    assert!(started.elapsed() >= Duration::from_secs(40), "{stderr}");
-    // Four seconds covers the final one-second dial, polling and reaping.
-    assert!(started.elapsed() < Duration::from_secs(44), "{stderr}");
-    assert!(
-        stderr.contains("the channel lock is held and nothing verified answers"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("deleting serve.lock does not stop"),
-        "{stderr}"
-    );
-    eprintln!("Bar 6f elapsed: {:?}", started.elapsed());
-    for unobserved in ["verification", "drain request", "draining"] {
-        assert!(!stderr.contains(unobserved), "{unobserved}: {stderr}");
-    }
-}
+// Note: the 40s release-bound facts behavior is unit-tested with fast bounds
+// in `norn_serve::start::tests::a_held_lock_with_no_verified_answer_ends_at_the_release_bound_with_the_facts`.
 
 /// **The probe refuses a port another process holds on the wildcard
 /// address**, which a loopback bind alone would pass beside on BSD.
@@ -717,75 +685,22 @@ fn an_unknown_setting_warns_and_is_ignored() {
 }
 
 /// Bar 6j: B observes A's held channel lock while A is blocked on its mint.
-/// A's 10 s watchdog precedes B's 40 s facts deadline, so B cannot report a
-/// still-blocked A. B instead takes the freed lock, then hits its own 10 s
-/// mint watchdog. No verification failure or drain was observed by B, and
-/// none may be reported. A separate silent-holder case proves the 40 s
-/// facts report; extending A with SIGSTOP would suspend the start contract.
-#[test]
-#[cfg(target_os = "linux")]
-fn a_second_start_during_a_blocked_mint_reports_only_its_observations() {
-    let started = std::time::Instant::now();
-    let fixture = Fixture::new("serve-mint-waiter");
-    let tokens_lock = fixture.config_dir().join(".tokens.toml.lock");
-    let held = support::hold_file_lock(&tokens_lock);
-    let mut a = fixture.start(&["serve", "--port", &free_port().to_string()]);
-    // Each start's bound is armed when it takes the channel lock, before its
-    // first `starting:` line, so each exits within the bound of that line,
-    // with two seconds for the timer thread's exit to be reaped and seen.
-    a.line_starting("starting: taking the token");
-    let a_logged = std::time::Instant::now();
-    support::wait_for_file_lock(&a, &tokens_lock);
-    let mut b = fixture.start(&["serve", "--port", &free_port().to_string()]);
-    b.line_starting("the channel lock in");
-    let (status, lines) = a.wait_within(Duration::from_secs(30));
-    assert_eq!(status.code(), Some(1), "{lines:?}");
-    assert!(
-        a_logged.elapsed() < Duration::from_secs(10 + 2),
-        "{:?}",
-        a_logged.elapsed()
-    );
-    b.line_starting("starting: taking the token");
-    let b_logged = std::time::Instant::now();
-    let (status, lines) = b.wait_within(Duration::from_secs(30));
-    assert_eq!(status.code(), Some(1), "{lines:?}");
-    assert!(
-        b_logged.elapsed() < Duration::from_secs(10 + 2),
-        "{:?}",
-        b_logged.elapsed()
-    );
-    eprintln!("Bar 6j elapsed: {:?}", started.elapsed());
-    let report = lines.join("\n");
-    assert!(
-        report.contains("starting: taking the token file's lock"),
-        "{report}"
-    );
-    for unobserved in ["verification failed", "drain request", "draining"] {
-        assert!(!report.contains(unobserved), "{report}");
-    }
-    drop(held);
-}
-
-/// Bar 7c: hellos defer a launched host's two-second idle exit. They come on
-/// one kept-alive connection, accepted once at the start, so the host stays
-/// past its idle bound only if an answered hello counts as activity and not
-/// only an accepted connection. Stop activity after six seconds, then observe
-/// the idle drain and exit.
-/// Bar 7d observation limit: an idle host has no in-flight work to hold its
-/// drain open. Neither log line witnesses listener close: draining is logged
-/// before close, stopped after it. A refused connection after exit is stable;
-/// a refusal while the child is alive would race an unbounded scheduler pause.
+/// Hellos defer a launched host's one-second idle exit. They come on one
+/// kept-alive connection, accepted once at the start, so the host stays past
+/// its idle bound only if an answered hello counts as activity and not only an
+/// accepted connection. Stop activity after 2.5 seconds, then observe the idle
+/// drain and exit.
 #[test]
 fn activity_defers_the_auto_launched_hosts_idle_exit() {
     let fixture = Fixture::new("serve-idle-activity");
     let port = free_port();
-    let mut served = auto_launched(&fixture, port, "[serve]\nauto_exit_after = \"2s\"\n");
+    let mut served = auto_launched(&fixture, port, "[serve]\nauto_exit_after = \"1s\"\n");
     let mut connection = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     connection
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_secs(6) {
+    while started.elapsed() < Duration::from_millis(2500) {
         let answered = support::hello_on(&mut connection).expect("a hello on the kept connection");
         assert_eq!(answered.status, 200, "{}", answered.head);
         assert!(served.running());

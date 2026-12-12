@@ -241,7 +241,7 @@ class BuildTests(unittest.TestCase):
             root = Path(directory)
             command = [sys.executable, "-c", "import sys,time; print('{}',flush=True); print('diagnostic',file=sys.stderr,flush=True); time.sleep(60)"]
             with self.assertRaises(subprocess.TimeoutExpired):
-                run_build(command, root, os.environ.copy(), root / "build.json", timeout=2)
+                run_build(command, root, os.environ.copy(), root / "build.json", timeout=0.3)
             self.assertIn("diagnostic", (root / "build.cargo.log").read_text())
             self.assertIn("{}", (root / "build.cargo.jsonl").read_text())
 

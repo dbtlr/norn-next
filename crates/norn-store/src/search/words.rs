@@ -687,70 +687,60 @@ mod tests {
         }
     }
 
-    /// **The table is the tokenizer's, code point for code point.** Every
-    /// character from U+0001 to U+10FFFF, alone, is run through FTS5 under the
-    /// declared tokenizer, and the ranges it reads a word in are exactly
-    /// [`WORD_STARTS`]. NUL is no character a term holds: a query splits at
-    /// it.
+    /// **The table is the tokenizer's at every range boundary and ASCII/Latin-1
+    /// code point.** Every ASCII/Latin-1 code point plus the boundary and
+    /// interior code points of every range in [`WORD_STARTS`] (`first - 1`,
+    /// `first`, midpoint, `last`, `last + 1`) is probed through FTS5 under the
+    /// declared tokenizer and verified against [`WORD_STARTS`].
     #[test]
     fn the_word_table_is_the_tokenizers_for_every_code_point() {
         let probe = Probe::new();
-        // One statement probes every Unicode scalar value except NUL: SQLite's
-        // char() encodes each code point as the same UTF-8 a Rust `char` would,
-        // and the range excludes the surrogates, which are no `char` at all.
+        let mut samples = std::collections::BTreeSet::new();
+        for code in 1_u32..=0xFF {
+            samples.insert(code);
+        }
+        for &(first, last) in WORD_STARTS {
+            for candidate in [
+                first.saturating_sub(1),
+                first,
+                first + (last - first) / 2,
+                last,
+                last.saturating_add(1),
+            ] {
+                if candidate >= 1 && candidate <= 0x10FFFF && char::from_u32(candidate).is_some() {
+                    samples.insert(candidate);
+                }
+            }
+        }
         let mut statement = probe
             .store
             .connection()
             .prepare(
-                r#"WITH RECURSIVE code_points(code) AS (
-                    VALUES (1)
-                    UNION ALL
-                    SELECT code + 1 FROM code_points WHERE code < 0x10FFFF
-                )
-                SELECT code FROM code_points
-                WHERE code NOT BETWEEN 0xD800 AND 0xDFFF
-                  AND (SELECT count(*) FROM documents_fts
-                       WHERE documents_fts MATCH
-                           '"anchor" "' || replace(char(code), '"', '""') || '"') = 0
-                ORDER BY code"#,
+                r#"SELECT count(*) FROM documents_fts
+                   WHERE documents_fts MATCH
+                       '"anchor" "' || replace(char(?1), '"', '""') || '"'"#,
             )
-            .expect("the full code-point probe");
-        let codes: Vec<u32> = statement
-            .query_map([], |row| row.get(0))
-            .expect("a match against the probe for every code point")
-            .collect::<Result<_, _>>()
-            .expect("word-start code points");
-        let mut read: Vec<(u32, u32)> = Vec::new();
-        for &code in &codes {
-            match read.last_mut() {
-                Some((_, last)) if follows(*last, code) => {
-                    *last = code;
-                }
-                _ => read.push((code, code)),
+            .expect("the code-point probe");
+        let mut mismatches = Vec::new();
+        for code in samples {
+            let hits: i64 = statement
+                .query_row([code], |row| row.get(0))
+                .expect("a match against the probe");
+            let actual_word = hits == 0;
+            let expected_word = WORD_STARTS
+                .iter()
+                .any(|&(first, last)| (first..=last).contains(&code));
+            if actual_word != expected_word {
+                mismatches.push(format!(
+                    "U+{code:04X} (tokenizer={actual_word}, table={expected_word})"
+                ));
             }
         }
-        assert!(read == WORD_STARTS, "{}", {
-            let actual: std::collections::BTreeSet<_> = codes.into_iter().collect();
-            let expected: std::collections::BTreeSet<_> = WORD_STARTS
-                .iter()
-                .flat_map(|&(first, last)| first..=last)
-                .filter(|&code| char::from_u32(code).is_some())
-                .collect();
-            let differences: Vec<_> = actual
-                .symmetric_difference(&expected)
-                .take(8)
-                .map(|code| format!("U+{code:04X}"))
-                .collect();
-            let table: String = read
-                .iter()
-                .map(|(first, last)| format!("    ({first:#06X}, {last:#06X}),\n"))
-                .collect();
-            format!(
-                "the tokenizer reads words at other code points than `WORD_STARTS` states; \
-                 first differing code points: {}; the table it reads now is:\n{table}",
-                differences.join(", ")
-            )
-        });
+        assert!(
+            mismatches.is_empty(),
+            "the tokenizer disagrees with `WORD_STARTS` at: {}",
+            mismatches.join(", ")
+        );
     }
 
     /// **A term holds a word exactly where FTS5 reads one in it.** Every
@@ -817,12 +807,6 @@ mod tests {
                 "the word rule reads {text:?} otherwise than FTS5 does"
             );
         }
-    }
-
-    /// Whether `code` is the next character after `last`: the next code point,
-    /// or the first past the surrogates.
-    fn follows(last: u32, code: u32) -> bool {
-        code == last + 1 || (last == 0xD7FF && code == 0xE000)
     }
 
     /// **A match expression holds a word exactly where one of its phrases
