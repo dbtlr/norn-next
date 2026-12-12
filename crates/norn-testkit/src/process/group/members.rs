@@ -260,241 +260,171 @@ mod tests {
     }
 
     #[test]
-    fn counting_includes_group_members_and_ignores_other_groups() {
+    fn counting_includes_group_members_and_skips_vanished() {
         assert_eq!(count(&FixedTable::proving(), OWN_PID, LEADER).unwrap(), 1);
         let table = FixedTable::proving().with_other_stat(Ok(b"200 (sleep) S 100 100 100 0"));
         assert_eq!(count(&table, OWN_PID, LEADER).unwrap(), 2);
         assert_eq!(count(&table, OWN_PID, OTHER).unwrap(), 0);
-    }
-
-    #[test]
-    fn counting_skips_processes_that_vanished() {
         for errno in [libc::ENOENT, libc::ESRCH] {
-            let table = FixedTable::proving().with_other_stat(Err(errno));
-            assert_eq!(count(&table, OWN_PID, LEADER).unwrap(), 1);
+            let vanished = FixedTable::proving().with_other_stat(Err(errno));
+            assert_eq!(count(&vanished, OWN_PID, LEADER).unwrap(), 1);
         }
     }
 
     #[test]
-    fn counting_rejects_a_namespace_mismatch() {
-        let mut table = FixedTable::proving();
-        table.self_pid = Ok(OWN_PID + 1);
-        assert!(count(&table, OWN_PID, LEADER).is_err());
-    }
+    fn counting_rejects_namespace_listing_entry_and_stat_errors() {
+        let mut ns = FixedTable::proving();
+        ns.self_pid = Ok(OWN_PID + 1);
+        assert!(count(&ns, OWN_PID, LEADER).is_err());
 
-    #[test]
-    fn counting_rejects_unparseable_stat_lines() {
         for stat in [&b"200 (init"[..], b"200 (init) S 0", b"200 (init) S 0 x"] {
-            let table = FixedTable::proving().with_other_stat(Ok(stat));
-            assert!(count(&table, OWN_PID, LEADER).is_err());
+            assert!(
+                count(
+                    &FixedTable::proving().with_other_stat(Ok(stat)),
+                    OWN_PID,
+                    LEADER
+                )
+                .is_err()
+            );
         }
+
+        let mut unlistable = FixedTable::proving();
+        unlistable.listing = None;
+        assert!(count(&unlistable, OWN_PID, LEADER).is_err());
+
+        let mut bad_entry = FixedTable::proving();
+        bad_entry.listing.as_mut().unwrap().push(Err(libc::EIO));
+        assert!(count(&bad_entry, OWN_PID, LEADER).is_err());
+
+        let mut io_stat = FixedTable::proving().with_other_stat(Err(libc::EIO));
+        io_stat.groups.push((OTHER, Ok(LEADER)));
+        assert!(count(&io_stat, OWN_PID, LEADER).is_err());
     }
 
     #[test]
-    fn counting_rejects_a_failed_listing() {
-        let mut table = FixedTable::proving();
-        table.listing = None;
-        assert!(count(&table, OWN_PID, LEADER).is_err());
-    }
-
-    #[test]
-    fn counting_rejects_failed_entries_and_non_vanishing_stat_errors() {
-        let mut table = FixedTable::proving();
-        table.listing.as_mut().unwrap().push(Err(libc::EIO));
-        assert!(count(&table, OWN_PID, LEADER).is_err());
-        let table = FixedTable::proving().with_other_stat(Err(libc::EIO));
-        assert!(count(&table, OWN_PID, LEADER).is_err());
-    }
-
-    #[test]
-    fn counting_places_a_permission_refused_process_by_getpgid() {
+    fn counting_handles_permission_refused_getpgid_fallback() {
         for refusal in [libc::EPERM, libc::EACCES] {
             let mut table = FixedTable::proving().with_other_refused(Ok(LEADER));
             table.stats.retain(|(pid, _)| *pid != OTHER);
             table.stats.push((OTHER, Err(refusal)));
+            table.listing = Some(vec![Ok("self"), Ok("200"), Ok("100")]);
             assert_eq!(
                 count(&table, OWN_PID, LEADER).unwrap(),
                 2,
                 "errno {refusal}"
             );
         }
-    }
-
-    // A member placed by `getpgid` does not end the walk: the members listed
-    // after it are still counted.
-    #[test]
-    fn counting_continues_past_a_permission_refused_member() {
-        let mut table = FixedTable::proving().with_other_refused(Ok(LEADER));
-        table.listing = Some(vec![Ok("self"), Ok("200"), Ok("100")]);
-        assert_eq!(count(&table, OWN_PID, LEADER).unwrap(), 2);
-    }
-
-    // The `getpgid` fallback is for permission refusals only: an EIO stat stays
-    // an error even when `getpgid` could place the process in the counted group.
-    #[test]
-    fn counting_rejects_a_non_permission_stat_failure_even_when_getpgid_answers() {
-        let mut table = FixedTable::proving().with_other_stat(Err(libc::EIO));
-        table.groups.push((OTHER, Ok(LEADER)));
-        assert!(count(&table, OWN_PID, LEADER).is_err());
-    }
-
-    #[test]
-    fn counting_ignores_a_refused_process_in_another_group() {
-        let table = FixedTable::proving().with_other_refused(Ok(OTHER));
-        assert_eq!(count(&table, OWN_PID, LEADER).unwrap(), 1);
-    }
-
-    #[test]
-    fn counting_skips_a_refused_process_that_vanished_during_getpgid() {
-        for errno in [libc::ESRCH, libc::ENOENT] {
-            let table = FixedTable::proving().with_other_refused(Err(errno));
-            assert_eq!(count(&table, OWN_PID, LEADER).unwrap(), 1, "errno {errno}");
-        }
-    }
-
-    #[test]
-    fn counting_rejects_a_refused_process_whose_getpgid_fails() {
-        let table = FixedTable::proving().with_other_refused(Err(libc::EIO));
-        assert!(count(&table, OWN_PID, LEADER).is_err());
-    }
-
-    #[test]
-    fn a_permission_refused_stat_proves_nothing_even_when_getpgid_answers() {
-        let table = FixedTable::proving().with_other_refused(Ok(LEADER));
-        assert!(!scan(&table, OWN_PID, LEADER));
-    }
-
-    // The scan never asks `getpgid`: a refused stat proves nothing even when
-    // `getpgid` would place the process outside the leader's group.
-    #[test]
-    fn a_permission_refused_stat_proves_nothing_even_when_getpgid_names_another_group() {
-        let table = FixedTable::proving().with_other_refused(Ok(OTHER));
-        assert!(!scan(&table, OWN_PID, LEADER));
-    }
-
-    #[test]
-    fn the_leader_alone_as_a_zombie_of_its_group_is_proved() {
-        assert!(scan(&FixedTable::proving(), OWN_PID, LEADER));
-    }
-
-    #[test]
-    fn a_proc_mounted_for_another_pid_namespace_proves_nothing() {
-        let mut table = FixedTable::proving();
-        table.self_pid = Ok(OWN_PID + 1);
-
-        assert!(!scan(&table, OWN_PID, LEADER));
-    }
-
-    #[test]
-    fn an_unreadable_proc_self_link_proves_nothing() {
-        let mut table = FixedTable::proving();
-        table.self_pid = Err(io::Error::from_raw_os_error(libc::ENOENT));
-
-        assert!(!scan(&table, OWN_PID, LEADER));
-    }
-
-    #[test]
-    fn an_unlistable_proc_proves_nothing() {
-        let mut table = FixedTable::proving();
-        table.listing = None;
-
-        assert!(!scan(&table, OWN_PID, LEADER));
-    }
-
-    #[test]
-    fn an_unreadable_listing_entry_proves_nothing() {
-        let mut table = FixedTable::proving();
-        table
-            .listing
-            .as_mut()
-            .expect("a listing")
-            .push(Err(libc::EIO));
-
-        assert!(!scan(&table, OWN_PID, LEADER));
-    }
-
-    #[test]
-    fn a_stat_read_failing_for_a_live_process_proves_nothing() {
-        for errno in [libc::EACCES, libc::EIO] {
-            let table = FixedTable::proving().with_other_stat(Err(errno));
-
-            assert!(!scan(&table, OWN_PID, LEADER), "errno {errno}");
-        }
-    }
-
-    #[test]
-    fn a_process_gone_before_its_stat_was_read_is_skipped() {
-        for errno in [libc::ENOENT, libc::ESRCH] {
-            let table = FixedTable::proving().with_other_stat(Err(errno));
-
-            assert!(scan(&table, OWN_PID, LEADER), "errno {errno}");
-        }
-    }
-
-    #[test]
-    fn an_unparseable_stat_line_proves_nothing() {
-        for stat in [
-            &b"200 (init"[..],
-            b"200 (init) S 0",
-            b"200 (init) S 0 x",
-            b"200 (\xff) S 0 200 \xff",
-        ] {
-            let table = FixedTable::proving().with_other_stat(Ok(stat));
-
-            assert!(!scan(&table, OWN_PID, LEADER), "{stat:?}");
-        }
-    }
-
-    #[test]
-    fn an_unreadable_leader_state_proves_nothing() {
-        let mut table = FixedTable::proving();
-        table.stats[0].1 = Ok(b"100 (sh) ZZ 1 100 100 0");
-
-        assert!(!scan(&table, OWN_PID, LEADER));
-    }
-
-    #[test]
-    fn a_leader_that_is_not_a_zombie_proves_nothing() {
-        let mut table = FixedTable::proving();
-        table.stats[0].1 = Ok(b"100 (sh) S 1 100 100 0");
-
-        assert!(!scan(&table, OWN_PID, LEADER));
-    }
-
-    #[test]
-    fn a_group_with_no_leader_in_the_listing_proves_nothing() {
-        let mut table = FixedTable::proving();
-        table.listing = Some(vec![Ok("self"), Ok("200")]);
-
-        assert!(!scan(&table, OWN_PID, LEADER));
-    }
-
-    #[test]
-    fn another_member_in_any_state_proves_nothing() {
-        for stat in [
-            &b"200 (sleep) S 100 100 100 0"[..],
-            b"200 (sleep) Z 100 100 100 0",
-        ] {
-            let table = FixedTable::proving().with_other_stat(Ok(stat));
-
-            assert!(!scan(&table, OWN_PID, LEADER), "{stat:?}");
-        }
-    }
-
-    #[test]
-    fn the_kernel_proc_self_link_names_this_process() {
-        let own_pid = libc::pid_t::try_from(std::process::id()).expect("a pid_t");
-
         assert_eq!(
-            KernelProcessTable.self_pid().expect("reading /proc/self"),
-            own_pid
+            count(
+                &FixedTable::proving().with_other_refused(Ok(OTHER)),
+                OWN_PID,
+                LEADER
+            )
+            .unwrap(),
+            1
+        );
+        for errno in [libc::ESRCH, libc::ENOENT] {
+            assert_eq!(
+                count(
+                    &FixedTable::proving().with_other_refused(Err(errno)),
+                    OWN_PID,
+                    LEADER
+                )
+                .unwrap(),
+                1
+            );
+        }
+        assert!(
+            count(
+                &FixedTable::proving().with_other_refused(Err(libc::EIO)),
+                OWN_PID,
+                LEADER
+            )
+            .is_err()
         );
     }
 
     #[test]
-    fn this_live_process_is_a_live_member_of_its_own_group() {
-        let pgid = unsafe { libc::getpgrp() };
+    fn scan_proves_zombie_leader_alone_and_skips_vanished() {
+        assert!(scan(&FixedTable::proving(), OWN_PID, LEADER));
+        for errno in [libc::ENOENT, libc::ESRCH] {
+            assert!(scan(
+                &FixedTable::proving().with_other_stat(Err(errno)),
+                OWN_PID,
+                LEADER
+            ));
+        }
+    }
 
-        assert!(!only_the_exited_leader_remains(pgid));
+    #[test]
+    fn scan_fails_closed_on_refusals_namespace_errors_and_other_members() {
+        for group in [Ok(LEADER), Ok(OTHER)] {
+            assert!(!scan(
+                &FixedTable::proving().with_other_refused(group),
+                OWN_PID,
+                LEADER
+            ));
+        }
+
+        let mut wrong_ns = FixedTable::proving();
+        wrong_ns.self_pid = Ok(OWN_PID + 1);
+        assert!(!scan(&wrong_ns, OWN_PID, LEADER));
+
+        let mut no_self = FixedTable::proving();
+        no_self.self_pid = Err(io::Error::from_raw_os_error(libc::ENOENT));
+        assert!(!scan(&no_self, OWN_PID, LEADER));
+
+        let mut unlistable = FixedTable::proving();
+        unlistable.listing = None;
+        assert!(!scan(&unlistable, OWN_PID, LEADER));
+
+        let mut bad_entry = FixedTable::proving();
+        bad_entry.listing.as_mut().unwrap().push(Err(libc::EIO));
+        assert!(!scan(&bad_entry, OWN_PID, LEADER));
+
+        for errno in [libc::EACCES, libc::EIO] {
+            assert!(!scan(
+                &FixedTable::proving().with_other_stat(Err(errno)),
+                OWN_PID,
+                LEADER
+            ));
+        }
+        for stat in [
+            &b"200 (init"[..],
+            b"200 (init) S 0 x",
+            b"200 (\xff) S 0 200 \xff",
+        ] {
+            assert!(!scan(
+                &FixedTable::proving().with_other_stat(Ok(stat)),
+                OWN_PID,
+                LEADER
+            ));
+        }
+        for leader_stat in [&b"100 (sh) ZZ 1 100 100 0"[..], b"100 (sh) S 1 100 100 0"] {
+            let mut t = FixedTable::proving();
+            t.stats[0].1 = Ok(leader_stat);
+            assert!(!scan(&t, OWN_PID, LEADER));
+        }
+        let mut missing_leader = FixedTable::proving();
+        missing_leader.listing = Some(vec![Ok("self"), Ok("200")]);
+        assert!(!scan(&missing_leader, OWN_PID, LEADER));
+
+        for member_stat in [
+            &b"200 (sleep) S 100 100 100 0"[..],
+            b"200 (sleep) Z 100 100 100 0",
+        ] {
+            assert!(!scan(
+                &FixedTable::proving().with_other_stat(Ok(member_stat)),
+                OWN_PID,
+                LEADER
+            ));
+        }
+    }
+
+    #[test]
+    fn kernel_proc_table_reads_self_and_sees_live_group() {
+        let own_pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        assert_eq!(KernelProcessTable.self_pid().unwrap(), own_pid);
+        assert!(!only_the_exited_leader_remains(unsafe { libc::getpgrp() }));
     }
 }

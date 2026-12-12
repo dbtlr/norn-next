@@ -261,35 +261,19 @@ mod tests {
         Some(PollBackend::Poll)
     }
 
-    /// A keep leaves the field as it stands, whatever it holds.
     #[test]
-    fn a_kept_field_stands_as_it_was() {
+    fn vault_change_and_replace_application_semantics() {
         assert_eq!(VaultChange::keep().applied_to(backend()), backend());
         assert_eq!(VaultChange::<PollBackend>::keep().applied_to(None), None);
-    }
-
-    /// A set puts its value in the field, over a value or over nothing.
-    #[test]
-    fn a_set_field_holds_the_value() {
         assert_eq!(
             VaultChange::set(PollBackend::Poll).applied_to(None),
             backend()
         );
-    }
-
-    /// A clear empties the field, which falls back to its default.
-    #[test]
-    fn a_cleared_field_holds_nothing() {
         assert_eq!(
             VaultChange::<PollBackend>::clear().applied_to(backend()),
             None
         );
-    }
 
-    /// A replacement names the value it puts in the field, and a keep names
-    /// none.
-    #[test]
-    fn a_replacement_names_its_value_and_a_keep_names_none() {
         let root = VaultRoot::new("/srv/vaults/notes").unwrap();
         assert_eq!(VaultReplace::set(root.clone()).value(), Some(&root));
         assert_eq!(VaultReplace::<VaultRoot>::keep().value(), None);

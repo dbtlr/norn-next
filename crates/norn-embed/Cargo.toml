@@ -15,7 +15,7 @@ publish.workspace = true
 # **No third-party dependency either, and that is the crate's other reason for
 # existing.** Heavy-dependency isolation means a model runtime never enters a
 # development build: when one arrives it is `optional = true` behind the
-# release/soak feature, and `tests/isolation.rs` reads this manifest and fails
+# release/soak feature, and `tests/determinism.rs` reads this manifest and fails
 # on a dependency a default build would link. There is no feature declared yet
 # because there is no runtime for one to gate.
 [dependencies]

@@ -74,53 +74,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_byte_round_trips() {
+    fn hex_round_trip_and_canonical_encoding() {
         let bytes: Vec<u8> = (0..=255u8).collect();
         let text = encode(&bytes);
         assert_eq!(text.len(), 512);
         assert_eq!(decode(&text).expect("a decoding"), bytes);
-    }
 
-    #[test]
-    fn the_spelling_is_lowercase_high_nibble_first() {
         assert_eq!(encode(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
         assert_eq!(encode(&[]), "");
         assert_eq!(decode(""), Some(Vec::new()));
     }
 
     #[test]
-    fn text_that_is_not_lowercase_hex_decodes_to_nothing() {
+    fn hex_strict_decoding_width_and_boundary_rejections() {
         assert_eq!(decode("abc"), None, "an odd number of digits");
         assert_eq!(decode("zz"), None, "a digit outside the alphabet");
-        assert_eq!(
-            decode("AB"),
-            None,
-            "uppercase, which is not what is written"
-        );
-        assert_eq!(
-            decode("é"),
-            None,
-            "two bytes that are one character, and neither of them a digit"
-        );
-        assert_eq!(decode(" 0a"), None, "whitespace is not a digit");
-    }
+        assert_eq!(decode("AB"), None, "uppercase is refused");
+        assert_eq!(decode("é"), None, "multi-byte UTF-8 is refused");
+        assert_eq!(decode(" 0a"), None, "whitespace is refused");
 
-    #[test]
-    fn a_fixed_width_value_decodes_only_at_its_width() {
         assert_eq!(decode_array::<2>("0aff"), Some([0x0a, 0xff]));
         assert_eq!(decode_array::<2>("0a"), None, "too short");
         assert_eq!(decode_array::<2>("0aff00"), None, "too long");
         assert_eq!(decode_array::<2>("0aFF"), None, "uppercase");
-        assert_eq!(decode_array::<2>("0aé"), None, "a multi-byte character");
+        assert_eq!(decode_array::<2>("0aé"), None, "multi-byte character");
         let thirty_two = [0x5a; 32];
         assert_eq!(decode_array::<32>(&encode(&thirty_two)), Some(thirty_two));
-    }
 
-    /// The bytes just outside each digit range are not digits, in either
-    /// nibble: `/` and `:` around `0-9`, `` ` `` and `g` around `a-f`, and
-    /// `@` and `G` around the uppercase range the decoder also refuses.
-    #[test]
-    fn the_bytes_beside_each_digit_range_are_refused_in_both_nibbles() {
         for outside in ['/', ':', '`', 'g', '@', 'G'] {
             for pair in [format!("{outside}0"), format!("0{outside}")] {
                 assert_eq!(decode(&pair), None, "`{pair}` decoded");

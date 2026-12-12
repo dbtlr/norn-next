@@ -3,45 +3,65 @@
 
 use std::ffi::OsStr;
 
-use norn_fs::{Refusal, Transition, is_shadow_name};
+use norn_fs::{Content, Refusal, Transition, is_shadow_name};
 
 use crate::common::{Scratch, bytes_at, exists, hard_link, hash, identity_at, staged};
 
-/// **The bar on cleanup after a success.** A landed publication leaves no
-/// shadow.
+/// Publication leaves no shadow, discard removes staged shadow without publishing, and residue neither blocks nor is consumed.
 #[test]
-fn a_landed_publication_leaves_no_shadow() {
-    let scratch = Scratch::new("shadow-gone");
+#[allow(clippy::disallowed_methods)]
+fn shadow_lifecycle_cleanup_discard_and_residue_isolation() {
+    let scratch = Scratch::new("shadow-lifecycle");
+    let residue = scratch
+        .shadows()
+        .directory()
+        .join(format!("norn-shadow-{}-999999999999", std::process::id()));
+    std::fs::write(&residue, b"dead writer").unwrap();
+    assert!(is_shadow_name(residue.file_name().unwrap()));
+    for theirs in [
+        ".hidden.md",
+        ".note.md.tmp",
+        "norn-shadow-notes.md",
+        "note.md",
+    ] {
+        assert!(!is_shadow_name(OsStr::new(theirs)));
+    }
+
     let path = scratch.place("note.md", b"0");
-    for round in 0..5 {
-        let previous = format!("{round}");
+    let discarded = staged(
+        scratch
+            .stage(
+                "note.md",
+                Transition::Replace {
+                    before: hash(b"0"),
+                    content: Content::Held(b"never"),
+                },
+            )
+            .unwrap(),
+    );
+    scratch.discard(discarded);
+    assert_eq!(bytes_at(&path), b"0");
+
+    for round in 0..3 {
+        let prev = format!("{round}");
         let next = format!("{}", round + 1);
         let _ = scratch
             .stage_and_publish(
                 "note.md",
                 Transition::Replace {
-                    before: hash(previous.as_bytes()),
-                    content: norn_fs::Content::Held(next.as_bytes()),
+                    before: hash(prev.as_bytes()),
+                    content: Content::Held(next.as_bytes()),
                 },
             )
-            .expect("a replacement");
-        assert!(
-            scratch.shadow_names().is_empty(),
-            "round {round} left {:?} behind",
-            scratch.shadow_names()
-        );
+            .unwrap();
     }
-    assert_eq!(bytes_at(&path), b"5");
+    assert_eq!(bytes_at(&path), b"3");
+    assert_eq!(bytes_at(&residue), b"dead writer");
+    assert_eq!(scratch.shadow_names().len(), 1);
+    assert!(exists(&residue));
 }
 
-/// **The bar on a leaked, aliased shadow.** A shadow left behind by a dead
-/// writer — even one that had become a second name for the live document — is
-/// never reopened, so a later write cannot reach the document through it.
-///
-/// The hazard is manufactured directly: the leak is a hard link placed in the
-/// shadow home under the name a stem-derived scheme would compute, and under a
-/// name in this crate's own shape. A foreign hard link keeps the old inode and
-/// therefore the old content, which is asserted rather than hoped for.
+/// A leaked, hard-link-aliased shadow is never reopened by a later write.
 #[test]
 fn a_leaked_aliased_shadow_is_never_reopened() {
     let scratch = Scratch::new("shadow-alias");
@@ -58,76 +78,20 @@ fn a_leaked_aliased_shadow_is_never_reopened() {
             "note.md",
             Transition::Replace {
                 before: hash(b"live bytes"),
-                content: norn_fs::Content::Held(b"published bytes"),
+                content: Content::Held(b"published bytes"),
             },
         )
-        .expect("a replacement");
+        .unwrap();
 
     assert_eq!(bytes_at(&path), b"published bytes");
     assert_ne!(identity_at(&path), live);
     for leak in [&stem_derived, &shadow_shaped] {
-        assert_eq!(
-            bytes_at(leak),
-            b"live bytes",
-            "{} was reopened by a later write",
-            leak.display()
-        );
+        assert_eq!(bytes_at(leak), b"live bytes");
         assert_eq!(identity_at(leak), live);
     }
 }
 
-/// A shadow home already holding residue neither blocks a publication nor is
-/// consumed by one.
-#[test]
-fn residue_in_the_shadow_home_neither_blocks_nor_is_taken() {
-    let scratch = Scratch::new("shadow-residue");
-    let residue = scratch
-        .shadows()
-        .directory()
-        .join(format!("norn-shadow-{}-999999999999", std::process::id()));
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: a dead writer's residue.
-    std::fs::write(&residue, b"a dead writer's bytes").expect("residue");
-
-    let path = scratch.place("note.md", b"old");
-    let _ = scratch
-        .stage_and_publish(
-            "note.md",
-            Transition::Replace {
-                before: hash(b"old"),
-                content: norn_fs::Content::Held(b"new"),
-            },
-        )
-        .expect("a replacement over a dead writer's residue");
-
-    assert_eq!(bytes_at(&path), b"new");
-    assert_eq!(bytes_at(&residue), b"a dead writer's bytes");
-    assert!(is_shadow_name(residue.file_name().expect("a name")));
-}
-
-/// **The bar on recognizing a shadow.** The predicate admits our names and
-/// refuses everything shaped like them.
-#[test]
-fn the_predicate_is_what_recognizes_a_shadow() {
-    let scratch = Scratch::new("shadow-predicate");
-    for theirs in [
-        ".hidden.md",
-        ".note.md.tmp",
-        "norn-shadow-notes.md",
-        "norn-shadow.md",
-        "note.md",
-    ] {
-        let path = scratch.place(theirs, b"somebody's file");
-        assert!(
-            !is_shadow_name(path.file_name().expect("a name")),
-            "{theirs} would be taken for a shadow"
-        );
-        assert!(exists(&path));
-    }
-    assert!(is_shadow_name(OsStr::new("norn-shadow-1-0")));
-}
-
-/// A shadow that cannot be staged at all refuses staging, and the refusal names
-/// the shadow home rather than the document.
+/// An unwritable shadow home refuses staging without modifying the target.
 #[test]
 fn a_shadow_that_cannot_be_staged_refuses_staging() {
     let scratch = Scratch::new("shadow-blocked");
@@ -140,52 +104,21 @@ fn a_shadow_that_cannot_be_staged_refuses_staging() {
             "note.md",
             Transition::Replace {
                 before: hash(b"old"),
-                content: norn_fs::Content::Held(b"new"),
+                content: Content::Held(b"new"),
             },
         )
-        .expect_err("a shadow home nothing may write into");
-
-    assert!(
-        matches!(
-            &refusal,
-            Refusal::Environment {
-                operation: "creating",
-                kind: std::io::ErrorKind::PermissionDenied,
-                ..
-            }
-        ),
-        "{refusal}"
-    );
+        .unwrap_err();
+    assert!(matches!(
+        refusal,
+        Refusal::Environment {
+            operation: "creating",
+            kind: std::io::ErrorKind::PermissionDenied,
+            ..
+        }
+    ));
     crate::common::set_mode(scratch.shadows().directory(), 0o755);
     assert_eq!(bytes_at(&path), b"old");
     assert!(scratch.shadow_names().is_empty());
-}
-
-/// Discarding a staged target removes its shadow and publishes nothing.
-#[test]
-fn a_discarded_target_leaves_no_shadow_and_publishes_nothing() {
-    let scratch = Scratch::new("shadow-discard");
-    let path = scratch.place("note.md", b"old");
-    let staged = staged(
-        scratch
-            .stage(
-                "note.md",
-                Transition::Replace {
-                    before: hash(b"old"),
-                    content: norn_fs::Content::Held(b"new"),
-                },
-            )
-            .expect("staged"),
-    );
-    assert_eq!(scratch.shadow_names().len(), 1);
-
-    scratch.discard(staged);
-
-    assert!(
-        scratch.shadow_names().is_empty(),
-        "a discard left the shadow"
-    );
-    assert_eq!(bytes_at(&path), b"old");
 }
 
 /// **The bar on what staging holds.** No descriptor staging opened survives

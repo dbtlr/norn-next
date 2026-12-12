@@ -92,16 +92,12 @@ mod tests {
     }
 
     #[test]
-    fn file_count_follows_the_rate() {
-        let mut rng = Rng::new(3);
-        assert_eq!(files(&mut rng, &SAMPLE, 1000, &dirs()).len(), 200);
-        assert_eq!(files(&mut rng, &SAMPLE, 50, &dirs()).len(), 10);
-    }
+    fn clutter_count_distinct_non_md_paths_encodings_and_size_cap() {
+        let dirs = dirs();
+        assert_eq!(files(&mut Rng::new(3), &SAMPLE, 1000, &dirs).len(), 200);
+        assert_eq!(files(&mut Rng::new(3), &SAMPLE, 50, &dirs).len(), 10);
 
-    #[test]
-    fn paths_are_distinct_and_carry_a_non_markdown_extension() {
-        let mut rng = Rng::new(5);
-        let emitted = files(&mut rng, &SAMPLE, 2000, &dirs());
+        let emitted = files(&mut Rng::new(5), &SAMPLE, 2000, &dirs);
         let mut paths: Vec<&str> = emitted.iter().map(|f| f.path.as_str()).collect();
         paths.sort_unstable();
         let total = paths.len();
@@ -110,44 +106,17 @@ mod tests {
         for path in paths {
             assert!(!path.ends_with(".md"), "clutter emitted a document: {path}");
         }
-    }
 
-    #[test]
-    fn both_encodings_appear_and_binary_files_really_are_binary() {
-        let mut rng = Rng::new(7);
-        let emitted = files(&mut rng, &SAMPLE, 2000, &dirs());
         let binary = emitted
             .iter()
             .filter(|f| String::from_utf8(f.bytes.clone()).is_err())
             .count();
-        assert!(binary > 0, "no clutter file is binary");
-        assert!(binary < emitted.len(), "every clutter file is binary");
-    }
+        assert!(binary > 0 && binary < emitted.len());
 
-    /// The size cap is a knob, so the sizes drawn have to reach toward it.
-    /// Without this, a generator that emitted every attachment at the floor
-    /// would look identical to one honouring the cap.
-    #[test]
-    fn file_sizes_reach_toward_the_declared_cap() {
-        let mut rng = Rng::new(13);
-        let emitted = files(&mut rng, &SAMPLE, 2000, &dirs());
         let largest = emitted.iter().map(|f| f.bytes.len()).max().unwrap_or(0);
         let smallest = emitted.iter().map(|f| f.bytes.len()).min().unwrap_or(0);
-        assert!(
-            largest > SAMPLE.max_file_bytes / 2,
-            "the largest of {} files was {largest} bytes against a {} cap",
-            emitted.len(),
-            SAMPLE.max_file_bytes
-        );
-        assert!(
-            largest <= SAMPLE.max_file_bytes + 64,
-            "a file overshot the cap: {largest} against {}",
-            SAMPLE.max_file_bytes
-        );
-        assert!(
-            smallest < SAMPLE.max_file_bytes / 4,
-            "no small attachment was emitted; the smallest was {smallest} bytes"
-        );
+        assert!(largest > SAMPLE.max_file_bytes / 2 && largest <= SAMPLE.max_file_bytes + 64);
+        assert!(smallest < SAMPLE.max_file_bytes / 4);
     }
 
     #[test]

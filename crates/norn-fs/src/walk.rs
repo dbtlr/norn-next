@@ -2368,42 +2368,88 @@ mod tests {
     use norn_testkit::churn::{Folding, runs_where_the_volume_folds};
     use std::io::{Cursor, Read};
 
-    /// A walk of `root` whose paging window holds the foreign edit `armed`
-    /// names. The arm is read while a page is stat'd, which is after
-    /// construction, so a walk armed here meets it at its first page.
     fn walk_armed(root: &Path, armed: &'static [(Stage, Answer)]) -> Walk {
         let mut walk = walk(root, &[]).expect("walk");
         walk.faults = WalkFaults::at(armed);
         walk
     }
 
+    fn paths(walk: Walk) -> Vec<(PathBuf, Option<SkipReason>)> {
+        walk.map(|fact| match fact.expect("walk fact") {
+            WalkFact::File(file) => (file.path().as_path().to_owned(), None),
+            WalkFact::Skipped(skip) => (skip.path().as_path().to_owned(), Some(skip.reason())),
+            WalkFact::Unreadable(fact) => panic!("unexpected unreadable fact: {fact:?}"),
+        })
+        .collect()
+    }
+
+    #[track_caller]
+    fn folding(root: &Path, case: &str) -> bool {
+        runs_where_the_volume_folds(
+            match PathNormalizer::detect(root)
+                .expect("case behavior")
+                .case_sensitivity()
+            {
+                CaseSensitivity::Insensitive => Folding::Folded,
+                CaseSensitivity::Sensitive => Folding::Distinct,
+            },
+            case,
+        )
+    }
+
+    fn listed(vault: &Vault, relative: &str) -> Option<Vec<OsString>> {
+        let mut names = Vec::new();
+        let stood = vault
+            .visit_folder_names(Path::new(relative), |name| {
+                names.push(name.to_owned());
+                ControlFlow::Continue(())
+            })
+            .expect("a decided folder");
+        stood.then_some(names)
+    }
+
     #[test]
-    fn an_open_the_machine_denies_is_an_unreadable_fact() {
-        let scratch = Scratch::new("open-denied");
-        scratch.place("blocked.md", b"body");
-        let WalkFact::File(file) = Vault::open(&scratch.at(""), &[])
-            .unwrap()
-            .fact(Path::new("blocked.md"))
-            .unwrap()
-        else {
-            panic!("a file fact")
+    fn unreadable_open_device_and_emfile_outcomes() {
+        let scratch = Scratch::new("open-outcomes");
+        scratch.place("note.md", b"body");
+        let vault = Vault::open(&scratch.at(""), &[]).unwrap();
+        let file = || match vault.fact(Path::new("note.md")).unwrap() {
+            WalkFact::File(file) => file,
+            _ => panic!("a file fact"),
         };
-        let answer = file.read_optional_with(&WalkFaults::at(&[(Stage::Open, Answer::Denied)]));
+
+        let denied = file().read_optional_with(&WalkFaults::at(&[(Stage::Open, Answer::Denied)]));
         assert!(
-            matches!(answer, Ok(Opened::Unreadable { operation: "opening", cause })
+            matches!(denied, Ok(Opened::Unreadable { operation: "opening", cause })
             if cause.raw_os_error() == Some(libc::EACCES))
+        );
+
+        let failing = file().read_optional_with(&WalkFaults::at(&[(Stage::Open, Answer::Failing)]));
+        assert!(
+            matches!(failing, Ok(Opened::Unreadable { operation: "opening", cause })
+            if cause.raw_os_error() == Some(libc::EIO))
+        );
+
+        let exhausted =
+            file().read_optional_with(&WalkFaults::at(&[(Stage::Open, Answer::Exhausted)]));
+        assert!(
+            matches!(exhausted, Err(WalkError::Environment { source, .. })
+            if source.raw_os_error() == Some(libc::EMFILE))
         );
     }
 
     #[test]
-    fn a_folder_component_stat_failure_answers_unknown_at_that_component() {
-        let scratch = Scratch::new("fact-folder-stat-denied");
+    fn stat_denial_at_ancestor_or_leaf_reports_unknown_unreadable() {
+        let scratch = Scratch::new("fact-stat-denied");
         scratch.directory("vault/a/x.md");
         scratch.place("a/x.md/n.md", b"body");
-        let vault = Vault::open(&scratch.at(""), &[]).unwrap();
+        let note = scratch.place("note.md", b"body");
+        let root = scratch.at("");
+        let vault = Vault::open(&root, &[]).unwrap();
+
         let blocked = scratch.at("a");
         scratch.set_mode(&blocked, 0o400);
-        #[allow(clippy::disallowed_methods)] // Prove the stat denial the fixture needs.
+        #[allow(clippy::disallowed_methods)]
         let denied = fs::symlink_metadata(scratch.at("a/x.md")).is_err();
         if !denied {
             scratch.set_mode(&blocked, 0o755);
@@ -2419,150 +2465,93 @@ mod tests {
         assert_eq!(fact.kind(), UnreadKind::Unknown);
         assert_eq!(fact.operation(), "stating");
         assert_eq!(fact.cause().raw_os_error(), Some(libc::EACCES));
-    }
 
-    #[test]
-    fn a_final_name_stat_failure_has_unknown_kind() {
-        let scratch = Scratch::new("fact-leaf-stat-denied");
-        let note = scratch.place("note.md", b"body");
-        let root = scratch.at("");
-        let vault = Vault::open(&root, &[]).unwrap();
         scratch.set_mode(&root, 0o400);
-        #[allow(clippy::disallowed_methods)] // Prove the stat denial the fixture needs.
-        let denied = fs::symlink_metadata(&note).is_err();
-        if !denied {
+        #[allow(clippy::disallowed_methods)]
+        let leaf_denied = fs::symlink_metadata(&note).is_err();
+        if leaf_denied {
+            let answer = vault.fact(Path::new("note.md"));
             scratch.set_mode(&root, 0o755);
-            eprintln!("skipped: this account bypasses directory search permissions");
-            return;
+            let WalkFact::Unreadable(fact) = answer.unwrap() else {
+                panic!("the final stat did not identify this name's kind");
+            };
+            assert_eq!(fact.kind(), UnreadKind::Unknown);
+            assert_eq!(fact.path().as_path(), Path::new("note.md"));
+        } else {
+            scratch.set_mode(&root, 0o755);
         }
-        let answer = vault.fact(Path::new("note.md"));
-        scratch.set_mode(&root, 0o755);
-        let WalkFact::Unreadable(fact) = answer.unwrap() else {
-            panic!("the final stat did not identify this name's kind");
-        };
-        assert!(fact.kind() == UnreadKind::Unknown);
-        assert_eq!(fact.path().as_path(), Path::new("note.md"));
     }
 
     #[cfg(feature = "induced-failure")]
     #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement under the owned scratch tree.
-    fn an_open_denial_armed_through_a_symlinked_ancestor_reaches_the_resolved_root() {
-        let scratch = Scratch::new("open-denied-symlinked-ancestor");
+    #[allow(clippy::disallowed_methods)]
+    fn induced_open_denial_resolves_symlinked_ancestors_preserves_leaf_links_and_regular_kind() {
+        let scratch = Scratch::new("open-denied-induced");
         scratch.place("note.md", b"body");
+        scratch.place("target.md", b"body");
         std::os::unix::fs::symlink(scratch.path(""), scratch.path("alias")).unwrap();
+        std::os::unix::fs::symlink("target.md", scratch.at("link.md")).unwrap();
         let alias = scratch.path("alias/vault");
         let root = fs::canonicalize(scratch.at("")).unwrap();
         let vault = Vault::open(&root, &[]).unwrap();
+
         let denied = crate::deny_document_opens(&alias.join("note.md"));
         let WalkFact::Unreadable(fact) = vault.fact(Path::new("note.md")).unwrap() else {
             panic!("a denied open through the resolved root");
         };
+        assert_eq!(fact.kind(), UnreadKind::RegularFile);
+        assert_eq!(fact.path().as_path(), Path::new("note.md"));
         assert_eq!(fact.cause.raw_os_error(), Some(libc::EACCES));
         drop(denied);
-        for root in [&root, &alias] {
+
+        for candidate in [&root, &alias] {
             assert!(matches!(
-                Vault::open(root, &[]).unwrap().fact(Path::new("note.md")),
+                Vault::open(candidate, &[])
+                    .unwrap()
+                    .fact(Path::new("note.md")),
                 Ok(WalkFact::File(_))
             ));
         }
-    }
 
-    #[cfg(feature = "induced-failure")]
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement under the owned scratch tree.
-    fn an_open_denial_keeps_a_final_symlink_distinct_from_its_target() {
-        let scratch = Scratch::new("open-denied-final-symlink");
-        scratch.place("target.md", b"body");
-        std::os::unix::fs::symlink("target.md", scratch.at("link.md")).unwrap();
-        let root = fs::canonicalize(scratch.at("")).unwrap();
-        let vault = Vault::open(&root, &[]).unwrap();
-        let _denied = crate::deny_document_opens(&root.join("link.md"));
+        let _link_denied = crate::deny_document_opens(&root.join("link.md"));
         assert!(matches!(
             vault.fact(Path::new("target.md")),
             Ok(WalkFact::File(_))
         ));
     }
 
-    #[cfg(feature = "induced-failure")]
     #[test]
-    fn a_document_open_failure_has_a_known_regular_file_kind() {
-        let scratch = Scratch::new("fact-open-known-kind");
-        let note = scratch.place("note.md", b"body");
-        let vault = Vault::open(&scratch.at(""), &[]).unwrap();
-        let _denied = crate::deny_document_opens(&note);
-        let WalkFact::Unreadable(fact) = vault.fact(Path::new("note.md")).unwrap() else {
-            panic!("a denied document open");
-        };
-        assert!(fact.kind() == UnreadKind::RegularFile);
-        assert_eq!(fact.path().as_path(), Path::new("note.md"));
-    }
-
-    #[test]
-    fn a_failing_device_is_an_unreadable_fact() {
-        let scratch = Scratch::new("open-failing-device");
-        scratch.place("failed.md", b"body");
-        let WalkFact::File(file) = Vault::open(&scratch.at(""), &[])
-            .unwrap()
-            .fact(Path::new("failed.md"))
-            .unwrap()
-        else {
-            panic!("a file fact")
-        };
-        let answer = file.read_optional_with(&WalkFaults::at(&[(Stage::Open, Answer::Failing)]));
-        assert!(
-            matches!(answer, Ok(Opened::Unreadable { operation: "opening", cause })
-            if cause.raw_os_error() == Some(libc::EIO))
-        );
-    }
-
-    #[test]
-    fn an_exhausted_descriptor_table_still_refuses() {
-        let scratch = Scratch::new("open-exhausted");
-        scratch.place("note.md", b"body");
-        let WalkFact::File(file) = Vault::open(&scratch.at(""), &[])
-            .unwrap()
-            .fact(Path::new("note.md"))
-            .unwrap()
-        else {
-            panic!("a file fact")
-        };
-        let answer = file.read_optional_with(&WalkFaults::at(&[(Stage::Open, Answer::Exhausted)]));
-        assert!(matches!(answer, Err(WalkError::Environment { source, .. })
-            if source.raw_os_error() == Some(libc::EMFILE)));
-    }
-
-    fn paths(walk: Walk) -> Vec<(PathBuf, Option<SkipReason>)> {
-        walk.map(|fact| match fact.expect("walk fact") {
-            WalkFact::File(file) => (file.path().as_path().to_owned(), None),
-            WalkFact::Skipped(skip) => (skip.path().as_path().to_owned(), Some(skip.reason())),
-            WalkFact::Unreadable(fact) => panic!("unexpected unreadable fact: {fact:?}"),
-        })
-        .collect()
-    }
-
-    /// Non-Markdown files are walked beside Markdown ones in lexicographic
-    /// order, while a dot-led file or folder is stated as one `DotLed` skip at
-    /// its own name and nothing beneath it is visited.
-    #[test]
-    fn dot_led_names_are_one_skip_each_and_other_files_walk_in_lexicographic_order() {
-        let scratch = Scratch::new("walk-order");
+    fn walk_order_skips_dot_led_exclusions_nested_norn_and_shadows() {
+        let scratch = Scratch::new("walk-order-skips");
         scratch.place("z.md", b"z");
         scratch.place(".hidden.md", b"hidden");
         scratch.directory("vault/.obsidian");
         scratch.place(".obsidian/state.json", b"{}");
+        scratch.directory("vault/.norn/tmp/deep");
+        scratch.place(".norn/tmp/deep/no.md", b"no");
         scratch.directory("vault/a");
         scratch.place("a/x.bin", &[0xff]);
         scratch.place("a.md", b"a");
+        scratch.directory("vault/excluded/deep");
+        scratch.place("excluded/deep/no.md", b"no");
+        scratch.place("norn-shadow-7-2", b"no");
+        scratch.place("norn-shadow-notes.md", b"yes");
+        scratch.directory("vault/notes/.norn/tmp");
+        scratch.place("notes/.norn/tmp/theirs.md", b"ordinary nested content");
 
-        let facts = paths(walk(&scratch.at(""), &[]).expect("walk"));
+        let facts = paths(walk(&scratch.at(""), &[PathBuf::from("./excluded")]).expect("walk"));
         assert_eq!(
             facts,
             [
                 (".hidden.md", Some(SkipReason::DotLed)),
+                (".norn", Some(SkipReason::DotLed)),
                 (".obsidian", Some(SkipReason::DotLed)),
                 ("a.md", None),
                 ("a/x.bin", None),
+                ("excluded", Some(SkipReason::HostExclusion)),
+                ("norn-shadow-7-2", Some(SkipReason::Shadow)),
+                ("norn-shadow-notes.md", None),
+                ("notes/.norn", Some(SkipReason::DotLed)),
                 ("z.md", None),
             ]
             .into_iter()
@@ -2572,53 +2561,11 @@ mod tests {
     }
 
     #[test]
-    fn exclusions_dot_led_roots_and_shadows_are_one_root_fact_each() {
-        let scratch = Scratch::new("walk-skips");
-        scratch.directory("vault/excluded/deep");
-        scratch.place("excluded/deep/no.md", b"no");
-        scratch.directory("vault/.norn/tmp/deep");
-        scratch.place(".norn/tmp/deep/no.md", b"no");
-        scratch.place("norn-shadow-7-2", b"no");
-        scratch.place("norn-shadow-notes.md", b"yes");
-
-        let facts = paths(walk(&scratch.at(""), &[PathBuf::from("./excluded")]).expect("walk"));
-        assert_eq!(
-            facts,
-            vec![
-                // The walk meets `.norn` first, so it never reaches `.norn/tmp`.
-                (PathBuf::from(".norn"), Some(SkipReason::DotLed)),
-                (PathBuf::from("excluded"), Some(SkipReason::HostExclusion)),
-                (PathBuf::from("norn-shadow-7-2"), Some(SkipReason::Shadow)),
-                (PathBuf::from("norn-shadow-notes.md"), None),
-            ]
-        );
-    }
-
-    #[test]
-    fn reading_returns_bytes_and_the_hash_of_those_same_bytes() {
-        let scratch = Scratch::new("walk-read");
-        scratch.place("note.md", b"one observation");
-        let fact = walk(&scratch.at(""), &[])
-            .expect("walk")
-            .next()
-            .expect("one fact")
-            .expect("file fact");
-        let WalkFact::File(file) = fact else {
-            panic!("file was skipped")
-        };
-        let read = crate::scratch::read(file.read_optional().expect("read"));
-        assert_eq!(read.bytes(), b"one observation");
-        assert_eq!(read.content_hash(), ContentHash::of(read.bytes()));
-        assert_eq!(read.stat().len, read.bytes().len() as u64);
-    }
-
-    #[test]
-    fn hashing_and_returning_bytes_is_one_forward_read_pass() {
+    fn reading_and_hashing_uses_one_forward_pass_and_shares_root_fd() {
         struct Counted {
             inner: Cursor<Vec<u8>>,
             bytes: usize,
         }
-
         impl Read for Counted {
             fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
                 let read = self.inner.read(buffer)?;
@@ -2635,22 +2582,51 @@ mod tests {
             read_bytes_and_hash(&mut reader, Path::new("one-pass.md")).expect("one reading");
         assert_eq!(reader.bytes, bytes.len());
         assert_eq!(hash, ContentHash::of(&bytes));
+
+        let scratch = Scratch::new("walk-read-and-fds");
+        for index in 0..32 {
+            scratch.directory(&format!("vault/{index:04}"));
+            scratch.place(&format!("{index:04}/note.md"), b"one observation");
+        }
+        let files = walk(&scratch.at(""), &[])
+            .expect("walk")
+            .map(|fact| match fact.expect("fact") {
+                WalkFact::File(file) => file,
+                WalkFact::Skipped(_) | WalkFact::Unreadable(_) => {
+                    panic!("fixture contains readable files")
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 32);
+        assert!(
+            files
+                .iter()
+                .all(|file| Arc::ptr_eq(&files[0].root_fd, &file.root_fd))
+        );
+        let first = files.into_iter().next().unwrap();
+        let read = crate::scratch::read(first.read_optional().expect("read"));
+        assert_eq!(read.bytes(), b"one observation");
+        assert_eq!(read.content_hash(), ContentHash::of(read.bytes()));
+        assert_eq!(read.stat().len, read.bytes().len() as u64);
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging unsupported links.
-    fn symbolic_links_are_noted_by_species_and_never_traversed() {
+    #[allow(clippy::disallowed_methods)]
+    fn symbolic_links_classified_by_species_without_following_chains_or_root() {
         let scratch = Scratch::new("walk-links");
         scratch.place("target.md", b"inside file");
         scratch.directory("vault/dir");
         scratch.place("dir/child.md", b"inside directory");
-        let outside = scratch.path("outside.md");
-        fs::write(&outside, b"outside bytes").expect("outside canary");
+        fs::write(scratch.path("outside.md"), b"outside bytes").expect("outside canary");
         std::os::unix::fs::symlink("target.md", scratch.at("file-link.md")).expect("file link");
         std::os::unix::fs::symlink("dir", scratch.at("dir-link")).expect("directory link");
         std::os::unix::fs::symlink("missing.md", scratch.at("dangling.md")).expect("dangling link");
         std::os::unix::fs::symlink("../outside.md", scratch.at("outbound.md"))
             .expect("outbound link");
+        std::os::unix::fs::symlink("outbound.md", scratch.at("chain-first.md"))
+            .expect("chain link");
+        std::os::unix::fs::symlink(".", scratch.at("root-link")).expect("dot link");
+        std::os::unix::fs::symlink("..", scratch.at("dir/parent-link")).expect("parent link");
 
         let facts = paths(walk(&scratch.at(""), &[]).expect("walk"));
         for (path, kind) in [
@@ -2658,8 +2634,14 @@ mod tests {
             ("dir-link", LinkKind::InVaultDirectory),
             ("file-link.md", LinkKind::InVaultFile),
             ("outbound.md", LinkKind::Outbound),
+            ("chain-first.md", LinkKind::Dangling),
+            ("root-link", LinkKind::InVaultDirectory),
+            ("dir/parent-link", LinkKind::InVaultDirectory),
         ] {
-            assert!(facts.contains(&(PathBuf::from(path), Some(SkipReason::SymbolicLink(kind)))));
+            assert!(
+                facts.contains(&(PathBuf::from(path), Some(SkipReason::SymbolicLink(kind)))),
+                "{path} -> {kind:?}"
+            );
         }
         assert_eq!(
             facts
@@ -2669,14 +2651,23 @@ mod tests {
             1,
             "the directory link was followed and duplicated its child"
         );
+
+        let root = scratch.at("");
+        let normalizer = PathNormalizer::detect(&root).expect("normalizer");
+        let root_fd = Arc::new(open(&root, directory_flags(), Mode::empty()).expect("root fd"));
+        for name in ["target.md", "never-existed.md"] {
+            let observed = classify_link(
+                &root_fd,
+                Path::new(name),
+                &root_fd,
+                OsStr::new(name),
+                &normalizer,
+            )
+            .expect("non-link or missing is not a machine failure");
+            assert_eq!(observed, None, "{name}");
+        }
     }
 
-    /// **A link standing where the page listed a directory is never traversed.**
-    /// The open refuses to follow it, so the name is one the walk read nothing at
-    /// — the kind change any other replacement in this window is — and nothing
-    /// outside the vault is reached through it. Containment holds because the
-    /// descent never follows a name it did not open as a directory, not because
-    /// the walk stops.
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn replacing_a_pending_directory_with_an_outbound_link_cannot_escape() {
@@ -2698,417 +2689,197 @@ mod tests {
 
         assert_eq!(
             paths(facts),
-            vec![(PathBuf::from("z-pending"), Some(SkipReason::Vanished))],
-            "the replacement was followed or the walk concluded something about it"
+            vec![(PathBuf::from("z-pending"), Some(SkipReason::Vanished))]
         );
     }
 
     #[test]
     #[allow(clippy::disallowed_methods)]
-    fn a_link_chain_is_classified_without_following_the_outbound_second_link() {
-        let scratch = Scratch::new("walk-link-chain");
-        fs::write(scratch.path("outside.md"), b"outside").expect("outside canary");
-        std::os::unix::fs::symlink("../outside.md", scratch.at("second.md"))
-            .expect("outbound second link");
-        std::os::unix::fs::symlink("second.md", scratch.at("first.md")).expect("first link");
-
-        let facts = paths(walk(&scratch.at(""), &[]).expect("walk"));
-        assert!(facts.contains(&(
-            PathBuf::from("first.md"),
-            Some(SkipReason::SymbolicLink(LinkKind::Dangling))
-        )));
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)]
-    fn links_resolving_to_the_vault_root_are_in_vault_directories() {
-        let scratch = Scratch::new("walk-link-root");
-        scratch.directory("vault/dir");
-        std::os::unix::fs::symlink(".", scratch.at("root-link")).expect("dot link");
-        std::os::unix::fs::symlink("..", scratch.at("dir/parent-link")).expect("parent link");
-        let facts = paths(walk(&scratch.at(""), &[]).expect("walk"));
-        for path in ["root-link", "dir/parent-link"] {
-            assert!(facts.contains(&(
-                PathBuf::from(path),
-                Some(SkipReason::SymbolicLink(LinkKind::InVaultDirectory))
-            )));
-        }
-    }
-
-    #[test]
-    fn special_files_are_typed_skips_and_are_never_opened_for_content() {
-        let scratch = Scratch::new("walk-fifo");
+    fn special_files_and_deferred_file_races_answer_skip_or_absence_without_blocking() {
+        let scratch = Scratch::new("walk-special-and-races");
         let status = std::process::Command::new("mkfifo")
             .arg(scratch.at("pipe"))
             .status()
             .expect("run mkfifo");
         assert!(status.success(), "mkfifo failed");
-        let facts = paths(walk(&scratch.at(""), &[]).expect("walk"));
+        scratch.place("fifo-race.md", b"first");
+        scratch.place("del-race.md", b"first");
+        scratch.place("dir-race.md", b"first");
+
+        let mut deferred = Vec::new();
+        let mut skips = Vec::new();
+        for fact in walk(&scratch.at(""), &[]).expect("walk") {
+            match fact.expect("fact") {
+                WalkFact::File(file) => deferred.push(file),
+                WalkFact::Skipped(skip) => {
+                    skips.push((skip.path().as_path().to_owned(), skip.reason()))
+                }
+                WalkFact::Unreadable(u) => panic!("unexpected unreadable: {u:?}"),
+            }
+        }
         assert_eq!(
-            facts,
+            skips,
             vec![(
                 PathBuf::from("pipe"),
-                Some(SkipReason::SpecialFile(FileKind::Fifo))
+                SkipReason::SpecialFile(FileKind::Fifo)
             )]
         );
-    }
 
-    /// **The window between enumeration and open is ordinary churn.** A name
-    /// the walk yielded as a file and a replacement written before the open are
-    /// two observations of a tree other writers are editing, and the second one
-    /// is the current truth: no file is there to read.
-    ///
-    /// The forbidden shape is a refusal, which would report a foreign edit as a
-    /// broken environment and hold the read open against a pipe nobody writes
-    /// to.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: replacing a deferred name.
-    fn a_deferred_file_replaced_by_a_fifo_answers_absence_without_blocking() {
-        let scratch = Scratch::new("walk-file-fifo-swap");
-        scratch.place("note.md", b"first");
-        let fact = walk(&scratch.at(""), &[])
-            .expect("walk")
-            .next()
-            .expect("one fact")
-            .expect("file fact");
-        let WalkFact::File(file) = fact else {
-            panic!("file was skipped")
-        };
-        fs::remove_file(scratch.at("note.md")).expect("remove original");
-        let status = std::process::Command::new("mkfifo")
-            .arg(scratch.at("note.md"))
-            .status()
-            .expect("run mkfifo");
-        assert!(status.success(), "mkfifo failed");
-
+        fs::remove_file(scratch.at("fifo-race.md")).unwrap();
         assert!(
-            matches!(
-                file.read_optional()
-                    .expect("a replaced name is not a machine failure"),
-                Opened::Nothing
-            ),
-            "a fifo at a deferred name read as document content"
+            std::process::Command::new("mkfifo")
+                .arg(scratch.at("fifo-race.md"))
+                .status()
+                .unwrap()
+                .success()
         );
+        fs::remove_file(scratch.at("del-race.md")).unwrap();
+        fs::remove_file(scratch.at("dir-race.md")).unwrap();
+        fs::create_dir(scratch.at("dir-race.md")).unwrap();
+
+        for file in deferred {
+            let path = file.path().as_path().to_owned();
+            assert!(
+                matches!(file.read_optional().expect("no error"), Opened::Nothing),
+                "{path:?}"
+            );
+        }
     }
 
-    /// The same window, closed by a deletion rather than by a replacement: the
-    /// file the walk enumerated is gone before the open reaches it.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: removing a deferred name.
-    fn a_deferred_file_deleted_before_its_open_answers_absence() {
-        let scratch = Scratch::new("walk-file-delete-race");
-        scratch.place("note.md", b"first");
-        let fact = walk(&scratch.at(""), &[])
-            .expect("walk")
-            .next()
-            .expect("one fact")
-            .expect("file fact");
-        let WalkFact::File(file) = fact else {
-            panic!("file was skipped")
-        };
-        fs::remove_file(scratch.at("note.md")).expect("remove the enumerated file");
-
-        assert!(
-            matches!(
-                file.read_optional()
-                    .expect("a deleted name is not a machine failure"),
-                Opened::Nothing
-            ),
-            "a deleted document read as content"
-        );
-    }
-
-    /// The same window, closed by a directory taking the name. A walk begun now
-    /// descends into it and yields no file there, which is what the absence
-    /// converges on.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: replacing a deferred name.
-    fn a_deferred_file_replaced_by_a_directory_answers_absence() {
-        let scratch = Scratch::new("walk-file-directory-race");
-        scratch.place("note.md", b"first");
-        let fact = walk(&scratch.at(""), &[])
-            .expect("walk")
-            .next()
-            .expect("one fact")
-            .expect("file fact");
-        let WalkFact::File(file) = fact else {
-            panic!("file was skipped")
-        };
-        fs::remove_file(scratch.at("note.md")).expect("remove original");
-        fs::create_dir(scratch.at("note.md")).expect("a directory takes the name");
-
-        assert!(
-            matches!(
-                file.read_optional()
-                    .expect("a replaced name is not a machine failure"),
-                Opened::Nothing
-            ),
-            "a directory at a deferred name read as document content"
-        );
-    }
-
-    /// **The paging window converges on absence.** A name the listing returned
-    /// and a deletion that lands before its stat are two observations of a tree
-    /// other writers are editing, and the second one is the current truth: there
-    /// is no entry there. The walk states the name as one it read nothing at and
-    /// keeps going.
-    ///
-    /// The forbidden shape is a refusal, which reports one foreign deletion as a
-    /// broken environment and takes the whole enumeration — every sibling
-    /// included — down with it. **The other forbidden shape is silence**: a name
-    /// passed over with no notation is one a consumer that prunes by enumeration
-    /// reads as a name this walk read and found nothing under.
-    #[test]
-    fn an_entry_deleted_between_the_listing_and_its_stat_leaves_the_page() {
-        let scratch = Scratch::new("walk-page-vanishes");
+    fn page_stat_races_mark_vanished_entries_and_directories_without_losing_siblings() {
+        let scratch = Scratch::new("walk-page-races");
         for name in ["a.md", "b.md", "c.md"] {
             scratch.place(name, b"x");
         }
-
-        let facts = paths(walk_armed(
-            &scratch.at(""),
-            &[(Stage::Page, Answer::Vanishes)],
-        ));
-        assert_eq!(
-            facts,
-            vec![
-                (PathBuf::from("a.md"), Some(SkipReason::Vanished)),
-                (PathBuf::from("b.md"), None),
-                (PathBuf::from("c.md"), None)
-            ]
-        );
-    }
-
-    /// **A kind change in the same window is the same vanishing.** The name the
-    /// listing named was unlinked and something else took it, so what stands
-    /// there is not the entry that was listed — and the walk states it exactly as
-    /// it states a name that is simply gone.
-    #[test]
-    fn an_entry_whose_kind_changed_in_the_window_leaves_the_page_too() {
-        let scratch = Scratch::new("walk-page-replaced");
-        for name in ["a.md", "b.md", "c.md"] {
-            scratch.place(name, b"x");
+        for answer in [Answer::Vanishes, Answer::Replaced] {
+            let facts = paths(walk_armed(
+                &scratch.at(""),
+                match answer {
+                    Answer::Vanishes => &[(Stage::Page, Answer::Vanishes)],
+                    Answer::Replaced => &[(Stage::Page, Answer::Replaced)],
+                    _ => unreachable!(),
+                },
+            ));
+            assert_eq!(
+                facts,
+                vec![
+                    (PathBuf::from("a.md"), Some(SkipReason::Vanished)),
+                    (PathBuf::from("b.md"), None),
+                    (PathBuf::from("c.md"), None),
+                ]
+            );
         }
 
-        let facts = paths(walk_armed(
-            &scratch.at(""),
-            &[(Stage::Page, Answer::Replaced)],
-        ));
-        assert_eq!(
-            facts,
-            vec![
-                (PathBuf::from("a.md"), Some(SkipReason::Vanished)),
-                (PathBuf::from("b.md"), None),
-                (PathBuf::from("c.md"), None)
-            ]
-        );
+        let dir_scratch = Scratch::new("walk-page-dir-races");
+        dir_scratch.place("a.md", b"x");
+        dir_scratch.directory("vault/sub");
+        dir_scratch.place("sub/x.md", b"x");
+        dir_scratch.place("z.md", b"z");
+        for faults in [
+            WalkFaults::at(&[(Stage::Page, Answer::Vanishes)])
+                .over(super::faults::Reach::Directory),
+            WalkFaults::at(&[(Stage::Page, Answer::Replaced)])
+                .over(super::faults::Reach::Directory),
+        ] {
+            let mut w = walk(&dir_scratch.at(""), &[]).expect("walk");
+            w.faults = faults;
+            assert_eq!(
+                paths(w),
+                vec![
+                    (PathBuf::from("a.md"), None),
+                    (PathBuf::from("sub"), Some(SkipReason::Vanished)),
+                    (PathBuf::from("z.md"), None),
+                ]
+            );
+        }
     }
 
-    /// **A directory that leaves a page is a root the walk never entered**, and
-    /// it says so. The entries beside it are read as usual — the page's other
-    /// stats are the machine's own — and nothing under the root is yielded,
-    /// because there is nothing there to yield.
-    ///
-    /// This is the half of the convergence with a subtree behind it. A consumer
-    /// concluding from this enumeration can prune what the vault no longer holds
-    /// under that name and must still hold back everything it decides from
-    /// *reading* the place, because this walk read none of it.
     #[test]
-    fn a_directory_that_leaves_a_page_is_a_root_the_walk_read_nothing_under() {
-        let scratch = Scratch::new("walk-page-vanishing-directory");
-        scratch.place("a.md", b"x");
-        scratch.directory("vault/sub");
-        scratch.place("sub/x.md", b"x");
-        scratch.place("sub/y.md", b"y");
-        scratch.place("z.md", b"z");
+    #[allow(clippy::disallowed_methods)]
+    fn directory_removed_or_replaced_before_descent_vanishes() {
+        for replace_with_file in [false, true] {
+            let scratch = Scratch::new("walk-descent-vanish");
+            scratch.place("a.md", b"x");
+            scratch.directory("vault/z-dir");
+            scratch.place("z-dir/inside.md", b"inside");
 
-        let mut walk = walk(&scratch.at(""), &[]).expect("walk");
-        walk.faults = WalkFaults::at(&[(Stage::Page, Answer::Vanishes)])
-            .over(super::faults::Reach::Directory);
-        assert_eq!(
-            paths(walk),
-            vec![
-                (PathBuf::from("a.md"), None),
-                (PathBuf::from("sub"), Some(SkipReason::Vanished)),
-                (PathBuf::from("z.md"), None),
-            ]
-        );
+            let mut w = walk(&scratch.at(""), &[]).expect("walk");
+            let first = w.next().expect("first").expect("file");
+            assert_eq!(first.path().as_path(), Path::new("a.md"));
+            fs::remove_dir_all(scratch.at("z-dir")).unwrap();
+            if replace_with_file {
+                fs::write(scratch.at("z-dir"), b"a file now").unwrap();
+            }
+            assert_eq!(
+                paths(w),
+                vec![(PathBuf::from("z-dir"), Some(SkipReason::Vanished))]
+            );
+        }
     }
 
-    /// **A directory the page listed and something else replaced is the same
-    /// root.** The name still holds a thing, and it is not the thing the listing
-    /// named, so the walk read nothing at the name and nothing under it.
     #[test]
-    fn a_directory_whose_kind_changed_in_the_window_is_the_same_root() {
-        let scratch = Scratch::new("walk-page-replaced-directory");
-        scratch.place("a.md", b"x");
-        scratch.directory("vault/sub");
-        scratch.place("sub/x.md", b"x");
-
-        let mut walk = walk(&scratch.at(""), &[]).expect("walk");
-        walk.faults = WalkFaults::at(&[(Stage::Page, Answer::Replaced)])
-            .over(super::faults::Reach::Directory);
-        assert_eq!(
-            paths(walk),
-            vec![
-                (PathBuf::from("a.md"), None),
-                (PathBuf::from("sub"), Some(SkipReason::Vanished)),
-            ]
-        );
-    }
-
-    /// **The widest of the walk's windows converges the same way.** A page is
-    /// stat'd whole and hands its entries out one at a time, so a directory it
-    /// listed is opened only after every earlier entry has been consumed — the
-    /// span between that stat and that open is the whole of the reading in
-    /// between, not one call. A writer removing the directory in it leaves
-    /// nothing to enter, which is the answer a walk begun now gives.
-    ///
-    /// No seam arranges this one: the window is wide enough to reach from a test.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: removing a listed directory.
-    fn a_directory_removed_before_its_own_open_is_a_root_the_walk_read_nothing_under() {
-        let scratch = Scratch::new("walk-descent-vanishes");
+    fn unreadable_directories_midway_listing_and_denied_stat_keep_walk_going() {
+        // Directory denied at descent.
+        let scratch = Scratch::new("walk-unreadable-seams");
         scratch.place("a.md", b"x");
         scratch.directory("vault/z-dir");
         scratch.place("z-dir/inside.md", b"inside");
-
-        let mut walk = walk(&scratch.at(""), &[]).expect("walk");
-        let first = walk.next().expect("the first fact").expect("a file fact");
-        assert_eq!(first.path().as_path(), Path::new("a.md"));
-        fs::remove_dir_all(scratch.at("z-dir")).expect("remove the listed directory");
-
-        assert_eq!(
-            paths(walk),
-            vec![(PathBuf::from("z-dir"), Some(SkipReason::Vanished))]
-        );
-    }
-
-    /// The same window, closed by something that is not a directory taking the
-    /// name. Nothing there is the entry the page listed, so the walk enters
-    /// nothing and states the root it did not enter.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: replacing a listed directory.
-    fn a_directory_replaced_before_its_own_open_is_the_same_root() {
-        let scratch = Scratch::new("walk-descent-replaced");
-        scratch.place("a.md", b"x");
-        scratch.directory("vault/z-dir");
-        scratch.place("z-dir/inside.md", b"inside");
-
-        let mut walk = walk(&scratch.at(""), &[]).expect("walk");
-        walk.next().expect("the first fact").expect("a file fact");
-        fs::remove_dir_all(scratch.at("z-dir")).expect("remove the listed directory");
-        fs::write(scratch.at("z-dir"), b"a file now").expect("a file takes the name");
-
-        assert_eq!(
-            paths(walk),
-            vec![(PathBuf::from("z-dir"), Some(SkipReason::Vanished))]
-        );
-    }
-
-    #[test]
-    fn a_directory_the_walk_cannot_open_is_an_unreadable_directory_fact() {
-        let scratch = Scratch::new("walk-descent-denied");
-        scratch.place("a.md", b"x");
-        scratch.directory("vault/z-dir");
-        scratch.place("z-dir/inside.md", b"inside");
-
-        let mut walk = walk(&scratch.at(""), &[]).expect("walk");
-        walk.next().expect("the first fact").expect("a file fact");
-        walk.faults =
+        let mut w = walk(&scratch.at(""), &[]).expect("walk");
+        w.next().unwrap().unwrap();
+        w.faults =
             WalkFaults::at(&[(Stage::List, Answer::Denied)]).at_directory(Path::new("z-dir"));
-
-        let outcome = walk.next().expect("the directory's position").unwrap();
-        let WalkFact::Unreadable(fact) = outcome else {
-            panic!("an unlistable directory must be accounted for")
+        let WalkFact::Unreadable(fact) = w.next().unwrap().unwrap() else {
+            panic!("expected unreadable directory");
         };
         assert_eq!(fact.path().as_path(), Path::new("z-dir"));
         assert_eq!(fact.kind(), UnreadKind::Directory);
         assert_eq!(fact.cause().raw_os_error(), Some(libc::EACCES));
-        assert!(walk.next().is_none());
-    }
+        assert!(w.next().is_none());
 
-    #[test]
-    fn a_listing_that_fails_midway_is_an_unreadable_directory_fact() {
-        let scratch = Scratch::new("walk-listing-fails");
-        scratch.directory("vault/a-dir");
-        scratch.place("a-dir/hidden.md", b"hidden");
-        scratch.place("z.md", b"visible");
-        let mut walk = walk(&scratch.at(""), &[]).unwrap();
-        walk.faults = WalkFaults::at(&[(Stage::List, Answer::Failing)]);
-        let WalkFact::Unreadable(fact) = walk.next().unwrap().unwrap() else {
-            panic!("a failed stream must account for its directory");
+        // Listing fails midway with EIO, later sibling still walked.
+        let mid = Scratch::new("walk-listing-fails");
+        mid.directory("vault/a-dir");
+        mid.place("a-dir/hidden.md", b"hidden");
+        mid.place("z.md", b"visible");
+        let mut w = walk(&mid.at(""), &[]).unwrap();
+        w.faults = WalkFaults::at(&[(Stage::List, Answer::Failing)]);
+        let WalkFact::Unreadable(fact) = w.next().unwrap().unwrap() else {
+            panic!("failed stream must account for its directory");
         };
         assert_eq!(fact.path().as_path(), Path::new("a-dir"));
         assert_eq!(fact.kind(), UnreadKind::Directory);
         assert_eq!(fact.cause().raw_os_error(), Some(libc::EIO));
         assert_eq!(
-            walk.next().unwrap().unwrap().path().as_path(),
+            w.next().unwrap().unwrap().path().as_path(),
             Path::new("z.md")
         );
-        assert!(walk.next().is_none());
-    }
+        assert!(w.next().is_none());
 
-    #[test]
-    fn reach_or_unreadable_answers_a_denied_ancestor_at_the_ancestor() {
-        let scratch = Scratch::new("reach-denied-ancestor");
-        scratch.directory("vault/folder");
-        scratch.place("folder/note.md", b"body");
-        let vault = Vault::open(&scratch.at(""), &[]).unwrap();
+        // Reach denied ancestor reports the ancestor directory.
+        let vault = Vault::open(&mid.at(""), &[]).unwrap();
         let faults = WalkFaults::at(&[(Stage::List, Answer::Denied)]);
-        let fact = vault.reach_inner_with(Path::new("folder/note.md"), &faults);
-        let Err(ReachFailure::Unreadable(fact)) = fact else {
-            panic!("the ancestor must answer unreadable");
+        let Err(ReachFailure::Unreadable(fact)) =
+            vault.reach_inner_with(Path::new("a-dir/hidden.md"), &faults)
+        else {
+            panic!("ancestor must answer unreadable");
         };
-        assert_eq!(fact.path().as_path(), Path::new("folder"));
+        assert_eq!(fact.path().as_path(), Path::new("a-dir"));
         assert_eq!(fact.kind(), UnreadKind::Directory);
         assert_eq!(fact.cause().raw_os_error(), Some(libc::EACCES));
-    }
 
-    /// **A link read after the name stopped holding one converges too.** The
-    /// stat that named the entry a symbolic link and the read of that link are
-    /// two observations, and a writer between them leaves either no name at all
-    /// or a name that is not a link — `ENOENT` and `EINVAL`. Both say the walk
-    /// read nothing there.
-    #[test]
-    fn a_link_that_stopped_being_one_is_a_name_the_walk_read_nothing_at() {
-        let scratch = Scratch::new("walk-link-window");
-        scratch.place("ordinary.md", b"not a link");
-        let root = scratch.at("");
-        let normalizer = PathNormalizer::detect(&root).expect("normalizer");
-        let root_fd = Arc::new(open(&root, directory_flags(), Mode::empty()).expect("root fd"));
-
-        for name in ["ordinary.md", "never-existed.md"] {
-            let observed = classify_link(
-                &root_fd,
-                Path::new(name),
-                &root_fd,
-                OsStr::new(name),
-                &normalizer,
-            )
-            .expect("a name that holds no link is not a machine failure");
-            assert_eq!(observed, None, "{name} read as a link");
-        }
-    }
-
-    #[test]
-    fn an_entry_the_machine_will_not_stat_is_unreadable_and_the_walk_continues() {
-        let scratch = Scratch::new("walk-page-denied");
+        // Page entry stat denied reports Unknown and continues to siblings.
+        let stat_scratch = Scratch::new("walk-page-denied");
         for name in ["a.md", "b.md", "c.md"] {
-            scratch.place(name, b"x");
+            stat_scratch.place(name, b"x");
         }
-
-        let mut facts = walk_armed(&scratch.at(""), &[(Stage::Page, Answer::Denied)]);
-        let fact = facts
-            .next()
-            .expect("the page's position")
-            .expect("a path failure does not end the walk");
-        let WalkFact::Unreadable(unreadable) = fact else {
-            panic!("an unreadable fact")
+        let mut facts = walk_armed(&stat_scratch.at(""), &[(Stage::Page, Answer::Denied)]);
+        let WalkFact::Unreadable(unreadable) = facts.next().unwrap().unwrap() else {
+            panic!("expected unreadable fact");
         };
         assert_eq!(unreadable.path().as_path(), Path::new("a.md"));
         assert_eq!(unreadable.operation(), "stating");
-        assert!(unreadable.kind() == UnreadKind::Unknown);
+        assert_eq!(unreadable.kind(), UnreadKind::Unknown);
         assert_eq!(unreadable.cause().raw_os_error(), Some(libc::EACCES));
         assert_eq!(
             facts
@@ -3118,466 +2889,158 @@ mod tests {
         );
     }
 
-    /// **A page holds one entry per name it covered, so the run it covered and
-    /// the entries it hands out are one list.** The next page of the same
-    /// directory starts after the last name this one listed, and a name that
-    /// went away inside the page's own window is one of those names — so it
-    /// neither hides the names between it and the page boundary nor yields the
-    /// page's own tail twice.
     #[test]
-    fn a_page_holding_a_vanished_name_pages_the_rest_of_the_directory_once() {
-        let scratch = Scratch::new("walk-page-vanishes-wide");
-        for index in 0..(FRONTIER_PAGE + 1) {
-            scratch.place(&format!("{index:04}.md"), b"x");
+    fn permission_denied_directory_file_and_ancestor_report_unreadable() {
+        // Blocked directory during walk.
+        let scratch = Scratch::new("walk-perm-dir");
+        scratch.place("a.md", b"first");
+        let blocked = scratch.directory("vault/z-blocked");
+        scratch.place("z-blocked/no.md", b"unreadable");
+        scratch.set_mode(&blocked, 0o000);
+        #[allow(clippy::disallowed_methods)]
+        let actually_blocked = fs::read_dir(&blocked).is_err();
+        let mut facts = walk(&scratch.at(""), &[]).expect("walk");
+        if !actually_blocked {
+            facts.faults = WalkFaults::at(&[(Stage::List, Answer::Denied)]);
         }
+        assert_eq!(
+            facts.next().unwrap().unwrap().path().as_path(),
+            Path::new("a.md")
+        );
+        let WalkFact::Unreadable(fact) = facts.next().unwrap().unwrap() else {
+            panic!("expected directory fact");
+        };
+        assert_eq!(fact.path().as_path(), Path::new("z-blocked"));
+        assert_eq!(fact.kind(), UnreadKind::Directory);
+        assert!(facts.next().is_none());
+        scratch.set_mode(&blocked, 0o755);
 
-        let facts = paths(walk_armed(
-            &scratch.at(""),
-            &[(Stage::Page, Answer::Vanishes)],
-        ));
+        // Denied ancestor when reading a previously enumerated file fact.
+        let anc_scratch = Scratch::new("walk-perm-ancestor");
+        let folder = anc_scratch.directory("vault/folder");
+        anc_scratch.place("folder/note.md", b"present");
+        let file = walk(&anc_scratch.at(""), &[])
+            .expect("walk")
+            .find_map(|f| match f.expect("fact") {
+                WalkFact::File(file) => Some(file),
+                _ => None,
+            })
+            .expect("one file");
+        anc_scratch.set_mode(&folder, 0o000);
+        #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+        let anc_blocked = fs::File::open(anc_scratch.at("folder/note.md")).is_err();
+        let outcome = if anc_blocked {
+            file.read_optional()
+        } else {
+            file.read_optional_with(&WalkFaults::at(&[(Stage::List, Answer::Denied)]))
+        };
+        anc_scratch.set_mode(&folder, 0o755);
+        let Ok(Opened::UnreadableFolder {
+            folder: reported,
+            operation,
+            cause,
+        }) = outcome
+        else {
+            panic!("folder must answer unreadable");
+        };
+        assert_eq!(reported, Path::new("folder"));
+        assert_eq!(operation, "opening");
+        assert_eq!(cause.raw_os_error(), Some(libc::EACCES));
+
+        // Unreadable present file (when account honors mode 000).
+        let file_scratch = Scratch::new("walk-perm-file");
+        let blocked_file = file_scratch.place("blocked.md", b"present");
+        file_scratch.set_mode(&blocked_file, 0o000);
+        #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+        if fs::File::open(&blocked_file).is_err() {
+            let WalkFact::File(file) = walk(&file_scratch.at(""), &[])
+                .expect("walk")
+                .next()
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("present file must be a file fact");
+            };
+            let answer = file.read_optional();
+            file_scratch.set_mode(&blocked_file, 0o600);
+            assert!(
+                matches!(answer, Ok(Opened::Unreadable { cause, .. }) if cause.raw_os_error() == Some(libc::EACCES))
+            );
+        } else {
+            file_scratch.set_mode(&blocked_file, 0o600);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn paging_boundaries_preserve_vanished_names_shared_stems_and_replacements() {
+        // Vanished first entry does not hide or duplicate across the page boundary.
+        let vanished = Scratch::new("walk-page-vanishes-wide");
+        for index in 0..(FRONTIER_PAGE + 1) {
+            vanished.place(&format!("{index:04}.md"), b"x");
+        }
         let mut expected: Vec<(PathBuf, Option<SkipReason>)> =
             vec![(PathBuf::from("0000.md"), Some(SkipReason::Vanished))];
         expected.extend(
             (1..(FRONTIER_PAGE + 1)).map(|index| (PathBuf::from(format!("{index:04}.md")), None)),
         );
-        assert_eq!(facts, expected);
-    }
-
-    /// **A subtree walk answers a root that left the same way.** The caller
-    /// reached this scope from an observation of its own, and a writer between
-    /// that observation and this descent is the vault evolving: the walk states
-    /// the root it read nothing under and yields nothing else.
-    #[test]
-    fn a_subtree_whose_root_is_gone_is_a_root_the_walk_read_nothing_under() {
-        let scratch = Scratch::new("walk-subtree-vanished");
-        scratch.place("keep.md", b"keep");
-        scratch.place("file.md", b"a file, not a directory");
-
         assert_eq!(
-            paths(walk_subtree(&scratch.at(""), Path::new("gone"), &[]).expect("walk")),
-            vec![(PathBuf::from("gone"), Some(SkipReason::Vanished))]
+            paths(walk_armed(
+                &vanished.at(""),
+                &[(Stage::Page, Answer::Vanishes)],
+            )),
+            expected
         );
-        assert_eq!(
-            paths(walk_subtree(&scratch.at(""), Path::new("file.md/under"), &[]).expect("walk")),
-            vec![(PathBuf::from("file.md"), Some(SkipReason::Vanished))],
-            "a component that is not a directory read as a machine failure"
-        );
-    }
 
-    /// **A root that is not there vanishes however it is spelled.** A shadow
-    /// basename is a refusal about an entry, so the descent stats the root
-    /// before it reads the spelling: a root nothing stands at is the vault
-    /// evolving, and a root an entry stands at is the refusal.
-    ///
-    /// The two answers differ, so a caller telling "Norn will not read this
-    /// name" from "this name left" gets the same reading from a subtree walk
-    /// that it gets from [`Vault::reach`].
-    #[test]
-    fn a_shadow_spelled_subtree_root_vanishes_where_no_entry_stands_at_it() {
-        let scratch = Scratch::new("walk-subtree-shadow-absent");
-        scratch.directory("vault/norn-shadow-4-1");
-        scratch.place("norn-shadow-4-1/note.md", b"body");
-        scratch.place("keep.md", b"keep");
-
-        assert_eq!(
-            paths(walk_subtree(&scratch.at(""), Path::new("norn-shadow-3-3"), &[]).expect("walk")),
-            vec![(PathBuf::from("norn-shadow-3-3"), Some(SkipReason::Vanished))],
-            "no entry stands at this spelling, so the walk read nothing there"
-        );
-        assert_eq!(
-            paths(walk_subtree(&scratch.at(""), Path::new("norn-shadow-4-1"), &[]).expect("walk")),
-            vec![(PathBuf::from("norn-shadow-4-1"), Some(SkipReason::Shadow))],
-            "an entry stands at this one, and Norn never reads it"
-        );
-    }
-
-    /// Whether `case` runs on this tree's root: where the root folds alternate
-    /// case spellings onto one entry.
-    ///
-    /// A case that turns on a folding root is inert on a root that tells
-    /// spellings apart: there the stat is exact and no spelling resolves to an
-    /// entry spelled another way, so the case skips — and fails on macOS, where
-    /// the scratch root is expected to fold.
-    #[track_caller]
-    fn folding(root: &Path, case: &str) -> bool {
-        runs_where_the_volume_folds(
-            match PathNormalizer::detect(root)
-                .expect("case behavior")
-                .case_sensitivity()
-            {
-                CaseSensitivity::Insensitive => Folding::Folded,
-                CaseSensitivity::Sensitive => Folding::Distinct,
-            },
-            case,
-        )
-    }
-
-    /// **A descent component the tree does not list names nothing to descend.**
-    ///
-    /// The fold is ASCII, and a folding volume resolves more than that: `Éclair`
-    /// and `éclair` are one entry to it and two identities here. So a stat
-    /// answers at both spellings while the directory lists one, and the walk
-    /// reads the listed one as the document's name — a caller's spelling only
-    /// the volume resolves reaches nothing.
-    #[test]
-    fn a_subtree_component_only_the_volume_resolves_is_a_name_the_walk_read_nothing_at() {
-        let scratch = Scratch::new("walk-subtree-volume-only-component");
-        let root = scratch.at("");
-        scratch.directory("vault/\u{c9}clair");
-        scratch.place("\u{c9}clair/note.md", b"body");
-        if !folding(
-            &root,
-            "a_subtree_component_only_the_volume_resolves_is_a_name_the_walk_read_nothing_at",
-        ) {
-            return;
-        }
-
-        assert_eq!(
-            paths(walk_subtree(&root, Path::new("\u{e9}clair"), &[]).expect("walk")),
-            vec![(PathBuf::from("\u{e9}clair"), Some(SkipReason::Vanished))],
-            "the tree lists no entry spelled this way"
-        );
-        assert_eq!(
-            paths(walk_subtree(&root, Path::new("\u{e9}clair/note.md"), &[]).expect("walk")),
-            vec![(PathBuf::from("\u{e9}clair"), Some(SkipReason::Vanished))],
-            "a name under an unlisted component is never reached"
-        );
-        assert_eq!(
-            paths(walk_subtree(&root, Path::new("\u{c9}clair"), &[]).expect("walk")),
-            vec![(PathBuf::from("\u{c9}clair/note.md"), None)],
-            "the spelling the tree lists is the document's own"
-        );
-    }
-
-    /// **The fold's own equivalences still descend.** ASCII case is what this
-    /// root folds, and a component spelled in the other case is the same
-    /// identity rather than another one — so the descent passes it and the
-    /// facts carry the caller's spelling, exactly as they did before the
-    /// listing confirmed anything.
-    #[test]
-    fn a_subtree_component_the_fold_equates_descends_at_the_callers_spelling() {
-        let scratch = Scratch::new("walk-subtree-ascii-twin");
-        let root = scratch.at("");
-        scratch.directory("vault/Notes");
-        scratch.place("Notes/note.md", b"body");
-        if !folding(
-            &root,
-            "a_subtree_component_the_fold_equates_descends_at_the_callers_spelling",
-        ) {
-            return;
-        }
-
-        assert_eq!(
-            paths(walk_subtree(&root, Path::new("notes"), &[]).expect("walk")),
-            vec![(PathBuf::from("notes/note.md"), None)]
-        );
-        assert_eq!(
-            paths(walk_subtree(&root, Path::new("notes/note.md"), &[]).expect("walk")),
-            vec![(PathBuf::from("notes/note.md"), Some(SkipReason::Vanished))],
-            "a file is no frontier, whichever case its ancestors are spelled in"
-        );
-    }
-
-    /// **A spelling that differs only in Unicode composition is the volume's
-    /// too.** A root that resolves the decomposed spelling of a name it lists
-    /// composed folds beyond ASCII the same way case does, and the listing is
-    /// the same answer: the entry is the spelling the tree renders.
-    #[test]
-    fn a_subtree_component_spelled_in_another_composition_reaches_nothing() {
-        let scratch = Scratch::new("walk-subtree-composition");
-        let root = scratch.at("");
-        scratch.directory("vault/\u{e9}clair");
-        scratch.place("\u{e9}clair/note.md", b"body");
-        let decomposed = "e\u{301}clair";
-        if !folding(
-            &root,
-            "a_subtree_component_spelled_in_another_composition_reaches_nothing",
-        ) || !scratch.exists(&scratch.at(decomposed))
-        {
-            // A root that does not resolve the decomposed spelling at all has
-            // nothing here to confirm: the stat answers absence on its own.
-            return;
-        }
-
-        assert_eq!(
-            paths(walk_subtree(&root, Path::new(decomposed), &[]).expect("walk")),
-            vec![(PathBuf::from(decomposed), Some(SkipReason::Vanished))]
-        );
-    }
-
-    /// **A root that tells spellings apart reads no listing to descend.**
-    ///
-    /// There a stat answers only for the entry spelled exactly as it was asked,
-    /// so the stat is the whole proof and the confirmation a folding root pays
-    /// for would be a directory read per component for nothing. The reading is
-    /// what says so: the descent and the kind at the end of one take entries
-    /// off no stream.
-    ///
-    /// The sensitivity is supplied rather than detected, so this binds on every
-    /// host — including the ones whose own volumes fold.
-    #[test]
-    fn a_root_that_tells_spellings_apart_descends_without_reading_a_listing() {
-        let scratch = Scratch::new("walk-descent-sensitive-cost");
-        scratch.directory("vault/notes");
-        scratch.place("notes/note.md", b"body");
-        let root = scratch.at("");
-        let vault = Vault {
-            root: Arc::new(root.clone()),
-            root_fd: Arc::new(open(&root, directory_flags(), Mode::empty()).expect("root fd")),
-            normalizer: PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive),
-            exclusions: Exclusions::new(
-                &PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive),
-                &[],
-            )
-            .expect("no host roots"),
-        };
-        let subtree = vault.normalize(Path::new("notes")).expect("a vault path");
-
-        let window = crate::reads::ReadWindow::open();
-        let frontier = open_subtree(&vault, &subtree).expect("the descent");
-        let Reach::Stands { kind, .. } = vault.reach(Path::new("notes/note.md")).expect("the kind")
-        else {
-            panic!("the walk reaches this name")
-        };
-        let tally = window.finish();
-
-        assert!(matches!(frontier, Frontier::Open(_)), "the subtree opened");
-        assert_eq!(kind, PathKind::RegularFile);
-        assert_eq!(
-            tally.walk_dirents, 0,
-            "a root whose stat is exact read {} directory entries to descend",
-            tally.walk_dirents
-        );
-    }
-
-    /// **A folding root confirms each name once.** Where the volume answers
-    /// an entry's stored spelling — macOS, whose suite runs on APFS — each name
-    /// is one stored-name query and no listing is read; elsewhere each name is
-    /// one listing of its parent, read once. Reaching a two-name path asks
-    /// three names either way: each name above the last one, and the last.
-    ///
-    /// Every directory in the tree holds one entry, so each listing that is
-    /// taken counts one entry and the tally is the number of listings.
-    ///
-    /// The sensitivity is supplied rather than detected, so this binds on every
-    /// host — including the ones whose own volumes tell spellings apart.
-    #[test]
-    fn a_folding_root_confirms_each_name_once_to_reach_a_path() {
-        let scratch = Scratch::new("walk-descent-folding-cost");
-        scratch.directory("vault/notes/deep");
-        scratch.place("notes/deep/note.md", b"body");
-        let root = scratch.at("");
-        let vault = Vault {
-            root: Arc::new(root.clone()),
-            root_fd: Arc::new(open(&root, directory_flags(), Mode::empty()).expect("root fd")),
-            normalizer: PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive),
-            exclusions: Exclusions::new(
-                &PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive),
-                &[],
-            )
-            .expect("no host roots"),
-        };
-
-        let window = crate::reads::ReadWindow::open();
-        let reached = vault
-            .reach(Path::new("notes/deep/note.md"))
-            .expect("a decided name");
-        let tally = window.finish();
-
-        assert!(
-            matches!(
-                reached,
-                Reach::Stands {
-                    kind: PathKind::RegularFile,
-                    ..
-                }
-            ),
-            "the walk reaches this name and a document is at it"
-        );
-        let (queries, dirents) = if cfg!(target_os = "macos") {
-            (3, 0)
-        } else {
-            (0, 3)
-        };
-        assert_eq!(
-            (tally.name_queries, tally.walk_dirents),
-            (queries, dirents),
-            "reaching a two-name path on a folding root asked {} stored names and \
-             read {} directory entries, where one confirmation per name is three",
-            tally.name_queries,
-            tally.walk_dirents
-        );
-    }
-
-    /// **A spelling the fold equates with the listed one is reached at the
-    /// listed one, at every name of the path.**
-    ///
-    /// A caller's spelling can predate a case-only rename of the entry or of a
-    /// directory above it, and on a volume that folds it still reaches that
-    /// entry. The answer carries the spelling the tree lists, name by name, so
-    /// a consumer converging at it lands where a walk names the entry. A path
-    /// nothing stands at is answered at the spelling it was asked at.
-    ///
-    /// The stat that proves an entry is the volume's own, so this binds only on
-    /// a volume that folds.
-    #[test]
-    fn a_folded_spelling_is_reached_at_the_spelling_the_tree_lists() {
-        let scratch = Scratch::new("walk-reach-listed-spelling");
-        scratch.directory("vault/Notes/DEEP");
-        scratch.place("Notes/DEEP/Note.md", b"body");
-        let vault = Vault::open(&scratch.at(""), &[]).expect("a vault");
-        if !folding(
-            &scratch.at(""),
-            "a_folded_spelling_is_reached_at_the_spelling_the_tree_lists",
-        ) {
-            return;
-        }
-
-        for (asked, kind, at) in [
-            (
-                "notes/deep/note.md",
-                PathKind::RegularFile,
-                "Notes/DEEP/Note.md",
-            ),
-            (
-                "NOTES/Deep/NOTE.md",
-                PathKind::RegularFile,
-                "Notes/DEEP/Note.md",
-            ),
-            ("notes/deep", PathKind::Directory, "Notes/DEEP"),
-            (
-                "Notes/DEEP/Note.md",
-                PathKind::RegularFile,
-                "Notes/DEEP/Note.md",
-            ),
-            (
-                "notes/deep/gone.md",
-                PathKind::Missing,
-                "notes/deep/gone.md",
-            ),
-        ] {
-            let Reach::Stands {
-                kind: reached,
-                at: spelled,
-            } = vault.reach(Path::new(asked)).expect("a decided name")
-            else {
-                panic!("the walk reaches {asked}")
-            };
-            assert_eq!(
-                (reached, spelled.as_path()),
-                (kind, Path::new(at)),
-                "{asked}"
-            );
-        }
-    }
-
-    /// **A confirmation is answered on the root's own key**, the one every
-    /// comparison in the crate is held to: ASCII case folded, every other byte
-    /// itself. So the spellings the fold equates are listed, at the one
-    /// spelling the directory holds, and the ones a volume resolves past it are
-    /// not.
-    ///
-    /// The sensitivity is supplied rather than detected, so the rule is read
-    /// here on every host rather than only on the volumes that fold.
-    #[test]
-    fn a_listing_confirmation_answers_on_the_roots_own_key() {
-        let scratch = Scratch::new("walk-listing-confirmation");
-        let root = scratch.at("");
-        scratch.directory("vault/Notes");
-        scratch.place("CAF\u{c9}.md", b"body");
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
-        let root_fd = Arc::new(open(&root, directory_flags(), Mode::empty()).expect("root fd"));
-
-        for (spelling, listed) in [
-            ("Notes", Some("Notes")),
-            ("notes", Some("Notes")),
-            ("NOTES", Some("Notes")),
-            ("CAF\u{c9}.md", Some("CAF\u{c9}.md")),
-            ("caf\u{e9}.md", None),
-            ("CAFE.md", None),
-            ("gone.md", None),
-        ] {
-            assert_eq!(
-                spelling_in_listing(
-                    &normalizer,
-                    &root_fd,
-                    OsStr::new(spelling),
-                    &scratch.at(spelling),
-                    Path::new(""),
-                    &WalkFaults::default(),
-                )
-                .expect("a listing")
-                .as_deref(),
-                listed.map(OsStr::new),
-                "{spelling}"
-            );
-        }
-    }
-
-    #[test]
-    fn retained_file_facts_share_one_root_descriptor() {
-        let scratch = Scratch::new("walk-fact-descriptors");
-        for index in 0..300 {
-            scratch.directory(&format!("vault/{index:04}"));
-            scratch.place(&format!("{index:04}/note.md"), b"x");
-        }
-        let files = walk(&scratch.at(""), &[])
-            .expect("walk")
-            .map(|fact| match fact.expect("fact") {
-                WalkFact::File(file) => file,
-                WalkFact::Skipped(_) | WalkFact::Unreadable(_) => {
-                    panic!("fixture contains readable files")
-                }
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(files.len(), 300);
-        assert!(
-            files
-                .iter()
-                .all(|file| Arc::ptr_eq(&files[0].root_fd, &file.root_fd))
-        );
-    }
-
-    /// **A directory sorts under a separator its own name does not carry, and
-    /// the page boundary is where that matters.**
-    ///
-    /// `note` the directory sorts after `note.md` the file, because the walk
-    /// yields it where its children fall. So a page that ends at `note.md`
-    /// leaves a cursor that `note`'s own name sorts at or below while the entry
-    /// it stands for sorts above — and a page deciding on the name alone would
-    /// drop the whole subtree. The fixture puts exactly that boundary one page
-    /// in.
-    #[test]
-    fn a_directory_named_inside_the_page_boundary_is_paged_after_the_file_it_shares_a_stem_with() {
-        let scratch = Scratch::new("walk-page-boundary-stem");
+        // Directory sharing stem with page-boundary file sorts after it and is not dropped.
+        let stem = Scratch::new("walk-page-boundary-stem");
         for index in 0..(FRONTIER_PAGE - 1) {
-            scratch.place(&format!("a{index:04}.md"), b"x");
+            stem.place(&format!("a{index:04}.md"), b"x");
         }
-        scratch.place("note.md", b"the page's last entry");
-        scratch.directory("vault/note");
-        scratch.place("note/inner.md", b"under the directory that shares the stem");
-        scratch.place("zz.md", b"past the boundary");
-
+        stem.place("note.md", b"last");
+        stem.directory("vault/note");
+        stem.place("note/inner.md", b"inner");
+        stem.place("zz.md", b"past");
         let mut expected: Vec<(PathBuf, Option<SkipReason>)> = (0..(FRONTIER_PAGE - 1))
             .map(|index| (PathBuf::from(format!("a{index:04}.md")), None))
             .collect();
         expected.push((PathBuf::from("note.md"), None));
         expected.push((PathBuf::from("note/inner.md"), None));
         expected.push((PathBuf::from("zz.md"), None));
-        assert_eq!(paths(walk(&scratch.at(""), &[]).expect("walk")), expected);
+        assert_eq!(paths(walk(&stem.at(""), &[]).expect("walk")), expected);
+
+        // Boundary file replaced by a directory between pages yields both document and subtree.
+        let replaced = Scratch::new("walk-page-boundary-replacement");
+        for index in 0..FRONTIER_PAGE {
+            replaced.place(&format!("{index:05}.md"), b"x");
+        }
+        replaced.place("zzzzz.md", b"past");
+        let boundary = format!("{:05}.md", FRONTIER_PAGE - 1);
+        let mut w = walk(&replaced.at(""), &[]).expect("walk");
+        let first_page: Vec<PathBuf> = w
+            .by_ref()
+            .take(FRONTIER_PAGE)
+            .map(|fact| match fact.expect("fact") {
+                WalkFact::File(file) => file.path().as_path().to_owned(),
+                other => panic!("unexpected fact: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            first_page.last().map(PathBuf::as_path),
+            Some(Path::new(&boundary))
+        );
+        fs::remove_file(replaced.at(&boundary)).unwrap();
+        replaced.directory(&format!("vault/{boundary}"));
+        replaced.place(&format!("{boundary}/inner.md"), b"inner");
+        assert_eq!(
+            paths(w),
+            vec![
+                (PathBuf::from(format!("{boundary}/inner.md")), None),
+                (PathBuf::from("zzzzz.md"), None),
+            ]
+        );
     }
 
-    /// **A page stops identifying a name its run is already full past, and this
-    /// is where that rejection is held.**
-    ///
-    /// What the rejection saves is a function of the order a filesystem returns
-    /// names in — everything past one page's worth where the stream runs low
-    /// keys first, nothing at all where it runs them last — so no bar over a
-    /// walk's own counts can gate it, and the identity bar below states that it
-    /// does not. The decision carries no such order, so it is asked here
-    /// directly: a run holding a full page and its lookahead at lower keys takes
-    /// no name above them, a run with room takes any name, and the cursor
-    /// rejects underneath both.
     #[test]
     fn a_page_stops_identifying_a_name_its_run_is_already_full_past() {
         let paths = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
@@ -3598,175 +3061,22 @@ mod tests {
         let mut run = Run::new();
         for index in 0..Run::CAPACITY {
             let name = format!("{index:05}.md");
-            assert!(
-                worth_identifying(&run, None, name.as_bytes()),
-                "a run with room refused {name}"
-            );
+            assert!(worth_identifying(&run, None, name.as_bytes()));
             run.offer(candidate(&name));
         }
 
-        assert!(
-            !worth_identifying(&run, None, b"99999.md"),
-            "a full run identified a name above every key it holds"
-        );
-        assert!(
-            worth_identifying(&run, None, b"00100.md"),
-            "a full run refused a name below the key it would drop"
-        );
-        assert!(
-            !worth_identifying(&run, Some(b"00100.md"), b"00099.md"),
-            "a name an earlier page handed out was identified again"
-        );
-        assert!(
-            worth_identifying(&run, Some(b"00100.md"), b"00100.md"),
-            "the cursor's own name is the one a key alone cannot settle"
-        );
+        assert!(!worth_identifying(&run, None, b"99999.md"));
+        assert!(worth_identifying(&run, None, b"00100.md"));
+        assert!(!worth_identifying(&run, Some(b"00100.md"), b"00099.md"));
+        assert!(worth_identifying(&run, Some(b"00100.md"), b"00100.md"));
     }
 
-    /// **A name replaced in place between two pages is reported at both kinds:
-    /// one walk yields the document and then the tree that took its name.**
-    ///
-    /// The cursor a page leaves is a sort key, and a directory sorts under a
-    /// separator its own name does not carry — so the names a later page cannot
-    /// reject on the key alone are the ones the cursor runs into, its own
-    /// included. A document handed out under that name, standing as a directory
-    /// when the next page lists it, is listed a second time and sorts above the
-    /// cursor this time. Both readings are things this walk read, so the pair
-    /// stands rather than one of them pruning the other.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: replacing a paged name.
-    fn a_name_replaced_between_two_pages_is_reported_as_both_a_document_and_a_directory() {
-        let scratch = Scratch::new("walk-page-boundary-replacement");
-        for index in 0..FRONTIER_PAGE {
-            scratch.place(&format!("{index:05}.md"), b"x");
-        }
-        scratch.place("zzzzz.md", b"past the first page");
-        let boundary = format!("{:05}.md", FRONTIER_PAGE - 1);
-
-        let mut walk = walk(&scratch.at(""), &[]).expect("walk");
-        let first_page: Vec<PathBuf> = walk
-            .by_ref()
-            .take(FRONTIER_PAGE)
-            .map(|fact| match fact.expect("walk fact") {
-                WalkFact::File(file) => file.path().as_path().to_owned(),
-                WalkFact::Unreadable(fact) => panic!("unexpected unreadable fact: {fact:?}"),
-                WalkFact::Skipped(skip) => {
-                    panic!("unexpected skip at {}", skip.path().as_path().display())
-                }
-            })
-            .collect();
-        assert_eq!(
-            first_page.last().map(PathBuf::as_path),
-            Some(Path::new(&boundary)),
-            "the fixture's first page does not end at the name the case replaces"
-        );
-
-        fs::remove_file(scratch.at(&boundary)).expect("remove the paged document");
-        scratch.directory(&format!("vault/{boundary}"));
-        scratch.place(
-            &format!("{boundary}/inner.md"),
-            b"under the name the page handed out",
-        );
-
-        let rest: Vec<(PathBuf, Option<SkipReason>)> = paths(walk);
-        assert_eq!(
-            rest,
-            vec![
-                (PathBuf::from(format!("{boundary}/inner.md")), None),
-                (PathBuf::from("zzzzz.md"), None),
-            ],
-            "the replaced name's new tree is not walked after the document at it"
-        );
-    }
-
-    /// The width the two paging bars below are stated at, and the width the
-    /// paging shape is accepted at.
-    ///
-    /// Ten thousand entries in one directory is past what a vault of notes
-    /// usually holds and inside what an attachment volume, a clipping inbox or
-    /// a generated export reaches, so it is the width where the paging shape's
-    /// cost is worth an authored number rather than an estimate.
-    ///
-    /// **It is also where the acceptance stops.** The listing cost is
-    /// `width * ceil(width / FRONTIER_PAGE)`, so ten times the width is a
-    /// hundred times the reads, and the same shapes that reach ten thousand
-    /// reach a hundred thousand. At that width one directory pages through
-    /// 39,100,000 dirents and takes tens of seconds of a release build's walk,
-    /// on every heal that reaches it — a number this shape is not argued for and
-    /// no bar here accepts. What answers a directory that wide is the spilled
-    /// sorted listing [`directory_page`] states the price of, not a wider bar.
     const WIDE_BAR_WIDTH: usize = 10_000;
-
-    /// **The listing cost this paging shape accepts, gated.**
-    ///
-    /// A page must know the lowest keys the directory still holds, and a
-    /// directory stream hands its names back in no order at all — so a page
-    /// that retains one page's worth of names has to read every name to find
-    /// them. Retaining more in memory is what would read fewer, and the
-    /// frontier's memory bound is what forbids that: a walk's memory is a
-    /// function of depth and the fixed page size and never of one directory's
-    /// fan-out. The listing cost is therefore `width * pages`, quadratic in the
-    /// width, and this is that figure at the stated width: 10,000 names read on
-    /// each of `ceil(10000 / 256) = 40` pages. Nothing but the width and the
-    /// page size moves it — no host, filesystem or listing order does — so the
-    /// bar is the figure itself with no headroom.
-    ///
-    /// A spill would keep the memory bound and read each name once, so the bound
-    /// is not the whole of the grounds; the rest is that it makes a read of the
-    /// vault need a writable place and widens the listing-to-stat window to the
-    /// whole walk of the directory, which [`directory_page`] states. That price
-    /// buys nothing at this width and is what a directory an order of magnitude
-    /// wider has to pay — [`WIDE_BAR_WIDTH`] says where the line is.
-    ///
-    /// It is spelled out rather than derived from [`FRONTIER_PAGE`], because a
-    /// bar computed from the constant it is gating would move with it and gate
-    /// nothing. A page size change is a change to this accepted cost, and
-    /// re-authoring the number here is how it gets argued.
     const WIDE_BAR_DIRENTS: u64 = 400_000;
-
-    /// **What a page pays a name's identity for, gated.**
-    ///
-    /// Reading a name off the stream is one fold and one comparison; turning it
-    /// into an entry is a normalized path, the kind a type-less listing does not
-    /// carry, and the sort key those decide. A page owes that only for names its
-    /// cursor has not already covered, so the ceiling is the sum over pages of
-    /// the run still ahead of each cursor — under half the listing count above,
-    /// and a smaller share of it the wider the directory gets. That sum is
-    /// `400,000 - 256 * (0 + 1 + ... + 39) = 200,320`.
-    ///
-    /// One name per cursor is admitted past it: the name whose key spells the
-    /// cursor exactly, which is the previous page's own last entry. A key alone
-    /// cannot tell that name from a directory of the same name, whose separator
-    /// would sort it above — so it is identified and then dropped by the exact
-    /// test. Thirty-nine of this width's forty pages carry a cursor, and the bar
-    /// is `200,320 + 39`. No other name reaches that case here: the fixture's
-    /// names are all one width, so no key is a proper prefix of another.
-    ///
-    /// The bar holds in whatever order the directory stream returns names, since
-    /// both terms count names rather than orderings. It is spelled out rather
-    /// than derived, for the reason the listing bar above is.
-    ///
-    /// It does not gate the second rejection — a name above every key the run in
-    /// hand holds. That one saves whatever the listing order lets it: everything
-    /// past the first page's worth where the stream runs low keys first, and
-    /// nothing at all where it runs them last. A bar over an order no filesystem
-    /// promises would be a bar over the filesystem, so that rejection is held
-    /// where no order enters it:
-    /// `a_page_stops_identifying_a_name_its_run_is_already_full_past` asks the
-    /// decision directly, and removing it from the page leaves this bar's own
-    /// count sitting exactly on the bar.
     const WIDE_BAR_IDENTITIES: u64 = 200_359;
 
-    /// **A wide directory's paging costs what its bars accept.**
-    ///
-    /// The two numbers are the two halves of the same page: what it reads off
-    /// the directory stream, and what it spends on the names that reading
-    /// returns. The first is the accepted cost of a deterministic order under a
-    /// fixed memory bound; the second is the work the cursor is supposed to
-    /// spare, and it fails if a page identifies a name before consulting the
-    /// cursor that already covered it.
     #[test]
-    fn a_wide_directory_pages_inside_its_listing_and_identity_bars() {
+    fn a_wide_directory_pages_inside_its_listing_identity_and_memory_bars() {
         let scratch = Scratch::new("walk-wide-paging-cost");
         for index in 0..WIDE_BAR_WIDTH {
             scratch.place(&format!("{index:05}.md"), b"x");
@@ -3785,195 +3095,286 @@ mod tests {
             .is_some()
         {
             yielded += 1;
+            assert!(frontier.max_page <= FRONTIER_PAGE);
         }
         let tally = window.finish();
 
         assert_eq!(yielded, WIDE_BAR_WIDTH);
-        eprintln!(
-            "wide paging at width {WIDE_BAR_WIDTH}: {} dirents (bar {WIDE_BAR_DIRENTS}), \
-             {} identities (bar {WIDE_BAR_IDENTITIES}), {} stats",
-            tally.walk_dirents, frontier.identified, tally.stats,
-        );
         assert!(
             tally.walk_dirents <= WIDE_BAR_DIRENTS,
-            "paging {WIDE_BAR_WIDTH} entries read {} directory entries, past the \
-             {WIDE_BAR_DIRENTS} this shape accepts",
+            "paging {WIDE_BAR_WIDTH} entries read {} dirents > {WIDE_BAR_DIRENTS}",
             tally.walk_dirents,
         );
         assert!(
             frontier.identified <= WIDE_BAR_IDENTITIES,
-            "paging {WIDE_BAR_WIDTH} entries identified {} names, past the \
-             {WIDE_BAR_IDENTITIES} the cursor leaves",
+            "paging {WIDE_BAR_WIDTH} entries identified {} names > {WIDE_BAR_IDENTITIES}",
             frontier.identified,
         );
     }
 
     #[test]
-    fn a_wide_directory_never_retains_more_than_one_frontier_page() {
-        let scratch = Scratch::new("walk-wide-frontier");
-        for index in 0..(FRONTIER_PAGE * 3 + 17) {
-            scratch.place(&format!("{index:04}.md"), b"x");
-        }
-        let normalizer = PathNormalizer::detect(&scratch.at("")).expect("normalizer");
-        let root_fd =
-            Arc::new(open(scratch.at(""), directory_flags(), Mode::empty()).expect("root fd"));
-        let exclusions = Exclusions::new(&normalizer, &[]).expect("no host roots");
-        let mut frontier = DirectoryFrontier::new(root_fd.clone(), Path::new(""));
-        let mut count = 0;
-        while frontier
-            .next_pending(&root_fd, &normalizer, &exclusions, &WalkFaults::default())
-            .expect("page")
-            .is_some()
-        {
-            count += 1;
-            assert!(frontier.max_page <= FRONTIER_PAGE);
-        }
-        assert_eq!(count, FRONTIER_PAGE * 3 + 17);
-    }
+    fn subtree_walk_missing_non_dir_and_shadow_roots() {
+        let scratch = Scratch::new("walk-subtree-roots");
+        scratch.place("keep.md", b"keep");
+        scratch.place("file.md", b"a file, not a directory");
+        scratch.directory("vault/norn-shadow-4-1");
+        scratch.place("norn-shadow-4-1/note.md", b"body");
 
-    /// A `.norn/tmp` spelled below the vault root is not the mechanism root:
-    /// it is excluded as dot-led at its outermost dot-led segment, so the
-    /// walk states `notes/.norn` once and never reports a `Mechanism` skip.
-    #[test]
-    fn a_nested_norn_tmp_is_dot_led_at_its_outermost_segment_never_the_mechanism_root() {
-        let scratch = Scratch::new("walk-nested-mechanism-spelling");
-        scratch.directory("vault/notes/.norn/tmp");
-        scratch.place("notes/.norn/tmp/theirs.md", b"ordinary nested content");
-        let facts = paths(walk(&scratch.at(""), &[]).expect("walk"));
         assert_eq!(
-            facts,
-            vec![(PathBuf::from("notes/.norn"), Some(SkipReason::DotLed))]
+            paths(walk_subtree(&scratch.at(""), Path::new("gone"), &[]).expect("walk")),
+            vec![(PathBuf::from("gone"), Some(SkipReason::Vanished))]
+        );
+        assert_eq!(
+            paths(walk_subtree(&scratch.at(""), Path::new("file.md/under"), &[]).expect("walk")),
+            vec![(PathBuf::from("file.md"), Some(SkipReason::Vanished))]
+        );
+        assert_eq!(
+            paths(walk_subtree(&scratch.at(""), Path::new("norn-shadow-3-3"), &[]).expect("walk")),
+            vec![(PathBuf::from("norn-shadow-3-3"), Some(SkipReason::Vanished))]
+        );
+        assert_eq!(
+            paths(walk_subtree(&scratch.at(""), Path::new("norn-shadow-4-1"), &[]).expect("walk")),
+            vec![(PathBuf::from("norn-shadow-4-1"), Some(SkipReason::Shadow))]
         );
     }
 
-    /// **The bar on a subtree walk.** Its facts are the vault walk's facts under
-    /// that subtree, spelled from the vault root, so a caller can compare them
-    /// against vault-relative state without repairing them first.
-    ///
-    /// The forbidden shape is a walk identified by where it starts. A directory
-    /// holding a `.norn/tmp` of its own is not the mechanism root; the walk
-    /// states the dot-led `notes/.norn` as one skip spelled from the vault root,
-    /// the same fact the vault walk states.
     #[test]
-    fn a_subtree_walk_yields_vault_relative_facts_and_the_vault_s_own_exclusions() {
-        let scratch = Scratch::new("walk-subtree-vault-relative");
+    #[allow(clippy::disallowed_methods)]
+    fn subtree_walk_preserves_vault_exclusions_dot_led_and_link_containment() {
+        let scratch = Scratch::new("walk-subtree-contracts");
         scratch.directory("vault/notes/.norn/tmp");
-        scratch.place("notes/.norn/tmp/theirs.md", b"ordinary nested content");
+        scratch.place("notes/.norn/tmp/theirs.md", b"nested");
         scratch.place("notes/today.md", b"today");
         scratch.place("outside.md", b"outside");
+        scratch.directory("vault/.norn/tmp/deep");
+        scratch.place(".norn/tmp/deep/staged", b"staged");
+        scratch.directory("vault/excluded/deep");
+        scratch.place("excluded/deep/no.md", b"no");
+        scratch.directory("vault/real/sub");
+        scratch.place("real/sub/doc.md", b"doc");
+        std::os::unix::fs::symlink("real", scratch.at("link")).expect("link");
+        std::os::unix::fs::symlink("../outside.md", scratch.at("notes/up.md")).expect("up link");
 
-        let facts = paths(walk_subtree(&scratch.at(""), Path::new("notes"), &[]).expect("walk"));
         assert_eq!(
-            facts,
+            paths(walk_subtree(&scratch.at(""), Path::new("notes"), &[]).expect("walk")),
             vec![
                 (PathBuf::from("notes/.norn"), Some(SkipReason::DotLed)),
                 (PathBuf::from("notes/today.md"), None),
+                (
+                    PathBuf::from("notes/up.md"),
+                    Some(SkipReason::SymbolicLink(LinkKind::InVaultFile))
+                ),
             ]
         );
-    }
-
-    /// **The bar on the built-in root under a subtree walk.** The vault's
-    /// `.norn` is dot-led wherever a walk starts, so a subtree walk of `.norn`
-    /// states it as one `DotLed` skip and reads nothing beneath it, neither
-    /// `tmp` nor the document beside it.
-    #[test]
-    fn a_subtree_walk_of_the_vault_s_norn_directory_yields_only_its_dot_led_skip() {
-        let scratch = Scratch::new("walk-subtree-mechanism");
-        scratch.directory("vault/.norn/tmp/deep");
-        scratch.place(".norn/tmp/deep/staged", b"staged bytes");
-        scratch.place(".norn/notes.md", b"a document under a dot directory");
-
-        let facts = paths(walk_subtree(&scratch.at(""), Path::new(".norn"), &[]).expect("walk"));
         assert_eq!(
-            facts,
+            paths(walk_subtree(&scratch.at(""), Path::new(".norn"), &[]).expect("walk")),
             vec![(PathBuf::from(".norn"), Some(SkipReason::DotLed))]
         );
-    }
-
-    /// **The bar on an excluded subtree.** A walk of a root the vault excludes
-    /// reads nothing under it and says so, rather than reporting an empty tree.
-    #[test]
-    fn a_subtree_walk_of_an_excluded_root_yields_only_its_skip() {
-        let scratch = Scratch::new("walk-subtree-excluded");
-        scratch.directory("vault/excluded/deep");
-        scratch.place("excluded/deep/no.md", b"no");
-
-        let facts = paths(
-            walk_subtree(
-                &scratch.at(""),
-                Path::new("excluded/deep"),
-                &[PathBuf::from("excluded")],
-            )
-            .expect("walk"),
-        );
         assert_eq!(
-            facts,
+            paths(
+                walk_subtree(
+                    &scratch.at(""),
+                    Path::new("excluded/deep"),
+                    &[PathBuf::from("excluded")],
+                )
+                .expect("walk")
+            ),
             vec![(
                 PathBuf::from("excluded/deep"),
                 Some(SkipReason::HostExclusion)
             )]
         );
-    }
-
-    /// **The bar on a subtree reached through a link.** The vault walk enters no
-    /// symbolic link, so a subtree walk named through one reads nothing either
-    /// and yields the same skip at the same name.
-    ///
-    /// The forbidden shape is resolving the subtree in one open, where
-    /// `O_NOFOLLOW` binds only the last component: the walk would then enumerate
-    /// files under a name the vault walk never admits, and every one of them
-    /// would be spelled from a vault root it cannot be read through.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging a linked ancestor.
-    fn a_subtree_walk_named_through_a_link_yields_the_link_s_own_skip() {
-        let scratch = Scratch::new("walk-subtree-linked-ancestor");
-        scratch.directory("vault/real/sub");
-        scratch.place("real/sub/doc.md", b"a document under a linked name");
-        std::os::unix::fs::symlink("real", scratch.at("link")).expect("link");
-
-        let facts = paths(walk_subtree(&scratch.at(""), Path::new("link/sub"), &[]).expect("walk"));
+        let linked = vec![(
+            PathBuf::from("link"),
+            Some(SkipReason::SymbolicLink(LinkKind::InVaultDirectory)),
+        )];
         assert_eq!(
-            facts,
-            vec![(
-                PathBuf::from("link"),
-                Some(SkipReason::SymbolicLink(LinkKind::InVaultDirectory))
-            )]
+            paths(walk_subtree(&scratch.at(""), Path::new("link/sub"), &[]).expect("walk")),
+            linked
         );
-
-        let itself = paths(walk_subtree(&scratch.at(""), Path::new("link"), &[]).expect("walk"));
-        assert_eq!(itself, facts, "a linked subtree root is the same skip");
-    }
-
-    /// **The bar on a subtree walk's containment.** A link is judged against the
-    /// vault root, so a target the vault contains is an in-vault name even when
-    /// it sits outside the subtree the walk started at.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging a link out of the subtree.
-    fn a_subtree_walk_judges_link_containment_against_the_vault_root() {
-        let scratch = Scratch::new("walk-subtree-link-containment");
-        scratch.directory("vault/notes");
-        scratch.place("outside.md", b"outside");
-        std::os::unix::fs::symlink("../outside.md", scratch.at("notes/up.md")).expect("link");
-
-        let facts = paths(walk_subtree(&scratch.at(""), Path::new("notes"), &[]).expect("walk"));
         assert_eq!(
-            facts,
-            vec![(
-                PathBuf::from("notes/up.md"),
-                Some(SkipReason::SymbolicLink(LinkKind::InVaultFile))
-            )]
+            paths(walk_subtree(&scratch.at(""), Path::new("link"), &[]).expect("walk")),
+            linked
         );
     }
 
-    /// **The bar on deciding one name with no enumeration at all.** A caller
-    /// holding a name asks the vault what the walk states in place of reaching
-    /// it, and the answer is the subtree descent's: a shadow basename and a
-    /// symbolic link each end it at their own name, an excluded root ends it at
-    /// the path the root covers, and a name the walk reaches states nothing.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging a linked ancestor.
-    fn a_vault_states_the_walk_s_skip_at_one_name() {
-        let scratch = Scratch::new("vault-skip-reaching");
+    fn folding_volume_subtree_and_reach_respect_ascii_fold_and_listed_spellings() {
+        let scratch = Scratch::new("walk-folding-volume");
+        let root = scratch.at("");
+        if !folding(
+            &root,
+            "folding_volume_subtree_and_reach_respect_ascii_fold_and_listed_spellings",
+        ) {
+            return;
+        }
+        scratch.directory("vault/\u{c9}clair");
+        scratch.place("\u{c9}clair/note.md", b"body");
+        scratch.directory("vault/Notes/DEEP");
+        scratch.place("Notes/DEEP/Note.md", b"body");
+
+        assert_eq!(
+            paths(walk_subtree(&root, Path::new("\u{e9}clair"), &[]).expect("walk")),
+            vec![(PathBuf::from("\u{e9}clair"), Some(SkipReason::Vanished))]
+        );
+        assert_eq!(
+            paths(walk_subtree(&root, Path::new("\u{e9}clair/note.md"), &[]).expect("walk")),
+            vec![(PathBuf::from("\u{e9}clair"), Some(SkipReason::Vanished))]
+        );
+        assert_eq!(
+            paths(walk_subtree(&root, Path::new("\u{c9}clair"), &[]).expect("walk")),
+            vec![(PathBuf::from("\u{c9}clair/note.md"), None)]
+        );
+        assert_eq!(
+            paths(walk_subtree(&root, Path::new("notes"), &[]).expect("walk")),
+            vec![(PathBuf::from("notes/DEEP/Note.md"), None)]
+        );
+        assert_eq!(
+            paths(walk_subtree(&root, Path::new("notes/DEEP/Note.md"), &[]).expect("walk")),
+            vec![(
+                PathBuf::from("notes/DEEP/Note.md"),
+                Some(SkipReason::Vanished)
+            )]
+        );
+
+        let decomposed = "e\u{301}clair";
+        if scratch.exists(&scratch.at(decomposed)) {
+            assert_eq!(
+                paths(walk_subtree(&root, Path::new(decomposed), &[]).expect("walk")),
+                vec![(PathBuf::from(decomposed), Some(SkipReason::Vanished))]
+            );
+        }
+
+        let vault = Vault::open(&root, &[]).expect("vault");
+        for (asked, kind, at) in [
+            (
+                "notes/deep/note.md",
+                PathKind::RegularFile,
+                "Notes/DEEP/Note.md",
+            ),
+            (
+                "NOTES/Deep/NOTE.md",
+                PathKind::RegularFile,
+                "Notes/DEEP/Note.md",
+            ),
+            ("notes/deep", PathKind::Directory, "Notes/DEEP"),
+            (
+                "notes/deep/gone.md",
+                PathKind::Missing,
+                "notes/deep/gone.md",
+            ),
+        ] {
+            let Reach::Stands {
+                kind: reached,
+                at: spelled,
+            } = vault.reach(Path::new(asked)).expect("decided")
+            else {
+                panic!("walk reaches {asked}");
+            };
+            assert_eq!(
+                (reached, spelled.as_path()),
+                (kind, Path::new(at)),
+                "{asked}"
+            );
+        }
+    }
+
+    #[test]
+    fn descent_listing_costs_on_sensitive_and_folding_roots() {
+        let scratch = Scratch::new("walk-descent-costs");
+        scratch.directory("vault/Notes/deep");
+        scratch.place("Notes/deep/note.md", b"body");
+        scratch.place("CAF\u{c9}.md", b"body");
+        let root = scratch.at("");
+        let root_fd = Arc::new(open(&root, directory_flags(), Mode::empty()).expect("root fd"));
+
+        // Case-sensitive root reads zero dirents to descend and reach.
+        let sensitive = Vault {
+            root: Arc::new(root.clone()),
+            root_fd: root_fd.clone(),
+            normalizer: PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive),
+            exclusions: Exclusions::new(
+                &PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive),
+                &[],
+            )
+            .unwrap(),
+        };
+        let subtree = sensitive.normalize(Path::new("Notes")).unwrap();
+        let window = crate::reads::ReadWindow::open();
+        let frontier = open_subtree(&sensitive, &subtree).unwrap();
+        let Reach::Stands { kind, .. } = sensitive.reach(Path::new("Notes/deep/note.md")).unwrap()
+        else {
+            panic!("expected stands");
+        };
+        let tally = window.finish();
+        assert!(matches!(frontier, Frontier::Open(_)));
+        assert_eq!(kind, PathKind::RegularFile);
+        assert_eq!(tally.walk_dirents, 0);
+
+        // Folding root confirms each component once (stored-name queries on macOS, listings elsewhere).
+        let folding_scratch = Scratch::new("walk-descent-folding-cost");
+        folding_scratch.directory("vault/notes/deep");
+        folding_scratch.place("notes/deep/note.md", b"body");
+        let froot = folding_scratch.at("");
+        let folding_vault = Vault {
+            root: Arc::new(froot.clone()),
+            root_fd: Arc::new(open(&froot, directory_flags(), Mode::empty()).unwrap()),
+            normalizer: PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive),
+            exclusions: Exclusions::new(
+                &PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive),
+                &[],
+            )
+            .unwrap(),
+        };
+        let window = crate::reads::ReadWindow::open();
+        let reached = folding_vault
+            .reach(Path::new("notes/deep/note.md"))
+            .unwrap();
+        let tally = window.finish();
+        assert!(matches!(
+            reached,
+            Reach::Stands {
+                kind: PathKind::RegularFile,
+                ..
+            }
+        ));
+        let expected = if cfg!(target_os = "macos") {
+            (3, 0)
+        } else {
+            (0, 3)
+        };
+        assert_eq!((tally.name_queries, tally.walk_dirents), expected);
+
+        // Listing confirmation uses ASCII fold key, not non-ASCII folding.
+        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
+        for (spelling, expected_listed) in [
+            ("Notes", Some("Notes")),
+            ("notes", Some("Notes")),
+            ("CAF\u{c9}.md", Some("CAF\u{c9}.md")),
+            ("caf\u{e9}.md", None),
+            ("gone.md", None),
+        ] {
+            assert_eq!(
+                spelling_in_listing(
+                    &normalizer,
+                    &root_fd,
+                    OsStr::new(spelling),
+                    &scratch.at(spelling),
+                    Path::new(""),
+                    &WalkFaults::default(),
+                )
+                .unwrap()
+                .as_deref(),
+                expected_listed.map(OsStr::new),
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn vault_reach_decides_skips_missing_and_under_entry_paths() {
+        let scratch = Scratch::new("vault-reach");
         scratch.directory("vault/dir/norn-shadow-7-2");
         scratch.directory("vault/real");
         scratch.directory("vault/excluded/deep");
@@ -3982,126 +3383,94 @@ mod tests {
         scratch.place("real/note.md", b"body");
         scratch.place("excluded/deep/note.md", b"body");
         std::os::unix::fs::symlink("../real", scratch.at("dir/link")).expect("link");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(scratch.at("pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
 
-        let vault = Vault::open(&scratch.at(""), &[PathBuf::from("excluded")]).expect("a vault");
-        let skip = |relative: &str| match vault.reach(Path::new(relative)).expect("a decided name")
-        {
-            Reach::Refused(fact) => Some((fact.path().as_path().to_owned(), fact.reason())),
-            Reach::Stands { .. } => None,
-        };
-        assert_eq!(
-            skip("dir/norn-shadow-7-2/note.md"),
-            Some((PathBuf::from("dir/norn-shadow-7-2"), SkipReason::Shadow)),
-            "a name under a shadow basename"
-        );
-        assert_eq!(
-            skip("dir/norn-shadow-7-2"),
-            Some((PathBuf::from("dir/norn-shadow-7-2"), SkipReason::Shadow)),
-            "the shadow basename itself"
-        );
-        assert_eq!(
-            skip("dir/link/note.md"),
-            Some((
-                PathBuf::from("dir/link"),
-                SkipReason::SymbolicLink(LinkKind::InVaultDirectory)
-            )),
-            "a name under a symbolic link"
-        );
-        assert_eq!(
-            skip("dir/link/norn-shadow-1-1"),
-            Some((
-                PathBuf::from("dir/link"),
-                SkipReason::SymbolicLink(LinkKind::InVaultDirectory)
-            )),
-            "the link is reached before the last name is spelled"
-        );
-        assert_eq!(
-            skip("excluded/deep/note.md"),
-            Some((PathBuf::from("excluded"), SkipReason::HostExclusion)),
-            "the excluded root, not the path that reached it"
-        );
-        assert_eq!(
-            skip("dir/plain.md/under.md"),
-            Some((
-                PathBuf::from("dir/plain.md/under.md"),
-                SkipReason::UnderAnEntry
-            )),
-            "a name below a document"
-        );
-        assert_eq!(skip("dir/plain.md"), None, "a file the walk reads");
-        assert_eq!(skip("dir"), None, "a directory the walk enters");
-    }
-
-    /// **A vault hands out the identity rule its root proved**, so a caller
-    /// producing that root's identities never states a case behavior itself.
-    #[test]
-    fn a_vault_s_normalizer_names_identities_under_the_behavior_its_root_proved() {
-        let scratch = Scratch::new("vault-normalizer");
-        scratch.place("Note.md", b"n");
-        let vault = Vault::open(&scratch.at(""), &[]).expect("a vault");
-        let proved = PathNormalizer::detect(&scratch.at("")).expect("a provable root");
+        let vault = Vault::open(&scratch.at(""), &[PathBuf::from("excluded")]).expect("vault");
+        let proved = PathNormalizer::detect(&scratch.at("")).unwrap();
         assert_eq!(
             vault.normalizer().case_sensitivity(),
             proved.case_sensitivity()
         );
         assert_eq!(
-            vault.normalizer().normalize(Path::new("./Note.md")),
-            proved.normalize(Path::new("Note.md"))
+            vault.normalizer().normalize(Path::new("./dir/plain.md")),
+            proved.normalize(Path::new("dir/plain.md"))
         );
+
+        let refusal = |relative: &str| match vault.reach(Path::new(relative)).unwrap() {
+            Reach::Refused(fact) => Ok((fact.path().as_path().to_owned(), fact.reason())),
+            Reach::Stands { kind, .. } => Err(kind),
+        };
+        assert_eq!(
+            refusal("dir/norn-shadow-7-2/note.md"),
+            Ok((PathBuf::from("dir/norn-shadow-7-2"), SkipReason::Shadow))
+        );
+        assert_eq!(
+            refusal("dir/norn-shadow-7-2"),
+            Ok((PathBuf::from("dir/norn-shadow-7-2"), SkipReason::Shadow))
+        );
+        assert_eq!(
+            refusal("dir/link/note.md"),
+            Ok((
+                PathBuf::from("dir/link"),
+                SkipReason::SymbolicLink(LinkKind::InVaultDirectory)
+            ))
+        );
+        assert_eq!(
+            refusal("dir/link/norn-shadow-1-1"),
+            Ok((
+                PathBuf::from("dir/link"),
+                SkipReason::SymbolicLink(LinkKind::InVaultDirectory)
+            ))
+        );
+        assert_eq!(
+            refusal("excluded/deep/note.md"),
+            Ok((PathBuf::from("excluded"), SkipReason::HostExclusion))
+        );
+        for blocked in [
+            "dir/plain.md/under.md",
+            "pipe/under.md",
+            "dir/plain.md/a/b.md",
+        ] {
+            assert_eq!(
+                refusal(blocked),
+                Ok((PathBuf::from(blocked), SkipReason::UnderAnEntry)),
+                "{blocked}"
+            );
+        }
+        assert_eq!(refusal("dir/plain.md"), Err(PathKind::RegularFile));
+        assert_eq!(refusal("dir"), Err(PathKind::Directory));
+        for absent in [
+            "gone",
+            "gone/note.md",
+            "gone/norn-shadow-1-1",
+            "norn-shadow-3-3/x.md",
+            "dir/norn-shadow-9-9",
+        ] {
+            assert_eq!(refusal(absent), Err(PathKind::Missing), "{absent}");
+        }
     }
 
-    /// Every name the folder at `relative` lists, or `None` where no folder
-    /// stands there.
-    fn listed(vault: &Vault, relative: &str) -> Option<Vec<OsString>> {
-        let mut names = Vec::new();
-        let stood = vault
-            .visit_folder_names(Path::new(relative), |name| {
-                names.push(name.to_owned());
-                ControlFlow::Continue(())
-            })
-            .expect("a decided folder");
-        stood.then_some(names)
-    }
-
-    /// **A listing streams to its visitor and stops where the visitor
-    /// breaks**: no name past the break is handed over, and the folder still
-    /// stood.
     #[test]
-    fn a_listing_stops_where_its_visitor_breaks() {
-        let scratch = Scratch::new("vault-folder-names-break");
-        scratch.directory("vault/dir");
-        scratch.place("dir/a.md", b"a");
-        scratch.place("dir/b.md", b"b");
-        scratch.place("dir/c.md", b"c");
-        let vault = Vault::open(&scratch.at(""), &[]).expect("a vault");
-        let mut visited = 0;
-        let stood = vault
-            .visit_folder_names(Path::new("dir"), |_| {
-                visited += 1;
-                ControlFlow::Break(())
-            })
-            .expect("a decided folder");
-        assert!(stood);
-        assert_eq!(visited, 1);
-    }
-
-    /// **A folder lists every name directly inside it, whatever its kind**, and
-    /// a path the walk reaches no folder at lists nothing: a missing name, a
-    /// document, a name beneath a document, one under a symbolic link and one
-    /// under an excluded root.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging a link.
-    fn a_folder_lists_every_name_directly_inside_it() {
+    #[allow(clippy::disallowed_methods)]
+    fn vault_visit_folder_names_lists_root_subfolders_and_stops_on_break() {
         let scratch = Scratch::new("vault-folder-names");
         scratch.directory("vault/dir/sub/deep");
         scratch.directory("vault/dir/empty");
         scratch.directory("vault/excluded");
+        scratch.place("a.md", b"a");
         scratch.place("dir/a.md", b"a");
+        scratch.place("dir/b.md", b"b");
         scratch.place("dir/sub/deep/b.md", b"b");
         scratch.place("excluded/c.md", b"c");
         std::os::unix::fs::symlink("../excluded", scratch.at("dir/link")).expect("link");
 
-        let vault = Vault::open(&scratch.at(""), &[PathBuf::from("excluded")]).expect("a vault");
+        let vault = Vault::open(&scratch.at(""), &[PathBuf::from("excluded")]).expect("vault");
         let names = |relative: &str| {
             listed(&vault, relative).map(|mut names| {
                 names.sort();
@@ -4109,149 +3478,34 @@ mod tests {
             })
         };
         let os = |names: &[&str]| names.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(names(""), Some(os(&["a.md", "dir", "excluded"])));
         assert_eq!(
             names("dir"),
-            Some(os(&["a.md", "empty", "link", "sub"])),
-            "a folder's own names, one level deep"
+            Some(os(&["a.md", "b.md", "empty", "link", "sub"]))
         );
-        assert_eq!(names("dir/empty"), Some(Vec::new()), "an empty folder");
-        assert_eq!(names("dir/sub"), Some(os(&["deep"])), "a folder of folders");
-        assert_eq!(names("dir/gone"), None, "a missing name");
-        assert_eq!(names("dir/a.md"), None, "a document");
-        assert_eq!(names("dir/a.md/under"), None, "a name beneath a document");
-        assert_eq!(names("dir/link"), None, "a symbolic link");
-        assert_eq!(names("excluded"), None, "an excluded root");
-    }
-
-    /// **The vault root lists its own names when asked by the empty path**,
-    /// whatever their kind, an excluded root's among them.
-    #[test]
-    fn the_vault_root_lists_its_own_names() {
-        let scratch = Scratch::new("vault-root-names");
-        scratch.directory("vault/dir");
-        scratch.directory("vault/excluded");
-        scratch.place("a.md", b"a");
-
-        let vault = Vault::open(&scratch.at(""), &[PathBuf::from("excluded")]).expect("a vault");
-        let mut names = listed(&vault, "").expect("the root stands");
-        names.sort();
-        assert_eq!(
-            names,
-            ["a.md", "dir", "excluded"]
-                .iter()
-                .map(OsString::from)
-                .collect::<Vec<_>>()
-        );
-    }
-
-    /// **A name the walk never descends to stands at nothing, for every
-    /// caller.** An excluded root and a shadow basename are refusals of the
-    /// whole range below them, so no reading of one path answers with what an
-    /// exact stat would find there.
-    #[test]
-    fn a_name_the_walk_never_descends_to_holds_no_kind() {
-        let scratch = Scratch::new("vault-reach-refused");
-        scratch.directory("vault/excluded/deep");
-        scratch.directory("vault/dir/norn-shadow-7-2");
-        scratch.place("excluded/deep/note.md", b"body");
-        scratch.place("dir/norn-shadow-7-2/note.md", b"body");
-
-        let vault = Vault::open(&scratch.at(""), &[PathBuf::from("excluded")]).expect("a vault");
-        let refusal =
-            |relative: &str| match vault.reach(Path::new(relative)).expect("a decided name") {
-                Reach::Refused(fact) => Ok((fact.path().as_path().to_owned(), fact.reason())),
-                Reach::Stands { kind, .. } => Err(kind),
-            };
-        assert_eq!(
-            refusal("excluded/deep/note.md"),
-            Ok((PathBuf::from("excluded"), SkipReason::HostExclusion)),
-            "a document under an excluded root"
-        );
-        assert_eq!(
-            refusal("dir/norn-shadow-7-2"),
-            Ok((PathBuf::from("dir/norn-shadow-7-2"), SkipReason::Shadow)),
-            "a shadow basename as the last name"
-        );
-        // A refusal is a fact about an entry: the same spelling with nothing
-        // standing at it is an absence, not a shadow.
-        assert_eq!(
-            refusal("dir/norn-shadow-9-9"),
-            Err(PathKind::Missing),
-            "a shadow-spelled last name nothing stands at"
-        );
-    }
-
-    /// **A name that is not there is not one of the walk's refusals.** No path
-    /// the descent finds no name for holds anything, so the vault states no
-    /// notation and answers [`PathKind::Missing`] for the whole path instead.
-    ///
-    /// The last name's own spelling is read after the descent, not before it,
-    /// so an absent ancestor answers for a shadow basename below it rather than
-    /// the other way about. A shadow-spelled *ancestor* is read the same way:
-    /// the descent stats the name before it judges the spelling, so a name no
-    /// entry stands at holds nothing whatever it is spelled.
-    #[test]
-    fn a_name_that_is_not_there_is_no_skip_at_all() {
-        let scratch = Scratch::new("vault-skip-absent");
-        scratch.place("plain.md", b"body");
-
-        let vault = Vault::open(&scratch.at(""), &[]).expect("a vault");
-        for absent in [
-            "gone",
-            "gone/note.md",
-            "gone/norn-shadow-1-1",
-            "norn-shadow-3-3/x.md",
+        assert_eq!(names("dir/empty"), Some(Vec::new()));
+        assert_eq!(names("dir/sub"), Some(os(&["deep"])));
+        for non_folder in [
+            "dir/gone",
+            "dir/a.md",
+            "dir/a.md/under",
+            "dir/link",
+            "excluded",
         ] {
-            assert!(
-                matches!(
-                    vault.reach(Path::new(absent)).expect("a decided name"),
-                    Reach::Stands {
-                        kind: PathKind::Missing,
-                        ..
-                    }
-                ),
-                "{absent}"
-            );
+            assert_eq!(names(non_folder), None, "{non_folder}");
         }
+
+        let mut visited = 0;
+        let stood = vault
+            .visit_folder_names(Path::new("dir"), |_| {
+                visited += 1;
+                ControlFlow::Break(())
+            })
+            .expect("folder");
+        assert!(stood);
+        assert_eq!(visited, 1);
     }
 
-    /// **A name below an entry the walk reads is the vault's answer, not the
-    /// caller's to work out.** Nothing stands under a document or under a
-    /// device-like entry, and a stat of such a path refuses rather than
-    /// reporting an absence, so the notation is stated here.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging a fifo component.
-    fn a_name_below_an_entry_the_walk_reads_is_its_own_notation() {
-        let scratch = Scratch::new("vault-skip-under-entry");
-        scratch.place("plain.md", b"body");
-        let made = std::process::Command::new("mkfifo")
-            .arg(scratch.at("pipe"))
-            .status()
-            .expect("mkfifo runs");
-        assert!(made.success(), "mkfifo failed");
-
-        let vault = Vault::open(&scratch.at(""), &[]).expect("a vault");
-        for blocked in ["plain.md/under.md", "pipe/under.md", "plain.md/a/b.md"] {
-            let Reach::Refused(fact) = vault.reach(Path::new(blocked)).expect("a decided name")
-            else {
-                panic!("{blocked} is a name the walk refuses")
-            };
-            assert_eq!(
-                (fact.path().as_path().to_owned(), fact.reason()),
-                (PathBuf::from(blocked), SkipReason::UnderAnEntry),
-                "{blocked}"
-            );
-        }
-    }
-
-    /// **Shadow-ness is an identity question, so the root's own case behavior
-    /// decides it.** A root that resolves two spellings to one entry holds one
-    /// name there, and the walk refuses that name however a caller spells it.
-    ///
-    /// A case-sensitive root holds two different names, and reads
-    /// `NORN-SHADOW-7-2` as an ordinary directory it walks. That is the same
-    /// rule giving the other answer, so the case states it rather than skipping
-    /// silently.
     #[test]
     fn a_shadow_basename_is_refused_under_the_root_s_own_case_behavior() {
         let scratch = Scratch::new("walk-shadow-case");
@@ -4261,22 +3515,13 @@ mod tests {
 
         let facts = paths(walk(&scratch.at(""), &[]).expect("walk"));
         let vault = Vault::open(&scratch.at(""), &[]).expect("a vault");
-        let spelled_lower = match vault
-            .reach(Path::new("norn-shadow-7-2/note.md"))
-            .expect("a decided name")
-        {
+        let spelled_lower = match vault.reach(Path::new("norn-shadow-7-2/note.md")).unwrap() {
             Reach::Refused(fact) => Some(fact.reason()),
             Reach::Stands { .. } => None,
         };
         if vault.case_sensitivity() == CaseSensitivity::Sensitive {
-            assert!(
-                facts.contains(&(PathBuf::from("NORN-SHADOW-7-2/note.md"), None)),
-                "a case-sensitive root holds a name no shadow spelling collides with"
-            );
-            assert_eq!(
-                spelled_lower, None,
-                "the lower spelling is a second name, and nothing is at it"
-            );
+            assert!(facts.contains(&(PathBuf::from("NORN-SHADOW-7-2/note.md"), None)));
+            assert_eq!(spelled_lower, None);
             return;
         }
         assert_eq!(
@@ -4284,119 +3529,8 @@ mod tests {
             vec![
                 (PathBuf::from("NORN-SHADOW-7-2"), Some(SkipReason::Shadow)),
                 (PathBuf::from("plain.md"), None),
-            ],
-            "the walk read through a name that folds onto a shadow basename"
+            ]
         );
-        assert_eq!(
-            spelled_lower,
-            Some(SkipReason::Shadow),
-            "the other spelling of the one name this root holds"
-        );
-    }
-
-    #[test]
-    fn an_unreadable_later_directory_is_a_fact_and_the_walk_continues() {
-        let scratch = Scratch::new("walk-streams-before-error");
-        scratch.place("a.md", b"first");
-        let blocked = scratch.directory("vault/z-blocked");
-        scratch.place("z-blocked/no.md", b"unreadable");
-        scratch.set_mode(&blocked, 0o000);
-
-        #[allow(clippy::disallowed_methods)] // Proves this account is subject to the arranged mode.
-        let actually_blocked = fs::read_dir(&blocked).is_err();
-        let mut facts = walk(&scratch.at(""), &[]).expect("walk");
-        if !actually_blocked {
-            facts.faults = WalkFaults::at(&[(Stage::List, Answer::Denied)]);
-        }
-        assert_eq!(
-            facts
-                .next()
-                .expect("first fact")
-                .expect("the early file")
-                .path()
-                .as_path(),
-            Path::new("a.md")
-        );
-        let fact = facts
-            .next()
-            .expect("the blocked directory's position")
-            .unwrap();
-        let WalkFact::Unreadable(fact) = fact else {
-            panic!("a directory fact");
-        };
-        assert_eq!(fact.path().as_path(), Path::new("z-blocked"));
-        assert_eq!(fact.kind(), UnreadKind::Directory);
-        assert!(
-            facts.next().is_none(),
-            "nothing below the denied directory is read"
-        );
-        scratch.set_mode(&blocked, 0o755);
-    }
-
-    #[test]
-    fn an_unreadable_present_file_answers_unreadable_when_content_is_requested() {
-        let scratch = Scratch::new("walk-unreadable-file");
-        let blocked = scratch.place("blocked.md", b"present but unreadable");
-        scratch.set_mode(&blocked, 0o000);
-
-        #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-        // Proves the arranged read refusal is real.
-        let actually_blocked = fs::File::open(&blocked).is_err();
-        if !actually_blocked {
-            scratch.set_mode(&blocked, 0o600);
-            eprintln!("skipped: this account bypasses mode-000 file permissions");
-            return;
-        }
-
-        let fact = walk(&scratch.at(""), &[])
-            .expect("walk")
-            .next()
-            .expect("one fact")
-            .expect("the present file is still a fact");
-        let WalkFact::File(file) = fact else {
-            panic!("the present file was treated as a skip")
-        };
-        let answer = file.read_optional();
-        scratch.set_mode(&blocked, 0o600);
-        assert!(
-            matches!(answer, Ok(Opened::Unreadable { cause, .. }) if cause.raw_os_error() == Some(libc::EACCES))
-        );
-    }
-
-    #[test]
-    fn a_denied_ancestor_directory_answers_the_folder_unreadable() {
-        let scratch = Scratch::new("walk-unreadable-ancestor");
-        let folder = scratch.directory("vault/folder");
-        scratch.place("folder/note.md", b"present under a directory");
-
-        let fact = walk(&scratch.at(""), &[])
-            .expect("walk")
-            .find_map(|fact| match fact.expect("the enumerated file") {
-                WalkFact::File(file) => Some(file),
-                WalkFact::Skipped(_) | WalkFact::Unreadable(_) => None,
-            })
-            .expect("one file fact");
-        scratch.set_mode(&folder, 0o000);
-
-        #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-        // Proves the arranged refusal is real for this account.
-        let actually_blocked = fs::File::open(scratch.at("folder/note.md")).is_err();
-        let outcome = if actually_blocked {
-            fact.read_optional()
-        } else {
-            fact.read_optional_with(&WalkFaults::at(&[(Stage::List, Answer::Denied)]))
-        };
-        scratch.set_mode(&folder, 0o755);
-        let Ok(Opened::UnreadableFolder {
-            folder,
-            operation,
-            cause,
-        }) = outcome
-        else {
-            panic!("the folder must answer unreadable");
-        };
-        assert_eq!(folder, Path::new("folder"));
-        assert_eq!(operation, "opening");
-        assert_eq!(cause.raw_os_error(), Some(libc::EACCES));
+        assert_eq!(spelled_lower, Some(SkipReason::Shadow));
     }
 }

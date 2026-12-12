@@ -102,14 +102,9 @@ pub const fn default_endpoint() -> Endpoint {
 mod tests {
     use super::*;
 
-    /// The two hosts coexist, which they cannot do on one port.
     #[test]
-    fn the_two_channels_listen_on_two_ports() {
+    fn channel_ports_are_distinct_and_endpoint_is_loopback() {
         assert_ne!(DEV_ENDPOINT_PORT, LIVE_ENDPOINT_PORT);
-    }
-
-    #[test]
-    fn an_endpoint_is_loopback() {
         let endpoint = default_endpoint();
         assert_eq!(endpoint.address().ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(

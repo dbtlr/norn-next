@@ -327,103 +327,66 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_is_not_there_reads_as_the_current_version() {
-        let mut document =
+    fn absent_document_and_version_ahead_of_sections_round_trip() {
+        let mut empty =
             Document::read(at(), None, Sensitivity::Shared).expect("the empty document");
-        let rendered = document.render(at()).expect("rendering");
-        assert!(rendered.contains("version = 1"), "{rendered}");
-    }
+        assert!(empty.render(at()).unwrap().contains("version = 1"));
 
-    /// A document holding both a value and a table round-trips: TOML requires
-    /// every top-level value ahead of every top-level table, and the version
-    /// key does not sort ahead of the sections it accompanies.
-    #[test]
-    fn a_rendered_document_puts_its_version_ahead_of_its_sections() {
         let mut document = Document::empty();
         let mut section = Table::new();
         section.insert("one".to_string(), Value::Table(Table::new()));
         document.set_section("vaults", section);
-
-        let rendered = document.render(at()).expect("rendering");
-        let reread =
-            Document::parse(at(), rendered.as_bytes(), Sensitivity::Shared).expect("re-reading");
-        assert!(
-            reread
-                .section(at(), "vaults")
-                .expect("a section")
-                .contains_key("one")
-        );
+        let rendered = document.render(at()).unwrap();
+        let reread = Document::parse(at(), rendered.as_bytes(), Sensitivity::Shared).unwrap();
+        assert!(reread.section(at(), "vaults").unwrap().contains_key("one"));
     }
 
     #[test]
-    fn a_version_ahead_of_this_build_is_refused() {
-        let error =
-            Document::parse(at(), b"version = 2\n", Sensitivity::Shared).expect_err("a newer file");
+    fn version_and_parse_refusals() {
         assert_eq!(
-            error,
+            Document::parse(at(), b"version = 2\n", Sensitivity::Shared).unwrap_err(),
             ConfigError::VersionAhead {
                 path: at().to_path_buf(),
                 found: 2,
                 supported: 1,
             }
         );
+        assert!(matches!(
+            Document::parse(at(), b"vaults = {}\n", Sensitivity::Shared).unwrap_err(),
+            ConfigError::Corrupt { .. }
+        ));
+        assert!(matches!(
+            Document::parse(at(), b"version = 0\n", Sensitivity::Shared).unwrap_err(),
+            ConfigError::Corrupt { reason, .. } if reason.contains("version 0")
+        ));
+        assert!(matches!(
+            Document::parse(at(), b"= not toml\n", Sensitivity::Shared).unwrap_err(),
+            ConfigError::Corrupt { reason, .. } if reason.contains("not TOML")
+        ));
     }
 
     #[test]
-    fn a_file_with_no_version_is_corrupt() {
-        let error = Document::parse(at(), b"vaults = {}\n", Sensitivity::Shared)
-            .expect_err("an unversioned file");
-        assert!(matches!(error, ConfigError::Corrupt { .. }), "{error}");
-    }
-
-    #[test]
-    fn a_version_below_the_first_one_is_corrupt() {
-        let error = Document::parse(at(), b"version = 0\n", Sensitivity::Shared)
-            .expect_err("a version nobody wrote");
-        let ConfigError::Corrupt { reason, .. } = error else {
-            panic!("expected a corrupt reading");
-        };
-        assert!(reason.contains("version 0"), "{reason}");
-    }
-
-    #[test]
-    fn bytes_that_are_not_toml_are_corrupt_with_the_reason() {
-        let error = Document::parse(at(), b"= not toml\n", Sensitivity::Shared)
-            .expect_err("bytes that are not TOML");
-        let ConfigError::Corrupt { reason, .. } = error else {
-            panic!("expected a corrupt reading");
-        };
-        assert!(reason.contains("not TOML"), "{reason}");
-    }
-
-    /// A shared file's refusal quotes the line, which is what a person fixing
-    /// it needs; a private file's says where and quotes nothing.
-    #[test]
-    fn a_private_files_toml_refusal_names_the_place_and_quotes_nothing() {
+    fn private_toml_redaction_and_line_column_counting() {
         let bytes = b"version = 1\n\n[t]\nk = \"hidden\" oops\n";
-        let shared = Document::parse(at(), bytes, Sensitivity::Shared).expect_err("not TOML");
+        let shared = Document::parse(at(), bytes, Sensitivity::Shared).unwrap_err();
         assert!(shared.to_string().contains("hidden"), "{shared}");
 
-        let private = Document::parse(at(), bytes, Sensitivity::Private).expect_err("not TOML");
-        let ConfigError::Corrupt { reason, .. } = &private else {
-            panic!("expected a corrupt reading: {private}");
+        let ConfigError::Corrupt { reason, .. } =
+            Document::parse(at(), bytes, Sensitivity::Private).unwrap_err()
+        else {
+            panic!("expected corrupt");
         };
-        assert!(!reason.contains("hidden"), "{reason}");
-        assert!(!reason.contains('\n'), "{reason}");
+        assert!(
+            !reason.contains("hidden") && !reason.contains('\n'),
+            "{reason}"
+        );
         assert!(
             reason.starts_with("the file is not TOML at line 4, column 14; "),
             "{reason}"
         );
-    }
 
-    #[test]
-    fn a_place_is_counted_in_lines_and_characters_from_one() {
         assert_eq!(line_and_column("", 0), (1, 1));
         assert_eq!(line_and_column("ab\ncd", 4), (2, 2));
-        assert_eq!(
-            line_and_column("é\néx", 5),
-            (2, 2),
-            "a column counts characters"
-        );
+        assert_eq!(line_and_column("é\néx", 5), (2, 2));
     }
 }

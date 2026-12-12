@@ -50,7 +50,7 @@ mod tests {
     }
 
     #[test]
-    fn an_object_is_read_and_anything_else_is_refused() {
+    fn read_object_accepts_objects_and_refuses_non_objects_and_duplicate_keys() {
         assert_eq!(read(r#"{"a":1,"b":[2]}"#).expect("an object").len(), 2);
         assert!(read("{}").expect("an empty object").is_empty());
         for not_an_object in ["[]", "[1, true]", "null", "1", "\"{}\""] {
@@ -59,10 +59,6 @@ mod tests {
                 "`{not_an_object}` read as an object"
             );
         }
-    }
-
-    #[test]
-    fn a_key_given_twice_is_refused() {
         let error = read(r#"{"a":1,"a":2}"#).expect_err("a key given twice");
         assert!(error.to_string().contains("duplicate field `a`"), "{error}");
     }

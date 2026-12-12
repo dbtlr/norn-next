@@ -129,7 +129,7 @@ mod tests {
     ];
 
     #[test]
-    fn matches_the_published_vectors_without_their_padding() {
+    fn base64url_rfc_vectors_alphabet_and_full_byte_round_trip() {
         for (plain, encoded) in VECTORS {
             assert_eq!(&encode(plain.as_bytes()), encoded, "encoding {plain:?}");
             assert_eq!(
@@ -138,12 +138,7 @@ mod tests {
                 "decoding {encoded:?}"
             );
         }
-    }
 
-    /// The two characters that make the alphabet URL-safe stand where the
-    /// standard alphabet puts `+` and `/`.
-    #[test]
-    fn the_last_two_characters_are_the_url_safe_pair() {
         let spans = encode(&[0xfb, 0xff, 0xbf]);
         assert_eq!(spans, "-_-_");
         assert_eq!(
@@ -151,10 +146,7 @@ mod tests {
             [0xfb, 0xff, 0xbf]
         );
         assert_eq!(decode("+/+/"), Err(Base64Error::Character(b'+')));
-    }
 
-    #[test]
-    fn round_trips_every_byte_value() {
         let all: Vec<u8> = (0..=255).collect();
         for length in 0..=all.len() {
             let slice = &all[..length];
@@ -167,23 +159,15 @@ mod tests {
     }
 
     #[test]
-    fn a_length_no_encoding_produces_is_refused() {
+    fn base64url_rejects_bad_length_alphabet_padding_and_non_canonical_bits() {
         assert_eq!(decode("Z"), Err(Base64Error::Length(1)));
         assert_eq!(decode("Zm9vY"), Err(Base64Error::Length(5)));
-    }
 
-    #[test]
-    fn a_character_outside_the_alphabet_is_refused() {
         assert_eq!(decode("Zm9="), Err(Base64Error::Character(b'=')));
         assert_eq!(decode("Zg=="), Err(Base64Error::Character(b'=')));
         assert_eq!(decode("Zm9 "), Err(Base64Error::Character(b' ')));
         assert_eq!(decode("Zm9\n"), Err(Base64Error::Character(b'\n')));
-    }
 
-    /// `Zh` and `Zg` would both decode to `f` under a lax decoder, which would
-    /// make one position two cursors.
-    #[test]
-    fn a_non_canonical_final_group_is_refused() {
         assert_eq!(decode("Zh"), Err(Base64Error::NonCanonical));
         assert_eq!(decode("Zm9"), Err(Base64Error::NonCanonical));
         assert_eq!(decode("Zm8"), Ok(b"fo".to_vec()));

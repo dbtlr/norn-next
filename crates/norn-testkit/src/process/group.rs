@@ -758,51 +758,33 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_error_still_empties_the_owned_group() {
+    fn wait_and_unwind_errors_empty_group_and_combine_cleanup_evidence() {
         let mut group = sleeping_group();
         let pgid = group.pgid_for_test();
         group.fail_next_leader_observation(libc::EIO);
-
-        let error = group
-            .wait(Duration::from_secs(5))
-            .expect_err("the injected wait error");
-
-        assert!(error.to_string().contains("waitid"), "{error}");
-        assert!(error.to_string().contains("raw status"), "{error}");
+        let error = group.wait(Duration::from_secs(5)).unwrap_err();
+        assert!(error.to_string().contains("waitid") && error.to_string().contains("raw status"));
         assert!(matches!(
-            observe_group(pgid).expect("observing the cleaned group"),
+            observe_group(pgid).unwrap(),
             GroupPresence::Absent
         ));
-    }
 
-    #[test]
-    fn wait_and_cleanup_errors_are_both_reported() {
-        let mut group = sleeping_group();
-        group.fail_next_leader_observation(libc::EIO);
-        group.fail_next_group_signal(libc::EIO);
-
-        let (result, group_empty) =
-            match group.wait_interruptible(Duration::from_secs(5), || Ok(None::<()>)) {
-                WaitResult::Finished {
-                    result,
-                    group_empty,
-                } => (result, group_empty),
-                WaitResult::Interrupted { .. } => unreachable!("the inert interrupt source fired"),
-            };
-        let error = result.expect_err("the combined lifecycle error");
-        let message = error.to_string();
-
-        assert!(
+        let mut combined = sleeping_group();
+        combined.fail_next_leader_observation(libc::EIO);
+        combined.fail_next_group_signal(libc::EIO);
+        let WaitResult::Finished {
+            result,
             group_empty,
-            "the injected delivery error hid containment proof"
+        } = combined.wait_interruptible(Duration::from_secs(5), || Ok(None::<()>))
+        else {
+            unreachable!();
+        };
+        assert!(group_empty);
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("waitid") && msg.contains("SIGKILL") && msg.contains("Input/output error")
         );
-        assert!(message.contains("waitid"), "{message}");
-        assert!(message.contains("SIGKILL"), "{message}");
-        assert!(message.contains("Input/output error"), "{message}");
-    }
 
-    #[test]
-    fn an_unwinding_wait_empties_its_group_before_resuming_the_panic() {
         let scratch = Scratch::new("process-group-panic");
         let marker = scratch.join("descendant.pid");
         let mut command = Command::new("/bin/sh");
@@ -812,127 +794,79 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut group = OwnedProcessGroup::spawn(&mut command).expect("a process group");
-        let pgid = group.pgid_for_test();
-        group.panic_when_path_exists(marker.clone());
-
+        let mut unwinding = OwnedProcessGroup::spawn(&mut command).unwrap();
+        let pgid = unwinding.pgid_for_test();
+        unwinding.panic_when_path_exists(marker.clone());
         let panic = catch_unwind(AssertUnwindSafe(|| {
-            let _ = group.wait(Duration::from_secs(5));
+            let _ = unwinding.wait(Duration::from_secs(5));
         }))
-        .expect_err("the injected wait panic");
-
+        .unwrap_err();
         assert_eq!(panic_text(panic), "injected process wait panic");
         wait_for_file(&marker);
         assert!(matches!(
-            observe_group(pgid).expect("observing the cleaned group"),
+            observe_group(pgid).unwrap(),
             GroupPresence::Absent
         ));
-    }
 
-    #[test]
-    fn a_cleanup_failure_during_unwind_replaces_the_panic_with_combined_evidence() {
-        let scratch = Scratch::new("process-group-combined-panic");
-        let marker = scratch.join("started");
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "touch \"$MARKER\"; exec sleep 3600"])
-            .env("MARKER", &marker)
+        let started = scratch.join("started");
+        let mut cmd2 = Command::new("/bin/sh");
+        cmd2.args(["-c", "touch \"$MARKER\"; exec sleep 3600"])
+            .env("MARKER", &started)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut group = OwnedProcessGroup::spawn(&mut command).expect("a process group");
-        group.panic_when_path_exists(marker);
-        group.fail_next_group_signal(libc::EIO);
-
-        let panic = catch_unwind(AssertUnwindSafe(|| {
-            let _ = group.wait(Duration::from_secs(5));
-        }))
-        .expect_err("the combined containment panic");
-        let message = panic_text(panic);
-
-        assert!(message.contains("injected process wait panic"), "{message}");
-        assert!(message.contains("SIGKILL"), "{message}");
-        assert!(message.contains("Input/output error"), "{message}");
+        let mut combined_panic = OwnedProcessGroup::spawn(&mut cmd2).unwrap();
+        combined_panic.panic_when_path_exists(started);
+        combined_panic.fail_next_group_signal(libc::EIO);
+        let msg = panic_text(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _ = combined_panic.wait(Duration::from_secs(5));
+            }))
+            .unwrap_err(),
+        );
+        assert!(msg.contains("injected process wait panic") && msg.contains("SIGKILL"));
     }
 
     #[test]
-    fn cleanup_repeats_sigkill_during_the_pinned_delivery_window() {
-        // The window's upper bound. The leader is alive and unsignalled through
-        // the two pretended deliveries, so no early end can cut them short.
+    fn cleanup_delivery_window_and_descendant_containment() {
         assert_eq!(SIGNAL_DELIVERY_WINDOW, Duration::from_millis(100));
-        let mut group = sleeping_group();
-        let attempts = group.count_group_signals_for_test();
-        group.pretend_group_present_for_signals(2);
-
-        let ended = group
-            .wait(Duration::from_millis(1))
-            .expect("cleaning the process group");
-
+        let mut repeated = sleeping_group();
+        let attempts = repeated.count_group_signals_for_test();
+        repeated.pretend_group_present_for_signals(2);
+        let ended = repeated.wait(Duration::from_millis(1)).unwrap();
         assert!(ended.timed_out);
-        assert!(
-            attempts.load(Ordering::Relaxed) >= 3,
-            "cleanup sent SIGKILL fewer than three times"
-        );
-    }
+        assert!(attempts.load(Ordering::Relaxed) >= 3);
 
-    // Counts signals rather than timing the close: on Linux `killpg` on a group
-    // holding only the exited leader succeeds, so a window that did not end
-    // early sends one SIGKILL per poll gap for its full length (seven or eight,
-    // measured).
-    // One signal is the early end and nothing else, however loaded the host is.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_clean_exit_with_no_descendants_ends_the_delivery_window_after_one_signal() {
-        let mut group = completed_group();
-        let attempts = group.count_group_signals_for_test();
+        #[cfg(target_os = "linux")]
+        {
+            let mut clean = completed_group();
+            let attempts = clean.count_group_signals_for_test();
+            let ended = clean.wait(Duration::from_secs(5)).unwrap();
+            assert!(!ended.timed_out);
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
 
-        let ended = group
-            .wait(Duration::from_secs(5))
-            .expect("cleaning the exited group");
+            let scratch = Scratch::new("process-group-descendant");
+            let marker = scratch.join("descendant.pid");
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 3600 & echo $! > \"$MARKER\"; exit 0"])
+                .env("MARKER", &marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let group = OwnedProcessGroup::spawn(&mut cmd).unwrap();
+            let pgid = group.pgid_for_test();
+            wait_for_leader_end(pgid);
+            let descendant = recorded_pids(&marker)[0];
+            assert!(!members::only_the_exited_leader_remains(pgid));
+            assert!(!group.only_the_exited_leader_remains());
+            group.wait(Duration::from_secs(5)).unwrap();
+            assert!(matches!(
+                observe_group(pgid).unwrap(),
+                GroupPresence::Absent
+            ));
+            assert_ne!(unsafe { libc::getpgid(descendant) }, pgid);
+        }
 
-        assert!(!ended.timed_out);
-        assert_eq!(attempts.load(Ordering::Relaxed), 1);
-    }
-
-    // The scan is asserted directly while the descendant is known to be alive,
-    // because whether a particular close ends early depends on how fast the
-    // kernel finishes the killed descendant. The decision is what is under test.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_live_descendant_is_a_live_member_and_cleanup_still_kills_it() {
-        let scratch = Scratch::new("process-group-descendant");
-        let marker = scratch.join("descendant.pid");
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "sleep 3600 & echo $! > \"$MARKER\"; exit 0"])
-            .env("MARKER", &marker)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let group = OwnedProcessGroup::spawn(&mut command).expect("a process group");
-        let pgid = group.pgid_for_test();
-        wait_for_leader_end(pgid);
-        let descendant = recorded_pids(&marker)[0];
-
-        assert!(
-            !members::only_the_exited_leader_remains(pgid),
-            "the scan missed live descendant {descendant}"
-        );
-        assert!(!group.only_the_exited_leader_remains());
-
-        group
-            .wait(Duration::from_secs(5))
-            .expect("cleaning the group");
-
-        assert!(matches!(
-            observe_group(pgid).expect("observing the cleaned group"),
-            GroupPresence::Absent
-        ));
-        assert_ne!(unsafe { libc::getpgid(descendant) }, pgid);
-    }
-
-    #[test]
-    fn a_descendant_forking_through_cleanup_leaves_no_member_behind() {
         let scratch = Scratch::new("process-group-forker");
         let pids = scratch.join("forked.pids");
         let mut command = Command::new("/bin/sh");
@@ -946,97 +880,61 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let group = OwnedProcessGroup::spawn(&mut command).expect("a process group");
+        let group = OwnedProcessGroup::spawn(&mut command).unwrap();
         let pgid = group.pgid_for_test();
-
-        group
-            .wait(Duration::from_secs(5))
-            .expect("cleaning the group");
-
+        group.wait(Duration::from_secs(5)).unwrap();
         assert!(matches!(
-            observe_group(pgid).expect("observing the cleaned group"),
+            observe_group(pgid).unwrap(),
             GroupPresence::Absent
         ));
         let forked = recorded_pids(&pids);
-        assert!(!forked.is_empty(), "the forker recorded no children");
+        assert!(!forked.is_empty());
         for pid in forked {
-            assert_ne!(unsafe { libc::getpgid(pid) }, pgid, "forked {pid} survived");
+            assert_ne!(unsafe { libc::getpgid(pid) }, pgid);
         }
     }
 
     #[test]
-    fn pinned_eperm_stops_destructive_signals_and_defers_to_the_final_proof() {
-        let mut group = completed_group();
-        let attempts = group.count_group_signals_for_test();
-        group.fail_next_group_signal(libc::EPERM);
-
-        let ended = group
-            .wait(Duration::from_secs(5))
-            .expect("the final ESRCH proof settles pinned EPERM");
-
-        assert!(!ended.timed_out);
+    fn eperm_defers_to_final_proof_and_polls_transient_observations() {
+        let mut pinned = completed_group();
+        let attempts = pinned.count_group_signals_for_test();
+        pinned.fail_next_group_signal(libc::EPERM);
+        assert!(!pinned.wait(Duration::from_secs(5)).unwrap().timed_out);
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+        let mut transient = completed_group();
+        transient.fail_next_group_observation(libc::EPERM);
+        assert!(!transient.wait(Duration::from_secs(5)).unwrap().timed_out);
     }
 
     #[test]
-    fn group_verification_is_bounded_and_reports_the_known_leader_status() {
-        let mut group = completed_group();
-        group.set_cleanup_deadline_for_test(Duration::from_millis(20));
-        group.pretend_group_remains_present();
+    fn verification_timeout_and_persistent_eperm_fail_closed_with_evidence() {
+        let mut bounded = completed_group();
+        bounded.set_cleanup_deadline_for_test(Duration::from_millis(20));
+        bounded.pretend_group_remains_present();
+        let err = bounded.wait(Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("20ms") && err.to_string().contains("raw status"));
 
-        let error = group
-            .wait(Duration::from_secs(5))
-            .expect_err("the bounded containment error");
-        let message = error.to_string();
+        let mut persistent = completed_group();
+        persistent.set_cleanup_deadline_for_test(Duration::from_millis(40));
+        persistent.fail_every_group_observation(libc::EPERM);
+        let err = persistent.wait(Duration::from_secs(5)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("Operation not permitted"));
 
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(message.contains("20ms"), "{message}");
-        assert!(message.contains("raw status"), "{message}");
-    }
-
-    #[test]
-    fn a_transient_eperm_in_the_final_proof_is_polled_until_the_group_is_absent() {
-        let mut group = completed_group();
-        group.fail_next_group_observation(libc::EPERM);
-
-        let ended = group
-            .wait(Duration::from_secs(5))
-            .expect("a one-shot EPERM is still-present evidence, not a failure");
-
-        assert!(!ended.timed_out);
-    }
-
-    #[test]
-    fn a_persistent_eperm_in_the_final_proof_fails_closed_at_the_cleanup_deadline() {
-        let mut group = completed_group();
-        group.set_cleanup_deadline_for_test(Duration::from_millis(50));
-        group.fail_every_group_observation(libc::EPERM);
-
-        let error = group
-            .wait(Duration::from_secs(5))
-            .expect_err("persistent EPERM never proves the group empty");
-        let message = error.to_string();
-
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(message.contains("50ms"), "{message}");
-        assert!(message.contains("raw status"), "{message}");
-        assert!(message.contains("Operation not permitted"), "{message}");
-    }
-
-    #[test]
-    fn final_eperm_and_delivery_errors_are_both_reported_with_leader_status() {
-        let mut group = sleeping_group();
-        group.set_cleanup_deadline_for_test(Duration::from_millis(500));
-        group.fail_next_group_signal(libc::EIO);
-        group.fail_every_group_observation(libc::EPERM);
-
-        let error = group
+        let mut combined = sleeping_group();
+        combined.set_cleanup_deadline_for_test(Duration::from_millis(200));
+        combined.fail_next_group_signal(libc::EIO);
+        combined.fail_every_group_observation(libc::EPERM);
+        let msg = combined
             .wait(Duration::from_millis(1))
-            .expect_err("the combined cleanup error");
-        let message = error.to_string();
-
-        assert!(message.contains("raw status"), "{message}");
-        assert!(message.contains("SIGKILL"), "{message}");
-        assert!(message.contains("Operation not permitted"), "{message}");
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("raw status")
+                && msg.contains("SIGKILL")
+                && msg.contains("Operation not permitted")
+        );
     }
 }

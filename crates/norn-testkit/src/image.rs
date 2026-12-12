@@ -539,7 +539,7 @@ mod tests {
 ";
 
     #[test]
-    fn every_readable_mapping_of_the_executable_file_is_prefaulted_and_no_other() {
+    fn mappings_and_residency_match_by_executable_identity_only() {
         assert_eq!(
             executable_mappings(MAPS.as_bytes(), EXE),
             vec![
@@ -548,21 +548,14 @@ mod tests {
                 (0x0040_6000, 0x0040_8000)
             ]
         );
-    }
-
-    #[test]
-    fn a_mapping_matches_by_file_identity_whatever_its_path_bytes() {
-        let maps = b"00400000-00401000 r-xp 00000000 08:01 42   /a\\012b/mem\xff\n\
+        let non_utf8 = b"00400000-00401000 r-xp 00000000 08:01 42   /a\\012b/mem\xff\n\
 00500000-00501000 r-xp 00000000 08:01 43   /a b/other\n\
 00600000-00601000 r-xp 00000000 08:02 42   /a b/other\n";
         assert_eq!(
-            executable_mappings(maps, EXE),
+            executable_mappings(non_utf8, EXE),
             vec![(0x0040_0000, 0x0040_1000)]
         );
-    }
 
-    #[test]
-    fn residency_sums_the_executables_readable_mappings_only() {
         let smaps = "\
 00400000-00401000 r--p 00000000 08:01 42   /sandbox/bin/memory-0123
 Size:                  4 kB
@@ -598,32 +591,20 @@ Rss:                   8 kB
     }
 
     #[test]
-    fn a_wholly_resident_executable_reads_its_resident_bytes() {
+    fn residency_report_validates_wholly_resident_and_roundtrips() {
         assert_eq!(report(8192, 8192, 8192).wholly_resident(), Ok(8192));
-    }
-
-    #[test]
-    fn an_executable_short_of_wholly_resident_fails_and_names_the_readings() {
         for short in [report(8192, 4096, 8192), report(8192, 8192, 4096)] {
-            let problem = short
-                .wholly_resident()
-                .expect_err("a partial residency fails");
-            assert!(problem.contains("not wholly resident"), "{problem}");
-            assert!(problem.contains("4096 of 8192"), "{problem}");
+            let err = short.wholly_resident().unwrap_err();
+            assert!(err.contains("not wholly resident") && err.contains("4096 of 8192"));
         }
-    }
-
-    #[test]
-    fn an_empty_or_resized_executable_fails() {
         assert!(report(0, 0, 0).wholly_resident().is_err());
         let mut resized = report(8192, 8192, 8192);
-        resized.at_end.mapped = 4096;
-        resized.at_end.resident = 4096;
+        resized.at_end = Residency {
+            mapped: 4096,
+            resident: 4096,
+        };
         assert!(resized.wholly_resident().is_err());
-    }
 
-    #[test]
-    fn a_report_reads_back_as_printed() {
         let printed = report(8192, 8192, 4096);
         let stdout = format!("attached 3 documents\n{}\n", printed.line());
         assert_eq!(ResidencyReport::from_stdout(&stdout), Ok(Some(printed)));
@@ -631,37 +612,26 @@ Rss:                   8 kB
             ResidencyReport::from_stdout("attached 3 documents\n"),
             Ok(None)
         );
-        let twice = format!("{}\n{}\n", printed.line(), printed.line());
-        assert!(ResidencyReport::from_stdout(&twice).is_err());
+        assert!(
+            ResidencyReport::from_stdout(&format!("{}\n{}\n", printed.line(), printed.line()))
+                .is_err()
+        );
         assert!(ResidencyReport::from_stdout("executable residency mapped x").is_err());
     }
 
-    /// The prefault and the reading run against this test binary itself, so
-    /// a platform where they disagree fails here rather than in the lane.
     #[cfg(target_os = "linux")]
     #[test]
-    fn this_binary_is_wholly_resident_once_prefaulted() {
-        prefault().expect("prefaulting this binary");
-        let residency = residency()
-            .expect("reading residency")
-            .expect("Linux reports it");
-        assert!(residency.mapped > 0);
-        assert_eq!(residency.resident, residency.mapped);
-    }
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    fn prefaulting_self_and_child_makes_executable_wholly_resident() {
+        prefault().unwrap();
+        let own_residency = residency().unwrap().unwrap();
+        assert!(own_residency.mapped > 0 && own_residency.resident == own_residency.mapped);
 
-    /// A child's executable is wholly resident once its parent prefaults it,
-    /// and reads so again until the child ends.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // A throwaway child to prefault.
-    fn another_process_is_wholly_resident_once_prefaulted() {
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
-            .expect("starting sleep");
+            .unwrap();
         let pid = libc::pid_t::try_from(child.id()).unwrap();
-        // Until the child has exec'd it still runs this test binary, and the
-        // target must keep its image stable while it is read.
         let own = std::fs::read_link("/proc/self/exe").unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_ref() == Some(&own)
@@ -671,20 +641,17 @@ Rss:                   8 kB
         }
         let after_prefault = prefault_process(pid);
         let at_end = residency_of(pid);
-        // Stop and reap the child before any assertion, so a failed
-        // measurement cannot leak it.
         child.kill().unwrap();
         child.wait().unwrap();
-        let after_prefault = after_prefault
-            .expect("prefaulting the child")
-            .expect("Linux reports it");
-        let at_end = at_end
-            .expect("reading the child's residency")
-            .expect("Linux reports it");
-        let report = ResidencyReport {
-            after_prefault,
-            at_end,
-        };
-        assert_eq!(report.wholly_resident(), Ok(at_end.resident));
+        let after_prefault = after_prefault.unwrap().unwrap();
+        let at_end = at_end.unwrap().unwrap();
+        assert_eq!(
+            ResidencyReport {
+                after_prefault,
+                at_end
+            }
+            .wholly_resident(),
+            Ok(at_end.resident)
+        );
     }
 }

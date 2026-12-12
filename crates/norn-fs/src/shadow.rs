@@ -936,60 +936,6 @@ mod tests {
     use super::*;
     use crate::scratch::{Scratch, key};
 
-    /// **The bar on unique-per-attempt naming.** Two shadows taken in one
-    /// process never share a name, and neither name mentions a destination.
-    ///
-    /// A stem-derived name is the forbidden shape. Under it two writes to one
-    /// document compute the same shadow path, the second opens it with
-    /// truncating semantics, and a leaked shadow aliased onto the live inode
-    /// takes that truncation into the document.
-    #[test]
-    fn two_shadows_never_share_a_name() {
-        let home = ShadowHome {
-            directory: PathBuf::from("/data/vaults/notes/tmp"),
-            placement: Placement::DataRoot,
-            within_vault: None,
-        };
-        let mut seen = std::collections::BTreeSet::new();
-        for _ in 0..1_000 {
-            assert!(
-                seen.insert(home.next_shadow()),
-                "a shadow name was handed out twice"
-            );
-        }
-        for name in &seen {
-            let name = name.file_name().expect("a file name").to_string_lossy();
-            assert!(
-                is_shadow_name(OsStr::new(name.as_ref())),
-                "{name} is not recognizable as a shadow"
-            );
-        }
-    }
-
-    /// **The bar on the predicate.** Every name this crate hands out is
-    /// recognized, and every adversarial near-miss is not.
-    ///
-    /// The forbidden shape is a prefix test. Under it a sweep removes
-    /// `norn-shadow-notes.md`, which is a document somebody wrote, and a walk
-    /// hides it.
-    #[test]
-    fn the_predicate_admits_our_names_and_refuses_near_misses() {
-        for ours in ["norn-shadow-1-0", "norn-shadow-4821-93", "norn-shadow-0-0"] {
-            assert!(
-                is_shadow_name(OsStr::new(ours)),
-                "{ours} was not recognized"
-            );
-        }
-        for theirs in NEAR_MISSES {
-            assert!(
-                !is_shadow_name(OsStr::new(theirs)),
-                "{theirs:?} was taken for a shadow"
-            );
-        }
-    }
-
-    /// Names that are not shadows, several of which are one character away from
-    /// being one. Shared by the predicate's bar and the sweep's.
     const NEAR_MISSES: &[&str] = &[
         "",
         "norn-shadow",
@@ -1012,630 +958,18 @@ mod tests {
         "norn-shadow-1_0",
     ];
 
-    /// A name that is not text is not one of ours: every name this crate hands
-    /// out is ASCII.
-    #[test]
-    fn a_name_that_is_not_text_is_not_a_shadow() {
-        assert!(!is_shadow_name(OsStr::from_bytes(b"norn-shadow-1-\xff")));
-    }
-
-    /// One filesystem puts shadows outside the vault, which is where they
-    /// belong.
-    #[test]
-    fn one_filesystem_stages_shadows_outside_the_vault() {
-        let scratch = Scratch::new("shadow-one-device");
-        let vault = scratch.directory("other-vault");
-        let data_tmp = scratch.path("other-data/vaults/notes/tmp");
-
-        let home = ShadowHome::resolve(&vault, &data_tmp, &key()).expect("a shadow home");
-        assert_eq!(home.placement(), Placement::DataRoot);
-        assert_eq!(home.directory(), data_tmp);
-        assert!(
-            !home.directory().starts_with(&vault),
-            "a shadow home inside the vault on one filesystem"
-        );
-    }
-
-    /// **A home publishes into a folder outside the vault only where a
-    /// rename can reach it** (ADR 0034): a data-root home on the folder's
-    /// filesystem can; the in-vault fallback, which the write kernel reaches
-    /// only through the vault root, cannot; nor can a home on another
-    /// filesystem than the folder, since a rename cannot cross one.
-    #[test]
-    fn a_home_publishes_outside_the_vault_only_where_a_rename_reaches() {
-        let scratch = Scratch::new("shadow-outside");
-        let vault = scratch.directory("vault");
-        let data_tmp = scratch.path("data/vaults/notes/tmp");
-        let folder = scratch.directory("shared");
-
-        let data_root = ShadowHome::resolve(&vault, &data_tmp, &key()).expect("a shadow home");
-        assert_eq!(data_root.placement(), Placement::DataRoot);
-        assert!(data_root.publishes_outside(&folder).is_ok());
-        assert!(matches!(
-            data_root.publishes_outside_where(&folder, false),
-            Err(Unpublishable::OtherFilesystem { .. })
-        ));
-
-        let fallback =
-            ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).expect("a shadow home");
-        assert!(matches!(
-            fallback.publishes_outside(&folder),
-            Err(Unpublishable::FallbackHome { .. })
-        ));
-
-        let absent = scratch.path("nowhere");
-        assert!(matches!(
-            data_root.publishes_outside(&absent),
-            Err(Unpublishable::Unread(_))
-        ));
-    }
-
-    /// **The bar on the fallback.** Two filesystems put shadows under the
-    /// vault's own dot-directory, in the directory this maintainership is keyed
-    /// by, because a rename cannot cross a filesystem.
-    ///
-    /// The forbidden shape is staging in the data directory regardless: every
-    /// swap would then fail `EXDEV`, and a kernel that answered by copying
-    /// instead would publish bytes without a rename.
-    #[test]
-    fn two_filesystems_fall_back_inside_the_vault() {
-        let scratch = Scratch::new("shadow-two-devices");
-        let vault = scratch.directory("other-vault");
-        let data_tmp = scratch.path("other-data/vaults/notes/tmp");
-
-        let home =
-            ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).expect("a shadow home");
-        assert_eq!(home.placement(), Placement::VaultFallback);
-        assert_eq!(
-            home.directory(),
-            vault.join(FALLBACK).join("norn-dev/notes/0123456789abcdef"),
-            "the home is not the key's three components under the fallback root"
-        );
-        assert!(
-            home.directory().starts_with(vault.join(FALLBACK)),
-            "the keyed home sits outside the dot-directory the walk excludes, where the walk \
-             would read it"
-        );
-        assert!(
-            scratch.exists(home.directory()),
-            "the fallback directory was not created"
-        );
-    }
-
-    /// **Making the fallback home makes the fallback root ignore itself**:
-    /// `.norn/tmp/.gitignore` holds `*`, so git passes over every staged
-    /// shadow without norn editing a file of the vault's own. A home made
-    /// again over a self-ignore something deleted writes it back.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: reading and removing what a case made.
-    fn making_the_fallback_home_writes_the_self_ignore_and_making_it_again_restores_it() {
-        let scratch = Scratch::new("shadow-self-ignore");
-        let vault = scratch.directory("other-vault");
-        let data_tmp = scratch.path("other-data/vaults/notes/tmp");
-        let self_ignore = vault.join(".norn/tmp/.gitignore");
-
-        ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).expect("a shadow home");
-        assert_eq!(
-            std::fs::read(&self_ignore).expect("the self-ignore"),
-            b"*\n"
-        );
-        assert!(
-            !scratch.exists(&vault.join(".gitignore")),
-            "the vault's own .gitignore was written"
-        );
-
-        std::fs::remove_file(&self_ignore).unwrap();
-        ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).expect("a shadow home");
-        assert_eq!(
-            std::fs::read(&self_ignore).expect("the self-ignore"),
-            b"*\n"
-        );
-    }
-
-    /// **The self-ignore outlives every sweep and discard, and the walk reads
-    /// none of it**: it carries no shadow's name, so the root sweep, the tree
-    /// sweep past the age threshold, a total sweep of the home and the
-    /// home's discard all leave it, and the walk cuts the vault's `.norn` as one
-    /// dot-led skip without yielding the self-ignore as a file.
-    #[test]
-    fn the_self_ignore_survives_every_sweep_and_the_walk_does_not_yield_it() {
-        let scratch = Scratch::new("shadow-self-ignore-kept");
-        let vault = scratch.directory("other-vault");
-        let data_tmp = scratch.path("other-data/vaults/notes/tmp");
-        let self_ignore = vault.join(".norn/tmp/.gitignore");
-        let home =
-            ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).expect("a shadow home");
-        age(&self_ignore);
-
-        sweep_fallback_root(&vault).expect("a root sweep");
-        sweep_fallback_tree(&vault).expect("a tree sweep");
-        home.sweep(Duration::ZERO).expect("a total sweep");
-        discard_homes(&vault, &data_tmp, &key(), &[]).expect("a discard");
-        assert!(scratch.exists(&self_ignore), "a sweep took the self-ignore");
-
-        let facts = crate::walk::walk(&vault, &[])
-            .expect("a walk")
-            .map(|fact| match fact.expect("a walk fact") {
-                crate::walk::WalkFact::File(file) => (file.path().as_path().to_owned(), None),
-                crate::walk::WalkFact::Unreadable(fact) => {
-                    panic!("unexpected unreadable fact: {fact:?}")
-                }
-                crate::walk::WalkFact::Skipped(skip) => {
-                    (skip.path().as_path().to_owned(), Some(skip.reason()))
-                }
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            facts,
-            [(
-                PathBuf::from(".norn"),
-                Some(crate::walk::SkipReason::DotLed)
-            )]
-        );
-    }
-
-    /// **A self-ignore somebody altered is left as found**: resolving the home
-    /// again writes nothing over it, so what stands there is what the
-    /// fallback-ignored rule reads, and the warning it raises is the operator's
-    /// to act on. A link standing at the name is not followed.
-    #[cfg(unix)]
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: planting what a case reads.
-    fn an_altered_self_ignore_or_a_link_at_its_name_is_left_as_found() {
-        let scratch = Scratch::new("shadow-self-ignore-altered");
-        let vault = scratch.directory("other-vault");
-        let data_tmp = scratch.path("other-data/vaults/notes/tmp");
-        let self_ignore = vault.join(".norn/tmp/.gitignore");
-        std::fs::create_dir_all(vault.join(".norn/tmp")).unwrap();
-
-        std::fs::write(&self_ignore, b"!*\n").unwrap();
-        ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).expect("a shadow home");
-        assert_eq!(std::fs::read(&self_ignore).unwrap(), b"!*\n");
-
-        std::fs::remove_file(&self_ignore).unwrap();
-        let elsewhere = scratch.path("elsewhere");
-        std::os::unix::fs::symlink(&elsewhere, &self_ignore).unwrap();
-        ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).expect("a shadow home");
-        assert!(
-            !scratch.exists(&elsewhere),
-            "the self-ignore was written through a link"
-        );
-    }
-
-    /// **The bar on the fallback's key.** Two maintainerships over one vault
-    /// root fall back into two homes, and one key names one home every time it
-    /// is resolved.
-    ///
-    /// The forbidden shape is an unkeyed fallback: co-maintainers of two derived
-    /// stores over one root would then stage into one directory, and the sweep
-    /// bar below is what that costs.
-    #[test]
-    fn two_keys_over_one_vault_root_fall_back_into_two_homes() {
-        let scratch = Scratch::new("shadow-two-keys");
-        let vault = scratch.directory("other-vault");
-        let mine = MaintainershipKey::new("norn-dev", "notes", "1111111111111111").expect("a key");
-        let theirs = MaintainershipKey::new("norn", "notes", "1111111111111111").expect("a key");
-        // One channel and one name over two data bases: two locks, and the
-        // third coordinate is the whole of what tells their homes apart.
-        let elsewhere =
-            MaintainershipKey::new("norn-dev", "notes", "2222222222222222").expect("a key");
-
-        let home = |key: &MaintainershipKey, tmp: &str| {
-            ShadowHome::resolve_where(&vault, &scratch.path(tmp), key, false)
-                .expect("a shadow home")
-        };
-        let ours = home(&mine, "dev-data/vaults/notes/tmp");
-        let others = home(&theirs, "live-data/vaults/notes/tmp");
-        let across = home(&elsewhere, "other-machine-data/vaults/notes/tmp");
-
-        assert_ne!(
-            ours.directory(),
-            others.directory(),
-            "two maintainerships share one fallback home"
-        );
-        assert_ne!(
-            ours.directory(),
-            across.directory(),
-            "two data bases under one channel and name share one fallback home"
-        );
-        assert_eq!(
-            home(&mine, "dev-data/vaults/notes/tmp").directory(),
-            ours.directory(),
-            "one key named two homes across two resolves"
-        );
-    }
-
-    /// **The bar the key buys.** A total sweep of one home leaves a shadow
-    /// standing in another key's home over the same vault root.
-    ///
-    /// The forbidden shape is the attach-time sweep reaching another
-    /// maintainership's live write: `Duration::ZERO` is sound because the lock
-    /// holder is the only writer of *this home*, and an unkeyed fallback would
-    /// make one host's attach delete a shadow another host's write is still
-    /// holding.
-    #[test]
-    fn a_total_sweep_of_one_home_leaves_another_key_s_shadow_standing() {
-        let scratch = Scratch::new("shadow-sweep-two-keys");
-        let vault = scratch.directory("other-vault");
-        let mine = MaintainershipKey::new("norn-dev", "notes", "1111111111111111").expect("a key");
-        let theirs = MaintainershipKey::new("norn", "notes", "1111111111111111").expect("a key");
-        let ours = ShadowHome::resolve_where(&vault, &scratch.path("dev/tmp"), &mine, false)
-            .expect("a shadow home");
-        let others = ShadowHome::resolve_where(&vault, &scratch.path("live/tmp"), &theirs, false)
-            .expect("a shadow home");
-
-        let live = others.next_shadow();
-        #[allow(clippy::disallowed_methods)]
-        // Harness scaffolding: another host's write in flight.
-        std::fs::write(&live, b"another maintainer's write in flight").expect("a live shadow");
-        let residue = ours.next_shadow();
-        #[allow(clippy::disallowed_methods)] // Harness scaffolding: our own residue.
-        std::fs::write(&residue, b"our residue").expect("residue");
-
-        let swept = ours.sweep(Duration::ZERO).expect("a total sweep");
-
-        assert_eq!(
-            swept,
-            Swept {
-                removed: 1,
-                left: 0
-            }
-        );
-        assert!(!scratch.exists(&residue), "our own residue survived");
-        assert!(
-            scratch.exists(&live),
-            "an attach sweep took another maintainership's live shadow"
-        );
-    }
-
-    /// **The bar on the residue no key's own sweep reaches.** A shadow aged past
-    /// the threshold goes wherever under the fallback root it sits — including a
-    /// home whose key nothing resolves any more — while a young one and every
-    /// directory stand.
-    ///
-    /// The forbidden shape is a recursive sweep that removes directories on a
-    /// name test: a registered vault may be named `norn-shadow-7-2`, and its
-    /// home is then a directory the shadow predicate accepts. The other
-    /// forbidden shape is zero grace here, which would take the live write of
-    /// whichever maintainership owns the home being walked — which is why this
-    /// tier's threshold is not a parameter.
-    #[test]
-    fn a_recursive_sweep_takes_aged_residue_anywhere_and_removes_no_directory() {
-        let scratch = Scratch::new("shadow-sweep-tree");
-        let vault = scratch.directory("other-vault");
-        let mine = MaintainershipKey::new("norn-dev", "notes", "1111111111111111").expect("a key");
-        // A vault whose registered name is spelled exactly like a shadow, in a
-        // home no key this host holds resolves any more.
-        let orphan =
-            MaintainershipKey::new("norn", "norn-shadow-7-2", "2222222222222222").expect("a key");
-        let ours = ShadowHome::resolve_where(&vault, &scratch.path("dev/tmp"), &mine, false)
-            .expect("a shadow home");
-        let theirs = ShadowHome::resolve_where(&vault, &scratch.path("live/tmp"), &orphan, false)
-            .expect("a shadow home");
-
-        let residue = theirs.next_shadow();
-        #[allow(clippy::disallowed_methods)] // Harness scaffolding: an orphaned home's residue.
-        std::fs::write(&residue, b"residue in a home nothing resolves").expect("residue");
-        age(&residue);
-        let live = ours.next_shadow();
-        #[allow(clippy::disallowed_methods)] // Harness scaffolding: our own write in flight.
-        std::fs::write(&live, b"a write in flight").expect("a live shadow");
-
-        let swept = sweep_fallback_tree(&vault).expect("a recursive sweep");
-
-        assert_eq!(
-            swept,
-            Swept {
-                removed: 1,
-                left: 1
-            }
-        );
-        assert!(!scratch.exists(&residue), "orphaned residue survived");
-        assert!(
-            scratch.exists(&live),
-            "a recursive sweep took a shadow a live write could still be holding"
-        );
-        assert!(
-            scratch.exists(theirs.directory()),
-            "a home directory named like a shadow was removed"
-        );
-        assert!(
-            scratch.exists(ours.directory()),
-            "a home directory was removed"
-        );
-    }
-
-    /// **The bar on the level no home sits at.** A shadow directly under the
-    /// fallback root is residue of a build that staged before homes were keyed,
-    /// and it goes whatever its age; nothing below that level is touched.
-    ///
-    /// The forbidden shape is leaving it: every sweep with a key opens one home,
-    /// so a file at the root level would be enumerated by nothing forever.
-    #[test]
-    fn the_fallback_root_sweep_takes_unkeyed_residue_and_leaves_the_homes_below_it() {
-        let scratch = Scratch::new("shadow-sweep-root");
-        let vault = scratch.directory("other-vault");
-        let key = MaintainershipKey::new("norn-dev", "notes", "1111111111111111").expect("a key");
-        let home = ShadowHome::resolve_where(&vault, &scratch.path("dev/tmp"), &key, false)
-            .expect("a shadow home");
-
-        let legacy = vault.join(FALLBACK).join("norn-shadow-9-1");
-        #[allow(clippy::disallowed_methods)] // Harness scaffolding: a pre-keying build's residue.
-        std::fs::write(&legacy, b"staged before homes were keyed").expect("legacy residue");
-        let live = home.next_shadow();
-        #[allow(clippy::disallowed_methods)] // Harness scaffolding: our own write in flight.
-        std::fs::write(&live, b"a write in flight").expect("a live shadow");
-
-        let swept = sweep_fallback_root(&vault).expect("a root sweep");
-
-        assert_eq!(
-            swept,
-            Swept {
-                removed: 1,
-                left: 0
-            }
-        );
-        assert!(!scratch.exists(&legacy), "unkeyed residue survived");
-        assert!(
-            scratch.exists(&live),
-            "the zero-grace root sweep descended into a keyed home"
-        );
-        assert!(
-            scratch.exists(home.directory()),
-            "a home directory was removed"
-        );
-    }
-
-    /// Discarding a maintainership's homes takes both of them and every shadow
-    /// in them, and leaves another key's home, the directories above the
-    /// fallback home, and anything the predicate does not accept standing.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the homes and what they hold.
-    fn discarding_a_keys_homes_takes_both_and_leaves_what_is_not_its() {
-        let scratch = Scratch::new("shadow-discard-homes");
-        let vault = scratch.directory("other-vault");
-        let data_tmp = scratch.path("data/vaults/notes/tmp");
-        let ours = key();
-        let theirs =
-            MaintainershipKey::new("norn-dev", "notes", "1111111111111111").expect("a key");
-        let fallback = ShadowHome::resolve_where(&vault, &data_tmp, &ours, false)
-            .expect("the key's fallback home");
-        let data_root = ShadowHome::resolve_where(&vault, &data_tmp, &ours, true)
-            .expect("the key's data-root home");
-        let other = ShadowHome::resolve_where(&vault, &data_tmp, &theirs, false)
-            .expect("another key's fallback home");
-        for home in [&fallback, &data_root, &other] {
-            std::fs::write(home.next_shadow(), b"staged").expect("a shadow");
-        }
-        let kept = scratch.directory("kept/vault");
-        let kept_tmp = scratch.directory("kept/tmp");
-        let kept_home = ShadowHome::resolve_where(&kept, &kept_tmp, &ours, false)
-            .expect("a home holding somebody's file");
-        std::fs::write(kept_home.directory().join("notes.md"), b"somebody's").unwrap();
-
-        discard_homes(&vault, &data_tmp, &ours, &[]).expect("the homes are discarded");
-        discard_homes(&kept, &kept_tmp, &ours, &[]).expect("a home holding a file stands");
-        discard_homes(&vault, &data_tmp, &ours, &[]).expect("an absent home is discarded");
-
-        assert!(
-            !scratch.exists(fallback.directory()),
-            "the fallback home stood"
-        );
-        assert!(
-            !scratch.exists(data_root.directory()),
-            "the data-root home stood"
-        );
-        assert!(
-            scratch.exists(fallback.directory().parent().expect("a parent")),
-            "a directory shared with other keys was removed"
-        );
-        assert_eq!(
-            std::fs::read_dir(other.directory()).unwrap().count(),
-            1,
-            "another key's home was touched"
-        );
-        assert!(
-            scratch.exists(&kept_home.directory().join("notes.md")),
-            "a file the predicate does not accept was removed"
-        );
-    }
-
-    /// A shadow a read-only home keeps refuses the discard, naming the home
-    /// it stands in, and the shadow stands.
-    #[cfg(unix)]
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the home and its mode.
-    fn a_shadow_a_read_only_home_keeps_refuses_the_discard() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let scratch = Scratch::new("shadow-discard-read-only");
-        let vault = scratch.directory("vault");
-        let data_tmp = scratch.path("data/vaults/notes/tmp");
-        let ours = key();
-        let fallback = ShadowHome::resolve_where(&vault, &data_tmp, &ours, false)
-            .expect("the key's fallback home");
-        let staged = fallback.next_shadow();
-        std::fs::write(&staged, b"staged").unwrap();
-        let mode = |bits| std::fs::Permissions::from_mode(bits);
-        std::fs::set_permissions(fallback.directory(), mode(0o555)).unwrap();
-        let probe = fallback.directory().join("permission-probe");
-        if std::fs::write(&probe, b"").is_ok() {
-            // Permission bits do not bind this process, so the refusal this
-            // case is about cannot be arranged.
-            std::fs::remove_file(&probe).unwrap();
-            std::fs::set_permissions(fallback.directory(), mode(0o755)).unwrap();
-            return;
-        }
-
-        let refused = discard_homes(&vault, &data_tmp, &ours, &[]);
-        std::fs::set_permissions(fallback.directory(), mode(0o755)).unwrap();
-
-        let refused = refused.expect_err("a discard that left a shadow answered Ok");
-        assert_eq!(refused.placement, Placement::VaultFallback);
-        assert!(
-            matches!(
-                refused.refusal,
-                Refusal::Environment {
-                    operation: "removing",
-                    kind: std::io::ErrorKind::PermissionDenied,
-                    ..
-                }
-            ),
-            "{:?}",
-            refused.refusal
-        );
-        assert!(scratch.exists(&staged), "the shadow went");
-    }
-
-    /// A directory carrying a shadow's name is a shadow the discard cannot
-    /// remove, so it refuses the discard, naming the home, and stands.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the directory named like a shadow.
-    fn a_directory_named_like_a_shadow_refuses_the_discard() {
-        let scratch = Scratch::new("shadow-discard-directory");
-        let vault = scratch.directory("vault");
-        let data_tmp = scratch.path("data/vaults/notes/tmp");
-        let ours = key();
-        let data_root = ShadowHome::resolve_where(&vault, &data_tmp, &ours, true)
-            .expect("the key's data-root home");
-        let named = data_root.next_shadow();
-        std::fs::create_dir(&named).unwrap();
-
-        let refused = discard_homes(&vault, &data_tmp, &ours, &[])
-            .expect_err("a discard that left a shadow's name answered Ok");
-
-        assert_eq!(refused.placement, Placement::DataRoot);
-        assert!(
-            matches!(
-                refused.refusal,
-                Refusal::Environment {
-                    operation: "removing",
-                    ..
-                }
-            ),
-            "{:?}",
-            refused.refusal
-        );
-        assert!(scratch.exists(&named), "the directory went");
-    }
-
-    /// A link standing where a home would be is not a home: the discard
-    /// leaves it and what it reaches alone, and goes on to the other home.
-    #[cfg(unix)]
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the link and what it reaches.
-    fn a_link_at_a_homes_path_is_left_and_what_it_reaches_is_not_swept() {
-        let scratch = Scratch::new("shadow-discard-link");
-        let vault = scratch.directory("vault");
-        let data_tmp = scratch.path("data/vaults/notes/tmp");
-        let ours = key();
-        let data_root = ShadowHome::resolve_where(&vault, &data_tmp, &ours, true)
-            .expect("the key's data-root home");
-        std::fs::write(data_root.directory().join("norn-shadow-1-0"), b"staged").unwrap();
-        let fallback = vault.join(FALLBACK).join(ours.as_path());
-        std::fs::create_dir_all(fallback.parent().expect("a parent")).unwrap();
-        let elsewhere = scratch.directory("elsewhere");
-        let foreign = elsewhere.join("norn-shadow-99999-1");
-        std::fs::write(&foreign, b"another home's staged bytes").unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &fallback).unwrap();
-
-        discard_homes(&vault, &data_tmp, &ours, &[]).expect("the link is left, not refused");
-
-        assert!(
-            scratch.exists(&foreign),
-            "a shadow the link reaches was taken"
-        );
-        assert!(scratch.exists(&fallback), "the link was removed");
-        assert!(
-            !scratch.exists(data_root.directory()),
-            "the home beside the link stood"
-        );
-    }
-
     thread_local! {
-        /// What a case arranged to run inside [`discard_homes`], after both
-        /// homes are read and before either is swept.
         static BEFORE_SWEEP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             std::cell::RefCell::new(None);
     }
 
-    /// Run what a case on this thread arranged to happen between reading the
-    /// homes and sweeping them, once.
     pub(super) fn run_before_sweep() {
         if let Some(arranged) = BEFORE_SWEEP.with(|slot| slot.borrow_mut().take()) {
             arranged();
         }
     }
 
-    /// A home replaced by a link after the discard read it is not followed:
-    /// what the link reaches keeps every shadow in it, and the link stands.
-    #[cfg(unix)]
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the home, the link and what it reaches.
-    fn a_home_replaced_by_a_link_after_it_is_read_sweeps_nothing_the_link_reaches() {
-        let scratch = Scratch::new("shadow-discard-swapped");
-        let vault = scratch.directory("vault");
-        let data_tmp = scratch.path("data/vaults/notes/tmp");
-        let ours = key();
-        let fallback = ShadowHome::resolve_where(&vault, &data_tmp, &ours, false)
-            .expect("the key's fallback home");
-        let home = fallback.directory().to_path_buf();
-        std::fs::write(fallback.next_shadow(), b"staged").unwrap();
-        let elsewhere = scratch.directory("elsewhere");
-        let foreign = elsewhere.join("norn-shadow-99999-1");
-        std::fs::write(&foreign, b"another maintainer's staged bytes").unwrap();
-        let (replaced, target) = (home.clone(), elsewhere.clone());
-        BEFORE_SWEEP.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move || {
-                std::fs::remove_dir_all(&replaced).unwrap();
-                std::os::unix::fs::symlink(&target, &replaced).unwrap();
-            }));
-        });
-
-        discard_homes(&vault, &data_tmp, &ours, &[]).expect("the homes are discarded");
-
-        assert!(
-            scratch.exists(&foreign),
-            "a shadow the swapped-in link reaches was taken"
-        );
-        assert!(
-            std::fs::symlink_metadata(&home).is_ok_and(|metadata| metadata.is_symlink()),
-            "the link standing at the home was removed"
-        );
-    }
-
-    /// A home that is, by identity, a directory a caller names as a standing
-    /// root is left as it stands, empty or not.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the root standing at the home.
-    fn a_home_that_is_a_standing_root_is_left_as_it_stands() {
-        let scratch = Scratch::new("shadow-discard-root");
-        let vault = scratch.directory("vault");
-        let data_tmp = scratch.path("data/vaults/notes/tmp");
-        let ours = key();
-        let fallback = ShadowHome::resolve_where(&vault, &data_tmp, &ours, false)
-            .expect("the key's fallback home");
-        let staged = fallback.next_shadow();
-        std::fs::write(&staged, b"a document named like a shadow").unwrap();
-
-        discard_homes(&vault, &data_tmp, &ours, &[fallback.directory()])
-            .expect("the homes are discarded");
-
-        assert!(scratch.exists(&staged), "a standing root was swept");
-        std::fs::remove_file(&staged).unwrap();
-        discard_homes(&vault, &data_tmp, &ours, &[fallback.directory()])
-            .expect("the homes are discarded");
-        assert!(
-            scratch.exists(fallback.directory()),
-            "an empty standing root was removed"
-        );
-    }
-
-    /// Stamp `path` far enough into the past that every threshold here is behind
-    /// it. The age is arranged rather than waited for: ten minutes of a test's
-    /// time buys nothing the timestamp does not.
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-    // Harness scaffolding: aging the residue.
     fn age(path: &Path) {
         let aged = SystemTime::now() - SHADOW_AGE_THRESHOLD - Duration::from_secs(60);
         std::fs::File::open(path)
@@ -1644,15 +978,45 @@ mod tests {
             .expect("aging the shadow");
     }
 
-    /// **The bar on what a key admits.** Every part is one ordinary path
-    /// component, so a key can only ever name a directory the fallback root
-    /// contains.
-    ///
-    /// The forbidden shape is a key that escapes: a part spelling `..` or
-    /// carrying a separator would place a home outside the dot-directory the
-    /// walk excludes, among documents.
     #[test]
-    fn a_key_part_that_is_not_one_component_spells_no_key() {
+    fn shadow_names_are_unique_and_predicate_rejects_near_misses_and_non_utf8() {
+        let home = ShadowHome {
+            directory: PathBuf::from("/data/vaults/notes/tmp"),
+            placement: Placement::DataRoot,
+            within_vault: None,
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..1_000 {
+            assert!(seen.insert(home.next_shadow()));
+        }
+        for name in &seen {
+            let name = name.file_name().expect("file name");
+            assert!(is_shadow_name(name));
+        }
+        for ours in ["norn-shadow-1-0", "norn-shadow-4821-93", "norn-shadow-0-0"] {
+            assert!(is_shadow_name(OsStr::new(ours)));
+        }
+        for theirs in NEAR_MISSES {
+            assert!(!is_shadow_name(OsStr::new(theirs)), "{theirs:?}");
+        }
+        assert!(!is_shadow_name(OsStr::from_bytes(b"norn-shadow-1-\xff")));
+    }
+
+    #[test]
+    fn shadow_home_placement_fallback_keying_and_outside_publishing() {
+        // Fallback sits under a single dot-directory with a sub-component.
+        let mut segments = Path::new(FALLBACK).components();
+        assert!(
+            segments
+                .next()
+                .unwrap()
+                .as_os_str()
+                .to_string_lossy()
+                .starts_with('.')
+        );
+        assert!(segments.next().is_some());
+
+        // Key parts must each be one ordinary component.
         assert!(MaintainershipKey::new("norn-dev", "notes", "0123456789abcdef").is_some());
         for part in [
             "",
@@ -1666,127 +1030,347 @@ mod tests {
             "notes/deep",
             "../notes",
         ] {
-            assert!(
-                MaintainershipKey::new("norn-dev", part, "0123456789abcdef").is_none(),
-                "{part:?} was taken for a key part"
-            );
-            assert!(
-                MaintainershipKey::new(part, "notes", "0123456789abcdef").is_none(),
-                "{part:?} was taken for a key part"
-            );
-            assert!(
-                MaintainershipKey::new("norn-dev", "notes", part).is_none(),
-                "{part:?} was taken for a key part"
-            );
+            assert!(MaintainershipKey::new("norn-dev", part, "0123456789abcdef").is_none());
+            assert!(MaintainershipKey::new(part, "notes", "0123456789abcdef").is_none());
+            assert!(MaintainershipKey::new("norn-dev", "notes", part).is_none());
+        }
+
+        // One filesystem -> DataRoot; outside publishing checks placement & device.
+        let scratch = Scratch::new("shadow-placement");
+        let vault = scratch.directory("vault");
+        let data_tmp = scratch.path("data/vaults/notes/tmp");
+        let folder = scratch.directory("shared");
+
+        let data_root = ShadowHome::resolve(&vault, &data_tmp, &key()).expect("home");
+        assert_eq!(data_root.placement(), Placement::DataRoot);
+        assert_eq!(data_root.directory(), data_tmp);
+        assert!(!data_root.directory().starts_with(&vault));
+        assert!(data_root.publishes_outside(&folder).is_ok());
+        assert!(matches!(
+            data_root.publishes_outside_where(&folder, false),
+            Err(Unpublishable::OtherFilesystem { .. })
+        ));
+        assert!(matches!(
+            data_root.publishes_outside(&scratch.path("nowhere")),
+            Err(Unpublishable::Unread(_))
+        ));
+
+        // Two filesystems -> keyed VaultFallback; distinct keys get distinct homes.
+        let fallback = ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).expect("home");
+        assert_eq!(fallback.placement(), Placement::VaultFallback);
+        assert_eq!(
+            fallback.directory(),
+            vault.join(FALLBACK).join("norn-dev/notes/0123456789abcdef")
+        );
+        assert!(scratch.exists(fallback.directory()));
+        assert!(matches!(
+            fallback.publishes_outside(&folder),
+            Err(Unpublishable::FallbackHome { .. })
+        ));
+
+        let mine = MaintainershipKey::new("norn-dev", "notes", "1111111111111111").unwrap();
+        let theirs = MaintainershipKey::new("norn", "notes", "1111111111111111").unwrap();
+        let elsewhere = MaintainershipKey::new("norn-dev", "notes", "2222222222222222").unwrap();
+        let h_mine =
+            ShadowHome::resolve_where(&vault, &scratch.path("d1/tmp"), &mine, false).unwrap();
+        let h_theirs =
+            ShadowHome::resolve_where(&vault, &scratch.path("d2/tmp"), &theirs, false).unwrap();
+        let h_else =
+            ShadowHome::resolve_where(&vault, &scratch.path("d3/tmp"), &elsewhere, false).unwrap();
+        assert_ne!(h_mine.directory(), h_theirs.directory());
+        assert_ne!(h_mine.directory(), h_else.directory());
+        assert_eq!(
+            ShadowHome::resolve_where(&vault, &scratch.path("d1/tmp"), &mine, false)
+                .unwrap()
+                .directory(),
+            h_mine.directory()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn fallback_self_ignore_created_restored_survives_sweeps_and_respects_alterations() {
+        let scratch = Scratch::new("shadow-self-ignore");
+        let vault = scratch.directory("vault");
+        let data_tmp = scratch.path("data/vaults/notes/tmp");
+        let self_ignore = vault.join(".norn/tmp/.gitignore");
+
+        let home = ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).unwrap();
+        assert_eq!(std::fs::read(&self_ignore).unwrap(), b"*\n");
+        assert!(!scratch.exists(&vault.join(".gitignore")));
+
+        // Restored if deleted.
+        std::fs::remove_file(&self_ignore).unwrap();
+        ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).unwrap();
+        assert_eq!(std::fs::read(&self_ignore).unwrap(), b"*\n");
+
+        // Survives all sweeps and discard, and walk yields only DotLed `.norn`.
+        age(&self_ignore);
+        sweep_fallback_root(&vault).unwrap();
+        sweep_fallback_tree(&vault).unwrap();
+        home.sweep(Duration::ZERO).unwrap();
+        discard_homes(&vault, &data_tmp, &key(), &[]).unwrap();
+        assert!(scratch.exists(&self_ignore));
+        let facts: Vec<_> = crate::walk::walk(&vault, &[])
+            .unwrap()
+            .map(|f| match f.unwrap() {
+                crate::walk::WalkFact::Skipped(s) => (s.path().as_path().to_owned(), s.reason()),
+                other => panic!("unexpected fact: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            facts,
+            [(PathBuf::from(".norn"), crate::walk::SkipReason::DotLed)]
+        );
+
+        // Altered self-ignore and symlink at its name are left untouched.
+        std::fs::write(&self_ignore, b"!*\n").unwrap();
+        ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).unwrap();
+        assert_eq!(std::fs::read(&self_ignore).unwrap(), b"!*\n");
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&self_ignore).unwrap();
+            let elsewhere = scratch.path("elsewhere");
+            std::os::unix::fs::symlink(&elsewhere, &self_ignore).unwrap();
+            ShadowHome::resolve_where(&vault, &data_tmp, &key(), false).unwrap();
+            assert!(!scratch.exists(&elsewhere));
         }
     }
 
-    /// The fallback is one dot-directory, so a walk excluding it excludes every
-    /// shadow in it. A path with an undotted segment would need the walk to
-    /// know a second rule.
     #[test]
-    fn the_fallback_sits_under_a_single_dot_directory() {
-        let mut segments = Path::new(FALLBACK).components();
-        let first = segments.next().expect("a first segment");
-        assert!(
-            first.as_os_str().to_string_lossy().starts_with('.'),
-            "{FALLBACK} does not begin with a dot-directory"
-        );
-        assert!(
-            segments.next().is_some(),
-            "{FALLBACK} is the dot-directory itself, which holds more than shadows"
-        );
-    }
-
-    /// **The bar on what a sweep is allowed to touch.** Only names the predicate
-    /// accepts are removed, at every threshold including the total one.
-    ///
-    /// The forbidden shape is a sweep that empties the directory. The home is
-    /// Norn's, but the predicate and the naming scheme are two pieces of code, and
-    /// a sweep that trusted the directory instead of the name would remove
-    /// whatever a near-miss turned out to be the moment they drifted apart.
-    #[test]
-    fn a_sweep_removes_only_what_the_predicate_recognizes() {
-        let scratch = Scratch::new("shadow-sweep-names");
+    #[allow(clippy::disallowed_methods)]
+    fn sweeps_remove_only_predicate_matches_respect_age_and_isolate_keys() {
+        // Near-misses are untouched; exact shadow is removed; age threshold spares young shadows.
+        let scratch = Scratch::new("shadow-sweeps");
         let home = scratch.shadows();
         for theirs in NEAR_MISSES {
-            if theirs.is_empty() || theirs.contains('/') {
-                continue;
+            if !theirs.is_empty() && !theirs.contains('/') {
+                std::fs::write(home.directory().join(theirs), b"theirs").unwrap();
             }
-            #[allow(clippy::disallowed_methods)] // Harness scaffolding: somebody else's files.
-            std::fs::write(home.directory().join(theirs), b"somebody else's bytes")
-                .unwrap_or_else(|e| panic!("placing {theirs:?}: {e}"));
         }
-        // A name no near-miss above collides with, including on a
-        // case-insensitive filesystem, where `Norn-Shadow-1-0` and
-        // `norn-shadow-1-0` are one entry.
         let residue = home.directory().join("norn-shadow-77-3");
-        #[allow(clippy::disallowed_methods)] // Harness scaffolding: our own residue.
-        std::fs::write(&residue, b"residue").expect("residue");
-
-        let swept = home.sweep(Duration::ZERO).expect("a total sweep");
-
+        std::fs::write(&residue, b"residue").unwrap();
         assert_eq!(
-            swept,
-            Swept {
-                removed: 1,
-                left: 0
-            }
-        );
-        for theirs in NEAR_MISSES {
-            if theirs.is_empty() || theirs.contains('/') {
-                continue;
-            }
-            assert!(
-                scratch.exists(&home.directory().join(theirs)),
-                "the sweep removed {theirs:?}, which is not one of ours"
-            );
-        }
-        assert!(
-            !scratch.exists(&residue),
-            "our own residue survived a total sweep"
-        );
-    }
-
-    /// **The bar on the thresholded sweep.** A shadow younger than the threshold
-    /// survives, and the same shadow aged past it does not.
-    ///
-    /// The forbidden shape is an in-life sweep that removes whatever it finds: a
-    /// live shadow exists from its target's staging to its publication, and a
-    /// sweep that took it would make every concurrent plan a race against the
-    /// maintenance schedule.
-    #[test]
-    fn a_thresholded_sweep_spares_a_shadow_younger_than_its_threshold() {
-        let scratch = Scratch::new("shadow-sweep-age");
-        let home = scratch.shadows();
-        let young = home.directory().join("norn-shadow-1-0");
-        #[allow(clippy::disallowed_methods)] // Harness scaffolding: a write in flight.
-        std::fs::write(&young, b"a live write's bytes").expect("a young shadow");
-
-        let spared = home.sweep(SHADOW_AGE_THRESHOLD).expect("an in-life sweep");
-        assert_eq!(
-            spared,
+            home.sweep(SHADOW_AGE_THRESHOLD).unwrap(),
             Swept {
                 removed: 0,
                 left: 1
             }
         );
-        assert!(
-            scratch.exists(&young),
-            "an in-life sweep took a shadow a live write could still be holding"
-        );
-
-        // The same shadow, aged past the threshold, is residue and goes.
-        age(&young);
-
-        let swept = home.sweep(SHADOW_AGE_THRESHOLD).expect("an in-life sweep");
+        assert!(scratch.exists(&residue));
+        age(&residue);
         assert_eq!(
-            swept,
+            home.sweep(SHADOW_AGE_THRESHOLD).unwrap(),
             Swept {
                 removed: 1,
                 left: 0
             }
         );
-        assert!(!scratch.exists(&young), "aged residue survived a sweep");
+        assert!(!scratch.exists(&residue));
+        for theirs in NEAR_MISSES {
+            if !theirs.is_empty() && !theirs.contains('/') {
+                assert!(scratch.exists(&home.directory().join(theirs)), "{theirs:?}");
+            }
+        }
+
+        // Keyed total sweep leaves other key's live shadow; tree sweep takes aged orphan and keeps
+        // shadow-named directories; root sweep takes unkeyed legacy shadows without descending.
+        let vault = scratch.directory("multi-vault");
+        let mine = MaintainershipKey::new("norn-dev", "notes", "1111111111111111").unwrap();
+        let orphan = MaintainershipKey::new("norn", "norn-shadow-7-2", "2222222222222222").unwrap();
+        let ours =
+            ShadowHome::resolve_where(&vault, &scratch.path("dev/tmp"), &mine, false).unwrap();
+        let theirs =
+            ShadowHome::resolve_where(&vault, &scratch.path("live/tmp"), &orphan, false).unwrap();
+
+        let our_residue = ours.next_shadow();
+        std::fs::write(&our_residue, b"ours").unwrap();
+        let their_live = theirs.next_shadow();
+        std::fs::write(&their_live, b"live").unwrap();
+        assert_eq!(
+            ours.sweep(Duration::ZERO).unwrap(),
+            Swept {
+                removed: 1,
+                left: 0
+            }
+        );
+        assert!(!scratch.exists(&our_residue));
+        assert!(scratch.exists(&their_live));
+
+        age(&their_live);
+        let our_live = ours.next_shadow();
+        std::fs::write(&our_live, b"live").unwrap();
+        assert_eq!(
+            sweep_fallback_tree(&vault).unwrap(),
+            Swept {
+                removed: 1,
+                left: 1
+            }
+        );
+        assert!(!scratch.exists(&their_live));
+        assert!(scratch.exists(&our_live));
+        assert!(scratch.exists(theirs.directory()));
+
+        let legacy = vault.join(FALLBACK).join("norn-shadow-9-1");
+        std::fs::write(&legacy, b"legacy").unwrap();
+        assert_eq!(
+            sweep_fallback_root(&vault).unwrap(),
+            Swept {
+                removed: 1,
+                left: 0
+            }
+        );
+        assert!(!scratch.exists(&legacy));
+        assert!(scratch.exists(&our_live));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn discard_homes_removes_both_homes_and_preserves_other_keys_and_non_shadows() {
+        let scratch = Scratch::new("shadow-discard-homes");
+        let vault = scratch.directory("other-vault");
+        let data_tmp = scratch.path("data/vaults/notes/tmp");
+        let ours = key();
+        let theirs = MaintainershipKey::new("norn-dev", "notes", "1111111111111111").unwrap();
+        let fallback = ShadowHome::resolve_where(&vault, &data_tmp, &ours, false).unwrap();
+        let data_root = ShadowHome::resolve_where(&vault, &data_tmp, &ours, true).unwrap();
+        let other = ShadowHome::resolve_where(&vault, &data_tmp, &theirs, false).unwrap();
+        for home in [&fallback, &data_root, &other] {
+            std::fs::write(home.next_shadow(), b"staged").unwrap();
+        }
+        let kept = scratch.directory("kept/vault");
+        let kept_tmp = scratch.directory("kept/tmp");
+        let kept_home = ShadowHome::resolve_where(&kept, &kept_tmp, &ours, false).unwrap();
+        std::fs::write(kept_home.directory().join("notes.md"), b"somebody's").unwrap();
+
+        discard_homes(&vault, &data_tmp, &ours, &[]).unwrap();
+        discard_homes(&kept, &kept_tmp, &ours, &[]).unwrap();
+        discard_homes(&vault, &data_tmp, &ours, &[]).unwrap();
+
+        assert!(!scratch.exists(fallback.directory()));
+        assert!(!scratch.exists(data_root.directory()));
+        assert!(scratch.exists(fallback.directory().parent().unwrap()));
+        assert_eq!(std::fs::read_dir(other.directory()).unwrap().count(), 1);
+        assert!(scratch.exists(&kept_home.directory().join("notes.md")));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn discard_homes_refuses_read_only_home_and_shadow_named_directory() {
+        // Directory named like a shadow refuses discard.
+        let scratch = Scratch::new("shadow-discard-directory");
+        let vault = scratch.directory("vault");
+        let data_tmp = scratch.path("data/vaults/notes/tmp");
+        let ours = key();
+        let data_root = ShadowHome::resolve_where(&vault, &data_tmp, &ours, true).unwrap();
+        let named = data_root.next_shadow();
+        std::fs::create_dir(&named).unwrap();
+        let refused = discard_homes(&vault, &data_tmp, &ours, &[]).unwrap_err();
+        assert_eq!(refused.placement, Placement::DataRoot);
+        assert!(matches!(
+            refused.refusal,
+            Refusal::Environment {
+                operation: "removing",
+                ..
+            }
+        ));
+        assert!(scratch.exists(&named));
+
+        // Read-only home refuses discard when permissions bind this process.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro = Scratch::new("shadow-discard-read-only");
+            let ro_vault = ro.directory("vault");
+            let ro_tmp = ro.path("data/vaults/notes/tmp");
+            let fallback = ShadowHome::resolve_where(&ro_vault, &ro_tmp, &ours, false).unwrap();
+            let staged = fallback.next_shadow();
+            std::fs::write(&staged, b"staged").unwrap();
+            let mode = std::fs::Permissions::from_mode;
+            std::fs::set_permissions(fallback.directory(), mode(0o555)).unwrap();
+            let probe = fallback.directory().join("permission-probe");
+            if std::fs::write(&probe, b"").is_ok() {
+                std::fs::remove_file(&probe).unwrap();
+                std::fs::set_permissions(fallback.directory(), mode(0o755)).unwrap();
+                return;
+            }
+            let refused = discard_homes(&ro_vault, &ro_tmp, &ours, &[]);
+            std::fs::set_permissions(fallback.directory(), mode(0o755)).unwrap();
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.placement, Placement::VaultFallback);
+            assert!(matches!(
+                refused.refusal,
+                Refusal::Environment {
+                    operation: "removing",
+                    kind: std::io::ErrorKind::PermissionDenied,
+                    ..
+                }
+            ));
+            assert!(ro.exists(&staged));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn discard_homes_never_follows_links_at_home_or_swapped_before_sweep() {
+        // Pre-existing link at fallback home is untouched while data_root is still discarded.
+        let scratch = Scratch::new("shadow-discard-link");
+        let vault = scratch.directory("vault");
+        let data_tmp = scratch.path("data/vaults/notes/tmp");
+        let ours = key();
+        let data_root = ShadowHome::resolve_where(&vault, &data_tmp, &ours, true).unwrap();
+        std::fs::write(data_root.directory().join("norn-shadow-1-0"), b"staged").unwrap();
+        let fallback = vault.join(FALLBACK).join(ours.as_path());
+        std::fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+        let elsewhere = scratch.directory("elsewhere");
+        let foreign = elsewhere.join("norn-shadow-99999-1");
+        std::fs::write(&foreign, b"foreign").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &fallback).unwrap();
+        discard_homes(&vault, &data_tmp, &ours, &[]).unwrap();
+        assert!(scratch.exists(&foreign));
+        assert!(scratch.exists(&fallback));
+        assert!(!scratch.exists(data_root.directory()));
+
+        // Home replaced by a link after open_home does not sweep the link target.
+        let swapped = Scratch::new("shadow-discard-swapped");
+        let svault = swapped.directory("vault");
+        let stmp = swapped.path("data/vaults/notes/tmp");
+        let sfallback = ShadowHome::resolve_where(&svault, &stmp, &ours, false).unwrap();
+        let home = sfallback.directory().to_path_buf();
+        std::fs::write(sfallback.next_shadow(), b"staged").unwrap();
+        let target_dir = swapped.directory("elsewhere");
+        let sforeign = target_dir.join("norn-shadow-99999-1");
+        std::fs::write(&sforeign, b"foreign").unwrap();
+        let (replaced, target) = (home.clone(), target_dir.clone());
+        BEFORE_SWEEP.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                std::fs::remove_dir_all(&replaced).unwrap();
+                std::os::unix::fs::symlink(&target, &replaced).unwrap();
+            }));
+        });
+        discard_homes(&svault, &stmp, &ours, &[]).unwrap();
+        assert!(swapped.exists(&sforeign));
+        assert!(std::fs::symlink_metadata(&home).is_ok_and(|m| m.is_symlink()));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_home_that_is_a_standing_root_is_left_as_it_stands() {
+        let scratch = Scratch::new("shadow-discard-root");
+        let vault = scratch.directory("vault");
+        let data_tmp = scratch.path("data/vaults/notes/tmp");
+        let ours = key();
+        let fallback = ShadowHome::resolve_where(&vault, &data_tmp, &ours, false).unwrap();
+        let staged = fallback.next_shadow();
+        std::fs::write(&staged, b"a document named like a shadow").unwrap();
+
+        discard_homes(&vault, &data_tmp, &ours, &[fallback.directory()]).unwrap();
+        assert!(scratch.exists(&staged));
+        std::fs::remove_file(&staged).unwrap();
+        discard_homes(&vault, &data_tmp, &ours, &[fallback.directory()]).unwrap();
+        assert!(scratch.exists(fallback.directory()));
     }
 }

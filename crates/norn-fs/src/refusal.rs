@@ -352,10 +352,8 @@ mod tests {
 
     use super::*;
 
-    /// Drift reads as both hashes, so a caller comparing the two by eye sees
-    /// which side moved.
     #[test]
-    fn drift_names_the_expected_and_the_observed_hash() {
+    fn drift_display_names_hashes_or_absence() {
         let expected = ContentHash::of(b"what the caller read");
         let observed = ContentHash::of(b"what is there now");
         let rendered = Refusal::Drifted {
@@ -370,55 +368,40 @@ mod tests {
             })),
         }
         .to_string();
-        assert!(rendered.contains(&expected.to_hex()), "{rendered}");
-        assert!(rendered.contains(&observed.to_hex()), "{rendered}");
-    }
+        assert!(rendered.contains(&expected.to_hex()) && rendered.contains(&observed.to_hex()));
 
-    /// Absence is its own sentence. A diagnostic that named a hash nothing has
-    /// would send a reader looking for a file that is not there.
-    #[test]
-    fn drift_onto_nothing_says_nothing_is_there() {
-        let rendered = Refusal::Drifted {
+        let absent = Refusal::Drifted {
             path: PathBuf::from("/vault/note.md"),
             expected: ContentHash::of(b"gone"),
             observed: None,
         }
         .to_string();
-        assert!(rendered.starts_with("nothing is at"), "{rendered}");
+        assert!(absent.starts_with("nothing is at"), "{absent}");
     }
 
-    /// The platform's own number is reachable, because the conditions that
-    /// matter most here — a full disk, a rename across filesystems — have no
-    /// [`ErrorKind`] to match on.
     #[test]
-    fn an_environmental_refusal_carries_the_platform_number() {
-        let refusal = environment(
+    fn environmental_refusal_carries_os_error_and_kind() {
+        let nospc = environment(
             "writing",
             Path::new("/vault/.norn/tmp/shadow"),
             &std::io::Error::from_raw_os_error(libc::ENOSPC),
         );
-        assert!(refusal.is_os_error(libc::ENOSPC));
-        assert!(!refusal.is_os_error(libc::EXDEV));
+        assert!(nospc.is_os_error(libc::ENOSPC));
+        assert!(!nospc.is_os_error(libc::EXDEV));
         assert!(
             !Refusal::DestinationExists {
                 path: PathBuf::from("/vault/note.md")
             }
-            .is_os_error(libc::ENOSPC),
-            "a precondition refusal answered for the operating system"
+            .is_os_error(libc::ENOSPC)
         );
-    }
 
-    /// The kind survives, so a missing parent is distinguishable from a denied
-    /// one without reading prose.
-    #[test]
-    fn an_environmental_refusal_carries_the_kind() {
-        let refusal = environment(
+        let missing = environment(
             "opening",
             Path::new("/vault/absent/note.md"),
             &std::io::Error::from(ErrorKind::NotFound),
         );
         assert!(matches!(
-            refusal,
+            missing,
             Refusal::Environment {
                 kind: ErrorKind::NotFound,
                 ..

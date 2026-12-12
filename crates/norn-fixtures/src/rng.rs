@@ -76,56 +76,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn same_seed_same_sequence() {
+    fn rng_determinism_divergence_and_sampling_helpers() {
         let mut a = Rng::new(42);
         let mut b = Rng::new(42);
         for _ in 0..100 {
             assert_eq!(a.next_u64(), b.next_u64());
         }
-    }
+        assert_ne!(Rng::new(1).next_u64(), Rng::new(2).next_u64());
 
-    #[test]
-    fn different_seeds_diverge() {
-        let mut a = Rng::new(1);
-        let mut b = Rng::new(2);
-        assert_ne!(a.next_u64(), b.next_u64());
-    }
-
-    #[test]
-    fn weighted_respects_a_zero_weight() {
         let mut rng = Rng::new(9);
         for _ in 0..500 {
             assert_ne!(rng.weighted(&[10, 0, 10]), 1);
         }
-    }
-
-    #[test]
-    fn weighted_reaches_every_nonzero_index() {
-        let mut rng = Rng::new(3);
         let mut seen = [false; 3];
+        let mut rng = Rng::new(3);
         for _ in 0..500 {
             seen[rng.weighted(&[1, 1, 1])] = true;
         }
         assert_eq!(seen, [true, true, true]);
-    }
 
-    #[test]
-    fn take_distinct_yields_distinct_indices() {
-        let mut rng = Rng::new(11);
         let mut pool: Vec<usize> = (0..20).collect();
-        rng.take_distinct(&mut pool, 7);
+        Rng::new(11).take_distinct(&mut pool, 7);
         let mut head = pool[..7].to_vec();
         head.sort_unstable();
         head.dedup();
         assert_eq!(head.len(), 7);
-    }
 
-    #[test]
-    fn between_stays_in_range() {
         let mut rng = Rng::new(5);
         for _ in 0..200 {
-            let v = rng.between(3, 9);
-            assert!((3..=9).contains(&v));
+            assert!((3..=9).contains(&rng.between(3, 9)));
         }
     }
 }

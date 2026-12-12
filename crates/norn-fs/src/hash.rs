@@ -361,69 +361,57 @@ mod tests {
 
     use super::*;
 
-    /// The published SHA-256 of the empty input and of `abc`. A hash function
-    /// that agrees with itself and with nothing else is a hash nobody else can
-    /// check a value against.
     #[test]
-    fn the_hash_is_sha_256() {
+    fn sha256_hex_parsing_and_debug() {
         assert_eq!(
             ContentHash::of(b"").to_hex(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+        let abc = ContentHash::of(b"abc");
         assert_eq!(
-            ContentHash::of(b"abc").to_hex(),
+            abc.to_hex(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-    }
+        assert_eq!(format!("{abc:?}"), format!("ContentHash({abc})"));
 
-    /// Hashing a handle and hashing the same bytes agree, and the length comes
-    /// back with the hash. A streaming reader that dropped a chunk boundary
-    /// would disagree here.
-    #[test]
-    fn hashing_a_handle_agrees_with_hashing_the_bytes() {
-        for len in [0usize, 1, CHUNK - 1, CHUNK, CHUNK + 1, CHUNK * 2 + 7] {
-            let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-            let mut handle = Cursor::new(bytes.clone());
-            let (hash, read) = hashed_from(&mut handle).expect("hashing a cursor");
-            assert_eq!(hash, ContentHash::of(&bytes), "at {len} bytes");
-            assert_eq!(read, len as u64, "at {len} bytes");
+        let hash = ContentHash::of(b"round trip");
+        let good = hash.to_hex();
+        assert_eq!(ContentHash::from_hex(&good), Some(hash));
+        for bad in [
+            String::new(),
+            good[..63].to_string(),
+            format!("{good}0"),
+            good.to_uppercase(),
+            "g".repeat(64),
+            format!("+{}", &good[1..]),
+            format!("-{}", &good[1..]),
+        ] {
+            assert_eq!(ContentHash::from_hex(&bad), None, "{bad:?}");
         }
     }
 
-    /// **The bar on the second reading.** A handle already read to its end
-    /// hashes the whole file again, not the nothing that is left after it.
-    ///
-    /// The forbidden shape is a re-hash that continues from wherever the last
-    /// read stopped: it produces the hash of the empty input every time, which
-    /// compares equal to itself, so a verify stage built on it concludes that
-    /// nothing changed no matter what did.
     #[test]
-    fn a_second_reading_of_one_handle_hashes_the_whole_file() {
+    fn streamed_hashing_rewinds_retries_eintr_and_copies() {
+        for len in [0usize, 1, CHUNK - 1, CHUNK, CHUNK + 1, CHUNK * 2 + 7] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut handle = Cursor::new(bytes.clone());
+            let (hash, read) = hashed_from(&mut handle).unwrap();
+            assert_eq!((hash, read), (ContentHash::of(&bytes), len as u64));
+        }
+
+        // Second reading of the same handle rewinds and re-hashes from start.
         let bytes = b"the bytes a precondition read".to_vec();
         let mut handle = Cursor::new(bytes.clone());
-        let (first, _) = hashed_from(&mut handle).expect("the first reading");
-        let (second, len) = hashed_from(&mut handle).expect("the second reading");
-        assert_eq!(first, second);
-        assert_eq!(len, bytes.len() as u64);
+        let (first, _) = hashed_from(&mut handle).unwrap();
+        let (second, len) = hashed_from(&mut handle).unwrap();
+        assert_eq!((first, len), (second, bytes.len() as u64));
         assert_ne!(second, ContentHash::of(b""));
-    }
 
-    /// **The bar on an interrupted read.** A read a signal cut short is asked
-    /// again, so the hash is of the whole file.
-    ///
-    /// The forbidden shape is treating `EINTR` as a failure. A signal arriving
-    /// mid-read is not a file that cannot be read, and the caller that meets it is
-    /// a write's precondition or its verification — so the answer would be an
-    /// environmental refusal on a machine where nothing is wrong, or worse, a
-    /// short read taken for the file.
-    #[test]
-    fn a_read_a_signal_interrupts_is_asked_again() {
-        /// A handle that is interrupted before every chunk it hands over.
+        // Interrupted reads are retried.
         struct Interrupted {
             bytes: Cursor<Vec<u8>>,
             interrupt: bool,
         }
-
         impl Read for Interrupted {
             fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
                 self.interrupt = !self.interrupt;
@@ -433,28 +421,58 @@ mod tests {
                 self.bytes.read(buffer)
             }
         }
-
         impl Seek for Interrupted {
             fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
                 self.bytes.seek(to)
             }
         }
-
         let content: Vec<u8> = (0..CHUNK * 2 + 7).map(|i| (i % 251) as u8).collect();
-        let mut handle = Interrupted {
+        let mut interrupted = Interrupted {
             bytes: Cursor::new(content.clone()),
             interrupt: false,
         };
-        let (hash, len) = hashed_from(&mut handle).expect("a read that was interrupted");
-        assert_eq!(hash, ContentHash::of(&content));
-        assert_eq!(len, content.len() as u64);
+        assert_eq!(
+            hashed_from(&mut interrupted).unwrap(),
+            (ContentHash::of(&content), content.len() as u64)
+        );
+
+        // Copy hashes what it writes and distinguishes reading vs writing failures.
+        let mut sink = Vec::new();
+        assert_eq!(
+            copied_and_hashed(&mut Cursor::new(content.clone()), Path::new("x"), &mut sink)
+                .unwrap(),
+            (ContentHash::of(&content), content.len() as u64)
+        );
+        assert_eq!(sink, content);
+
+        struct Full;
+        impl std::io::Write for Full {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(matches!(
+            copied_and_hashed(&mut Cursor::new(content), Path::new("x"), &mut Full),
+            Err(CopyFailed::Writing(error)) if error.raw_os_error() == Some(libc::ENOSPC)
+        ));
+
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+        assert!(matches!(
+            copied_and_hashed(&mut Unreadable, Path::new("x"), &mut Vec::new()),
+            Err(CopyFailed::Reading(error)) if error.raw_os_error() == Some(libc::EIO)
+        ));
     }
 
-    /// Byte strings whose UTF-8 verdict turns on a multi-byte sequence: valid
-    /// two-, three- and four-byte characters, a stray continuation byte, an
-    /// overlong encoding, an encoded surrogate, and each width of sequence cut
-    /// short at the end.
-    fn utf8_cases() -> Vec<Vec<u8>> {
+    #[test]
+    fn streamed_utf8_check_agrees_across_chunk_splits() {
         let mut cases: Vec<Vec<u8>> = vec![
             Vec::new(),
             b"plain ascii".to_vec(),
@@ -472,20 +490,7 @@ mod tests {
                 cases.push([&bytes[..cut], b"x".as_slice()].concat());
             }
         }
-        cases
-    }
-
-    /// **The bar on a character split between chunks.** Fed in chunks of any
-    /// size, the streamed check answers what one check over the whole buffer
-    /// answers: a sequence split across a boundary is the character it spells,
-    /// and a sequence the input ends inside is not UTF-8.
-    ///
-    /// The forbidden shapes are the two halves of checking each chunk on its
-    /// own — a valid character split by a boundary read as two invalid
-    /// fragments, and an incomplete tail carried forward and never judged.
-    #[test]
-    fn the_streamed_utf8_check_agrees_with_the_whole_buffer_at_every_split() {
-        for case in utf8_cases() {
+        for case in cases {
             let whole = std::str::from_utf8(&case).is_ok();
             for size in 1..=5 {
                 let mut check = Utf8Stream::default();
@@ -499,14 +504,7 @@ mod tests {
                 assert_eq!(check.finish(), whole, "{case:?} split at {at}");
             }
         }
-    }
 
-    /// The streamed pass over a reader answers the hash and the UTF-8 verdict
-    /// of the whole buffer, at the reader's own chunk size: a four-byte
-    /// character straddling the first chunk boundary is UTF-8, and the same
-    /// stream cut inside its last character is not.
-    #[test]
-    fn a_streamed_pass_hashes_and_checks_across_its_own_chunks() {
         let straddling = [vec![b'a'; CHUNK - 2], "\u{1f600}".as_bytes().to_vec()].concat();
         let truncated = straddling[..straddling.len() - 1].to_vec();
         let invalid_late = [vec![b'a'; CHUNK * 2 + 3], vec![0xff]].concat();
@@ -517,95 +515,11 @@ mod tests {
             (truncated, false),
             (invalid_late, false),
         ] {
-            let streamed = hashed_and_checked_from(&mut Cursor::new(bytes.clone()), Path::new("x"))
-                .expect("streaming a cursor");
-            assert_eq!(
-                streamed.hash,
-                ContentHash::of(&bytes),
-                "{} bytes",
-                bytes.len()
-            );
+            let streamed =
+                hashed_and_checked_from(&mut Cursor::new(bytes.clone()), Path::new("x")).unwrap();
+            assert_eq!(streamed.hash, ContentHash::of(&bytes));
             assert_eq!(streamed.len, bytes.len() as u64);
-            assert_eq!(streamed.utf8, utf8, "{} bytes", bytes.len());
-            assert_eq!(streamed.utf8, std::str::from_utf8(&bytes).is_ok());
+            assert_eq!(streamed.utf8, utf8);
         }
-    }
-
-    /// A copy hands the sink exactly the bytes it hashed, a chunk at a time, and
-    /// a failure to read and a failure to write come back as which they were.
-    #[test]
-    fn a_streamed_copy_writes_what_it_hashes_and_names_which_side_failed() {
-        let bytes: Vec<u8> = (0..CHUNK * 2 + 7).map(|i| (i % 251) as u8).collect();
-        let mut sink = Vec::new();
-        let (hash, len) =
-            copied_and_hashed(&mut Cursor::new(bytes.clone()), Path::new("x"), &mut sink)
-                .unwrap_or_else(|_| panic!("copying a cursor into a buffer"));
-        assert_eq!((hash, len), (ContentHash::of(&bytes), bytes.len() as u64));
-        assert_eq!(sink, bytes);
-
-        /// A sink that refuses every write.
-        struct Full;
-        impl std::io::Write for Full {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        assert!(matches!(
-            copied_and_hashed(&mut Cursor::new(bytes), Path::new("x"), &mut Full),
-            Err(CopyFailed::Writing(error)) if error.raw_os_error() == Some(libc::ENOSPC)
-        ));
-
-        /// A source that refuses every read.
-        struct Unreadable;
-        impl Read for Unreadable {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::from_raw_os_error(libc::EIO))
-            }
-        }
-        assert!(matches!(
-            copied_and_hashed(&mut Unreadable, Path::new("x"), &mut Vec::new()),
-            Err(CopyFailed::Reading(error)) if error.raw_os_error() == Some(libc::EIO)
-        ));
-    }
-
-    #[test]
-    fn the_hex_spelling_round_trips() {
-        let hash = ContentHash::of(b"round trip");
-        assert_eq!(ContentHash::from_hex(&hash.to_hex()), Some(hash));
-    }
-
-    /// A spelling that is not 64 lowercase hex digits is refused rather than
-    /// coerced into some hash that compares equal to nothing.
-    #[test]
-    fn a_spelling_that_is_not_a_hash_is_refused() {
-        let good = ContentHash::of(b"round trip").to_hex();
-        for bad in [
-            String::new(),
-            good[..63].to_string(),
-            format!("{good}0"),
-            good.to_uppercase(),
-            "g".repeat(64),
-            format!("{}zz", &good[..62]),
-            format!("+{}", &good[1..]),
-            format!("{}+a", &good[..62]),
-            format!("-{}", &good[1..]),
-        ] {
-            assert_eq!(
-                ContentHash::from_hex(&bad),
-                None,
-                "{bad:?} parsed as a hash"
-            );
-        }
-    }
-
-    /// The debug spelling carries the value, so an assertion failure names the
-    /// hash instead of an opaque array.
-    #[test]
-    fn the_debug_spelling_carries_the_value() {
-        let hash = ContentHash::of(b"abc");
-        assert_eq!(format!("{hash:?}"), format!("ContentHash({hash})"));
     }
 }

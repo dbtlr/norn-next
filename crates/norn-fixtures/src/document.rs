@@ -84,12 +84,12 @@ mod tests {
     }
 
     #[test]
-    fn a_composed_document_opens_and_closes_its_frontmatter() {
-        let profile = Profile::by_name("small").expect("small profile");
+    fn composed_documents_frame_frontmatter_and_scope_status_to_typed_tasks() {
+        let profile = Profile::by_name("realistic").expect("realistic profile");
         let dirs = layout::directories(&profile.dirs);
-        let mut rng = Rng::new(3);
+        let mut rng = Rng::new(5);
         let plan = layout::plan(&mut rng, &profile, &dirs);
-        for placed in plan.iter().take(40) {
+        for placed in plan.iter().take(300) {
             let document = compose(&mut rng, &profile, placed, "body text\n");
             assert!(document.starts_with("---\n"));
             assert_eq!(
@@ -98,17 +98,6 @@ mod tests {
                 "frontmatter is not closed exactly once"
             );
             assert!(document.ends_with("body text\n"));
-        }
-    }
-
-    #[test]
-    fn a_status_appears_only_on_the_types_that_carry_one() {
-        let profile = Profile::by_name("realistic").expect("realistic profile");
-        let dirs = layout::directories(&profile.dirs);
-        let mut rng = Rng::new(5);
-        let plan = layout::plan(&mut rng, &profile, &dirs);
-        for placed in plan.iter().take(300) {
-            let document = compose(&mut rng, &profile, placed, "");
             let typed_task =
                 document.contains("type: task\n") || document.contains("type: phase\n");
             assert_eq!(

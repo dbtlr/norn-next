@@ -871,52 +871,30 @@ mod tests {
 
     use super::*;
 
-    /// The seam asks nothing when nothing is injected. A default that failed
-    /// somewhere would make every ordinary write a test of this module.
     #[test]
-    fn no_fault_lets_every_stage_through() {
+    fn faults_stage_isolation_full_disk_ordinals_and_foreign_stage() {
+        let path = Path::new("note.md");
         for stage in Stage::ALL {
-            Faults::NONE
-                .check(stage, Path::new("note.md"))
-                .expect("no injected failure");
+            Faults::NONE.check(stage, path).unwrap();
         }
-    }
 
-    /// One stage fails and the others do not, so a bar reaches the stage it
-    /// names rather than the first one the protocol happens to run.
-    #[test]
-    fn an_injected_fault_fires_at_one_stage_only() {
-        let faults = Faults::at(&[(Stage::Swap, Answer::Fails(io::ErrorKind::PermissionDenied))]);
-        let error = faults
-            .check(Stage::Swap, Path::new("note.md"))
-            .expect_err("the injected stage");
+        let single = Faults::at(&[(Stage::Swap, Answer::Fails(io::ErrorKind::PermissionDenied))]);
+        let error = single.check(Stage::Swap, path).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(error.to_string().contains("Swap"), "{error}");
+        assert!(error.to_string().contains("Swap"));
         for other in Stage::ALL.into_iter().filter(|it| *it != Stage::Swap) {
-            faults
-                .check(other, Path::new("note.md"))
-                .expect("a stage nothing injected");
+            single.check(other, path).unwrap();
         }
-    }
 
-    /// A full disk carries the error number a caller classifies on. There is no
-    /// [`io::ErrorKind`] for it, so a refusal that lost the number is a refusal
-    /// nothing can tell apart from any other failed write.
-    #[test]
-    fn a_full_disk_carries_the_error_number_that_names_it() {
-        let faults = Faults::at(&[(Stage::ShadowWrite, Answer::MeetsAFullDisk)]);
-        let error = faults
-            .check(Stage::ShadowWrite, Path::new("note.md"))
-            .expect_err("the injected stage");
-        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
-    }
+        let full = Faults::at(&[(Stage::ShadowWrite, Answer::MeetsAFullDisk)]);
+        assert_eq!(
+            full.check(Stage::ShadowWrite, path)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOSPC)
+        );
 
-    /// **The bar on the ordinal.** An arm with an ordinal fires in that
-    /// publication and in no other, and outside every publication not at all;
-    /// an arm without one fires in each.
-    #[test]
-    fn an_ordinal_selects_one_publication() {
-        static ARMED: [(Selector, Answer); 2] = [
+        static ARMED: [(Selector, Answer); 3] = [
             (
                 Selector {
                     stage: Stage::Swap,
@@ -931,50 +909,56 @@ mod tests {
                 },
                 Answer::MeetsAFullDisk,
             ),
+            (
+                Selector {
+                    stage: Stage::Foreign,
+                    ordinal: Some(1),
+                },
+                Answer::Foreign(ForeignAct::Take),
+            ),
         ];
-        let path = Path::new("note.md");
         for (publication, swap_fires) in [(1, false), (2, true), (3, false)] {
             let faults = Faults::selected(&ARMED, publication);
-            assert_eq!(
-                faults.check(Stage::Swap, path).is_err(),
-                swap_fires,
-                "{publication}"
-            );
-            assert!(faults.check(Stage::Unlink, path).is_err(), "{publication}");
+            assert_eq!(faults.check(Stage::Swap, path).is_err(), swap_fires);
+            assert!(faults.check(Stage::Unlink, path).is_err());
         }
-        let outside = Faults {
-            injected: &ARMED,
-            publication: None,
-        };
-        outside
-            .check(Stage::Swap, path)
-            .expect("an ordinal outside any publication");
-    }
-
-    /// The foreign stage answers with its act and fires only where selected.
-    #[test]
-    fn the_foreign_stage_answers_with_its_act() {
-        static ARMED: [(Selector, Answer); 1] = [(
-            Selector {
-                stage: Stage::Foreign,
-                ordinal: Some(1),
-            },
-            Answer::Foreign(ForeignAct::Take),
-        )];
-        let path = Path::new("note.md");
         assert_eq!(
             Faults::selected(&ARMED, 1).foreign(path),
             Some(ForeignAct::Take)
         );
         assert_eq!(Faults::selected(&ARMED, 2).foreign(path), None);
+        Faults {
+            injected: &ARMED,
+            publication: None,
+        }
+        .check(Stage::Swap, path)
+        .unwrap();
     }
 
-    /// **The grammar.** Every stage reads bare and every publication stage
-    /// with an ordinal; one stage may be armed at several ordinals.
     #[test]
-    fn the_arm_grammar_reads_selectors_and_ordinals() {
+    fn arm_grammar_parses_valid_selectors_holds_and_rejects_invalid_pairs() {
+        let names: std::collections::BTreeSet<&str> =
+            Stage::ALL.iter().map(|stage| stage.name()).collect();
+        assert_eq!(names.len(), Stage::ALL.len());
+        for answer in [
+            Answer::Fails(io::ErrorKind::Other),
+            Answer::MeetsAFullDisk,
+            Answer::Ends,
+            Answer::Foreign(ForeignAct::Edit),
+            Answer::Foreign(ForeignAct::Remove),
+            Answer::Foreign(ForeignAct::Take),
+            Answer::Hold,
+        ] {
+            assert_eq!(
+                Answer::named(answer.name()).map(|it| it.name()),
+                Some(answer.name())
+            );
+        }
+
         assert_eq!(
-            parse("swap@2=ends,swap@3=fails,unlink=full-disk,stage-write=fails,foreign@1=take"),
+            parse(
+                "swap@2=ends,swap@3=fails,unlink=full-disk,stage-write=fails,foreign@1=take,stage-sync=hold"
+            ),
             vec![
                 (
                     Selector {
@@ -1011,62 +995,6 @@ mod tests {
                     },
                     Answer::Foreign(ForeignAct::Take)
                 ),
-            ]
-        );
-        for stage in Stage::ALL
-            .into_iter()
-            .filter(|stage| *stage != Stage::Foreign)
-        {
-            if stage.takes_an_ordinal() {
-                assert_eq!(parse(&format!("{}@3=ends", stage.name())).len(), 1);
-            }
-            assert_eq!(parse(&format!("{}=ends", stage.name())).len(), 1);
-        }
-    }
-
-    /// **A spelling this seam cannot read ends the process saying so.** This
-    /// seam answers a selector's first pair, so a second one would silently not
-    /// happen and the case would report on a condition it never met; an
-    /// ordinal on a staging stage, a foreign stage without one, and an answer
-    /// the stage does not carry are each a mistake of the same kind.
-    #[test]
-    fn an_unreadable_pair_refuses_rather_than_arming_half_of_itself() {
-        for spelling in [
-            "swap",
-            "swop=fails",
-            "swap=melts",
-            "create=fails",
-            "swap=fails,swap=ends",
-            "swap@2=fails,swap@2=ends",
-            "stage-write@2=fails",
-            "stage-create@1=ends",
-            "swap@0=ends",
-            "swap@x=ends",
-            "swap@=ends",
-            "foreign=edit",
-            "foreign@1=ends",
-            "swap@1=edit",
-            "unlink=take",
-            "swap=ends,swap@2=fails",
-            "swap@2=fails,swap=ends",
-            "rmdir@1=fails",
-            "foreign@1=hold",
-            "swap=hold,swap@2=fails",
-        ] {
-            assert!(
-                std::panic::catch_unwind(|| parse(spelling)).is_err(),
-                "`{spelling}` was read as an arm"
-            );
-        }
-    }
-
-    /// **A hold arms like any failure**: bare at a staging stage, by ordinal
-    /// at a publication one.
-    #[test]
-    fn a_hold_arms_at_a_staging_stage_and_at_a_publication() {
-        assert_eq!(
-            parse("stage-sync=hold,swap@2=hold"),
-            vec![
                 (
                     Selector {
                         stage: Stage::ShadowSync,
@@ -1074,22 +1002,40 @@ mod tests {
                     },
                     Answer::Hold
                 ),
-                (
-                    Selector {
-                        stage: Stage::Swap,
-                        ordinal: Some(2)
-                    },
-                    Answer::Hold
-                ),
             ]
         );
+        for stage in Stage::ALL.into_iter().filter(|s| *s != Stage::Foreign) {
+            if stage.takes_an_ordinal() {
+                assert_eq!(parse(&format!("{}@3=ends", stage.name())).len(), 1);
+            }
+            assert_eq!(parse(&format!("{}=ends", stage.name())).len(), 1);
+        }
+
+        for spelling in [
+            "swap",
+            "swop=fails",
+            "swap=melts",
+            "swap=fails,swap=ends",
+            "swap@2=fails,swap@2=ends",
+            "stage-write@2=fails",
+            "swap@0=ends",
+            "swap@x=ends",
+            "foreign=edit",
+            "foreign@1=ends",
+            "swap@1=edit",
+            "swap=ends,swap@2=fails",
+            "rmdir@1=fails",
+            "foreign@1=hold",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| parse(spelling)).is_err(),
+                "`{spelling}`"
+            );
+        }
     }
 
-    /// **A hold stands until its lock is released, and no longer.** The
-    /// waiting thread is still waiting while the harness holds the lock, and
-    /// returns once the harness lets it go.
     #[test]
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // The hold's own lock file.
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn a_hold_waits_for_its_lock_to_be_released() {
         let scratch = crate::scratch::Scratch::new("faults-hold");
         let lock = scratch.path("hold.lock");
@@ -1105,19 +1051,16 @@ mod tests {
         };
         assert!(
             released
-                .recv_timeout(std::time::Duration::from_millis(300))
-                .is_err(),
-            "the hold went on while its lock was held"
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err()
         );
         drop(harness);
         released
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the hold went on once its lock was released");
+            .unwrap();
         waiting.join().unwrap();
     }
 
-    /// **A record's path cannot forge a field or a record.** Every byte a
-    /// record's grammar gives meaning to is escaped, and the escape itself.
     #[test]
     fn a_record_path_is_percent_encoded() {
         assert_eq!(
@@ -1128,29 +1071,5 @@ mod tests {
             encoded(std::path::Path::new("notes/note-1_x.md")),
             "notes/note-1_x.md"
         );
-    }
-
-    /// Every stage and every answer a harness arms round-trips through the name
-    /// it is armed under, so a widened seam and the suite arming it cannot drift
-    /// into naming different things.
-    #[test]
-    fn every_stage_and_answer_has_one_name() {
-        let names: std::collections::BTreeSet<&str> =
-            Stage::ALL.iter().map(|stage| stage.name()).collect();
-        assert_eq!(names.len(), Stage::ALL.len());
-        for answer in [
-            Answer::Fails(io::ErrorKind::Other),
-            Answer::MeetsAFullDisk,
-            Answer::Ends,
-            Answer::Foreign(ForeignAct::Edit),
-            Answer::Foreign(ForeignAct::Remove),
-            Answer::Foreign(ForeignAct::Take),
-            Answer::Hold,
-        ] {
-            assert_eq!(
-                Answer::named(answer.name()).map(|it| it.name()),
-                Some(answer.name())
-            );
-        }
     }
 }

@@ -390,10 +390,8 @@ mod tests {
 
     use super::*;
 
-    /// A window reports what the thread read while it stood, and nothing it
-    /// read beforehand.
     #[test]
-    fn a_window_reports_the_reads_made_under_it() {
+    fn read_window_isolates_tallies_from_prior_and_between_window_reads() {
         count_stat();
         let window = ReadWindow::open();
         count_document_read(Path::new("note.md"));
@@ -415,14 +413,7 @@ mod tests {
                 shadow_reads: 1,
             }
         );
-    }
 
-    /// Reads made between two windows are neither window's.
-    #[test]
-    fn a_second_window_reports_only_its_own() {
-        let first = ReadWindow::open();
-        count_stat();
-        assert_eq!(first.finish().stats, 1);
         count_stat();
         count_stat();
         let second = ReadWindow::open();
@@ -436,13 +427,18 @@ mod tests {
         );
     }
 
-    /// An armed window names the file each counted read read, by the act that
-    /// read it, once per read: a file read twice is named twice.
     #[cfg(feature = "induced-failure")]
     #[test]
-    fn an_armed_window_names_each_file_its_reads_read() {
+    fn armed_file_recording_tracks_only_reads_under_a_standing_window() {
         let _serial = recording_cases();
+        let unarmed = ReadWindow::open();
+        count_document_read(Path::new("unarmed.md"));
+        let (tally, files) = unarmed.finish_with_files();
+        assert_eq!(tally.document_opens, 1);
+        assert!(files.is_empty());
+
         let _recording = record_files();
+        count_document_read(Path::new("no-window.md"));
         let window = ReadWindow::open();
         count_document_read(Path::new("note.md"));
         count_target_read(Path::new("note.md"));
@@ -465,32 +461,6 @@ mod tests {
                 read(ReadAct::Target, "note.md"),
                 read(ReadAct::Shadow, "shadow"),
             ]
-        );
-    }
-
-    /// No file is named where no recording is armed, nor on a thread with no
-    /// window, nor before the window that reports opened.
-    #[cfg(feature = "induced-failure")]
-    #[test]
-    fn a_window_names_files_only_while_armed_and_standing() {
-        let _serial = recording_cases();
-        let unarmed = ReadWindow::open();
-        count_document_read(Path::new("unarmed.md"));
-        let (tally, files) = unarmed.finish_with_files();
-        assert_eq!(tally.document_opens, 1);
-        assert!(files.is_empty(), "an unarmed window named {files:?}");
-
-        let _recording = record_files();
-        count_document_read(Path::new("no-window.md"));
-        let window = ReadWindow::open();
-        count_document_read(Path::new("windowed.md"));
-        let (_, files) = window.finish_with_files();
-        assert_eq!(
-            files,
-            vec![FileRead {
-                act: ReadAct::Document,
-                path: "windowed.md".into(),
-            }]
         );
     }
 

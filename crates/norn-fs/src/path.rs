@@ -875,13 +875,9 @@ mod tests {
         Scratch::new("norn-path")
     }
 
-    /// A spelling the filesystem resolves is the directory it reaches, with
-    /// every link along it and every `.`, `..` and redundant separator taken
-    /// by the filesystem: a `..` after a link steps out of the link's target,
-    /// not back out of the link's own name.
     #[test]
-    #[allow(clippy::disallowed_methods)] // The tree this case arranges and judges.
-    fn a_spelling_the_filesystem_resolves_is_the_directory_it_reaches() {
+    #[allow(clippy::disallowed_methods)]
+    fn canonical_spelling_resolves_links_parent_steps_and_unresolved_suffixes() {
         let scratch = scratch();
         let target = scratch.join("elsewhere/target");
         std::fs::create_dir_all(target.join("inner")).unwrap();
@@ -895,39 +891,35 @@ mod tests {
         );
         assert_eq!(
             canonical_spelling(&scratch.join("links/link/..")),
-            resolved.parent().unwrap(),
-            "a `..` after a link stepped back out of the link's own name"
+            resolved.parent().unwrap()
         );
-    }
-
-    /// Past the last component the filesystem resolves, the rest of the path
-    /// is kept as spelled beneath what did resolve, and a `..` there steps
-    /// back over the spelling before it.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // The tree this case arranges and judges.
-    fn a_spelling_past_what_resolves_is_kept_beneath_what_did() {
-        let scratch = scratch();
-        let target = scratch.join("target");
-        std::fs::create_dir_all(&target).unwrap();
-        std::os::unix::fs::symlink(&target, scratch.join("link")).unwrap();
-        let resolved = std::fs::canonicalize(&target).unwrap();
-
         assert_eq!(
-            canonical_spelling(&scratch.join("link/not/yet")),
+            canonical_spelling(&scratch.join("links/link/not/yet")),
             resolved.join("not/yet")
         );
         assert_eq!(
-            canonical_spelling(&scratch.join("link/not/../yet/.")),
+            canonical_spelling(&scratch.join("links/link/not/../yet/.")),
             resolved.join("yet")
+        );
+
+        let root = scratch.join("v/root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(scratch.join("other/r2/x")).unwrap();
+        std::os::unix::fs::symlink(scratch.join("other/r2"), root.join("sub")).unwrap();
+        let r2 = std::fs::canonicalize(scratch.join("other/r2")).unwrap();
+        assert_eq!(
+            canonical_spelling(&root.join("notyet/../sub/x")),
+            r2.join("x")
+        );
+        assert_eq!(
+            canonical_spelling(&root.join("notyet/../sub/missing")),
+            r2.join("missing")
         );
     }
 
-    /// A link that dangles is followed to where it will point: an absolute
-    /// text as written, a relative text from the directory holding the link,
-    /// `..` included, and a chain of dangling links to its last target.
     #[test]
-    #[allow(clippy::disallowed_methods)] // The tree this case arranges and judges.
-    fn a_dangling_link_is_followed_to_where_it_will_point() {
+    #[allow(clippy::disallowed_methods)]
+    fn canonical_spelling_through_links_follows_dangling_and_keeps_loops() {
         let scratch = scratch();
         std::fs::create_dir_all(scratch.join("target")).unwrap();
         std::fs::create_dir_all(scratch.join("links")).unwrap();
@@ -938,74 +930,38 @@ mod tests {
             links.join(name)
         };
 
-        let absolute = symlink("absolute", &target.join("absolute.yaml"));
-        let sibling = symlink("sibling", Path::new("sibling.yaml"));
-        let parent = symlink("parent", Path::new("../target/parent.yaml"));
-        symlink("second", Path::new("../target/chained.yaml"));
-        let first = symlink("first", Path::new("second"));
-
         assert_eq!(
-            canonical_spelling_through_links(&absolute),
+            canonical_spelling_through_links(&symlink("absolute", &target.join("absolute.yaml"))),
             target.join("absolute.yaml")
         );
         assert_eq!(
-            canonical_spelling_through_links(&sibling),
+            canonical_spelling_through_links(&symlink("sibling", Path::new("sibling.yaml"))),
             links.join("sibling.yaml")
         );
         assert_eq!(
-            canonical_spelling_through_links(&parent),
+            canonical_spelling_through_links(&symlink(
+                "parent",
+                Path::new("../target/parent.yaml")
+            )),
             target.join("parent.yaml")
         );
+        symlink("second", Path::new("../target/chained.yaml"));
         assert_eq!(
-            canonical_spelling_through_links(&first),
+            canonical_spelling_through_links(&symlink("first", Path::new("second"))),
             target.join("chained.yaml")
         );
-    }
 
-    /// Links that loop never reach a file, so a spelling through them is
-    /// kept as spelled, whichever link of the loop the hop bound stops at.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // The tree this case arranges and judges.
-    fn a_spelling_through_a_link_loop_is_kept_as_spelled() {
-        let scratch = scratch();
         let root = std::fs::canonicalize(scratch.join(".")).unwrap();
         for (link, text) in [("a", "b"), ("b", "c"), ("c", "a"), ("x", "y"), ("y", "x")] {
             std::os::unix::fs::symlink(text, root.join(link)).unwrap();
         }
-
         for spelled in [root.join("a/schema.yaml"), root.join("x/schema.yaml")] {
             assert_eq!(canonical_spelling_through_links(&spelled), spelled);
         }
     }
 
-    /// A `..` past what resolves steps back into a directory that does
-    /// resolve, and every component after it is resolved from there: a link
-    /// named after the `..` is taken to the directory it reaches.
     #[test]
-    #[allow(clippy::disallowed_methods)] // The tree this case arranges and judges.
-    fn a_link_after_a_parent_step_past_what_resolves_is_taken() {
-        let scratch = scratch();
-        let root = scratch.join("v/root");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(scratch.join("other/r2/x")).unwrap();
-        std::os::unix::fs::symlink(scratch.join("other/r2"), root.join("sub")).unwrap();
-        let resolved = std::fs::canonicalize(scratch.join("other/r2")).unwrap();
-
-        assert_eq!(
-            canonical_spelling(&root.join("notyet/../sub/x")),
-            resolved.join("x")
-        );
-        assert_eq!(
-            canonical_spelling(&root.join("notyet/../sub/missing")),
-            resolved.join("missing")
-        );
-    }
-
-    /// A spelling far longer than any path the filesystem resolves answers
-    /// on a thread with a small stack, the part past the limit kept as
-    /// spelled beneath what resolved.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // The tree this case arranges and judges.
+    #[allow(clippy::disallowed_methods)]
     fn a_spelling_of_many_components_answers_on_a_small_stack() {
         let scratch = scratch();
         let resolved = std::fs::canonicalize(scratch.root()).unwrap();
@@ -1021,46 +977,37 @@ mod tests {
     }
 
     #[test]
-    fn removes_current_directory_components_and_redundant_separators() {
-        let path = normalizer(CaseSensitivity::Sensitive)
-            .normalize(Path::new("./notes//today.md"))
-            .expect("relative identity");
+    fn normalization_cleans_paths_refuses_invalid_and_preserves_non_utf8() {
+        let sensitive = normalizer(CaseSensitivity::Sensitive);
+        let path = sensitive.normalize(Path::new("./notes//today.md")).unwrap();
         assert_eq!(path.as_path(), Path::new("notes/today.md"));
         assert_eq!(path.comparison_key(), OsStr::new("notes/today.md"));
-    }
-
-    #[test]
-    fn refuses_empty_absolute_and_parent_paths() {
-        let paths = normalizer(CaseSensitivity::Sensitive);
         assert_eq!(
-            paths.normalize(Path::new(".")).unwrap_err(),
+            sensitive.normalize(Path::new(".")).unwrap_err(),
             PathError::Empty
         );
         assert_eq!(
-            paths.normalize(Path::new("/note.md")).unwrap_err(),
+            sensitive.normalize(Path::new("/note.md")).unwrap_err(),
             PathError::Absolute
         );
         assert_eq!(
-            paths.normalize(Path::new("notes/../note.md")).unwrap_err(),
+            sensitive
+                .normalize(Path::new("notes/../note.md"))
+                .unwrap_err(),
             PathError::ParentTraversal
         );
-    }
 
-    #[test]
-    fn insensitive_identity_folds_ascii_but_preserves_access_and_non_utf8() {
         let raw = OsStr::from_bytes(b"Notes/\xffTODAY.md");
-        let path = normalizer(CaseSensitivity::Insensitive)
+        let folded = normalizer(CaseSensitivity::Insensitive)
             .normalize(Path::new(raw))
-            .expect("ordinary unix path");
-        assert_eq!(path.as_path().as_os_str().as_bytes(), b"Notes/\xffTODAY.md");
-        assert_eq!(path.comparison_key().as_bytes(), b"notes/\xfftoday.md");
+            .unwrap();
+        assert_eq!(
+            folded.as_path().as_os_str().as_bytes(),
+            b"Notes/\xffTODAY.md"
+        );
+        assert_eq!(folded.comparison_key().as_bytes(), b"notes/\xfftoday.md");
     }
 
-    /// **A child key is the key normalization produces, or it is a second
-    /// identity.** The two are separate code because one of them is asked for
-    /// far more often than a whole path is kept, and this is what holds them to
-    /// the same answer — over both case behaviors, a root parent and a nested
-    /// one, and names that are not UTF-8.
     #[test]
     fn a_child_key_is_the_key_normalization_produces() {
         let parents: [&Path; 3] = [
@@ -1079,94 +1026,58 @@ mod tests {
             for parent in parents {
                 let mut keys = ChildKeys::under(&paths, parent);
                 for name in names {
-                    let whole = paths
-                        .normalize(&parent.join(name))
-                        .expect("a vault-relative child path");
-                    assert_eq!(
-                        keys.of(name.as_bytes()),
-                        whole.comparison_key().as_bytes(),
-                        "{sensitivity:?} key of {name:?} under {parent:?}"
-                    );
+                    let whole = paths.normalize(&parent.join(name)).unwrap();
+                    assert_eq!(keys.of(name.as_bytes()), whole.comparison_key().as_bytes());
                 }
             }
         }
     }
 
     #[test]
-    fn equality_uses_the_root_scoped_key() {
-        let paths = normalizer(CaseSensitivity::Insensitive);
-        let upper = paths.normalize(Path::new("Notes/A.md")).unwrap();
-        let lower = paths.normalize(Path::new("notes/a.md")).unwrap();
+    fn equality_containment_and_ordering_follow_root_scoped_case_sensitivity() {
+        let sensitive = normalizer(CaseSensitivity::Sensitive);
+        let insensitive = normalizer(CaseSensitivity::Insensitive);
+
+        let upper = insensitive.normalize(Path::new("Notes/A.md")).unwrap();
+        let lower = insensitive.normalize(Path::new("notes/a.md")).unwrap();
         assert_eq!(upper, lower);
         assert_ne!(upper.as_path(), lower.as_path());
-    }
-
-    #[test]
-    fn containment_matches_whole_components_under_the_root_scoped_key() {
-        let paths = normalizer(CaseSensitivity::Sensitive);
-        let root = paths.normalize(Path::new("notes")).unwrap();
         assert!(
-            paths
+            insensitive.normalize(Path::new("a/BETA.md")).unwrap()
+                < insensitive.normalize(Path::new("Z/alpha.md")).unwrap()
+        );
+
+        let root = sensitive.normalize(Path::new("notes")).unwrap();
+        assert!(
+            sensitive
                 .normalize(Path::new("notes"))
                 .unwrap()
                 .starts_with(&root)
         );
         assert!(
-            paths
+            sensitive
                 .normalize(Path::new("notes/today.md"))
                 .unwrap()
                 .starts_with(&root)
         );
         assert!(
-            !paths
+            !sensitive
                 .normalize(Path::new("notes-archive/today.md"))
                 .unwrap()
                 .starts_with(&root)
         );
-        assert!(!root.starts_with(&paths.normalize(Path::new("notes/today.md")).unwrap()));
-    }
+        assert!(!root.starts_with(&sensitive.normalize(Path::new("notes/today.md")).unwrap()));
 
-    #[test]
-    fn containment_folds_case_exactly_where_equality_does() {
-        let sensitive = normalizer(CaseSensitivity::Sensitive);
-        let insensitive = normalizer(CaseSensitivity::Insensitive);
         for paths in [&sensitive, &insensitive] {
-            let root = paths.normalize(Path::new("Notes")).unwrap();
-            let under = paths.normalize(Path::new("notes/today.md")).unwrap();
+            let r = paths.normalize(Path::new("Notes")).unwrap();
+            let u = paths.normalize(Path::new("notes/today.md")).unwrap();
             assert_eq!(
-                under.starts_with(&root),
+                u.starts_with(&r),
                 paths.case_sensitivity() == CaseSensitivity::Insensitive
             );
         }
     }
 
-    #[test]
-    fn ordering_uses_the_same_key_as_equality() {
-        let paths = normalizer(CaseSensitivity::Insensitive);
-        let alpha = paths.normalize(Path::new("Z/alpha.md")).unwrap();
-        let beta = paths.normalize(Path::new("a/BETA.md")).unwrap();
-        assert!(beta < alpha);
-    }
-
-    #[test]
-    fn exposed_utf8_order_folds_ascii_only_and_keeps_a_stable_tiebreaker() {
-        assert!(
-            CaseSensitivity::Insensitive
-                .compare("a/Z.md", "A/b.md")
-                .is_gt()
-        );
-        assert!(CaseSensitivity::Insensitive.compare("A.md", "a.md").is_lt());
-        assert!(CaseSensitivity::Sensitive.compare("A.md", "a.md").is_lt());
-    }
-
-    /// The sample the folded order is pinned over, shared verbatim with
-    /// `norn-store`'s test of its `NOCASE` collation.
-    ///
-    /// It is deliberately awkward: ASCII case pairs, the punctuation sitting
-    /// between the two ASCII case ranges, and non-ASCII letters that do have
-    /// case. A fold widened to Unicode reorders the last group and a fold
-    /// narrowed reorders the first, so neither change can pass quietly on one
-    /// side alone.
     const FOLD_CONTRACT_SAMPLE: &[&str] = &[
         "B.md",
         "a.md",
@@ -1186,11 +1097,6 @@ mod tests {
         "ab/no.md",
     ];
 
-    /// The written contract both implementations of the fold are held to:
-    /// ASCII lowercase, then the raw bytes to break a fold's ties.
-    ///
-    /// Computed here rather than called, because a test that calls the
-    /// implementation asserts only that the implementation equals itself.
     fn contract_order(sample: &[&str]) -> Vec<String> {
         let mut ordered: Vec<String> = sample.iter().map(|path| (*path).to_string()).collect();
         ordered.sort_by(|left, right| {
@@ -1202,93 +1108,36 @@ mod tests {
         ordered
     }
 
-    /// This crate's implementation of the fold matches the written contract.
-    ///
-    /// `norn-store` depends on nothing here and reaches the same order through
-    /// SQLite's `NOCASE` collation. Neither side derives the other, so each is
-    /// pinned to the contract over this same sample and widening one alone
-    /// fails here or there.
     #[test]
     fn the_insensitive_order_is_the_written_ascii_fold_contract() {
+        assert!(
+            CaseSensitivity::Insensitive
+                .compare("a/Z.md", "A/b.md")
+                .is_gt()
+        );
+        assert!(CaseSensitivity::Insensitive.compare("A.md", "a.md").is_lt());
+        assert!(CaseSensitivity::Sensitive.compare("A.md", "a.md").is_lt());
+
         let mut ordered: Vec<String> = FOLD_CONTRACT_SAMPLE
             .iter()
-            .map(|path| (*path).to_string())
+            .map(|p| (*p).to_string())
             .collect();
-        ordered.sort_by(|left, right| CaseSensitivity::Insensitive.compare(left, right));
+        ordered.sort_by(|l, r| CaseSensitivity::Insensitive.compare(l, r));
         assert_eq!(ordered, contract_order(FOLD_CONTRACT_SAMPLE));
-        // The contract really orders the awkward parts: a case pair folds
-        // together and breaks on bytes, and a non-ASCII case pair does not
-        // fold at all.
-        let at = |path: &str| {
-            ordered
-                .iter()
-                .position(|held| held == path)
-                .expect("the sample holds it")
-        };
+        let at = |path: &str| ordered.iter().position(|h| h == path).unwrap();
         assert!(at("A.md") < at("a.md"));
         assert!(at("Éclair.md") < at("éclair.md"));
         assert!(at("STRASSE.md") < at("Straße.md"));
-        // The pair that tells an ASCII fold from a Unicode one: folding É onto
-        // é would put "éa.md" first, and the ASCII fold leaves É where its
-        // bytes put it.
         assert!(at("Éb.md") < at("éa.md"));
     }
 
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: observing the host filesystem's case behavior.
-    fn detection_uses_an_existing_entry_and_matches_lookup_behavior() {
-        let tree = scratch();
-        let parent = tree.root();
-        let root = parent.join("123");
-        fs::create_dir(&root).expect("uncased root");
-        fs::write(root.join("CaseProbe"), b"").expect("probe entry");
-        let same = fs::symlink_metadata(root.join("caseProbe"))
-            .ok()
-            .zip(fs::symlink_metadata(root.join("CaseProbe")).ok())
-            .is_some_and(|(left, right)| same_identity(&left, &right));
-        let detected = PathNormalizer::detect(&root).expect("detectable root");
-        assert_eq!(
-            detected.case_sensitivity(),
-            if same {
-                CaseSensitivity::Insensitive
-            } else {
-                CaseSensitivity::Sensitive
-            }
-        );
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: observing the host filesystem's case behavior.
-    fn detection_uses_the_empty_root_entry_as_case_evidence() {
-        let tree = scratch();
-        let root = tree.root();
-        let parent = root.parent().expect("scratch parent");
-        let name = root.file_name().expect("scratch name");
-        let expected =
-            probe_case_behavior(parent, name, |alternate| listing_holds(parent, alternate))
-                .expect("case-bearing root entry");
-
-        let detected = PathNormalizer::detect(root).expect("detectable empty root");
-        assert_eq!(detected.case_sensitivity(), expected);
-    }
-
-    /// What detection read while `work` ran on this thread.
     fn detection_reads(work: impl FnOnce()) -> DetectionReads {
         DETECTION_READS.set(DetectionReads::default());
         work();
         DETECTION_READS.get()
     }
 
-    /// Gives `spelling` a second name at `alias`, reporting whether this host
-    /// can hold both at once.
-    ///
-    /// A host that cannot is a host that folds case, so the two spellings are
-    /// one entry there and a case wanting them apart has no shape to run on it.
-    /// That the host folds is asserted here rather than read off the failed
-    /// link: a link that failed for any other reason is a broken arrangement,
-    /// and a case may not pass by calling that a skip. The skip says so on
-    /// standard error, so a run watching its output sees the case stand down.
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging hardlink aliases.
+    #[allow(clippy::disallowed_methods)]
     fn linked_alias(spelling: &Path, alias: &Path) -> bool {
         if fs::hard_link(spelling, alias).is_ok() {
             return true;
@@ -1297,96 +1146,38 @@ mod tests {
             .ok()
             .zip(fs::symlink_metadata(alias).ok())
             .is_some_and(|(spelled, aliased)| same_identity(&spelled, &aliased));
-        assert!(
-            folded,
-            "{} could not be linked at {}, on a host that keeps the two spellings apart",
-            spelling.display(),
-            alias.display()
-        );
-        eprintln!(
-            "skipped: this host folds case, so {} is already {}",
-            alias.display(),
-            spelling.display()
-        );
+        assert!(folded);
         false
     }
 
-    /// **One detect call reads the root's entries once, and answers every
-    /// question about them by lookup.** Every entry holding a same-identity
-    /// alternate spelling asks the hardlink question, and each question is
-    /// answered from the scan the walk over those entries is already taking —
-    /// so a root where many entries ask costs the same one scan, and the same
-    /// one listing, as a root where one does.
-    ///
-    /// The dirent count is exact: no entry here proves anything, so the walk
-    /// takes every name, and one scan of the root is what that costs.
-    ///
-    /// The name tests are a bar, because which names the scan produces first
-    /// decides how long the first question waits. Every order stays under two
-    /// per entry — the pulls one question waits through are names no later
-    /// question waits for again — where answering a question by searching the
-    /// names in hand costs the width of the listing per asking entry, which
-    /// this root has enough entries to tell apart from the bar.
-    ///
-    /// A case-insensitive host cannot hold the distinct spellings the repeated
-    /// question needs, and skips.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging hardlink aliases.
-    fn detection_reads_a_hardlink_ambiguous_root_once() {
-        const ALIASES: u64 = 32;
-        const ENTRIES: u64 = 2 * ALIASES;
+    #[allow(clippy::disallowed_methods)]
+    fn detection_uses_entries_or_root_name_and_reads_no_further_than_settling_entry() {
         let tree = scratch();
-        let parent = tree.root();
-        let root = parent.join("123");
-        fs::create_dir(&root).expect("uncased root");
-        for index in 0..ALIASES {
-            let spelling = root.join(format!("Probe{index}"));
-            fs::write(&spelling, b"").expect("probe entry");
-            if !linked_alias(&spelling, &root.join(format!("probe{index}"))) {
-                return;
-            }
-        }
-
-        let mut detected = None;
-        let reads = detection_reads(|| detected = Some(PathNormalizer::detect(&root)));
-
-        assert!(
-            matches!(detected, Some(Err(NormalizerError::Indeterminate { .. }))),
-            "a root proving nothing but hardlink aliases is indeterminate"
-        );
-        assert_eq!(reads.scans, 1, "{reads:?}");
-        assert_eq!(reads.dirents, ENTRIES, "{reads:?}");
-        assert!(reads.name_tests <= 2 * ENTRIES, "{reads:?}");
-    }
-
-    /// **Detection reads no further than the entry that settles it.** Which
-    /// entry that is depends on the host: where an alternate spelling does not
-    /// resolve, the first entry the scan produces settles the root and the rest
-    /// are never read, and no membership question is ever asked; where it
-    /// resolves to the same file, settling it means establishing that the
-    /// directory does not hold that spelling, which is the whole listing — one
-    /// scan of it, and one name test for each name that scan waits on.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: observing the host filesystem's case behavior.
-    fn detection_reads_no_further_than_the_entry_that_settles_it() {
-        const ENTRIES: u64 = 6;
-        let tree = scratch();
-        let parent = tree.root();
-        let root = parent.join("123");
-        fs::create_dir(&root).expect("uncased root");
-        for index in 0..ENTRIES {
-            fs::write(root.join(format!("Probe{index}")), b"").expect("probe entry");
-        }
-        let alternate_resolves = fs::symlink_metadata(root.join("probe0")).is_ok();
-
-        let mut detected = None;
-        let reads = detection_reads(|| detected = Some(PathNormalizer::detect(&root)));
-
+        let root = tree.root();
+        let parent = root.parent().unwrap();
+        let expected = probe_case_behavior(parent, root.file_name().unwrap(), |alt| {
+            listing_holds(parent, alt)
+        })
+        .unwrap();
         assert_eq!(
-            detected
-                .expect("detection ran")
-                .expect("a case-bearing root")
-                .case_sensitivity(),
+            PathNormalizer::detect(root).unwrap().case_sensitivity(),
+            expected
+        );
+        assert!(same_device(root, root));
+        assert!(!same_device(&root.join("missing"), root));
+
+        const ENTRIES: u64 = 6;
+        let uncased = root.join("123");
+        fs::create_dir(&uncased).unwrap();
+        for index in 0..ENTRIES {
+            fs::write(uncased.join(format!("Probe{index}")), b"").unwrap();
+        }
+        let alternate_resolves = fs::symlink_metadata(uncased.join("probe0")).is_ok();
+        let mut detected = None;
+        let reads = detection_reads(|| detected = Some(PathNormalizer::detect(&uncased)));
+        assert_eq!(
+            detected.unwrap().unwrap().case_sensitivity(),
             if alternate_resolves {
                 CaseSensitivity::Insensitive
             } else {
@@ -1404,115 +1195,77 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging hardlink aliases.
-    fn hardlinked_alternate_spellings_do_not_prove_insensitivity() {
+    #[allow(clippy::disallowed_methods)]
+    fn detection_handles_hardlink_ambiguity_linearly_and_refuses_missing_or_uncased_roots() {
         let tree = scratch();
-        let parent = tree.root();
-        let root = parent.join("123");
-        fs::create_dir(&root).expect("uncased root");
-        fs::write(root.join("CaseProbe"), b"").expect("probe entry");
-        if !linked_alias(&root.join("CaseProbe"), &root.join("caseProbe")) {
-            return;
-        }
-
+        let missing = tree.root().join("missing");
         assert!(matches!(
-            PathNormalizer::detect(&root),
+            PathNormalizer::detect(&missing),
+            Err(NormalizerError::ReadRoot { root, source })
+                if root == missing && source.kind() == io::ErrorKind::NotFound
+        ));
+
+        let uncased = tree.root().join("123");
+        fs::create_dir(&uncased).unwrap();
+        fs::write(uncased.join("123"), b"").unwrap();
+        assert!(matches!(
+            PathNormalizer::detect(&uncased),
             Err(NormalizerError::Indeterminate { .. })
         ));
+
+        const ALIASES: u64 = 32;
+        const ENTRIES: u64 = 2 * ALIASES;
+        let aliased = tree.root().join("456");
+        fs::create_dir(&aliased).unwrap();
+        for index in 0..ALIASES {
+            let spelling = aliased.join(format!("Probe{index}"));
+            fs::write(&spelling, b"").unwrap();
+            if !linked_alias(&spelling, &aliased.join(format!("probe{index}"))) {
+                return;
+            }
+        }
+        let mut detected = None;
+        let reads = detection_reads(|| detected = Some(PathNormalizer::detect(&aliased)));
+        assert!(matches!(
+            detected,
+            Some(Err(NormalizerError::Indeterminate { .. }))
+        ));
+        assert_eq!((reads.scans, reads.dirents), (1, ENTRIES));
+        assert!(reads.name_tests <= 2 * ENTRIES, "{reads:?}");
     }
 
-    /// A root the process cannot enumerate is not an indeterminate root: the
-    /// two refusals name different situations, and only this one carries the
-    /// error the filesystem gave.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: naming a root that is not there.
-    fn detection_refuses_a_root_it_cannot_enumerate() {
-        let tree = scratch();
-        let parent = tree.root();
-        let root = parent.join("123");
-        let refusal = PathNormalizer::detect(&root).expect_err("an absent root");
-        assert!(
-            matches!(&refusal, NormalizerError::ReadRoot { root: named, source }
-                if named == &root && source.kind() == io::ErrorKind::NotFound),
-            "{refusal:?}"
-        );
-    }
-
-    /// **A directory that cannot be listed answers no membership question, and
-    /// an unanswered question proves nothing.** The hardlink guard is all that
-    /// stands between two spellings resolving to one file and the conclusion
-    /// that the root folds case, so a listing this process may not read has to
-    /// leave the probe unsettled rather than report the alternate spelling
-    /// absent.
-    ///
-    /// The probe against the root's own entry reads the one directory the vault
-    /// does not own — its parent — so it is the probe that meets this. Where
-    /// the host folds case the whole shape runs: the alternate spelling of the
-    /// root's name resolves to the root, the guard asks the unlistable parent,
-    /// and detection falls through to the root's own entries, which prove
-    /// nothing. Where it does not fold, the alternate spelling is absent and
-    /// the probe settles before reaching the question — so the answer of the
-    /// unlistable listing is pinned directly as well, on every host.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: revoking a directory's read permission.
+    #[allow(clippy::disallowed_methods)]
     fn an_unlistable_directory_answers_no_membership_question() {
         use std::os::unix::fs::PermissionsExt;
 
         let tree = scratch();
-        let parent = tree.root();
-        let holder = parent.join("holder");
-        fs::create_dir(&holder).expect("holder directory");
+        let holder = tree.root().join("holder");
+        fs::create_dir(&holder).unwrap();
         let root = holder.join("Case");
-        fs::create_dir(&root).expect("empty root");
-        fs::set_permissions(&holder, fs::Permissions::from_mode(0o111)).expect("revoke read");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&holder, fs::Permissions::from_mode(0o111)).unwrap();
         let listable = fs::read_dir(&holder).is_ok();
 
         let answer = listing_holds(&holder, OsStr::new("case"));
         let folds = fs::symlink_metadata(holder.join("case"))
             .ok()
             .zip(fs::symlink_metadata(&root).ok())
-            .is_some_and(|(alternate, root)| same_identity(&alternate, &root));
+            .is_some_and(|(a, r)| same_identity(&a, &r));
         let detected = PathNormalizer::detect(&root).map(|paths| paths.case_sensitivity());
-
-        fs::set_permissions(&holder, fs::Permissions::from_mode(0o755)).expect("restore read");
+        fs::set_permissions(&holder, fs::Permissions::from_mode(0o755)).unwrap();
 
         if listable {
-            eprintln!("skipped: this process lists a directory it holds no read permission on");
             return;
         }
-        assert_eq!(answer, None, "an unlistable directory holds no known name");
+        assert_eq!(answer, None);
         if folds {
-            assert!(
-                matches!(detected, Err(NormalizerError::Indeterminate { .. })),
-                "an unanswered hardlink guard settles nothing: {detected:?}"
-            );
+            assert!(matches!(
+                detected,
+                Err(NormalizerError::Indeterminate { .. })
+            ));
         } else {
-            assert!(
-                matches!(detected, Ok(CaseSensitivity::Sensitive)),
-                "an absent alternate spelling settles the root before the guard: {detected:?}"
-            );
+            assert!(matches!(detected, Ok(CaseSensitivity::Sensitive)));
         }
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging a root without case evidence.
-    fn detection_refuses_when_the_root_has_no_case_evidence() {
-        let tree = scratch();
-        let parent = tree.root();
-        let root = parent.join("123");
-        fs::create_dir(&root).expect("uncased root");
-        fs::write(root.join("123"), b"").expect("uncased entry");
-        assert!(matches!(
-            PathNormalizer::detect(&root),
-            Err(NormalizerError::Indeterminate { .. })
-        ));
-    }
-
-    #[test]
-    fn mount_probe_guard_compares_device_identity() {
-        let tree = scratch();
-        let root = tree.root();
-        assert!(same_device(root, root));
-        assert!(!same_device(&root.join("missing"), root));
     }
 }

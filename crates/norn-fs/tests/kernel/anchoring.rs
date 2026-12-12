@@ -144,20 +144,16 @@ fn a_folder_that_is_a_file_is_judged_by_each_kind() {
     assert!(scratch.shadow_names().is_empty());
 }
 
-/// A path that is not a name below the vault root refuses before anything is
-/// opened: a parent component, an absolute path, or nothing at all.
+/// A path leaving the vault root is refused, while the root itself may be
+/// spelled through a symbolic link.
 #[test]
 #[allow(clippy::disallowed_methods)] // The kernel's own suite: its write entry points are what it exercises.
-fn a_path_that_leaves_the_root_is_refused() {
+fn uncontained_paths_refuse_while_a_linked_root_is_the_boundary() {
     let scratch = Scratch::new("anchor-uncontained");
     scratch.place("note.md", b"old");
     let escape = format!(
         "../{}/note.md",
-        scratch
-            .vault()
-            .file_name()
-            .expect("a root name")
-            .to_string_lossy()
+        scratch.vault().file_name().unwrap().to_string_lossy()
     );
     let absolute = scratch.at("note.md").to_string_lossy().into_owned();
 
@@ -179,21 +175,9 @@ fn a_path_that_leaves_the_root_is_refused() {
     }
     assert_eq!(bytes_at(&scratch.at("note.md")), b"old");
     assert!(scratch.shadow_names().is_empty());
-}
 
-/// The root itself is resolved as it is spelled: a vault reached through a
-/// linked root stages and publishes like any other.
-///
-/// The root is the boundary rather than a name inside it, so refusing a link
-/// there would refuse every vault a person keeps behind one.
-#[test]
-#[allow(clippy::disallowed_methods)] // The kernel's own suite: its write entry points are what it exercises.
-fn a_root_spelled_through_a_link_is_the_boundary() {
-    let scratch = Scratch::new("anchor-linked-root");
-    scratch.place("note.md", b"old");
     let spelled = scratch.vault().with_extension("link");
     symlink(&scratch.vault(), &spelled);
-
     let staged = staged(
         norn_fs::stage(
             &spelled,

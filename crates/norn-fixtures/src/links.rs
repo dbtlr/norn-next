@@ -93,27 +93,19 @@ mod tests {
     }
 
     #[test]
-    fn a_link_never_names_its_own_document() {
+    fn links_never_self_link_and_respect_cap() {
         let plan = sample_plan();
         let density = Profile::by_name("small").expect("small profile").links;
         let mut rng = Rng::new(19);
         for index in 0..plan.len() {
             let links = draw(&mut rng, &density, &plan, index);
-            // The path-qualified form names exactly one document, so a
-            // self-link is visible in it. The bare stem cannot carry the
-            // assertion: a member of an ambiguity class shares its stem with
-            // other documents, and linking that stem names all of them.
             let own_path = format!("[[{}]]", plan[index].link_path);
             for link in &links.markup {
                 assert_ne!(link, &own_path, "a document linked its own path");
             }
         }
-    }
 
-    #[test]
-    fn link_count_stays_within_the_declared_cap() {
-        let plan = sample_plan();
-        let density = LinkDensity {
+        let capped = LinkDensity {
             mean_per_doc: 40,
             max_per_doc: 5,
             dangling_per_mille: 0,
@@ -123,16 +115,14 @@ mod tests {
         };
         let mut rng = Rng::new(23);
         for index in 0..64 {
-            assert!(draw(&mut rng, &density, &plan, index).markup.len() <= 5);
+            assert!(draw(&mut rng, &capped, &plan, index).markup.len() <= 5);
         }
     }
 
-    /// A dangling link is not a shape of its own: it draws the same form
-    /// choices every other link does.
     #[test]
-    fn dangling_links_take_every_form_a_resolvable_link_takes() {
+    fn dangling_per_mille_controls_dangling_share_and_preserves_link_forms() {
         let plan = sample_plan();
-        let density = LinkDensity {
+        let all_dangling = LinkDensity {
             mean_per_doc: 8,
             max_per_doc: 16,
             dangling_per_mille: 1000,
@@ -141,12 +131,11 @@ mod tests {
             trailing_list_per_mille: 0,
         };
         let mut rng = Rng::new(37);
-        let mut path_qualified = 0;
-        let mut aliased = 0;
-        let mut bare = 0;
-        let mut total = 0;
+        let (mut path_qualified, mut aliased, mut bare, mut total, mut dangling) = (0, 0, 0, 0, 0);
         for index in 0..200 {
-            for link in draw(&mut rng, &density, &plan, index).markup {
+            let links = draw(&mut rng, &all_dangling, &plan, index);
+            dangling += links.dangling;
+            for link in links.markup {
                 assert!(link.contains("absent-"), "expected a dangling link: {link}");
                 total += 1;
                 if link.contains('/') {
@@ -160,49 +149,17 @@ mod tests {
                 }
             }
         }
-        assert!(total > 100, "the sample drew too few links to judge");
-        assert!(path_qualified > 0, "no dangling link was path-qualified");
-        assert!(aliased > 0, "no dangling link carried display text");
-        assert!(bare > 0, "no dangling link was a bare stem");
-    }
-
-    #[test]
-    fn every_link_is_dangling_at_a_thousand_per_mille() {
-        let plan = sample_plan();
-        let density = LinkDensity {
-            mean_per_doc: 4,
-            max_per_doc: 8,
-            dangling_per_mille: 1000,
-            path_qualified_per_mille: 0,
-            aliased_per_mille: 0,
-            trailing_list_per_mille: 0,
-        };
-        let mut rng = Rng::new(29);
-        let mut total = 0;
-        let mut dangling = 0;
-        for index in 0..64 {
-            let links = draw(&mut rng, &density, &plan, index);
-            total += links.markup.len();
-            dangling += links.dangling;
-        }
-        assert!(total > 0, "the sample drew no links at all");
+        assert!(total > 100);
         assert_eq!(total, dangling);
-    }
+        assert!(path_qualified > 0 && aliased > 0 && bare > 0);
 
-    #[test]
-    fn no_link_is_dangling_at_zero_per_mille() {
-        let plan = sample_plan();
-        let density = LinkDensity {
-            mean_per_doc: 4,
-            max_per_doc: 8,
+        let no_dangling = LinkDensity {
             dangling_per_mille: 0,
-            path_qualified_per_mille: 500,
-            aliased_per_mille: 500,
-            trailing_list_per_mille: 0,
+            ..all_dangling
         };
         let mut rng = Rng::new(31);
         for index in 0..64 {
-            assert_eq!(draw(&mut rng, &density, &plan, index).dangling, 0);
+            assert_eq!(draw(&mut rng, &no_dangling, &plan, index).dangling, 0);
         }
     }
 }

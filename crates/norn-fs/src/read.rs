@@ -490,57 +490,45 @@ mod tests {
     use crate::walk::faults::{Answer, Stage};
 
     #[test]
-    fn read_optional_and_hash_answers_unreadable() {
-        let scratch = Scratch::new("optional-open-denied");
+    fn optional_and_stream_readers_classify_unreadable_and_refuse_emfile() {
+        let scratch = Scratch::new("optional-open-faults");
         scratch.place("note.md", b"body");
-        let faults = WalkFaults::at(&[(Stage::Open, Answer::Denied)]);
-        let answer = read_optional_with(&scratch.at(""), Path::new("note.md"), &faults);
-        assert!(
-            matches!(answer, Ok(Opened::Unreadable { operation: "opening", cause })
-            if cause.raw_os_error() == Some(libc::EACCES))
-        );
+
+        let denied = WalkFaults::at(&[(Stage::Open, Answer::Denied)]);
+        assert!(matches!(
+            read_optional_with(&scratch.at(""), Path::new("note.md"), &denied),
+            Ok(Opened::Unreadable { operation: "opening", cause })
+                if cause.raw_os_error() == Some(libc::EACCES)
+        ));
         let read = crate::scratch::read(
-            read_optional_with(&scratch.at(""), Path::new("note.md"), &faults).unwrap(),
+            read_optional_with(&scratch.at(""), Path::new("note.md"), &denied).unwrap(),
         );
-        assert_eq!(
-            read.bytes(),
-            b"body",
-            "the next attempt reads after the condition ends"
-        );
-    }
+        assert_eq!(read.bytes(), b"body");
 
-    #[test]
-    fn stream_optional_and_hash_answers_unreadable() {
-        let scratch = Scratch::new("stream-open-failing");
-        scratch.place("note.md", b"body");
-        let answer = stream_optional_with(
-            &scratch.at(""),
-            Path::new("note.md"),
-            &WalkFaults::at(&[(Stage::Open, Answer::Failing)]),
-        );
-        assert!(
-            matches!(answer, Ok(Opened::Unreadable { operation: "opening", cause })
-            if cause.raw_os_error() == Some(libc::EIO))
-        );
-    }
+        assert!(matches!(
+            stream_optional_with(
+                &scratch.at(""),
+                Path::new("note.md"),
+                &WalkFaults::at(&[(Stage::Open, Answer::Failing)]),
+            ),
+            Ok(Opened::Unreadable { operation: "opening", cause })
+                if cause.raw_os_error() == Some(libc::EIO)
+        ));
 
-    #[test]
-    fn optional_hash_readers_refuse_descriptor_exhaustion() {
-        let scratch = Scratch::new("optional-open-exhausted");
-        scratch.place("note.md", b"body");
-        let whole = read_optional_with(
-            &scratch.at(""),
-            Path::new("note.md"),
-            &WalkFaults::at(&[(Stage::Open, Answer::Exhausted)]),
-        )
-        .unwrap_err();
-        let streamed = stream_optional_with(
-            &scratch.at(""),
-            Path::new("note.md"),
-            &WalkFaults::at(&[(Stage::Open, Answer::Exhausted)]),
-        )
-        .unwrap_err();
-        for refusal in [whole, streamed] {
+        for refusal in [
+            read_optional_with(
+                &scratch.at(""),
+                Path::new("note.md"),
+                &WalkFaults::at(&[(Stage::Open, Answer::Exhausted)]),
+            )
+            .unwrap_err(),
+            stream_optional_with(
+                &scratch.at(""),
+                Path::new("note.md"),
+                &WalkFaults::at(&[(Stage::Open, Answer::Exhausted)]),
+            )
+            .unwrap_err(),
+        ] {
             assert!(matches!(
                 refusal,
                 Refusal::Environment {
@@ -551,12 +539,6 @@ mod tests {
         }
     }
 
-    /// **A contained read counts its reads, not its opens.** Each of the four
-    /// readers — the streamed one among them — reads the file once and is one
-    /// `document_opens`; a name holding no file is read by none of them and
-    /// counts nothing. Under
-    /// `induced-failure` each read names the file it read, spelled as the
-    /// anchor joined with the name below it.
     #[test]
     fn a_contained_read_counts_each_read_of_its_file() {
         let scratch = Scratch::new("contained-reads");
@@ -569,12 +551,12 @@ mod tests {
         let _recording = crate::reads::record_files();
 
         let window = ReadWindow::open();
-        read_and_hash(&anchor, Path::new("notes/note.md")).expect("a read");
-        read_optional_and_hash(&anchor, Path::new("notes/note.md")).expect("a read");
-        read_if_present_bounded(&anchor, Path::new("notes/note.md"), 64).expect("a read");
-        stream_optional_and_hash(&anchor, Path::new("notes/note.md")).expect("a read");
-        read_optional_and_hash(&anchor, Path::new("notes/absent.md")).expect("an answer");
-        stream_optional_and_hash(&anchor, Path::new("notes/absent.md")).expect("an answer");
+        read_and_hash(&anchor, Path::new("notes/note.md")).unwrap();
+        read_optional_and_hash(&anchor, Path::new("notes/note.md")).unwrap();
+        read_if_present_bounded(&anchor, Path::new("notes/note.md"), 64).unwrap();
+        stream_optional_and_hash(&anchor, Path::new("notes/note.md")).unwrap();
+        read_optional_and_hash(&anchor, Path::new("notes/absent.md")).unwrap();
+        stream_optional_and_hash(&anchor, Path::new("notes/absent.md")).unwrap();
         #[cfg(feature = "induced-failure")]
         {
             let (tally, files) = window.finish_with_files();

@@ -1097,61 +1097,42 @@ mod tests {
         );
     }
 
-    /// A dialer presents `default` when the set holds it, and otherwise the
-    /// label that sorts first; an empty set has nothing to present.
     #[test]
     #[allow(clippy::disallowed_methods)] // Harness scaffolding: the bases a case's state lives under.
-    fn a_dialer_presents_default_or_else_the_first_label() {
+    fn dialer_selection_debug_redaction_and_epoch_stamps() {
         let scratch = norn_testkit::scratch::Scratch::new("norn-config-dialer-token");
-        std::fs::create_dir_all(scratch.join("config")).expect("a config base");
-        let dirs = ConfigDirs::new(scratch.join("config"), scratch.join("data"))
-            .expect("absolute scratch bases");
+        std::fs::create_dir_all(scratch.join("config")).unwrap();
+        let dirs = ConfigDirs::new(scratch.join("config"), scratch.join("data")).unwrap();
         let chosen = || {
             read(&dirs)
-                .expect("a read")
+                .unwrap()
                 .dialer_token()
-                .map(|token| token.label().to_string())
+                .map(|t| t.label().to_string())
         };
-
-        assert!(read(&dirs).expect("a read").is_empty());
+        assert!(read(&dirs).unwrap().is_empty());
         assert_eq!(chosen(), None);
-        mutate(&dirs, |tokens| tokens.add(&label("service"), b"s")).expect("a token");
-        mutate(&dirs, |tokens| tokens.add(&label("laptop"), b"l")).expect("a token");
+        mutate(&dirs, |t| t.add(&label("service"), b"s")).unwrap();
+        mutate(&dirs, |t| t.add(&label("laptop"), b"l")).unwrap();
         assert_eq!(chosen().as_deref(), Some("laptop"));
-        mutate(&dirs, |tokens| {
-            tokens.add(&TokenLabel::default_label(), b"d")
-        })
-        .expect("a token");
+        mutate(&dirs, |t| t.add(&TokenLabel::default_label(), b"d")).unwrap();
         assert_eq!(chosen().as_deref(), Some("default"));
-        assert!(!read(&dirs).expect("a read").is_empty());
-    }
+        assert!(!read(&dirs).unwrap().is_empty());
 
-    /// A secret in a log is a secret leaked, and the derived `Debug` is how it
-    /// would get there.
-    #[test]
-    fn a_tokens_debug_does_not_carry_its_secret() {
         let token = Token {
             label: label("laptop"),
             secret: b"the-secret-bytes".to_vec(),
             created: 0,
         };
         let printed = format!("{token:?}");
-        assert!(!printed.contains("secret-bytes"), "{printed}");
-        assert!(printed.contains("laptop"), "{printed}");
-    }
-
-    /// The write direction agrees with the read direction: a stamp before the
-    /// epoch is refused in both, rather than fabricated as 1970 by one and
-    /// rejected by the other.
-    #[test]
-    fn a_clock_before_the_epoch_has_no_stamp() {
-        assert_eq!(stamp(UNIX_EPOCH).expect("the epoch itself"), 0);
-        assert_eq!(
-            stamp(UNIX_EPOCH + Duration::from_secs(90)).expect("a moment after it"),
-            90
+        assert!(
+            !printed.contains("secret-bytes") && printed.contains("laptop"),
+            "{printed}"
         );
+
+        assert_eq!(stamp(UNIX_EPOCH).unwrap(), 0);
+        assert_eq!(stamp(UNIX_EPOCH + Duration::from_secs(90)).unwrap(), 90);
         assert_eq!(
-            stamp(UNIX_EPOCH - Duration::from_secs(1)).expect_err("a moment before it"),
+            stamp(UNIX_EPOCH - Duration::from_secs(1)).unwrap_err(),
             ConfigError::ClockBeforeEpoch
         );
     }

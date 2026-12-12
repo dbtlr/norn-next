@@ -49,35 +49,37 @@ mod tests {
     }
 
     #[test]
-    fn ascii_case_is_one_tag() {
+    fn fold_tag_cases_accents_nesting_sigma_and_multi_char_identity() {
+        // ASCII and Unicode case fold to one tag.
         assert!(one_tag("Work", "work"));
         assert!(one_tag("WORK", "work"));
-    }
-
-    #[test]
-    fn unicode_case_is_one_tag() {
         assert!(one_tag("Über", "über"));
         assert!(one_tag("ÉTÉ", "été"));
-    }
 
-    #[test]
-    fn an_accent_is_part_of_the_letter() {
+        // Accents remain distinct.
         assert!(!one_tag("café", "cafe"));
         assert!(!one_tag("Über", "uber"));
-    }
 
-    #[test]
-    fn the_fold_covers_the_whole_nested_name() {
+        // Whole nested names fold, and folded names are idempotent.
         assert_eq!(fold_tag("Area/Work"), "area/work");
         assert!(one_tag("Area/Work", "area/WORK"));
-    }
-
-    #[test]
-    fn a_folded_name_folds_to_itself() {
         for name in ["Work", "Über", "Area/Work", "café", "ΟΔΟΣ"] {
             let folded = fold_tag(name);
             assert_eq!(fold_tag(&folded), folded, "{name}");
         }
+
+        // Capital sigma always folds to medial `σ`, never final `ς`.
+        assert_eq!(fold_tag("ΟΔΟΣ"), "οδοσ");
+        assert_eq!(fold_tag("ΑΣΒ"), "ασβ");
+        assert_eq!(fold_tag("ΑΣ*"), "ασ*");
+        assert!(one_tag("ΒΣ", "βσ"));
+        assert!(!one_tag("ΒΣ", "βς"));
+
+        // Characters lowercasing to multiple chars keep their own identity.
+        assert_eq!(fold_tag("aİb"), "aİb");
+        assert!(!one_tag("İ", "i"));
+        assert!(!one_tag("İ", "I"));
+        assert!(!one_tag("İ", "i\u{307}"));
     }
 
     /// Every character folds to one character that folds to itself, so a
@@ -93,27 +95,5 @@ mod tests {
             };
             assert_eq!(fold_tag(&single.to_string()), folded, "{c:?}");
         }
-    }
-
-    /// **A capital sigma folds to `σ` wherever it stands.** The fold reads no
-    /// neighbour, so the sigma that ends a word folds as the one inside it.
-    #[test]
-    fn a_capital_sigma_always_folds_to_the_medial_sigma() {
-        assert_eq!(fold_tag("ΟΔΟΣ"), "οδοσ");
-        assert_eq!(fold_tag("ΑΣΒ"), "ασβ");
-        assert_eq!(fold_tag("ΑΣ*"), "ασ*");
-        assert!(one_tag("ΒΣ", "βσ"));
-        assert!(!one_tag("ΒΣ", "βς"));
-    }
-
-    /// **A character whose lowercase is more than one character keeps its own
-    /// identity.** `İ` lowercases to `i` and a combining dot, so it folds to
-    /// itself and is neither `i` nor `I`.
-    #[test]
-    fn a_character_lowercasing_to_several_keeps_its_identity() {
-        assert_eq!(fold_tag("aİb"), "aİb");
-        assert!(!one_tag("İ", "i"));
-        assert!(!one_tag("İ", "I"));
-        assert!(!one_tag("İ", "i\u{307}"));
     }
 }

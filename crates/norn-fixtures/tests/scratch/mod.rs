@@ -1,4 +1,4 @@
-//! Scratch trees for the integration suites.
+//! Scratch trees for the integration suite.
 //!
 //! Each generation gets a private [`norn_testkit::process::Sandbox`], so its
 //! tree lives under a root no other process or thread names, and the tree is
@@ -6,10 +6,6 @@
 //! extracted from it. The one other property that matters: the directory name
 //! is never dot-prefixed, because a hidden root is exactly what a vault walk
 //! is entitled to skip.
-//!
-//! Each integration binary compiles the whole module and uses part of it, so
-//! the unused remainder is expected rather than a defect.
-#![allow(dead_code)]
 
 use std::fs;
 use std::ops::Deref;
@@ -132,7 +128,7 @@ pub fn symlinks(root: &Path) -> Vec<(Entry, String)> {
 /// backing it and removed when the value drops.
 pub struct Scratch {
     // Held for its `Drop`: removing the sandbox is what removes `tree`.
-    sandbox: Sandbox,
+    _sandbox: Sandbox,
     tree: PathBuf,
 }
 
@@ -169,7 +165,10 @@ pub fn fresh(label: &str) -> Scratch {
     let sandbox =
         Sandbox::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label).expect("a scratch sandbox");
     let tree = sandbox.root().join(label);
-    Scratch { sandbox, tree }
+    Scratch {
+        _sandbox: sandbox,
+        tree,
+    }
 }
 
 /// Generate, take the contract digest, then delete the tree.

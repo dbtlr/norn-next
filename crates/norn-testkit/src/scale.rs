@@ -120,7 +120,7 @@ mod tests {
     }
 
     #[test]
-    fn an_operation_counting_the_same_at_both_scales_passes() {
+    fn size_independence_passes_matching_scales_and_rejects_growth_or_degenerate_pairs() {
         let (small, large) = (profile("tiny"), profile("realistic"));
         SizeIndependencePair::new(
             "suffix resolve",
@@ -128,73 +128,40 @@ mod tests {
             ScaleObservation::new(&large, counters(&[("rows_read", 4)])),
         )
         .assert_size_independent();
-    }
 
-    #[test]
-    #[should_panic(expected = "counted differently across scales")]
-    fn an_operation_whose_counts_grow_with_the_vault_fails() {
-        let (small, large) = (profile("tiny"), profile("realistic"));
-        SizeIndependencePair::new(
-            "suffix resolve",
-            ScaleObservation::new(&small, counters(&[("rows_read", 4)])),
-            ScaleObservation::new(&large, counters(&[("rows_read", 40)])),
-        )
-        .assert_size_independent();
-    }
-
-    #[test]
-    #[should_panic(expected = "no difference in scale")]
-    fn a_pair_of_equally_large_vaults_proves_nothing() {
-        let (small, large) = (profile("realistic"), profile("realistic"));
-        SizeIndependencePair::new(
-            "suffix resolve",
-            ScaleObservation::new(&small, counters(&[("rows_read", 4)])),
-            ScaleObservation::new(&large, counters(&[("rows_read", 4)])),
-        )
-        .assert_size_independent();
-    }
-
-    #[test]
-    #[should_panic(expected = "recorded no counters")]
-    fn a_pair_comparing_nothing_fails() {
-        let (small, large) = (profile("tiny"), profile("realistic"));
-        SizeIndependencePair::new(
-            "suffix resolve",
-            ScaleObservation::new(&small, CounterSnapshot::new()),
-            ScaleObservation::new(&large, CounterSnapshot::new()),
-        )
-        .assert_size_independent();
-    }
-
-    /// One side recording nothing is the shape a run that never reached its
-    /// instrument takes, and the counter comparison would have nothing to
-    /// disagree about.
-    #[test]
-    fn a_pair_with_one_empty_side_fails() {
-        let (small, large) = (profile("tiny"), profile("realistic"));
-        let problems = SizeIndependencePair::new(
-            "suffix resolve",
-            ScaleObservation::new(&small, counters(&[("rows_read", 4)])),
-            ScaleObservation::new(&large, CounterSnapshot::new()),
-        )
-        .violations();
-        assert!(
-            problems
-                .iter()
-                .any(|p| p.contains("recorded no counters at the large scale")),
-            "{problems:?}"
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "nothing was measured")]
-    fn a_pair_whose_counters_are_zero_everywhere_fails() {
-        let (small, large) = (profile("tiny"), profile("realistic"));
-        SizeIndependencePair::new(
-            "suffix resolve",
-            ScaleObservation::new(&small, counters(&[("rows_read", 0)])),
-            ScaleObservation::new(&large, counters(&[("rows_read", 0)])),
-        )
-        .assert_size_independent();
+        let bad_cases = [
+            (
+                "counted differently across scales",
+                ScaleObservation::new(&small, counters(&[("rows_read", 4)])),
+                ScaleObservation::new(&large, counters(&[("rows_read", 40)])),
+            ),
+            (
+                "no difference in scale",
+                ScaleObservation::new(&large, counters(&[("rows_read", 4)])),
+                ScaleObservation::new(&large, counters(&[("rows_read", 4)])),
+            ),
+            (
+                "recorded no counters",
+                ScaleObservation::new(&small, CounterSnapshot::new()),
+                ScaleObservation::new(&large, CounterSnapshot::new()),
+            ),
+            (
+                "recorded no counters at the large scale",
+                ScaleObservation::new(&small, counters(&[("rows_read", 4)])),
+                ScaleObservation::new(&large, CounterSnapshot::new()),
+            ),
+            (
+                "nothing was measured",
+                ScaleObservation::new(&small, counters(&[("rows_read", 0)])),
+                ScaleObservation::new(&large, counters(&[("rows_read", 0)])),
+            ),
+        ];
+        for (expected, left, right) in bad_cases {
+            let problems = SizeIndependencePair::new("suffix resolve", left, right).violations();
+            assert!(
+                problems.iter().any(|p| p.contains(expected)),
+                "expected {expected:?} in {problems:?}"
+            );
+        }
     }
 }

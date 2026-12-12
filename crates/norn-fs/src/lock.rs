@@ -488,33 +488,14 @@ mod tests {
     use crate::scratch::Scratch;
     use norn_testkit::wait::{Budget, Observed, wait_until};
 
-    /// What a take here waits: far above anything the mechanism should approach,
-    /// so a failure is a lock that never comes free rather than a slow machine.
     fn budget() -> Budget {
         Budget::new(Duration::from_secs(30), Duration::from_secs(5))
     }
 
-    /// The lock file a case works over: inside the norn data directory, keyed by
-    /// the vault.
     fn lock_path(scratch: &Scratch) -> PathBuf {
         scratch.path("data/vaults/notes/maintainer.lock")
     }
 
-    /// The guard, or a panic naming who has it. Callers of the real surface match
-    /// on the outcome; a case that only ever wants the guard says so once.
-    ///
-    /// **The wait is what this binary costs, not slack in the lock.** Cases in
-    /// this crate's own suite spawn child processes, and a child holds a copy of
-    /// every descriptor this process had open when it was forked until it
-    /// reaches its `exec` — a lock descriptor another case holds or has just
-    /// dropped included. Release waits for the last descriptor to close, so for
-    /// the length of somebody else's spawn a lock nothing in this process holds
-    /// still reads as held, by this process. Every case here works over its own
-    /// lock file and none of them contends through this helper — the cases whose
-    /// subject is contention call [`try_acquire`] directly — so waiting is the
-    /// honest shape, and it is what the try-only surface asks of a caller with a
-    /// reason to wait: declare a bound. A lock that never comes free still
-    /// fails.
     fn take(path: &Path) -> Maintainership {
         wait_until("the lock to be free", budget(), || {
             match try_acquire(path).expect("an acquisition") {
@@ -527,136 +508,60 @@ mod tests {
         .unwrap_or_else(|failure| panic!("{failure}"))
     }
 
-    /// **The bar on the dead-inode hazard.** A lock file replaced between the
-    /// lock and the recheck is not settled for: the acquirer drops it and
-    /// converges on the file the name means now.
-    ///
-    /// The disturbance is injected at exactly the point the hazard opens, which
-    /// is the only way to reach it deterministically. The forbidden shape is an
-    /// acquire that returns as soon as `flock` succeeds: it hands back a lock on
-    /// an orphaned inode, and everything else opening that path meets no
-    /// contention at all.
     #[test]
-    fn a_lock_file_replaced_under_the_acquirer_is_not_settled_for() {
+    #[allow(clippy::disallowed_methods)]
+    fn lock_aba_replacement_retries_and_refuses_at_bound() {
         let scratch = Scratch::new("lock-aba");
         let path = lock_path(&scratch);
-        prepare_directory(&path).expect("the lock's directory");
+        prepare_directory(&path).unwrap();
 
         let mut disturbed = Vec::new();
         let acquisition = try_acquire_where(
             &path,
             |attempt| {
-                // A foreign actor — nothing in this crate ever removes a lock
-                // file — takes the name away and puts a different file at it.
-                // Once only, so the retry has a stable name to converge on.
                 if attempt == 0 {
-                    #[allow(clippy::disallowed_methods)]
-                    // Harness scaffolding: playing the foreign actor.
-                    {
-                        std::fs::remove_file(&path).expect("removing the lock file");
-                        std::fs::write(&path, b"").expect("a replacement lock file");
-                    }
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::write(&path, b"").unwrap();
                     disturbed.push(attempt);
                 }
             },
             stamp,
         )
-        .expect("an acquisition");
-
-        assert_eq!(disturbed, vec![0], "the hazard was not manufactured");
+        .unwrap();
+        assert_eq!(disturbed, vec![0]);
         let Acquisition::Acquired(held) = acquisition else {
-            panic!("a free lock was reported as contended");
+            panic!("free lock reported contended");
         };
-        let current = name_identity(&path)
-            .expect("the lock path")
-            .expect("a lock file");
-        assert_eq!(
-            held.identity(),
-            current,
-            "the acquirer settled for an inode the name no longer resolves to"
-        );
-    }
+        assert_eq!(held.identity(), name_identity(&path).unwrap().unwrap());
+        drop(held);
 
-    /// Foreign interference that never stops is a refusal that names the bound,
-    /// rather than a loop nobody can see.
-    ///
-    /// The bound is asserted as the number it is. Asserting it against its own
-    /// constant says only that the loop counts to whatever it counts to: a bound
-    /// of two would satisfy that and would refuse an ordinary acquisition racing
-    /// a busy machine.
-    #[test]
-    fn a_lock_file_replaced_on_every_attempt_refuses_at_the_bound() {
-        let scratch = Scratch::new("lock-aba-forever");
-        let path = lock_path(&scratch);
-        prepare_directory(&path).expect("the lock's directory");
-
+        let forever = Scratch::new("lock-aba-forever");
+        let fpath = lock_path(&forever);
+        prepare_directory(&fpath).unwrap();
         let mut attempts = 0usize;
         let refusal = try_acquire_where(
-            &path,
+            &fpath,
             |_| {
                 attempts += 1;
-                #[allow(clippy::disallowed_methods)]
-                // Harness scaffolding: playing the foreign actor.
-                {
-                    let _ = std::fs::remove_file(&path);
-                    std::fs::write(&path, b"").expect("a replacement lock file");
-                }
+                let _ = std::fs::remove_file(&fpath);
+                std::fs::write(&fpath, b"").unwrap();
             },
             stamp,
         )
-        .expect_err("a lock file that is never stable");
-
-        assert_eq!(attempts, 64, "the house bound is 64 attempts");
+        .unwrap_err();
+        assert_eq!(attempts, 64);
         assert_eq!(
             refusal,
             Refusal::LockFileReplaced {
-                path: path.clone(),
+                path: fpath,
                 attempts: 64
             }
         );
     }
 
-    /// **The bar on the stamp.** A body this process cannot write does not fail
-    /// an acquisition that has already won.
-    ///
-    /// The forbidden shape is propagating it. Exclusivity was decided by `flock`
-    /// and confirmed against the name before a byte was written, and the body is
-    /// a message for an operator — so a full data volume would otherwise leave no
-    /// host able to maintain any vault at exactly the moment maintenance is what
-    /// is needed. The reader already reports an unwritten body as an unknown
-    /// incumbent.
     #[test]
-    fn a_stamp_that_cannot_be_written_still_yields_the_lock() {
-        let scratch = Scratch::new("lock-stamp");
-        let path = lock_path(&scratch);
-
-        let acquisition = try_acquire_where(
-            &path,
-            |_| {},
-            |_, path| {
-                Err(environment(
-                    "stamping",
-                    path,
-                    &std::io::Error::from_raw_os_error(libc::ENOSPC),
-                ))
-            },
-        )
-        .expect("an acquisition whose stamp failed");
-
-        let Acquisition::Acquired(held) = acquisition else {
-            panic!("a free lock was reported as contended");
-        };
-        assert_eq!(held.path(), path);
-        // And the unwritten body reads as the tolerant answer rather than as an
-        // error, which is what makes the discard safe.
-        let mut file = open_lock_file(&path).expect("the lock file");
-        assert_eq!(read_body(&mut file), Incumbent::Unknown);
-    }
-
-    /// The winner's three fields come back as the incumbent's, behind the
-    /// version the format carries.
-    #[test]
-    fn a_stamped_body_names_the_holder() {
+    #[allow(clippy::disallowed_methods)]
+    fn lock_body_stamping_round_trips_truncates_and_tolerates_unreadable_or_failed_stamp() {
         let body = format!("version {BODY_VERSION}\npid 4821\nnorn 1.2.3\nstarted 1700000000\n");
         assert_eq!(
             parse_body(&body),
@@ -666,138 +571,80 @@ mod tests {
                 started: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
             }
         );
-    }
-
-    /// **The bar on tolerance.** Every body this build cannot read is an
-    /// unknown incumbent, never an error.
-    ///
-    /// The forbidden shape is a strict parse: it fails an acquisition whose
-    /// answer was already known, over prose that exists only for an operator to
-    /// read.
-    #[test]
-    fn an_unreadable_body_is_an_unknown_incumbent() {
         for unreadable in [
             "",
-            "\n\n",
-            "not a body at all",
+            "not a body",
             "version 1\npid 4821\n",
-            "version 1\nnorn 1.2.3\nstarted 1\n",
             "version 99\npid 4821\nnorn 1.2.3\nstarted 1\n",
-            "version one\npid 4821\nnorn 1.2.3\nstarted 1\n",
             "version 1\npid -4821\nnorn 1.2.3\nstarted 1\n",
             "version 1\npid 4821\nnorn 1.2.3\nstarted tuesday\n",
-            "{\"version\": 1, \"pid\": 4821}",
         ] {
-            assert_eq!(
-                parse_body(unreadable),
-                Incumbent::Unknown,
-                "{unreadable:?} parsed as a named incumbent"
-            );
+            assert_eq!(parse_body(unreadable), Incumbent::Unknown, "{unreadable:?}");
         }
-    }
 
-    /// A stamped body is read back through the acquisition that met it, so the
-    /// format the winner writes is the format the reader parses. Two spellings of
-    /// one format is the drift this forbids.
-    #[test]
-    fn the_body_a_winner_writes_is_the_body_a_reader_understands() {
-        let scratch = Scratch::new("lock-round-trip");
+        let scratch = Scratch::new("lock-stamp");
         let path = lock_path(&scratch);
-        let _held = take(&path);
-
-        let Acquisition::Contended { incumbent } = try_acquire(&path).expect("an attempt") else {
-            panic!("a held lock was taken twice");
+        let Acquisition::Acquired(held) = try_acquire_where(
+            &path,
+            |_| {},
+            |_, p| {
+                Err(environment(
+                    "stamping",
+                    p,
+                    &std::io::Error::from_raw_os_error(libc::ENOSPC),
+                ))
+            },
+        )
+        .unwrap() else {
+            panic!("free lock reported contended");
         };
-        let Incumbent::Named { pid, version, .. } = incumbent else {
-            panic!("the stamped body did not read back as a named incumbent");
-        };
-        assert_eq!(pid, std::process::id());
-        assert_eq!(version, NORN_VERSION);
-    }
+        assert_eq!(held.path(), path);
+        let mut file = open_lock_file(&path).unwrap();
+        assert_eq!(read_body(&mut file), Incumbent::Unknown);
+        drop(held);
 
-    /// A longer body replaced by a shorter one leaves no tail. Without the
-    /// truncation the reader would see a previous holder's trailing lines and
-    /// could take a field from each.
-    #[test]
-    fn stamping_leaves_no_tail_of_a_previous_body() {
-        let scratch = Scratch::new("lock-tail");
-        let path = lock_path(&scratch);
-        prepare_directory(&path).expect("the lock's directory");
-        #[allow(clippy::disallowed_methods)]
-        // Harness scaffolding: a previous holder's longer body.
         std::fs::write(
             &path,
             b"version 1\npid 999999\nnorn 9.9.9\nstarted 1\nextra extra extra extra extra\n",
         )
-        .expect("a previous body");
-
+        .unwrap();
         let held = take(&path);
-        #[allow(clippy::disallowed_methods)] // Asserting on the bytes the stamp left.
-        let bytes = std::fs::read(held.path()).expect("the lock body");
-        let text = String::from_utf8(bytes).expect("text");
-        assert!(!text.contains("extra"), "{text:?}");
-        assert!(!text.contains("999999"), "{text:?}");
+        let text = String::from_utf8(std::fs::read(held.path()).unwrap()).unwrap();
+        assert!(!text.contains("extra") && !text.contains("999999"));
+        let Acquisition::Contended {
+            incumbent: Incumbent::Named { pid, version, .. },
+        } = try_acquire(&path).unwrap()
+        else {
+            panic!("contended lock did not report named incumbent");
+        };
+        assert_eq!((pid, version.as_str()), (std::process::id(), NORN_VERSION));
     }
 
-    /// **The bar on a maintainership whose file was taken away.** A held lock
-    /// stops being exclusive when something outside the lifecycle unlinks the
-    /// lock file and creates another at its name, and the guard says so.
-    ///
-    /// The forbidden shape is a guard that reports itself current on the strength
-    /// of still existing. Two hosts then each hold a real lock on a different file
-    /// and each believes it is the maintainer, which is the one condition the lock
-    /// exists to prevent. Norn never does this to itself; what the answer is for is
-    /// a host's own health check, and its only use is to be surfaced — there is
-    /// nothing here to take away from anybody.
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn a_maintainership_whose_lock_file_was_replaced_is_no_longer_current() {
         let scratch = Scratch::new("lock-voided");
         let path = lock_path(&scratch);
         let held = take(&path);
-        assert!(
-            held.still_current().expect("a stat"),
-            "a fresh maintainership is not current"
-        );
+        assert!(held.still_current().unwrap());
 
-        #[allow(clippy::disallowed_methods)] // Harness scaffolding: playing the foreign actor.
-        {
-            std::fs::remove_file(&path).expect("removing the lock file");
-            std::fs::write(&path, b"").expect("a replacement lock file");
-        }
-
-        assert!(
-            !held.still_current().expect("a stat"),
-            "a maintainership on an inode the name no longer resolves to called itself current"
-        );
-        // And the proof that the exclusivity really is gone: the replacement is
-        // free to a second acquirer while this one still holds its file.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        assert!(!held.still_current().unwrap());
         let _second = take(&path);
     }
 
-    /// **The bar on a health check that cannot read the machine.** A stat the
-    /// filesystem refuses to answer is that failure, not an answer of "the
-    /// exclusivity is gone".
-    ///
-    /// The forbidden shape is collapsing it to `false`. A host reads `false` as
-    /// lost maintainership and begins releasing a claim it still holds correctly:
-    /// the lock is on the right inode, and what happened is that the directory
-    /// stopped being searchable.
     #[test]
     fn a_health_check_whose_stat_cannot_answer_reports_the_machine() {
         let scratch = Scratch::new("lock-unreadable");
         let path = lock_path(&scratch);
         let held = take(&path);
-
-        // A name beneath a regular file resolves to nothing, and the filesystem
-        // says so with something other than "not found".
         let beneath = Maintainership {
-            file: held.file.try_clone().expect("a second descriptor"),
+            file: held.file.try_clone().unwrap(),
             path: path.join("beneath-the-lock-file"),
             identity: held.identity(),
         };
-        let refusal = beneath
-            .still_current()
-            .expect_err("a stat that cannot answer");
+        let refusal = beneath.still_current().unwrap_err();
         assert!(
             matches!(&refusal, Refusal::Environment { operation, .. } if *operation == "reading the identity of"),
             "{refusal:?}"

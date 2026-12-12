@@ -1,6 +1,5 @@
 //! The vendored MCP schemas, and validation against one of their
-//! definitions. Shared by every suite that checks an emitted message.
-#![allow(dead_code)] // Each suite uses its own share of this module.
+//! definitions. Shared by the MCP translation suite.
 
 use serde_json::{Value, json};
 

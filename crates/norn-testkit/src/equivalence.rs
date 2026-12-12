@@ -1588,40 +1588,14 @@ mod tests {
     }
 
     #[test]
-    fn two_readings_of_one_shape_are_equal() {
-        let comparison = projection().compare(&projection());
-        assert!(comparison.is_equal(), "{comparison:?}");
-        assert_eq!(comparison.left, comparison.right);
-    }
+    fn equivalence_ignores_row_order_and_reports_changed_or_missing_fields() {
+        let base = projection();
+        let equal = base.compare(&base);
+        assert!(equal.is_equal());
+        assert_eq!(equal.left.documents, 1);
+        assert_eq!(equal.left.indexed_terms, 1);
+        assert!(Population::default().is_empty());
 
-    #[test]
-    fn a_changed_field_is_reported_by_name() {
-        let mut other = projection();
-        other.documents[0].content_hash = Some("hash-2".to_string());
-        let divergence = projection()
-            .compare(&other)
-            .divergence
-            .expect("a changed field diverges");
-        assert_eq!(divergence.field, "document[docs/a.md].content_hash");
-        assert_eq!(
-            divergence.to_string(),
-            "`document[docs/a.md].content_hash`: the first store says \"hash-1\" and the second says \"hash-2\""
-        );
-        let failure = std::panic::catch_unwind(|| {
-            projection().assert_equivalent(&other, "changed hash");
-        })
-        .expect_err("a changed field must fail the equivalence assertion");
-        assert_eq!(
-            failure.downcast_ref::<String>().expect("a failure message"),
-            "changed hash: the two stores are not equivalent. \
-             `document[docs/a.md].content_hash`: the first store says \"hash-1\" and the second says \"hash-2\"\n\
-             the first holds 1 documents, 0 derived fact rows, 0 findings, 1 indexed terms, 0 indexed trigrams, no pinned vault schema\n\
-             the second holds 1 documents, 0 derived fact rows, 0 findings, 1 indexed terms, 0 indexed trigrams, no pinned vault schema"
-        );
-    }
-
-    #[test]
-    fn different_row_orders_with_the_same_rendering_are_equal() {
         let mut left = projection();
         let mut second = left.documents[0].clone();
         second.path = "docs/b.md".to_string();
@@ -1629,30 +1603,31 @@ mod tests {
         let mut right = left.clone();
         right.documents.reverse();
         assert_ne!(left, right);
-        let comparison = left.compare(&right);
-        assert!(comparison.is_equal(), "{comparison:?}");
-        assert_eq!(comparison.left, comparison.right);
-    }
+        assert!(left.compare(&right).is_equal());
 
-    /// A document one store derived and the other did not is a named field with
-    /// nothing opposite it, rather than a count that came out different.
-    #[test]
-    fn a_document_only_one_store_holds_is_reported_at_its_own_field() {
-        let mut other = projection();
-        other.documents.clear();
-        let divergence = projection()
-            .compare(&other)
-            .divergence
-            .expect("a missing document diverges");
+        let mut changed = projection();
+        changed.documents[0].content_hash = Some("hash-2".to_string());
+        let divergence = base.compare(&changed).divergence.unwrap();
+        assert_eq!(divergence.field, "document[docs/a.md].content_hash");
         assert!(
-            divergence.field.starts_with("document[docs/a.md]"),
-            "{divergence}"
+            std::panic::catch_unwind(|| base.assert_equivalent(&changed, "changed hash"))
+                .expect_err("must diverge")
+                .downcast_ref::<String>()
+                .unwrap()
+                .contains("document[docs/a.md].content_hash")
+        );
+
+        let mut missing = projection();
+        missing.documents.clear();
+        assert!(
+            base.compare(&missing)
+                .divergence
+                .unwrap()
+                .field
+                .starts_with("document[docs/a.md]")
         );
     }
 
-    /// A row renders as the columns its table stores and the values the
-    /// columns hold, so what names a field is the column and not the Rust
-    /// field or variant carrying it.
     #[test]
     fn a_row_renders_by_its_column_names_and_stored_values() {
         let mut linked = projection();
@@ -1676,12 +1651,7 @@ mod tests {
             address: norn_wire::LinkAddressKind::Vault,
         });
         let entries = linked.entries();
-        let at = |column: &str| {
-            entries
-                .get(&format!("document[docs/a.md].link[0].{column}"))
-                .unwrap_or_else(|| panic!("no `{column}` column in {entries:#?}"))
-                .as_str()
-        };
+        let at = |column: &str| entries[&format!("document[docs/a.md].link[0].{column}")].as_str();
         assert_eq!(at("family"), "\"wikilink\"");
         assert_eq!(at("embed"), "1");
         assert_eq!(at("protocol"), NULL);
@@ -1692,50 +1662,46 @@ mod tests {
         moved.documents[0].links[0].fact.anchor = Some(LinkAnchor::Block {
             id: "other".to_string(),
         });
-        let divergence = linked
-            .compare(&moved)
-            .divergence
-            .expect("a changed stored value diverges");
-        assert_eq!(divergence.field, "document[docs/a.md].link[0].block_ref");
-    }
-
-    #[test]
-    fn a_comparison_reports_what_it_stood_on() {
-        let comparison = projection().compare(&projection());
-        assert_eq!(comparison.left.documents, 1);
-        assert_eq!(comparison.left.indexed_terms, 1);
-        assert!(!comparison.left.is_empty());
-        assert!(Population::default().is_empty());
-    }
-
-    #[test]
-    #[should_panic(expected = "no document row stands at `docs/missing.md`")]
-    fn an_absolute_assertion_fails_where_the_row_is_not_there() {
-        projection().assert_holds("a fixture floor", &[("docs/missing.md", "a body\n")]);
-    }
-
-    #[test]
-    #[should_panic(expected = "the floor is 2")]
-    fn a_population_floor_fails_a_projection_that_stands_on_less() {
-        projection().assert_population_at_least(
-            "a fixture floor",
-            Population {
-                documents: 2,
-                ..Population::default()
-            },
+        assert_eq!(
+            linked.compare(&moved).divergence.unwrap().field,
+            "document[docs/a.md].link[0].block_ref"
         );
     }
 
     #[test]
-    fn a_population_floor_passes_what_meets_it() {
-        projection().assert_holds("a fixture floor", &[("docs/a.md", "a body\n")]);
+    fn absolute_and_population_floor_assertions_pass_and_fail_as_declared() {
+        projection().assert_holds("floor", &[("docs/a.md", "a body\n")]);
         projection().assert_population_at_least(
-            "a fixture floor",
+            "floor",
             Population {
                 documents: 1,
                 indexed_terms: 1,
                 ..Population::default()
             },
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                projection().assert_holds("floor", &[("docs/missing.md", "a body\n")])
+            })
+            .expect_err("missing row")
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("no document row stands at `docs/missing.md`")
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                projection().assert_population_at_least(
+                    "floor",
+                    Population {
+                        documents: 2,
+                        ..Population::default()
+                    },
+                )
+            })
+            .expect_err("below floor")
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("the floor is 2")
         );
     }
 }

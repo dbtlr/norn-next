@@ -556,7 +556,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_report_reads_back_as_written() {
+    fn report_roundtrip_and_malformed_rejection() {
         for report in [
             Report::Ended {
                 status: 0x0900,
@@ -565,6 +565,9 @@ mod tests {
             Report::NotStarted(libc::ENOENT),
         ] {
             assert_eq!(parse_report(&render_report(&report)), Some(report));
+        }
+        for bad in ["", "ended 0", "ended 0 12 extra", "started 1", "ended x 1"] {
+            assert_eq!(parse_report(bad), None, "{bad:?}");
         }
     }
 
@@ -575,12 +578,9 @@ mod tests {
         (path, raw)
     }
 
-    /// A published report is whole at its path, and the file it was
-    /// written to first is gone, so nothing in the directory is ever a
-    /// report half-written.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: inspecting the report's directory.
-    fn a_published_report_is_whole_and_leaves_no_partial_behind() {
+    #[allow(clippy::disallowed_methods)]
+    fn publish_is_atomic_and_never_overwrites_existing_report() {
         let scratch = crate::scratch::Scratch::under(&std::env::temp_dir(), "report-publish")
             .expect("a scratch directory");
         let (path, raw) = report_path_in(scratch.root());
@@ -589,62 +589,43 @@ mod tests {
             max_rss: 4_096,
         };
         assert_eq!(finish(&raw, &report), REPORTED);
-        assert_eq!(read_report(&path).expect("the report"), Some(report));
-        assert!(!partial_path(&path).exists(), "the partial report was left");
-    }
+        assert_eq!(
+            read_report(&path).unwrap(),
+            Some(Report::Ended {
+                status: 0,
+                max_rss: 4_096,
+            })
+        );
+        assert!(!partial_path(&path).exists());
 
-    /// **Publishing never replaces a report that is already there.** A
-    /// measuring launcher that finds its path taken fails and leaves the
-    /// existing file, and no partial, behind.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: planting a stale report and inspecting its directory.
-    fn publishing_onto_an_existing_report_fails_and_leaves_it() {
-        let scratch = crate::scratch::Scratch::under(&std::env::temp_dir(), "report-taken")
-            .expect("a scratch directory");
-        let (path, raw) = report_path_in(scratch.root());
-        std::fs::write(&path, "ended 0 1\n").expect("planting a report");
         assert_eq!(
             finish(&raw, &Report::NotStarted(libc::ENOENT)),
             LAUNCHER_FAILED
         );
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("the planted report"),
-            "ended 0 1\n"
-        );
-        assert!(!partial_path(&path).exists(), "the partial report was left");
+        assert_eq!(read_report(&path).unwrap(), Some(report));
+        assert!(!partial_path(&path).exists());
     }
 
-    /// Start a measuring launcher directly, as a run would, with `inherit`
-    /// applied to the signal state it starts with, and return its report and
-    /// what the child wrote. A run passes its thread's signal mask through
-    /// (the standard library keeps the caller's mask, which
-    /// `a_run_passes_its_threads_blocked_signals_to_the_child` checks through
-    /// `Run`), but a disposition set in this process would reach every
-    /// concurrent test, so inherited state is applied to the launcher alone.
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Harness scaffolding: starting this binary as a launcher.
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn launch_inheriting(
         label: &str,
         script: &str,
         inherit: fn() -> io::Result<()>,
     ) -> (Option<Report>, String) {
         use std::os::unix::process::CommandExt;
-        let scratch = crate::scratch::Scratch::under(&std::env::temp_dir(), label)
-            .expect("a scratch directory");
+        let scratch = crate::scratch::Scratch::under(&std::env::temp_dir(), label).unwrap();
         let report = scratch.root().join("run.usage");
-        let mut command = std::process::Command::new(image().expect("this executable"));
+        let mut command = std::process::Command::new(image().unwrap());
         command
             .args([LAUNCHER_ARGUMENT, "/bin/sh", "-c", script])
             .env(REPORT_VARIABLE, &report)
             .stdin(std::process::Stdio::null());
-        // SAFETY: the closure only changes this child's own signal state
-        // with async-signal-safe calls.
         unsafe { command.pre_exec(inherit) };
-        let output = command.output().expect("starting a measuring launcher");
-        let report = read_report(&report).expect("a readable report");
+        let output = command.output().unwrap();
+        let report = read_report(&report).unwrap();
         (report, String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// The report of a child that exited with `code`, whatever its peak.
     fn exited_with(report: Option<Report>) -> Option<c_int> {
         match report {
             Some(Report::Ended { status, .. }) if libc::WIFEXITED(status) => {
@@ -656,14 +637,9 @@ mod tests {
 
     const SURVIVES_SIGUSR1: &str = "kill -USR1 $$; echo survived; exit 3";
 
-    /// **The child inherits the signal mask the measuring launcher started
-    /// with**, as it would have inherited it with no launcher between: a
-    /// signal blocked there stays blocked, so the child does not die of it.
     #[test]
-    fn the_child_inherits_the_launchers_blocked_signals() {
+    fn child_inherits_blocked_and_ignored_signals_while_defaults_kill() {
         fn block_sigusr1() -> io::Result<()> {
-            // SAFETY: the set is this function's own; `sigprocmask` is
-            // async-signal-safe.
             unsafe {
                 let mut set: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut set);
@@ -677,16 +653,8 @@ mod tests {
         let (report, stdout) = launch_inheriting("inherited-mask", SURVIVES_SIGUSR1, block_sigusr1);
         assert_eq!(stdout, "survived\n");
         assert_eq!(exited_with(report), Some(3));
-    }
 
-    /// **A signal the measuring launcher inherited as ignored stays ignored
-    /// for the child**, rather than being reset to the default along with
-    /// those the launcher ignores only to shield itself.
-    #[test]
-    fn the_child_inherits_the_launchers_ignored_signals() {
         fn ignore_sigusr1() -> io::Result<()> {
-            // SAFETY: ignoring a signal installs no code to run; `signal` is
-            // async-signal-safe here.
             if unsafe { libc::signal(libc::SIGUSR1, libc::SIG_IGN) } == libc::SIG_ERR {
                 return Err(io::Error::last_os_error());
             }
@@ -696,28 +664,13 @@ mod tests {
             launch_inheriting("inherited-ignored", SURVIVES_SIGUSR1, ignore_sigusr1);
         assert_eq!(stdout, "survived\n");
         assert_eq!(exited_with(report), Some(3));
-    }
 
-    /// The default dispositions the measuring launcher shields itself from
-    /// are the child's again: with nothing inherited, the same child dies of
-    /// the signal, which is what makes the two tests above about
-    /// inheritance.
-    #[test]
-    fn the_child_without_inherited_signal_state_dies_of_sigusr1() {
         let (report, stdout) = launch_inheriting("no-inherited", SURVIVES_SIGUSR1, || Ok(()));
         assert_eq!(stdout, "");
-        match report {
-            Some(Report::Ended { status, .. }) => {
-                assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGUSR1);
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_partial_or_foreign_report_is_unreadable() {
-        for text in ["", "ended 0", "ended 0 12 extra", "started 1", "ended x 1"] {
-            assert_eq!(parse_report(text), None, "{text:?}");
-        }
+        assert!(matches!(
+            report,
+            Some(Report::Ended { status, .. })
+                if libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGUSR1
+        ));
     }
 }

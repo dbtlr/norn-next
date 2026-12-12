@@ -542,137 +542,80 @@ mod tests {
     use crate::words::AMBIGUOUS_STEMS;
 
     #[test]
-    fn every_length_mixture_sums_to_one_thousand() {
+    fn shipped_profiles_validate_and_hold_scale_ambiguity_and_symlink_invariants() {
         for mixture in [LONG_TAILED_BODY, COMPACT_BODY] {
             let total: u32 = mixture.iter().map(|b| b.weight_per_mille).sum();
             assert_eq!(total, 1000, "a length mixture must sum to 1000 per mille");
-        }
-    }
-
-    #[test]
-    fn every_length_bucket_is_a_nonempty_range() {
-        for mixture in [LONG_TAILED_BODY, COMPACT_BODY] {
             for bucket in mixture {
-                assert!(
-                    bucket.max_bytes >= bucket.min_bytes,
-                    "a length bucket must not run backwards"
-                );
+                assert!(bucket.max_bytes >= bucket.min_bytes);
             }
         }
-    }
-
-    /// The distribution's headline property, asserted as arithmetic rather
-    /// than left to a comment: the long-tailed mixture averages about 4.5 KiB
-    /// per body, roughly twenty times a few-short-paragraphs body.
-    #[test]
-    fn the_long_tailed_mixture_means_about_four_and_a_half_kibibytes() {
         let mean: u64 = LONG_TAILED_BODY
             .iter()
             .map(|b| {
                 u64::from(b.weight_per_mille) * ((b.min_bytes + b.max_bytes) as u64 / 2) / 1000
             })
             .sum();
-        assert!(
-            (4_000..=5_200).contains(&mean),
-            "long-tailed mixture mean drifted to {mean} bytes"
-        );
-    }
+        assert!((4_000..=5_200).contains(&mean), "mean drifted to {mean}");
 
-    #[test]
-    fn profile_names_are_unique() {
         let mut names = Profile::names();
         names.sort_unstable();
         let count = names.len();
         names.dedup();
         assert_eq!(names.len(), count, "two profiles share a name");
-    }
 
-    #[test]
-    fn the_gate_and_soak_profiles_hold_their_declared_scale() {
         let realistic = Profile::by_name("realistic").expect("realistic profile");
-        assert!(
-            (1_500..=2_500).contains(&realistic.docs),
-            "the per-PR gate profile is a ~2k-document profile"
-        );
+        assert!((1_500..=2_500).contains(&realistic.docs));
         let soak = Profile::by_name("soak").expect("soak profile");
-        assert!(soak.docs >= 5_000, "the soak profile is a >=5k profile");
-    }
-
-    #[test]
-    fn no_profile_asks_for_more_classes_than_the_stem_pool_holds() {
-        for profile in Profile::all() {
+        assert!(soak.docs >= 5_000);
+        for calibrated in [realistic, soak] {
             assert!(
-                profile.ambiguity.classes <= AMBIGUOUS_STEMS.len(),
-                "{} asks for more ambiguity classes than the stem pool holds",
-                profile.name
+                calibrated.ambiguity.k > 5,
+                "{} carries k={}, which never reaches the candidate bound",
+                calibrated.name,
+                calibrated.ambiguity.k
             );
         }
-    }
 
-    #[test]
-    fn every_shipped_profile_validates() {
         for profile in Profile::all() {
             assert_eq!(profile.validate(), Ok(()), "{}", profile.name);
+            assert!(
+                profile.ambiguity.classes <= AMBIGUOUS_STEMS.len(),
+                "{}",
+                profile.name
+            );
+            assert!(
+                profile.ambiguity.classes * profile.ambiguity.k <= profile.docs,
+                "{}",
+                profile.name
+            );
+            assert_eq!(profile.symlinks.species_present(), 4, "{}", profile.name);
         }
     }
 
     #[test]
-    fn a_profile_with_no_directories_is_refused_by_name() {
-        let mut profile = Profile::by_name("tiny").expect("tiny profile");
-        profile.dirs.top_level = 0;
-        let problem = profile
+    fn profile_validation_refuses_bad_directories_and_skewed_weights() {
+        let mut no_dirs = Profile::by_name("tiny").expect("tiny profile");
+        no_dirs.dirs.top_level = 0;
+        let problem = no_dirs
             .validate()
             .expect_err("zero directories must be refused");
-        assert!(problem.contains("dirs.top_level"), "{problem}");
-        assert!(problem.contains("tiny"), "{problem}");
-    }
+        assert!(
+            problem.contains("dirs.top_level") && problem.contains("tiny"),
+            "{problem}"
+        );
 
-    #[test]
-    fn a_profile_whose_weights_do_not_sum_is_refused() {
         const SKEWED: &[LengthBucket] = &[LengthBucket {
             weight_per_mille: 900,
             min_bytes: 100,
             max_bytes: 200,
         }];
-        let mut profile = Profile::by_name("tiny").expect("tiny profile");
-        profile.body.length = SKEWED;
-        let problem = profile
+        let mut skewed = Profile::by_name("tiny").expect("tiny profile");
+        skewed.body.length = SKEWED;
+        let problem = skewed
             .validate()
             .expect_err("a short weight sum must be refused");
         assert!(problem.contains("900 per mille"), "{problem}");
-    }
-
-    #[test]
-    fn the_calibrated_profiles_carry_classes_past_the_candidate_bound() {
-        // A bounded candidate list carries five entries. A class of five or
-        // fewer never meets the bound, so a measurement against it cannot
-        // show truncation happening.
-        for name in ["realistic", "soak"] {
-            let profile = Profile::by_name(name).unwrap_or_else(|| panic!("{name} profile"));
-            assert!(
-                profile.ambiguity.k > 5,
-                "{name} carries k={}, which never reaches the candidate bound",
-                profile.ambiguity.k
-            );
-        }
-    }
-
-    /// Every shipped profile carries all four species.
-    ///
-    /// A profile missing one emits a tree that answers three of the four
-    /// questions a symbolic link poses, and nothing else in the suite would
-    /// say which one went missing.
-    #[test]
-    fn every_shipped_profile_carries_every_symlink_species() {
-        for profile in Profile::all() {
-            assert_eq!(
-                profile.symlinks.species_present(),
-                4,
-                "{} declares {:?}, which leaves a species out of its tree",
-                profile.name,
-                profile.symlinks
-            );
-        }
     }
 
     #[test]
@@ -685,18 +628,5 @@ mod tests {
         };
         assert_eq!(one_species.total(), 3);
         assert_eq!(one_species.species_present(), 1);
-    }
-
-    #[test]
-    fn ambiguity_classes_never_claim_more_documents_than_a_profile_has() {
-        for profile in Profile::all() {
-            let claimed = profile.ambiguity.classes * profile.ambiguity.k;
-            assert!(
-                claimed <= profile.docs,
-                "{}'s ambiguity classes claim {claimed} of {} documents",
-                profile.name,
-                profile.docs
-            );
-        }
     }
 }

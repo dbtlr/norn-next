@@ -163,23 +163,16 @@ mod tests {
     }
 
     #[test]
-    fn directory_count_follows_the_declared_shape() {
+    fn directories_shape_uniqueness_and_placement_skew() {
         assert_eq!(directories(&shape(3, 0, 4)).len(), 3);
         assert_eq!(directories(&shape(3, 1, 2)).len(), 3 + 6);
-        assert_eq!(directories(&shape(10, 2, 3)).len(), 10 * (1 + 3 + 9));
-    }
-
-    #[test]
-    fn directories_are_seed_independent_and_unique() {
         let dirs = directories(&shape(10, 2, 3));
+        assert_eq!(dirs.len(), 10 * (1 + 3 + 9));
         let mut sorted = dirs.clone();
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), dirs.len(), "a directory is listed twice");
-    }
 
-    #[test]
-    fn skew_concentrates_placement_into_the_earlier_directories() {
         let mut uniform = Rng::new(4);
         let mut skewed = Rng::new(4);
         let uniform_total: usize = (0..2000).map(|_| skewed_index(&mut uniform, 100, 0)).sum();
@@ -191,18 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguity_classes_land_at_the_declared_size() {
-        let profile = Profile::by_name("ambiguous").expect("ambiguous profile");
-        let dirs = directories(&profile.dirs);
-        let mut rng = Rng::new(11);
-        let plan = plan(&mut rng, &profile, &dirs);
-        let (classes, largest) = ambiguity_of(&plan);
-        assert_eq!(classes, profile.ambiguity.classes);
-        assert_eq!(largest, profile.ambiguity.k);
-    }
-
-    #[test]
-    fn a_plan_holds_the_declared_document_count_at_distinct_paths() {
+    fn plan_holds_distinct_paths_and_declared_ambiguity_classes() {
         for profile in Profile::all() {
             let dirs = directories(&profile.dirs);
             let mut rng = Rng::new(7);
@@ -213,6 +195,9 @@ mod tests {
             let total = paths.len();
             paths.dedup();
             assert_eq!(paths.len(), total, "{} plans a path twice", profile.name);
+            let (classes, largest) = ambiguity_of(&plan);
+            assert_eq!(classes, profile.ambiguity.classes, "{}", profile.name);
+            assert_eq!(largest, profile.ambiguity.k, "{}", profile.name);
         }
     }
 }

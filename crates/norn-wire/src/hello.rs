@@ -678,11 +678,10 @@ mod tests {
         )
     }
 
-    /// The MAC input, written out by hand from the contract: every length is
-    /// a literal here, not a computed one, so a change to the builder's order,
-    /// prefix width, byte order or separator fails this.
+    /// MAC input byte layout, IPv6 bracket formatting, coverage of every field
+    /// and nonce, wire vocabulary parity, and dialer rebuild parity.
     #[test]
-    fn the_mac_input_is_the_bytes_the_contract_spells() {
+    fn mac_input_contract_and_field_coverage() {
         let mut expected: Vec<u8> = Vec::new();
         expected.extend_from_slice(b"norn-hello-v1\x00");
         expected.extend_from_slice(b"\x00\x00\x00\x20");
@@ -697,14 +696,9 @@ mod tests {
         expected.extend_from_slice(b"\x00\x00\x00\x07serving");
         expected.extend_from_slice(b"\x00\x00\x00\x0f127.0.0.1:28472");
         expected.extend_from_slice(b"\x00\x00\x00\x0f127.0.0.1:54121");
-
         assert_eq!(facts().mac_input(&nonce()), expected);
-    }
 
-    /// An IPv6 end is written in brackets in the MAC input as on the wire.
-    #[test]
-    fn an_ipv6_end_is_written_in_brackets_in_the_mac_input() {
-        let facts = HelloFacts::new(
+        let v6_facts = HelloFacts::new(
             HelloChannel::Live,
             BuildIdentity::new("b"),
             HelloLaunch::Auto,
@@ -712,15 +706,9 @@ mod tests {
             address("[::1]:28471"),
             address("[::1]:50000"),
         );
-        let input = facts.mac_input(&nonce());
         let tail: &[u8] = b"\x00\x00\x00\x0b[::1]:28471\x00\x00\x00\x0b[::1]:50000";
-        assert!(input.ends_with(tail), "{input:?}");
-    }
+        assert!(v6_facts.mac_input(&nonce()).ends_with(tail));
 
-    /// Every covered field is covered: changing any one of them, or the
-    /// nonce, changes the input.
-    #[test]
-    fn changing_any_covered_field_changes_the_mac_input() {
         let base = facts().mac_input(&nonce());
         let build = BuildIdentity::new("0.1.0+3f2a9c1e");
         let host = address("127.0.0.1:28472");
@@ -730,7 +718,7 @@ mod tests {
             HelloLaunch::Explicit,
             HelloState::Serving,
         );
-        let variants = [
+        for (field, variant) in [
             (
                 "channel",
                 HelloFacts::new(HelloChannel::Live, build, explicit, serving, host, client),
@@ -776,9 +764,8 @@ mod tests {
                     address("127.0.0.1:54122"),
                 ),
             ),
-        ];
-        for (field, facts) in variants {
-            assert_ne!(facts.mac_input(&nonce()), base, "{field} is not covered");
+        ] {
+            assert_ne!(variant.mac_input(&nonce()), base, "{field} is not covered");
         }
         let mut other = *nonce().as_bytes();
         other[31] ^= 1;
@@ -787,33 +774,39 @@ mod tests {
             base,
             "the nonce is not covered"
         );
-    }
 
-    /// The host and the dialer build the input from the same answer: what
-    /// the host serializes, the dialer reads back to the same facts and the
-    /// same bytes. The answer's `version` and `mac` are not among them.
-    #[test]
-    fn a_dialer_rebuilds_the_hosts_mac_input_from_the_answer_it_reads() {
         let sent = HelloAnswer::new(facts(), [7; 32]);
         let json = serde_json::to_string(&sent).expect("an answer as JSON");
         let read: HelloAnswer = serde_json::from_str(&json).expect("reading the answer");
         assert_eq!(read, sent);
-        assert_eq!(
-            read.facts().mac_input(&nonce()),
-            facts().mac_input(&nonce())
-        );
+        assert_eq!(read.facts().mac_input(&nonce()), base);
         assert_eq!(read.mac(), Some([7; 32]));
-
-        let other_mac = HelloAnswer::new(facts(), [9; 32]);
         assert_eq!(
-            other_mac.facts().mac_input(&nonce()),
-            sent.facts().mac_input(&nonce()),
+            HelloAnswer::new(facts(), [9; 32])
+                .facts()
+                .mac_input(&nonce()),
+            base,
             "the MAC does not cover itself"
         );
+
+        for channel in [HelloChannel::Dev, HelloChannel::Live] {
+            assert_eq!(
+                serde_json::to_value(channel).expect("json"),
+                channel.as_str()
+            );
+        }
+        for launch in [HelloLaunch::Explicit, HelloLaunch::Auto] {
+            assert_eq!(serde_json::to_value(launch).expect("json"), launch.as_str());
+        }
+        for state in [HelloState::Serving, HelloState::Draining] {
+            assert_eq!(serde_json::to_value(state).expect("json"), state.as_str());
+        }
     }
 
+    /// Hello request/answer JSON encoding, nonce hex round-trip, body cap,
+    /// and v1 forward-compatibility ignoring unknown fields.
     #[test]
-    fn an_answer_is_written_as_the_contract_spells_it() {
+    fn hello_wire_encoding_and_unknown_field_tolerance() {
         let answer = HelloAnswer::new(facts(), [0xab; 32]);
         assert_eq!(
             serde_json::to_string(&answer).expect("an answer as JSON"),
@@ -826,31 +819,40 @@ mod tests {
                 "ab".repeat(32)
             )
         );
-    }
+        let bytes = serde_json::to_vec(&answer).expect("json");
+        assert!(bytes.len() * 4 < HELLO_BODY_BYTES, "{}", bytes.len());
 
-    /// A v1 reader ignores a field it does not know, which is how a later
-    /// build adds one to the answer without a new route.
-    #[test]
-    fn an_answer_reader_ignores_a_field_it_does_not_know() {
-        let json = concat!(
+        let with_extra = concat!(
             r#"{"version":1,"channel":"live","build":"b","launch":"auto","#,
             r#""state":"draining","host":"[::1]:28471","client":"[::1]:50000","#,
             r#""mac":"00","uptime_seconds":12}"#
         );
-        let read: HelloAnswer = serde_json::from_str(json).expect("an answer with a new field");
+        let read: HelloAnswer =
+            serde_json::from_str(with_extra).expect("an answer with a new field");
         assert_eq!(read.facts().channel(), HelloChannel::Live);
         assert_eq!(read.facts().launch(), HelloLaunch::Auto);
         assert_eq!(read.facts().state(), HelloState::Draining);
         assert_eq!(read.facts().host(), address("[::1]:28471"));
+        assert_eq!(read.mac(), None);
+
+        assert_eq!(Nonce::from_hex(&nonce().to_hex()), Some(nonce()));
+        assert_eq!(nonce().to_hex().len(), 64);
+
+        let request = HelloRequest::new("default", &nonce());
+        let json = serde_json::to_string(&request).expect("a request as JSON");
         assert_eq!(
-            read.mac(),
-            None,
-            "a MAC that is not 64 hex digits reads as none"
+            json,
+            r#"{"label":"default","nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}"#
         );
+        let read: HelloRequest = serde_json::from_str(&json).expect("reading it back");
+        assert_eq!(read.label(), "default");
+        assert_eq!(read.nonce(), Some(nonce()));
     }
 
+    /// Address normalization (IPv4-mapped IPv6 and IPv6 scope stripping),
+    /// invalid socket address rejection, and loopback-only dialability.
     #[test]
-    fn a_mapped_address_is_normalized_to_ipv4_and_an_ipv6_one_loses_its_scope() {
+    fn hello_address_normalization_and_dialability() {
         let mapped = SocketAddr::V6(SocketAddrV6::new(
             Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
             28472,
@@ -865,8 +867,6 @@ mod tests {
             address("127.0.0.1:1")
         );
 
-        // The facts hold the normalized form, written that way, and a mapped
-        // form read off the wire is normalized too.
         let facts = HelloFacts::new(
             HelloChannel::Dev,
             BuildIdentity::new("b"),
@@ -885,10 +885,7 @@ mod tests {
         }))
         .expect("facts with a mapped host");
         assert_eq!(read, facts);
-    }
 
-    #[test]
-    fn an_address_that_is_not_ip_and_port_does_not_read() {
         for host in ["localhost:28472", "127.0.0.1", "::1:28472", ""] {
             let read = serde_json::from_value::<HelloFacts>(serde_json::json!({
                 "channel": "dev", "build": "b", "launch": "explicit", "state": "serving",
@@ -896,42 +893,25 @@ mod tests {
             }));
             assert!(read.is_err(), "`{host}` read as an address");
         }
+
+        assert!(is_dialable(address("127.0.0.1:28472")));
+        assert!(is_dialable(address("127.0.0.2:28472")));
+        assert!(is_dialable(address("[::1]:28472")));
+        assert!(is_dialable(SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+            1,
+            0,
+            0
+        ))));
+        assert!(!is_dialable(address("0.0.0.0:28472")));
+        assert!(!is_dialable(address("192.0.2.1:28472")));
+        assert!(!is_dialable(address("[::]:28472")));
     }
 
+    /// Object-only parsing, duplicate-key rejection (known or unknown), and
+    /// strict 64-lowercase-hex decoding for both nonces and MACs.
     #[test]
-    fn the_vocabularies_spell_on_the_wire_what_the_mac_input_holds() {
-        for channel in [HelloChannel::Dev, HelloChannel::Live] {
-            assert_eq!(
-                serde_json::to_value(channel).expect("json"),
-                channel.as_str()
-            );
-        }
-        for launch in [HelloLaunch::Explicit, HelloLaunch::Auto] {
-            assert_eq!(serde_json::to_value(launch).expect("json"), launch.as_str());
-        }
-        for state in [HelloState::Serving, HelloState::Draining] {
-            assert_eq!(serde_json::to_value(state).expect("json"), state.as_str());
-        }
-    }
-
-    #[test]
-    fn a_request_is_written_as_the_contract_spells_it() {
-        let request = HelloRequest::new("default", &nonce());
-        let json = serde_json::to_string(&request).expect("a request as JSON");
-        assert_eq!(
-            json,
-            r#"{"label":"default","nonce":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"}"#
-        );
-        let read: HelloRequest = serde_json::from_str(&json).expect("reading it back");
-        assert_eq!(read.label(), "default");
-        assert_eq!(read.nonce(), Some(nonce()));
-    }
-
-    /// A body of the request's shape parses whatever its label and nonce say,
-    /// so the host can answer a bad nonce as a refused hello; a body of
-    /// another shape does not parse at all.
-    #[test]
-    fn a_malformed_nonce_parses_as_a_request_and_reads_as_no_nonce() {
+    fn hello_strict_object_duplicate_keys_and_hex_boundaries() {
         let digits = nonce().to_hex();
         for bad in [
             digits.to_uppercase(),
@@ -965,6 +945,38 @@ mod tests {
                 "{not_a_request} parsed as a hello request"
             );
         }
+
+        for twice in [
+            format!(r#"{{"label":"a","label":"b","nonce":"{digits}"}}"#),
+            format!(r#"{{"label":"a","nonce":"{digits}","nonce":"{digits}"}}"#),
+        ] {
+            assert!(
+                serde_json::from_str::<HelloRequest>(&twice).is_err(),
+                "`{twice}` read as a hello request"
+            );
+        }
+        let answer = serde_json::to_string(&HelloAnswer::new(facts(), [1; 32])).expect("json");
+        for twice in [
+            answer.replacen(r#""mac":"#, r#""mac":"00","mac":"#, 1),
+            answer.replacen('{', r#"{"extra":0,"extra":{"a":[1,true]},"#, 1),
+        ] {
+            assert!(
+                serde_json::from_str::<HelloAnswer>(&twice).is_err(),
+                "{twice}"
+            );
+        }
+        let extra = answer.replacen('{', r#"{"extra":{"a":[1,true]},"#, 1);
+        assert!(serde_json::from_str::<HelloAnswer>(&extra).is_ok());
+
+        let json = serde_json::to_value(HelloAnswer::new(facts(), [0x5a; 32])).expect("json");
+        for digits in [62, 66, 128] {
+            let mut answer = json.clone();
+            answer["mac"] = serde_json::Value::String("5a".repeat(digits / 2));
+            let read: HelloAnswer = serde_json::from_value(answer).expect("an answer");
+            assert_eq!(read.mac(), None, "a {digits}-digit MAC read as one");
+        }
+        let read: HelloAnswer = serde_json::from_value(json).expect("an answer");
+        assert_eq!(read.mac(), Some([0x5a; 32]));
     }
 
     fn expectation() -> HelloExpectation {
@@ -975,53 +987,40 @@ mod tests {
         }
     }
 
+    /// Connection verification checks channel, host, and client after
+    /// normalizing both dialer addresses.
     #[test]
-    fn facts_that_state_this_connection_pass() {
+    fn hello_connection_check_and_normalization() {
         assert_eq!(facts().check_connection(&expectation()), Ok(()));
-    }
-
-    #[test]
-    fn facts_naming_another_channel_or_either_other_end_are_refused() {
-        let other_channel = HelloExpectation {
-            channel: HelloChannel::Live,
-            ..expectation()
-        };
         assert_eq!(
-            facts().check_connection(&other_channel),
+            facts().check_connection(&HelloExpectation {
+                channel: HelloChannel::Live,
+                ..expectation()
+            }),
             Err(HelloMismatch::Channel)
         );
-        let other_port = HelloExpectation {
-            dialed: address("127.0.0.1:28471"),
-            ..expectation()
-        };
         assert_eq!(
-            facts().check_connection(&other_port),
+            facts().check_connection(&HelloExpectation {
+                dialed: address("127.0.0.1:28471"),
+                ..expectation()
+            }),
             Err(HelloMismatch::Host)
         );
-        // The client's own port on a second loopback address: only the IP
-        // differs, and that is a different end.
-        let other_address = HelloExpectation {
-            local: address("127.0.0.2:54121"),
-            ..expectation()
-        };
         assert_eq!(
-            facts().check_connection(&other_address),
+            facts().check_connection(&HelloExpectation {
+                local: address("127.0.0.2:54121"),
+                ..expectation()
+            }),
             Err(HelloMismatch::Client)
         );
-        let other_source_port = HelloExpectation {
-            local: address("127.0.0.1:54122"),
-            ..expectation()
-        };
         assert_eq!(
-            facts().check_connection(&other_source_port),
+            facts().check_connection(&HelloExpectation {
+                local: address("127.0.0.1:54122"),
+                ..expectation()
+            }),
             Err(HelloMismatch::Client)
         );
-    }
 
-    /// The dialer's own addresses are normalized the way the host's are, so
-    /// a dual-stack dialer's mapped spelling compares equal.
-    #[test]
-    fn the_dialers_addresses_are_normalized_before_they_are_compared() {
         let mapped = |port| {
             SocketAddr::V6(SocketAddrV6::new(
                 Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
@@ -1030,25 +1029,18 @@ mod tests {
                 0,
             ))
         };
-        let expected = HelloExpectation {
-            channel: HelloChannel::Dev,
-            dialed: mapped(28472),
-            local: mapped(54121),
-        };
-        assert_eq!(facts().check_connection(&expected), Ok(()));
-    }
-
-    /// The contract's example answer fits the body cap with room to spare,
-    /// so the cap refuses only what no host writes.
-    #[test]
-    fn an_answer_fits_the_hello_body_cap() {
-        let answer = HelloAnswer::new(facts(), [0xab; 32]);
-        let bytes = serde_json::to_vec(&answer).expect("json");
-        assert!(bytes.len() * 4 < HELLO_BODY_BYTES, "{}", bytes.len());
+        assert_eq!(
+            facts().check_connection(&HelloExpectation {
+                channel: HelloChannel::Dev,
+                dialed: mapped(28472),
+                local: mapped(54121),
+            }),
+            Ok(())
+        );
     }
 
     #[test]
-    fn a_mismatch_says_verification_failed_and_names_both_causes() {
+    fn hello_mismatch_and_failure_rendering() {
         for mismatch in [
             HelloMismatch::NotAnAnswer,
             HelloMismatch::Mac,
@@ -1067,12 +1059,7 @@ mod tests {
                 "{text}"
             );
         }
-    }
 
-    /// A 401 carries no MAC, so a listener that refused the hello is no more
-    /// verified than one whose MAC failed: the failure reads the same.
-    #[test]
-    fn a_refused_hello_says_verification_failed_and_names_both_causes() {
         let address = address("127.0.0.1:28472");
         for failure in [
             HelloFailure::HelloRefused { address },
@@ -1096,20 +1083,14 @@ mod tests {
         }
         let refused = HelloFailure::HelloRefused { address }.to_string();
         assert!(refused.contains("serve/hello-refused"), "{refused}");
-    }
 
-    /// The one unverified answer reported for what it said rather than as a
-    /// failed verification.
-    #[test]
-    fn a_listener_saying_the_token_file_is_unreadable_is_reported_as_its_word() {
-        let address = address("127.0.0.1:28472");
-        let text = HelloFailure::ListenerSaysTokenFileUnreadable { address }.to_string();
+        let unreadable = HelloFailure::ListenerSaysTokenFileUnreadable { address }.to_string();
         assert!(
-            text.contains("a listener at 127.0.0.1:28472 said the token file is unreadable"),
-            "{text}"
+            unreadable.contains("a listener at 127.0.0.1:28472 said the token file is unreadable"),
+            "{unreadable}"
         );
-        assert!(text.contains("unverified"), "{text}");
-        assert!(!text.contains("verification failed"), "{text}");
+        assert!(unreadable.contains("unverified"), "{unreadable}");
+        assert!(!unreadable.contains("verification failed"), "{unreadable}");
     }
 
     #[test]
@@ -1129,8 +1110,6 @@ mod tests {
             HelloReply::read(500, &unreadable),
             HelloReply::TokenFileUnreadable
         );
-        // A code under the other status, another code, and no envelope at
-        // all are none of those.
         assert_eq!(HelloReply::read(500, &refused), HelloReply::Unrecognized);
         assert_eq!(HelloReply::read(401, &unreadable), HelloReply::Unrecognized);
         let unauthorized = envelope(crate::ErrorDetail::unauthorized());
@@ -1140,76 +1119,5 @@ mod tests {
         );
         assert_eq!(HelloReply::read(404, b""), HelloReply::Unrecognized);
         assert_eq!(HelloReply::read(401, b"no"), HelloReply::Unrecognized);
-    }
-
-    #[test]
-    fn only_a_loopback_address_is_dialable() {
-        assert!(is_dialable(address("127.0.0.1:28472")));
-        assert!(is_dialable(address("127.0.0.2:28472")));
-        assert!(is_dialable(address("[::1]:28472")));
-        assert!(is_dialable(SocketAddr::V6(SocketAddrV6::new(
-            Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
-            1,
-            0,
-            0
-        ))));
-        assert!(!is_dialable(address("0.0.0.0:28472")));
-        assert!(!is_dialable(address("192.0.2.1:28472")));
-        assert!(!is_dialable(address("[::]:28472")));
-    }
-
-    #[test]
-    fn a_nonce_round_trips_through_its_hex() {
-        assert_eq!(Nonce::from_hex(&nonce().to_hex()), Some(nonce()));
-        assert_eq!(nonce().to_hex().len(), 64);
-    }
-
-    /// A key given twice is refused rather than read as whichever came last,
-    /// as the answer's reader refuses one: the request and the answer read one
-    /// grammar of objects.
-    #[test]
-    fn a_request_refuses_a_key_given_twice() {
-        let digits = nonce().to_hex();
-        for twice in [
-            format!(r#"{{"label":"a","label":"b","nonce":"{digits}"}}"#),
-            format!(r#"{{"label":"a","nonce":"{digits}","nonce":"{digits}"}}"#),
-        ] {
-            assert!(
-                serde_json::from_str::<HelloRequest>(&twice).is_err(),
-                "`{twice}` read as a hello request"
-            );
-        }
-        let answer = serde_json::to_string(&HelloAnswer::new(facts(), [1; 32])).expect("json");
-        for twice in [
-            answer.replacen(r#""mac":"#, r#""mac":"00","mac":"#, 1),
-            // A key this build does not know is ignored, but not given twice:
-            // each key once is the grammar, known or not.
-            answer.replacen('{', r#"{"extra":0,"extra":{"a":[1,true]},"#, 1),
-        ] {
-            assert!(
-                serde_json::from_str::<HelloAnswer>(&twice).is_err(),
-                "{twice}"
-            );
-        }
-        let extra = answer.replacen('{', r#"{"extra":{"a":[1,true]},"#, 1);
-        assert!(
-            serde_json::from_str::<HelloAnswer>(&extra).is_ok(),
-            "an unknown key given once is ignored: {extra}"
-        );
-    }
-
-    /// A MAC is 64 digits exactly: a decode of any other even width, short or
-    /// long, is no MAC rather than the first 32 bytes of one.
-    #[test]
-    fn a_mac_of_any_width_but_sixty_four_digits_reads_as_none() {
-        let json = serde_json::to_value(HelloAnswer::new(facts(), [0x5a; 32])).expect("json");
-        for digits in [62, 66, 128] {
-            let mut answer = json.clone();
-            answer["mac"] = serde_json::Value::String("5a".repeat(digits / 2));
-            let read: HelloAnswer = serde_json::from_value(answer).expect("an answer");
-            assert_eq!(read.mac(), None, "a {digits}-digit MAC read as one");
-        }
-        let read: HelloAnswer = serde_json::from_value(json).expect("an answer");
-        assert_eq!(read.mac(), Some([0x5a; 32]));
     }
 }

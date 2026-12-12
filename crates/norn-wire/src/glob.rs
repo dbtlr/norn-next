@@ -900,11 +900,9 @@ mod tests {
             .matches(subject, case)
     }
 
-    /// **Under the fold, a literal letter matches either ASCII case of
-    /// itself; without it, only itself.** Every other literal — a digit, a
-    /// dot, a separator — compares as itself either way.
+    /// Case folding (ASCII-only vs exact), wildcards, and non-exponential matching.
     #[test]
-    fn a_literal_letter_matches_its_other_ascii_case_only_under_the_fold() {
+    fn case_fold_ascii_exact_wildcards_and_linear_bound() {
         for (pattern, subject) in [
             ("archive/**", "Archive/norn/glossary.md"),
             ("Archive/**", "archive/deep/term.md"),
@@ -920,38 +918,22 @@ mod tests {
                 "{pattern} vs {subject}"
             );
         }
-        // The fold is a case fold and nothing wider: a different letter, digit
-        // or separator still refuses.
         assert!(!matches("v1.md", "v2.md", CaseFold::Ascii));
         assert!(!matches("a-b", "a_b", CaseFold::Ascii));
         assert!(!matches("a/b", "a\\b", CaseFold::Ascii));
-        // `@` and `` ` `` sit one byte beside `A` and `a`, and are not letters.
         assert!(!matches("@", "`", CaseFold::Ascii));
         assert!(!matches("[", "{", CaseFold::Ascii));
-    }
 
-    /// **A letter outside ASCII keeps its case under the fold.** `É` and `é`
-    /// are two characters to a glob on every root.
-    #[test]
-    fn a_letter_outside_ascii_never_folds() {
+        // Letters outside ASCII never fold.
         for case in [CaseFold::Exact, CaseFold::Ascii] {
             assert!(!matches("Été/**", "été/x.md", case), "{case:?}");
             assert!(!matches("ÉTÉ", "été", case), "{case:?}");
             assert!(matches("Été/**", "Été/x.md", case), "{case:?}");
         }
-        // The ASCII letters beside them still fold.
         assert!(matches("Été/**", "ÉTé/x.md", CaseFold::Ascii));
         assert!(!matches("Été/**", "ÉTé/x.md", CaseFold::Exact));
-    }
 
-    /// **The wildcards mean the same under either case.** `?` takes one
-    /// character that is not `/`, `*` a run within a segment, and `**` a run
-    /// of segments; the fold changes only how the literals around them
-    /// compare.
-    #[test]
-    fn the_wildcards_mean_the_same_under_either_case() {
         let cases: &[(&str, &str, bool, bool)] = &[
-            // (pattern, subject, exact, folded)
             ("note?.md", "NoteX.MD", false, true),
             ("note?.md", "note/.md", false, false),
             ("note?.md", "Note.md", false, false),
@@ -977,6 +959,14 @@ mod tests {
                 "{pattern} vs {subject}, folded"
             );
         }
+
+        // Wildcard backtracking remains bounded under folding.
+        let pattern = Pattern::parse(&format!("{}B", "A*".repeat(12))).expect("a pattern");
+        let subject = "a".repeat(64);
+        let started = std::time::Instant::now();
+        assert!(!pattern.matches(&subject, CaseFold::Ascii));
+        assert!(pattern.matches(&format!("{subject}b"), CaseFold::Ascii));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     fn capturing(pattern: &str) -> Pattern {
@@ -992,11 +982,9 @@ mod tests {
         )
     }
 
-    /// **A capture is a whole segment `<name>`, read only where captures
-    /// are.** It matches one segment as a whole-segment `*` does; the plain
-    /// reading keeps `<name>` the literal segment it spells.
+    /// Named captures match whole segments and bind uniquely or report ambiguity.
     #[test]
-    fn a_capture_matches_one_segment_as_a_whole_segment_star_does() {
+    fn captures_matching_and_binding() {
         let pattern = capturing("projects/<project>/**");
         assert_eq!(pattern.captures().collect::<Vec<_>>(), ["project"]);
         for subject in ["projects/norn/a.md", "projects/norn", "projects/x/y/z.md"] {
@@ -1009,8 +997,6 @@ mod tests {
         }
         assert!(!pattern.matches("projects", CaseFold::Exact));
         assert!(!pattern.matches("archive/norn/a.md", CaseFold::Exact));
-        // An empty segment is matched as `*` matches one; no document path
-        // holds one.
         assert_eq!(
             capturing("a/<x>/b").matches("a//b", CaseFold::Exact),
             matches("a/*/b", "a//b", CaseFold::Exact)
@@ -1019,14 +1005,8 @@ mod tests {
         assert_eq!(plain.captures().count(), 0);
         assert!(plain.matches("projects/<project>/a.md", CaseFold::Exact));
         assert!(!plain.matches("projects/norn/a.md", CaseFold::Exact));
-        // Only a whole segment captures.
         assert_eq!(capturing("p-<id>.md").captures().count(), 0);
-    }
 
-    /// **A binding every match agrees on is unique; one two matches differ
-    /// on is several, and both are named.**
-    #[test]
-    fn a_capture_binds_uniquely_or_names_two_bindings() {
         assert_eq!(
             capturing("projects/<project>/**").bind("projects/norn/tasks/a.md", CaseFold::Exact),
             Binding::Unique(bound(&[("project", "norn")]))
@@ -1042,12 +1022,10 @@ mod tests {
                 bound(&[("area", "blue")]),
             ]))
         );
-        // Two matches binding one text are one binding.
         assert_eq!(
             capturing("**/<area>/**/x.md").bind("same/same/x.md", CaseFold::Exact),
             Binding::Unique(bound(&[("area", "same")]))
         );
-        // Each of several bindings is a whole match: every capture bound.
         let Binding::Several(several) =
             capturing("<root>/**/<leaf>/**").bind("r/a/b/c.md", CaseFold::Exact)
         else {
@@ -1141,11 +1119,10 @@ mod tests {
         sets_share_a_document_path(&borrowed, case)
     }
 
-    /// **Sets share a document exactly where some document path every set
-    /// admits exists**: over `**`, `*`, `?` and literals, alone and together,
-    /// with each set read as the union of its patterns.
+    /// Sets share a document path only when a valid document path witness
+    /// exists (excluding non-`.md`, `.`/`..`, bad stems, and refused chars).
     #[test]
-    fn sets_share_a_document_exactly_where_one_document_path_meets_them_all() {
+    fn sets_share_a_document_path_cases_and_non_document_exclusions() {
         let cases: &[(&[&[&str]], bool)] = &[
             (&[&["a/*"], &["*/b.md"]], true),
             (&[&["a/**"], &["b/**"]], false),
@@ -1162,8 +1139,6 @@ mod tests {
             (&[&["a/**", "b/**"], &["b/x.md"]], true),
             (&[&["a/**", "b/**"], &["c/x.md", "d/**"]], false),
             (&[&["a.md"], &[]], false),
-            // A path's segments are not empty, so `*` alone needs one
-            // character and `**` one segment where a path stands.
             (&[&["*"], &["**"]], true),
             (&[&["x/**"], &["x/a.md"]], true),
             (&[&["x/*/y.md"], &["x/y.md"]], false),
@@ -1174,33 +1149,21 @@ mod tests {
         assert!(!share(&[&["A.md"], &["a.md"]], CaseFold::Exact));
         assert!(share(&[&["A.md"], &["a.md"]], CaseFold::Ascii));
         assert!(!share(&[&["É.md"], &["é.md"]], CaseFold::Ascii));
-    }
 
-    /// **A path no document could stand at is no witness.** Sets meeting only
-    /// at a path the document grammar refuses — no `.md` file name, a `.` or
-    /// `..` segment, a stem of nothing, `.` or `..`, a backslash or a control
-    /// character — share no document, under either fold; the extension
-    /// compares in any ASCII case under both, as the vault reads a document.
-    #[test]
-    fn sets_meeting_only_where_no_document_stands_share_none() {
         let disjoint: &[&[&[&str]]] = &[
-            // No document file name: only `shared`, a folder or a non-`.md` leaf.
             &[&["a/*.md", "shared"], &["b/*.md", "shared"]],
             &[&["notes"], &["*"]],
             &[&["*.md"], &["notes"]],
             &[&["a/*.txt"], &["a/**"]],
-            // A `.` or `..` segment, spelled or forced by wildcards.
             &[&["area/../*.md"], &["area/**"]],
             &[&["a/.?/x.md"], &["a/?./x.md"]],
             &[&["a/./x.md"], &["**"]],
             &[&["?/x.md"], &[".*/x.md"], &["*./x.md"]],
-            // A file name whose stem is nothing, `.` or `..`.
             &[&["*"], &[".md"]],
             &[&["*"], &["..md"]],
             &[&["*"], &["...md"]],
             &[&["**/?.md"], &["**/..md"]],
             &[&["*.md"], &["?"], &["??"], &["???"]],
-            // A refused character.
             &[&["a\\b.md"], &["**"]],
             &[&["a\u{1}.md"], &["*"]],
         ];
@@ -1427,17 +1390,5 @@ mod tests {
             "{:#?}",
             &problems[..problems.len().min(10)]
         );
-    }
-
-    /// **The fold keeps the matching bound.** A pattern whose stars would each
-    /// be an independent choice answers at once under the fold as without it.
-    #[test]
-    fn the_fold_keeps_the_matching_bound() {
-        let pattern = Pattern::parse(&format!("{}B", "A*".repeat(12))).expect("a pattern");
-        let subject = "a".repeat(64);
-        let started = std::time::Instant::now();
-        assert!(!pattern.matches(&subject, CaseFold::Ascii));
-        assert!(pattern.matches(&format!("{subject}b"), CaseFold::Ascii));
-        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 }

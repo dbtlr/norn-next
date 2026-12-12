@@ -147,22 +147,8 @@ mod tests {
     use crate::open::{anchor_flags, regular_flags};
     use crate::scratch::Scratch;
 
-    /// Whether this host's volumes answer a stored name: macOS, whose suite
-    /// runs on APFS.
     fn answers_here() -> bool {
         cfg!(target_os = "macos")
-    }
-
-    /// Whether the spelling cases bind here: an answering volume that folds,
-    /// where a stored name is a different question from the name asked. A
-    /// macOS scratch volume that does not fold fails the case.
-    #[track_caller]
-    fn folds_and_answers(scratch: &Scratch, case: &str) -> bool {
-        answers_here()
-            && runs_where_the_volume_folds(
-                folding(&scratch.at("")).expect("the scratch volume"),
-                case,
-            )
     }
 
     fn stored(scratch: &Scratch, folder: &str, name: &str) -> Option<OsString> {
@@ -170,93 +156,13 @@ mod tests {
         stored_name_at(folder.as_fd(), OsStr::new(name))
     }
 
-    /// **A folding macOS volume answers the spelling its folder lists**,
-    /// whichever spelling asked: another ASCII case, the composed form of a
-    /// name stored decomposed, another Unicode case, and after a case-only
-    /// rename the new spelling rather than the one the entry was made at.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: respelling the arranged entries.
-    fn a_folding_volume_answers_the_listed_spelling_whatever_asks() {
-        let scratch = Scratch::new("stored-name-spellings");
-        if !folds_and_answers(&scratch, "stored names answer the listed spelling") {
-            return;
-        }
-        scratch.place("Note.md", b"body");
-        scratch.place("re\u{301}sume\u{301}.md", b"body");
-        scratch.place("\u{c4}pfel.md", b"body");
-        scratch.directory("vault/Folder");
-        for (asked, listed) in [
-            ("note.md", "Note.md"),
-            ("NOTE.MD", "Note.md"),
-            ("Note.md", "Note.md"),
-            ("r\u{e9}sum\u{e9}.md", "re\u{301}sume\u{301}.md"),
-            ("\u{e4}pfel.md", "\u{c4}pfel.md"),
-            ("FOLDER", "Folder"),
-        ] {
-            assert_eq!(
-                stored(&scratch, "", asked).as_deref(),
-                Some(OsStr::new(listed)),
-                "{asked}"
-            );
-        }
-
-        std::fs::rename(scratch.at("Note.md"), scratch.at("note.md")).expect("the respell");
-        std::fs::rename(scratch.at("Folder"), scratch.at("fOLDER")).expect("the respell");
-        assert_eq!(
-            stored(&scratch, "", "Note.md").as_deref(),
-            Some(OsStr::new("note.md"))
-        );
-        assert_eq!(
-            stored(&scratch, "", "Folder").as_deref(),
-            Some(OsStr::new("fOLDER"))
-        );
-    }
-
-    /// **A file with several links has no stored-name answer**, so its caller
-    /// reads the listing. The volume names such a file by whichever of its
-    /// links it looked up last, which need not be the link the descriptor
-    /// was opened through: after another folder's link is looked up, a
-    /// descriptor opened here would answer that folder's spelling.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: linking and stating the arranged file.
-    fn a_file_with_several_links_has_no_stored_name() {
-        let scratch = Scratch::new("stored-name-links");
-        scratch.directory("vault/x");
-        scratch.directory("vault/y");
-        scratch.place("x/Note.md", b"body");
-        std::fs::hard_link(scratch.at("x/Note.md"), scratch.at("y/NOTE.md")).expect("a link");
-        let folder = open(scratch.at("x"), anchor_flags(), Mode::empty()).expect("the folder");
-        let entry =
-            openat(folder.as_fd(), "Note.md", regular_flags(), Mode::empty()).expect("the entry");
-        std::fs::symlink_metadata(scratch.at("y/NOTE.md")).expect("the other link");
-        assert_eq!(stored_name_of(folder.as_fd(), entry.as_fd()), None);
-        assert_eq!(stored(&scratch, "x", "Note.md"), None);
-        assert_eq!(stored(&scratch, "y", "NOTE.md"), None);
-    }
-
-    /// **An entry the open does not reach has no answer**, so its caller
-    /// reads the listing: a missing name, and a symbolic link, which the open
-    /// does not follow.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging a link.
-    fn an_entry_the_open_does_not_reach_has_no_stored_name() {
-        let scratch = Scratch::new("stored-name-unopened");
-        scratch.place("note.md", b"body");
-        std::os::unix::fs::symlink("note.md", scratch.at("link.md")).expect("a link");
-        for asked in ["gone.md", "link.md"] {
-            assert_eq!(stored(&scratch, "", asked), None, "{asked}");
-        }
-    }
-
-    /// **A query is counted once per descriptor asked**, on the hosts whose
-    /// volumes answer one, and nowhere else.
-    #[test]
-    fn a_stored_name_query_counts_once_per_descriptor() {
+    #[allow(clippy::disallowed_methods)]
+    fn stored_name_answers_listed_spelling_on_folding_macos_and_counts_queries() {
         let scratch = Scratch::new("stored-name-count");
         scratch.place("note.md", b"body");
-        let folder = open(scratch.at(""), anchor_flags(), Mode::empty()).expect("the folder");
-        let entry =
-            openat(folder.as_fd(), "note.md", regular_flags(), Mode::empty()).expect("the entry");
+        let folder = open(scratch.at(""), anchor_flags(), Mode::empty()).unwrap();
+        let entry = openat(folder.as_fd(), "note.md", regular_flags(), Mode::empty()).unwrap();
         let window = crate::reads::ReadWindow::open();
         let answer = stored_name_of(folder.as_fd(), entry.as_fd());
         let tally = window.finish();
@@ -268,5 +174,62 @@ mod tests {
             assert_eq!(tally.name_queries, 0);
         }
         assert_eq!(tally.walk_dirents + tally.write_dirents, 0);
+
+        if !(answers_here()
+            && runs_where_the_volume_folds(
+                folding(&scratch.at("")).expect("scratch volume"),
+                "stored names answer the listed spelling",
+            ))
+        {
+            return;
+        }
+        let fold = Scratch::new("stored-name-spellings");
+        fold.place("Note.md", b"body");
+        fold.place("re\u{301}sume\u{301}.md", b"body");
+        fold.place("\u{c4}pfel.md", b"body");
+        fold.directory("vault/Folder");
+        for (asked, listed) in [
+            ("note.md", "Note.md"),
+            ("NOTE.MD", "Note.md"),
+            ("r\u{e9}sum\u{e9}.md", "re\u{301}sume\u{301}.md"),
+            ("\u{e4}pfel.md", "\u{c4}pfel.md"),
+            ("FOLDER", "Folder"),
+        ] {
+            assert_eq!(
+                stored(&fold, "", asked).as_deref(),
+                Some(OsStr::new(listed))
+            );
+        }
+        std::fs::rename(fold.at("Note.md"), fold.at("note.md")).unwrap();
+        std::fs::rename(fold.at("Folder"), fold.at("fOLDER")).unwrap();
+        assert_eq!(
+            stored(&fold, "", "Note.md").as_deref(),
+            Some(OsStr::new("note.md"))
+        );
+        assert_eq!(
+            stored(&fold, "", "Folder").as_deref(),
+            Some(OsStr::new("fOLDER"))
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn hard_linked_missing_and_symlinked_entries_have_no_stored_name() {
+        let scratch = Scratch::new("stored-name-none");
+        scratch.directory("vault/x");
+        scratch.directory("vault/y");
+        scratch.place("x/Note.md", b"body");
+        std::fs::hard_link(scratch.at("x/Note.md"), scratch.at("y/NOTE.md")).unwrap();
+        let folder = open(scratch.at("x"), anchor_flags(), Mode::empty()).unwrap();
+        let entry = openat(folder.as_fd(), "Note.md", regular_flags(), Mode::empty()).unwrap();
+        std::fs::symlink_metadata(scratch.at("y/NOTE.md")).unwrap();
+        assert_eq!(stored_name_of(folder.as_fd(), entry.as_fd()), None);
+        assert_eq!(stored(&scratch, "x", "Note.md"), None);
+        assert_eq!(stored(&scratch, "y", "NOTE.md"), None);
+
+        std::os::unix::fs::symlink("x/Note.md", scratch.at("link.md")).unwrap();
+        for asked in ["gone.md", "link.md"] {
+            assert_eq!(stored(&scratch, "", asked), None, "{asked}");
+        }
     }
 }

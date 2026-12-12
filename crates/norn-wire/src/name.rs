@@ -230,10 +230,10 @@ impl std::error::Error for IllegalVaultName {}
 mod tests {
     use super::*;
 
-    /// The grammar is RFC 3986's scheme production: a lowercase letter, then
-    /// lowercase letters, digits, `+`, `.` and `-`.
+    /// RFC 3986's scheme production accepts legal names, refuses invalid ones
+    /// with their reason, and makes traversal components unspellable.
     #[test]
-    fn the_names_the_grammar_accepts() {
+    fn vault_name_grammar_accepts_refuses_and_blocks_traversal() {
         for text in [
             "a",
             "notes",
@@ -248,15 +248,7 @@ mod tests {
             assert_eq!(name.as_str(), text);
             assert_eq!(name.to_string(), text);
         }
-    }
 
-    /// Each refusal with the reason it carries. The underscore case is the one
-    /// that matters most: it is the character a person coming from a tag or a
-    /// heading reaches for first, and a vault name becomes a directory
-    /// component and an address authority, so RFC 3986's scheme production is
-    /// what it is held to and an underscore is outside it.
-    #[test]
-    fn the_names_the_grammar_refuses() {
         for (text, needle) in [
             ("", "at least one character"),
             ("Notes", "lowercase ASCII letter"),
@@ -280,13 +272,7 @@ mod tests {
                 refusal.problem()
             );
         }
-    }
 
-    /// The grammar's free consequence: the dangerous directory components are
-    /// unspellable, because a name opens with a lowercase letter and holds no
-    /// separator.
-    #[test]
-    fn the_grammar_makes_a_traversal_component_unspellable() {
         for text in [".", "..", "../..", "/", "a/../b"] {
             assert!(
                 VaultName::new(text).is_err(),
@@ -295,10 +281,10 @@ mod tests {
         }
     }
 
-    /// A name is a directory component, and a directory component has a length
-    /// every filesystem norn runs on agrees about.
+    /// A name is bounded at `NAME_MAX`, enormous inputs echo a bounded prefix,
+    /// and elision cuts cleanly at a UTF-8 character boundary.
     #[test]
-    fn a_name_is_bounded_at_the_length_a_directory_component_is() {
+    fn vault_name_length_bound_and_utf8_safe_elision() {
         let longest = format!("a{}", "x".repeat(VaultName::MAXIMUM_BYTES - 1));
         assert_eq!(longest.len(), VaultName::MAXIMUM_BYTES);
         assert_eq!(
@@ -313,39 +299,16 @@ mod tests {
             format!("{longest}{ELISION}"),
             "a name one byte past the bound lost more than its tail"
         );
-    }
 
-    /// A refusal identifies the offender rather than reproducing it. What is
-    /// offered as a name is any string at all — a megabyte of one arrives off
-    /// the wire — so the echo is cut at the bound the problem already states,
-    /// and the refusal a person reads stays a line rather than the megabyte
-    /// that earned it.
-    #[test]
-    fn a_refusal_echoes_a_bounded_prefix_of_an_enormous_name() {
         let enormous = "a".repeat(4 * 1024 * 1024);
         let refusal = VaultName::new(&enormous).expect_err("a name past the bound");
-        assert!(
-            refusal.name().ends_with(ELISION),
-            "the echo carries no elision marker: {}",
-            refusal.name()
-        );
+        assert!(refusal.name().ends_with(ELISION), "{}", refusal.name());
         assert_eq!(
             refusal.name().len(),
             VaultName::MAXIMUM_BYTES + ELISION.len()
         );
-        let rendered = refusal.to_string();
-        assert!(
-            rendered.len() < 512,
-            "the refusal renders {} bytes",
-            rendered.len()
-        );
-    }
+        assert!(refusal.to_string().len() < 512);
 
-    /// The cut lands where a character ends. What is offered is arbitrary
-    /// UTF-8 even though every name the grammar accepts is ASCII, and a slice
-    /// taken mid-character panics.
-    #[test]
-    fn the_echo_is_cut_where_a_character_ends() {
         let offered = "é".repeat(4096);
         let refusal = VaultName::new(&offered).expect_err("a name past the bound");
         let echoed = refusal

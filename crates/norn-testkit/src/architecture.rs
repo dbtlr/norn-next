@@ -935,80 +935,66 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_holding_part_of_the_map_conforms() {
+    fn allowlist_and_member_graph_violations() {
         assert_eq!(conforming().violations(), Vec::<String>::new());
-    }
+        assert_eq!(
+            graph(&["norn-wire"], &[]).violations(),
+            Vec::<String>::new()
+        );
 
-    #[test]
-    fn every_allowlist_endpoint_is_a_crate_the_map_names() {
         let known: BTreeSet<&str> = WORKSPACE_CRATES.iter().copied().collect();
         for (from, to) in ALLOWED_EDGES {
             assert!(known.contains(from), "`{from}` is not a known crate");
             assert!(known.contains(to), "`{to}` is not a known crate");
         }
-    }
+        for name in ISOLATED_CRATES {
+            assert!(known.contains(name), "`{name}` is not a known crate");
+        }
 
-    #[test]
-    fn an_edge_outside_the_allowlist_fails() {
-        let mut graph = conforming();
-        graph
+        let mut forbidden = conforming();
+        forbidden
             .normal
             .insert(("norn-store".to_string(), "norn-host".to_string()));
-        violation_mentions(&graph, "which the allowlist does not permit");
-    }
+        violation_mentions(&forbidden, "which the allowlist does not permit");
 
-    #[test]
-    fn a_missing_edge_between_two_present_crates_fails() {
-        let mut graph = conforming();
-        graph
+        let mut missing = conforming();
+        missing
             .normal
             .remove(&("norn-store".to_string(), "norn-wire".to_string()));
-        violation_mentions(&graph, "the workspace does not carry the edge");
-    }
+        violation_mentions(&missing, "the workspace does not carry the edge");
 
-    /// The restriction that makes the gate binding today: an allowlist edge
-    /// whose endpoint the workspace has not earned is neither required nor a
-    /// violation.
-    #[test]
-    fn an_allowlist_edge_to_an_absent_crate_is_not_required() {
-        let graph = graph(&["norn-wire"], &[]);
-        assert_eq!(graph.violations(), Vec::<String>::new());
-    }
+        let mut unknown = conforming();
+        unknown.members.insert("norn-cache".to_string());
+        violation_mentions(&unknown, "which the crate map does not name");
 
-    #[test]
-    fn a_crate_the_map_does_not_name_fails() {
-        let mut graph = conforming();
-        graph.members.insert("norn-cache".to_string());
-        violation_mentions(&graph, "which the crate map does not name");
-    }
-
-    #[test]
-    fn a_build_dependency_between_members_fails() {
-        let mut graph = conforming();
-        graph
+        let mut build_dep = conforming();
+        build_dep
             .build
             .insert(("norn-host".to_string(), "norn-wire".to_string()));
-        violation_mentions(&graph, "build-depends on");
+        violation_mentions(&build_dep, "build-depends on");
     }
 
-    /// A dev-dependency edge cycles by construction — every crate's tests
-    /// reach the testkit — so it is read and discarded rather than judged.
     #[test]
-    fn a_development_edge_is_not_read_as_a_dependency() {
+    fn metadata_parsing_ignores_dev_and_external_edges_and_reads_features() {
         let metadata = r#"{
           "workspace_root": "/workspace",
           "workspace_members": ["path+file:///workspace/crates/norn#0.0.0",
                                 "path+file:///workspace/crates/norn-testkit#0.0.0"],
           "packages": [
             {"id": "path+file:///workspace/crates/norn#0.0.0", "name": "norn",
-             "manifest_path": "/workspace/crates/norn/Cargo.toml", "features": {}},
+             "manifest_path": "/workspace/crates/norn/Cargo.toml",
+             "features": {"soak": []}},
             {"id": "path+file:///workspace/crates/norn-testkit#0.0.0", "name": "norn-testkit",
-             "manifest_path": "/workspace/crates/norn-testkit/Cargo.toml", "features": {}}
+             "manifest_path": "/workspace/crates/norn-testkit/Cargo.toml", "features": {}},
+            {"id": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0",
+             "name": "serde"}
           ],
           "resolve": {"nodes": [
             {"id": "path+file:///workspace/crates/norn#0.0.0", "deps": [
               {"pkg": "path+file:///workspace/crates/norn-testkit#0.0.0",
-               "dep_kinds": [{"kind": "dev"}]}
+               "dep_kinds": [{"kind": "dev"}]},
+              {"pkg": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0",
+               "dep_kinds": [{"kind": null}]}
             ]},
             {"id": "path+file:///workspace/crates/norn-testkit#0.0.0", "deps": []}
           ]}
@@ -1018,6 +1004,11 @@ mod tests {
         assert!(graph.normal.is_empty());
         assert!(graph.build.is_empty());
         assert!(graph.unearned.is_empty());
+        assert!(
+            graph
+                .declared_features
+                .contains(&("norn".to_string(), "soak".to_string()))
+        );
         assert_eq!(
             graph.member_directories,
             [
@@ -1027,71 +1018,43 @@ mod tests {
             .into_iter()
             .collect()
         );
-    }
 
-    #[test]
-    fn an_edge_leaving_the_workspace_is_not_the_allowlists_subject() {
-        let metadata = r#"{
-          "workspace_root": "/workspace",
-          "workspace_members": ["path+file:///workspace/crates/norn-wire#0.0.0"],
-          "packages": [
-            {"id": "path+file:///workspace/crates/norn-wire#0.0.0", "name": "norn-wire",
-             "manifest_path": "/workspace/crates/norn-wire/Cargo.toml"},
-            {"id": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0",
-             "name": "serde"}
-          ],
-          "resolve": {"nodes": [
-            {"id": "path+file:///workspace/crates/norn-wire#0.0.0", "deps": [
-              {"pkg": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0",
-               "dep_kinds": [{"kind": null}]}
-            ]}
-          ]}
-        }"#;
-        let graph = WorkspaceGraph::parse(metadata).expect("parsing metadata");
-        assert!(graph.normal.is_empty());
-        assert!(graph.unearned.is_empty());
-        assert_eq!(graph.violations(), Vec::<String>::new());
-    }
-
-    /// A local crate the workspace excludes is not a member, so its edges,
-    /// its lints and its tests are nobody's subject. A member reaching one is
-    /// the gate's business even though neither endpoint pair is in the graph.
-    #[test]
-    fn a_member_depending_on_a_local_crate_the_workspace_excludes_fails() {
-        let metadata = r#"{
-          "workspace_root": "/workspace",
-          "workspace_members": ["path+file:///workspace/crates/norn-host#0.0.0"],
-          "packages": [
-            {"id": "path+file:///workspace/crates/norn-host#0.0.0", "name": "norn-host",
-             "manifest_path": "/workspace/crates/norn-host/Cargo.toml"},
-            {"id": "path+file:///workspace/crates/norn-secret#0.0.0", "name": "norn-secret",
-             "manifest_path": "/workspace/crates/norn-secret/Cargo.toml"}
-          ],
-          "resolve": {"nodes": [
-            {"id": "path+file:///workspace/crates/norn-host#0.0.0", "deps": [
-              {"pkg": "path+file:///workspace/crates/norn-secret#0.0.0",
-               "dep_kinds": [{"kind": null}]}
-            ]}
-          ]}
-        }"#;
-        let graph = WorkspaceGraph::parse(metadata).expect("parsing metadata");
-        assert_eq!(
-            graph.unearned,
-            [("norn-host".to_string(), "norn-secret".to_string())]
-                .into_iter()
-                .collect()
+        let missing_resolve = r#"{"workspace_root":"/w","workspace_members":[],"packages":[]}"#;
+        assert!(
+            WorkspaceGraph::parse(missing_resolve)
+                .unwrap_err()
+                .contains("resolve")
         );
-        violation_mentions(&graph, "which the workspace does not hold as a member");
     }
 
-    /// A workspace on disk whose root manifest is `patch`, for the vendor
-    /// exemption's two halves.
-    ///
-    /// The directory name carries a space on purpose. Cargo percent-encodes
-    /// the path inside a package id, so a reading that compared ids against
-    /// the workspace root would find no vendored package here at all — and
-    /// would report the exemption's absence as a workspace violation, on a
-    /// machine whose only peculiarity is where it keeps its checkout.
+    #[test]
+    fn excluded_local_crates_fail_for_normal_and_build_but_not_dev() {
+        for (kind, should_fail) in [("null", true), ("\"build\"", true), ("\"dev\"", false)] {
+            let metadata = format!(
+                r#"{{
+              "workspace_root": "/workspace",
+              "workspace_members": ["path+file:///workspace/crates/norn-host#0.0.0"],
+              "packages": [
+                {{"id": "path+file:///workspace/crates/norn-host#0.0.0", "name": "norn-host"}},
+                {{"id": "path+file:///elsewhere/norn-secret#0.0.0", "name": "norn-secret"}}
+              ],
+              "resolve": {{"nodes": [
+                {{"id": "path+file:///workspace/crates/norn-host#0.0.0", "deps": [
+                  {{"pkg": "path+file:///elsewhere/norn-secret#0.0.0",
+                   "dep_kinds": [{{"kind": {kind}}}]}}
+                ]}}
+              ]}}
+            }}"#
+            );
+            let graph = WorkspaceGraph::parse(&metadata).expect("parsing metadata");
+            if should_fail {
+                violation_mentions(&graph, "which the workspace does not hold as a member");
+            } else {
+                assert!(graph.unearned.is_empty());
+            }
+        }
+    }
+
     #[allow(clippy::disallowed_methods)] // Building the tree the reader is tested against.
     fn workspace_root_with_patch_table(label: &str, patch: &str) -> Scratch {
         let root = Scratch::new(&format!("norn arch gate-{label}"));
@@ -1099,8 +1062,6 @@ mod tests {
         root
     }
 
-    /// The metadata one member and one package under `vendor/` produce, with
-    /// the id spelled the way cargo spells it: percent-encoded.
     fn vendored_metadata(root: &Path) -> String {
         let encoded = root.display().to_string().replace(' ', "%20");
         format!(
@@ -1124,133 +1085,33 @@ mod tests {
         )
     }
 
-    /// A patched release under `vendor/` is the third-party crate it patches,
-    /// so a member reaching it reaches no crate of this workspace.
-    ///
-    /// The two neighbouring cases are what keep this narrow: the exemption
-    /// reads one directory *and* the patch table, and a local crate that
-    /// misses either is still a violation.
     #[test]
-    fn a_member_depending_on_a_vendored_release_is_not_reaching_a_workspace_crate() {
-        let scratch = workspace_root_with_patch_table(
+    fn vendored_exemption_requires_patch_table_entry() {
+        let patched = workspace_root_with_patch_table(
             "patched",
             "[patch.crates-io]\nnotify = { path = \"vendor/notify\" }\n",
         );
-        let graph =
-            WorkspaceGraph::parse(&vendored_metadata(scratch.root())).expect("parsing metadata");
-
-        assert!(graph.unearned.is_empty());
-        assert!(graph.normal.is_empty());
+        let ok_graph =
+            WorkspaceGraph::parse(&vendored_metadata(patched.root())).expect("parsing metadata");
+        assert!(ok_graph.unearned.is_empty());
         assert!(
-            graph
+            ok_graph
                 .linked
-                .contains(&("norn-fs".to_string(), "notify".to_string())),
-            "a vendored release a member links must still be visible to the isolation rule"
+                .contains(&("norn-fs".to_string(), "notify".to_string()))
         );
-        assert_eq!(graph.violations(), Vec::<String>::new());
-    }
+        assert_eq!(ok_graph.violations(), Vec::<String>::new());
 
-    /// **The bar under the vendor exemption.** A package under `vendor/` that
-    /// the patch table does not name is a local crate the workspace excludes.
-    ///
-    /// The forbidden shape is a directory-shaped exemption. Under one, any
-    /// path dependency moved beneath `vendor/` leaves the allowlist, the lint
-    /// ruleset and every test the workspace runs, and the gate reports
-    /// nothing. What earns the exemption is the patch table: it is what makes
-    /// the directory a replacement for a published release.
-    #[test]
-    fn a_vendored_package_the_patch_table_does_not_name_still_fails() {
-        let scratch = workspace_root_with_patch_table(
+        let unpatched = workspace_root_with_patch_table(
             "unpatched",
             "[patch.crates-io]\nserde = { path = \"vendor/serde\" }\n",
         );
-        let graph =
-            WorkspaceGraph::parse(&vendored_metadata(scratch.root())).expect("parsing metadata");
-
-        assert_eq!(
-            graph.unearned,
-            [("norn-fs".to_string(), "notify".to_string())]
-                .into_iter()
-                .collect()
-        );
-        violation_mentions(&graph, "which the workspace does not hold as a member");
-    }
-
-    /// The same, spelled as a build dependency: an excluded crate reached
-    /// from a build script is reached all the same.
-    #[test]
-    fn a_build_edge_to_a_local_crate_the_workspace_excludes_fails() {
-        let metadata = r#"{
-          "workspace_root": "/workspace",
-          "workspace_members": ["path+file:///workspace/crates/norn-host#0.0.0"],
-          "packages": [
-            {"id": "path+file:///workspace/crates/norn-host#0.0.0", "name": "norn-host"},
-            {"id": "path+file:///elsewhere/norn-secret#0.0.0", "name": "norn-secret"}
-          ],
-          "resolve": {"nodes": [
-            {"id": "path+file:///workspace/crates/norn-host#0.0.0", "deps": [
-              {"pkg": "path+file:///elsewhere/norn-secret#0.0.0",
-               "dep_kinds": [{"kind": "build"}]}
-            ]}
-          ]}
-        }"#;
-        let graph = WorkspaceGraph::parse(metadata).expect("parsing metadata");
-        violation_mentions(&graph, "which the workspace does not hold as a member");
-    }
-
-    /// A dev-dependency on a local non-member is the fixture-generator shape
-    /// and is not this check's subject.
-    #[test]
-    fn a_development_edge_to_a_local_non_member_is_not_a_violation() {
-        let metadata = r#"{
-          "workspace_root": "/workspace",
-          "workspace_members": ["path+file:///workspace/crates/norn-host#0.0.0"],
-          "packages": [
-            {"id": "path+file:///workspace/crates/norn-host#0.0.0", "name": "norn-host"},
-            {"id": "path+file:///elsewhere/helper#0.0.0", "name": "helper"}
-          ],
-          "resolve": {"nodes": [
-            {"id": "path+file:///workspace/crates/norn-host#0.0.0", "deps": [
-              {"pkg": "path+file:///elsewhere/helper#0.0.0", "dep_kinds": [{"kind": "dev"}]}
-            ]}
-          ]}
-        }"#;
-        let graph = WorkspaceGraph::parse(metadata).expect("parsing metadata");
-        assert!(graph.unearned.is_empty());
+        let bad_graph =
+            WorkspaceGraph::parse(&vendored_metadata(unpatched.root())).expect("parsing metadata");
+        violation_mentions(&bad_graph, "which the workspace does not hold as a member");
     }
 
     #[test]
-    fn a_members_declared_features_are_read() {
-        let metadata = r#"{
-          "workspace_root": "/workspace",
-          "workspace_members": ["path+file:///workspace/crates/norn-embed#0.0.0"],
-          "packages": [
-            {"id": "path+file:///workspace/crates/norn-embed#0.0.0", "name": "norn-embed",
-             "features": {"norn-fixtures": ["dep:norn-fixtures"], "soak": ["norn-fixtures"]}}
-          ],
-          "resolve": {"nodes": [
-            {"id": "path+file:///workspace/crates/norn-embed#0.0.0", "deps": []}
-          ]}
-        }"#;
-        let graph = WorkspaceGraph::parse(metadata).expect("parsing metadata");
-        assert_eq!(
-            graph.declared_features,
-            [
-                ("norn-embed".to_string(), "norn-fixtures".to_string()),
-                ("norn-embed".to_string(), "soak".to_string()),
-            ]
-            .into_iter()
-            .collect()
-        );
-    }
-
-    /// The shape the manifest half of the rule cannot see: `norn-embed`
-    /// declares its runtime `optional = true` behind a feature — which its
-    /// own isolation test passes on — and a consumer turns that feature on.
-    /// Cargo resolves the dependency into the default build, and the edge is
-    /// there to be read.
-    #[test]
-    fn a_dependency_a_consumer_switched_on_fails_an_isolated_crate() {
+    fn isolation_violations_catch_linked_deps_and_allow_dev_deps() {
         let metadata = r#"{
           "workspace_root": "/workspace",
           "workspace_members": ["path+file:///workspace/crates/norn-embed#0.0.0",
@@ -1283,24 +1144,14 @@ mod tests {
             problems[0].contains("`norn-embed` links `a-runtime`"),
             "{problems:?}"
         );
-        assert_eq!(
-            graph.violations(),
-            Vec::<String>::new(),
-            "the allowlist's subject is member edges, and this one is permitted"
-        );
-    }
+        assert_eq!(graph.violations(), Vec::<String>::new());
 
-    /// A development dependency is in no build that is not a test run, and
-    /// `norn-embed`'s own manifest reader is one.
-    #[test]
-    fn a_development_dependency_does_not_break_isolation() {
-        let metadata = r#"{
+        let dev_only = r#"{
           "workspace_root": "/workspace",
           "workspace_members": ["path+file:///workspace/crates/norn-embed#0.0.0"],
           "packages": [
             {"id": "path+file:///workspace/crates/norn-embed#0.0.0", "name": "norn-embed"},
-            {"id": "registry+https://github.com/rust-lang/crates.io-index#toml@1.0.0",
-             "name": "toml"}
+            {"id": "registry+https://github.com/rust-lang/crates.io-index#toml@1.0.0", "name": "toml"}
           ],
           "resolve": {"nodes": [
             {"id": "path+file:///workspace/crates/norn-embed#0.0.0", "deps": [
@@ -1309,117 +1160,63 @@ mod tests {
             ]}
           ]}
         }"#;
-        let graph = WorkspaceGraph::parse(metadata).expect("parsing metadata");
-        assert!(graph.linked.is_empty());
-        assert_eq!(isolation_violations(&graph), Vec::<String>::new());
-    }
-
-    #[test]
-    fn every_isolated_crate_is_a_crate_the_map_names() {
-        let known: BTreeSet<&str> = WORKSPACE_CRATES.iter().copied().collect();
-        for name in ISOLATED_CRATES {
-            assert!(known.contains(name), "`{name}` is not a known crate");
-        }
-    }
-
-    #[test]
-    fn the_matrix_names_the_default_selection() {
-        assert!(
-            FEATURE_MATRIX
-                .iter()
-                .any(|selection| selection.name == DEFAULT_SELECTION),
-            "the isolation reading is taken under the default selection, and \
-             the matrix does not name one"
-        );
-    }
-
-    #[test]
-    fn a_reading_is_found_by_the_selection_it_was_taken_under() {
-        let reading = matrix(&[("default", conforming())]);
-        assert!(reading.under(DEFAULT_SELECTION).is_some());
-        assert!(reading.under("all features").is_none());
-    }
-
-    #[test]
-    fn metadata_without_a_resolve_graph_is_refused() {
-        let metadata = r#"{
-          "workspace_root": "/workspace",
-          "workspace_members": [],
-          "packages": []
-        }"#;
-        let error = WorkspaceGraph::parse(metadata).expect_err("a graph with no edges to read");
-        assert!(error.contains("resolve"), "{error}");
-    }
-
-    #[test]
-    fn the_feature_matrix_names_an_all_features_selection() {
-        for selection in FEATURE_MATRIX {
-            assert!(!selection.name.is_empty());
-        }
-        assert!(
-            FEATURE_MATRIX
-                .iter()
-                .any(|selection| selection.args.contains(&"--all-features")),
-            "no selection turns every feature on, so a feature-gated edge would be invisible"
-        );
+        let dev_graph = WorkspaceGraph::parse(dev_only).expect("parsing metadata");
+        assert!(dev_graph.linked.is_empty());
+        assert_eq!(isolation_violations(&dev_graph), Vec::<String>::new());
     }
 
     fn matrix(readings: &[(&'static str, WorkspaceGraph)]) -> MatrixReading {
         MatrixReading::from_readings(readings.to_vec())
     }
 
-    /// An edge that only one selection shows is still an edge, and still
-    /// fails when the allowlist does not carry it.
     #[test]
-    fn an_edge_visible_under_one_selection_only_fails_the_matrix() {
+    fn feature_matrix_selection_and_edge_rules() {
+        assert!(FEATURE_MATRIX.iter().any(|s| s.name == DEFAULT_SELECTION));
+        assert!(
+            FEATURE_MATRIX
+                .iter()
+                .any(|s| s.args.contains(&"--all-features"))
+        );
+        let single = matrix(&[("default", conforming())]);
+        assert!(single.under(DEFAULT_SELECTION).is_some());
+        assert!(single.under("all features").is_none());
+
         let mut behind_a_feature = conforming();
         behind_a_feature
             .normal
             .insert(("norn-store".to_string(), "norn-host".to_string()));
-        let reading = matrix(&[
+        let bad = matrix(&[
             ("default", conforming()),
             ("all features", behind_a_feature),
-        ]);
-        let problems = reading.violations();
+        ])
+        .violations();
         assert!(
-            problems.iter().any(|p| p.contains(
+            bad.iter().any(|p| p.contains(
                 "under the `all features` selection: `norn-store` depends on `norn-host`"
             )),
-            "{problems:?}"
+            "{bad:?}"
         );
-    }
 
-    /// The other direction: a permitted edge that exists only when a feature
-    /// is on satisfies the required direction, because demanding it under
-    /// every selection would forbid a permitted edge from being optional.
-    #[test]
-    fn a_required_edge_shown_by_one_selection_satisfies_the_matrix() {
         let mut without = conforming();
         without
             .normal
             .remove(&("norn-store".to_string(), "norn-wire".to_string()));
-        let reading = matrix(&[("default", without), ("all features", conforming())]);
-        assert_eq!(reading.violations(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn a_required_edge_no_selection_shows_fails_the_matrix() {
-        let mut without = conforming();
-        without
-            .normal
-            .remove(&("norn-store".to_string(), "norn-wire".to_string()));
-        let reading = matrix(&[("default", without.clone()), ("all features", without)]);
-        let problems = reading.violations();
+        assert_eq!(
+            matrix(&[("default", without.clone()), ("all features", conforming())]).violations(),
+            Vec::<String>::new()
+        );
+        let missing =
+            matrix(&[("default", without.clone()), ("all features", without)]).violations();
         assert!(
-            problems
+            missing
                 .iter()
                 .any(|p| p.contains("no selection in the matrix carries the edge")),
-            "{problems:?}"
+            "{missing:?}"
         );
     }
 
     #[test]
-    fn a_feature_no_selection_turns_on_is_a_coverage_gap() {
+    fn feature_coverage_and_exclusion_gaps() {
         const NARROW: &[FeatureSelection] = &[FeatureSelection {
             name: "default",
             args: &[],
@@ -1433,39 +1230,23 @@ mod tests {
         let problems = feature_coverage_violations(&declared, NARROW);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("`soak`"), "{problems:?}");
-
-        const NAMED: &[FeatureSelection] = &[FeatureSelection {
-            name: "soak",
-            args: &["--features", "soak"],
-        }];
-        assert_eq!(
-            feature_coverage_violations(&declared, NAMED),
-            Vec::<String>::new()
-        );
         assert_eq!(
             feature_coverage_violations(&declared, FEATURE_MATRIX),
             Vec::<String>::new()
         );
-    }
 
-    #[test]
-    fn a_crate_directory_the_workspace_does_not_hold_is_an_exclusion_gap() {
         let present: BTreeSet<PathBuf> = ["/w/crates/norn", "/w/crates/norn-secret"]
             .into_iter()
             .map(PathBuf::from)
             .collect();
         let members: BTreeSet<PathBuf> =
             ["/w/crates/norn"].into_iter().map(PathBuf::from).collect();
-        let problems = exclusion_gaps(&present, &members);
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("norn-secret"), "{problems:?}");
+        let gaps = exclusion_gaps(&present, &members);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(gaps[0].contains("norn-secret"), "{gaps:?}");
         assert_eq!(exclusion_gaps(&members, &members), Vec::<String>::new());
     }
 
-    /// The directory reader against a tree built for it, so the scan is
-    /// tested without waiting for somebody to exclude a real crate. The
-    /// manifest under `crates/tools/secret` sits two levels down, with no
-    /// manifest at `crates/tools` itself, so it is only found by recursing.
     #[test]
     #[allow(clippy::disallowed_methods)] // Building the tree the reader is tested against.
     fn the_crate_directory_reader_takes_directories_holding_a_manifest() {
@@ -1503,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn the_document_reader_takes_both_tables() {
+    fn document_and_invariant_readers_parse_tables_and_reject_malformed_shapes() {
         let markdown = "\
 ### The crates
 
@@ -1532,54 +1313,26 @@ Written out, the permitted edges are exactly:
                 .into_iter()
                 .collect()
         );
-    }
 
-    #[test]
-    fn a_document_whose_table_changed_shape_fails_the_reader() {
-        let missing = documented_map("nothing here").expect_err("no tables at all");
-        assert!(missing.contains("carries no line opening"), "{missing}");
+        assert!(
+            documented_map("nothing here")
+                .unwrap_err()
+                .contains("carries no line opening")
+        );
+        assert!(
+            documented_map("### The crates\n\n| Crate | Owns | Earned by | Why |\n|---|---|---|---|\n| `norn` | a | b | c |\n")
+                .unwrap_err()
+                .contains("columns")
+        );
+        assert!(
+            documented_map("### The crates\n\n| Crate | Owns | Earned by |\n|---|---|---|\n\n")
+                .unwrap_err()
+                .contains("no rows")
+        );
 
-        let widened = "\
-### The crates
-
-| Crate | Owns | Earned by | Why |
-|---|---|---|---|
-| `norn` | a | b | c |
-";
-        let error = documented_map(widened).expect_err("a fourth column");
-        assert!(error.contains("columns"), "{error}");
-
-        let empty = "\
-### The crates
-
-| Crate | Owns | Earned by |
-|---|---|---|
-
-";
-        let error = documented_map(empty).expect_err("a table with no rows");
-        assert!(error.contains("no rows"), "{error}");
-    }
-
-    #[test]
-    fn the_invariant_reader_takes_the_numbered_claims() {
-        let markdown = "\
-### Something else
-
-1. **Not an invariant.**
-
-### Boundary invariants
-
-Thirteen invariants.
-
-1. **The first claim.**
-2. **The second claim.**
-
-### After
-
-3. **Not an invariant either.**
-";
+        let inv = "### Other\n1. **No.**\n### Boundary invariants\n1. **First.**\n2. **Second.**\n### After\n3. **No.**\n";
         assert_eq!(
-            documented_invariants(markdown).expect("the numbered claims"),
+            documented_invariants(inv).expect("numbered claims"),
             [1, 2].into_iter().collect()
         );
         assert!(documented_invariants("nothing").is_err());

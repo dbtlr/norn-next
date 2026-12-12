@@ -458,7 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_is_the_hellos_channel_of_the_same_name() {
+    fn channel_mapping_and_directory_names() {
         assert_eq!(
             norn_wire::HelloChannel::from(Channel::Dev),
             norn_wire::HelloChannel::Dev
@@ -467,173 +467,108 @@ mod tests {
             norn_wire::HelloChannel::from(Channel::Live),
             norn_wire::HelloChannel::Live
         );
+        assert_ne!(Channel::Dev.app_directory(), Channel::Live.app_directory());
+        assert_eq!(Channel::Dev.app_directory(), "norn-dev");
+        assert_eq!(Channel::Live.app_directory(), "norn");
     }
 
     #[test]
-    fn an_absolute_xdg_base_wins() {
-        let (config, data) = resolve(some("/xdg/config"), some("/xdg/data"), some("/home/person"))
-            .expect("both bases");
-        assert_eq!(config, PathBuf::from("/xdg/config"));
-        assert_eq!(data, PathBuf::from("/xdg/data"));
-    }
-
-    #[test]
-    fn an_unset_xdg_base_falls_back_to_the_home_defaults() {
-        let (config, data) = resolve(None, None, some("/home/person")).expect("both bases");
-        assert_eq!(config, PathBuf::from("/home/person/.config"));
-        assert_eq!(data, PathBuf::from("/home/person/.local/share"));
-    }
-
-    /// The specification's rule, and the reason for it: a relative base names
-    /// a different directory to every process that reads it.
-    #[test]
-    fn a_relative_or_empty_xdg_base_is_ignored() {
-        let (config, data) =
-            resolve(some("relative/config"), some(""), some("/home/person")).expect("both bases");
-        assert_eq!(config, PathBuf::from("/home/person/.config"));
-        assert_eq!(data, PathBuf::from("/home/person/.local/share"));
-    }
-
-    #[test]
-    fn an_environment_naming_nothing_is_refused() {
-        let error = resolve(None, None, None).expect_err("nowhere to look");
+    fn xdg_and_home_environment_resolution() {
         assert_eq!(
-            error,
+            resolve(some("/xdg/config"), some("/xdg/data"), some("/home/person")).unwrap(),
+            (PathBuf::from("/xdg/config"), PathBuf::from("/xdg/data"))
+        );
+        assert_eq!(
+            resolve(None, None, some("/home/person")).unwrap(),
+            (
+                PathBuf::from("/home/person/.config"),
+                PathBuf::from("/home/person/.local/share")
+            )
+        );
+        assert_eq!(
+            resolve(some("relative/config"), some(""), some("/home/person")).unwrap(),
+            (
+                PathBuf::from("/home/person/.config"),
+                PathBuf::from("/home/person/.local/share")
+            )
+        );
+        assert_eq!(
+            resolve(None, None, None).unwrap_err(),
             ConfigError::Environment {
                 variable: "HOME",
                 problem: "is unset, and it is where the config directory is looked for when the \
                           XDG base directories are not named absolutely",
             }
         );
+        assert!(matches!(
+            resolve(some("/xdg/config"), None, None).unwrap_err(),
+            ConfigError::Environment { .. }
+        ));
     }
 
-    /// One XDG base named absolutely and the other not: the named one wins and
-    /// the other still needs `HOME`.
     #[test]
-    fn a_half_named_environment_still_needs_home_for_the_other_half() {
-        let error =
-            resolve(some("/xdg/config"), None, None).expect_err("no home for the data base");
-        assert!(matches!(error, ConfigError::Environment { .. }), "{error}");
-    }
-
-    /// The key and the derived directory are two spellings of one thing, at the
-    /// positions the path actually puts them: the channel is the component
-    /// directly under the data base, and the vault name is the last.
-    ///
-    /// The forbidden shape is asking whether the channel appears *anywhere* in
-    /// the path — that passes on a caller whose data base happens to spell
-    /// `norn-dev` somewhere, and it cannot see a coordinate the key has left
-    /// out.
-    #[test]
-    fn the_derived_key_names_the_derived_directory_at_its_own_positions() {
-        let dirs = ConfigDirs::new("/config", "/data").expect("two bases");
-        let name = VaultName::new("notes").expect("a name");
+    fn derived_key_coordinates_and_data_base_separation() {
+        let name = VaultName::new("notes").unwrap();
+        let dirs = ConfigDirs::new("/config", "/data").unwrap();
         let key = dirs.derived_key(&name, Path::to_path_buf);
         let derived = dirs.derived_dir(&name);
-
         let components: Vec<_> = derived
             .components()
-            .map(|component| component.as_os_str().to_owned())
+            .map(|c| c.as_os_str().to_owned())
             .collect();
         assert_eq!(
             derived,
             PathBuf::from("/data")
                 .join(key.channel())
                 .join(VAULTS_DIRECTORY)
-                .join(key.vault()),
-            "the derived directory is not the key's own path arithmetic"
+                .join(key.vault())
         );
-        assert_eq!(
-            components[2],
-            key.channel(),
-            "the channel is not the component directly under the data base"
-        );
-        assert_eq!(
-            derived.file_name().expect("a last component"),
-            key.vault(),
-            "the vault name is not the last component"
-        );
+        assert_eq!(components[2], key.channel());
+        assert_eq!(derived.file_name().unwrap(), key.vault());
         assert_eq!(
             key.data_base(),
-            digest_component(dirs.data_dir().as_os_str().as_encoded_bytes()),
-            "the data-base part is not the digest of the data directory"
+            digest_component(dirs.data_dir().as_os_str().as_encoded_bytes())
         );
         assert_eq!(
             dirs.derived_key(&name, |_| PathBuf::from("/resolved/norn-dev"))
                 .data_base(),
-            digest_component(b"/resolved/norn-dev"),
-            "the data-base part is not the digest of the spelling the caller resolved"
+            digest_component(b"/resolved/norn-dev")
         );
-    }
 
-    /// **The bar the third coordinate buys.** Two data bases are two derived
-    /// directories, and therefore two keys — every part of them that a
-    /// mechanism outside the derived directory is placed by.
-    ///
-    /// The forbidden shape is a key of channel and name alone. Two hosts
-    /// running out of two data bases over one channel and one vault name then
-    /// take two locks — one per derived directory — and resolve **one** keyed
-    /// fallback home, which is the exact sharing the key exists to prevent.
-    #[test]
-    fn two_data_bases_key_two_derived_stores() {
-        let name = VaultName::new("notes").expect("a name");
-        let mine = ConfigDirs::new("/config", "/home/mine/.local/share").expect("two bases");
-        let theirs = ConfigDirs::new("/config", "/home/theirs/.local/share").expect("two bases");
-
+        let mine = ConfigDirs::new("/config", "/home/mine/.local/share").unwrap();
+        let theirs = ConfigDirs::new("/config", "/home/theirs/.local/share").unwrap();
         assert_ne!(mine.derived_dir(&name), theirs.derived_dir(&name));
         assert_ne!(
             mine.derived_key(&name, Path::to_path_buf),
-            theirs.derived_key(&name, Path::to_path_buf),
-            "two data bases spell one key"
+            theirs.derived_key(&name, Path::to_path_buf)
         );
         assert_ne!(
             mine.derived_key(&name, Path::to_path_buf).data_base(),
-            theirs.derived_key(&name, Path::to_path_buf).data_base(),
-            "two data bases spell one data-base part"
+            theirs.derived_key(&name, Path::to_path_buf).data_base()
         );
         assert_eq!(
             mine.derived_key(&name, Path::to_path_buf),
             ConfigDirs::new("/config", "/home/mine/.local/share")
-                .expect("two bases")
-                .derived_key(&name, Path::to_path_buf),
-            "one data base spelled two keys across two constructions"
+                .unwrap()
+                .derived_key(&name, Path::to_path_buf)
         );
     }
 
-    /// The digest is one filesystem-safe component, and it is the digest of the
-    /// path as held: two spellings of one directory yield two components, so
-    /// making them one is the resolution [`ConfigDirs::derived_key`]'s caller
-    /// supplies.
     #[test]
     fn the_data_base_digest_is_one_hex_component_of_the_path_as_held() {
         let digest = digest_component(b"/home/person/.local/share/norn-dev");
-        assert_eq!(digest.len(), 16, "{digest} is not sixteen digits");
+        assert_eq!(digest.len(), 16);
         assert!(
             digest
                 .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
-            "{digest} is not lowercase hexadecimal"
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
         assert_ne!(
             digest,
-            digest_component(b"/home/person/.local/share/norn-dev/"),
-            "two spellings of one directory digested alike"
+            digest_component(b"/home/person/.local/share/norn-dev/")
         );
-        // FNV-1a 64 is fixed by its definition, so these are the bytes every
-        // release computes. A change here is a change of algorithm, which
-        // orphans every home a previous build staged into.
         assert_eq!(digest_component(b""), "cbf29ce484222325");
         assert_eq!(digest_component(b"a"), "af63dc4c8601ec8c");
-    }
-
-    /// The whole of channel separation, at the level it is decided: two
-    /// channels, two directory names, and no path built from either can be the
-    /// other's.
-    #[test]
-    fn the_two_channels_name_two_directories() {
-        assert_ne!(Channel::Dev.app_directory(), Channel::Live.app_directory());
-        assert_eq!(Channel::Dev.app_directory(), "norn-dev");
-        assert_eq!(Channel::Live.app_directory(), "norn");
     }
 
     #[test]

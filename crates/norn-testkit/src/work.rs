@@ -115,49 +115,28 @@ mod tests {
     };
 
     #[test]
-    fn a_ceiling_is_the_floor_plus_the_coefficient_over_the_rows() {
+    fn work_bar_ceiling_boundary_and_quadratic_separation() {
         assert_eq!(BAR.ceiling(0), 100);
         assert_eq!(BAR.ceiling(50), 600);
-    }
-
-    #[test]
-    fn a_reading_exactly_at_the_ceiling_is_admitted() {
         BAR.assert_within("at the line", 50, 600);
-    }
+        assert!(
+            std::panic::catch_unwind(|| BAR.assert_within("one past", 50, 601))
+                .expect_err("past ceiling")
+                .downcast_ref::<String>()
+                .unwrap()
+                .contains("over the 600 this bar allows")
+        );
+        assert!(
+            std::panic::catch_unwind(|| BAR.assert_exceeded("under ceiling", 50, 600))
+                .expect_err("control under ceiling")
+                .downcast_ref::<String>()
+                .unwrap()
+                .contains("The control exists to prove the bar can fail")
+        );
 
-    #[test]
-    #[should_panic(expected = "over the 600 this bar allows")]
-    fn a_reading_one_step_past_the_ceiling_is_refused() {
-        BAR.assert_within("one past the line", 50, 601);
-    }
-
-    #[test]
-    #[should_panic(expected = "The control exists to prove the bar can fail")]
-    fn a_control_that_stays_under_the_ceiling_is_refused() {
-        BAR.assert_exceeded("a control that proves nothing", 50, 600);
-    }
-
-    /// The line is what separates the two shapes, and it does so at a row count
-    /// a suite can afford: at 200 rows a drain that re-reads its whole prefix
-    /// costs two orders of magnitude more than this bar admits.
-    #[test]
-    fn a_quadratic_drain_is_outside_the_line_a_linear_one_sits_under() {
         let rows = 200u64;
-        let linear = BAR.floor + 8 * rows;
-        let quadratic = 8 * rows * rows / 2;
-        BAR.assert_within("a reader that seeks", rows, linear);
-        BAR.assert_exceeded("a reader that re-reads", rows, quadratic);
-    }
-
-    /// **Which quadratics a bar catches is the row count's answer, not the
-    /// bar's.** One shape — `n² / 50` steps, the cost of revisiting a small
-    /// fraction of the rows ahead of each position — sits under this bar at 200
-    /// rows and over it at 800. A caller picking a row count against the full
-    /// re-read alone would admit it and call the bar passed.
-    #[test]
-    fn the_row_count_decides_which_quadratics_the_line_catches() {
-        let partial_re_read = |rows: u64| rows * rows / 50;
-        BAR.assert_within("a partial re-read at 200 rows", 200, partial_re_read(200));
-        BAR.assert_exceeded("the same shape at 800 rows", 800, partial_re_read(800));
+        BAR.assert_within("linear", rows, BAR.floor + 8 * rows);
+        BAR.assert_exceeded("quadratic", rows, 8 * rows * rows / 2);
+        BAR.assert_exceeded("partial quadratic at 800", 800, 800 * 800 / 50);
     }
 }

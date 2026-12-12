@@ -76,34 +76,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn base_is_new_years_day() {
-        let m = from_base_plus_minutes(0);
-        assert_eq!(m.date(), "2024-01-01");
-        assert_eq!(m.datetime_z(), "2024-01-01T00:00:00Z");
-    }
+    fn dates_roll_over_days_leap_day_and_format_consistently() {
+        let base = from_base_plus_minutes(0);
+        assert_eq!(base.date(), "2024-01-01");
+        assert_eq!(base.datetime_z(), "2024-01-01T00:00:00Z");
 
-    #[test]
-    fn rolls_over_days() {
         // 1500 minutes = 1 day, 60 minutes.
-        let m = from_base_plus_minutes(1500);
-        assert_eq!(m.date(), "2024-01-02");
-        assert_eq!(m.hour, 1);
-        assert_eq!(m.minute, 0);
-    }
+        let rolled = from_base_plus_minutes(1500);
+        assert_eq!(rolled.date(), "2024-01-02");
+        assert_eq!((rolled.hour, rolled.minute), (1, 0));
 
-    #[test]
-    fn handles_leap_day() {
-        // 2024 is a leap year; February has 29 days, so 31 + 29 = 60 days
-        // reach March 1.
-        let m = from_base_plus_minutes(60 * 1440);
-        assert_eq!(m.date(), "2024-03-01");
-    }
+        // 2024 is a leap year; 31 + 29 = 60 days reach March 1.
+        assert_eq!(from_base_plus_minutes(60 * 1440).date(), "2024-03-01");
 
-    #[test]
-    fn space_form_matches_the_z_form_date() {
-        let m = from_base_plus_minutes(4 * 1440 + 615);
-        assert_eq!(m.date(), "2024-01-05");
-        assert_eq!(m.datetime_space(), "2024-01-05 10:15:00");
-        assert_eq!(m.datetime_z(), "2024-01-05T10:15:00Z");
+        let space = from_base_plus_minutes(4 * 1440 + 615);
+        assert_eq!(space.date(), "2024-01-05");
+        assert_eq!(space.datetime_space(), "2024-01-05 10:15:00");
+        assert_eq!(space.datetime_z(), "2024-01-05T10:15:00Z");
     }
 }

@@ -2890,10 +2890,10 @@ mod tests {
     use crate::scratch::Scratch;
     use norn_testkit::churn::{Folding, runs_where_the_volume_folds};
 
-    /// A spelling check pays for every sibling, even those whose names do
-    /// not fold together with the target. Dot entries are not siblings.
+    /// A spelling check counts every sibling it reads, and on a folding volume
+    /// that answers stored names it judges spelling without a listing.
     #[test]
-    fn a_write_spelling_listing_counts_every_sibling_it_reads() {
+    fn spelling_checks_count_siblings_and_use_stored_names_when_available() {
         let scratch = Scratch::new("write-listing-count");
         scratch.place("note.md", b"target");
         scratch.place("other.md", b"unrelated");
@@ -2910,35 +2910,26 @@ mod tests {
         assert_eq!(listed, vec![OsString::from("note.md")]);
         assert_eq!(tally.write_dirents, 3);
         assert_eq!(tally.walk_dirents, 0);
-    }
 
-    /// **A volume that answers stored names judges a spelling without a
-    /// listing**, however wide the folder: the exact spelling is the target,
-    /// another case of it is a spelling the folder does not list, and a
-    /// respell's observation finds the stored spelling from any case of it.
-    /// Each judgment is a fixed number of stored-name queries, and no sibling
-    /// is read.
-    #[test]
-    fn a_spelling_on_a_volume_that_answers_stored_names_reads_no_listing() {
-        let scratch = Scratch::new("write-stored-spelling");
+        let stored = Scratch::new("write-stored-spelling");
         if !cfg!(target_os = "macos")
             || !runs_where_the_volume_folds(
-                norn_testkit::churn::folding(&scratch.at("")).expect("the scratch volume"),
+                norn_testkit::churn::folding(&stored.at("")).expect("the scratch volume"),
                 "a write spelling reads no listing",
             )
         {
             return;
         }
-        scratch.place("Note.md", b"target");
+        stored.place("Note.md", b"target");
         for at in 0..64 {
-            scratch.place(&format!("sibling-{at:02}.md"), b"unrelated");
+            stored.place(&format!("sibling-{at:02}.md"), b"unrelated");
         }
-        let folder = open(scratch.at(""), anchor_flags(), Mode::empty()).unwrap();
+        let folder = open(stored.at(""), anchor_flags(), Mode::empty()).unwrap();
         let observed = |name: &str| {
             observe(
                 folder.as_fd(),
                 OsStr::new(name),
-                &scratch.at(name),
+                &stored.at(name),
                 &mut |_| {},
             )
             .expect("an observation")
@@ -2950,32 +2941,21 @@ mod tests {
         let respelled = observe_spelling(
             folder.as_fd(),
             OsStr::new("NOTE.md"),
-            &scratch.at("NOTE.md"),
+            &stored.at("NOTE.md"),
             &mut |_| {},
         )
         .expect("a respell's observation");
         let tally = window.finish();
 
-        assert!(
-            matches!(exact, Found::Regular { .. }),
-            "the exact spelling is the target"
-        );
-        assert!(
-            matches!(other, Found::OtherSpelling { .. }),
-            "another case is not listed"
-        );
+        assert!(matches!(exact, Found::Regular { .. }));
+        assert!(matches!(other, Found::OtherSpelling { .. }));
         let Some((spelling, found)) = respelled else {
             panic!("the respell found no entry")
         };
         assert_eq!(spelling, OsString::from("Note.md"));
-        assert!(
-            matches!(found, Found::Regular { .. }),
-            "the stored spelling is the target"
-        );
+        assert!(matches!(found, Found::Regular { .. }));
         assert_eq!(tally.write_dirents, 0);
         assert_eq!(tally.walk_dirents, 0);
-        // One for each observation, and two for the respell's: its own name,
-        // and its observation.
         assert_eq!(tally.name_queries, 4);
     }
 
@@ -3071,17 +3051,15 @@ mod tests {
         }
     }
 
-    /// **The bar on the shadow's fsync.** The shadow's bytes are on the disk
-    /// before any name points at them, so a shadow that cannot be synced
-    /// refuses staging and leaves nothing behind.
-    ///
-    /// The forbidden shape is a publication of bytes only the page cache has
-    /// seen: a power cut then leaves the name pointing at content that never
-    /// reached the platter.
+    /// **Staging failure bars (open, write, sync).** A shadow that cannot be
+    /// opened, written (for create/replace/copy), or fsynced refuses staging
+    /// and leaves neither the target changed nor any shadow behind.
     #[test]
-    fn a_shadow_that_cannot_be_synced_refuses_staging_and_leaves_no_shadow() {
-        let scratch = Scratch::new("write-shadow-sync");
+    fn staging_failures_refuse_and_clean_up_shadows() {
+        let scratch = Scratch::new("write-staging-failures");
         let path = scratch.place("note.md", b"old");
+
+        // ShadowSync failure.
         let refusal = stage_in(
             &scratch,
             "note.md",
@@ -3089,26 +3067,14 @@ mod tests {
             Faults::at(&[(Stage::ShadowSync, Answer::Fails(std::io::ErrorKind::Other))]),
         )
         .expect_err("a shadow that cannot be synced");
-
         assert!(
             matches!(&refusal, Refusal::Environment { operation, .. } if *operation == "syncing"),
             "{refusal}"
         );
         assert_eq!(scratch.read(&path), b"old");
-        assert!(
-            scratch.shadow_names().is_empty(),
-            "a shadow was left behind"
-        );
-    }
+        assert!(scratch.shadow_names().is_empty());
 
-    /// **The bar on a full disk while staging.** A shadow that cannot take the
-    /// content refuses staging, for a create as for a replace and for a copy
-    /// as for held bytes, and the shadow is cleaned up: a staging refusal
-    /// publishes nothing and leaves nothing.
-    #[test]
-    fn a_shadow_that_cannot_take_the_content_refuses_staging_and_cleans_up() {
-        let scratch = Scratch::new("write-shadow-write");
-        let path = scratch.place("note.md", b"old");
+        // ShadowWrite full disk across replace, create, and copy.
         for (relative, transition) in [
             ("note.md", replace_old_with_new()),
             (
@@ -3134,22 +3100,13 @@ mod tests {
                 Faults::at(&[(Stage::ShadowWrite, Answer::MeetsAFullDisk)]),
             )
             .expect_err("a shadow that cannot be written");
-
             assert!(refusal.is_os_error(libc::ENOSPC), "{refusal}");
-            assert!(
-                scratch.shadow_names().is_empty(),
-                "a shadow was left behind"
-            );
+            assert!(scratch.shadow_names().is_empty());
         }
         assert_eq!(scratch.read(&path), b"old");
         assert!(!scratch.exists(&scratch.at("fresh.md")));
-    }
 
-    /// A shadow that cannot be opened refuses staging, and nothing is left at
-    /// the target or in the home.
-    #[test]
-    fn a_shadow_that_cannot_be_opened_refuses_staging() {
-        let scratch = Scratch::new("write-shadow-open");
+        // ShadowCreate open failure.
         let refusal = stage_in(
             &scratch,
             "fresh.md",
@@ -3162,7 +3119,6 @@ mod tests {
             )]),
         )
         .expect_err("a shadow whose open fails");
-
         assert!(
             matches!(
                 &refusal,
@@ -3175,10 +3131,11 @@ mod tests {
         assert!(scratch.shadow_names().is_empty());
     }
 
-    /// **The bar on the swap.** A rename that fails refuses, leaves the target
-    /// as it was, and takes the shadow with it.
+    /// **Swap and cleanup bars.** A failed rename leaves the target intact and
+    /// removes its shadow; when cleanup itself fails, the original refusal is
+    /// returned and the leaked shadow stays inert across subsequent writes.
     #[test]
-    fn a_swap_that_fails_leaves_the_target_as_it_was() {
+    fn swap_and_cleanup_failures_leave_target_intact_and_leaks_inert() {
         let scratch = Scratch::new("write-swap");
         let path = scratch.place("note.md", b"old");
         let staged = staged_in(&scratch, "note.md", replace_old_with_new());
@@ -3192,7 +3149,6 @@ mod tests {
             &mut |_| {},
         )
         .expect_err("a rename that fails");
-
         assert!(
             matches!(
                 &refusal,
@@ -3202,25 +3158,62 @@ mod tests {
             "{refusal}"
         );
         assert_eq!(scratch.read(&path), b"old");
+        assert!(scratch.shadow_names().is_empty());
+
+        let staged = staged_in(&scratch, "note.md", replace_old_with_new());
+        let refusal = publish_in(
+            &scratch,
+            staged,
+            Faults::at(&[
+                (
+                    Stage::Swap,
+                    Answer::Fails(std::io::ErrorKind::PermissionDenied),
+                ),
+                (
+                    Stage::Cleanup,
+                    Answer::Fails(std::io::ErrorKind::PermissionDenied),
+                ),
+            ]),
+            &mut |_| {},
+        )
+        .expect_err("a rename that fails with a removal that cannot happen");
         assert!(
-            scratch.shadow_names().is_empty(),
-            "a shadow was left behind"
+            matches!(
+                &refusal,
+                Refusal::Environment { operation, .. } if *operation == "renaming onto"
+            ),
+            "{refusal}"
         );
+        assert_eq!(scratch.read(&path), b"old");
+        let leaked = scratch.shadow_names();
+        assert_eq!(leaked.len(), 1);
+        assert!(crate::shadow::is_shadow_name(std::ffi::OsStr::new(
+            &leaked[0]
+        )));
+
+        // The leaked shadow is inert to the next publication.
+        let staged = staged_in(&scratch, "note.md", replace_old_with_new());
+        let _ = publish_in(&scratch, staged, Faults::NONE, &mut |_| {}).expect("a replacement");
+        assert_eq!(scratch.read(&path), b"new");
+        assert_eq!(scratch.shadow_names(), leaked);
     }
 
-    /// **The bar on reported durability.** A folder sync that fails after the
-    /// publication act is reported as not synced, with the error, and the
-    /// target is landed — for every kind.
-    ///
-    /// Two forbidden shapes. Reporting it as a refusal: the change is at the
-    /// name and every reader sees it, so a caller told "nothing happened"
-    /// writes a second time over its own first write. And dropping it: an
-    /// applier that removes a move's source once its destination "landed"
-    /// would then destroy the only durable copy.
+    /// **Reported durability bar.** Failed folder syncs after replace, create
+    /// (including with made folders), remove, and `confirm_landed` report
+    /// `Durability::NotSynced` while the target stays landed; `durability_of`
+    /// maps sync outcomes identically.
     #[test]
-    fn a_folder_sync_that_fails_is_reported_with_the_target_landed() {
+    fn parent_sync_failure_reports_not_synced_with_target_and_folders_landed() {
+        assert!(durability_of(Ok(())).is_synced());
+        let Durability::NotSynced(error) =
+            durability_of(Err(std::io::Error::from_raw_os_error(libc::EIO)))
+        else {
+            panic!("a failed sync was reported synced");
+        };
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+
         let scratch = Scratch::new("write-parent-sync");
-        let path = scratch.place("note.md", b"old");
+        let _path = scratch.place("note.md", b"old");
         let parent_sync_fails = Faults::at(&[(Stage::ParentSync, Answer::MeetsAFullDisk)]);
 
         for (relative, transition, after) in [
@@ -3245,7 +3238,6 @@ mod tests {
                 publish_in(&scratch, staged, parent_sync_fails, &mut |_| {})
                     .expect("a landed publication whose durability was not confirmed"),
             );
-
             let Durability::NotSynced(error) = &published.durability else {
                 panic!("{relative}: a failed sync was reported synced");
             };
@@ -3262,37 +3254,45 @@ mod tests {
                 }
             }
         }
-        let _ = path;
         assert!(scratch.shadow_names().is_empty());
-    }
 
-    /// **The bar on confirming a landing.** Confirming a target a re-send
-    /// finds landed syncs its folder, and a sync that fails is reported.
-    ///
-    /// The forbidden shape is a confirmation that only looks: a crash between
-    /// the rename and the folder sync leaves a directory entry a power cut can
-    /// lose, and the re-send is the one chance to make it durable.
-    #[test]
-    fn confirming_a_landing_syncs_its_folder_and_reports_a_failure() {
-        let scratch = Scratch::new("write-confirm-sync");
-        scratch.place("note.md", b"new");
-        let Staging::Landed(landed) =
-            stage_in(&scratch, "note.md", replace_old_with_new(), Faults::NONE).expect("landed")
-        else {
+        // Made folders + ParentSync failure.
+        let staged = staged_in(
+            &scratch,
+            "a/b/fresh.md",
+            Transition::Create {
+                content: Content::Held(b"ours"),
+            },
+        );
+        let published = written(
+            publish_in(&scratch, staged, parent_sync_fails, &mut |_| {}).expect("a landed create"),
+        );
+        assert!(matches!(published.durability, Durability::NotSynced(_)));
+        assert_eq!(
+            published.made_folders,
+            vec![PathBuf::from("a"), PathBuf::from("a/b")]
+        );
+        assert_eq!(scratch.read(&scratch.at("a/b/fresh.md")), b"ours");
+
+        // Confirming a re-sent landing syncs its folder and reports failure.
+        let confirm_scratch = Scratch::new("write-confirm-sync");
+        confirm_scratch.place("note.md", b"new");
+        let Staging::Landed(landed) = stage_in(
+            &confirm_scratch,
+            "note.md",
+            replace_old_with_new(),
+            Faults::NONE,
+        )
+        .expect("landed") else {
             panic!("a target at its after-state staged");
         };
-
         let confirmed = confirm_landed_where(
-            &scratch.at(""),
+            &confirm_scratch.at(""),
             &landed,
             Faults::at(&[(Stage::ParentSync, Answer::Fails(std::io::ErrorKind::Other))]),
         )
         .expect("a confirmed landing");
-
-        assert!(
-            matches!(confirmed.durability, Durability::NotSynced(_)),
-            "the confirmation never reached the folder sync"
-        );
+        assert!(matches!(confirmed.durability, Durability::NotSynced(_)));
         assert!(matches!(confirmed.after, AfterState::Present(_)));
     }
 
@@ -3340,17 +3340,13 @@ mod tests {
         }
     }
 
-    /// **The bar on the exclusive publication.** A name taken after every
-    /// check passed and before the rename refuses the create, and the racer's
-    /// document survives.
-    ///
-    /// The window is one call wide, so the racer is injected into it. The
-    /// forbidden shape is a plain rename after an absence check: it replaces
-    /// the racer's document with this create's, and reports a create. Nor is
-    /// any act handed over, or the racer's document would be recorded as an
-    /// own write.
+    /// **Exclusive create rename races and errno classification.** A name taken
+    /// just before the rename by different bytes refuses with
+    /// `DestinationExists` and emits no acts; a name taken with the exact same
+    /// content is reported `Found` with no acts; and `exclusive_rename_refusal`
+    /// classifies taken, unsupported, and machine errors.
     #[test]
-    fn a_name_taken_just_before_the_rename_refuses_the_create() {
+    fn exclusive_create_rename_race_handles_conflict_and_same_content() {
         let scratch = Scratch::new("write-create-noreplace");
         let path = scratch.at("fresh.md");
         let staged = staged_in(
@@ -3368,74 +3364,63 @@ mod tests {
             }
         });
         let refusal = refusal.expect_err("a create onto a name taken at the last moment");
-
         assert!(raced, "the window was never entered");
         assert!(acts.is_empty(), "a refused create handed over {acts:?}");
         assert_eq!(refusal, Refusal::DestinationExists { path: path.clone() });
         assert_eq!(scratch.read(&path), b"the racer's document");
-        assert!(
-            scratch.shadow_names().is_empty(),
-            "a shadow was left behind"
-        );
-    }
+        assert!(scratch.shadow_names().is_empty());
 
-    /// **The bar on a cleanup that cannot happen.** A shadow the filesystem
-    /// refuses to remove does not change the refusal the caller is given, and
-    /// what it leaks is inert.
-    #[test]
-    fn a_cleanup_that_cannot_happen_still_returns_the_original_outcome() {
-        let scratch = Scratch::new("write-cleanup-blocked");
-        let path = scratch.place("note.md", b"old");
-        let staged = staged_in(&scratch, "note.md", replace_old_with_new());
-        let refusal = publish_in(
-            &scratch,
-            staged,
-            Faults::at(&[
-                (
-                    Stage::Swap,
-                    Answer::Fails(std::io::ErrorKind::PermissionDenied),
-                ),
-                (
-                    Stage::Cleanup,
-                    Answer::Fails(std::io::ErrorKind::PermissionDenied),
-                ),
-            ]),
-            &mut |_| {},
-        )
-        .expect_err("a rename that fails with a removal that cannot happen");
-
-        assert!(
-            matches!(
-                &refusal,
-                Refusal::Environment { operation, .. } if *operation == "renaming onto"
-            ),
-            "the caller was told about the cleanup instead of the write: {refusal}"
+        let same_scratch = Scratch::new("write-create-raced-landed");
+        let same_path = same_scratch.at("fresh.md");
+        let staged = staged_in(
+            &same_scratch,
+            "fresh.md",
+            Transition::Create {
+                content: Content::Held(b"ours"),
+            },
         );
-        assert_eq!(scratch.read(&path), b"old");
-        let leaked = scratch.shadow_names();
+        let (publication, acts) = acts_of(&same_scratch, staged, &mut |window| {
+            if window == Window::Publishing {
+                republish(&same_scratch, &same_path, b"ours");
+            }
+        });
+        let publication = publication.expect("a landing another writer made at the last moment");
+        assert!(acts.is_empty(), "a found create handed over {acts:?}");
+        let Publication::Found(found) = publication else {
+            panic!("a landing another writer made was reported written");
+        };
+        assert!(
+            matches!(found.after, AfterState::Present(state) if (state.dev, state.ino) == (identity_at(&same_path).dev, identity_at(&same_path).ino))
+        );
+        assert!(same_scratch.shadow_names().is_empty());
+
+        let sample = Path::new("/vault/note.md");
         assert_eq!(
-            leaked.len(),
-            1,
-            "expected one leaked shadow, got {leaked:?}"
+            exclusive_rename_refusal(Errno::EXIST, sample),
+            Refusal::DestinationExists {
+                path: sample.to_path_buf()
+            }
         );
-        assert!(crate::shadow::is_shadow_name(std::ffi::OsStr::new(
-            &leaked[0]
-        )));
-
-        // And the leak is inert: the next publication neither trips over it
-        // nor touches it.
-        let staged = staged_in(&scratch, "note.md", replace_old_with_new());
-        let _ = publish_in(&scratch, staged, Faults::NONE, &mut |_| {}).expect("a replacement");
-        assert_eq!(scratch.read(&path), b"new");
-        assert_eq!(scratch.shadow_names(), leaked);
+        for errno in [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
+            assert_eq!(
+                exclusive_rename_refusal(errno, sample),
+                Refusal::ExclusiveCreateUnsupported {
+                    path: sample.to_path_buf(),
+                    raw_os_error: errno.raw_os_error(),
+                },
+                "{errno:?}"
+            );
+        }
+        for errno in [Errno::ACCESS, Errno::XDEV, Errno::NOSPC] {
+            assert!(
+                exclusive_rename_refusal(errno, sample).is_os_error(errno.raw_os_error()),
+                "{errno:?}"
+            );
+        }
     }
 
     /// **The bar on removing only our own shadow.** A discard whose shadow's
     /// name now holds another file leaves that file alone.
-    ///
-    /// A staged shadow outlives its staging call, so a sweep can empty its
-    /// name and something else can take it. The forbidden shape is a removal
-    /// by name, which deletes a file this call did not make.
     #[test]
     #[allow(clippy::disallowed_methods)] // The kernel's own suite: its write entry points are what it exercises.
     fn a_discard_never_removes_a_file_it_did_not_stage() {
@@ -3456,35 +3441,20 @@ mod tests {
         assert_eq!(scratch.read(&shadow), b"somebody else's file");
     }
 
-    /// **The bar on the mask.** Carrying a mode forward carries the permission
-    /// bits and drops the set-user-id and set-group-id bits.
+    /// **Mode carry bars.** Carrying a mode strips setuid/setgid bits, and a
+    /// staged shadow receives the replaced file's permission bits before any
+    /// content is written into it.
     #[test]
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Harness scaffolding: a file to carry onto.
-    fn carrying_a_mode_forward_drops_the_setuid_bits() {
+    fn mode_carry_strips_setuid_and_applies_before_content() {
         let scratch = Scratch::new("write-mode-mask");
         let path = scratch.place("shadow", b"");
         let file = std::fs::File::open(&path).expect("the file");
         carry_mode_forward(&file, 0o106755);
+        assert_eq!(scratch.mode_at(&path), 0o755);
 
-        assert_eq!(
-            scratch.mode_at(&path),
-            0o755,
-            "the carry put a set-user-id or set-group-id bit on a file this process owns"
-        );
-    }
-
-    /// **The bar on when the mode is carried.** A staged shadow has the
-    /// replaced file's permission bits before any content goes into it.
-    ///
-    /// Read off a shadow that leaked before its first byte: staging is made to
-    /// fail at the content and the cleanup after it, so what is left at rest is
-    /// the file exactly as staging made it.
-    #[test]
-    fn a_shadow_carries_its_mode_before_any_content() {
-        let scratch = Scratch::new("write-mode-first");
-        let path = scratch.place("note.md", b"old");
-        scratch.set_mode(&path, 0o600);
-
+        let target = scratch.place("note.md", b"old");
+        scratch.set_mode(&target, 0o600);
         stage_in(
             &scratch,
             "note.md",
@@ -3500,21 +3470,17 @@ mod tests {
         .expect_err("a shadow that cannot take the content");
 
         let leaked = scratch.shadow_names();
-        assert_eq!(
-            leaked.len(),
-            1,
-            "expected one leaked shadow, got {leaked:?}"
-        );
+        assert_eq!(leaked.len(), 1);
         let leaked = scratch.shadows().directory().join(&leaked[0]);
         assert_eq!(scratch.read(&leaked), b"");
         assert_eq!(scratch.mode_at(&leaked), 0o600);
     }
 
-    /// **The bar on a shadow name that is already taken.** The taken name is
-    /// skipped, the shadow is opened under the next one, and what was at the
-    /// taken name is neither truncated nor reopened.
+    /// **Shadow name collision and bound.** A taken shadow name is skipped
+    /// without disturbing the residue, and exhausting all `NAME_ATTEMPTS`
+    /// refuses with the last `AlreadyExists` error.
     #[test]
-    fn a_taken_shadow_name_is_skipped_rather_than_opened() {
+    fn shadow_name_collisions_skip_taken_and_refuse_at_bound() {
         let scratch = Scratch::new("write-shadow-collision");
         let taken = scratch.shadows().directory().join("norn-shadow-1-0");
         #[allow(clippy::disallowed_methods)] // Harness scaffolding: a dead writer's residue.
@@ -3530,33 +3496,20 @@ mod tests {
             unarmed(),
         )
         .expect("a shadow under a free name");
-
-        assert_eq!(
-            opened,
-            OsString::from("norn-shadow-1-1"),
-            "the taken name was opened"
-        );
+        assert_eq!(opened, OsString::from("norn-shadow-1-1"));
         assert_eq!(scratch.read(&taken), b"a dead writer's bytes");
-        assert_eq!(identity_at(&taken), residue, "the residue was replaced");
-    }
+        assert_eq!(identity_at(&taken), residue);
 
-    /// **The bar on the shadow-name bound.** A shadow home in which every name
-    /// staging is handed is already taken refuses at the bound, with the
-    /// refusal the last open gave.
-    #[test]
-    fn a_shadow_home_whose_every_name_is_taken_refuses_at_the_bound() {
-        let scratch = Scratch::new("write-shadow-exhausted");
-        let home = open_home(scratch.shadows(), None).expect("the home");
+        let exhausted = Scratch::new("write-shadow-exhausted");
+        let home = open_home(exhausted.shadows(), None).expect("the home");
         let mut tried: Vec<PathBuf> = Vec::new();
-
         let refusal = create_shadow(
             home.as_fd(),
-            scratch.shadows(),
+            exhausted.shadows(),
             &mut || {
                 let name = format!("norn-shadow-1-{}", tried.len());
-                let taken = scratch.shadows().directory().join(&name);
+                let taken = exhausted.shadows().directory().join(&name);
                 #[allow(clippy::disallowed_methods)]
-                // Harness scaffolding: a home somebody else is filling.
                 std::fs::write(&taken, b"somebody else's bytes").expect("a taken name");
                 tried.push(taken);
                 name.into()
@@ -3564,9 +3517,8 @@ mod tests {
             unarmed(),
         )
         .expect_err("a home in which every name is taken");
-
-        assert_eq!(tried.len(), 64, "the house bound is 64 attempts");
-        assert_eq!(NAME_ATTEMPTS, 64, "the bound staging counts to moved");
+        assert_eq!(tried.len(), 64);
+        assert_eq!(NAME_ATTEMPTS, 64);
         let last = tried.last().expect("a name tried");
         assert!(
             matches!(
@@ -3576,40 +3528,8 @@ mod tests {
                         && *kind == std::io::ErrorKind::AlreadyExists
                         && path == last
             ),
-            "the refusal is not the last open's: {refusal}"
+            "{refusal}"
         );
-    }
-
-    /// **The bar on a landing that races the exclusive rename.** A name taken
-    /// at the last moment by exactly this create's content is found landed,
-    /// not refused, and the file there is the other writer's: no act is
-    /// handed over for it.
-    #[test]
-    fn a_name_taken_with_this_content_just_before_the_rename_is_found() {
-        let scratch = Scratch::new("write-create-raced-landed");
-        let path = scratch.at("fresh.md");
-        let staged = staged_in(
-            &scratch,
-            "fresh.md",
-            Transition::Create {
-                content: Content::Held(b"ours"),
-            },
-        );
-        let (publication, acts) = acts_of(&scratch, staged, &mut |window| {
-            if window == Window::Publishing {
-                republish(&scratch, &path, b"ours");
-            }
-        });
-        let publication = publication.expect("a landing another writer made at the last moment");
-        assert!(acts.is_empty(), "a found create handed over {acts:?}");
-
-        let Publication::Found(found) = publication else {
-            panic!("a landing another writer made was reported written");
-        };
-        assert!(
-            matches!(found.after, AfterState::Present(state) if (state.dev, state.ino) == (identity_at(&path).dev, identity_at(&path).ino))
-        );
-        assert!(scratch.shadow_names().is_empty(), "the shadow was kept");
     }
 
     /// **The bar on a made folder swapped for a link.** A folder a create made
@@ -3780,12 +3700,15 @@ mod tests {
         );
     }
 
-    /// **The bar on a create refused after making folders.** The folders it
-    /// made that are still empty are removed, deepest first, and a made folder
-    /// another writer put a file into stays with the file.
+    /// **Refused create folder cleanup.** Empty folders made by a refused
+    /// create are removed deepest first; a folder with a foreign file stays;
+    /// and when cleanup cannot remove made folders (whether via cleanup fault
+    /// or an unreadable raced file), `Refusal::FoldersLeft` names them.
     #[test]
     #[allow(clippy::disallowed_methods)] // Harness scaffolding: playing the foreign writer.
-    fn a_refused_create_removes_only_its_folders_that_are_still_empty() {
+    fn refused_create_folder_cleanup_preserves_foreign_files_and_names_leftovers() {
+        use std::os::unix::fs::PermissionsExt;
+
         let scratch = Scratch::new("write-folder-cleanup");
         let swap_fails = Faults::at(&[(Stage::Swap, Answer::Fails(std::io::ErrorKind::Other))]);
 
@@ -3797,10 +3720,7 @@ mod tests {
             },
         );
         publish_in(&scratch, staged, swap_fails, &mut |_| {}).expect_err("a refused create");
-        assert!(
-            !scratch.exists(&scratch.at("a")),
-            "a refused create left its folders"
-        );
+        assert!(!scratch.exists(&scratch.at("a")));
 
         let staged = staged_in(
             &scratch,
@@ -3816,42 +3736,71 @@ mod tests {
             }
         })
         .expect_err("a refused create");
-        assert!(
-            !scratch.exists(&scratch.at("a/b")),
-            "an empty made folder was left"
-        );
+        assert!(!scratch.exists(&scratch.at("a/b")));
         assert_eq!(scratch.read(&foreign), b"theirs");
         assert!(scratch.shadow_names().is_empty());
-    }
 
-    /// A folder sync that fails after a create made folders is reported, and
-    /// the create and its folders have landed.
-    #[test]
-    fn a_failed_sync_of_made_folders_is_reported_with_the_create_landed() {
-        let scratch = Scratch::new("write-folder-sync");
+        // Cleanup blocked -> Refusal::FoldersLeft.
+        let left_scratch = Scratch::new("write-folders-left");
         let staged = staged_in(
-            &scratch,
+            &left_scratch,
             "a/b/fresh.md",
             Transition::Create {
                 content: Content::Held(b"ours"),
             },
         );
-        let published = written(
-            publish_in(
-                &scratch,
-                staged,
-                Faults::at(&[(Stage::ParentSync, Answer::MeetsAFullDisk)]),
-                &mut |_| {},
-            )
-            .expect("a landed create"),
-        );
+        let refusal = publish_in(
+            &left_scratch,
+            staged,
+            Faults::at(&[
+                (Stage::Swap, Answer::Fails(std::io::ErrorKind::Other)),
+                (
+                    Stage::Cleanup,
+                    Answer::Fails(std::io::ErrorKind::PermissionDenied),
+                ),
+            ]),
+            &mut |_| {},
+        )
+        .expect_err("a refused create");
+        let Refusal::FoldersLeft { refusal, folders } = &refusal else {
+            panic!("the folders left were not named: {refusal}");
+        };
+        assert!(matches!(
+            **refusal,
+            Refusal::Environment {
+                operation: "renaming onto",
+                ..
+            }
+        ));
+        assert_eq!(folders, &[PathBuf::from("a"), PathBuf::from("a/b")]);
+        assert!(left_scratch.exists(&left_scratch.at("a/b")));
 
-        assert!(matches!(published.durability, Durability::NotSynced(_)));
-        assert_eq!(
-            published.made_folders,
-            vec![PathBuf::from("a"), PathBuf::from("a/b")]
+        // Raced unreadable file -> Refusal::FoldersLeft.
+        let raced_scratch = Scratch::new("write-raced-unreadable");
+        let raced_path = raced_scratch.at("a/b/fresh.md");
+        let staged = staged_in(
+            &raced_scratch,
+            "a/b/fresh.md",
+            Transition::Create {
+                content: Content::Held(b"ours"),
+            },
         );
-        assert_eq!(scratch.read(&scratch.at("a/b/fresh.md")), b"ours");
+        let refusal = publish_in(&raced_scratch, staged, Faults::NONE, &mut |window| {
+            if window == Window::Publishing {
+                republish(&raced_scratch, &raced_path, b"theirs");
+                std::fs::set_permissions(&raced_path, std::fs::Permissions::from_mode(0o000))
+                    .expect("unreadable");
+            }
+        })
+        .expect_err("a create whose name was taken");
+        std::fs::set_permissions(&raced_path, std::fs::Permissions::from_mode(0o644))
+            .expect("readable again");
+        let Refusal::FoldersLeft { refusal, folders } = &refusal else {
+            panic!("the folders left were not named: {refusal}");
+        };
+        assert!(matches!(**refusal, Refusal::Environment { .. }));
+        assert_eq!(folders, &[PathBuf::from("a"), PathBuf::from("a/b")]);
+        assert_eq!(std::fs::read(&raced_path).expect("raced file"), b"theirs");
     }
 
     /// Where a respell stands, judged from the listed spelling and the bytes:
@@ -3940,42 +3889,140 @@ mod tests {
             .collect()
     }
 
-    /// **The bar on a re-send over folders a crash made.** A create's landing,
-    /// confirmed by a re-send, syncs every folder from the root down to its
-    /// own — not only the one that holds it.
-    ///
-    /// The forbidden shape is syncing the target's folder alone: a first
-    /// attempt that made `a/` and `a/b/` and died before syncing them leaves
-    /// entries a power cut can lose, the re-send reports the landing synced,
-    /// and the applier removes a move's source on the strength of it.
+    /// **Folder-chain sync bar.** Creates (making folders, landing into
+    /// pre-existing folders, found at pre-check, found at exclusive rename, or
+    /// confirmed on re-send) sync every folder from root down to parent; found
+    /// replaces and removes sync their parent folder.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: folders a crashed attempt made.
-    fn a_resent_create_confirmed_landed_syncs_every_folder_down_to_it() {
-        let scratch = Scratch::new("write-sync-confirm");
-        std::fs::create_dir_all(scratch.at("a/b")).expect("folders a crash made");
-        scratch.place("a/b/fresh.md", b"ours");
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: folders and foreign writers.
+    fn folder_chain_sync_covers_made_resent_raced_and_found_landings() {
+        // Create making its own folders.
+        let made = Scratch::new("write-sync-made");
+        let staged = staged_in(
+            &made,
+            "a/b/fresh.md",
+            Transition::Create {
+                content: Content::Held(b"ours"),
+            },
+        );
+        let (published, synced) = syncs_of(|| publish_in(&made, staged, Faults::NONE, &mut |_| {}));
+        assert!(matches!(published, Ok(Publication::Wrote(_))));
+        assert_eq!(
+            synced
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            folders_of(&made, &["", "a", "a/b"])
+        );
+
+        // Pre-existing folders: published, found at check, found at rename, confirmed on re-send.
+        let scratch = Scratch::new("write-sync-publish");
+        std::fs::create_dir_all(scratch.at("a/b")).expect("folders");
+        let chain = folders_of(&scratch, &["", "a", "a/b"]);
+
+        let staged = staged_in(
+            &scratch,
+            "a/b/one.md",
+            Transition::Create {
+                content: Content::Held(b"ours"),
+            },
+        );
+        let (published, synced) =
+            syncs_of(|| publish_in(&scratch, staged, Faults::NONE, &mut |_| {}));
+        assert!(matches!(published, Ok(Publication::Wrote(_))));
+        assert_eq!(
+            synced
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            chain
+        );
+
+        let staged = staged_in(
+            &scratch,
+            "a/b/two.md",
+            Transition::Create {
+                content: Content::Held(b"ours"),
+            },
+        );
+        scratch.place("a/b/two.md", b"ours");
+        let (found, synced) = syncs_of(|| publish_in(&scratch, staged, Faults::NONE, &mut |_| {}));
+        assert!(matches!(found, Ok(Publication::Found(_))));
+        assert_eq!(
+            synced
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            chain
+        );
+
+        let raced_path = scratch.at("a/b/raced.md");
+        let staged = staged_in(
+            &scratch,
+            "a/b/raced.md",
+            Transition::Create {
+                content: Content::Held(b"ours"),
+            },
+        );
+        let (found, synced) = syncs_of(|| {
+            publish_in(&scratch, staged, Faults::NONE, &mut |window| {
+                if window == Window::Publishing {
+                    republish(&scratch, &raced_path, b"ours");
+                }
+            })
+        });
+        assert!(matches!(found, Ok(Publication::Found(_))));
+        assert_eq!(
+            synced
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            chain
+        );
+
         let Staging::Landed(landed) = stage_in(
             &scratch,
-            "a/b/fresh.md",
+            "a/b/one.md",
             Transition::Create {
                 content: Content::Held(b"ours"),
             },
             Faults::NONE,
         )
-        .expect("a landed create") else {
-            panic!("a landed create staged");
+        .expect("landed") else {
+            panic!("expected landed");
         };
-
         let (confirmed, synced) =
             syncs_of(|| confirm_landed_where(&scratch.at(""), &landed, Faults::NONE));
-
         assert!(confirmed.expect("confirmed").durability.is_synced());
         assert_eq!(
             synced
                 .into_iter()
                 .collect::<std::collections::BTreeSet<_>>(),
-            folders_of(&scratch, &["", "a", "a/b"])
+            chain
         );
+
+        // Found replace and found remove sync their parent folder.
+        let found_scratch = Scratch::new("write-sync-found");
+        std::fs::create_dir_all(found_scratch.at("a")).expect("a folder");
+        found_scratch.place("a/note.md", b"old");
+        found_scratch.place("a/gone.md", b"going");
+        let replace = staged_in(&found_scratch, "a/note.md", replace_old_with_new());
+        let remove = staged_in(
+            &found_scratch,
+            "a/gone.md",
+            Transition::Remove {
+                before: ContentHash::of(b"going"),
+            },
+        );
+        found_scratch.place("a/note.md", b"new");
+        std::fs::remove_file(found_scratch.at("a/gone.md")).expect("a foreign removal");
+        for staged in [replace, remove] {
+            let (found, synced) =
+                syncs_of(|| publish_in(&found_scratch, staged, Faults::NONE, &mut |_| {}));
+            assert!(matches!(found, Ok(Publication::Found(_))));
+            assert_eq!(
+                synced
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>(),
+                folders_of(&found_scratch, &["a"])
+            );
+        }
     }
 
     /// The acts a publication handed over, each as its path, its after-state
@@ -4009,8 +4056,7 @@ mod tests {
     /// **Every act is handed over the moment it lands, before any folder
     /// sync**, once, at the path it landed at and holding what the publication
     /// reports — a create into a folder it makes, a replace and a remove alike —
-    /// and a landing another writer made hands over none. A record of the act
-    /// taken behind its sync is one the watcher's batch can settle ahead of.
+    /// and a landing another writer made hands over none.
     #[test]
     fn every_act_is_handed_over_before_its_folder_sync() {
         let scratch = Scratch::new("write-act-before-sync");
@@ -4056,239 +4102,13 @@ mod tests {
         assert!(acts.is_empty(), "a found landing handed over {acts:?}");
     }
 
-    /// **A respell hands over each of its two acts before the sync behind
-    /// it**: the replace under the old spelling before the first folder sync,
-    /// and the rename at the new spelling after that sync and before the
-    /// second.
-    ///
-    /// Runs where the scratch root folds case; elsewhere a respell refuses
-    /// before either step, so the case skips — and fails on macOS, where the
-    /// scratch root is expected to fold.
-    #[test]
-    fn a_respell_hands_over_each_step_before_its_folder_sync() {
-        let scratch = Scratch::new("write-act-respell");
-        let folding = match crate::PathNormalizer::detect(&scratch.at(""))
-            .expect("the scratch root's case behavior")
-            .case_sensitivity()
-        {
-            crate::CaseSensitivity::Insensitive => Folding::Folded,
-            crate::CaseSensitivity::Sensitive => Folding::Distinct,
-        };
-        if !runs_where_the_volume_folds(
-            folding,
-            "a_respell_hands_over_each_step_before_its_folder_sync",
-        ) {
-            return;
-        }
-        scratch.place("note.md", b"old");
-        let staged = staged_in(
-            &scratch,
-            "note.md",
-            Transition::Respell {
-                to: Path::new("Note.md"),
-                before: ContentHash::of(b"old"),
-                content: Some(b"new"),
-            },
-        );
-        let (publication, acts) = acts_of(&scratch, staged, &mut |_| {});
-        let published = written(publication.expect("published"));
-        assert_eq!(
-            acts,
-            vec![
-                (PathBuf::from("note.md"), published.after, 0),
-                (PathBuf::from("Note.md"), published.after, 1),
-            ]
-        );
-    }
-
-    /// The same bar on a publication: a create into folders that were already
-    /// there — made by a crashed attempt, or by anybody — syncs each of them,
-    /// and one found landed at the last check does too.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: folders a crashed attempt made.
-    fn a_create_published_or_found_syncs_every_folder_down_to_it() {
-        let scratch = Scratch::new("write-sync-publish");
-        std::fs::create_dir_all(scratch.at("a/b")).expect("folders a crash made");
-        let chain = folders_of(&scratch, &["", "a", "a/b"]);
-
-        let staged = staged_in(
-            &scratch,
-            "a/b/one.md",
-            Transition::Create {
-                content: Content::Held(b"ours"),
-            },
-        );
-        let (published, synced) =
-            syncs_of(|| publish_in(&scratch, staged, Faults::NONE, &mut |_| {}));
-        assert!(
-            matches!(published, Ok(Publication::Wrote(_))),
-            "{published:?}"
-        );
-        assert_eq!(
-            synced
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>(),
-            chain
-        );
-
-        let staged = staged_in(
-            &scratch,
-            "a/b/two.md",
-            Transition::Create {
-                content: Content::Held(b"ours"),
-            },
-        );
-        scratch.place("a/b/two.md", b"ours");
-        let (found, synced) = syncs_of(|| publish_in(&scratch, staged, Faults::NONE, &mut |_| {}));
-        assert!(matches!(found, Ok(Publication::Found(_))), "{found:?}");
-        assert_eq!(
-            synced
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>(),
-            chain
-        );
-    }
-
-    /// The same bar on a create whose exclusive rename finds the name taken
-    /// by its own after-state: the landing is found, and every folder from the
-    /// root down to it is synced, not only the one that holds it.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: folders a crashed attempt made.
-    fn a_create_found_at_its_rename_syncs_every_folder_down_to_it() {
-        let scratch = Scratch::new("write-sync-raced");
-        std::fs::create_dir_all(scratch.at("a/b")).expect("folders a crash made");
-        let path = scratch.at("a/b/fresh.md");
-        let staged = staged_in(
-            &scratch,
-            "a/b/fresh.md",
-            Transition::Create {
-                content: Content::Held(b"ours"),
-            },
-        );
-
-        let (found, synced) = syncs_of(|| {
-            publish_in(&scratch, staged, Faults::NONE, &mut |window| {
-                if window == Window::Publishing {
-                    republish(&scratch, &path, b"ours");
-                }
-            })
-        });
-        assert!(matches!(found, Ok(Publication::Found(_))), "{found:?}");
-        assert_eq!(
-            synced
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>(),
-            folders_of(&scratch, &["", "a", "a/b"])
-        );
-    }
-
-    /// A create whose name was taken at its rename, and whose look at what took
-    /// it fails, still answers for the folders it made: the failure reaches the
-    /// caller through the same abandonment every other refusal takes.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the racer's file and its mode.
-    fn a_create_that_cannot_read_what_took_its_name_names_the_folders_it_left() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let scratch = Scratch::new("write-raced-unreadable");
-        let path = scratch.at("a/b/fresh.md");
-        let staged = staged_in(
-            &scratch,
-            "a/b/fresh.md",
-            Transition::Create {
-                content: Content::Held(b"ours"),
-            },
-        );
-
-        let refusal = publish_in(&scratch, staged, Faults::NONE, &mut |window| {
-            if window == Window::Publishing {
-                republish(&scratch, &path, b"theirs");
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
-                    .expect("the racer's file made unreadable");
-            }
-        })
-        .expect_err("a create whose name was taken");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
-            .expect("the racer's file made readable again");
-
-        let Refusal::FoldersLeft { refusal, folders } = &refusal else {
-            panic!("the folders left were not named: {refusal}");
-        };
-        assert!(
-            matches!(**refusal, Refusal::Environment { .. }),
-            "{refusal}"
-        );
-        assert_eq!(folders, &[PathBuf::from("a"), PathBuf::from("a/b")]);
-        assert_eq!(std::fs::read(&path).expect("the racer's file"), b"theirs");
-    }
-
-    /// A create that makes its folders syncs each folder holding one it made,
-    /// and the root holding the first.
-    #[test]
-    fn a_create_that_makes_folders_syncs_each_one_and_its_holder() {
-        let scratch = Scratch::new("write-sync-made");
-        let staged = staged_in(
-            &scratch,
-            "a/b/fresh.md",
-            Transition::Create {
-                content: Content::Held(b"ours"),
-            },
-        );
-        let (published, synced) =
-            syncs_of(|| publish_in(&scratch, staged, Faults::NONE, &mut |_| {}));
-        assert!(
-            matches!(published, Ok(Publication::Wrote(_))),
-            "{published:?}"
-        );
-        assert_eq!(
-            synced
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>(),
-            folders_of(&scratch, &["", "a", "a/b"])
-        );
-    }
-
-    /// **A found landing syncs, and says what the sync said.** A replace and a
-    /// remove another writer finished are each reported with their folder's
-    /// sync, not with a synced durability no sync stands behind.
+    /// **Remove races.** A removal whose parent folder became a regular file,
+    /// or whose target was unlinked just before our unlink, is reported
+    /// `Found(Absent)` with no acts handed over.
     #[test]
     #[allow(clippy::disallowed_methods)] // Harness scaffolding: playing the foreign writer.
-    fn a_found_replace_or_remove_syncs_its_folder() {
-        let scratch = Scratch::new("write-sync-found");
-        std::fs::create_dir_all(scratch.at("a")).expect("a folder");
-        scratch.place("a/note.md", b"old");
-        scratch.place("a/gone.md", b"going");
-        let replace = staged_in(&scratch, "a/note.md", replace_old_with_new());
-        let remove = staged_in(
-            &scratch,
-            "a/gone.md",
-            Transition::Remove {
-                before: ContentHash::of(b"going"),
-            },
-        );
-        scratch.place("a/note.md", b"new");
-        std::fs::remove_file(scratch.at("a/gone.md")).expect("a foreign removal");
-
-        for staged in [replace, remove] {
-            let (found, synced) =
-                syncs_of(|| publish_in(&scratch, staged, Faults::NONE, &mut |_| {}));
-            assert!(matches!(found, Ok(Publication::Found(_))), "{found:?}");
-            assert_eq!(
-                synced
-                    .into_iter()
-                    .collect::<std::collections::BTreeSet<_>>(),
-                folders_of(&scratch, &["a"])
-            );
-        }
-    }
-
-    /// **A removal whose folder became a file has landed.** A file standing
-    /// where a folder on the path was leaves nothing at the target's name, so
-    /// the publication finds the removal rather than refusing it.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: playing the foreign writer.
-    fn a_remove_whose_folder_became_a_file_is_found() {
-        let scratch = Scratch::new("write-remove-folder-file");
+    fn remove_races_find_absent_when_folder_becomes_file_or_target_unlinked() {
+        let scratch = Scratch::new("write-remove-races");
         std::fs::create_dir_all(scratch.at("a")).expect("a folder");
         scratch.place("a/note.md", b"old");
         let staged = staged_in(
@@ -4300,26 +4120,17 @@ mod tests {
         );
         std::fs::remove_dir_all(scratch.at("a")).expect("a foreign removal");
         scratch.place("a", b"a file where the folder was");
-
         let publication = publish_in(&scratch, staged, Faults::NONE, &mut |_| {})
             .expect("a removal whose folder became a file");
         let Publication::Found(found) = publication else {
-            panic!("a removal nothing made was reported written: {publication:?}");
+            panic!("expected Found: {publication:?}");
         };
         assert!(matches!(found.after, AfterState::Absent));
-    }
 
-    /// **A removal that finds its target gone at the unlink has been landed by
-    /// another writer**, and says so rather than claiming the removal: no act
-    /// is handed over for it.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: playing the foreign writer.
-    fn a_target_removed_just_before_the_unlink_is_found() {
-        let scratch = Scratch::new("write-unlink-gone");
-        let path = scratch.place("note.md", b"old");
+        let path = scratch.place("gone.md", b"old");
         let staged = staged_in(
             &scratch,
-            "note.md",
+            "gone.md",
             Transition::Remove {
                 before: ContentHash::of(b"old"),
             },
@@ -4332,96 +4143,9 @@ mod tests {
         let publication = publication.expect("a landing another writer made");
         assert!(acts.is_empty(), "a found removal handed over {acts:?}");
         let Publication::Found(found) = publication else {
-            panic!("a removal another writer made was reported written: {publication:?}");
+            panic!("expected Found: {publication:?}");
         };
         assert!(matches!(found.after, AfterState::Absent));
-    }
-
-    /// **One mapping from a sync's outcome to durability**, for the armed
-    /// answer and the filesystem's own error alike: what a case asserts of an
-    /// armed failure is what a real one is told.
-    #[test]
-    fn a_sync_outcome_maps_to_durability_one_way() {
-        assert!(durability_of(Ok(())).is_synced());
-        let Durability::NotSynced(error) =
-            durability_of(Err(std::io::Error::from_raw_os_error(libc::EIO)))
-        else {
-            panic!("a failed sync was reported synced");
-        };
-        assert_eq!(error.raw_os_error(), Some(libc::EIO));
-    }
-
-    /// **The exclusive rename's failures are classified by what they mean**:
-    /// a taken name, a filesystem with no exclusive rename, and the machine.
-    #[test]
-    fn exclusive_rename_failures_are_classified() {
-        let path = Path::new("/vault/note.md");
-        assert_eq!(
-            exclusive_rename_refusal(Errno::EXIST, path),
-            Refusal::DestinationExists {
-                path: path.to_path_buf()
-            }
-        );
-        for errno in [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
-            assert_eq!(
-                exclusive_rename_refusal(errno, path),
-                Refusal::ExclusiveCreateUnsupported {
-                    path: path.to_path_buf(),
-                    raw_os_error: errno.raw_os_error(),
-                },
-                "{errno:?}"
-            );
-        }
-        for errno in [Errno::ACCESS, Errno::XDEV, Errno::NOSPC] {
-            assert!(
-                exclusive_rename_refusal(errno, path).is_os_error(errno.raw_os_error()),
-                "{errno:?}"
-            );
-        }
-    }
-
-    /// **The bar on a refused create's folders.** Where a create refused after
-    /// making folders cannot take them back, the refusal names them, so the
-    /// report can.
-    #[test]
-    fn a_refused_create_that_cannot_take_back_its_folders_names_them() {
-        let scratch = Scratch::new("write-folders-left");
-        let staged = staged_in(
-            &scratch,
-            "a/b/fresh.md",
-            Transition::Create {
-                content: Content::Held(b"ours"),
-            },
-        );
-        let refusal = publish_in(
-            &scratch,
-            staged,
-            Faults::at(&[
-                (Stage::Swap, Answer::Fails(std::io::ErrorKind::Other)),
-                (
-                    Stage::Cleanup,
-                    Answer::Fails(std::io::ErrorKind::PermissionDenied),
-                ),
-            ]),
-            &mut |_| {},
-        )
-        .expect_err("a refused create");
-
-        let Refusal::FoldersLeft { refusal, folders } = &refusal else {
-            panic!("the folders left were not named: {refusal}");
-        };
-        assert!(
-            matches!(
-                **refusal,
-                Refusal::Environment {
-                    operation: "renaming onto",
-                    ..
-                }
-            ),
-            "{refusal}"
-        );
-        assert_eq!(folders, &[PathBuf::from("a"), PathBuf::from("a/b")]);
-        assert!(scratch.exists(&scratch.at("a/b")));
     }
 
     /// **The bar on a fallback home reached through a link.** Where the shadow
@@ -4503,17 +4227,12 @@ mod tests {
         );
     }
 
-    /// **The bar on a respell's second step after its first landed.** Content
-    /// published under the old spelling and then moved back to its
-    /// before-state by another writer is drift at the rename — and since the
-    /// first step landed, the answer is interrupted, carrying that drift.
-    ///
-    /// Runs where the scratch root folds case; elsewhere a respell refuses
-    /// before either step, so the case skips — and fails on macOS, where the
-    /// scratch root is expected to fold.
+    /// **Respell on a folding volume.** Each of a respell's two acts is handed
+    /// over before its folder sync, and content reverted between the two steps
+    /// reports an interruption carrying `Refusal::Drifted`.
     #[test]
-    fn a_respell_whose_content_reverts_between_its_steps_is_interrupted_by_drift() {
-        let scratch = Scratch::new("write-respell-revert");
+    fn respell_on_folding_volume_hands_over_acts_and_interrupts_on_reversion() {
+        let scratch = Scratch::new("write-act-respell");
         let folding = match crate::PathNormalizer::detect(&scratch.at(""))
             .expect("the scratch root's case behavior")
             .case_sensitivity()
@@ -4523,11 +4242,11 @@ mod tests {
         };
         if !runs_where_the_volume_folds(
             folding,
-            "a_respell_whose_content_reverts_between_its_steps_is_interrupted_by_drift",
+            "respell_on_folding_volume_hands_over_acts_and_interrupts_on_reversion",
         ) {
             return;
         }
-        let path = scratch.place("note.md", b"old");
+        scratch.place("note.md", b"old");
         let staged = staged_in(
             &scratch,
             "note.md",
@@ -4537,9 +4256,30 @@ mod tests {
                 content: Some(b"new"),
             },
         );
-        let publication = publish_in(&scratch, staged, Faults::NONE, &mut |window| {
+        let (publication, acts) = acts_of(&scratch, staged, &mut |_| {});
+        let published = written(publication.expect("published"));
+        assert_eq!(
+            acts,
+            vec![
+                (PathBuf::from("note.md"), published.after, 0),
+                (PathBuf::from("Note.md"), published.after, 1),
+            ]
+        );
+
+        let revert_scratch = Scratch::new("write-respell-revert");
+        let path = revert_scratch.place("note.md", b"old");
+        let staged = staged_in(
+            &revert_scratch,
+            "note.md",
+            Transition::Respell {
+                to: Path::new("Note.md"),
+                before: ContentHash::of(b"old"),
+                content: Some(b"new"),
+            },
+        );
+        let publication = publish_in(&revert_scratch, staged, Faults::NONE, &mut |window| {
             if window == Window::Respelling {
-                republish(&scratch, &path, b"old");
+                republish(&revert_scratch, &path, b"old");
             }
         })
         .expect("an interrupted respell");

@@ -129,7 +129,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_drain_request_is_an_empty_object_and_ignores_what_it_does_not_know() {
+    fn drain_request_and_answer_object_strictness_and_duplicate_keys() {
         assert_eq!(
             serde_json::to_string(&DrainRequest::new()).expect("a request as JSON"),
             "{}"
@@ -139,16 +139,13 @@ mod tests {
                 .expect("a request with a field this build does not know"),
             DrainRequest::new()
         );
-        for not_an_object in ["[]", "null", "\"{}\""] {
+        for not_an_object in ["[]", "null", "\"{}\"", r#"{"reason":1,"reason":2}"#] {
             assert!(
                 serde_json::from_str::<DrainRequest>(not_an_object).is_err(),
                 "`{not_an_object}` read as a drain request"
             );
         }
-    }
 
-    #[test]
-    fn a_drain_answer_is_written_as_the_contract_spells_it() {
         let answer = DrainAnswer::draining();
         let json = serde_json::to_string(&answer).expect("an answer as JSON");
         assert_eq!(json, r#"{"version":1,"draining":true}"#);
@@ -157,13 +154,7 @@ mod tests {
         assert_eq!(read, answer);
         assert_eq!(read.version(), 1);
         assert!(read.is_draining());
-    }
 
-    /// An answer is an object, as the request is: a derived reader would also
-    /// take its two values as an array, which is not the shape. A key given
-    /// twice is refused rather than read as whichever came last.
-    #[test]
-    fn a_drain_answer_is_read_from_an_object_only() {
         for not_an_answer in [
             "[1, true]",
             "null",
@@ -220,10 +211,5 @@ mod tests {
         for (status, body, expected) in cases {
             assert_eq!(DrainReply::read(status, &body), expected, "{status}");
         }
-    }
-
-    #[test]
-    fn a_drain_request_refuses_a_key_given_twice() {
-        assert!(serde_json::from_str::<DrainRequest>(r#"{"reason":1,"reason":2}"#).is_err());
     }
 }

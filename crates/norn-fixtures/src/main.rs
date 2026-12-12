@@ -244,83 +244,48 @@ mod tests {
     }
 
     #[test]
-    fn a_well_formed_invocation_parses() {
+    fn parse_generate_accepts_valid_flags_and_default_seed() {
         let parsed = parse_generate(&args(&["out", "--profile", "small", "--seed", "9"]))
             .expect("a well-formed invocation parses");
         assert_eq!(parsed.out_dir, PathBuf::from("out"));
         assert_eq!(parsed.profile, "small");
         assert_eq!(parsed.seed, 9);
-    }
 
-    #[test]
-    fn the_seed_defaults_to_zero() {
-        let parsed =
+        let defaulted =
             parse_generate(&args(&["out", "--profile", "small"])).expect("the seed is optional");
-        assert_eq!(parsed.seed, 0);
+        assert_eq!(defaulted.seed, 0);
     }
 
-    /// A flag-shaped token is a usage error, never an output directory. The
-    /// alternative is generating a tree into a directory named after a typo.
     #[test]
-    fn a_flag_shaped_token_never_becomes_the_output_directory() {
-        for token in ["--porfile", "-p", "--"] {
-            let problem = parse_generate(&args(&[token, "--profile", "small"]))
-                .expect_err("a flag-shaped token must be refused");
-            assert!(problem.contains(token), "{problem}");
+    fn parse_generate_refuses_invalid_flags_duplicates_and_missing_args() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["--porfile", "--profile", "small"], "--porfile"),
+            (&["-p", "--profile", "small"], "-p"),
+            (&["--", "--profile", "small"], "--"),
+            (
+                &["out", "--profile", "small", "--profile", "realistic"],
+                "--profile given more than once",
+            ),
+            (
+                &["out", "--profile", "small", "--seed", "1", "--seed", "2"],
+                "--seed given more than once",
+            ),
+            (
+                &["out", "--profile", "small", "--seed", "later"],
+                "not a valid u64",
+            ),
+            (&["out", "elsewhere", "--profile", "small"], "elsewhere"),
+            (&["out", "--profile"], ""),
+            (&["out", "--profile", "small", "--seed"], ""),
+            (&["--profile", "small"], ""),
+            (&["out"], ""),
+        ];
+        for (argv, needle) in cases {
+            let problem =
+                parse_generate(&args(argv)).expect_err(&format!("expected refusal for {argv:?}"));
+            if !needle.is_empty() {
+                assert!(problem.contains(needle), "{argv:?}: {problem}");
+            }
         }
-    }
-
-    #[test]
-    fn a_repeated_flag_is_refused_rather_than_silently_last_wins() {
-        let problem = parse_generate(&args(&[
-            "out",
-            "--profile",
-            "small",
-            "--profile",
-            "realistic",
-        ]))
-        .expect_err("a repeated --profile must be refused");
-        assert!(
-            problem.contains("--profile given more than once"),
-            "{problem}"
-        );
-
-        let problem = parse_generate(&args(&[
-            "out",
-            "--profile",
-            "small",
-            "--seed",
-            "1",
-            "--seed",
-            "2",
-        ]))
-        .expect_err("a repeated --seed must be refused");
-        assert!(problem.contains("--seed given more than once"), "{problem}");
-    }
-
-    #[test]
-    fn a_flag_without_its_value_is_refused() {
-        assert!(parse_generate(&args(&["out", "--profile"])).is_err());
-        assert!(parse_generate(&args(&["out", "--profile", "small", "--seed"])).is_err());
-    }
-
-    #[test]
-    fn a_seed_that_is_not_a_number_is_refused() {
-        let problem = parse_generate(&args(&["out", "--profile", "small", "--seed", "later"]))
-            .expect_err("a non-numeric seed must be refused");
-        assert!(problem.contains("not a valid u64"), "{problem}");
-    }
-
-    #[test]
-    fn a_second_positional_argument_is_refused() {
-        let problem = parse_generate(&args(&["out", "elsewhere", "--profile", "small"]))
-            .expect_err("a second output directory must be refused");
-        assert!(problem.contains("elsewhere"), "{problem}");
-    }
-
-    #[test]
-    fn the_required_arguments_are_required() {
-        assert!(parse_generate(&args(&["--profile", "small"])).is_err());
-        assert!(parse_generate(&args(&["out"])).is_err());
     }
 }

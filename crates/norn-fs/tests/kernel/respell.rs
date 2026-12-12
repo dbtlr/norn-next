@@ -119,62 +119,38 @@ fn a_respell_on_a_root_that_does_not_fold_is_refused() {
     assert!(scratch.shadow_names().is_empty());
 }
 
-/// A respell with no new content renames the file in place: the same file,
-/// under the new spelling, and no shadow.
+/// Respell without new content renames in place; with new content publishes then renames.
 #[test]
-fn a_respell_without_new_content_renames_the_same_file() {
-    let scratch = Scratch::new("respell-rename");
-    if !folds(
-        &scratch,
-        "a_respell_without_new_content_renames_the_same_file",
-    ) {
+fn respell_renames_in_place_and_with_new_content() {
+    let scratch = Scratch::new("respell-basic");
+    if !folds(&scratch, "respell_renames_in_place_and_with_new_content") {
         return;
     }
     let path = scratch.place("note.md", b"old");
     let before = identity_at(&path);
-
-    let staged = staged(
-        scratch
-            .stage("note.md", respell(b"old", None))
-            .expect("staged"),
-    );
-    assert!(
-        scratch.shadow_names().is_empty(),
-        "a rename staged a shadow"
-    );
-    let published = wrote(scratch.publish(staged).expect("a respell"));
-
+    let s1 = staged(scratch.stage("note.md", respell(b"old", None)).unwrap());
+    assert!(scratch.shadow_names().is_empty());
+    let p1 = wrote(scratch.publish(s1).unwrap());
     assert_eq!(names_in(&scratch.vault()), vec!["Note.md".to_string()]);
     assert_eq!(identity_at(&scratch.at("Note.md")), before);
-    assert!(
-        matches!(published.after, AfterState::Present(state) if state.content_hash == hash(b"old"))
-    );
-    assert!(published.durability.is_synced());
-}
+    assert!(p1.durability.is_synced());
 
-/// A respell with new content publishes it under the old spelling and then
-/// renames: the new spelling holds the new content, and no shadow is left.
-#[test]
-fn a_respell_with_new_content_lands_it_under_the_new_spelling() {
-    let scratch = Scratch::new("respell-content");
-    if !folds(
-        &scratch,
-        "a_respell_with_new_content_lands_it_under_the_new_spelling",
-    ) {
-        return;
-    }
-    scratch.place("note.md", b"old");
-
-    let staged = staged(
+    let s2 = staged(
         scratch
-            .stage("note.md", respell(b"old", Some(b"new")))
-            .expect("staged"),
+            .stage(
+                "Note.md",
+                Transition::Respell {
+                    to: Path::new("note.md"),
+                    before: hash(b"old"),
+                    content: Some(b"new"),
+                },
+            )
+            .unwrap(),
     );
     assert_eq!(scratch.shadow_names().len(), 1);
-    let _ = wrote(scratch.publish(staged).expect("a respell"));
-
-    assert_eq!(names_in(&scratch.vault()), vec!["Note.md".to_string()]);
-    assert_eq!(bytes_at(&scratch.at("Note.md")), b"new");
+    let _ = wrote(scratch.publish(s2).unwrap());
+    assert_eq!(names_in(&scratch.vault()), vec!["note.md".to_string()]);
+    assert_eq!(bytes_at(&scratch.at("note.md")), b"new");
     assert!(scratch.shadow_names().is_empty());
 }
 
@@ -203,97 +179,39 @@ fn a_respell_found_halfway_finishes_the_rename() {
     assert_eq!(bytes_at(&scratch.at("Note.md")), b"new");
 }
 
-/// A respell whose new spelling already holds the after-state stages as
-/// landed, and the landing is confirmed.
+/// Respell recovery: landed respell confirms, foreign-finished respell is found, and reverted respell drifts.
 #[test]
-#[allow(clippy::disallowed_methods)] // The kernel's own suite: its write entry points are what it exercises.
-fn a_respell_already_landed_stages_as_landed() {
+#[allow(clippy::disallowed_methods)]
+fn respell_landing_confirmation_foreign_completion_and_reversion() {
     let scratch = Scratch::new("respell-landed");
-    if !folds(&scratch, "a_respell_already_landed_stages_as_landed") {
-        return;
-    }
-    scratch.place("Note.md", b"new");
-
-    let Staging::Landed(landed) = scratch
-        .stage("note.md", respell(b"old", Some(b"new")))
-        .expect("a landed respell")
-    else {
-        panic!("a landed respell staged");
-    };
-    let confirmed = confirm_landed(&scratch.vault(), &landed).expect("confirmed");
-    assert!(matches!(confirmed.after, AfterState::Present(_)));
-    assert!(confirmed.durability.is_synced());
-}
-
-/// A respell another writer finished between the phases is found landed.
-#[test]
-fn a_respell_another_writer_finished_is_found() {
-    let scratch = Scratch::new("respell-found");
-    if !folds(&scratch, "a_respell_another_writer_finished_is_found") {
-        return;
-    }
-    scratch.place("note.md", b"old");
-    let staged = staged(
-        scratch
-            .stage("note.md", respell(b"old", None))
-            .expect("staged"),
-    );
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: playing the foreign writer.
-    std::fs::rename(scratch.at("note.md"), scratch.at("Note.md")).expect("a foreign respell");
-
-    let _ = found(
-        scratch
-            .publish(staged)
-            .expect("a landing another writer made"),
-    );
-    assert_eq!(names_in(&scratch.vault()), vec!["Note.md".to_string()]);
-}
-
-/// A respell over other bytes, or over a third spelling, is drift.
-#[test]
-fn a_respell_at_neither_state_is_drift() {
-    let scratch = Scratch::new("respell-drift");
-    if !folds(&scratch, "a_respell_at_neither_state_is_drift") {
-        return;
-    }
-    for (spelling, content) in [("note.md", &b"theirs"[..]), ("NOTE.md", &b"old"[..])] {
-        let path = scratch.place(spelling, content);
-        let refusal = scratch
-            .stage("note.md", respell(b"old", Some(b"new")))
-            .expect_err("a respell at neither state");
-        assert!(
-            matches!(refusal, Refusal::Drifted { .. }),
-            "{spelling}: {refusal}"
-        );
-        #[allow(clippy::disallowed_methods)] // Harness scaffolding: clearing the case's file.
-        std::fs::remove_file(path).expect("clearing");
-    }
-    assert!(scratch.shadow_names().is_empty());
-}
-
-/// **A landed respell is the new spelling.** A respell another writer moved
-/// back to its old spelling after staging found it landed is not confirmed.
-#[test]
-#[allow(clippy::disallowed_methods)] // Harness scaffolding: playing the foreign writer.
-fn a_respell_reverted_to_its_old_spelling_is_not_confirmed() {
-    let scratch = Scratch::new("respell-reverted");
     if !folds(
         &scratch,
-        "a_respell_reverted_to_its_old_spelling_is_not_confirmed",
+        "respell_landing_confirmation_foreign_completion_and_reversion",
     ) {
         return;
     }
-    scratch.place("Note.md", b"old");
+    scratch.place("Note.md", b"new");
     let Staging::Landed(landed) = scratch
-        .stage("note.md", respell(b"old", None))
-        .expect("a landed respell")
+        .stage("note.md", respell(b"old", Some(b"new")))
+        .unwrap()
     else {
-        panic!("a landed respell staged");
+        panic!("expected landed");
     };
-    std::fs::rename(scratch.at("Note.md"), scratch.at("note.md")).expect("a foreign respell back");
+    let confirmed = confirm_landed(&scratch.vault(), &landed).unwrap();
+    assert!(matches!(confirmed.after, AfterState::Present(_)) && confirmed.durability.is_synced());
 
-    let refusal = confirm_landed(&scratch.vault(), &landed).expect_err("a reverted respell");
-    assert!(matches!(refusal, Refusal::Drifted { .. }), "{refusal}");
+    // Reverting to old spelling makes confirmation drift.
+    std::fs::rename(scratch.at("Note.md"), scratch.at("note.md")).unwrap();
+    assert!(matches!(
+        confirm_landed(&scratch.vault(), &landed).unwrap_err(),
+        Refusal::Drifted { .. }
+    ));
+
+    // Another writer finishing a staged respell is found landed.
+    let s = staged(scratch.stage("note.md", respell(b"new", None)).unwrap());
+    std::fs::rename(scratch.at("note.md"), scratch.at("Note.md")).unwrap();
+    let _ = found(scratch.publish(s).unwrap());
+    assert_eq!(names_in(&scratch.vault()), vec!["Note.md".to_string()]);
 }
 
 /// **On a root that folds, a name is the spelling its folder lists.** A

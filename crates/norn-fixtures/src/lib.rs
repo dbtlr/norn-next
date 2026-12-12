@@ -569,23 +569,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn salt_separates_the_profile_names() {
+    fn salt_sentinel_and_link_target_digest_contracts() {
         let mut salts: Vec<u64> = Profile::names().iter().map(|n| salt(n)).collect();
         salts.sort_unstable();
         let total = salts.len();
         salts.dedup();
         assert_eq!(total, salts.len(), "two profiles share a salt");
-    }
 
-    /// The target a link names is inside the contract digest.
-    ///
-    /// Two trees alike but for how one link's target is spelled are two trees.
-    /// A digest carrying the link's path and not its target would report a
-    /// generation that moved every target as the tree it stopped being — and
-    /// the knob-on against knob-off case cannot see it, because both spellings
-    /// are equally present.
-    #[test]
-    fn the_target_a_link_names_is_inside_the_contract_digest() {
+        assert!(SENTINEL_FILE.starts_with('.'));
+        assert!(SENTINEL_CONTENT.ends_with('\n'));
+
         let spelled = |target: &str| {
             let mut writer = Writer::new(Path::new("nothing is written here"));
             writer
@@ -596,8 +589,7 @@ mod tests {
         assert_ne!(
             spelled("alpha.md"),
             spelled("../alpha.md"),
-            "one link path with two targets shares a contract digest, so the \
-             digest cannot see what a link names"
+            "one link path with two targets shares a contract digest"
         );
     }
 
@@ -624,12 +616,6 @@ mod tests {
             io::ErrorKind::Unsupported
         );
         assert!(preflight_where(&tiny, true).is_ok());
-    }
-
-    #[test]
-    fn the_sentinel_is_hidden() {
-        assert!(SENTINEL_FILE.starts_with('.'));
-        assert!(SENTINEL_CONTENT.ends_with('\n'));
     }
 
     /// A directory this process names, does not create, and removes if

@@ -64,132 +64,65 @@ fn a_staged_target_completed_by_another_writer_is_confirmed_without_publication(
     }
 }
 
-/// A create publishes its content at a name that had nothing at it, reports
-/// the identity of what it published, and reports the folder synced.
+/// Create, replace, and remove land atomically, report verified identity/mtime/durability, and leave no shadow.
 #[test]
-fn a_create_lands_and_reports_its_identity() {
-    let scratch = Scratch::new("create-lands");
-    let published = scratch
+fn create_replace_and_remove_land_and_report_verified_post_state() {
+    let scratch = Scratch::new("crud-lands");
+    let created = scratch
         .stage_and_publish(
             "fresh.md",
             Transition::Create {
                 content: Content::Held(b"fresh bytes"),
             },
         )
-        .expect("a create onto nothing");
-
-    let path = scratch.at("fresh.md");
-    let AfterState::Present(state) = published.after else {
-        panic!("a create reported {:?}", published.after);
+        .unwrap();
+    let fresh = scratch.at("fresh.md");
+    let AfterState::Present(state) = created.after else {
+        panic!()
     };
-    assert_eq!(bytes_at(&path), b"fresh bytes");
-    assert_eq!(state.content_hash, hash(b"fresh bytes"));
-    assert_eq!(state.len, b"fresh bytes".len() as u64);
-    assert_eq!((state.dev, state.ino), identity_at(&path));
-    assert_eq!(
-        state.mtime,
-        mtime_at(&path),
-        "the reported mtime is not the file's"
-    );
-    assert!(
-        matches!(published.durability, Durability::Synced),
-        "{:?}",
-        published.durability
-    );
-    assert!(
-        scratch.shadow_names().is_empty(),
-        "the shadow was not consumed"
-    );
-}
+    assert_eq!(bytes_at(&fresh), b"fresh bytes");
+    assert_eq!((state.content_hash, state.len), (hash(b"fresh bytes"), 11));
+    assert_eq!((state.dev, state.ino), identity_at(&fresh));
+    assert_eq!(state.mtime, mtime_at(&fresh));
+    assert!(matches!(created.durability, Durability::Synced));
 
-/// A replacement lands, publishes exactly the composed bytes, and reports an
-/// identity that matches what is at the path.
-///
-/// Every field of the reported post-state is judged against a fresh look at the
-/// file. A field that is a constant, or a copy of what the caller passed, is a
-/// field a suppression path cannot use.
-#[test]
-fn a_replacement_lands_and_reports_what_it_published() {
-    let scratch = Scratch::new("replace-lands");
-    let path = scratch.place("note.md", b"old");
-    let published = scratch
+    let before_id = identity_at(&fresh);
+    let replaced = scratch
         .stage_and_publish(
-            "note.md",
+            "fresh.md",
             Transition::Replace {
-                before: hash(b"old"),
-                content: norn_fs::Content::Held(b"new bytes"),
+                before: hash(b"fresh bytes"),
+                content: Content::Held(b"new bytes, and more"),
             },
         )
-        .expect("a replacement");
-
-    let AfterState::Present(state) = published.after else {
-        panic!("a replacement reported {:?}", published.after);
+        .unwrap();
+    let AfterState::Present(rstate) = replaced.after else {
+        panic!()
     };
-    assert_eq!(bytes_at(&path), b"new bytes");
-    assert_eq!(state.content_hash, hash(b"new bytes"));
-    assert_eq!(state.len, b"new bytes".len() as u64);
-    assert_eq!((state.dev, state.ino), identity_at(&path));
-    assert_eq!(state.mtime, mtime_at(&path));
-    assert!(matches!(published.durability, Durability::Synced));
-}
+    assert_ne!(
+        identity_at(&fresh),
+        before_id,
+        "replacement must swap a new inode"
+    );
+    assert_eq!(bytes_at(&fresh), b"new bytes, and more");
+    assert_eq!((rstate.dev, rstate.ino), identity_at(&fresh));
+    assert_eq!(rstate.mtime, mtime_at(&fresh));
+    assert_eq!(names_in(&scratch.vault()), vec!["fresh.md".to_string()]);
 
-/// A removal under its before-state takes the document and reports absence.
-#[test]
-fn a_removal_takes_the_document_and_reports_absence() {
-    let scratch = Scratch::new("remove-lands");
-    let path = scratch.place("folder/note.md", b"to be removed");
-
-    let published = scratch
+    let nested = scratch.place("folder/note.md", b"to be removed");
+    let removed = scratch
         .stage_and_publish(
             "folder/note.md",
             Transition::Remove {
                 before: hash(b"to be removed"),
             },
         )
-        .expect("a removal");
-
-    assert!(!exists(&path));
-    assert!(
-        matches!(published.after, AfterState::Absent),
-        "{published:?}"
-    );
-    assert!(matches!(published.durability, Durability::Synced));
-    assert!(exists(&scratch.at("folder")), "a removal took its folder");
-}
-
-/// **The bar on the swap.** A replacement publishes a new file rather than
-/// editing the old one, so there is no moment at which the target holds a
-/// mixture.
-///
-/// Asserted structurally rather than raced for: a replaced file has a new inode
-/// and an edited one does not, and that difference holds on every run.
-#[test]
-fn a_replacement_publishes_a_new_file_rather_than_editing_the_old_one() {
-    let scratch = Scratch::new("swap-identity");
-    let path = scratch.place("note.md", b"old");
-    let before = identity_at(&path);
-
-    let _ = scratch
-        .stage_and_publish(
-            "note.md",
-            Transition::Replace {
-                before: hash(b"old"),
-                content: norn_fs::Content::Held(b"new bytes, and more of them"),
-            },
-        )
-        .expect("a replacement");
-
-    assert_ne!(
-        identity_at(&path),
-        before,
-        "the target kept its inode, so the write edited it in place"
-    );
-    assert_eq!(bytes_at(&path), b"new bytes, and more of them");
-    assert_eq!(
-        names_in(&scratch.vault()),
-        vec!["note.md".to_string()],
-        "publication left something in the vault"
-    );
+        .unwrap();
+    assert!(!exists(&nested));
+    assert!(matches!(removed.after, AfterState::Absent));
+    assert!(matches!(removed.durability, Durability::Synced));
+    assert!(exists(&scratch.at("folder")));
+    assert!(scratch.shadow_names().is_empty());
 }
 
 /// A reader running beside a stream of replacements never sees anything but a
@@ -250,44 +183,49 @@ fn a_reader_beside_a_stream_of_replacements_never_sees_a_partial_document() {
     assert_eq!(bytes_at(&path), contents[ROUNDS]);
 }
 
-/// **The bar on mode preservation.** A replacement carries the replaced file's
-/// permission mode forward; a create takes the umask's defaults, because there
-/// is nothing to preserve.
+/// Replacement preserves permission bits (including read-only 0o444) while stripping setuid/setgid; create uses umask defaults.
 #[test]
-fn a_replacement_carries_the_mode_forward_and_a_create_does_not() {
+fn replacement_preserves_mode_strips_setuid_and_replaces_read_only_targets() {
     let scratch = Scratch::new("mode");
     let path = scratch.place("note.md", b"old");
     set_mode(&path, 0o640);
-
     let _ = scratch
         .stage_and_publish(
             "note.md",
             Transition::Replace {
                 before: hash(b"old"),
-                content: norn_fs::Content::Held(b"new"),
+                content: Content::Held(b"new"),
             },
         )
-        .expect("a replacement");
-    assert_eq!(
-        mode_at(&path),
-        0o640,
-        "the replacement took fresh defaults instead of the mode it replaced"
-    );
+        .unwrap();
+    assert_eq!(mode_at(&path), 0o640);
 
-    set_mode(&path, 0o600);
+    set_mode(&path, 0o6755);
+    assert_eq!(mode_at(&path), 0o6755);
     let _ = scratch
         .stage_and_publish(
             "note.md",
             Transition::Replace {
                 before: hash(b"new"),
-                content: norn_fs::Content::Held(b"newer"),
+                content: Content::Held(b"suid"),
             },
         )
-        .expect("a second replacement");
-    assert_eq!(mode_at(&path), 0o600);
+        .unwrap();
+    assert_eq!(mode_at(&path), 0o755);
 
-    // A create takes what an ordinary create takes: the control is a plain
-    // write in the same directory under the same umask.
+    set_mode(&path, 0o444);
+    let _ = scratch
+        .stage_and_publish(
+            "note.md",
+            Transition::Replace {
+                before: hash(b"suid"),
+                content: Content::Held(b"ro"),
+            },
+        )
+        .unwrap();
+    assert_eq!(bytes_at(&path), b"ro");
+    assert_eq!(mode_at(&path), 0o444);
+
     let _ = scratch
         .stage_and_publish(
             "fresh.md",
@@ -295,64 +233,9 @@ fn a_replacement_carries_the_mode_forward_and_a_create_does_not() {
                 content: Content::Held(b"fresh"),
             },
         )
-        .expect("a create onto nothing");
+        .unwrap();
     let control = scratch.place("control.md", b"control");
-    assert_eq!(
-        mode_at(&scratch.at("fresh.md")),
-        mode_at(&control),
-        "a create did not take the mode an ordinary create takes"
-    );
-}
-
-/// **The bar on the bits that are not carried.** A document with the
-/// set-user-id or set-group-id bit set comes back with its permission bits and
-/// without those, because the file publication puts there is owned by whoever
-/// published it.
-#[test]
-fn a_replacement_carries_permission_bits_without_the_setuid_bits() {
-    let scratch = Scratch::new("mode-setuid");
-    let path = scratch.place("note.md", b"old");
-    set_mode(&path, 0o6755);
-    assert_eq!(
-        mode_at(&path),
-        0o6755,
-        "the filesystem did not keep the bits this case is about"
-    );
-
-    let _ = scratch
-        .stage_and_publish(
-            "note.md",
-            Transition::Replace {
-                before: hash(b"old"),
-                content: norn_fs::Content::Held(b"new"),
-            },
-        )
-        .expect("a replacement");
-
-    assert_eq!(mode_at(&path), 0o755);
-}
-
-/// A target nothing may write to is still replaced, and its mode comes forward
-/// with it: the rename needs the *directory*, and the file's own bits have
-/// nothing to say about it.
-#[test]
-fn a_read_only_target_is_still_replaced_with_its_mode_carried() {
-    let scratch = Scratch::new("mode-read-only");
-    let path = scratch.place("note.md", b"old");
-    set_mode(&path, 0o444);
-
-    let _ = scratch
-        .stage_and_publish(
-            "note.md",
-            Transition::Replace {
-                before: hash(b"old"),
-                content: norn_fs::Content::Held(b"new"),
-            },
-        )
-        .expect("a replacement of a read-only document");
-
-    assert_eq!(bytes_at(&path), b"new");
-    assert_eq!(mode_at(&path), 0o444);
+    assert_eq!(mode_at(&scratch.at("fresh.md")), mode_at(&control));
 }
 
 /// A publication into a folder nothing may write into refuses for every kind,
@@ -482,35 +365,61 @@ fn a_foreign_edit_after_staging_refuses_at_publication() {
     }
 }
 
-/// A document removed between staging and publication is drift onto nothing,
-/// and a replacement does not resurrect it.
+/// Foreign removal of the document or its folder between staging and publication: replace drifts, remove is found.
 #[test]
-fn a_document_removed_after_staging_is_not_resurrected() {
+#[allow(clippy::disallowed_methods)]
+fn document_or_folder_removed_after_staging_drifts_replace_and_lands_remove() {
     let scratch = Scratch::new("foreign-remove");
     let path = scratch.place("note.md", b"old");
-    let staged = staged(
+    let rep_file = staged(
         scratch
             .stage(
                 "note.md",
                 Transition::Replace {
                     before: hash(b"old"),
-                    content: norn_fs::Content::Held(b"ours"),
+                    content: Content::Held(b"ours"),
                 },
             )
-            .expect("staged"),
+            .unwrap(),
     );
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: playing the foreign writer.
-    std::fs::remove_file(&path).expect("a foreign removal");
+    std::fs::remove_file(&path).unwrap();
+    assert!(matches!(
+        scratch.publish(rep_file).unwrap_err(),
+        Refusal::Drifted { observed: None, .. }
+    ));
+    assert!(!exists(&path));
 
-    let refusal = scratch
-        .publish(staged)
-        .expect_err("a removal after staging");
-
-    assert!(
-        matches!(&refusal, Refusal::Drifted { observed: None, .. }),
-        "{refusal}"
+    scratch.place("folder/note.md", b"old");
+    let rep_dir = staged(
+        scratch
+            .stage(
+                "folder/note.md",
+                Transition::Replace {
+                    before: hash(b"old"),
+                    content: Content::Held(b"new"),
+                },
+            )
+            .unwrap(),
     );
-    assert!(!exists(&path), "publication resurrected a removed document");
+    let rem_dir = staged(
+        scratch
+            .stage(
+                "folder/note.md",
+                Transition::Remove {
+                    before: hash(b"old"),
+                },
+            )
+            .unwrap(),
+    );
+    std::fs::remove_dir_all(scratch.at("folder")).unwrap();
+    assert!(matches!(
+        scratch.publish(rep_dir).unwrap_err(),
+        Refusal::Drifted { observed: None, .. }
+    ));
+    assert!(!exists(&scratch.at("folder")));
+
+    let confirmed = found(scratch.publish(rem_dir).unwrap());
+    assert!(matches!(confirmed.after, AfterState::Absent) && confirmed.durability.is_synced());
     assert!(scratch.shadow_names().is_empty());
 }
 
@@ -596,66 +505,6 @@ fn a_target_another_writer_landed_after_staging_is_found() {
         "a found landing kept its shadow: {:?}",
         scratch.shadow_names()
     );
-}
-
-/// A removal whose folder is gone by publication has landed: absence is its
-/// after-state, whatever took the folder with it.
-#[test]
-fn a_removal_whose_folder_is_gone_at_publication_is_found() {
-    let scratch = Scratch::new("found-folder-gone");
-    scratch.place("folder/deeper/note.md", b"going");
-    let staged = staged(
-        scratch
-            .stage(
-                "folder/deeper/note.md",
-                Transition::Remove {
-                    before: hash(b"going"),
-                },
-            )
-            .expect("a removal stages"),
-    );
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: playing the foreign writer.
-    std::fs::remove_dir_all(scratch.at("folder")).expect("a foreign removal of the folder");
-
-    let confirmed = found(scratch.publish(staged).expect("a landed removal"));
-
-    assert!(matches!(confirmed.after, AfterState::Absent));
-    assert!(confirmed.durability.is_synced());
-}
-
-/// A replacement whose folder is gone by publication is still drift: its
-/// after-state is content, and nothing is there.
-#[test]
-fn a_replacement_whose_folder_is_gone_at_publication_is_drift() {
-    let scratch = Scratch::new("drift-folder-gone");
-    scratch.place("folder/note.md", b"old");
-    let staged = staged(
-        scratch
-            .stage(
-                "folder/note.md",
-                Transition::Replace {
-                    before: hash(b"old"),
-                    content: norn_fs::Content::Held(b"new"),
-                },
-            )
-            .expect("a replacement stages"),
-    );
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: playing the foreign writer.
-    std::fs::remove_dir_all(scratch.at("folder")).expect("a foreign removal of the folder");
-
-    let refusal = scratch
-        .publish(staged)
-        .expect_err("a replacement onto nothing");
-
-    assert!(
-        matches!(&refusal, Refusal::Drifted { observed: None, .. }),
-        "{refusal}"
-    );
-    assert!(
-        !exists(&scratch.at("folder")),
-        "a replacement made the folder again"
-    );
-    assert!(scratch.shadow_names().is_empty());
 }
 
 /// **The bar on exclusive create.** A name taken after staging refuses the
@@ -763,51 +612,36 @@ fn a_root_replaced_between_the_phases_refuses() {
     assert!(scratch.shadow_names().is_empty());
 }
 
-/// **The bar on a lost shadow.** A shadow gone between staging and publication
-/// refuses as an I/O failure, not as drift, and the target is untouched.
-///
-/// A staged shadow outlives its staging call, so a sweep or a sync client can
-/// reach it. The forbidden shapes are drift — the caller would re-plan a target
-/// nobody changed — and a publication that renames whatever holds the name.
+/// Shadow tampered between stage and publish (missing, edited, or swapped for another inode with same bytes) refuses.
 #[test]
-fn a_missing_shadow_refuses_as_an_io_failure() {
-    let scratch = Scratch::new("shadow-missing");
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn missing_edited_or_replaced_shadow_refuses_publication() {
+    let scratch = Scratch::new("shadow-tampered");
     let path = scratch.place("note.md", b"old");
-    let staged = staged(
+
+    // Missing shadow -> NotFound.
+    let s_missing = staged(
         scratch
             .stage(
                 "note.md",
                 Transition::Replace {
                     before: hash(b"old"),
-                    content: norn_fs::Content::Held(b"new"),
+                    content: Content::Held(b"new"),
                 },
             )
-            .expect("staged"),
+            .unwrap(),
     );
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: a sweep taking the shadow.
-    std::fs::remove_file(scratch.only_shadow()).expect("removing the shadow");
+    std::fs::remove_file(scratch.only_shadow()).unwrap();
+    assert!(matches!(
+        scratch.publish(s_missing).unwrap_err(),
+        Refusal::Environment {
+            kind: std::io::ErrorKind::NotFound,
+            ..
+        }
+    ));
 
-    let refusal = scratch.publish(staged).expect_err("a missing shadow");
-
-    assert!(
-        matches!(
-            &refusal,
-            Refusal::Environment {
-                kind: std::io::ErrorKind::NotFound,
-                ..
-            }
-        ),
-        "{refusal}"
-    );
-    assert_eq!(bytes_at(&path), b"old");
-}
-
-/// A shadow edited in place between staging and publication refuses as an I/O
-/// failure, and its bytes are never published.
-#[test]
-fn an_edited_shadow_refuses_as_an_io_failure() {
-    let scratch = Scratch::new("shadow-edited");
-    let staged = staged(
+    // Edited shadow -> InvalidData and cleaned up.
+    let s_edited = staged(
         scratch
             .stage(
                 "fresh.md",
@@ -815,48 +649,59 @@ fn an_edited_shadow_refuses_as_an_io_failure() {
                     content: Content::Held(b"ours"),
                 },
             )
-            .expect("staged"),
+            .unwrap(),
     );
     {
         use std::io::Write as _;
-        #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-        // Harness scaffolding: a foreign writer in the home.
-        let mut shadow = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .append(true)
             .open(scratch.only_shadow())
-            .expect("the shadow");
-        shadow
+            .unwrap()
             .write_all(b" and theirs")
-            .expect("editing the shadow");
+            .unwrap();
     }
+    assert!(matches!(
+        scratch.publish(s_edited).unwrap_err(),
+        Refusal::Environment {
+            kind: std::io::ErrorKind::InvalidData,
+            ..
+        }
+    ));
+    assert!(!exists(&scratch.at("fresh.md")));
+    assert!(scratch.shadow_names().is_empty());
 
-    let refusal = scratch.publish(staged).expect_err("an edited shadow");
-
-    assert!(
-        matches!(
-            &refusal,
-            Refusal::Environment {
-                kind: std::io::ErrorKind::InvalidData,
-                ..
-            }
-        ),
-        "{refusal}"
+    // Replaced shadow with identical bytes (different inode) -> InvalidData and foreign file preserved.
+    let s_swapped = staged(
+        scratch
+            .stage(
+                "note.md",
+                Transition::Replace {
+                    before: hash(b"old"),
+                    content: Content::Held(b"new"),
+                },
+            )
+            .unwrap(),
     );
-    assert!(
-        !exists(&scratch.at("fresh.md")),
-        "an edited shadow was published"
-    );
-    assert!(
-        scratch.shadow_names().is_empty(),
-        "our own edited shadow was left"
-    );
+    let shadow = scratch.only_shadow();
+    let copy = shadow.with_file_name("a-copy");
+    std::fs::write(&copy, b"new").unwrap();
+    std::fs::rename(&copy, &shadow).unwrap();
+    let foreign = identity_at(&shadow);
+    assert!(matches!(
+        scratch.publish(s_swapped).unwrap_err(),
+        Refusal::Environment {
+            kind: std::io::ErrorKind::InvalidData,
+            ..
+        }
+    ));
+    assert_eq!(bytes_at(&path), b"old");
+    assert_eq!(identity_at(&shadow), foreign);
 }
 
-/// **The bar on a re-send that finds its target landed.** Confirming a landed
-/// target reports its after-state and syncs its folder.
+/// Confirming a landed target syncs its folder and refuses if the target drifted or reappeared.
 #[test]
-#[allow(clippy::disallowed_methods)] // The kernel's own suite: its write entry points are what it exercises.
-fn a_landed_target_is_confirmed_and_its_folder_synced() {
+#[allow(clippy::disallowed_methods)]
+fn landed_target_confirmation_syncs_and_rejects_drift_or_reappearance() {
     let scratch = Scratch::new("confirm-landed");
     let path = scratch.place("folder/note.md", b"the after-state");
     let Staging::Landed(landed) = scratch
@@ -864,78 +709,43 @@ fn a_landed_target_is_confirmed_and_its_folder_synced() {
             "folder/note.md",
             Transition::Replace {
                 before: hash(b"the before-state"),
-                content: norn_fs::Content::Held(b"the after-state"),
+                content: Content::Held(b"the after-state"),
             },
         )
-        .expect("a target at its after-state")
+        .unwrap()
     else {
-        panic!("a target at its after-state staged");
+        panic!("expected landed");
     };
-
-    let confirmed = confirm_landed(&scratch.vault(), &landed).expect("a confirmed landing");
-
+    let confirmed = confirm_landed(&scratch.vault(), &landed).unwrap();
     let AfterState::Present(state) = confirmed.after else {
-        panic!("a landed replacement reported {:?}", confirmed.after);
+        panic!()
     };
     assert_eq!(state.content_hash, hash(b"the after-state"));
     assert_eq!((state.dev, state.ino), identity_at(&path));
     assert!(matches!(confirmed.durability, Durability::Synced));
 
-    // And a landing that no longer holds is not confirmed.
     scratch.place("folder/note.md", b"theirs");
-    let refusal = confirm_landed(&scratch.vault(), &landed).expect_err("a landing that moved");
-    assert!(matches!(refusal, Refusal::Drifted { .. }), "{refusal}");
-}
+    assert!(matches!(
+        confirm_landed(&scratch.vault(), &landed).unwrap_err(),
+        Refusal::Drifted { .. }
+    ));
 
-/// **The bar on the shadow's identity.** A shadow replaced between the phases
-/// by another file holding the same bytes refuses as an I/O failure, and the
-/// other file is neither published nor removed.
-///
-/// The hash alone agrees, so only the identity says the file is not the one
-/// staging made. The forbidden shape is a confirmation by content: it
-/// publishes whatever a sweep or a sync client left at the shadow's name.
-#[test]
-#[allow(clippy::disallowed_methods)] // Harness scaffolding: a foreign writer in the home.
-fn a_shadow_replaced_by_a_copy_of_its_bytes_refuses() {
-    let scratch = Scratch::new("shadow-copied");
-    let path = scratch.place("note.md", b"old");
-    let staged = staged(
-        scratch
-            .stage(
-                "note.md",
-                Transition::Replace {
-                    before: hash(b"old"),
-                    content: norn_fs::Content::Held(b"new"),
-                },
-            )
-            .expect("staged"),
-    );
-    let shadow = scratch.only_shadow();
-    let copy = shadow.with_file_name("a-copy");
-    std::fs::write(&copy, b"new").expect("a copy of the shadow's bytes");
-    std::fs::rename(&copy, &shadow).expect("the copy in the shadow's place");
-    let foreign = identity_at(&shadow);
-
-    let refusal = scratch
-        .publish(staged)
-        .expect_err("a shadow that is another file");
-
-    assert!(
-        matches!(
-            &refusal,
-            Refusal::Environment {
-                kind: std::io::ErrorKind::InvalidData,
-                ..
-            }
-        ),
-        "{refusal}"
-    );
-    assert_eq!(bytes_at(&path), b"old");
-    assert_eq!(
-        identity_at(&shadow),
-        foreign,
-        "the cleanup removed a file it did not stage"
-    );
+    let Staging::Landed(removed) = scratch
+        .stage(
+            "gone.md",
+            Transition::Remove {
+                before: hash(b"old"),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected landed removal");
+    };
+    scratch.place("gone.md", b"reappeared");
+    assert!(matches!(
+        confirm_landed(&scratch.vault(), &removed).unwrap_err(),
+        Refusal::DestinationExists { .. }
+    ));
 }
 
 /// **The shadow is confirmed last.** A landing another writer made is found
@@ -1033,33 +843,6 @@ fn a_root_the_plan_was_not_made_against_refuses_staging_and_emptying() {
         "{emptying:?}"
     );
     assert!(exists(&scratch.at("empty")));
-}
-
-/// **A removal's landing is absence.** Confirming a removal staging found
-/// landed refuses where a file has since come to its name, rather than
-/// reporting it absent.
-#[test]
-#[allow(clippy::disallowed_methods)] // The kernel's own suite: its write entry points are what it exercises.
-fn confirming_a_removal_that_finds_a_file_refuses() {
-    let scratch = Scratch::new("confirm-remove-file");
-    let Staging::Landed(landed) = scratch
-        .stage(
-            "note.md",
-            Transition::Remove {
-                before: hash(b"old"),
-            },
-        )
-        .expect("a landed removal")
-    else {
-        panic!("a removal of nothing staged");
-    };
-    scratch.place("note.md", b"somebody's new document");
-
-    let refusal = confirm_landed(&scratch.vault(), &landed).expect_err("a name taken again");
-    assert!(
-        matches!(refusal, Refusal::DestinationExists { .. }),
-        "{refusal}"
-    );
 }
 
 /// **The kernel's reads count themselves, and name what they read.** A

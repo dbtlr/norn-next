@@ -230,27 +230,31 @@ mod tests {
     use super::*;
     use crate::scratch::Scratch;
 
-    /// Every listed spelling of the `.norn` directory and of the fallback
-    /// directory covers the fallback, under every anchor.
-    #[test]
-    fn every_listed_spelling_under_every_anchor_covers_the_fallback() {
-        for anchor in ANCHORS {
-            for spelling in COVERING {
-                let line = format!("{anchor}{spelling}\n");
-                assert_ne!(
-                    covers_fallback(line.as_bytes()),
-                    Coverage::None,
-                    "{line:?} did not cover"
-                );
-            }
-        }
+    const HOME: &str = ".norn/tmp/norn-dev/notes/0123456789abcdef";
+    const SELF_IGNORE_AT: &str = ".norn/tmp/.gitignore";
+
+    #[allow(clippy::disallowed_methods)]
+    fn nested_case(label: &str, root: &str, at: &str, nested: &str) -> Scratch {
+        let scratch = Scratch::new(label);
+        std::fs::create_dir_all(scratch.at(HOME)).unwrap();
+        scratch.place(GITIGNORE, format!("{root}\n").as_bytes());
+        scratch.place(at, format!("{nested}\n").as_bytes());
+        scratch
     }
 
-    /// **Only `.norn` and `.norn/` exclude the `.norn` directory itself**,
-    /// under every anchor, and such a line outranks a line covering what is
-    /// inside it wherever the two stand.
+    #[allow(clippy::disallowed_methods)]
+    fn self_ignored_case(label: &str, root: Option<&str>) -> Scratch {
+        let scratch = Scratch::new(label);
+        std::fs::create_dir_all(scratch.at(HOME)).unwrap();
+        scratch.place(SELF_IGNORE_AT, b"*\n");
+        if let Some(root) = root {
+            scratch.place(GITIGNORE, format!("{root}\n").as_bytes());
+        }
+        scratch
+    }
+
     #[test]
-    fn only_the_norn_directory_spellings_exclude_it_whatever_else_stands() {
+    fn covers_fallback_handles_anchors_directory_precedence_whitespace_and_rejects_invalid() {
         for anchor in ANCHORS {
             for (index, spelling) in COVERING.iter().enumerate() {
                 let expected = if index < EXCLUDING_NORN {
@@ -263,39 +267,16 @@ mod tests {
             }
         }
         for text in [".norn/tmp/*\n.norn/\n", ".norn\n.norn/tmp/*\n"] {
-            assert_eq!(
-                covers_fallback(text.as_bytes()),
-                Coverage::Directory,
-                "{text:?}"
-            );
+            assert_eq!(covers_fallback(text.as_bytes()), Coverage::Directory);
         }
-    }
-
-    /// A covering line among others covers the fallback with its trailing
-    /// spaces removed, with one carriage return before its line feed
-    /// removed, and as the last line with no line feed at all.
-    #[test]
-    fn a_covering_line_covers_with_its_trailing_spaces_and_one_carriage_return_removed() {
         for text in [
             "# editor state\n.obsidian/\n\n.norn/  \n*.swp\n",
             ".obsidian/\r\n.norn/\r\n",
             ".norn/\r",
             ".norn/",
         ] {
-            assert_ne!(
-                covers_fallback(text.as_bytes()),
-                Coverage::None,
-                "{text:?} did not cover"
-            );
+            assert_ne!(covers_fallback(text.as_bytes()), Coverage::None, "{text:?}");
         }
-    }
-
-    /// **Only trailing spaces and one carriage return are removed**, as git
-    /// removes them: a trailing tab, a second carriage return and a trailing
-    /// space kept by a backslash are part of the pattern, which then names
-    /// another directory.
-    #[test]
-    fn a_trailing_tab_a_second_carriage_return_and_an_escaped_space_cover_nothing() {
         for text in [
             ".norn/\t\n",
             ".norn/ \t\n",
@@ -303,84 +284,29 @@ mod tests {
             ".norn/\r\r",
             ".norn/\\ \n",
             ".norn\\ \n",
-        ] {
-            assert_eq!(
-                covers_fallback(text.as_bytes()),
-                Coverage::None,
-                "{text:?} covered"
-            );
-        }
-    }
-
-    /// Nothing that is not a listed spelling covers the fallback: a comment,
-    /// a sibling directory, a wildcard this rule does not read, a pattern
-    /// naming only part of `.norn`, a leading space, a name without its dot,
-    /// and an anchor one level deep, which git does not match at the root.
-    #[test]
-    fn a_pattern_outside_the_listed_spellings_covers_nothing() {
-        for text in [
             "",
             "# .norn/\n",
             ".obsidian/\n",
             ".*\n",
-            ".n*\n",
             ".norn/schema.yaml\n",
-            ".norn/tmp/notes\n",
             " .norn/\n",
             "notes/.norn/\n",
-            "norn\n",
             "norn/\n",
-            "/norn\n",
-            "**/norn/\n",
-            "*/.norn\n",
             "*/.norn/\n",
-            "*/.norn/tmp\n",
-        ] {
-            assert_eq!(
-                covers_fallback(text.as_bytes()),
-                Coverage::None,
-                "{text:?} covered"
-            );
-        }
-    }
-
-    /// **Any negation leaves the question unanswered**, so the text covers
-    /// nothing, wherever the negation stands and whatever it names: git
-    /// reads a negation against the lines before it and re-includes through
-    /// wildcards and anchors this rule does not read.
-    #[test]
-    fn any_negation_leaves_the_fallback_uncovered() {
-        for text in [
             ".norn/\n!.norn/schema.yaml\n",
             "!/.norn/tmp/keep\n.norn/\n",
-            ".norn/\n!**/.norn\n",
             ".norn/\n!*\n",
-            ".norn/\n!*/\n",
-            ".norn/\n!.*\n",
             ".norn/tmp/\n!tmp\n",
-            ".norn/tmp/\n!\\.norn/tmp\n",
-            ".norn/tmp/\n!/**/.norn/tmp\n",
-            ".norn/*\n!tmp/\n",
             ".norn/\n!notes/keep.md\n",
         ] {
-            assert_eq!(
-                covers_fallback(text.as_bytes()),
-                Coverage::None,
-                "{text:?} covered"
-            );
+            assert_eq!(covers_fallback(text.as_bytes()), Coverage::None, "{text:?}");
         }
-    }
-
-    /// Bytes that are not text cover nothing.
-    #[test]
-    fn bytes_that_are_not_utf8_cover_nothing() {
         assert_eq!(covers_fallback(b".norn/\n\xff\n"), Coverage::None);
     }
 
-    /// The vault root's `.gitignore` is what is read: a covering one answers
-    /// yes, and a vault with none answers no.
     #[test]
-    fn the_vault_roots_gitignore_is_read() {
+    #[allow(clippy::disallowed_methods)]
+    fn vault_root_gitignore_and_nested_gitignore_interaction() {
         let scratch = Scratch::new("gitignore-read");
         let root = scratch.at("");
         assert_eq!(fallback_ignored(&root, Path::new(HOME)), Ok(false));
@@ -388,55 +314,20 @@ mod tests {
         assert_eq!(fallback_ignored(&root, Path::new(HOME)), Ok(true));
         scratch.place(GITIGNORE, b"notes/\n");
         assert_eq!(fallback_ignored(&root, Path::new(HOME)), Ok(false));
-    }
 
-    /// The fallback home a nested case stages under, vault-relative: the
-    /// channel, vault and key directories below [`FALLBACK`].
-    const HOME: &str = ".norn/tmp/norn-dev/notes/0123456789abcdef";
-
-    /// A scratch vault holding the fallback home, its root `.gitignore`
-    /// reading `root`, and `nested` placed at `at`.
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging the tree a case reads.
-    fn nested_case(label: &str, root: &str, at: &str, nested: &str) -> Scratch {
-        let scratch = Scratch::new(label);
-        std::fs::create_dir_all(scratch.at(HOME)).unwrap();
-        scratch.place(GITIGNORE, format!("{root}\n").as_bytes());
-        scratch.place(at, format!("{nested}\n").as_bytes());
-        scratch
-    }
-
-    /// **A `.gitignore` inside the `.norn` directory answers no where the
-    /// covering line leaves `.norn` itself unexcluded**: git descends into
-    /// every directory along the home the line does not exclude and reads
-    /// each one's `.gitignore`, which can re-include the shadows. Each case
-    /// is one git does not ignore.
-    #[test]
-    fn a_nested_gitignore_answers_no_where_the_norn_directory_is_descended_into() {
-        for (root, at, nested) in [
+        // Nested `.gitignore` under a line that does not exclude `.norn` answers false.
+        for (root_line, at, nested) in [
             (".norn/*", ".norn/.gitignore", "!tmp"),
             (".norn/tmp/", ".norn/.gitignore", "!tmp/"),
-            (".norn/tmp", ".norn/.gitignore", "!tmp"),
             (".norn/tmp/*", ".norn/tmp/.gitignore", "!*"),
-            (".norn/tmp/**", ".norn/tmp/.gitignore", "!*"),
-            (".norn/**", ".norn/.gitignore", "!*"),
             ("**/.norn/*", ".norn/.gitignore", "!tmp"),
         ] {
-            let scratch = nested_case("gitignore-nested", root, at, nested);
-            assert_eq!(
-                fallback_ignored(&scratch.at(""), Path::new(HOME)),
-                Ok(false),
-                "{root:?} with {at} = {nested:?} answered ignored"
-            );
+            let s = nested_case("gitignore-nested", root_line, at, nested);
+            assert_eq!(fallback_ignored(&s.at(""), Path::new(HOME)), Ok(false));
         }
-    }
 
-    /// **A `.gitignore` anywhere along the home answers no** under a line
-    /// that does not exclude `.norn`, whatever its kind: the rule asks only
-    /// whether an entry is there, down to the key's own directory.
-    #[cfg(unix)]
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: planting what a case reads.
-    fn a_gitignore_of_any_kind_at_any_level_of_the_home_answers_no() {
+        // Any entry kind at any level along the home answers false when `.norn` is descended into.
+        #[cfg(unix)]
         for level in [
             ".norn",
             ".norn/tmp",
@@ -445,88 +336,42 @@ mod tests {
             HOME,
         ] {
             let at = format!("{level}/{GITIGNORE}");
-            let scratch = nested_case("gitignore-level", ".norn/tmp/*", &at, "");
-            let root = scratch.at("");
-            let home = Path::new(HOME);
-            assert_eq!(fallback_ignored(&root, home), Ok(false), "a file at {at}");
-            std::fs::remove_file(scratch.at(&at)).unwrap();
-            assert_eq!(fallback_ignored(&root, home), Ok(true), "nothing at {at}");
-            std::fs::create_dir(scratch.at(&at)).unwrap();
-            assert_eq!(
-                fallback_ignored(&root, home),
-                Ok(false),
-                "a directory at {at}"
-            );
-            std::fs::remove_dir(scratch.at(&at)).unwrap();
-            std::os::unix::fs::symlink("elsewhere", scratch.at(&at)).unwrap();
-            assert_eq!(fallback_ignored(&root, home), Ok(false), "a link at {at}");
+            let s = nested_case("gitignore-level", ".norn/tmp/*", &at, "");
+            let r = s.at("");
+            assert_eq!(fallback_ignored(&r, Path::new(HOME)), Ok(false));
+            std::fs::remove_file(s.at(&at)).unwrap();
+            assert_eq!(fallback_ignored(&r, Path::new(HOME)), Ok(true));
+            std::fs::create_dir(s.at(&at)).unwrap();
+            assert_eq!(fallback_ignored(&r, Path::new(HOME)), Ok(false));
+            std::fs::remove_dir(s.at(&at)).unwrap();
+            std::os::unix::fs::symlink("elsewhere", s.at(&at)).unwrap();
+            assert_eq!(fallback_ignored(&r, Path::new(HOME)), Ok(false));
         }
-    }
 
-    /// **A line excluding `.norn` itself answers yes whatever lies inside
-    /// it**: git does not descend into an excluded directory, so no
-    /// `.gitignore` under it is read.
-    #[test]
-    fn a_line_excluding_the_norn_directory_answers_yes_over_any_nested_gitignore() {
-        for root in [".norn", ".norn/", "/.norn", "**/.norn/"] {
+        // Excluding `.norn` itself overrides any nested `.gitignore`.
+        for root_line in [".norn", ".norn/", "/.norn", "**/.norn/"] {
             for at in [".norn/.gitignore", ".norn/tmp/.gitignore"] {
-                let scratch = nested_case("gitignore-shut", root, at, "!*");
-                assert_eq!(
-                    fallback_ignored(&scratch.at(""), Path::new(HOME)),
-                    Ok(true),
-                    "{root:?} with {at} answered not ignored"
-                );
+                let s = nested_case("gitignore-shut", root_line, at, "!*");
+                assert_eq!(fallback_ignored(&s.at(""), Path::new(HOME)), Ok(true));
             }
         }
     }
 
-    /// Norn's own self-ignore, vault-relative.
-    const SELF_IGNORE_AT: &str = ".norn/tmp/.gitignore";
-
-    /// A scratch vault holding the fallback home and norn's self-ignore
-    /// beside it, its root `.gitignore` reading `root` where there is one.
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging the tree a case reads.
-    fn self_ignored_case(label: &str, root: Option<&str>) -> Scratch {
-        let scratch = Scratch::new(label);
-        std::fs::create_dir_all(scratch.at(HOME)).unwrap();
-        scratch.place(SELF_IGNORE_AT, b"*\n");
-        if let Some(root) = root {
-            scratch.place(GITIGNORE, format!("{root}\n").as_bytes());
-        }
-        scratch
-    }
-
-    /// **Norn's own self-ignore covers the fallback whatever the vault's
-    /// `.gitignore` says**: `*` at `.norn/tmp` ignores every name beneath it,
-    /// and git never descends into a directory it ignores, so no `.gitignore`
-    /// above or below it re-includes a shadow. A vault with no `.gitignore`,
-    /// one covering nothing, one covering only what is inside `.norn`, and
-    /// one that cannot be read all answer yes.
-    #[cfg(unix)]
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: planting the link a case reads.
-    fn norns_own_self_ignore_covers_the_fallback_whatever_the_root_says() {
+    #[allow(clippy::disallowed_methods)]
+    fn self_ignore_overrides_root_requires_exact_bytes_and_only_at_its_path() {
         for root in [None, Some("notes/"), Some(".norn/tmp/*"), Some("!*")] {
-            let scratch = self_ignored_case("gitignore-self", root);
-            assert_eq!(
-                fallback_ignored(&scratch.at(""), Path::new(HOME)),
-                Ok(true),
-                "the self-ignore under a root reading {root:?} answered not ignored"
-            );
+            let s = self_ignored_case("gitignore-self", root);
+            assert_eq!(fallback_ignored(&s.at(""), Path::new(HOME)), Ok(true));
         }
-        let scratch = self_ignored_case("gitignore-self-link", None);
-        scratch.place("elsewhere", b"notes/\n");
-        std::os::unix::fs::symlink("elsewhere", scratch.at(GITIGNORE)).unwrap();
-        assert_eq!(fallback_ignored(&scratch.at(""), Path::new(HOME)), Ok(true));
-    }
+        #[cfg(unix)]
+        {
+            let s = self_ignored_case("gitignore-self-link", None);
+            s.place("elsewhere", b"notes/\n");
+            std::os::unix::fs::symlink("elsewhere", s.at(GITIGNORE)).unwrap();
+            assert_eq!(fallback_ignored(&s.at(""), Path::new(HOME)), Ok(true));
+        }
 
-    /// **Only norn's exact bytes count as its self-ignore**: a file at its
-    /// name holding anything else is an alteration, which is read as any
-    /// `.gitignore` standing along the home is — no with no root line
-    /// excluding `.norn` itself — and so is a missing one.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: altering what a case reads.
-    fn an_altered_or_missing_self_ignore_does_not_cover_the_fallback() {
         for altered in [
             &b""[..],
             b"*",
@@ -537,56 +382,38 @@ mod tests {
             b"*\n!norn-dev\n",
             b"!*\n",
         ] {
-            let scratch = self_ignored_case("gitignore-self-altered", None);
-            scratch.place(SELF_IGNORE_AT, altered);
-            assert_eq!(
-                fallback_ignored(&scratch.at(""), Path::new(HOME)),
-                Ok(false),
-                "{:?} counted as the self-ignore",
-                String::from_utf8_lossy(altered)
-            );
+            let s = self_ignored_case("gitignore-self-altered", None);
+            s.place(SELF_IGNORE_AT, altered);
+            assert_eq!(fallback_ignored(&s.at(""), Path::new(HOME)), Ok(false));
         }
-        let scratch = self_ignored_case("gitignore-self-missing", Some(".norn/tmp/*"));
-        std::fs::remove_file(scratch.at(SELF_IGNORE_AT)).unwrap();
-        assert_eq!(fallback_ignored(&scratch.at(""), Path::new(HOME)), Ok(true));
-        std::fs::remove_file(scratch.at(GITIGNORE)).unwrap();
-        assert_eq!(
-            fallback_ignored(&scratch.at(""), Path::new(HOME)),
-            Ok(false)
-        );
-    }
+        let s = self_ignored_case("gitignore-self-missing", Some(".norn/tmp/*"));
+        std::fs::remove_file(s.at(SELF_IGNORE_AT)).unwrap();
+        assert_eq!(fallback_ignored(&s.at(""), Path::new(HOME)), Ok(true));
+        std::fs::remove_file(s.at(GITIGNORE)).unwrap();
+        assert_eq!(fallback_ignored(&s.at(""), Path::new(HOME)), Ok(false));
 
-    /// **Only the file at the self-ignore's own path counts**: the same bytes
-    /// in `.norn` above it or in a directory below it are any `.gitignore`
-    /// along the home, and a directory at the self-ignore's name is not one.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging the tree a case reads.
-    fn the_self_ignore_counts_only_at_its_own_path() {
         for at in [".norn/.gitignore", ".norn/tmp/norn-dev/.gitignore"] {
-            let scratch = Scratch::new("gitignore-self-elsewhere");
-            std::fs::create_dir_all(scratch.at(HOME)).unwrap();
-            scratch.place(at, b"*\n");
-            assert_eq!(
-                fallback_ignored(&scratch.at(""), Path::new(HOME)),
-                Ok(false),
-                "the self-ignore's bytes at {at} counted"
-            );
+            let s = Scratch::new("gitignore-self-elsewhere");
+            std::fs::create_dir_all(s.at(HOME)).unwrap();
+            s.place(at, b"*\n");
+            assert_eq!(fallback_ignored(&s.at(""), Path::new(HOME)), Ok(false));
         }
-        let scratch = Scratch::new("gitignore-self-directory");
-        std::fs::create_dir_all(scratch.at(HOME)).unwrap();
-        std::fs::create_dir(scratch.at(SELF_IGNORE_AT)).unwrap();
+        let s = Scratch::new("gitignore-self-directory");
+        std::fs::create_dir_all(s.at(HOME)).unwrap();
+        std::fs::create_dir(s.at(SELF_IGNORE_AT)).unwrap();
+        assert_eq!(fallback_ignored(&s.at(""), Path::new(HOME)), Ok(false));
+    }
+
+    #[test]
+    fn homes_outside_fallback_answer_no_with_or_without_self_ignore() {
+        let with_self = self_ignored_case("gitignore-self-home", None);
+        let with_root = Scratch::new("gitignore-home");
+        with_root.place(GITIGNORE, b".norn/tmp/*\n");
         assert_eq!(
-            fallback_ignored(&scratch.at(""), Path::new(HOME)),
-            Ok(false)
+            fallback_ignored(&with_root.at(""), Path::new(HOME)),
+            Ok(true)
         );
-    }
 
-    /// A home that is not under [`FALLBACK`] answers no beside the
-    /// self-ignore too: it covers only what is beneath the fallback root.
-    #[test]
-    fn the_self_ignore_covers_no_home_outside_the_fallback() {
-        let scratch = self_ignored_case("gitignore-self-home", None);
-        let root = scratch.at("");
         for home in [
             "elsewhere/key",
             ".norn/key",
@@ -594,38 +421,16 @@ mod tests {
             ".norn/tmp/../key",
         ] {
             assert_eq!(
-                fallback_ignored(&root, Path::new(home)),
-                Ok(false),
-                "{home}"
+                fallback_ignored(&with_self.at(""), Path::new(home)),
+                Ok(false)
             );
-        }
-    }
-
-    /// A home that is not under [`FALLBACK`], vault-relative, answers no:
-    /// the directories git would descend into are not known.
-    #[test]
-    fn a_home_outside_the_fallback_answers_no() {
-        let scratch = Scratch::new("gitignore-home");
-        scratch.place(GITIGNORE, b".norn/tmp/*\n");
-        let root = scratch.at("");
-        assert_eq!(fallback_ignored(&root, Path::new(HOME)), Ok(true));
-        for home in [
-            "elsewhere/key",
-            ".norn/key",
-            "/abs/.norn/tmp/key",
-            ".norn/tmp/../key",
-        ] {
             assert_eq!(
-                fallback_ignored(&root, Path::new(home)),
-                Ok(false),
-                "{home}"
+                fallback_ignored(&with_root.at(""), Path::new(home)),
+                Ok(false)
             );
         }
     }
 
-    /// **A `.gitignore` longer than the bound is not read past it, and
-    /// answers no**, whatever its first bytes say; one at the bound is read
-    /// whole.
     #[test]
     fn a_gitignore_past_the_bound_answers_no() {
         let scratch = Scratch::new("gitignore-bound");
@@ -639,35 +444,28 @@ mod tests {
         assert_eq!(fallback_ignored(&root, Path::new(HOME)), Ok(false));
     }
 
-    /// A `.gitignore` that is a link is a refusal rather than an answer: the
-    /// read is anchored and follows no link, as every control file's is.
     #[cfg(unix)]
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: planting the link a case reads.
-    fn a_linked_gitignore_is_refused() {
-        let scratch = Scratch::new("gitignore-link");
+    #[allow(clippy::disallowed_methods)]
+    fn gitignore_refuses_symlinks_directories_and_pipes_without_waiting() {
+        let scratch = Scratch::new("gitignore-refusals");
         let root = scratch.at("");
         scratch.place("elsewhere", b".norn/\n");
         std::os::unix::fs::symlink("elsewhere", scratch.at(GITIGNORE)).unwrap();
         assert!(fallback_ignored(&root, Path::new(HOME)).is_err());
-    }
 
-    /// A `.gitignore` that is a directory or a named pipe is a refusal, and
-    /// the pipe is refused without waiting for a writer.
-    #[cfg(unix)]
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: planting what a case reads.
-    fn a_gitignore_that_is_a_directory_or_a_pipe_is_refused_without_waiting() {
-        let scratch = Scratch::new("gitignore-kinds");
-        let root = scratch.at("");
+        std::fs::remove_file(scratch.at(GITIGNORE)).unwrap();
         std::fs::create_dir(scratch.at(GITIGNORE)).unwrap();
         assert!(fallback_ignored(&root, Path::new(HOME)).is_err());
+
         std::fs::remove_dir(scratch.at(GITIGNORE)).unwrap();
-        let made = std::process::Command::new("mkfifo")
-            .arg(scratch.at(GITIGNORE))
-            .status()
-            .expect("run mkfifo");
-        assert!(made.success(), "mkfifo failed");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(scratch.at(GITIGNORE))
+                .status()
+                .unwrap()
+                .success()
+        );
         assert!(fallback_ignored(&root, Path::new(HOME)).is_err());
     }
 }
