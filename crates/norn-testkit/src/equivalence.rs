@@ -212,8 +212,7 @@ pub struct ProjectedSchema {
 /// Every comparison reports one, so a verdict of "equal" is read beside what was
 /// compared rather than on its own.
 ///
-/// Serializable because [`crate::fidelity`] is what a run's comparisons are
-/// recorded through, and a population is half of what a reading carries.
+/// Serializable so a comparison's population can be recorded alongside its verdict.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Population {
     pub documents: usize,
@@ -261,9 +260,8 @@ impl std::fmt::Display for Population {
 /// and look at: a report that said only "unequal" would leave a failing case to
 /// be diagnosed by printing both projections and reading them side by side.
 ///
-/// Serializable for the reason [`Population`] is: a divergence is the other half
-/// of a [`crate::fidelity`] reading, and naming one field is what makes a
-/// history of them worth scanning.
+/// Serializable for the reason [`Population`] is: naming one field makes
+/// recorded divergences straightforward to inspect.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Divergence {
     /// The field, spelled as the path to it — `document[docs/a.md].content_hash`.

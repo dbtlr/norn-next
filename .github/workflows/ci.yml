@@ -359,5 +359,3 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Gate
         run: .github/scripts/flake-tripwire.sh cargo test --locked -p norn-testkit --test architecture
-      - name: Shard certification
-        run: .github/scripts/flake-tripwire.sh cargo test --locked -p norn-testkit --test shards

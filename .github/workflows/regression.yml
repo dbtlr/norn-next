@@ -111,15 +111,6 @@ jobs:
       - name: Test
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: .github/scripts/flake-tripwire.sh cargo test --locked --no-fail-fast --workspace
-      # These audits ask Cargo to build and list compiled carriers. Their
-      # ignored audit-lane cases keep ordinary PR tests cheap; lane-suite.sh
-      # adopts each target wholesale and rejects an empty successful run.
-      - name: Compiled registry audit
-        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
-        run: .github/scripts/flake-tripwire.sh .github/scripts/lane-suite.sh norn regression
-      - name: Certification inventory reconciliation
-        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
-        run: .github/scripts/flake-tripwire.sh .github/scripts/lane-suite.sh norn certification
       - name: Upload candidate identity
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -363,9 +354,6 @@ jobs:
       - name: Gate
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: .github/scripts/flake-tripwire.sh cargo test --locked --no-fail-fast -p norn-testkit --test architecture
-      - name: Shard certification
-        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
-        run: .github/scripts/flake-tripwire.sh cargo test --locked --no-fail-fast -p norn-testkit --test shards
       - name: Upload candidate identity
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

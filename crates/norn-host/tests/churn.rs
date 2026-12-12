@@ -80,7 +80,6 @@ use norn_testkit::churn::{self, Act, Applied, Family, Folding, Script, Step};
 use norn_testkit::equivalence::{
     Population, StoreProjection, assert_operationally_valid, tombstones,
 };
-use norn_testkit::fidelity;
 use norn_testkit::process::Sandbox;
 use norn_testkit::wait::{Convergence, Observed, wait_until};
 
@@ -1869,14 +1868,7 @@ impl Churned {
         ] {
             projection.assert_population_at_least(&format!("{subject}: {label}"), floor);
         }
-        // One comparison, recorded and then asserted on. The verdict is recorded
-        // first, so a run holds a reading for the case that failed as well as
-        // for the ones that passed — which is the half of a trend a
-        // passing-only record cannot carry — and it is the recorded verdict
-        // itself that the assertion reads, rather than a second comparison
-        // taken beside it.
         let verdict = left.compare(&right);
-        fidelity::record(subject, &verdict);
         verdict.assert_equal(&format!("{subject}\n{}", self.applied));
         // Kept, because the class and finding claims a case makes after this
         // one are asked of both derivations.
