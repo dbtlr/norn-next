@@ -1,0 +1,7 @@
+#!/bin/sh
+# Stands in for cargo on PATH while a test drives scripts/gate.sh. The gate's
+# one cargo call builds and runs norn-gate-steps on a workflow; the test has
+# that binary built already and names it in NORN_GATE_STEPS, so this runs it on
+# the last argument, the workflow path, and no build starts inside a test.
+for workflow do :; done
+exec "$NORN_GATE_STEPS" "$workflow"

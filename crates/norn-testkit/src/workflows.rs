@@ -1,9 +1,11 @@
 //! Workflow step reader for `scripts/gate.sh` (`norn-gate-steps`).
 //!
 //! Parses a GitHub Actions workflow YAML document and returns the `run:` steps
-//! of its Linux (`ubuntu-*`) jobs in file order with layered `env` maps.
+//! of its Linux (`ubuntu-*`) jobs in file order with layered `env` maps and
+//! each job's `timeout-minutes` as the guard its steps share.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde_yaml::Value;
 
@@ -14,6 +16,9 @@ const RUNNER_FILES: [&str; 5] = [
     "GITHUB_STATE",
     "GITHUB_STEP_SUMMARY",
 ];
+
+/// The `timeout-minutes` GitHub gives a job that sets none.
+pub const DEFAULT_GUARD_MINUTES: u64 = 360;
 
 /// One `run:` step of a Linux job, as a local gate executes it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,8 +31,32 @@ pub struct GateStep {
     pub name: String,
     /// The workflow's, the job's and the step's `env`, the nearer winning.
     pub env: BTreeMap<String, String>,
+    /// The job's `timeout-minutes` in whole seconds: how long all of the
+    /// job's steps together may run before CI cancels the job.
+    pub guard_seconds: u64,
     /// The parsed value of `run`, which may span several lines.
     pub command: String,
+}
+
+/// The guard of `job` in whole seconds, rounded up so a local run never stops
+/// a job before CI would.
+fn guard_seconds(job: &Value, key: &str) -> Result<u64, String> {
+    let refused = || {
+        format!(
+            "job `{key}`'s `timeout-minutes` is not a positive number, so a local run \
+             cannot hold the job to it"
+        )
+    };
+    let seconds = match job.get("timeout-minutes") {
+        None => return Ok(DEFAULT_GUARD_MINUTES * 60),
+        Some(Value::Number(minutes)) => minutes.as_f64().map(|minutes| minutes * 60.0),
+        Some(_) => None,
+    };
+    let guard = seconds
+        .filter(|seconds| *seconds > 0.0)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .ok_or_else(refused)?;
+    Ok(guard.as_secs() + u64::from(guard.subsec_nanos() > 0))
 }
 
 fn layered(
@@ -55,8 +84,9 @@ fn layered(
 /// A job is Linux when its `runs-on` is a string beginning `ubuntu-`. A step
 /// with no `run` (a `uses:` step) is skipped. Constructs a local runner cannot
 /// honor (`if`, `continue-on-error`, `working-directory`, `shell`, `container`,
-/// `services`, `strategy`, `needs`, `defaults.run`, `${{ }}` expressions, or
-/// runner files) return an error rather than running differently from CI.
+/// `services`, `strategy`, `needs`, `defaults.run`, `${{ }}` expressions,
+/// runner files, a step's own `timeout-minutes`, or a job's that is not a
+/// positive number) return an error rather than running differently from CI.
 pub fn linux_run_steps(workflow: &str) -> Result<Vec<GateStep>, String> {
     let document: Value =
         serde_yaml::from_str(workflow).map_err(|e| format!("not a YAML document: {e}"))?;
@@ -111,6 +141,7 @@ pub fn linux_run_steps(workflow: &str) -> Result<Vec<GateStep>, String> {
             ));
         }
         let job_name = job.get("name").and_then(Value::as_str).unwrap_or(key);
+        let guard_seconds = guard_seconds(job, key)?;
         let job_env = layered(Some(&workflow_env), job.get("env"))
             .ok_or_else(|| format!("job `{key}`'s `env` cannot be read whole"))?;
         let Some(declared) = job.get("steps") else {
@@ -137,7 +168,13 @@ pub fn linux_run_steps(workflow: &str) -> Result<Vec<GateStep>, String> {
                 str::to_string,
             );
             let at = format!("step `{name}` of job `{key}`");
-            for unhonored in ["if", "continue-on-error", "working-directory", "shell"] {
+            for unhonored in [
+                "if",
+                "continue-on-error",
+                "working-directory",
+                "shell",
+                "timeout-minutes",
+            ] {
                 if step.get(unhonored).is_some() {
                     return Err(format!(
                         "{at} holds `{unhonored}`, which a local run cannot honor"
@@ -161,6 +198,7 @@ pub fn linux_run_steps(workflow: &str) -> Result<Vec<GateStep>, String> {
                 job_name: job_name.to_string(),
                 name,
                 env,
+                guard_seconds,
                 command: command.to_string(),
             });
         }
@@ -170,7 +208,7 @@ pub fn linux_run_steps(workflow: &str) -> Result<Vec<GateStep>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GateStep, linux_run_steps};
+    use super::{DEFAULT_GUARD_MINUTES, GateStep, linux_run_steps};
     use std::collections::BTreeMap;
 
     #[test]
@@ -208,9 +246,53 @@ jobs:
                     ("B".into(), "from-job".into()),
                     ("C".into(), "from-step".into()),
                 ]),
+                guard_seconds: DEFAULT_GUARD_MINUTES * 60,
                 command: "cargo test".into(),
             }]
         );
+    }
+
+    fn job_with(lines: &str) -> String {
+        format!(
+            "jobs:\n  j:\n    runs-on: ubuntu-latest\n{lines}    steps:\n      - run: echo hi\n"
+        )
+    }
+
+    #[test]
+    fn a_jobs_timeout_minutes_is_its_steps_guard_in_whole_seconds() {
+        for (timeout, seconds) in [
+            ("", 360 * 60),
+            ("    timeout-minutes: 30\n", 1800),
+            // A fraction of a second rounds up: the gate never stops a job
+            // before CI would.
+            ("    timeout-minutes: 0.01\n", 1),
+            ("    timeout-minutes: 1.5\n", 90),
+        ] {
+            let steps = linux_run_steps(&job_with(timeout)).expect("a readable guard");
+            assert_eq!(steps[0].guard_seconds, seconds, "for {timeout:?}");
+        }
+    }
+
+    #[test]
+    fn a_timeout_the_gate_cannot_hold_a_job_to_is_refused() {
+        for timeout in [
+            "    timeout-minutes: 0\n",
+            "    timeout-minutes: -5\n",
+            "    timeout-minutes: .nan\n",
+            "    timeout-minutes: .inf\n",
+            "    timeout-minutes: thirty\n",
+            "    timeout-minutes: ${{ vars.GUARD }}\n",
+        ] {
+            let refused = linux_run_steps(&job_with(timeout)).expect_err("must refuse");
+            assert!(
+                refused.contains("timeout-minutes"),
+                "{timeout:?}: {refused}"
+            );
+        }
+        // A step's own timeout is a second deadline the gate does not hold.
+        let step = "jobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - timeout-minutes: 5\n        run: echo hi\n";
+        let refused = linux_run_steps(step).expect_err("must refuse");
+        assert!(refused.contains("timeout-minutes"), "{refused}");
     }
 
     #[test]

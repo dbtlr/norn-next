@@ -256,16 +256,27 @@ names no shell. What the script cannot honor as CI does stops it with an error:
   `strategy` or `defaults.run`, or a `runs-on` that is missing or is not a plain
   string;
 - a workflow with `defaults.run`, and an `env` at any level that cannot be read
-  whole.
+  whole;
+- a job whose `timeout-minutes` is not a positive number, and a step with a
+  `timeout-minutes` of its own.
 
-A job's `timeout-minutes` is neither honored nor refused. In CI it is a runaway
-guard that cancels a hung job; the script sets no deadline, so a step that
-hangs locally hangs the gate until it is interrupted, and a job that would
-outrun its guard in CI is not failed for it locally.
+A job's `timeout-minutes` is its guard locally as in CI, where it cancels a hung
+job; a job that sets none gets GitHub's 360 minutes. The job's steps share the
+guard, and its clock starts with the first of them the run selects. A step
+still running when the guard is reached is stopped, with `TERM` and then with
+`KILL`: every process in its process group, and in the group of each process
+descended from it, which is where a test's own child processes are. That step
+and the job's later steps are reported as `GUARD`, which counts as failed, and
+the gate goes on to the next job. A guard is a runaway bound: `GUARD` says the
+job reached it, not that a step was slow. One kind of process is not stopped:
+one that left the step's group and whose parents had all ended by then.
 
 Each step prints its job and name, then PASS or FAIL with its exit status and
 wall time. The gate keeps going after a failure, ends with a summary of every
-step, and exits non-zero if any step failed. `--list` prints the steps and
+step, and exits non-zero if any step failed. A step has no input and runs in a
+process group of its own. A signal that stops the gate (`INT`, `TERM` or
+`HUP`) stops the running step the same way first, and a gate that is killed
+outright takes its step with it within a second. `--list` prints the steps and
 their environment without running them, `--job <key>` runs one job, and
 `--step <number|name>` runs one step (a name that stands in more than one job
 needs `--job`), so an edit to the script or the workflow
