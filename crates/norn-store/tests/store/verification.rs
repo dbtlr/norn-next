@@ -454,30 +454,46 @@ fn a_store_with_long_steps(
 ) -> (Store, [(VerificationPoint, usize, Duration); 3]) {
     let mut store = scratch.open();
     let body = "a body long enough to fill pages of the database\n".repeat(128);
-    let mut request = store.begin_request();
-    let docs: Vec<_> = (0..1_500)
-        .map(|at| document(&format!("{at}.md"), "hash-1", &body))
-        .collect();
-    for chunk in docs.chunks(500) {
-        crate::common::write_documents(&mut request, chunk);
+    let mut written = 0usize;
+    let mut steps = [(VerificationPoint::Check, 1, Duration::ZERO); 3];
+    // Grow in batched chunks until every timed verification step runs long
+    // enough (>= 30ms) to be interrupted mid-flight, whether SQLite is built
+    // at opt-level 0 or opt-level 3.
+    for _ in 0..4 {
+        let mut request = store.begin_request();
+        let docs: Vec<_> = (written..written + 1_500)
+            .map(|at| document(&format!("{at}.md"), "hash-1", &body))
+            .collect();
+        for chunk in docs.chunks(500) {
+            crate::common::write_documents(&mut request, chunk);
+        }
+        written += 1_500;
+        request.finish();
+        let mut marks = Vec::new();
+        assert!(matches!(
+            store
+                .verification_source()
+                .verify(|at| marks.push((at, Instant::now()))),
+            Verification::Sound
+        ));
+        let ended = Instant::now();
+        let at =
+            |kind: VerificationPoint| marks.iter().position(|(seen, _)| *seen == kind).unwrap();
+        let page_check = marks[1].1 - marks[0].1;
+        let copy = marks[at(VerificationPoint::CopyCheck)].1 - marks[at(VerificationPoint::Copy)].1;
+        let copy_check = ended - marks[at(VerificationPoint::CopyCheck)].1;
+        steps = [
+            (VerificationPoint::Check, 1, page_check),
+            (VerificationPoint::Copy, 1, copy),
+            (VerificationPoint::CopyCheck, 1, copy_check),
+        ];
+        if steps
+            .iter()
+            .all(|&(_, _, took)| took >= Duration::from_millis(30))
+        {
+            return (store, steps);
+        }
     }
-    let mut marks = Vec::new();
-    assert!(matches!(
-        store
-            .verification_source()
-            .verify(|at| marks.push((at, Instant::now()))),
-        Verification::Sound
-    ));
-    let ended = Instant::now();
-    let at = |kind: VerificationPoint| marks.iter().position(|(seen, _)| *seen == kind).unwrap();
-    let page_check = marks[1].1 - marks[0].1;
-    let copy = marks[at(VerificationPoint::CopyCheck)].1 - marks[at(VerificationPoint::Copy)].1;
-    let copy_check = ended - marks[at(VerificationPoint::CopyCheck)].1;
-    let steps = [
-        (VerificationPoint::Check, 1, page_check),
-        (VerificationPoint::Copy, 1, copy),
-        (VerificationPoint::CopyCheck, 1, copy_check),
-    ];
     for (kind, _, took) in steps {
         assert!(
             took >= Duration::from_millis(30),
