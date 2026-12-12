@@ -1090,17 +1090,15 @@ mod tests {
         ]
     }
 
-    /// Every demand reaches exactly one refusal, carrying the detail pinned
-    /// beside it — payload and all, so a demand answered with another demand's
-    /// account of itself fails here rather than passing on a shared code. The
-    /// code follows from the detail, and the envelope's own code naming it back
-    /// is what says the refusal is one refusal rather than two facts side by
-    /// side.
+    /// Every demand reaches its pinned detail and code, every shape is sampled,
+    /// an unreadable root and an environmental refusal map to the same detail,
+    /// and an unknown vault echoes the requested name.
     #[test]
-    fn every_demand_reaches_exactly_one_refusal_detail() {
-        for (demand, expected) in every_demand() {
+    fn every_demand_reaches_its_detail_covers_all_shapes_and_unifies_refused_roots() {
+        let demands = every_demand();
+        for (demand, expected) in &demands {
             let answer = demand.clone().answer(&asked());
-            match (answer, &expected) {
+            match (answer, expected) {
                 (Err(envelope), Some(detail)) => {
                     assert_eq!(
                         envelope.detail(),
@@ -1120,41 +1118,22 @@ mod tests {
                 (Ok(state), None) => {
                     assert_eq!(
                         Demand::State(state),
-                        demand,
+                        *demand,
                         "{demand:?} answered with another state"
                     );
                 }
                 (answer, expected) => panic!("{demand:?} answered {answer:?} against {expected:?}"),
             }
         }
-    }
 
-    /// Every shape a demand takes is sampled above, so the assignment a new
-    /// variant needs is pinned rather than merely compiled.
-    #[test]
-    fn every_demand_shape_is_sampled() {
-        let sampled = every_demand()
-            .iter()
-            .map(|(demand, _)| shape(demand))
-            .collect::<Vec<_>>();
+        let sampled: Vec<Shape> = demands.iter().map(|(demand, _)| shape(demand)).collect();
         for expected in every_shape() {
             assert!(
                 sampled.contains(&expected),
                 "no demand of shape {expected:?} is sampled"
             );
         }
-    }
 
-    /// A root the registry cannot read and an entry untrusted for an
-    /// environmental refusal are one fact on the wire. The host reads them at
-    /// two doors — a recheck of the registry, a state the entry published —
-    /// and a client is told the one thing both mean: the derived state cannot
-    /// be trusted, because the environment refused. Nothing a client matches
-    /// on — the code or the detail — says which door it came through, and this
-    /// is where that stays true; the message is prose, and each door has its
-    /// own thing to say to a person.
-    #[test]
-    fn a_refused_root_and_an_environmental_refusal_are_one_refusal() {
         let account = "the vault root stopped being readable";
         let refused = Demand::IdentityRefused(account.to_string())
             .answer(&asked())
@@ -1164,23 +1143,17 @@ mod tests {
         ))
         .answer(&asked())
         .expect_err("an entry the environment refused refuses");
-
         assert_eq!(
             refused.detail(),
             untrusted.detail(),
             "the two reads reach details a client can tell apart"
         );
-    }
 
-    /// The name the refusal echoes is the name that was asked for, which is
-    /// the whole of what an unknown vault has to say.
-    #[test]
-    fn an_unknown_vault_is_refused_under_the_name_that_was_asked_for() {
-        let envelope = Demand::UnknownVault
+        let unknown = Demand::UnknownVault
             .answer(&name("ledger"))
             .expect_err("an unknown vault refuses");
         assert_eq!(
-            envelope.detail(),
+            unknown.detail(),
             &ErrorDetail::unknown_vault(name("ledger")),
             "the refusal echoes another name"
         );
@@ -1563,12 +1536,14 @@ mod reload_tests {
         }
     }
 
-    /// Every reload refusal reaches exactly one detail, payload and all — or
-    /// leaves the envelope entirely, which is what the host being gone does.
+    /// Every reload refusal reaches its pinned detail (or `WorkerStopped` when
+    /// the host is gone), every shape is sampled, and every core reload error
+    /// carries its control file and stage.
     #[test]
-    fn every_reload_refusal_reaches_exactly_one_refusal_detail() {
-        for (refusal, expected) in every_refusal() {
-            match (refusal.clone().answer(&name("notes")), &expected) {
+    fn every_reload_refusal_covers_all_shapes_details_and_core_control_file_stages() {
+        let refusals = every_refusal();
+        for (refusal, expected) in &refusals {
+            match (refusal.clone().answer(&name("notes")), expected) {
                 (Ok(envelope), Some(detail)) => {
                     assert_eq!(
                         envelope.detail(),
@@ -1587,24 +1562,15 @@ mod reload_tests {
                 }
             }
         }
-    }
 
-    /// Every shape a reload refusal takes is sampled above.
-    #[test]
-    fn every_reload_refusal_shape_is_sampled() {
-        let sampled: Vec<Shape> = every_refusal().iter().map(|(r, _)| shape(r)).collect();
+        let sampled: Vec<Shape> = refusals.iter().map(|(r, _)| shape(r)).collect();
         for expected in every_shape() {
             assert!(
                 sampled.contains(&expected),
                 "no refusal of shape {expected:?} is sampled"
             );
         }
-    }
 
-    /// Every core reload error names its file and its boundary as the typed
-    /// wire pair, so a client branches on which control file refused where.
-    #[test]
-    fn a_core_reload_error_carries_its_file_and_its_boundary() {
         for (error, file, stage) in [
             (
                 ReloadError::SchemaParse("bad".to_string()),
@@ -1673,11 +1639,11 @@ mod read_tests {
         VaultName::new(text).expect("a legal vault name")
     }
 
-    /// A read cannot answer with a state, so the two states a poll walks out
-    /// of become `host/entry-not-ready` here, carrying the counters a poll
-    /// would have read.
+    /// Reads over not-ready states map to `host/entry-not-ready`, unsettled
+    /// reads distinguish their message as still indexing, and reads over
+    /// refusing demands preserve the demand's own refusal.
     #[test]
-    fn a_read_over_an_entry_that_holds_nothing_yet_is_not_ready() {
+    fn not_ready_unsettled_and_refusing_demands_render_expected_read_refusals() {
         for (state, expected) in [
             (TrustState::Unattached, NotReady::unattached()),
             (
@@ -1698,75 +1664,52 @@ mod read_tests {
             );
             assert!(!envelope.message().is_empty());
         }
-    }
 
-    /// A read that waited out its settle bound over a change is refused as
-    /// still indexing: the code and the detail a warming refusal carries,
-    /// under the message that says the vault has served and is catching up.
-    /// The control is the same state refused as not serving, which says the
-    /// entry holds nothing to answer from.
-    #[test]
-    fn a_read_past_its_settle_bound_renders_as_still_indexing() {
         let warming = TrustState::warming(WarmingPhase::Healing, 3, Some(9));
-        let envelope =
+        let unsettled =
             ReadRefusal::Unsettled(Demand::State(warming.clone())).answer(&name("notes"));
-        assert_eq!(envelope.code(), &ReasonCode::HostEntryNotReady);
+        assert_eq!(unsettled.code(), &ReasonCode::HostEntryNotReady);
         assert_eq!(
-            envelope.detail(),
+            unsettled.detail(),
             &ErrorDetail::entry_not_ready(NotReady::warming(WarmingPhase::Healing, 3, Some(9)))
         );
-        assert_eq!(envelope.message(), "this vault is still indexing a change");
-
+        assert_eq!(unsettled.message(), "this vault is still indexing a change");
         let control = ReadRefusal::NotServing(Demand::State(warming)).answer(&name("notes"));
-        assert_ne!(control.message(), envelope.message());
-    }
+        assert_ne!(control.message(), unsettled.message());
 
-    /// A demand that is already a refusal keeps its own refusal: the read does
-    /// not restate an untrusted entry as an entry that is merely not ready.
-    #[test]
-    fn a_read_over_a_refusing_demand_keeps_that_demands_refusal() {
-        let envelope = ReadRefusal::NotServing(Demand::State(TrustState::untrusted(
+        let untrusted = ReadRefusal::NotServing(Demand::State(TrustState::untrusted(
             UntrustedReason::WatcherOverflow,
         )))
         .answer(&name("notes"));
         assert_eq!(
-            envelope.detail(),
+            untrusted.detail(),
             &ErrorDetail::entry_untrusted(UntrustedReason::WatcherOverflow)
         );
-
-        let envelope = ReadRefusal::NotServing(Demand::UnknownVault).answer(&name("ledger"));
+        let unknown = ReadRefusal::NotServing(Demand::UnknownVault).answer(&name("ledger"));
         assert_eq!(
-            envelope.detail(),
+            unknown.detail(),
             &ErrorDetail::unknown_vault(name("ledger"))
         );
     }
 
-    /// An entry that is serving with its read seam down is its own refusal,
-    /// carrying the account the act that failed produced.
+    /// Both an explicit `ReaderUnavailable` and a `Ready` demand arriving as a
+    /// read refusal report `host/reader-unavailable`.
     #[test]
-    fn a_read_over_a_served_entry_with_no_read_seam_is_reader_unavailable() {
-        let envelope = ReadRefusal::ReaderUnavailable(ReaderUnavailable::new(
+    fn reader_unavailable_and_ready_read_refusals_report_read_seam_down() {
+        let explicit = ReadRefusal::ReaderUnavailable(ReaderUnavailable::new(
             "this coverage mints no read handle",
         ))
         .answer(&name("notes"));
         assert_eq!(
-            envelope.detail(),
+            explicit.detail(),
             &ErrorDetail::reader_unavailable("this coverage mints no read handle")
         );
-    }
 
-    /// A `Ready` demand is a shape the lifecycle never publishes as a read
-    /// refusal, and read as one it says the entry served every surface but
-    /// this read — which is `host/reader-unavailable` and nothing else. It
-    /// renders under that code rather than leaving the mapping as a state a
-    /// caller has to decide about.
-    #[test]
-    fn a_ready_entry_read_as_a_refusal_is_the_read_seam_being_down() {
-        let envelope =
+        let ready =
             ReadRefusal::NotServing(Demand::State(TrustState::Ready)).answer(&name("notes"));
-        assert_eq!(envelope.code(), &ReasonCode::HostReaderUnavailable);
-        let ErrorDetail::ReaderUnavailable { detail, .. } = envelope.detail() else {
-            panic!("a ready entry refused under another detail: {envelope:?}");
+        assert_eq!(ready.code(), &ReasonCode::HostReaderUnavailable);
+        let ErrorDetail::ReaderUnavailable { detail, .. } = ready.detail() else {
+            panic!("a ready entry refused under another detail: {ready:?}");
         };
         assert!(
             detail.contains("ready") && detail.contains("this read"),
@@ -2089,20 +2032,21 @@ mod page_refusal_tests {
         }
     }
 
-    /// Every store read refusal reaches exactly one code, carrying the facts
-    /// its variant carries, and says so in words.
+    /// Every store read refusal reaches its code and detail, and every shape
+    /// of `PageRefusal` is sampled.
     #[test]
-    fn every_store_read_refusal_reaches_its_code_and_detail() {
-        for (refusal, code, detail) in every_refusal() {
+    fn every_store_read_refusal_reaches_its_code_and_detail_and_covers_all_shapes() {
+        let refusals = every_refusal();
+        for (refusal, code, detail) in &refusals {
             let envelope = answered(refusal.clone());
             assert_eq!(
                 envelope.code(),
-                &code,
+                code,
                 "{refusal:?} is filed under another code"
             );
             assert_eq!(
                 envelope.detail(),
-                &detail,
+                detail,
                 "{refusal:?} carries another detail"
             );
             assert_eq!(
@@ -2115,13 +2059,8 @@ mod page_refusal_tests {
                 "{refusal:?} refuses without saying so"
             );
         }
-    }
 
-    /// Every shape a store read refusal takes is sampled above, so the code a
-    /// new variant is filed under is pinned rather than merely compiled.
-    #[test]
-    fn every_store_read_refusal_shape_is_sampled() {
-        let sampled: Vec<Shape> = every_refusal()
+        let sampled: Vec<Shape> = refusals
             .iter()
             .map(|(r, _, _)| shape(r))
             .chain(every_damage().iter().map(shape))
@@ -2134,11 +2073,11 @@ mod page_refusal_tests {
         }
     }
 
-    /// A store that finds its derived data damaged is never a failed read:
-    /// it is handed to the read seam as damage, told without the driver's
-    /// words, so the entry publishes it and owes the rebuild.
+    /// Store damage, semantic engine refusals, and refused SQL/lifecycle
+    /// statements redact database and sidecar paths, and damage routes to
+    /// `PageRefused::Damaged`.
     #[test]
-    fn damage_is_answered_from_the_entry_and_names_no_file() {
+    fn damage_engine_and_statement_refusals_redact_database_and_sidecar_paths() {
         for refusal in every_damage() {
             let PageRefused::Damaged(detail) = page_refusal(refusal.clone()) else {
                 panic!("{refusal:?} is answered as it stands rather than from the entry");
@@ -2148,12 +2087,7 @@ mod page_refusal_tests {
                 "the damage names the database file: {detail}"
             );
         }
-    }
 
-    /// A semantic engine refusal is told without the sidecar's path or the
-    /// driver's words, whichever seam it came from.
-    #[test]
-    fn an_engine_refusal_names_no_file() {
         let lifecycle = || norn_db::DbError::Lifecycle {
             operation: "preparing the sidecar's directory",
             path: std::path::PathBuf::from("/data/notes/semantic.sqlite3"),
@@ -2173,12 +2107,7 @@ mod page_refusal_tests {
                 "the refusal names the sidecar: {told}"
             );
         }
-    }
 
-    /// A statement the store refused is told without the database's path, so
-    /// a refusal handed to a caller holding no hold names no file to open.
-    #[test]
-    fn a_refused_statement_names_no_file() {
         let envelope = answered(PageRefusal::Store(StoreError::Lifecycle {
             operation: "opening the derived database",
             path: std::path::PathBuf::from("/data/notes/store.sqlite3"),

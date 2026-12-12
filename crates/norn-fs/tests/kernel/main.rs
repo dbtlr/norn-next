@@ -24,7 +24,13 @@ mod common;
 mod anchoring;
 mod copied;
 mod folders;
+mod maintainer;
+#[cfg(unix)]
+mod observations;
+mod polling;
 mod preconditions;
 mod publication;
 mod respell;
 mod shadows;
+mod unreadable;
+mod watcher;

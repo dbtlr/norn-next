@@ -136,49 +136,15 @@ mod tests {
     use super::scalar;
 
     #[test]
-    fn bare_values_pass_through_unchanged() {
+    fn yaml_scalar_quoting_rules() {
         for v in [
             "backlog",
             "Sprout 0",
             "Zephyr 29",
+            "2024-01-01",
             "2024-05-03T14:23:00Z",
             "Über Notiz",
             "not-a-date",
-        ] {
-            assert_eq!(scalar(v), v, "expected {v} to pass through unquoted");
-        }
-    }
-
-    #[test]
-    fn values_yaml_would_resolve_to_a_non_string_are_quoted() {
-        for v in [
-            "null", "Null", "NULL", "~", "nil", "true", "False", "TRUE", "yes", "No", "on", "OFF",
-            "y", "N",
-        ] {
-            assert_eq!(scalar(v), format!("\"{v}\""), "expected {v} to be quoted");
-        }
-    }
-
-    #[test]
-    fn numeric_forms_are_quoted() {
-        for v in [
-            "0", "42", "-7", "+3", "1_000", "3.14", "-0.5", ".5", "1.", "1e3", "1E-3", "2.5e+4",
-            "0x1f", "0o17", "0b1011", ".inf", "-.INF", ".nan",
-        ] {
-            assert_eq!(scalar(v), format!("\"{v}\""), "expected {v} to be quoted");
-        }
-    }
-
-    #[test]
-    fn values_that_merely_look_numeric_stay_bare() {
-        // Each of these emits bare. The date and datetime shapes are the known
-        // exception documented on this module: a YAML 1.1 parser resolves them
-        // to a timestamp rather than to a string, and they are left bare
-        // deliberately because nothing routed through this emitter has that
-        // shape.
-        for v in [
-            "2024-01-01",
-            "2024-05-03T14:23:00Z",
             "1e",
             "1e3x",
             "0x",
@@ -192,16 +158,25 @@ mod tests {
         ] {
             assert_eq!(scalar(v), v, "expected {v} to pass through unquoted");
         }
-    }
 
-    #[test]
-    fn significant_values_are_quoted() {
-        assert_eq!(scalar(""), "\"\"");
-        assert_eq!(scalar("a: b"), "\"a: b\"");
-        assert_eq!(scalar("- leading dash"), "\"- leading dash\"");
-        assert_eq!(scalar("has \"quote"), "\"has \\\"quote\"");
-        assert_eq!(scalar("trailing "), "\"trailing \"");
-        assert_eq!(scalar("line\nbreak"), "\"line\\nbreak\"");
-        assert_eq!(scalar("carriage\rreturn"), "\"carriage\\rreturn\"");
+        for v in [
+            "null", "Null", "NULL", "~", "nil", "true", "False", "TRUE", "yes", "No", "on", "OFF",
+            "y", "N", "0", "42", "-7", "+3", "1_000", "3.14", "-0.5", ".5", "1.", "1e3", "1E-3",
+            "2.5e+4", "0x1f", "0o17", "0b1011", ".inf", "-.INF", ".nan",
+        ] {
+            assert_eq!(scalar(v), format!("\"{v}\""), "expected {v} to be quoted");
+        }
+
+        for (raw, expected) in [
+            ("", "\"\""),
+            ("a: b", "\"a: b\""),
+            ("- leading dash", "\"- leading dash\""),
+            ("has \"quote", "\"has \\\"quote\""),
+            ("trailing ", "\"trailing \""),
+            ("line\nbreak", "\"line\\nbreak\""),
+            ("carriage\rreturn", "\"carriage\\rreturn\""),
+        ] {
+            assert_eq!(scalar(raw), expected);
+        }
     }
 }

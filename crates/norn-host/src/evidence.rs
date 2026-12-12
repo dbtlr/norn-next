@@ -1160,65 +1160,11 @@ mod tests {
         }
     }
 
+    /// **Job-attributed changesets, derived documents, and rule work reach the
+    /// account only when the job ends, are never folded twice, and exclude work
+    /// done outside a job window.**
     #[test]
-    fn a_changeset_a_job_applied_reaches_the_account_when_the_job_ends() {
-        let evidence = Arc::new(JobEvidence::default());
-        {
-            let _job = evidence.attributing();
-            count_changeset(&outcome());
-            count_changeset(&outcome());
-            assert_eq!(
-                evidence.read(),
-                EvidenceReading::default(),
-                "the account moves where the job ends, not while it runs"
-            );
-        }
-        let read = evidence.read();
-        assert_eq!(read.changesets_applied, 2);
-        assert_eq!(read.documents_upserted, 4);
-        assert_eq!(read.documents_deleted, 2);
-        assert_eq!(read.tombstones_recorded, 2);
-        assert_eq!(read.findings_discarded, 6);
-    }
-
-    /// A tally folded once is not folded again, and work done between two jobs
-    /// belongs to neither: a second job over the same thread reports its own.
-    #[test]
-    fn a_second_job_over_one_thread_reports_only_its_own() {
-        let evidence = Arc::new(JobEvidence::default());
-        drop(evidence.attributing());
-        let before = evidence.read();
-        count_changeset(&outcome());
-        {
-            let _job = evidence.attributing();
-            count_changeset(&outcome());
-        }
-        assert_eq!(evidence.read().since(before).changesets_applied, 1);
-    }
-
-    /// A document derived inside a job reaches the account when the job ends,
-    /// and one derived between two jobs belongs to neither.
-    #[test]
-    fn a_document_a_job_derived_reaches_the_account_when_the_job_ends() {
-        let evidence = Arc::new(JobEvidence::default());
-        count_document_derived();
-        {
-            let _job = evidence.attributing();
-            count_document_derived();
-            count_document_derived();
-            assert_eq!(evidence.read().documents_derived, 0);
-        }
-        count_document_derived();
-        drop(evidence.attributing());
-        assert_eq!(evidence.read().documents_derived, 2);
-    }
-
-    /// **Rule work a job judged reaches the account when the job ends**,
-    /// count by count, and work judged between two jobs belongs to neither:
-    /// the logical counts no statement counter sees are a job's account like
-    /// its documents derived.
-    #[test]
-    fn the_rule_work_a_job_judged_reaches_the_account_when_the_job_ends() {
+    fn job_attribution_defers_work_until_end_and_isolates_between_jobs() {
         let judged = RuleWork {
             rules_evaluated: 3,
             selector_terms: 5,
@@ -1236,22 +1182,52 @@ mod tests {
             captures_bound: 1,
         };
         let evidence = Arc::new(JobEvidence::default());
+        // Work outside any job belongs to no job.
+        count_changeset(&outcome());
+        count_document_derived();
         count_rule_work(judged);
         {
             let _job = evidence.attributing();
+            count_changeset(&outcome());
+            count_changeset(&outcome());
+            count_document_derived();
+            count_document_derived();
             count_rule_work(judged);
             count_rule_work(judged);
-            assert_eq!(evidence.read().rule_work, RuleWork::NONE);
+            assert_eq!(
+                evidence.read(),
+                EvidenceReading::default(),
+                "the account moves where the job ends, not while it runs"
+            );
         }
+        let after_first = evidence.read();
+        assert_eq!(after_first.changesets_applied, 2);
+        assert_eq!(after_first.documents_upserted, 4);
+        assert_eq!(after_first.documents_deleted, 2);
+        assert_eq!(after_first.tombstones_recorded, 2);
+        assert_eq!(after_first.findings_discarded, 6);
+        assert_eq!(after_first.documents_derived, 2);
+        assert_eq!(after_first.rule_work, judged.plus(judged));
+
+        // Work between jobs is discarded; a second job reports only its own.
+        count_changeset(&outcome());
+        count_document_derived();
         count_rule_work(judged);
-        let before = evidence.read();
-        drop(evidence.attributing());
-        assert_eq!(before.rule_work, judged.plus(judged));
-        assert_eq!(evidence.read().since(before).rule_work, RuleWork::NONE);
+        {
+            let _job = evidence.attributing();
+            count_changeset(&outcome());
+        }
+        let delta = evidence.read().since(after_first);
+        assert_eq!(delta.changesets_applied, 1);
+        assert_eq!(delta.documents_derived, 0);
+        assert_eq!(delta.rule_work, RuleWork::NONE);
     }
 
+    /// Direct rung counters, increment read steps, apply snapshot counts, and
+    /// mints under the gate reach the account and are preserved across later
+    /// job windows.
     #[test]
-    fn a_rung_names_itself() {
+    fn direct_rung_snapshot_mint_and_increment_counters_reach_the_account() {
         let evidence = Arc::new(JobEvidence::default());
         evidence.count_recovery();
         evidence.count_rebuild();
@@ -1261,25 +1237,6 @@ mod tests {
         evidence.count_watcher_poll();
         evidence.count_watcher_poll();
         evidence.count_watcher_rescan();
-        let read = evidence.read();
-        assert_eq!(
-            (
-                read.recoveries_run,
-                read.rebuilds_run,
-                read.from_zero_builds,
-                read.watcher_polls,
-                read.watcher_rescans_reported
-            ),
-            (1, 2, 1, 3, 1)
-        );
-    }
-
-    /// A changeset's re-decision steps reach the account with the job that
-    /// applied it, and an apply's snapshot work where it is counted, with no
-    /// window standing, as a mint's does.
-    #[test]
-    fn a_changesets_steps_and_an_applys_snapshot_reach_the_account() {
-        let evidence = Arc::new(JobEvidence::default());
         {
             let _job = evidence.attributing();
             count_changeset(&outcome());
@@ -1291,16 +1248,26 @@ mod tests {
             vm_steps: 300,
             full_scan_steps: 0,
         });
+        evidence.count_mint_under_the_gate(2);
+        assert_eq!(evidence.read().mint_statements_under_the_gate, 2);
+        drop(evidence.attributing());
+
         let read = evidence.read();
-        assert_eq!(read.changeset_read_steps, 40);
         assert_eq!(
             (
+                read.recoveries_run,
+                read.rebuilds_run,
+                read.from_zero_builds,
+                read.watcher_polls,
+                read.watcher_rescans_reported,
+                read.changeset_read_steps,
                 read.apply_snapshots_opened,
                 read.apply_statements,
                 read.apply_vm_steps,
-                read.apply_full_scan_steps
+                read.apply_full_scan_steps,
+                read.mint_statements_under_the_gate,
             ),
-            (1, 4, 300, 0)
+            (1, 2, 1, 3, 1, 40, 1, 4, 300, 0, 2)
         );
     }
 
@@ -1333,18 +1300,6 @@ mod tests {
             }]
         );
         assert_eq!(evidence.read().document_opens, 2);
-    }
-
-    /// A leg's mint reaches the account where it is counted, with no window
-    /// standing, and the fold of a later window neither carries it again nor
-    /// empties it.
-    #[test]
-    fn a_legs_mint_reaches_the_account_where_it_is_counted() {
-        let evidence = Arc::new(JobEvidence::default());
-        evidence.count_mint_under_the_gate(2);
-        assert_eq!(evidence.read().mint_statements_under_the_gate, 2);
-        drop(evidence.attributing());
-        assert_eq!(evidence.read().mint_statements_under_the_gate, 2);
     }
 }
 

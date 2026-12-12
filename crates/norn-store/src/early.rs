@@ -287,7 +287,7 @@ fn every_shape_has_one_step() {
 
 #[cfg(test)]
 #[test]
-fn touch_compares_candidate_classes_and_ancestor_chains() {
+fn touch_compares_classes_rooted_boundaries_and_ambiguity_ignore() {
     use crate::AmbiguityIgnore;
     let ignore = AmbiguityIgnore::none();
     let suffix = Touch::of("Nóte", &ignore);
@@ -297,25 +297,15 @@ fn touch_compares_candidate_classes_and_ancestor_chains() {
     let rooted = Touch::of("/a/note", &ignore);
     assert!(rooted.touches("a", true));
     assert!(rooted.touches("a/note.md", false));
+    assert!(rooted.touches("a/note.md/child", true));
     assert!(!rooted.touches("b", true));
+    assert!(!rooted.touches("a.md", false));
+    assert!(!rooted.touches("ab", true));
+    assert!(!rooted.touches("a/noted.md", false));
     assert!(Touch::of("../bad", &ignore).touches("anything", false));
-}
 
-#[cfg(test)]
-#[test]
-fn touch_rooted_targets_keep_segment_and_extension_boundaries() {
-    let touch = Touch::of("/a/note", &crate::AmbiguityIgnore::none());
-    assert!(touch.touches("a/note.md/child", true));
-    assert!(!touch.touches("a.md", false));
-    assert!(!touch.touches("ab", true));
-    assert!(!touch.touches("a/noted.md", false));
-}
-
-#[cfg(test)]
-#[test]
-fn touch_suffix_targets_apply_ambiguity_ignore_to_ancestors() {
-    let ignore = crate::AmbiguityIgnore::new([norn_wire::Pattern::parse("archive").unwrap()]);
-    let touch = Touch::of("note", &ignore);
+    let archived = AmbiguityIgnore::new([norn_wire::Pattern::parse("archive").unwrap()]);
+    let touch = Touch::of("note", &archived);
     assert!(!touch.touches("archive/note.md", false));
     assert!(touch.touches("public/note.md", false));
     assert!(touch.touches("public/note.md/child", false));

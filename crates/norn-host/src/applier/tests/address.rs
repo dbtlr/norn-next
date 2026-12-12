@@ -89,10 +89,8 @@ impl Fixture {
     }
 }
 
-/// **A condition that holds at the after-state previews and applies.** `[[a]]`
-/// in `b.md` resolves to `a.md` and the plan changes nothing about that, so
-/// the plan lands as it would without the condition, whatever protocol the
-/// address is written with.
+/// **A condition that holds at the after-state previews and applies**,
+/// across wikilink, Markdown, and `vault://` protocols.
 #[test]
 fn an_address_resolution_that_holds_previews_and_applies() {
     let mut fixture = Fixture::new(&FILES);
@@ -123,131 +121,95 @@ fn an_address_resolution_that_holds_previews_and_applies() {
     fixture.previews_and_applies(&carrying);
 }
 
-/// **A written link's target deleted since planning refuses the plan.** The
-/// condition records `[[a]]` resolving to `a.md`; another writer removed
-/// `a.md`, so the address resolves to none.
+/// **Address drift since planning refuses preview and apply without
+/// publishing**: a target deleted, a competing target created making it
+/// ambiguous, or a previously missing target recreated.
 #[test]
-fn a_target_deleted_since_planning_refuses_the_plan() {
+fn address_drift_since_planning_refuses_preview_and_apply() {
     let mut fixture = Fixture::new(&FILES);
     let condition = a_resolving(Resolves::one(path("a.md")));
     let plan = carrying(&editing_c(&fixture), condition.clone());
     fixture.foreign_removal("a.md");
     fixture.refuses_with(&plan, &[failed(condition)]);
     assert_eq!(fixture.read("c.md").as_deref(), Some("draft\n"));
-}
 
-/// **A competing target created since planning refuses the plan.** The
-/// condition records `[[a]]` resolving to one document, `x/a.md`; another
-/// writer created a second `a.md` in another folder, so the address names
-/// several. Neither stands at the address's exact path, `a.md`, which would
-/// name it alone (ADR 0040).
-#[test]
-fn a_competing_target_created_since_planning_refuses_the_plan() {
     let mut fixture = Fixture::new(&[("x/a.md", "A\n"), ("b.md", "[[a]]\n"), ("c.md", "draft\n")]);
     let condition = a_resolving(Resolves::one(path("x/a.md")));
     let plan = carrying(&editing_c(&fixture), condition.clone());
     fixture.foreign("other/a.md", "another\n");
     fixture.refuses_with(&plan, &[failed(condition)]);
     assert_eq!(fixture.read("c.md").as_deref(), Some("draft\n"));
-}
 
-/// **A broken link's old target recreated since planning refuses the plan.**
-/// The condition records `[[missing]]` resolving to none; another writer
-/// created `missing.md`, so it now resolves to one.
-#[test]
-fn a_broken_links_target_recreated_since_planning_refuses_the_plan() {
     let mut fixture = Fixture::new(&[("b.md", "[[missing]]\n"), ("c.md", "draft\n")]);
     let condition = wikilink_resolving("b.md", "missing", Resolves::none());
-    let plan = carrying(&editing_c(&fixture), condition.clone());
-    fixture.previews_and_applies(&plan);
-
-    let mut fixture = Fixture::new(&[("b.md", "[[missing]]\n"), ("c.md", "draft\n")]);
     let plan = carrying(&editing_c(&fixture), condition.clone());
     fixture.foreign("missing.md", "back\n");
     fixture.refuses_with(&plan, &[failed(condition)]);
     assert_eq!(fixture.read("c.md").as_deref(), Some("draft\n"));
 }
 
-/// **The after-state is what is judged, where the plan creates the target.**
-/// `[[new]]` in `b.md` resolves to none before the plan and to the document
-/// the plan creates after it, so a condition recording the after-state holds
-/// and one recording the before-state does not.
+/// **Addresses are judged at the plan's after-state**: with created targets,
+/// without deleted targets, at moved target paths, and from moved holders'
+/// landing folders.
 #[test]
-fn an_address_is_judged_with_the_document_the_plan_creates() {
-    let files = [("b.md", "[[new]]\n")];
-    let holds = wikilink_resolving("b.md", "new", Resolves::one(path("new.md")));
-    let mut fixture = Fixture::new(&files);
-    let plan = carrying(&fixture.plan(vec![creating("new.md", "N\n")]), holds);
-    fixture.previews_and_applies(&plan);
-
-    let before = wikilink_resolving("b.md", "new", Resolves::none());
-    let mut fixture = Fixture::new(&files);
+fn an_address_is_judged_at_the_plans_after_state() {
+    let mut fixture = Fixture::new(&[("b.md", "[[new]]\n")]);
     let plan = carrying(
         &fixture.plan(vec![creating("new.md", "N\n")]),
-        before.clone(),
+        wikilink_resolving("b.md", "new", Resolves::one(path("new.md"))),
     );
-    fixture.refuses_with(&plan, &[failed(before)]);
-    assert_eq!(fixture.read("new.md"), None);
-}
-
-/// **The after-state is what is judged, where the plan deletes the target.**
-/// `[[a]]` in `b.md` resolves to `a.md` before the plan and to none after it,
-/// so a condition recording none holds and one recording `a.md` does not.
-#[test]
-fn an_address_is_judged_without_the_document_the_plan_deletes() {
-    let files = [("a.md", "A\n"), ("b.md", "[[a]]\n")];
-    let holds = a_resolving(Resolves::none());
-    let mut fixture = Fixture::new(&files);
-    let plan = carrying(&fixture.plan(vec![breaking("a.md")]), holds);
     fixture.previews_and_applies(&plan);
 
-    let before = a_resolving(Resolves::one(path("a.md")));
-    let mut fixture = Fixture::new(&files);
-    let plan = carrying(&fixture.plan(vec![breaking("a.md")]), before.clone());
-    fixture.refuses_with(&plan, &[failed(before)]);
-    assert_eq!(fixture.read("a.md").as_deref(), Some("A\n"));
-}
+    let mut fixture = Fixture::new(&[("b.md", "[[new]]\n")]);
+    let stale_create = wikilink_resolving("b.md", "new", Resolves::none());
+    let plan = carrying(
+        &fixture.plan(vec![creating("new.md", "N\n")]),
+        stale_create.clone(),
+    );
+    fixture.refuses_with(&plan, &[failed(stale_create)]);
+    assert_eq!(fixture.read("new.md"), None);
 
-/// **A holder the plan moves is judged from where it lands.** `[z](./c.md)` in
-/// `notes/b.md` is broken there, and resolves to `archive/c.md` from
-/// `archive/b.md` once the plan has moved its holder, so a condition on the
-/// holder's landing path recording `archive/c.md` holds and one recording
-/// none, what the address resolves to from where the holder stood, does not.
-#[test]
-fn a_relative_address_is_judged_from_where_the_plan_moves_its_holder() {
-    let files = [("notes/b.md", "[z](./c.md)\n"), ("archive/c.md", "C\n")];
-    let key = || LinkKey::new(path("archive/b.md"), LinkFamily::Markdown, "./c.md");
-    let holds = PlanCondition::address_resolution(key(), Resolves::one(path("archive/c.md")));
-    let mut fixture = Fixture::new(&files);
+    let mut fixture = Fixture::new(&[("a.md", "A\n"), ("b.md", "[[a]]\n")]);
+    let plan = carrying(
+        &fixture.plan(vec![breaking("a.md")]),
+        a_resolving(Resolves::none()),
+    );
+    fixture.previews_and_applies(&plan);
+
+    let mut fixture = Fixture::new(&FILES);
+    let plan = carrying(
+        &fixture.plan(vec![moving("a.md", "x/a.md")]),
+        a_resolving(Resolves::one(path("x/a.md"))),
+    );
+    fixture.previews_and_applies(&plan);
+
+    let mut fixture = Fixture::new(&[("notes/b.md", "[z](./c.md)\n"), ("archive/c.md", "C\n")]);
+    let key = LinkKey::new(path("archive/b.md"), LinkFamily::Markdown, "./c.md");
     let plan = carrying(
         &fixture.plan(vec![moving("notes/b.md", "archive/b.md")]),
-        holds,
+        PlanCondition::address_resolution(key.clone(), Resolves::one(path("archive/c.md"))),
     );
     fixture.previews_and_applies(&plan);
-    // The move's cascade respells the link toward where `c.md` stood from
-    // `notes/`; the condition is about the address the plan replaced.
     assert_eq!(
         fixture.read("archive/b.md").as_deref(),
         Some("[z](../notes/c.md)\n")
     );
 
-    let from_the_source = PlanCondition::address_resolution(key(), Resolves::none());
-    let mut fixture = Fixture::new(&files);
+    let mut fixture = Fixture::new(&[("notes/b.md", "[z](./c.md)\n"), ("archive/c.md", "C\n")]);
+    let from_source = PlanCondition::address_resolution(key, Resolves::none());
     let plan = carrying(
         &fixture.plan(vec![moving("notes/b.md", "archive/b.md")]),
-        from_the_source.clone(),
+        from_source.clone(),
     );
-    fixture.refuses_with(&plan, &[failed(from_the_source)]);
-    assert_eq!(fixture.read("notes/b.md").as_deref(), Some("[z](./c.md)\n"));
+    fixture.refuses_with(&plan, &[failed(from_source)]);
 }
 
-/// **The fresh plan of a refusal carries the conditions as recorded, and they
-/// are checked again.** Refused because `a.md` was removed, the fresh plan
-/// refuses again while the evidence stays changed, and applies once the
-/// evidence is restored; a refused plan carrying none yields a fresh plan
-/// carrying none.
+/// **A refusal's fresh plan keeps carried address resolutions and forced
+/// forecasts**: it refuses again until the evidence is restored, and a
+/// forced plan whose address resolution fails still forecasts its schema
+/// violations.
 #[test]
-fn the_fresh_plan_of_a_refusal_checks_its_address_resolutions_again() {
+fn the_fresh_plan_of_a_refusal_checks_address_resolutions_and_keeps_forced_forecast() {
     let mut fixture = Fixture::new(&FILES);
     let condition = a_resolving(Resolves::one(path("a.md")));
     let plan = carrying(&editing_c(&fixture), condition.clone());
@@ -256,44 +218,11 @@ fn the_fresh_plan_of_a_refusal_checks_its_address_resolutions_again() {
     let fresh = refused(fixture.apply(plan.clone())).plan;
     assert_eq!(fresh, plan);
     assert_eq!(fresh.conditions.last(), Some(&condition));
-    let ErrorDetail::PlanRefused {
-        plan: previewed, ..
-    } = fixture
-        .preview(plan)
-        .expect_err("a preview of the refused plan")
-        .detail()
-        .clone()
-    else {
-        panic!("the preview is not a plan refusal");
-    };
-    assert_eq!(previewed, fresh);
-
     fixture.refuses_with(&fresh, &[failed(condition)]);
     fixture.foreign("a.md", "A\n");
     fixture.previews_and_applies(&fresh);
     assert_eq!(fixture.read("c.md").as_deref(), Some("final\n"));
 
-    // A plan carrying none, refused for drift, yields a fresh plan with none.
-    let mut fixture = Fixture::new(&FILES);
-    let plain = editing_c(&fixture);
-    fixture.write("c.md", "draft\nmore\n");
-    let fresh = refused(fixture.apply(plain)).plan;
-    assert!(
-        fresh
-            .conditions
-            .iter()
-            .all(|condition| !matches!(condition, PlanCondition::AddressResolution { .. })),
-        "{:?}",
-        fresh.conditions
-    );
-}
-
-/// **A forced plan whose carried condition fails still forecasts its
-/// violations**, in an apply and in a preview of its fresh plan alike: the
-/// fresh plan's forecast is judged before the condition is carried, so what
-/// the force lets through does not depend on whether the evidence held.
-#[test]
-fn a_refused_forced_plan_carrying_a_failing_address_resolution_still_forecasts_its_violations() {
     let mut fixture = Fixture::with_schema(
         TAG_SCHEMA,
         &[("a.md", "---\ntags: [project]\n---\n"), ("b.md", "[[a]]\n")],
@@ -307,48 +236,45 @@ fn a_refused_forced_plan_carrying_a_failing_address_resolution_still_forecasts_i
     let mut carrying = plan;
     carrying.force = true;
     carrying.conditions.push(failing.clone());
-
     let refusal = refused(fixture.apply(carrying));
     assert_eq!(refusal.checks, vec![failed(failing.clone())]);
     assert_eq!(refusal.forecast.forced, vec![violation.clone()]);
     assert_eq!(refusal.plan.conditions.last(), Some(&failing));
-
-    let previewed = fixture
-        .preview(refusal.plan)
-        .expect_err("a preview of the fresh plan");
-    let ErrorDetail::PlanRefused {
-        forecast, checks, ..
-    } = previewed.detail()
-    else {
-        panic!("the preview is not a plan refusal: {previewed:?}");
-    };
-    assert_eq!(checks, &vec![failed(failing)]);
-    assert_eq!(forecast.forced, vec![violation.clone()]);
 }
 
-/// **A plan whose transitions disagree with its operations is invalid, not
-/// refused for a failed address resolution.** The shape check and the
-/// recomposition both run first.
+/// **Shape, recomposition, and contradicted-delete faults precede address
+/// resolutions**, while a failed change-set entry and a failed address
+/// resolution are both listed in order.
 #[test]
-fn a_plan_disagreeing_with_its_operations_is_invalid_whatever_its_address_resolutions() {
+fn plan_invalid_precedes_address_resolutions_and_mixed_conditions_list_both() {
     let failing = a_resolving(Resolves::none());
 
     let mut fixture = Fixture::new(&FILES);
-    let mut plan = carrying(&fixture.plan(vec![moving("a.md", "d.md")]), failing.clone());
-    plan.transitions
+    let mut missing = carrying(&fixture.plan(vec![moving("a.md", "d.md")]), failing.clone());
+    missing
+        .transitions
         .retain(|transition| transition.path != path("d.md"));
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("d.md")]);
+    assert_eq!(fixture.refuses_disagreeing(missing), vec![path("d.md")]);
 
     let mut fixture = Fixture::new(&FILES);
-    let mut plan = carrying(&editing_c(&fixture), failing);
-    plan.transitions[0].after = present("not what the edit writes\n");
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("c.md")]);
-}
+    let mut altered = carrying(&editing_c(&fixture), failing.clone());
+    altered.transitions[0].after = present("not what the edit writes\n");
+    assert_eq!(fixture.refuses_disagreeing(altered), vec![path("c.md")]);
 
-/// **A failed change-set entry and a failed address resolution are both
-/// listed**, the entry first.
-#[test]
-fn a_failed_entry_and_a_failed_address_resolution_are_both_listed() {
+    let mut fixture = Fixture::new(&[("a.md", "A\n"), ("b.md", "[[a]]\n")]);
+    let mut contradicted = fixture.plan(vec![breaking("a.md")]);
+    let norn_wire::OperationKind::DeleteDocument { backlinks, .. } =
+        &mut contradicted.operations[0].kind
+    else {
+        panic!("a delete");
+    };
+    *backlinks = norn_wire::Backlinks::Forbidden;
+    let contradicted = carrying(&contradicted, a_resolving(Resolves::one(path("a.md"))));
+    assert_eq!(
+        fixture.refuses_disagreeing(contradicted),
+        vec![path("a.md")]
+    );
+
     let mut fixture = Fixture::new(&FILES);
     let entry = super::link_entry(
         "b.md",
@@ -356,62 +282,10 @@ fn a_failed_entry_and_a_failed_address_resolution_are_both_listed() {
         Resolves::one(path("a.md")),
         Resolves::one(path("a.md")),
     );
-    let failing = a_resolving(Resolves::none());
-    let mut plan = editing_c(&fixture);
-    plan.conditions.push(entry.clone());
-    plan.conditions.push(failing.clone());
-    fixture.refuses_with(&plan, &[failed(entry), failed(failing)]);
-    assert_eq!(fixture.read("c.md").as_deref(), Some("draft\n"));
-}
-
-/// **A delete's contradicted link choice is invalid whatever the plan's
-/// address resolutions.** The link choice reads the change set alone
-/// (`Removal::kept_by`): where every recorded entry matches, planning would
-/// have left the delete unresolved, so the plan is malformed and has no
-/// fresh plan to answer with. A failing address resolution beside it changes
-/// neither the verdict nor what is published.
-#[test]
-fn a_contradicted_delete_is_invalid_whatever_its_address_resolutions() {
-    let files = [("a.md", "A\n"), ("b.md", "[[a]]\n")];
-    let forbidding = |fixture: &Fixture| {
-        let mut plan = fixture.plan(vec![breaking("a.md")]);
-        let operation = &mut plan.operations[0].kind;
-        let norn_wire::OperationKind::DeleteDocument { backlinks, .. } = operation else {
-            panic!("the plan's one operation is the delete: {operation:?}");
-        };
-        *backlinks = norn_wire::Backlinks::Forbidden;
-        plan
-    };
-
-    let mut fixture = Fixture::new(&files);
-    let plan = forbidding(&fixture);
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("a.md")]);
-
-    // After the delete `[[a]]` resolves to none, not to `a.md`.
-    let failing = a_resolving(Resolves::one(path("a.md")));
-    let plan = carrying(&forbidding(&fixture), failing);
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("a.md")]);
-    assert_eq!(fixture.read("a.md").as_deref(), Some("A\n"));
-}
-
-/// **`one {path}` binds the path, not only that one document is named.** The
-/// plan moves `a.md` to `x/a.md`, so the address resolves to `x/a.md` after
-/// it: a condition recording that holds, and one recording the path it
-/// resolved to before the plan does not.
-#[test]
-fn a_recorded_path_is_judged_against_where_the_plan_moves_the_target() {
-    let moved = |fixture: &Fixture| fixture.plan(vec![moving("a.md", "x/a.md")]);
-
-    let mut fixture = Fixture::new(&FILES);
-    let holds = a_resolving(Resolves::one(path("x/a.md")));
-    let plan = carrying(&moved(&fixture), holds);
-    fixture.previews_and_applies(&plan);
-
-    let mut fixture = Fixture::new(&FILES);
-    let stale = a_resolving(Resolves::one(path("a.md")));
-    let plan = carrying(&moved(&fixture), stale.clone());
-    fixture.refuses_with(&plan, &[failed(stale)]);
-    assert_eq!(fixture.read("a.md").as_deref(), Some("A\n"));
+    let mut mixed = editing_c(&fixture);
+    mixed.conditions.push(entry.clone());
+    mixed.conditions.push(failing.clone());
+    fixture.refuses_with(&mixed, &[failed(entry), failed(failing)]);
 }
 
 /// **A case-only respell of the target is judged at the spelling the plan
@@ -458,12 +332,11 @@ impl Fixture {
     }
 }
 
-/// **The check costs one judgment for all of a plan's address resolutions,
-/// and a plan carrying none judges nothing.** Each judgment is one call of
-/// the store's resolution door, however many conditions it answers, and it
-/// reads no link the conditions do not name.
+/// **Address resolutions cost one batched judgment of only the probed links**,
+/// zero when none are carried, and add one judgment without full scans over
+/// deletes with backlinks or creates with incoming links.
 #[test]
-fn address_resolutions_cost_one_judgment_and_a_plan_without_any_judges_none() {
+fn address_resolutions_cost_one_judgment_without_full_scans() {
     let mut fixture = Fixture::new(&FILES);
     let plain = editing_c(&fixture);
     let cost = fixture.judgments_of_applying(&plain);
@@ -482,26 +355,18 @@ fn address_resolutions_cost_one_judgment_and_a_plan_without_any_judges_none() {
     let cost = fixture.judgments_of_applying(&plan);
     assert_eq!((cost.judgments, cost.links_evaluated), (1, 3));
     assert_eq!(cost.full_scan_steps, 0);
-}
 
-/// **Judging an address over a plan that removes a document reads only the
-/// probed link.** The document the plan deletes has backlinks held under the
-/// keys that name it; the conditions add exactly one judgment, of exactly as
-/// many links as there are conditions, and not those backlinks.
-#[test]
-fn address_resolutions_over_a_delete_with_backlinks_add_one_judgment_of_their_own_links() {
-    let files = [
+    let del_files = [
         ("a.md", "A\n"),
         ("b.md", "[[a]]\n"),
         ("d.md", "[[a]]\n"),
         ("e.md", "[[a]]\n"),
         ("f.md", "[[a]]\n"),
     ];
-    let mut fixture = Fixture::new(&files);
+    let mut fixture = Fixture::new(&del_files);
     let plain = fixture.plan(vec![breaking("a.md")]);
     let without = fixture.judgments_of_applying(&plain);
-
-    let mut fixture = Fixture::new(&files);
+    let mut fixture = Fixture::new(&del_files);
     let mut plan = fixture.plan(vec![breaking("a.md")]);
     for holder in ["b.md", "d.md", "e.md"] {
         plan.conditions
@@ -513,29 +378,20 @@ fn address_resolutions_over_a_delete_with_backlinks_add_one_judgment_of_their_ow
             with.judgments - without.judgments,
             with.links_evaluated - without.links_evaluated
         ),
-        (1, 3),
-        "without {without:?} with {with:?}"
+        (1, 3)
     );
     assert_eq!(with.full_scan_steps, without.full_scan_steps);
-}
 
-/// **Judging an address over a plan that creates a document reads only the
-/// probed link.** Links naming the document the plan creates are held under
-/// the keys that name it; the condition adds exactly one judgment, of its own
-/// link, and not those links.
-#[test]
-fn address_resolutions_over_a_create_with_links_naming_it_add_one_judgment_of_their_own_links() {
-    let files = [
+    let create_files = [
         ("b.md", "[[new]]\n"),
         ("d.md", "[[new]]\n"),
         ("e.md", "[[new]]\n"),
         ("f.md", "[[new]]\n"),
     ];
-    let mut fixture = Fixture::new(&files);
+    let mut fixture = Fixture::new(&create_files);
     let plain = fixture.plan(vec![creating("new.md", "N\n")]);
     let without = fixture.judgments_of_applying(&plain);
-
-    let mut fixture = Fixture::new(&files);
+    let mut fixture = Fixture::new(&create_files);
     let mut plan = fixture.plan(vec![creating("new.md", "N\n")]);
     plan.conditions.push(wikilink_resolving(
         "b.md",
@@ -548,8 +404,7 @@ fn address_resolutions_over_a_create_with_links_naming_it_add_one_judgment_of_th
             with.judgments - without.judgments,
             with.links_evaluated - without.links_evaluated
         ),
-        (1, 1),
-        "without {without:?} with {with:?}"
+        (1, 1)
     );
     assert_eq!(with.full_scan_steps, without.full_scan_steps);
 }

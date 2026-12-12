@@ -68,81 +68,104 @@ fn assert_names_only(request: &mut Request<'_>, at: &str) {
 }
 
 #[test]
-fn an_unreadable_change_clears_a_row_to_names_only() {
-    let scratch = Scratch::new("broken-cleared");
-    let mut store = scratch.open();
-    let before = write_document(
-        &mut store.begin_request(),
-        &document_with_every_fact("a.md", "old"),
-    )
-    .generation
-    .unwrap();
-    store
-        .begin_request()
-        .record_finding(&unread_block("a.md"))
-        .expect("old finding");
-    induced_failure::execute_out_of_band(
-        &mut store,
-        "CREATE TEMP TABLE original_identity AS SELECT id FROM documents WHERE path = 'a.md'",
-    )
-    .expect("remembering identity");
-    let outcome = unreadable(&mut store.begin_request(), "a.md");
-    assert!(outcome.generation.unwrap() > before);
-    assert_eq!(outcome.documents_upserted, 1);
-    assert_eq!(outcome.documents_deleted, 0);
-    assert_eq!(outcome.tombstones_recorded, 0);
-    assert_names_only(&mut store.begin_request(), "a.md");
-    induced_failure::execute_out_of_band(&mut store, "CREATE TEMP TABLE identity_check (same INTEGER CHECK(same = 1)); INSERT INTO identity_check SELECT id = (SELECT id FROM original_identity) FROM documents WHERE path = 'a.md'").expect("the row keeps its identity");
-}
-
-#[test]
-fn an_unreadable_change_with_no_row_writes_names_only() {
-    let scratch = Scratch::new("broken-birth");
-    let mut store = scratch.open();
-    write_document(&mut store.begin_request(), &derived("ref.md", "[[a]]\n"));
-    assert_eq!(
-        store
-            .begin_request()
-            .stored_findings(&path("ref.md"))
-            .unwrap()
-            .len(),
-        1
-    );
-    unreadable(&mut store.begin_request(), "a.md");
-    assert_names_only(&mut store.begin_request(), "a.md");
-    assert!(
-        store
-            .begin_request()
-            .stored_findings(&path("ref.md"))
-            .unwrap()
-            .is_empty()
-    );
-    let request = store.begin_request();
-    let class = request
-        .target_class("a", &norn_store::AmbiguityIgnore::none())
+fn unreadable_transitions_clear_or_birth_names_only_and_end_outgoing_links() {
+    // Clearing an existing row preserves row identity and clears all facts.
+    {
+        let scratch = Scratch::new("broken-cleared");
+        let mut store = scratch.open();
+        let before = write_document(
+            &mut store.begin_request(),
+            &document_with_every_fact("a.md", "old"),
+        )
+        .generation
         .unwrap();
-    assert_eq!(request.suffix_candidates(&class).unwrap(), [path("a.md")]);
+        store
+            .begin_request()
+            .record_finding(&unread_block("a.md"))
+            .expect("old finding");
+        induced_failure::execute_out_of_band(
+            &mut store,
+            "CREATE TEMP TABLE original_identity AS SELECT id FROM documents WHERE path = 'a.md'",
+        )
+        .expect("remembering identity");
+        let outcome = unreadable(&mut store.begin_request(), "a.md");
+        assert!(outcome.generation.unwrap() > before);
+        assert_eq!(outcome.documents_upserted, 1);
+        assert_eq!(outcome.documents_deleted, 0);
+        assert_eq!(outcome.tombstones_recorded, 0);
+        assert_names_only(&mut store.begin_request(), "a.md");
+        induced_failure::execute_out_of_band(&mut store, "CREATE TEMP TABLE identity_check (same INTEGER CHECK(same = 1)); INSERT INTO identity_check SELECT id = (SELECT id FROM original_identity) FROM documents WHERE path = 'a.md'").expect("the row keeps its identity");
+    }
+
+    // Birthing a names-only row resolves incoming suffix links; outgoing links end.
+    {
+        let scratch = Scratch::new("broken-birth-and-outgoing");
+        let mut store = scratch.open();
+        write_document(&mut store.begin_request(), &derived("ref.md", "[[a]]\n"));
+        assert_eq!(
+            store
+                .begin_request()
+                .stored_findings(&path("ref.md"))
+                .unwrap()
+                .len(),
+            1
+        );
+        unreadable(&mut store.begin_request(), "a.md");
+        assert_names_only(&mut store.begin_request(), "a.md");
+        assert!(
+            store
+                .begin_request()
+                .stored_findings(&path("ref.md"))
+                .unwrap()
+                .is_empty()
+        );
+        let request = store.begin_request();
+        let class = request
+            .target_class("a", &norn_store::AmbiguityIgnore::none())
+            .unwrap();
+        assert_eq!(request.suffix_candidates(&class).unwrap(), [path("a.md")]);
+        drop(request);
+
+        write_document(
+            &mut store.begin_request(),
+            &derived("out.md", "[[absent]]\n"),
+        );
+        assert_eq!(
+            store
+                .begin_request()
+                .stored_findings(&path("out.md"))
+                .unwrap()
+                .len(),
+            1
+        );
+        unreadable(&mut store.begin_request(), "out.md");
+        assert_names_only(&mut store.begin_request(), "out.md");
+    }
 }
 
 #[test]
-fn a_hashless_row_has_no_live_holder() {
-    let scratch = Scratch::new("broken-live-holder");
+fn hashless_row_live_holder_death_feed_and_integrity() {
+    let scratch = Scratch::new("broken-lifecycle");
     let mut store = scratch.open();
     write_document(
         &mut store.begin_request(),
         &document("a.md", "old", "text\n"),
     );
     unreadable(&mut store.begin_request(), "a.md");
+    store.verify_integrity().expect("a names-only row is sound");
+
     let reader = Arc::new(store.open_reader().reader.unwrap());
     let snapshot = reader.try_take().unwrap().establish().unwrap();
     assert!(snapshot.live_holders("old").unwrap().is_empty());
-}
+    drop(snapshot);
+    drop(reader);
 
-#[test]
-fn deleting_a_broken_document_records_no_hash() {
-    let scratch = Scratch::new("broken-death");
-    let mut store = scratch.open();
-    unreadable(&mut store.begin_request(), "a.md");
+    let feed = store.feed_read().changed_documents_after(None, 10).unwrap();
+    assert_eq!(feed.len(), 1);
+    assert_eq!(feed[0].1.content_hash, None);
+    assert_eq!(feed[0].1.body_hash, None);
+    assert_eq!(feed[0].1.frontmatter_projection_hash, None);
+
     let outcome = store
         .begin_request()
         .apply_increment(
@@ -165,8 +188,8 @@ fn deleting_a_broken_document_records_no_hash() {
 }
 
 #[test]
-fn an_anchor_on_a_broken_document_is_not_judged() {
-    let scratch = Scratch::new("broken-anchor");
+fn anchors_on_broken_vs_empty_readable_documents() {
+    let scratch = Scratch::new("broken-vs-empty-anchor");
     let mut store = scratch.open();
     write_document(
         &mut store.begin_request(),
@@ -195,68 +218,23 @@ fn an_anchor_on_a_broken_document_is_not_judged() {
             .unwrap()
             .is_empty()
     );
-}
 
-#[test]
-fn an_anchor_on_an_empty_readable_document_is_missing() {
-    let scratch = Scratch::new("empty-anchor");
-    let mut store = scratch.open();
-    write_document(&mut store.begin_request(), &derived("a.md", ""));
+    // Empty readable document judges anchors as missing.
+    write_document(&mut store.begin_request(), &derived("empty.md", ""));
     write_document(
         &mut store.begin_request(),
-        &derived("ref.md", "[[a#Heading]] [[a#^b]]\n"),
+        &derived("ref2.md", "[[empty#Heading]] [[empty#^b]]\n"),
     );
     let findings = store
         .begin_request()
-        .stored_findings(&path("ref.md"))
+        .stored_findings(&path("ref2.md"))
         .unwrap();
     assert_eq!(findings.len(), 2);
-    assert!(
-        findings
-            .iter()
-            .all(|finding| finding.kind == "link/missing-anchor")
-    );
+    assert!(findings.iter().all(|f| f.kind == "link/missing-anchor"));
 }
 
 #[test]
-fn a_broken_documents_outgoing_links_and_their_findings_end() {
-    let scratch = Scratch::new("broken-outgoing");
-    let mut store = scratch.open();
-    write_document(&mut store.begin_request(), &derived("a.md", "[[absent]]\n"));
-    assert_eq!(
-        store
-            .begin_request()
-            .stored_findings(&path("a.md"))
-            .unwrap()
-            .len(),
-        1
-    );
-    unreadable(&mut store.begin_request(), "a.md");
-    assert_names_only(&mut store.begin_request(), "a.md");
-}
-
-#[test]
-fn the_feed_carries_no_fingerprint_for_a_names_only_row() {
-    let scratch = Scratch::new("broken-feed");
-    let mut store = scratch.open();
-    unreadable(&mut store.begin_request(), "a.md");
-    let feed = store.feed_read().changed_documents_after(None, 10).unwrap();
-    assert_eq!(feed.len(), 1);
-    assert_eq!(feed[0].1.content_hash, None);
-    assert_eq!(feed[0].1.body_hash, None);
-    assert_eq!(feed[0].1.frontmatter_projection_hash, None);
-}
-
-#[test]
-fn the_integrity_audit_passes_a_names_only_row() {
-    let scratch = Scratch::new("broken-integrity");
-    let mut store = scratch.open();
-    unreadable(&mut store.begin_request(), "a.md");
-    store.verify_integrity().expect("a names-only row is sound");
-}
-
-#[test]
-fn a_body_cleared_to_null_leaves_fts_consistent() {
+fn fts_consistency_across_broken_clear_recovery_and_ddl_partial_body_refusal() {
     let scratch = Scratch::new("broken-fts");
     let mut store = scratch.open();
     write_document(
@@ -271,40 +249,33 @@ fn a_body_cleared_to_null_leaves_fts_consistent() {
         "INSERT INTO documents_fts(documents_fts, rank) VALUES ('integrity-check', 1)",
     )
     .expect("FTS agrees with the NULL body");
-}
 
-#[test]
-fn a_names_only_row_that_reads_is_searchable() {
-    let scratch = Scratch::new("broken-fts-recovery");
-    let mut store = scratch.open();
-    unreadable(&mut store.begin_request(), "a.md");
+    // Recovery makes row searchable again.
     write_document(
         &mut store.begin_request(),
         &document("a.md", "new", "searchable words\n"),
     );
     assert_eq!(full_text_matches(&store, "searchable"), ["a.md"]);
     store.verify_integrity().expect("recovery agrees with FTS");
-}
 
-#[test]
-fn the_ddl_refuses_a_partial_body() {
-    let scratch = Scratch::new("broken-body-checks");
-    let mut store = scratch.open();
-    write_document(
-        &mut store.begin_request(),
-        &document("a.md", "old", "body\n"),
-    );
+    // DDL refuses partial NULLs across body columns.
     for column in ["body", "body_hash", "byte_length", "body_offset"] {
-        let result = induced_failure::execute_out_of_band(
-            &mut store,
-            &format!("UPDATE documents SET {column} = NULL WHERE path = 'a.md'"),
-        );
         assert!(
-            result.is_err(),
+            induced_failure::execute_out_of_band(
+                &mut store,
+                &format!("UPDATE documents SET {column} = NULL WHERE path = 'a.md'"),
+            )
+            .is_err(),
             "a partial body through {column} was admitted"
         );
     }
-    assert!(induced_failure::execute_out_of_band(&mut store, "UPDATE documents SET body = NULL, body_hash = NULL, byte_length = NULL, body_offset = NULL WHERE path = 'a.md'").is_err(), "a content hash cannot stand without its body");
+    assert!(
+        induced_failure::execute_out_of_band(
+            &mut store,
+            "UPDATE documents SET body = NULL, body_hash = NULL, byte_length = NULL, body_offset = NULL WHERE path = 'a.md'",
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -495,113 +466,114 @@ fn beneath_unlistable_clears_rows_in_range_to_names_only() {
 }
 
 #[test]
-fn a_suffix_link_beneath_a_marked_directory_is_judged_over_names_held() {
-    let scratch = Scratch::new("directory-held-target");
-    let mut store = scratch.open();
-    write_document(
-        &mut store.begin_request(),
-        &derived("Locked/held.md", "# Heading\n"),
-    );
-    write_document(
-        &mut store.begin_request(),
-        &derived(
-            "ref.md",
-            "[[held#Heading]] [path](/locked/held.md#Heading) [gone](/locked/gone.md)\n",
-        ),
-    );
-    store
-        .begin_request()
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [Change::BeneathUnlistable {
-                prefix: norn_store::DirectoryPrefix::new("Locked").unwrap(),
-            }],
-            &[DerivedFinding {
-                facts: crate::health::directory_mark("Locked"),
-                replaces: None,
-                bytes_hash: None,
-            }],
-            &ContentModel::none(),
-        )
-        .unwrap();
-    assert!(
+fn marked_directory_link_judgment_and_nested_withdrawal() {
+    {
+        let scratch = Scratch::new("directory-held-target");
+        let mut store = scratch.open();
+        write_document(
+            &mut store.begin_request(),
+            &derived("Locked/held.md", "# Heading\n"),
+        );
+        write_document(
+            &mut store.begin_request(),
+            &derived(
+                "ref.md",
+                "[[held#Heading]] [path](/locked/held.md#Heading) [gone](/locked/gone.md)\n",
+            ),
+        );
         store
             .begin_request()
-            .stored_findings(&path("ref.md"))
-            .unwrap()
-            .is_empty()
-    );
-    let class = store
-        .begin_request()
-        .target_class("held", &norn_store::AmbiguityIgnore::none())
-        .unwrap();
-    assert_eq!(
-        store.begin_request().suffix_candidates(&class).unwrap(),
-        [path("Locked/held.md")]
-    );
-    let reader = Arc::new(store.open_reader().reader.unwrap());
-    let snapshot = reader.try_take().unwrap().establish().unwrap();
-    let found = snapshot
-        .find(
-            &norn_wire::FindParams::new(norn_wire::VaultAddress::name(
-                norn_wire::VaultName::new("notes").unwrap(),
-            ))
-            .with_predicates([norn_wire::Predicate::path("ref.md")])
-            .with_columns([norn_wire::Column::links()]),
-            &ContentModel::none(),
-        )
-        .unwrap();
-    let links = crate::common::known(found.rows[0].links.as_ref().unwrap());
-    assert_eq!(
-        links
-            .items
-            .iter()
-            .map(norn_wire::LinkRow::health)
-            .collect::<Vec<_>>(),
-        [
-            norn_wire::LinkHealth::Healthy,
-            norn_wire::LinkHealth::Healthy,
-            norn_wire::LinkHealth::NotJudged
-        ]
-    );
-}
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [Change::BeneathUnlistable {
+                    prefix: norn_store::DirectoryPrefix::new("Locked").unwrap(),
+                }],
+                &[DerivedFinding {
+                    facts: crate::health::directory_mark("Locked"),
+                    replaces: None,
+                    bytes_hash: None,
+                }],
+                &ContentModel::none(),
+            )
+            .unwrap();
+        assert!(
+            store
+                .begin_request()
+                .stored_findings(&path("ref.md"))
+                .unwrap()
+                .is_empty()
+        );
+        let class = store
+            .begin_request()
+            .target_class("held", &norn_store::AmbiguityIgnore::none())
+            .unwrap();
+        assert_eq!(
+            store.begin_request().suffix_candidates(&class).unwrap(),
+            [path("Locked/held.md")]
+        );
+        let reader = Arc::new(store.open_reader().reader.unwrap());
+        let snapshot = reader.try_take().unwrap().establish().unwrap();
+        let found = snapshot
+            .find(
+                &norn_wire::FindParams::new(norn_wire::VaultAddress::name(
+                    norn_wire::VaultName::new("notes").unwrap(),
+                ))
+                .with_predicates([norn_wire::Predicate::path("ref.md")])
+                .with_columns([norn_wire::Column::links()]),
+                &ContentModel::none(),
+            )
+            .unwrap();
+        let links = crate::common::known(found.rows[0].links.as_ref().unwrap());
+        assert_eq!(
+            links
+                .items
+                .iter()
+                .map(norn_wire::LinkRow::health)
+                .collect::<Vec<_>>(),
+            [
+                norn_wire::LinkHealth::Healthy,
+                norn_wire::LinkHealth::Healthy,
+                norn_wire::LinkHealth::NotJudged
+            ]
+        );
+    }
 
-#[test]
-fn withdrawing_a_directory_ends_nested_marks_and_rejudges_them() {
-    let scratch = Scratch::new("directory-nested-end");
-    let mut store = scratch.open();
-    write_document(
-        &mut store.begin_request(),
-        &derived("ref.md", "[x](/locked/sub/gone.md)\n"),
-    );
-    store
-        .begin_request()
-        .record_finding(&crate::health::directory_mark("locked/sub"))
-        .unwrap();
-    store
-        .begin_request()
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [Change::BeneathUnlistable {
-                prefix: norn_store::DirectoryPrefix::new("locked").unwrap(),
-            }],
-            &[],
-            &ContentModel::none(),
-        )
-        .unwrap();
-    assert!(
+    {
+        let scratch = Scratch::new("directory-nested-end");
+        let mut store = scratch.open();
+        write_document(
+            &mut store.begin_request(),
+            &derived("ref.md", "[x](/locked/sub/gone.md)\n"),
+        );
         store
             .begin_request()
-            .stored_findings(&path("locked/sub"))
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
+            .record_finding(&crate::health::directory_mark("locked/sub"))
+            .unwrap();
         store
             .begin_request()
-            .stored_findings(&path("ref.md"))
-            .unwrap()[0]
-            .kind,
-        "link/broken"
-    );
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [Change::BeneathUnlistable {
+                    prefix: norn_store::DirectoryPrefix::new("locked").unwrap(),
+                }],
+                &[],
+                &ContentModel::none(),
+            )
+            .unwrap();
+        assert!(
+            store
+                .begin_request()
+                .stored_findings(&path("locked/sub"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .begin_request()
+                .stored_findings(&path("ref.md"))
+                .unwrap()[0]
+                .kind,
+            "link/broken"
+        );
+    }
 }

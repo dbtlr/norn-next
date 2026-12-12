@@ -540,111 +540,50 @@ pub(super) mod tests {
         planned_at(schema, documents, rows, Confidence::DEFAULT_THRESHOLD)
     }
 
-    /// **An unquoted wikilink in a single link field writes its spelled link and resolution.**
+    /// **Unquoted wikilinks in single fields (resolving or broken) and flow
+    /// lists are written as spelled links with their resolution conditions.**
     #[test]
-    fn an_unquoted_wikilink_in_a_single_link_field_is_written_with_its_condition() {
-        let row = mismatch(1, "a.md", "up", "[[\"zz-b\"]]");
-        let mut row = row;
-        row.kind = FindingKind::ShapeMismatch;
-        let planned = planned(
+    fn unquoted_wikilinks_write_their_spelled_links_and_conditions() {
+        let mut single_row = mismatch(1, "a.md", "up", "[[\"zz-b\"]]");
+        single_row.kind = FindingKind::ShapeMismatch;
+        let single = planned(
             "version: 1\nfields:\n  up: {type: link, shape: single}\n",
             &[("a.md", "---\nup: [[zz-b]]\n---\n"), ("zz-b.md", "# B\n")],
-            &[row],
+            &[single_row],
         );
         assert_eq!(
-            kinds(&planned),
+            kinds(&single),
             vec![setting("a.md", "up", AuthoredValue::string("[[zz-b]]"))]
         );
         assert_eq!(
-            planned.conditions,
+            single.conditions,
             vec![resolving("a.md", "zz-b", "zz-b.md")]
         );
         assert_eq!(
-            planned.citations[0].findings[0].confidence,
+            single.citations[0].findings[0].confidence,
             Confidence::Derived
         );
-        assert!(planned.skipped.is_empty());
-    }
+        assert!(single.skipped.is_empty());
 
-    /// **An unquoted wikilink is written even where its address resolves to none.**
-    #[test]
-    fn an_unquoted_wikilink_resolving_to_none_is_written_with_its_condition() {
-        let planned = planned(
+        let broken = planned(
             LINKED,
             &[("a.md", "---\nup: [[ghost]]\n---\n")],
             &[mismatch(1, "a.md", "up", "[\"ghost\"]")],
         );
         assert_eq!(
-            kinds(&planned),
+            kinds(&broken),
             vec![setting("a.md", "up", AuthoredValue::string("[[ghost]]"))]
         );
         assert_eq!(
-            planned.conditions,
-            vec![PlanCondition::address_resolution(
-                LinkKey::new(
-                    DocumentPath::new("a.md").expect("a path"),
-                    LinkFamily::Wikilink,
-                    "ghost"
-                ),
-                Resolves::none(),
-            )]
+            broken.conditions,
+            vec![recording("a.md", "ghost", Resolves::none())]
         );
-        assert!(planned.skipped.is_empty());
-    }
+        assert!(broken.skipped.is_empty());
 
-    /// **An unquoted wikilink on an unshaped field below the threshold keeps
-    /// its proposed operation.** The link phase leaves the earlier decision alone.
-    #[test]
-    fn an_unquoted_wikilink_on_an_unshaped_field_below_the_threshold_keeps_its_proposed_operation()
-    {
-        let planned = planned_at(
-            LINKED,
-            &[("a.md", "---\nup: [[zz-b]]\n---\n"), ("zz-b.md", "# B\n")],
-            &[mismatch(1, "a.md", "up", "[\"zz-b\"]")],
-            Confidence::Declared,
-        );
-
-        assert!(planned.operations.is_empty());
-        assert!(planned.conditions.is_empty());
-        assert_eq!(reasons(&planned), vec![(1, SkipReason::BelowThreshold)]);
-        let proposed = planned.skipped[0].proposed.as_ref().expect("a proposal");
-        assert_eq!(
-            proposed.kind,
-            setting("a.md", "up", AuthoredValue::string("[[zz-b]]"))
-        );
-    }
-
-    /// **An unquoted wikilink on an unshaped field the judge refuses keeps
-    /// its candidate.** The link phase leaves the earlier refusal alone.
-    #[test]
-    fn an_unquoted_wikilink_on_an_unshaped_field_the_judge_refuses_keeps_its_candidate() {
-        let schema = "version: 1\nfields:\n  up: {type: link}\nrules:\n  linked:\n    match: {frontmatter: {up: '[[zz-b]]'}}\n    forbidden:\n      draft:\n";
-        let planned = planned(
-            schema,
-            &[
-                ("a.md", "---\nup: [[zz-b]]\ndraft: x\n---\n"),
-                ("zz-b.md", "# B\n"),
-            ],
-            &[mismatch(1, "a.md", "up", "[\"zz-b\"]")],
-        );
-
-        assert!(planned.operations.is_empty());
-        assert!(planned.conditions.is_empty());
-        assert_eq!(reasons(&planned), vec![(1, SkipReason::JudgeWouldRefuse)]);
-        assert_eq!(
-            planned.skipped[0].candidates,
-            Some(derived::candidate_of(&AuthoredValue::string("[[zz-b]]")))
-        );
-    }
-
-    /// **Flow list elements spelling unquoted wikilinks are written as their
-    /// links in one field write**, with both address resolutions recorded.
-    #[test]
-    fn flow_unquoted_wikilink_elements_are_written_as_links_in_one_write() {
         let element = |text| {
             AuthoredValue::List(vec![AuthoredValue::List(vec![AuthoredValue::string(text)])])
         };
-        let planned = planned(
+        let flow = planned(
             LINKED,
             &[
                 ("h.md", "---\nups: [[[a]], [[b]]]\n---\n"),
@@ -666,9 +605,8 @@ pub(super) mod tests {
                 ),
             ],
         );
-
         assert_eq!(
-            kinds(&planned),
+            kinds(&flow),
             vec![setting(
                 "h.md",
                 "ups",
@@ -679,78 +617,99 @@ pub(super) mod tests {
             )]
         );
         assert_eq!(
-            planned.conditions,
+            flow.conditions,
             vec![
                 resolving("h.md", "a", "a.md"),
                 resolving("h.md", "b", "b.md")
             ]
         );
-        assert!(planned.skipped.is_empty());
+        assert!(flow.skipped.is_empty());
     }
 
-    /// **One-string list elements have no unquoted-wikilink fix**, leaving
-    /// each selected finding skipped without a write or a condition.
+    /// **Unquoted wikilinks preserve below-threshold proposals and judge
+    /// refusals, and non-qualifying nested shapes or text fields stay skipped.**
     #[test]
-    fn single_bracket_elements_in_a_list_link_field_have_no_declared_fix() {
-        let element = |text| AuthoredValue::List(vec![AuthoredValue::string(text)]);
-        let planned = planned(
+    fn unquoted_wikilink_skips_and_non_qualifying_shapes_preserve_decisions() {
+        let below = planned_at(
             LINKED,
-            &[
-                ("h.md", "---\nups: [[a], [b]]\n---\n"),
-                ("a.md", "# A\n"),
-                ("b.md", "# B\n"),
-            ],
-            &[
-                mismatch(
-                    1,
-                    "h.md",
-                    "ups",
-                    &crate::derivation::stored_spelling(&element("a")).expect("a spelling"),
-                ),
-                mismatch(
-                    2,
-                    "h.md",
-                    "ups",
-                    &crate::derivation::stored_spelling(&element("b")).expect("a spelling"),
-                ),
-            ],
+            &[("a.md", "---\nup: [[zz-b]]\n---\n"), ("zz-b.md", "# B\n")],
+            &[mismatch(1, "a.md", "up", "[\"zz-b\"]")],
+            Confidence::Declared,
         );
-
-        assert!(planned.operations.is_empty());
-        assert!(planned.conditions.is_empty());
+        assert!(below.operations.is_empty());
+        assert!(below.conditions.is_empty());
+        assert_eq!(reasons(&below), vec![(1, SkipReason::BelowThreshold)]);
         assert_eq!(
-            reasons(&planned),
-            vec![
-                (1, SkipReason::NoDeclaredFix),
-                (2, SkipReason::NoDeclaredFix)
-            ]
+            below.skipped[0].proposed.as_ref().expect("a proposal").kind,
+            setting("a.md", "up", AuthoredValue::string("[[zz-b]]"))
         );
-    }
 
-    /// **A nested list holding several strings spells no single wikilink.**
-    #[test]
-    fn a_nested_list_holding_several_strings_has_no_declared_link_fix() {
-        let planned = planned(
-            LINKED,
-            &[("a.md", "---\nup: [[a, b]]\n---\n")],
-            &[mismatch(1, "a.md", "up", "[\"a\",\"b\"]")],
+        let refused_schema = "version: 1\nfields:\n  up: {type: link}\nrules:\n  linked:\n    match: {frontmatter: {up: '[[zz-b]]'}}\n    forbidden:\n      draft:\n";
+        let refused = planned(
+            refused_schema,
+            &[
+                ("a.md", "---\nup: [[zz-b]]\ndraft: x\n---\n"),
+                ("zz-b.md", "# B\n"),
+            ],
+            &[mismatch(1, "a.md", "up", "[\"zz-b\"]")],
         );
-        assert!(planned.operations.is_empty());
-        assert!(planned.conditions.is_empty());
-        assert_eq!(reasons(&planned), vec![(1, SkipReason::NoDeclaredFix)]);
-    }
+        assert!(refused.operations.is_empty());
+        assert!(refused.conditions.is_empty());
+        assert_eq!(reasons(&refused), vec![(1, SkipReason::JudgeWouldRefuse)]);
+        assert_eq!(
+            refused.skipped[0].candidates,
+            Some(derived::candidate_of(&AuthoredValue::string("[[zz-b]]")))
+        );
 
-    /// **An unquoted wikilink on a text field has no derived link fix.**
-    #[test]
-    fn an_unquoted_wikilink_on_a_text_field_is_left_skipped() {
-        let planned = planned(
-            "version: 1\nfields:\n  up: {type: text}\n",
-            &[("a.md", "---\nup: [[x]]\n---\n")],
-            &[mismatch(1, "a.md", "up", "[\"x\"]")],
-        );
-        assert!(planned.operations.is_empty());
-        assert!(planned.conditions.is_empty());
-        assert_eq!(reasons(&planned), vec![(1, SkipReason::NoDeclaredFix)]);
+        let single_bracket = |text| AuthoredValue::List(vec![AuthoredValue::string(text)]);
+        let non_qualifying = [
+            (
+                LINKED,
+                vec![
+                    ("h.md", "---\nups: [[a], [b]]\n---\n"),
+                    ("a.md", "# A\n"),
+                    ("b.md", "# B\n"),
+                ],
+                vec![
+                    mismatch(
+                        1,
+                        "h.md",
+                        "ups",
+                        &crate::derivation::stored_spelling(&single_bracket("a"))
+                            .expect("a spelling"),
+                    ),
+                    mismatch(
+                        2,
+                        "h.md",
+                        "ups",
+                        &crate::derivation::stored_spelling(&single_bracket("b"))
+                            .expect("a spelling"),
+                    ),
+                ],
+                vec![
+                    (1, SkipReason::NoDeclaredFix),
+                    (2, SkipReason::NoDeclaredFix),
+                ],
+            ),
+            (
+                LINKED,
+                vec![("a.md", "---\nup: [[a, b]]\n---\n")],
+                vec![mismatch(1, "a.md", "up", "[\"a\",\"b\"]")],
+                vec![(1, SkipReason::NoDeclaredFix)],
+            ),
+            (
+                "version: 1\nfields:\n  up: {type: text}\n",
+                vec![("a.md", "---\nup: [[x]]\n---\n")],
+                vec![mismatch(1, "a.md", "up", "[\"x\"]")],
+                vec![(1, SkipReason::NoDeclaredFix)],
+            ),
+        ];
+        for (schema, docs, rows, expected) in non_qualifying {
+            let p = planned(schema, &docs, &rows);
+            assert!(p.operations.is_empty());
+            assert!(p.conditions.is_empty());
+            assert_eq!(reasons(&p), expected);
+        }
     }
 
     const LINKED: &str =
@@ -794,37 +753,30 @@ pub(super) mod tests {
             .collect()
     }
 
-    /// **A bare value resolving to exactly one document is written as a link
-    /// at the derived level, and the plan records the resolution of the
-    /// address it wrote** from the holder where it stands.
+    /// **Bare values write links for unique targets (single or list) and skip
+    /// missing or ambiguous targets with their candidates/notes.**
     #[test]
-    fn a_bare_value_resolving_to_one_document_is_written_as_a_link_with_its_condition() {
-        let planned = planned(
+    fn bare_values_write_links_for_unique_targets_and_skip_missing_or_ambiguous_ones() {
+        let unique = planned(
             LINKED,
             &[("a.md", "---\nup: b\n---\n# A\n"), ("b.md", "# B\n")],
             &[mismatch(1, "a.md", "up", "b")],
         );
-
         assert_eq!(
-            kinds(&planned),
+            kinds(&unique),
             vec![setting("a.md", "up", AuthoredValue::string("[[b]]"))]
         );
-        assert_eq!(planned.conditions, vec![resolving("a.md", "b", "b.md")]);
-        let [citation] = planned.citations.as_slice() else {
-            panic!("one citation: {:?}", planned.citations);
+        assert_eq!(unique.conditions, vec![resolving("a.md", "b", "b.md")]);
+        let [citation] = unique.citations.as_slice() else {
+            panic!("one citation: {:?}", unique.citations);
         };
         let [cited] = citation.findings.as_slice() else {
             panic!("one finding: {citation:?}");
         };
         assert_eq!((cited.finding, cited.confidence), (1, Confidence::Derived));
-        assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
-    }
+        assert!(unique.skipped.is_empty(), "{:?}", unique.skipped);
 
-    /// **A list's element is written as a link into the one write of the
-    /// field, and a neighbour that resolves to nothing stays reported.**
-    #[test]
-    fn a_list_element_resolving_uniquely_is_written_and_a_neighbour_resolving_to_nothing_stays() {
-        let planned = planned(
+        let mixed = planned(
             LINKED,
             &[
                 ("a.md", "---\nups: [b, ghost]\n---\n# A\n"),
@@ -835,9 +787,8 @@ pub(super) mod tests {
                 mismatch(2, "a.md", "ups", "ghost"),
             ],
         );
-
         assert_eq!(
-            kinds(&planned),
+            kinds(&mixed),
             vec![setting(
                 "a.md",
                 "ups",
@@ -847,17 +798,17 @@ pub(super) mod tests {
                 ])
             )]
         );
-        assert_eq!(planned.conditions, vec![resolving("a.md", "b", "b.md")]);
-        assert_eq!(reasons(&planned), vec![(2, SkipReason::NoDeclaredFix)]);
-        let note = planned.skipped[0].note.as_deref().unwrap_or_default();
-        assert!(note.contains("no document"), "{note}");
-    }
+        assert_eq!(mixed.conditions, vec![resolving("a.md", "b", "b.md")]);
+        assert_eq!(reasons(&mixed), vec![(2, SkipReason::NoDeclaredFix)]);
+        assert!(
+            mixed.skipped[0]
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no document")
+        );
 
-    /// **A value naming several documents is skipped as an ambiguous link,
-    /// naming the documents it could name**; nothing is written or recorded.
-    #[test]
-    fn a_value_naming_several_documents_skips_as_ambiguous_with_its_candidates() {
-        let planned = planned(
+        let ambiguous = planned(
             LINKED,
             &[
                 ("a.md", "---\nup: b\n---\n# A\n"),
@@ -866,12 +817,12 @@ pub(super) mod tests {
             ],
             &[mismatch(1, "a.md", "up", "b")],
         );
-
-        assert!(planned.operations.is_empty());
-        assert!(planned.conditions.is_empty());
-        assert_eq!(reasons(&planned), vec![(1, SkipReason::AmbiguousLink)]);
-        let Some(SkippedCandidates::Documents { head, .. }) = &planned.skipped[0].candidates else {
-            panic!("candidates: {:?}", planned.skipped);
+        assert!(ambiguous.operations.is_empty());
+        assert!(ambiguous.conditions.is_empty());
+        assert_eq!(reasons(&ambiguous), vec![(1, SkipReason::AmbiguousLink)]);
+        let Some(SkippedCandidates::Documents { head, .. }) = &ambiguous.skipped[0].candidates
+        else {
+            panic!("candidates: {:?}", ambiguous.skipped);
         };
         let mut named: Vec<&str> = head
             .candidates()
@@ -880,31 +831,22 @@ pub(super) mod tests {
             .collect();
         named.sort_unstable();
         assert_eq!(named, vec!["x/b.md", "y/b.md"]);
-    }
 
-    /// **A value resolving to no document has no declared fix**, and the note
-    /// says the link would resolve to none.
-    #[test]
-    fn a_value_resolving_to_no_document_has_no_declared_fix() {
-        let planned = planned(
+        let missing = planned(
             LINKED,
             &[("a.md", "---\nup: ghost\n---\n# A\n")],
             &[mismatch(1, "a.md", "up", "ghost")],
         );
-
-        assert!(planned.operations.is_empty());
-        assert!(planned.conditions.is_empty());
-        assert_eq!(reasons(&planned), vec![(1, SkipReason::NoDeclaredFix)]);
+        assert!(missing.operations.is_empty());
+        assert!(missing.conditions.is_empty());
+        assert_eq!(reasons(&missing), vec![(1, SkipReason::NoDeclaredFix)]);
     }
 
-    /// **Each spelling qualifies or not by the one round trip and the
-    /// exclusions beside it**: a fragment, an opening bracket and a line
-    /// break are excluded though the key would keep them; an alias, a
-    /// closing bracket, surrounding white space and nothing at all fail the
-    /// round trip; a path, a protocol, an extension, inner white space and
-    /// any script qualify.
+    /// **Bare-address qualification excludes non-plain wikilinks and non-string
+    /// YAML scalars (plus strings sharing text with a scalar), while admitting
+    /// dates and plain strings.**
     #[test]
-    fn a_spelling_qualifies_by_the_round_trip_and_the_exclusions_beside_it() {
+    fn bare_address_qualification_excludes_non_plain_wikilinks_and_non_strings() {
         for value in [
             "b#h", "b#^x", "a[b", "[b]", "a\nb", "a\rb", "b|c", "b]", "a]b", " b", "b ", "",
         ] {
@@ -913,16 +855,9 @@ pub(super) mod tests {
         for value in ["b", "a/b", "vault://b", "a.md", "b c", "日本"] {
             assert_eq!(bare_address(value), Some(value), "{value:?}");
         }
-    }
 
-    /// **A value that does not read back as exactly one plain wikilink is
-    /// never made a link**: a fragment, an alias, a bracket, surrounding space
-    /// and nothing at all, and a number that is no string, are left with no
-    /// declared fix though a document of the same name stands.
-    #[test]
-    fn a_value_that_is_no_plain_wikilink_stays_with_no_declared_fix() {
         let schema = "version: 1\nfields:\n  f1: {type: link}\n  f2: {type: link}\n  f3: {type: link}\n  f4: {type: link}\n  f5: {type: link}\n  f6: {type: link}\n";
-        let planned = planned(
+        let non_plain = planned(
             schema,
             &[
                 (
@@ -942,24 +877,20 @@ pub(super) mod tests {
                 mismatch(6, "a.md", "f6", "3"),
             ],
         );
-
-        assert!(planned.operations.is_empty(), "{:?}", planned.operations);
-        assert!(planned.conditions.is_empty());
+        assert!(
+            non_plain.operations.is_empty(),
+            "{:?}",
+            non_plain.operations
+        );
+        assert!(non_plain.conditions.is_empty());
         assert_eq!(
-            reasons(&planned),
+            reasons(&non_plain),
             (1..=6)
                 .map(|id| (id, SkipReason::NoDeclaredFix))
                 .collect::<Vec<_>>()
         );
-    }
 
-    /// **Only a string is made a link**: a YAML number, boolean or null
-    /// never is, and a string sharing its text with one is left too, since
-    /// the finding names them both. A date is a string in the value model, so
-    /// an unquoted `2026-10-11` is made a link, as a daily note is named.
-    #[test]
-    fn only_a_string_is_made_a_link_and_one_sharing_its_text_with_a_scalar_stays() {
-        let planned = planned(
+        let scalars = planned(
             LINKED,
             &[
                 (
@@ -976,9 +907,8 @@ pub(super) mod tests {
                 mismatch(3, "a.md", "ups", "true"),
             ],
         );
-
         assert_eq!(
-            kinds(&planned),
+            kinds(&scalars),
             vec![setting(
                 "a.md",
                 "ups",
@@ -993,7 +923,7 @@ pub(super) mod tests {
             )]
         );
         assert_eq!(
-            reasons(&planned),
+            reasons(&scalars),
             vec![
                 (2, SkipReason::NoDeclaredFix),
                 (3, SkipReason::NoDeclaredFix)
@@ -1001,32 +931,28 @@ pub(super) mod tests {
         );
     }
 
-    /// **A link fix under a threshold that does not admit the derived level is
-    /// skipped as below it, carrying the operation the plan would have held
-    /// and recording no condition.**
+    /// **Below-threshold and judge-refused bare link fixes skip without
+    /// recording conditions, proposing the combined field write when gated by threshold.**
     #[test]
-    fn a_link_fix_below_the_threshold_skips_with_its_proposed_operation_and_records_nothing() {
-        let planned = planned_at(
+    fn below_threshold_and_judge_refused_bare_link_fixes_skip_without_conditions() {
+        let single = planned_at(
             LINKED,
             &[("a.md", "---\nup: b\n---\n# A\n"), ("b.md", "# B\n")],
             &[mismatch(1, "a.md", "up", "b")],
             Confidence::Declared,
         );
-
-        assert!(planned.operations.is_empty());
-        assert!(planned.conditions.is_empty());
-        assert_eq!(reasons(&planned), vec![(1, SkipReason::BelowThreshold)]);
-        let proposed = planned.skipped[0].proposed.as_ref().expect("a proposal");
+        assert!(single.operations.is_empty());
+        assert!(single.conditions.is_empty());
+        assert_eq!(reasons(&single), vec![(1, SkipReason::BelowThreshold)]);
         assert_eq!(
-            proposed.kind,
+            single.skipped[0]
+                .proposed
+                .as_ref()
+                .expect("a proposal")
+                .kind,
             setting("a.md", "up", AuthoredValue::string("[[b]]"))
         );
-    }
 
-    /// **Each below-threshold link fix of a list proposes the one write of
-    /// the field lowering the threshold makes**, both elements linked.
-    #[test]
-    fn below_threshold_link_fixes_of_a_list_each_propose_the_write_lowering_makes() {
         let documents = [
             ("a.md", "---\nups: [b, c]\n---\n"),
             ("b.md", "# B\n"),
@@ -1036,10 +962,8 @@ pub(super) mod tests {
             mismatch(1, "a.md", "ups", "b"),
             mismatch(2, "a.md", "ups", "c"),
         ];
-
         let lowered = planned(LINKED, &documents, &rows);
         let strict = planned_at(LINKED, &documents, &rows, Confidence::Declared);
-
         let written = setting(
             "a.md",
             "ups",
@@ -1061,15 +985,28 @@ pub(super) mod tests {
             .collect();
         assert_eq!(proposed, vec![Some(written.clone()), Some(written)]);
         assert!(strict.conditions.is_empty(), "{:?}", strict.conditions);
+
+        let refused_schema = "version: 1\nfields:\n  up: {type: link}\nrules:\n  linked:\n    match: {frontmatter: {up: '[[b]]'}}\n    forbidden:\n      scratch:\n";
+        let refused = planned(
+            refused_schema,
+            &[
+                ("a.md", "---\nup: b\nscratch: x\n---\n# A\n"),
+                ("b.md", "# B\n"),
+            ],
+            &[mismatch(1, "a.md", "up", "b")],
+        );
+        assert!(refused.operations.is_empty());
+        assert!(refused.conditions.is_empty());
+        assert_eq!(reasons(&refused), vec![(1, SkipReason::JudgeWouldRefuse)]);
     }
 
     const ROUTED: &str = "version: 1\nfields:\n  up: {type: link}\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['tasks/**'], route: 'tasks/'}\n";
 
-    /// **A same-batch route moving the target is what the link resolves
-    /// to**: the condition records the path the target lands at.
+    /// **Same-batch routes update target and holder resolution and skip
+    /// path-qualified bare values broken by a route.**
     #[test]
-    fn a_same_batch_route_moving_the_target_records_the_moved_path() {
-        let planned = planned(
+    fn same_batch_routes_update_target_and_holder_resolution_and_skip_broken_paths() {
+        let moved_target = planned(
             ROUTED,
             &[
                 ("a.md", "---\nup: b\n---\n# A\n"),
@@ -1077,23 +1014,22 @@ pub(super) mod tests {
             ],
             &[mismatch(1, "a.md", "up", "b"), misplaced(2, "loose/b.md")],
         );
-
         assert_eq!(
-            planned.conditions,
+            moved_target.conditions,
             vec![resolving("a.md", "b", "tasks/b.md")]
         );
         assert!(
-            kinds(&planned).contains(&setting("a.md", "up", AuthoredValue::string("[[b]]"))),
+            kinds(&moved_target).contains(&setting("a.md", "up", AuthoredValue::string("[[b]]"))),
             "{:?}",
-            planned.operations
+            moved_target.operations
         );
-        assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
-    }
+        assert!(
+            moved_target.skipped.is_empty(),
+            "{:?}",
+            moved_target.skipped
+        );
 
-    /// **A holder a route moves is recorded and written where it lands.**
-    #[test]
-    fn a_holder_a_route_moves_is_written_and_recorded_at_its_destination() {
-        let planned = planned(
+        let moved_holder = planned(
             ROUTED,
             &[
                 ("loose/a.md", "---\ntype: task\nup: b\n---\n# A\n"),
@@ -1104,36 +1040,36 @@ pub(super) mod tests {
                 misplaced(2, "loose/a.md"),
             ],
         );
-
         assert_eq!(
-            planned.conditions,
+            moved_holder.conditions,
             vec![resolving("tasks/a.md", "b", "b.md")]
         );
         assert!(
-            kinds(&planned).contains(&setting("tasks/a.md", "up", AuthoredValue::string("[[b]]"))),
+            kinds(&moved_holder).contains(&setting(
+                "tasks/a.md",
+                "up",
+                AuthoredValue::string("[[b]]")
+            )),
             "{:?}",
-            planned.operations
+            moved_holder.operations
         );
-    }
 
-    /// **A path-qualified value a same-batch route breaks is not written**:
-    /// `loose/b` names the document before the route moves it and none after.
-    #[test]
-    fn a_path_qualified_value_a_same_batch_route_breaks_is_skipped() {
-        let documents = [
+        let path_qualified_docs = [
             ("a.md", "---\nup: loose/b\n---\n# A\n"),
             ("loose/b.md", "---\ntype: task\n---\n# B\n"),
         ];
-
-        let unrouted = planned(ROUTED, &documents, &[mismatch(1, "a.md", "up", "loose/b")]);
+        let unrouted = planned(
+            ROUTED,
+            &path_qualified_docs,
+            &[mismatch(1, "a.md", "up", "loose/b")],
+        );
         assert_eq!(
             unrouted.conditions,
             vec![resolving("a.md", "loose/b", "loose/b.md")]
         );
-
         let routed = planned(
             ROUTED,
-            &documents,
+            &path_qualified_docs,
             &[
                 mismatch(1, "a.md", "up", "loose/b"),
                 misplaced(2, "loose/b.md"),
@@ -1141,26 +1077,6 @@ pub(super) mod tests {
         );
         assert!(routed.conditions.is_empty(), "{:?}", routed.conditions);
         assert_eq!(reasons(&routed), vec![(1, SkipReason::NoDeclaredFix)]);
-    }
-
-    /// **A link fix the judge refuses on the composed state skips as one it
-    /// would refuse**: `[[b]]` brings the document under a rule forbidding
-    /// the `scratch` it holds. Nothing is recorded.
-    #[test]
-    fn a_link_fix_the_judge_refuses_skips_as_judge_would_refuse() {
-        let schema = "version: 1\nfields:\n  up: {type: link}\nrules:\n  linked:\n    match: {frontmatter: {up: '[[b]]'}}\n    forbidden:\n      scratch:\n";
-        let planned = planned(
-            schema,
-            &[
-                ("a.md", "---\nup: b\nscratch: x\n---\n# A\n"),
-                ("b.md", "# B\n"),
-            ],
-            &[mismatch(1, "a.md", "up", "b")],
-        );
-
-        assert!(planned.operations.is_empty());
-        assert!(planned.conditions.is_empty());
-        assert_eq!(reasons(&planned), vec![(1, SkipReason::JudgeWouldRefuse)]);
     }
 
     /// The finding `id` of `kind` on `field` of `at`, judging `value`.
@@ -1186,25 +1102,6 @@ pub(super) mod tests {
         .with_value(norn_store::value_head(value))
     }
 
-    /// **A fix writing no link records no condition**: a number wrapped
-    /// beside a link fix leaves the link's alone.
-    #[test]
-    fn a_fix_writing_no_link_records_no_condition() {
-        let schema =
-            "version: 1\nfields:\n  up: {type: link}\n  ranks: {type: number, shape: list}\n";
-        let planned = planned(
-            schema,
-            &[("a.md", "---\nup: b\nranks: 3\n---\n"), ("b.md", "# B\n")],
-            &[
-                mismatch(1, "a.md", "up", "b"),
-                finding(2, FindingKind::ShapeMismatch, "a.md", "ranks", "3"),
-            ],
-        );
-
-        assert_eq!(planned.operations.len(), 2, "{:?}", planned.operations);
-        assert_eq!(planned.conditions, vec![resolving("a.md", "b", "b.md")]);
-    }
-
     /// The condition recording that `address`, written in `holder`, resolves
     /// as `after` says.
     fn recording(holder: &str, address: &str, after: Resolves) -> PlanCondition {
@@ -1218,14 +1115,23 @@ pub(super) mod tests {
         )
     }
 
-    /// **A re-shape writing a link records what the link resolves to at the
-    /// plan's after-state, a broken link included**: `[[b]]` wrapped names
-    /// `b.md`, and `[[ghost]]` unwrapped names nothing.
+    /// **Conditions record links from reshapes, defaults, and existing field
+    /// entries once per link, while non-link fixes record none.**
     #[test]
-    fn a_reshape_writing_a_link_records_its_resolution_broken_or_not() {
-        let schema = "version: 1\nfields:\n  ups: {type: link, shape: list}\n  up: {type: link, shape: single}\n";
-        let planned = planned(
-            schema,
+    fn conditions_record_links_from_reshapes_defaults_and_deduplicate_per_field() {
+        let non_link = planned(
+            "version: 1\nfields:\n  up: {type: link}\n  ranks: {type: number, shape: list}\n",
+            &[("a.md", "---\nup: b\nranks: 3\n---\n"), ("b.md", "# B\n")],
+            &[
+                mismatch(1, "a.md", "up", "b"),
+                finding(2, FindingKind::ShapeMismatch, "a.md", "ranks", "3"),
+            ],
+        );
+        assert_eq!(non_link.operations.len(), 2, "{:?}", non_link.operations);
+        assert_eq!(non_link.conditions, vec![resolving("a.md", "b", "b.md")]);
+
+        let reshape = planned(
+            "version: 1\nfields:\n  ups: {type: link, shape: list}\n  up: {type: link, shape: single}\n",
             &[
                 ("a.md", "---\nups: '[[b]]'\n---\n"),
                 ("b.md", "# B\n"),
@@ -1245,9 +1151,8 @@ pub(super) mod tests {
                 ),
             ],
         );
-
         assert_eq!(
-            kinds(&planned),
+            kinds(&reshape),
             vec![
                 setting(
                     "a.md",
@@ -1257,24 +1162,18 @@ pub(super) mod tests {
                 setting("c.md", "up", AuthoredValue::string("[[ghost]]")),
             ],
             "{:?}",
-            planned.skipped
+            reshape.skipped
         );
         assert_eq!(
-            planned.conditions,
+            reshape.conditions,
             vec![
                 resolving("a.md", "b", "b.md"),
                 recording("c.md", "ghost", Resolves::none()),
             ]
         );
-    }
 
-    /// **A declared default writing a link records its resolution too**:
-    /// `next` fills from a default naming `[[c]]`.
-    #[test]
-    fn a_declared_default_writing_a_link_records_its_resolution() {
-        let schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      next: {default: '[[c]]'}\n";
-        let planned = planned(
-            schema,
+        let default_link = planned(
+            "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      next: {default: '[[c]]'}\n",
             &[("a.md", "---\ntype: task\n---\n"), ("c.md", "# C\n")],
             &[FindingRow::new(
                 1,
@@ -1289,18 +1188,18 @@ pub(super) mod tests {
                 1,
             )],
         );
+        assert_eq!(
+            default_link.operations.len(),
+            1,
+            "{:?}",
+            default_link.skipped
+        );
+        assert_eq!(
+            default_link.conditions,
+            vec![resolving("a.md", "c", "c.md")]
+        );
 
-        assert_eq!(planned.operations.len(), 1, "{:?}", planned.skipped);
-        assert_eq!(planned.conditions, vec![resolving("a.md", "c", "c.md")]);
-    }
-
-    /// **A link fix's one write of its field records every link the field
-    /// holds, and one condition stands for each link however many fixes
-    /// write it**: `ups` already holds `[[c]]`, and `up` and `ups` both come
-    /// to write `[[b]]`.
-    #[test]
-    fn every_link_a_field_write_holds_is_recorded_once() {
-        let planned = planned(
+        let dedup = planned(
             LINKED,
             &[
                 ("a.md", "---\nup: b\nups: ['[[c]]', b]\n---\n"),
@@ -1312,10 +1211,9 @@ pub(super) mod tests {
                 mismatch(2, "a.md", "ups", "b"),
             ],
         );
-
-        assert_eq!(planned.operations.len(), 2, "{:?}", planned.skipped);
+        assert_eq!(dedup.operations.len(), 2, "{:?}", dedup.skipped);
         assert_eq!(
-            planned.conditions,
+            dedup.conditions,
             vec![
                 resolving("a.md", "b", "b.md"),
                 resolving("a.md", "c", "c.md")

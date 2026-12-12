@@ -3660,12 +3660,10 @@ mod tests {
     use super::*;
 
     /// [`findings`] chunks its four follow-up `IN` lists at
-    /// [`FINDING_ID_CHUNK`], which this build shrinks to 4. Ten findings, each
-    /// with one candidate, one class, one path key and one rule of its own,
-    /// cross that boundary twice, and every one has to come back paired with
-    /// the candidate, class, path key and rule it — and only it — wrote.
+    /// [`FINDING_ID_CHUNK`], reassembling each finding's details accurately and
+    /// executing each detail statement once per chunk.
     #[test]
-    fn findings_reassemble_correctly_across_a_chunk_boundary() {
+    fn findings_reassemble_and_run_once_per_chunk_boundary() {
         let root = norn_testkit::scratch::Scratch::new("norn-store-request-chunk");
         let mut store = Store::open_throwaway(
             root.join("store.sqlite3"),
@@ -3674,9 +3672,10 @@ mod tests {
         )
         .expect("opening a store");
         let subject = DocumentPath::new("notes.md").expect("a document path");
+        let findings = 10;
 
         let mut request = store.begin_request();
-        for index in 0..10 {
+        for index in 0..findings {
             let class_key = ClassKey::new(&format!("class-{index}/")).expect("a class key");
             request
                 .record_finding(&FindingFacts {
@@ -3703,80 +3702,6 @@ mod tests {
                 .expect("recording a finding");
         }
 
-        let found = request.stored_findings(&subject).expect("reading findings");
-        assert_eq!(found.len(), 10);
-        for (index, finding) in found.iter().enumerate() {
-            assert_eq!(
-                finding.candidates.len(),
-                1,
-                "finding {index} lost or gained a candidate at a chunk boundary"
-            );
-            assert_eq!(
-                finding.candidates[0].path.as_str(),
-                format!("candidate-{index}.md")
-            );
-            let expected = ClassKey::new(&format!("class-{index}/")).expect("a class key");
-            assert!(
-                finding.class_keys.contains(&expected),
-                "finding {index} lost its class at a chunk boundary"
-            );
-            let expected = PathKey::new(&format!("target-{index}.md")).expect("a path key");
-            assert_eq!(
-                finding.path_keys,
-                [expected].into_iter().collect(),
-                "finding {index} lost or gained a path key at a chunk boundary"
-            );
-            assert_eq!(
-                finding.rules,
-                [format!("rule-{index}")].into_iter().collect(),
-                "finding {index} lost or gained a rule at a chunk boundary"
-            );
-        }
-    }
-
-    /// A findings read runs its four detail statements once per chunk of
-    /// [`FINDING_ID_CHUNK`] ids, and no more often or less.
-    ///
-    /// Ten findings under a chunk bound of 4 are three chunks, so the read is
-    /// the statement that found them and three reads of each detail table. A
-    /// reader that bound every id into one list would run five statements, and
-    /// one that read id by id would run forty-one.
-    #[test]
-    fn a_findings_read_runs_each_detail_statement_once_per_chunk_of_ids() {
-        let root = norn_testkit::scratch::Scratch::new("norn-store-request-chunk-count");
-        let mut store = Store::open_throwaway(
-            root.join("store.sqlite3"),
-            StoredPathOrder::Sensitive,
-            crate::DerivationVersion::new(1),
-        )
-        .expect("opening a store");
-        let subject = DocumentPath::new("notes.md").expect("a document path");
-        let findings = 10;
-
-        let mut request = store.begin_request();
-        for index in 0..findings {
-            request
-                .record_finding(&FindingFacts {
-                    kind: norn_wire::FindingKind::PathNamesNoDocument,
-                    severity: norn_wire::Severity::Warning,
-                    path: subject.clone(),
-                    class_keys: [ClassKey::new(&format!("class-{index}/")).expect("a class key")]
-                        .into_iter()
-                        .collect(),
-                    path_keys: BTreeSet::new(),
-                    target: None,
-                    span: None,
-                    ordinal: None,
-                    candidates: Vec::new(),
-                    candidates_total: 0,
-                    message: format!("finding {index}"),
-                    detail: None,
-                    rules: BTreeSet::new(),
-                    value: None,
-                })
-                .expect("recording a finding");
-        }
-
         let before = request.read_statements();
         let found = request.stored_findings(&subject).expect("reading findings");
         assert_eq!(found.len(), findings);
@@ -3787,20 +3712,27 @@ mod tests {
             "a read of {findings} findings under a chunk bound of {FINDING_ID_CHUNK} is one \
              statement that finds them and {chunks} of each detail statement"
         );
+        for (index, finding) in found.iter().enumerate() {
+            assert_eq!(finding.candidates.len(), 1);
+            assert_eq!(
+                finding.candidates[0].path.as_str(),
+                format!("candidate-{index}.md")
+            );
+            let expected = ClassKey::new(&format!("class-{index}/")).expect("a class key");
+            assert!(finding.class_keys.contains(&expected));
+            let expected = PathKey::new(&format!("target-{index}.md")).expect("a path key");
+            assert_eq!(finding.path_keys, [expected].into_iter().collect());
+            assert_eq!(
+                finding.rules,
+                [format!("rule-{index}")].into_iter().collect()
+            );
+        }
     }
 
-    /// **A finding's row at rest does not grow with the rules it cites or the
-    /// value it judged.** Two findings, one citing one rule about a value just
-    /// past the head's bound and one citing forty rules about a value a
-    /// hundred times longer, hold rows of the same bytes: the rules ride one
-    /// rule-set identity, and the value its bounded head, its length and its
-    /// hash. What grows with the rules is `finding_rules`, one row per rule,
-    /// which is the selection a validate by rule seeks, and the set's own
-    /// rules, held once per schema fingerprint however many findings cite it.
-    /// The element count of a list and the size of the combined expectation
-    /// have no field to reach a finding through.
+    /// **A finding's row at rest does not grow with rules or value length, and
+    /// the `findings` table structurally enforces value-head bounds and hashes.**
     #[test]
-    fn a_findings_bytes_at_rest_do_not_grow_with_its_rules_or_its_value() {
+    fn finding_row_bytes_and_value_head_constraints() {
         let root = norn_testkit::scratch::Scratch::new("norn-store-finding-bytes");
         let mut store = Store::open_throwaway(
             root.join("store.sqlite3"),
@@ -3850,21 +3782,14 @@ mod tests {
             })
             .expect("measuring the finding rows");
         assert_eq!(bytes.len(), 3);
-        assert!(
-            bytes.iter().all(|row| *row == bytes[0]),
-            "a finding's row grew with its rules or its value: {bytes:?}"
-        );
+        assert!(bytes.iter().all(|row| *row == bytes[0]), "{bytes:?}");
         let count = |sql: &str| -> i64 {
             connection
                 .query_row(sql, [], |row| row.get(0))
                 .expect("counting rows")
         };
         assert_eq!(count("SELECT count(*) FROM finding_rules"), 1 + 40 + 40);
-        assert_eq!(
-            count("SELECT count(*) FROM rule_sets"),
-            2,
-            "two findings citing one set hold it once"
-        );
+        assert_eq!(count("SELECT count(*) FROM rule_sets"), 2);
         assert_eq!(
             count("SELECT sum(json_array_length(rules)) FROM rule_sets"),
             1 + 40
@@ -3873,89 +3798,72 @@ mod tests {
             count("SELECT max(length(CAST(value_head AS BLOB))) FROM findings"),
             norn_wire::VALUE_HEAD_BYTES as i64
         );
+
+        let insert = |head: Option<String>, bytes: Option<i64>, hash: Option<&str>| {
+            connection.execute(
+                "INSERT INTO findings (
+                     vault_schema_fingerprint, generation, kind, severity, path,
+                     candidates_total, message, value_head, value_bytes, value_hash
+                 ) VALUES ('', 1, 'field/too-long', 'warning', 'a.md', 0, 'm', ?1, ?2, ?3)",
+                params![head, bytes, hash],
+            )
+        };
+        let hash = norn_wire::ContentHash::from_sha256([7; 32]);
+        let hash = Some(hash.as_str());
+        let bound = norn_wire::VALUE_HEAD_BYTES;
+        let wide = bound as i64;
+        for (head, bytes, hash) in [
+            (Some("x".repeat(bound)), Some(1_000), hash),
+            (Some("x".repeat(bound)), Some(wide), hash),
+            (Some("done".to_string()), Some(4), hash),
+            (Some("x".repeat(bound - 3)), Some(1_000), hash),
+            (Some("é".repeat(bound / 2)), Some(wide), hash),
+            (Some("é".repeat(bound / 2)), Some(1_000), hash),
+            (
+                Some(format!("{}a", "é".repeat(bound / 2 - 1))),
+                Some(wide - 1),
+                hash,
+            ),
+            (Some("€".repeat(bound / 3)), Some(1_000), hash),
+            (None, None, None),
+        ] {
+            assert!(
+                insert(head.clone(), bytes, hash).is_ok(),
+                "a head of {:?} bytes heading {bytes:?} was refused",
+                head.map(|head| head.len())
+            );
+        }
+        let upper_hash = format!("sha256:{}", "A".repeat(64));
+        for (head, bytes, written) in [
+            (Some("x".repeat(bound + 1)), Some(1_000), hash),
+            (Some("done".to_string()), Some(3), hash),
+            (Some("done".to_string()), Some(5), hash),
+            (Some("x".repeat(bound - 3)), Some(wide), hash),
+            (Some("x".repeat(bound - 4)), Some(1_000), hash),
+            (Some("é".repeat(bound / 2 + 1)), Some(1_000), hash),
+            (Some("é".repeat(bound - 3)), Some(1_000), hash),
+            (Some("€".repeat(bound / 3 - 1)), Some(1_000), hash),
+            (Some("x".to_string()), Some(400), hash),
+            (Some("someday".to_string()), Some(100_000), hash),
+            (Some("done".to_string()), Some(4), Some("sha256:x")),
+            (Some("done".to_string()), Some(4), Some("not-a-hash")),
+            (Some("done".to_string()), Some(4), Some(upper_hash.as_str())),
+            (Some("done".to_string()), None, hash),
+            (Some("done".to_string()), Some(4), None),
+        ] {
+            assert!(
+                insert(head.clone(), bytes, written).is_err(),
+                "a head of {:?} bytes heading {bytes:?} hashed {written:?} was written",
+                head.map(|head| head.len())
+            );
+        }
     }
 
-    /// **A schema pin discards the rule sets of the schema it replaces**, with
-    /// the findings citing them, in the pin's one act: a rule set is held under
-    /// the fingerprint its findings were derived under, and a finding derived
-    /// under the new schema files its rules under a set of the new
-    /// fingerprint. A pin that moves nothing discards nothing.
+    /// **Schema-pin replacement discards prior rule sets, and a rule set is
+    /// collected exactly when the last finding citing it is discarded.**
     #[test]
-    fn a_schema_pin_discards_the_rule_sets_of_the_schema_it_replaces() {
-        let root = norn_testkit::scratch::Scratch::new("norn-store-rule-set-pin");
-        let mut store = Store::open_throwaway(
-            root.join("store.sqlite3"),
-            StoredPathOrder::Sensitive,
-            crate::DerivationVersion::new(1),
-        )
-        .expect("opening a store");
-        let finding = FindingFacts {
-            kind: FindingKind::RequiredMissing,
-            severity: norn_wire::Severity::Warning,
-            path: DocumentPath::new("tasks/a.md").expect("a document path"),
-            class_keys: BTreeSet::new(),
-            path_keys: BTreeSet::new(),
-            target: Some("due".to_string()),
-            span: None,
-            ordinal: None,
-            candidates: Vec::new(),
-            candidates_total: 0,
-            message: "a required field is missing".to_string(),
-            detail: None,
-            rules: ["tasks".to_string()].into_iter().collect(),
-            value: None,
-        };
-        let sets = |store: &Store| -> Vec<(String, String)> {
-            store
-                .connection()
-                .prepare("SELECT vault_schema_fingerprint, rules FROM rule_sets ORDER BY id")
-                .and_then(|mut read| {
-                    read.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                })
-                .expect("reading the rule sets")
-        };
-        let mut request = store.begin_request();
-        request
-            .pin_vault_schema(b"one", "schema-one")
-            .expect("pinning a schema");
-        request
-            .record_finding(&finding)
-            .expect("recording a finding");
-        request
-            .pin_vault_schema(b"one", "schema-one")
-            .expect("pinning the same schema");
-        assert_eq!(
-            sets(&store),
-            vec![("schema-one".to_string(), r#"["tasks"]"#.to_string())],
-            "a pin that moves nothing discards nothing"
-        );
-
-        let pinned = store
-            .begin_request()
-            .pin_vault_schema(b"two", "schema-two")
-            .expect("pinning another schema");
-        assert_eq!(pinned.invalidated.findings_discarded, 1);
-        assert_eq!(sets(&store), Vec::new());
-        store
-            .begin_request()
-            .record_finding(&finding)
-            .expect("recording a finding");
-        assert_eq!(
-            sets(&store),
-            vec![("schema-two".to_string(), r#"["tasks"]"#.to_string())]
-        );
-    }
-
-    /// **A rule set stands exactly as long as a finding cites it.** Two
-    /// findings cite one set and a third another; discarding one of the two
-    /// leaves their set standing for the other, and discarding the other
-    /// collects it, while the third's set stays. So a store whose findings came
-    /// and went holds the sets a store derived from zero over what stands
-    /// holds, and nothing a discard left behind.
-    #[test]
-    fn a_rule_set_goes_with_the_last_finding_citing_it() {
-        let root = norn_testkit::scratch::Scratch::new("norn-store-rule-set-collect");
+    fn rule_sets_pin_replacement_and_last_finding_collection() {
+        let root = norn_testkit::scratch::Scratch::new("norn-store-rule-sets");
         let mut store = Store::open_throwaway(
             root.join("store.sqlite3"),
             StoredPathOrder::Sensitive,
@@ -3978,22 +3886,52 @@ mod tests {
             rules: [rule.to_string()].into_iter().collect(),
             value: None,
         };
-        let sets = |store: &Store| -> Vec<String> {
+        let sets_with_fp = |store: &Store| -> Vec<(String, String)> {
             store
                 .connection()
-                .prepare("SELECT rules FROM rule_sets ORDER BY rules")
+                .prepare("SELECT vault_schema_fingerprint, rules FROM rule_sets ORDER BY rules")
                 .and_then(|mut read| {
-                    read.query_map([], |row| row.get(0))?
-                        .collect::<rusqlite::Result<Vec<String>>>()
+                    read.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
                 })
                 .expect("reading the rule sets")
         };
+
+        let mut request = store.begin_request();
+        request
+            .pin_vault_schema(b"one", "schema-one")
+            .expect("pinning a schema");
+        request
+            .record_finding(&finding("tasks/a.md", "tasks"))
+            .expect("recording a finding");
+        request
+            .pin_vault_schema(b"one", "schema-one")
+            .expect("pinning the same schema");
+        assert_eq!(
+            sets_with_fp(&store),
+            vec![("schema-one".to_string(), r#"["tasks"]"#.to_string())]
+        );
+
+        let pinned = store
+            .begin_request()
+            .pin_vault_schema(b"two", "schema-two")
+            .expect("pinning another schema");
+        assert_eq!(pinned.invalidated.findings_discarded, 1);
+        assert_eq!(sets_with_fp(&store), Vec::new());
+
         let mut request = store.begin_request();
         for (at, rule) in [("a.md", "tasks"), ("b.md", "tasks"), ("c.md", "open")] {
             request
                 .record_finding(&finding(at, rule))
                 .expect("recording a finding");
         }
+        assert_eq!(
+            sets_with_fp(&store),
+            vec![
+                ("schema-two".to_string(), r#"["open"]"#.to_string()),
+                ("schema-two".to_string(), r#"["tasks"]"#.to_string()),
+            ]
+        );
         let discard = |store: &mut Store, at: &str| {
             store
                 .begin_request()
@@ -4003,111 +3941,21 @@ mod tests {
                 )
                 .expect("discarding a subject's findings");
         };
-
         discard(&mut store, "a.md");
         assert_eq!(
-            sets(&store),
-            vec![r#"["open"]"#.to_string(), r#"["tasks"]"#.to_string()],
-            "a set another finding still cites went with one of its citers"
+            sets_with_fp(&store),
+            vec![
+                ("schema-two".to_string(), r#"["open"]"#.to_string()),
+                ("schema-two".to_string(), r#"["tasks"]"#.to_string()),
+            ]
         );
         discard(&mut store, "b.md");
         assert_eq!(
-            sets(&store),
-            vec![r#"["open"]"#.to_string()],
-            "a set no finding cites any longer stayed behind"
+            sets_with_fp(&store),
+            vec![("schema-two".to_string(), r#"["open"]"#.to_string())]
         );
         store
             .verify_integrity()
             .expect("a store after its discards");
-    }
-
-    /// **A value head at rest is the head of some value, structurally.** The
-    /// table refuses a head past [`norn_wire::VALUE_HEAD_BYTES`] or longer
-    /// than the value it heads; a value within the bound carried other than
-    /// whole; a longer value cut shorter than the longest cut a character
-    /// boundary allows, which is within three bytes of the bound; a hash
-    /// outside the SHA-256 spelling; and a head without its length or its
-    /// hash. Every length is the head's bytes, never its characters. So a payload the wire refuses cannot be written either, and a
-    /// store that verifies healthy reads every head it holds.
-    #[test]
-    fn the_findings_table_refuses_a_value_head_no_value_has() {
-        let root = norn_testkit::scratch::Scratch::new("norn-store-value-bound");
-        let store = Store::open_throwaway(
-            root.join("store.sqlite3"),
-            StoredPathOrder::Sensitive,
-            crate::DerivationVersion::new(1),
-        )
-        .expect("opening a store");
-        let insert = |head: Option<String>, bytes: Option<i64>, hash: Option<&str>| {
-            store.connection().execute(
-                "INSERT INTO findings (
-                     vault_schema_fingerprint, generation, kind, severity, path,
-                     candidates_total, message, value_head, value_bytes, value_hash
-                 ) VALUES ('', 1, 'field/too-long', 'warning', 'a.md', 0, 'm', ?1, ?2, ?3)",
-                params![head, bytes, hash],
-            )
-        };
-        let hash = norn_wire::ContentHash::from_sha256([7; 32]);
-        let hash = Some(hash.as_str());
-        let bound = norn_wire::VALUE_HEAD_BYTES;
-        let wide = bound as i64;
-        let accepted = [
-            (Some("x".repeat(bound)), Some(1_000), hash),
-            (Some("x".repeat(bound)), Some(wide), hash),
-            (Some("done".to_string()), Some(4), hash),
-            (Some("x".repeat(bound - 3)), Some(1_000), hash),
-            // Bytes, not characters: a head of two-byte characters filling
-            // the bound, whole and cut; one a character short of it carried
-            // whole; and a cut of three-byte characters stopping a byte
-            // short.
-            (Some("é".repeat(bound / 2)), Some(wide), hash),
-            (Some("é".repeat(bound / 2)), Some(1_000), hash),
-            (
-                Some(format!("{}a", "é".repeat(bound / 2 - 1))),
-                Some(wide - 1),
-                hash,
-            ),
-            (Some("€".repeat(bound / 3)), Some(1_000), hash),
-            (None, None, None),
-        ];
-        for (head, bytes, hash) in accepted {
-            assert!(
-                insert(head.clone(), bytes, hash).is_ok(),
-                "a head of {:?} bytes heading {bytes:?} was refused",
-                head.map(|head| head.len())
-            );
-        }
-        let refused = [
-            (Some("x".repeat(bound + 1)), Some(1_000), hash),
-            (Some("done".to_string()), Some(3), hash),
-            (Some("done".to_string()), Some(5), hash),
-            (Some("x".repeat(bound - 3)), Some(wide), hash),
-            (Some("x".repeat(bound - 4)), Some(1_000), hash),
-            // Bytes, not characters: a head of fewer characters than the
-            // bound holding more bytes than it, one of as many characters as
-            // a cut leaves holding twice the bytes, and a cut of three-byte
-            // characters stopping four bytes short.
-            (Some("é".repeat(bound / 2 + 1)), Some(1_000), hash),
-            (Some("é".repeat(bound - 3)), Some(1_000), hash),
-            (Some("€".repeat(bound / 3 - 1)), Some(1_000), hash),
-            (Some("x".to_string()), Some(400), hash),
-            (Some("someday".to_string()), Some(100_000), hash),
-            (Some("done".to_string()), Some(4), Some("sha256:x")),
-            (Some("done".to_string()), Some(4), Some("not-a-hash")),
-            (
-                Some("done".to_string()),
-                Some(4),
-                Some(&*format!("sha256:{}", "A".repeat(64))),
-            ),
-            (Some("done".to_string()), None, hash),
-            (Some("done".to_string()), Some(4), None),
-        ];
-        for (head, bytes, written) in refused {
-            assert!(
-                insert(head.clone(), bytes, written).is_err(),
-                "a head of {:?} bytes heading {bytes:?} hashed {written:?} was written",
-                head.map(|head| head.len())
-            );
-        }
     }
 }

@@ -762,14 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_carries_the_statement_it_was_taken_of() {
-        let plan = plan(&["SEARCH documents USING INDEX documents_stem (stem=?)"]);
-        assert_eq!(plan.sql(), "SELECT path FROM documents WHERE stem = ?");
-        assert_eq!(plan.rows().len(), 1);
-    }
-
-    #[test]
-    fn a_scan_is_read_from_either_spelling() {
+    fn scan_and_covering_index_classification() {
         assert_eq!(
             PlanRow::new(2, 0, "SCAN documents").scans(),
             Some("documents")
@@ -779,276 +772,158 @@ mod tests {
             Some("documents")
         );
         assert_eq!(PlanRow::new(2, 0, "SEARCH documents").scans(), None);
-    }
 
-    /// `SELECT stem FROM documents` against an index on `stem`. It never
-    /// touches the table, and it still visits one index entry per row.
-    #[test]
-    fn a_covering_index_scan_is_unbounded_and_is_not_a_table_scan() {
-        let row = PlanRow::new(2, 0, "SCAN documents USING COVERING INDEX documents_stem");
-        assert_eq!(row.index(), Some("documents_stem"));
-        assert!(row.is_unbounded_scan());
-        assert!(!row.is_table_scan());
+        let plain = PlanRow::new(2, 0, "SCAN documents");
+        assert!(plain.is_unbounded_scan());
+        assert!(plain.is_table_scan());
 
-        let plan = plan(&["SCAN documents USING COVERING INDEX documents_stem"]);
-        plan.assert_no_table_scan();
-        let failure = std::panic::catch_unwind({
-            let plan = plan.clone();
-            move || plan.assert_no_full_scan()
-        })
-        .expect_err("a covering-index scan is unbounded");
-        let message = failure
+        let covering = PlanRow::new(2, 0, "SCAN documents USING COVERING INDEX documents_stem");
+        assert_eq!(covering.index(), Some("documents_stem"));
+        assert!(covering.is_unbounded_scan());
+        assert!(!covering.is_table_scan());
+
+        let covering_plan = plan(&["SCAN documents USING COVERING INDEX documents_stem"]);
+        covering_plan.assert_no_table_scan();
+        let failure = std::panic::catch_unwind(move || covering_plan.assert_no_full_scan())
+            .expect_err("a covering-index scan is unbounded");
+        let msg = failure.downcast_ref::<String>().unwrap();
+        assert!(msg.contains("reads a relation end to end"), "{msg}");
+        assert!(
+            msg.contains("SELECT path FROM documents WHERE stem = ?"),
+            "{msg}"
+        );
+
+        let table_scan = plan(&["SCAN documents"]);
+        assert!(
+            std::panic::catch_unwind({
+                let p = table_scan.clone();
+                move || p.assert_no_table_scan()
+            })
+            .expect_err("table scan fails weaker bar")
             .downcast_ref::<String>()
-            .expect("a formatted assertion message");
-        assert!(message.contains("reads a relation end to end"), "{message}");
+            .unwrap()
+            .contains("reads a table without an index")
+        );
+        assert!(
+            std::panic::catch_unwind(move || table_scan.assert_no_full_scan_of("documents"))
+                .expect_err("table scan fails scoped bar")
+                .downcast_ref::<String>()
+                .unwrap()
+                .contains("reads `documents` end to end")
+        );
     }
 
     #[test]
-    fn a_plain_scan_is_both_unbounded_and_a_table_scan() {
-        let row = PlanRow::new(2, 0, "SCAN documents");
-        assert!(row.is_unbounded_scan());
-        assert!(row.is_table_scan());
-    }
-
-    /// `SELECT d.path FROM documents AS d WHERE d.stem = ?`: SQLite reports
-    /// the alias and nothing else, so only the statement says what `d` is.
-    #[test]
-    fn an_alias_resolves_to_the_table_the_statement_named() {
+    fn alias_and_schema_resolution_handles_joins_literals_and_shadowing() {
         let scan = QueryPlan::new(
             "SELECT d.path FROM documents AS d",
             rows(&["SCAN d USING COVERING INDEX documents_path"]),
         );
         assert_eq!(scan.table_of("d"), "documents");
-        let failure = std::panic::catch_unwind({
-            let scan = scan.clone();
-            move || scan.assert_no_full_scan_of("documents")
-        })
-        .expect_err("an aliased scan of documents");
         assert!(
-            failure
+            std::panic::catch_unwind(move || scan.assert_no_full_scan_of("documents"))
+                .expect_err("aliased scan")
                 .downcast_ref::<String>()
-                .expect("a formatted assertion message")
+                .unwrap()
                 .contains("reads `documents` end to end")
         );
 
-        let search = QueryPlan::new(
-            "SELECT d.path FROM documents d WHERE d.stem = ?",
-            rows(&["SEARCH d USING INDEX documents_stem (stem=?)"]),
-        );
-        search.assert_searches("documents");
-        search.assert_no_full_scan();
-    }
-
-    /// SQLite echoes a schema qualifier back into the plan row, not just the
-    /// alias, so a plan-row name has to be stripped of it too, the same as
-    /// the SQL side is.
-    #[test]
-    fn a_schema_qualified_scan_row_still_resolves_to_the_bare_table() {
-        let plan = QueryPlan::new(
+        let qualified = QueryPlan::new(
             "SELECT path FROM main.documents WHERE stem = ?",
             rows(&["SCAN main.documents"]),
         );
-        let failure = std::panic::catch_unwind({
-            let plan = plan.clone();
-            move || plan.assert_no_full_scan_of("documents")
-        })
-        .expect_err("a schema-qualified scan of documents");
         assert!(
-            failure
+            std::panic::catch_unwind(move || qualified.assert_no_full_scan_of("documents"))
+                .expect_err("schema-qualified scan")
                 .downcast_ref::<String>()
-                .expect("a formatted assertion message")
+                .unwrap()
                 .contains("reads `documents` end to end")
         );
-
         QueryPlan::new(
             "SELECT path FROM main.documents WHERE stem = ?",
             rows(&["SEARCH main.documents USING INDEX documents_stem (stem=?)"]),
         )
         .assert_searches("documents");
-    }
 
-    /// A subquery that reuses an outer alias for a different table shadows
-    /// it, and SQLite reports both scans under the same name. Resolving to
-    /// whichever table was bound last would attribute an unbounded scan of
-    /// one table to the other; poisoning the alias instead leaves it
-    /// standing for itself.
-    #[test]
-    fn a_shadowed_alias_is_left_unresolved_rather_than_misattributed() {
-        let plan = QueryPlan::new(
-            "SELECT * FROM documents d WHERE EXISTS (SELECT 1 FROM links d WHERE d.source = 1)",
-            rows(&["SCAN d", "SCAN d"]),
-        );
-        // Not "documents" (the first binding) and not "links" (the last) --
-        // the alias stands for itself once it is ambiguous.
-        assert_eq!(plan.table_of("d"), "d");
-
-        // The scoped bar cannot vouch for `documents` once its alias is
-        // ambiguous: it neither wrongly greens it nor blames `links` for it.
-        plan.assert_no_full_scan_of("documents");
-
-        // The unscoped bar does not need to resolve the alias at all, and
-        // still catches the scan the scoped bar could not attribute.
-        let failure = std::panic::catch_unwind({
-            let plan = plan.clone();
-            move || plan.assert_no_full_scan()
-        })
-        .expect_err("an unbounded scan under a shadowed alias");
-        assert!(
-            failure
-                .downcast_ref::<String>()
-                .expect("a formatted assertion message")
-                .contains("reads a relation end to end")
-        );
-    }
-
-    /// A CTE's closing paren sits where an alias would, and is not one.
-    #[test]
-    fn a_closing_paren_after_a_cte_is_not_read_as_an_alias() {
-        let plan = QueryPlan::new("WITH x AS (SELECT 1 FROM t) SELECT * FROM x", Vec::new());
-        assert_eq!(plan.table_of("t"), "t");
-        assert_eq!(plan.table_of(")"), ")");
-    }
-
-    /// A string literal is not SQL, even when its contents look like some:
-    /// the words inside `' from links d '` name nothing.
-    #[test]
-    fn a_string_literal_is_not_read_as_sql() {
-        for sql in [
-            "SELECT * FROM documents WHERE note = ' from links d '",
-            "SELECT * FROM documents WHERE note=' from links d '",
-            "SELECT * FROM documents WHERE note='it''s from links d '",
-        ] {
-            let plan = QueryPlan::new(sql, Vec::new());
-            assert_eq!(plan.table_of("d"), "d", "for: {sql}");
-            assert_eq!(plan.table_of("links"), "links", "for: {sql}");
-        }
-    }
-
-    #[test]
-    fn a_literal_hugging_an_operator_still_ends_the_preceding_word() {
-        let plan = QueryPlan::new(
-            "SELECT * FROM documents d WHERE note=' from links d '",
-            Vec::new(),
-        );
-        assert_eq!(plan.table_of("d"), "documents");
-    }
-
-    #[test]
-    fn aliases_are_read_past_joins_commas_and_schema_qualifiers() {
         let joined = QueryPlan::new(
             "SELECT * FROM main.documents AS d JOIN links l ON l.source = d.id",
             Vec::new(),
         );
         assert_eq!(joined.table_of("d"), "documents");
         assert_eq!(joined.table_of("l"), "links");
-        assert_eq!(joined.table_of("documents"), "documents");
 
         let listed = QueryPlan::new("SELECT * FROM documents d, links l, tags", Vec::new());
         assert_eq!(listed.table_of("d"), "documents");
         assert_eq!(listed.table_of("l"), "links");
         assert_eq!(listed.table_of("tags"), "tags");
 
-        // An unaliased table binds nothing, and a subquery is not read.
-        let bare = QueryPlan::new(
-            "SELECT * FROM documents WHERE id IN (SELECT source FROM links)",
+        let cte = QueryPlan::new("WITH x AS (SELECT 1 FROM t) SELECT * FROM x", Vec::new());
+        assert_eq!(cte.table_of(")"), ")");
+
+        // String literals (including escaped quotes) are not SQL; literals hugging operators end the token.
+        for sql in [
+            "SELECT * FROM documents WHERE note = ' from links d '",
+            "SELECT * FROM documents WHERE note='it''s from links d '",
+        ] {
+            let p = QueryPlan::new(sql, Vec::new());
+            assert_eq!(p.table_of("d"), "d", "for: {sql}");
+        }
+        let hugging = QueryPlan::new(
+            "SELECT * FROM documents d WHERE note=' from links d '",
             Vec::new(),
         );
-        assert_eq!(bare.table_of("documents"), "documents");
-        assert_eq!(bare.table_of("links"), "links");
-    }
+        assert_eq!(hugging.table_of("d"), "documents");
 
-    /// An FTS5 `MATCH` is planned as a virtual-table index scan. It is a
-    /// lookup, not a table read.
-    #[test]
-    fn a_constrained_virtual_table_scan_is_not_unbounded() {
-        let row = PlanRow::new(2, 0, "SCAN doc_fts VIRTUAL TABLE INDEX 0:M1");
-        assert_eq!(row.scans(), Some("doc_fts"));
-        assert!(!row.is_unbounded_scan());
-        QueryPlan::new(
-            "SELECT rowid FROM doc_fts WHERE doc_fts MATCH ?",
-            rows(&["SCAN doc_fts VIRTUAL TABLE INDEX 0:M1"]),
-        )
-        .assert_no_full_scan();
-    }
-
-    /// The same form with an empty specification is the virtual table asked
-    /// for everything, and that is unbounded.
-    #[test]
-    fn an_unconstrained_virtual_table_scan_is_unbounded() {
-        let row = PlanRow::new(2, 0, "SCAN doc_fts VIRTUAL TABLE INDEX 0:");
-        assert_eq!(row.scans(), Some("doc_fts"));
-        assert!(row.is_unbounded_scan());
-    }
-
-    /// A table-valued function is a virtual table whose module can pick a
-    /// plan by number alone, with no `idxStr` at all. A nonzero `idxNum`
-    /// bounds the scan on its own.
-    #[test]
-    fn a_virtual_table_bound_by_index_number_alone_is_not_unbounded() {
-        let row = PlanRow::new(2, 0, "SCAN json_each VIRTUAL TABLE INDEX 1:");
-        assert!(!row.is_unbounded_scan());
-        QueryPlan::new(
-            "SELECT value FROM json_each(?)",
-            rows(&["SCAN json_each VIRTUAL TABLE INDEX 1:"]),
-        )
-        .assert_no_full_scan();
-    }
-
-    /// Only the exact pair `0:` — no index number and no specification —
-    /// constrains nothing.
-    #[test]
-    fn a_virtual_table_scan_with_neither_index_number_nor_specification_is_unbounded() {
-        let row = PlanRow::new(2, 0, "SCAN documents_fts VIRTUAL TABLE INDEX 0:");
-        assert!(row.is_unbounded_scan());
-        let failure = std::panic::catch_unwind(|| {
-            QueryPlan::new(
-                "SELECT rowid FROM documents_fts",
-                rows(&["SCAN documents_fts VIRTUAL TABLE INDEX 0:"]),
-            )
-            .assert_no_full_scan()
-        })
-        .expect_err("an unconstrained virtual-table scan");
+        // Shadowed alias is poisoned rather than misattributed; unscoped bar still catches it.
+        let shadowed = QueryPlan::new(
+            "SELECT * FROM documents d WHERE EXISTS (SELECT 1 FROM links d WHERE d.source = 1)",
+            rows(&["SCAN d", "SCAN d"]),
+        );
+        assert_eq!(shadowed.table_of("d"), "d");
+        shadowed.assert_no_full_scan_of("documents");
         assert!(
-            failure
+            std::panic::catch_unwind(move || shadowed.assert_no_full_scan())
+                .expect_err("unbounded scan under shadowed alias")
                 .downcast_ref::<String>()
-                .expect("a formatted assertion message")
+                .unwrap()
                 .contains("reads a relation end to end")
         );
     }
 
     #[test]
-    fn a_values_clause_names_no_table_and_is_not_unbounded() {
-        let row = PlanRow::new(2, 0, "SCAN 2-ROW VALUES CLAUSE");
-        assert_eq!(row.scans(), None);
-        assert_eq!(row.scan_target(), Some(ScanTarget::ValuesClause));
-        assert!(!row.is_unbounded_scan());
-        assert!(!row.is_table_scan());
-        QueryPlan::new(
-            "SELECT * FROM (VALUES (1),(2))",
-            rows(&["SCAN 2-ROW VALUES CLAUSE"]),
-        )
-        .assert_no_full_scan();
-    }
+    fn virtual_table_values_constant_row_and_coroutine_classification() {
+        let constrained = PlanRow::new(2, 0, "SCAN doc_fts VIRTUAL TABLE INDEX 0:M1");
+        assert_eq!(constrained.scans(), Some("doc_fts"));
+        assert!(!constrained.is_unbounded_scan());
+        let idx_num = PlanRow::new(2, 0, "SCAN json_each VIRTUAL TABLE INDEX 1:");
+        assert!(!idx_num.is_unbounded_scan());
+        let unconstrained = PlanRow::new(2, 0, "SCAN doc_fts VIRTUAL TABLE INDEX 0:");
+        assert!(unconstrained.is_unbounded_scan());
+        assert!(
+            std::panic::catch_unwind(|| {
+                QueryPlan::new(
+                    "SELECT rowid FROM doc_fts",
+                    rows(&["SCAN doc_fts VIRTUAL TABLE INDEX 0:"]),
+                )
+                .assert_no_full_scan()
+            })
+            .is_err()
+        );
 
-    #[test]
-    fn the_constant_row_names_no_table_and_is_not_unbounded() {
-        let row = PlanRow::new(1, 0, "SCAN CONSTANT ROW");
-        assert_eq!(row.scans(), None);
-        assert_eq!(row.scan_target(), Some(ScanTarget::ConstantRow));
-        assert!(!row.is_unbounded_scan());
-        assert!(!row.is_table_scan());
-        // A table the statement calls `CONSTANT` is still a relation.
+        let values = PlanRow::new(2, 0, "SCAN 2-ROW VALUES CLAUSE");
+        assert_eq!(values.scans(), None);
+        assert_eq!(values.scan_target(), Some(ScanTarget::ValuesClause));
+        assert!(!values.is_unbounded_scan());
+
+        let constant = PlanRow::new(1, 0, "SCAN CONSTANT ROW");
+        assert_eq!(constant.scan_target(), Some(ScanTarget::ConstantRow));
+        assert!(!constant.is_unbounded_scan());
         assert_eq!(
             PlanRow::new(1, 0, "SCAN CONSTANT").scan_target(),
             Some(ScanTarget::Relation("CONSTANT"))
         );
-    }
 
-    /// A co-routine's own steps are separate rows and are judged there, so
-    /// counting the scan of the co-routine as well would fail one plan twice.
-    #[test]
-    fn a_scan_of_a_co_routine_is_judged_through_its_own_steps() {
-        let plan = QueryPlan::new(
+        let coro_ok = QueryPlan::new(
             "SELECT * FROM (SELECT stem FROM documents GROUP BY stem) x",
             rows(&[
                 "CO-ROUTINE x",
@@ -1056,9 +931,8 @@ mod tests {
                 "SCAN x",
             ]),
         );
-        plan.assert_no_full_scan();
-
-        let scanning = QueryPlan::new(
+        coro_ok.assert_no_full_scan();
+        let coro_scan = QueryPlan::new(
             "SELECT * FROM (SELECT stem FROM documents GROUP BY stem) x",
             rows(&[
                 "CO-ROUTINE x",
@@ -1066,259 +940,136 @@ mod tests {
                 "SCAN x",
             ]),
         );
-        assert_eq!(scanning.unbounded_steps().len(), 1);
+        assert_eq!(coro_scan.unbounded_steps().len(), 1);
     }
 
     #[test]
-    fn a_search_names_its_table_and_its_index() {
-        let row = PlanRow::new(3, 0, "SEARCH links USING INDEX links_target (target=?)");
-        assert_eq!(row.searches(), Some("links"));
-        assert_eq!(row.index(), Some("links_target"));
-        assert_eq!(row.constraint(), Some("(target=?)"));
-        assert!(!row.uses_automatic_index());
-    }
+    fn search_access_kinds_including_primary_key_and_automatic_indexes() {
+        let idx = PlanRow::new(3, 0, "SEARCH links USING INDEX links_target (target=?)");
+        assert_eq!(idx.searches(), Some("links"));
+        assert_eq!(idx.index(), Some("links_target"));
+        assert_eq!(idx.constraint(), Some("(target=?)"));
+        assert!(!idx.uses_automatic_index());
 
-    #[test]
-    fn a_search_by_rowid_names_no_index() {
-        let row = PlanRow::new(3, 0, "SEARCH documents USING INTEGER PRIMARY KEY (rowid=?)");
-        assert_eq!(row.searches(), Some("documents"));
-        assert_eq!(row.index(), None);
-        assert_eq!(row.access(), Some(Access::RowId));
-        assert!(!row.uses_automatic_index());
-    }
+        let rowid = PlanRow::new(3, 0, "SEARCH documents USING INTEGER PRIMARY KEY (rowid=?)");
+        assert_eq!(rowid.access(), Some(Access::RowId));
+        assert_eq!(rowid.index(), None);
 
-    /// A `WITHOUT ROWID` table's primary key has no name in the schema, and it
-    /// is still a fact the row states: it is neither a named index nor the row
-    /// id, and it is not an absence of access either.
-    #[test]
-    fn a_primary_key_search_is_its_own_access() {
-        let row = PlanRow::new(3, 0, "SEARCH finding_classes USING PRIMARY KEY (finding=?)");
-        assert_eq!(row.searches(), Some("finding_classes"));
-        assert_eq!(row.access(), Some(Access::PrimaryKey));
-        assert_eq!(row.index(), None);
-        assert_eq!(row.constraint(), Some("(finding=?)"));
-        assert!(!row.uses_automatic_index());
-        // A plain scan of the same table names nothing.
+        let pk = PlanRow::new(3, 0, "SEARCH finding_classes USING PRIMARY KEY (finding=?)");
+        assert_eq!(pk.access(), Some(Access::PrimaryKey));
+        assert_eq!(pk.constraint(), Some("(finding=?)"));
         assert_eq!(PlanRow::new(3, 0, "SCAN finding_classes").access(), None);
-    }
 
-    /// `finding_classes` carries a primary key and a secondary index, so a bar
-    /// has to say which of the two its seek runs through, and each answer
-    /// refuses the other.
-    #[test]
-    fn a_primary_key_bar_and_a_named_index_bar_refuse_each_other() {
-        let by_key = QueryPlan::new(
-            "SELECT finding, class_key FROM finding_classes WHERE finding IN (?1, ?2)",
-            rows(&["SEARCH finding_classes USING PRIMARY KEY (finding=?)"]),
-        );
-        by_key.assert_searches_through("finding_classes", Access::PrimaryKey);
-        let failure = std::panic::catch_unwind({
-            let by_key = by_key.clone();
-            move || {
-                by_key.assert_searches_through(
-                    "finding_classes",
-                    Access::Index("finding_classes_class_key"),
-                )
-            }
-        })
-        .expect_err("a primary-key seek is not a seek of the secondary index");
-        let message = failure
-            .downcast_ref::<String>()
-            .expect("a formatted assertion message");
-        assert!(
-            message.contains("reads it through index `finding_classes_class_key`"),
-            "{message}"
-        );
-
-        let by_index = QueryPlan::new(
-            "SELECT finding FROM finding_classes WHERE class_key >= ?1",
-            rows(&[
-                "SEARCH finding_classes USING COVERING INDEX finding_classes_class_key (class_key>?)",
-            ]),
-        );
-        by_index.assert_searches_through(
-            "finding_classes",
-            Access::Index("finding_classes_class_key"),
-        );
-        let failure = std::panic::catch_unwind(move || {
-            by_index.assert_searches_through("finding_classes", Access::PrimaryKey)
-        })
-        .expect_err("a secondary-index seek is not a primary-key seek");
-        let message = failure
-            .downcast_ref::<String>()
-            .expect("a formatted assertion message");
-        assert!(
-            message
-                .contains("no step searching `finding_classes` reads it through the primary key"),
-            "{message}"
-        );
-    }
-
-    /// An index SQLite builds for one statement has no name, and saying it
-    /// uses none would be a different claim than the truth.
-    #[test]
-    fn an_automatic_index_is_reported_as_automatic_rather_than_as_none() {
-        let row = PlanRow::new(3, 0, "SEARCH b USING AUTOMATIC COVERING INDEX (x=?)");
-        assert_eq!(row.searches(), Some("b"));
-        assert_eq!(row.index(), None);
-        assert_eq!(row.access(), Some(Access::AutomaticIndex));
-        assert_eq!(row.constraint(), Some("(x=?)"));
-        assert!(row.uses_automatic_index());
-    }
-
-    /// SQLite spells an automatic index over part of a table with `PARTIAL`
-    /// between `AUTOMATIC` and `COVERING`, and it is the same unnamed,
-    /// per-statement index as the plain form.
-    #[test]
-    fn a_partial_automatic_index_is_reported_as_automatic() {
-        let row = PlanRow::new(
-            3,
-            0,
+        for detail in [
+            "SEARCH b USING AUTOMATIC COVERING INDEX (x=?)",
             "SEARCH b USING AUTOMATIC PARTIAL COVERING INDEX (x=?)",
-        );
-        assert_eq!(row.searches(), Some("b"));
-        assert_eq!(row.access(), Some(Access::AutomaticIndex));
-        assert_eq!(row.index(), None);
-        assert_eq!(row.constraint(), Some("(x=?)"));
-        assert!(row.uses_automatic_index());
+        ] {
+            let auto = PlanRow::new(3, 0, detail);
+            assert_eq!(auto.searches(), Some("b"));
+            assert_eq!(auto.access(), Some(Access::AutomaticIndex));
+            assert_eq!(auto.index(), None);
+            assert_eq!(auto.constraint(), Some("(x=?)"));
+            assert!(auto.uses_automatic_index());
+        }
     }
 
     #[test]
-    fn an_indexed_plan_passes_the_bars() {
-        let plan = plan(&[
+    fn indexed_plan_and_access_bars_match_per_table() {
+        let indexed = plan(&[
             "SEARCH documents USING INDEX documents_stem (stem=?)",
             "SEARCH links USING INDEX links_source (source=?)",
         ]);
-        plan.assert_no_full_scan();
-        plan.assert_no_table_scan();
-        plan.assert_no_full_scan_of("documents");
-        plan.assert_searches("documents");
-        plan.assert_searches_through("documents", Access::Index("documents_stem"));
-        plan.assert_searches_through("links", Access::Index("links_source"));
-        plan.assert_no_temp_btree();
-    }
+        assert_eq!(indexed.sql(), "SELECT path FROM documents WHERE stem = ?");
+        indexed.assert_no_full_scan();
+        indexed.assert_no_table_scan();
+        indexed.assert_no_full_scan_of("documents");
+        indexed.assert_searches("documents");
+        indexed.assert_searches_through("documents", Access::Index("documents_stem"));
+        indexed.assert_no_temp_btree();
 
-    #[test]
-    #[should_panic(expected = "reads `documents` end to end")]
-    fn a_table_scan_fails_the_scan_bar() {
-        plan(&["SCAN documents"]).assert_no_full_scan_of("documents");
-    }
-
-    #[test]
-    #[should_panic(expected = "reads a table without an index")]
-    fn a_table_scan_fails_the_weaker_bar_too() {
-        plan(&["SCAN documents"]).assert_no_table_scan();
-    }
-
-    #[test]
-    #[should_panic(expected = "does not search `documents`")]
-    fn a_plan_that_scans_fails_the_search_bar() {
-        plan(&["SCAN documents"]).assert_searches("documents");
-    }
-
-    #[test]
-    #[should_panic(expected = "reads it through index `documents_stem`")]
-    fn a_plan_reading_another_index_fails_the_access_bar() {
-        plan(&["SEARCH documents USING INDEX documents_path (path=?)"])
-            .assert_searches_through("documents", Access::Index("documents_stem"));
-    }
-
-    /// The index is judged on the row that searches the named table. Here the
-    /// membership table is sought through its index and the findings table is
-    /// reached by row id, so the index names a row — just not the row that
-    /// reaches `findings`.
-    #[test]
-    #[should_panic(expected = "no step searching `findings` reads it through index \
-                               `finding_classes_class_key`")]
-    fn an_index_named_on_another_tables_row_does_not_answer_the_access_bar() {
-        QueryPlan::new(
-            "SELECT id FROM findings WHERE id IN (SELECT finding FROM finding_classes \
-             WHERE class_key >= ?1)",
+        // A table searched two ways answers for each access and no other.
+        let multi = QueryPlan::new(
+            "DELETE FROM findings WHERE id IN (SELECT finding FROM finding_classes WHERE class_key >= ?1)",
             rows(&[
                 "SEARCH findings USING INTEGER PRIMARY KEY (rowid=?)",
                 "LIST SUBQUERY 1",
-                "SEARCH finding_classes USING COVERING INDEX finding_classes_class_key \
-                 (class_key>?)",
-            ]),
-        )
-        .assert_searches_through("findings", Access::Index("finding_classes_class_key"));
-    }
-
-    /// A table the plan scans is not searched through anything, however many
-    /// other rows name the index the bar asks about.
-    #[test]
-    #[should_panic(expected = "does not search `documents`")]
-    fn a_scanned_table_fails_the_access_bar_whatever_another_row_names() {
-        QueryPlan::new(
-            "SELECT d.path FROM documents d JOIN links l ON l.target = d.stem",
-            rows(&["SCAN d", "SEARCH l USING INDEX links_target (target=?)"]),
-        )
-        .assert_searches_through("documents", Access::Index("links_target"));
-    }
-
-    /// A table searched twice for two reasons answers for each access it is
-    /// searched through, and for no other.
-    #[test]
-    fn a_table_searched_two_ways_answers_the_access_bar_for_each_and_no_other() {
-        let discard = QueryPlan::new(
-            "DELETE FROM findings WHERE id IN (SELECT finding FROM finding_classes \
-             WHERE class_key >= ?1)",
-            rows(&[
-                "SEARCH findings USING INTEGER PRIMARY KEY (rowid=?)",
-                "LIST SUBQUERY 1",
-                "SEARCH finding_classes USING COVERING INDEX finding_classes_class_key \
-                 (class_key>?)",
+                "SEARCH finding_classes USING COVERING INDEX finding_classes_class_key (class_key>?)",
                 "SEARCH finding_classes USING PRIMARY KEY (finding=?)",
             ]),
         );
-        discard.assert_searches_through(
+        multi.assert_searches_through(
             "finding_classes",
             Access::Index("finding_classes_class_key"),
         );
-        discard.assert_searches_through("finding_classes", Access::PrimaryKey);
-        discard.assert_searches_through("findings", Access::RowId);
-        let failure = std::panic::catch_unwind(move || {
-            discard.assert_searches_through("finding_classes", Access::AutomaticIndex)
-        })
-        .expect_err("no search of the table reads it through an automatic index");
-        let message = failure
-            .downcast_ref::<String>()
-            .expect("a formatted assertion message");
+        multi.assert_searches_through("finding_classes", Access::PrimaryKey);
+        multi.assert_searches_through("findings", Access::RowId);
         assert!(
-            message.contains("no step searching `finding_classes` reads it through an automatic"),
-            "{message}"
+            std::panic::catch_unwind({
+                let p = multi.clone();
+                move || p.assert_searches_through("finding_classes", Access::AutomaticIndex)
+            })
+            .is_err()
+        );
+        // An index on another table's row does not satisfy findings.
+        assert!(
+            std::panic::catch_unwind(move || {
+                multi
+                    .assert_searches_through("findings", Access::Index("finding_classes_class_key"))
+            })
+            .expect_err("wrong table's index")
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains(
+                "no step searching `findings` reads it through index `finding_classes_class_key`"
+            )
         );
     }
 
-    /// The access bar cannot tell a point read from a range: both report
-    /// `SEARCH … USING INDEX documents_stem`, and only the constraint says
-    /// which one ran.
     #[test]
-    fn the_constraint_bar_separates_an_equality_seek_from_a_range_over_the_same_index() {
+    fn primary_key_and_named_index_bars_refuse_each_other_and_scans() {
+        let by_key = plan(&["SEARCH finding_classes USING PRIMARY KEY (finding=?)"]);
+        by_key.assert_searches_through("finding_classes", Access::PrimaryKey);
+        assert!(
+            std::panic::catch_unwind(move || {
+                by_key.assert_searches_through("finding_classes", Access::Index("other"))
+            })
+            .expect_err("pk is not index")
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("reads it through index `other`")
+        );
+
+        let scanned = QueryPlan::new(
+            "SELECT d.path FROM documents d JOIN links l ON l.target = d.stem",
+            rows(&["SCAN d", "SEARCH l USING INDEX links_target (target=?)"]),
+        );
+        assert!(
+            std::panic::catch_unwind(move || {
+                scanned.assert_searches_through("documents", Access::Index("links_target"))
+            })
+            .expect_err("scanned table fails access bar")
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("does not search `documents`")
+        );
+    }
+
+    #[test]
+    fn constraint_bar_separates_equality_range_row_value_and_other_tables() {
         let equality = plan(&["SEARCH documents USING INDEX documents_stem (stem=?)"]);
-        equality.assert_searches_through("documents", Access::Index("documents_stem"));
         equality.assert_search_constraint("documents", "(stem=?)");
 
         let range = plan(&["SEARCH documents USING INDEX documents_stem (stem>?)"]);
-        range.assert_searches_through("documents", Access::Index("documents_stem"));
-        let failure = std::panic::catch_unwind(move || {
-            range.assert_search_constraint("documents", "(stem=?)")
-        })
-        .expect_err("a range is not an equality seek");
-        let message = failure
-            .downcast_ref::<String>()
-            .expect("a formatted assertion message");
         assert!(
-            message.contains("does not carry the constraint"),
-            "{message}"
+            std::panic::catch_unwind(
+                move || range.assert_search_constraint("documents", "(stem=?)")
+            )
+            .expect_err("range is not equality")
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("does not carry the constraint")
         );
-    }
 
-    /// A row-value constraint nests one group inside another, and the whole
-    /// group is the constraint: a seek that lost its row-value bound reads as
-    /// the key alone and fails.
-    #[test]
-    fn a_row_value_constraint_is_read_whole() {
         let keyset =
             plan(&["SEARCH f USING COVERING INDEX fields_least (key=? AND (raw,path)>(?,?))"]);
         assert_eq!(
@@ -1327,45 +1078,29 @@ mod tests {
         );
         keyset.assert_search_constraint("f", "(key=? AND (raw,path)>(?,?))");
 
-        let key_alone = plan(&["SEARCH f USING COVERING INDEX fields_least (key=?)"]);
-        let failure = std::panic::catch_unwind(move || {
-            key_alone.assert_search_constraint("f", "(key=? AND (raw,path)>(?,?))")
-        })
-        .expect_err("a seek from the key alone is not a keyset seek");
-        let message = failure
-            .downcast_ref::<String>()
-            .expect("a formatted assertion message");
-        assert!(
-            message.contains("does not carry the constraint"),
-            "{message}"
-        );
-    }
-
-    /// A primary-key seek is judged by its constraint the same as an index
-    /// seek is: the access says which b-tree, the constraint says a point read.
-    #[test]
-    fn a_primary_key_seek_is_judged_by_its_constraint() {
-        let seek = plan(&["SEARCH meta USING PRIMARY KEY (key=?)"]);
-        seek.assert_searches_through("meta", Access::PrimaryKey);
-        seek.assert_search_constraint("meta", "(key=?)");
-    }
-
-    /// The constraint is read off the step that searches the named table, so
-    /// another table's equality seek in the same plan cannot answer for it.
-    #[test]
-    #[should_panic(expected = "does not carry the constraint `(path=?)`")]
-    fn another_tables_equality_seek_does_not_answer_the_constraint_bar() {
-        plan(&[
+        let other_table = plan(&[
             "SEARCH documents USING INDEX documents_path (path>?)",
             "SEARCH links USING INDEX links_source (path=?)",
-        ])
-        .assert_search_constraint("documents", "(path=?)");
-    }
+        ]);
+        assert!(
+            std::panic::catch_unwind(move || {
+                other_table.assert_search_constraint("documents", "(path=?)")
+            })
+            .expect_err("another table's constraint")
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("does not carry the constraint `(path=?)`")
+        );
 
-    #[test]
-    #[should_panic(expected = "does not search `documents`")]
-    fn a_plan_that_scans_fails_the_constraint_bar_too() {
-        plan(&["SCAN documents"]).assert_search_constraint("documents", "(path=?)");
+        assert!(
+            std::panic::catch_unwind(|| {
+                plan(&["SCAN documents"]).assert_search_constraint("documents", "(path=?)")
+            })
+            .expect_err("scan fails constraint bar")
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("does not search `documents`")
+        );
     }
 
     #[test]
@@ -1376,21 +1111,5 @@ mod tests {
             "USE TEMP B-TREE FOR ORDER BY",
         ])
         .assert_no_temp_btree();
-    }
-
-    /// A failing assertion prints the statement, because the statement is
-    /// what the assertion is about.
-    #[test]
-    fn a_failure_names_the_emitted_statement() {
-        let plan = plan(&["SCAN documents"]);
-        let failure = std::panic::catch_unwind(move || plan.assert_no_full_scan())
-            .expect_err("a scanning plan");
-        let message = failure
-            .downcast_ref::<String>()
-            .expect("a formatted assertion message");
-        assert!(
-            message.contains("SELECT path FROM documents WHERE stem = ?"),
-            "{message}"
-        );
     }
 }

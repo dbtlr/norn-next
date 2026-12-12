@@ -2269,17 +2269,18 @@ mod tests {
         }
     }
 
-    /// **The declaration a find is compiled under carries the schema's
-    /// ambiguity-ignore set**, so a resolution reads the set of the schema the
-    /// snapshot pins and no other.
+    /// **Declared ambiguity-ignore patterns and case-folded tag/pattern facets
+    /// preserve schema intent and first-written spelling.**
     #[test]
-    fn the_declaration_carries_the_schemas_ambiguity_ignore_set() {
-        let declared = Declared::pinned(
+    fn declared_ambiguity_ignore_and_deduplicated_tag_facets() {
+        use norn_wire::{Facet, FacetKind};
+
+        let ignoring = Declared::pinned(
             VaultSchema::parse(b"version: 1\npaths:\n  ambiguity_ignore: [\"archive/**\"]\n")
                 .expect("a schema declaring an ambiguity-ignore set"),
             "ignoring",
         );
-        let globs: Vec<&str> = declared
+        let globs: Vec<&str> = ignoring
             .content_model()
             .ambiguity_ignore()
             .patterns()
@@ -2294,41 +2295,27 @@ mod tests {
                 .patterns()
                 .is_empty()
         );
-    }
 
-    /// **A tag declared twice under the tag fold is one declared-tag facet**,
-    /// at the spelling the schema writes first.
-    #[test]
-    fn a_tag_declared_in_two_spellings_is_one_facet_at_its_first() {
-        use norn_wire::{Facet, FacetKind};
-
-        let declared = Declared::pinned(
+        let repeated_tags = Declared::pinned(
             VaultSchema::parse(b"version: 1\ntags:\n  declared: [Work, alpha, work, WORK]\n")
                 .expect("a schema repeating a tag"),
             "repeating",
         );
         assert_eq!(
-            declared
+            repeated_tags
                 .content_model()
                 .facets_of(FacetKind::DeclaredTag, None)
                 .collect::<Vec<Facet>>(),
             vec![Facet::declared_tag("Work"), Facet::declared_tag("alpha")]
         );
-    }
 
-    /// **A tag pattern written twice under the tag fold is one tag-pattern
-    /// facet**, at the spelling the schema writes first.
-    #[test]
-    fn a_tag_pattern_written_in_two_spellings_is_one_facet_at_its_first() {
-        use norn_wire::{Facet, FacetKind};
-
-        let declared = Declared::pinned(
+        let repeated_patterns = Declared::pinned(
             VaultSchema::parse(b"version: 1\ntags:\n  patterns: [\"Area/**\", \"area/**\"]\n")
                 .expect("a schema repeating a pattern"),
             "repeating",
         );
         assert_eq!(
-            declared
+            repeated_patterns
                 .content_model()
                 .facets_of(FacetKind::TagPattern, None)
                 .collect::<Vec<Facet>>(),
@@ -2582,13 +2569,10 @@ rules:
         assert!(!declared.content_model().declares_rule("task"));
     }
 
-    /// **Every field type is declared as the wire type spelled as it is, and
-    /// carries a typed order exactly where it does not order as text.** One
-    /// field of each type, each reported with its own type: `number`,
-    /// `boolean` and `date` read a raw value into a typed sort key, and
-    /// `text`, `tags` and `link` are ordered by their raw text.
+    /// **Every field type maps to its wire type, carries a typed order iff it
+    /// does not order as text, and `link`/`tags` fields expose their fold keys.**
     #[test]
-    fn every_field_type_is_declared_as_its_own_wire_type() {
+    fn declared_field_types_wire_mapping_typed_order_and_link_fold() {
         use norn_wire::{Facet, FacetKind};
 
         let mut schema = String::from("version: 1\nfields:\n");
@@ -2625,22 +2609,15 @@ rules:
                 "{kind:?}"
             );
         }
-    }
 
-    /// **A field declared `link` hands the store the schema's own key for a
-    /// link**: the alias dropped and nothing else, and none for a text that is
-    /// no link. The store reads no link syntax, so the closure the declaration
-    /// carries is the one reading, and a tag key beside it still folds as a tag.
-    #[test]
-    fn a_link_field_is_declared_with_the_schemas_key_for_a_link() {
-        let declared = Declared::pinned(
+        let links = Declared::pinned(
             VaultSchema::parse(
                 b"version: 1\nfields:\n  project: { type: link }\n  labels: { type: tags }\n",
             )
             .expect("a schema declaring a link"),
             "link-declared",
         );
-        let model = declared.content_model();
+        let model = links.content_model();
         assert_eq!(
             model.fold("project", "[[alpha#Plan|The plan]]"),
             Some("[[alpha#Plan]]".to_string())
@@ -2654,16 +2631,11 @@ rules:
         );
     }
 
-    /// **The two discard sides partition the causes.** The sides are read off
-    /// [`CAUSES`] through [`Cause::decided`], so a cause whose kind falls out of
-    /// both is a cause no act re-derives — which is a copy of that finding per
-    /// heal — and a kind in both is one side taking the other's work.
-    ///
-    /// The kinds this crate records are a subset of the registry rather than
-    /// the whole of it: what holds the two apart is the classification beside
-    /// [`CAUSES`], which a kind minted for another producer is named in.
+    /// **The discard sides partition `CAUSES`, each cause has its expected
+    /// `FindingScope`, `Decided::rederives()` lists the exact kinds for each
+    /// side, and each cause family carries its severity.**
     #[test]
-    fn the_two_discard_sides_partition_the_causes() {
+    fn causes_partition_discard_sides_scopes_rederived_kinds_and_severities() {
         let mut carried: Vec<&str> = CAUSES.iter().map(|cause| cause.kind().as_str()).collect();
         carried.sort_unstable();
 
@@ -2675,9 +2647,6 @@ rules:
         scoped.sort_unstable();
         assert_eq!(scoped, carried, "a cause the two scopes do not partition");
 
-        // A prune reads neither side: an unaccounted place holds nothing a walk
-        // files there, so what it takes is every cause a walk can conclude — the
-        // two sides together and nothing else.
         let mut walked: Vec<&str> = WALKED_KINDS.iter().map(FindingKind::as_str).collect();
         walked.sort_unstable();
         assert_eq!(
@@ -2693,12 +2662,8 @@ rules:
             );
         }
 
-        // Which side a cause discards on and where its findings may stand are
-        // different questions, and every cause that leaves a row answers the
-        // second one the same way: an act that opened a document's bytes and
-        // derived a row from them files beside that row.
         for cause in CAUSES {
-            let expected = match cause {
+            let expected_scope = match cause {
                 Cause::Undecodable(_) | Cause::UnreadableDirectory => FindingScope::Place,
                 Cause::Unreadable
                 | Cause::UnreadBlock(_)
@@ -2707,11 +2672,56 @@ rules:
             };
             assert_eq!(
                 cause.kind().scope(),
-                expected,
+                expected_scope,
                 "`{}` stands somewhere its deriving act does not leave it",
                 cause.kind()
             );
+            let expected_severity = match cause {
+                Cause::Unreadable
+                | Cause::UnreadableDirectory
+                | Cause::Undecodable(_)
+                | Cause::UnreadBlock(_) => Severity::Error,
+                Cause::TagBreach(_) | Cause::RuleBreach(_) => Severity::Warning,
+            };
+            assert_eq!(cause.severity(), expected_severity, "`{}`", cause.kind());
         }
+
+        let rederived = |side: Decided| {
+            let DiscardScope::Kinds(kinds) = side.rederives() else {
+                panic!("{side:?} replaces every kind standing at the place");
+            };
+            let mut kinds: Vec<&str> = kinds.iter().map(FindingKind::as_str).collect();
+            kinds.sort_unstable();
+            kinds
+        };
+        assert_eq!(
+            rederived(Decided::BySpelling),
+            [
+                "document/path-bytes-not-utf8",
+                "document/path-names-no-document"
+            ]
+        );
+        assert_eq!(
+            rederived(Decided::ByBytes),
+            [
+                "directory/unreadable",
+                "document/body-bytes-not-utf8",
+                "document/frontmatter-too-large",
+                "document/frontmatter-unclosed",
+                "document/frontmatter-unreadable",
+                "document/misplaced",
+                "document/rules-conflict",
+                "document/undeclared-tag",
+                "document/unreadable",
+                "field/forbidden",
+                "field/not-one-of",
+                "field/required-missing",
+                "field/rules-conflict",
+                "field/shape-mismatch",
+                "field/too-long",
+                "field/type-mismatch"
+            ]
+        );
     }
 
     /// **A quarantine files at the place it read and takes only a row that
@@ -2801,15 +2811,11 @@ rules:
         }
     }
 
-    /// **A block nothing read keeps the document's row and states the
-    /// absence.** Every way a block goes unread plans the upsert of the facts
-    /// the act could derive and a finding of that cause's own kind. The detail
-    /// carries the spelling the block was read from — escaped, because a
-    /// rendering is not injective — and the reader's account of the refusal
-    /// where the cause is not the whole of it. A block that never closes has
-    /// nothing to add, so its detail is the spelling alone.
+    /// **An unread frontmatter block still upserts the document with its exact
+    /// finding detail, skips rule judgment (while a read block is judged), and
+    /// treats unclosed vs closed-unreadable blocks differently for body bounds.**
     #[test]
-    fn an_unread_block_plans_an_upsert_and_a_finding_naming_the_spelling_it_read() {
+    fn unread_frontmatter_plans_upsert_skips_rules_and_preserves_detail_and_body_bounds() {
         let too_large = format!(
             "---\nk: {}\n---\n# heading\n",
             "a".repeat(norn_text::FRONTMATTER_MAX_BYTES)
@@ -2866,21 +2872,13 @@ rules:
                 "{cause:?} details its refusal in another shape"
             );
         }
-    }
 
-    /// **A block nothing read is judged against no rule.** Its fields are
-    /// unknown rather than absent, so a rule requiring a field it may hold
-    /// would report it missing from a block that holds it: the unread
-    /// block's own finding is the one the plan carries. The same rule
-    /// judges a block that reads.
-    #[test]
-    fn an_unread_block_is_judged_against_no_rule() {
         let requiring = Declared::pinned(
             VaultSchema::parse(b"version: 1\nrules:\n  owned: { required: { owner: } }\n")
                 .expect("a schema stating a selectorless rule"),
             "requiring",
         );
-        let plan = |source: &str| {
+        let plan_requiring = |source: &str| {
             let bytes = source.as_bytes();
             plan_document(
                 Path::new("note.md"),
@@ -2892,7 +2890,7 @@ rules:
                 CaseFold::Exact,
             )
         };
-        let unread = plan("---\ntitle: never closes\n# heading\n");
+        let unread = plan_requiring("---\ntitle: never closes\n# heading\n");
         assert_eq!(
             unread
                 .findings
@@ -2906,7 +2904,7 @@ rules:
             RuleWork::default(),
             "the rules were asked"
         );
-        let read = plan("---\ntitle: closes\n---\n# heading\n");
+        let read = plan_requiring("---\ntitle: closes\n---\n# heading\n");
         assert_eq!(
             read.findings
                 .iter()
@@ -2914,15 +2912,51 @@ rules:
                 .collect::<Vec<_>>(),
             [Cause::RuleBreach(Breach::RequiredMissing)]
         );
+
+        let derive_facts = |source: &str| {
+            let bytes = source.as_bytes();
+            map_document(
+                "note.md",
+                bytes,
+                norn_fs::ContentHash::of(bytes).to_string(),
+                &ContentModel::none(),
+            )
+            .expect("a document whose block went unread still derives")
+            .facts
+        };
+        let unclosed = derive_facts("---\ntags: [alpha]\nlink: [[Some Target]]\nnote: #hashtag\n");
+        assert_eq!(unclosed.body_offset, 0, "an unclosed block bounded a body");
+        assert_eq!(
+            unclosed
+                .tags
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["hashtag"]
+        );
+        assert!(
+            unclosed.tags.iter().all(|t| t.source == TagSource::Body),
+            "a tag was attributed to a block nothing read"
+        );
+        assert_eq!(
+            unclosed
+                .links
+                .iter()
+                .map(|l| l.target.as_str())
+                .collect::<Vec<_>>(),
+            ["Some Target"]
+        );
+        let closed =
+            derive_facts("---\ntags: [alpha]\nlink: [[Some Target]]\nnote: : :\n---\n# body\n");
+        assert!(closed.body_offset > 0, "a closed block bounded no body");
+        assert!(closed.tags.is_empty(), "a skipped block yielded a tag");
+        assert!(closed.links.is_empty(), "a skipped block yielded a link");
     }
 
-    /// **A document that derives is planned from its own bytes alone.** The
-    /// upsert carries exactly the facts the act derived, and the finding beside
-    /// it — where the block went unread — stands at those facts' own identity.
-    /// The row the observation replaces decides nothing in this arm: an
-    /// identity that still derives takes no death.
+    /// **A document that derives plans its upsert independent of any stored
+    /// row, and repeated readings of any observation plan identical writes.**
     #[test]
-    fn a_document_that_derives_upserts_its_facts_and_plans_no_death() {
+    fn derived_document_plans_are_deterministic_and_independent_of_prior_row() {
         let stored = DocumentPath::new("note.md").expect("a document path");
 
         let whole = b"---\ntags: [front]\n---\n# Heading\n[[target]] #body\n".as_slice();
@@ -2998,70 +3032,14 @@ rules:
             ),
             "the row the observation replaces changed a plan that still derives"
         );
-    }
 
-    /// **What a side re-derives is the kinds of the causes that side decides.**
-    /// An act that opened nothing concludes what the grammar says about the
-    /// names it read, so filing one of those verdicts replaces the path kinds
-    /// and nothing else. An act that opened a document's bytes concludes what
-    /// those bytes say — the body verdict, every unread block, the tag facet
-    /// and every rule breach — and says nothing about the other spellings
-    /// rendering onto the same place.
-    #[test]
-    fn a_side_rederives_the_kinds_of_the_causes_it_decides() {
-        let rederived = |side: Decided| {
-            let DiscardScope::Kinds(kinds) = side.rederives() else {
-                panic!("{side:?} replaces every kind standing at the place");
-            };
-            let mut kinds: Vec<&str> = kinds.iter().map(FindingKind::as_str).collect();
-            kinds.sort_unstable();
-            kinds
-        };
-        assert_eq!(
-            rederived(Decided::BySpelling),
-            [
-                "document/path-bytes-not-utf8",
-                "document/path-names-no-document"
-            ]
-        );
-        assert_eq!(
-            rederived(Decided::ByBytes),
-            [
-                "directory/unreadable",
-                "document/body-bytes-not-utf8",
-                "document/frontmatter-too-large",
-                "document/frontmatter-unclosed",
-                "document/frontmatter-unreadable",
-                "document/misplaced",
-                "document/rules-conflict",
-                "document/undeclared-tag",
-                "document/unreadable",
-                "field/forbidden",
-                "field/not-one-of",
-                "field/required-missing",
-                "field/rules-conflict",
-                "field/shape-mismatch",
-                "field/too-long",
-                "field/type-mismatch"
-            ]
-        );
-    }
-
-    /// **A second reading of one observation plans the same writes.** The act
-    /// reads its arguments and nothing else — no clock, no store, no tree — so
-    /// two readings of one document agree on the change and on the finding.
-    /// That is what lets incremental maintenance land the derived state a
-    /// from-zero rebuild over the same tree lands.
-    #[test]
-    fn a_second_reading_of_one_observation_plans_the_same_writes() {
-        let stored = DocumentPath::new("note.md").expect("a document path");
         for source in [
             b"---\ntags: [front]\n---\n# Heading\n[[target]] #body\n".as_slice(),
             b"---\ntitle: note\n# Heading\n".as_slice(),
             b"# Heading\n\xff".as_slice(),
             b"---\ntitle: note\nkind: doc\nstatus: draft\n---\n# Heading\n".as_slice(),
         ] {
-            let plan = || {
+            let make_plan = || {
                 plan_document(
                     Path::new("note.md"),
                     "note.md",
@@ -3073,22 +3051,17 @@ rules:
                 )
             };
             assert_eq!(
-                plan(),
-                plan(),
+                make_plan(),
+                make_plan(),
                 "two readings of one observation planned different writes"
             );
         }
     }
 
-    /// **A key written twice reaches the same degradation whichever spelling
-    /// wrote it.** The text layer refuses the block either way, so the row, the
-    /// body facts, the note count and the cause a finding is filed under agree
-    /// between a document whose duplicate the parser sees and one whose keys
-    /// only collapse into a single name. Both accounts name the repeated key;
-    /// how precisely each places it is the text layer's contract, not this
-    /// layer's.
+    /// **Duplicate frontmatter keys (plain or tagged) degrade identically, and
+    /// the text layer rejects deep nesting before `norn_store::MAX_FRONTMATTER_DEPTH`.**
     #[test]
-    fn a_repeated_key_degrades_alike_whether_or_not_a_tag_spelled_it() {
+    fn frontmatter_degradation_handles_duplicate_keys_and_nesting_depth_ceiling() {
         let derive = |source: &str| {
             let bytes = source.as_bytes();
             map_document(
@@ -3099,9 +3072,10 @@ rules:
             )
             .expect("a document whose block went unread still derives")
         };
+
         let plain = derive("---\nk: 1\nk: 2\n---\n# heading\n");
         let tagged = derive("---\n!x k: 1\nk: 2\n---\n# heading\n");
-        for (spelling, derived) in [("plain", &plain), ("tagged", &tagged)] {
+        for (spelling, derived) in [("plain", plain), ("tagged", tagged)] {
             assert!(
                 derived.facts.frontmatter().is_none(),
                 "the {spelling} duplicate produced a projection"
@@ -3117,37 +3091,19 @@ rules:
             );
             let unread = derived
                 .unread_frontmatter
-                .as_ref()
                 .expect("the block was read by nothing");
             assert_eq!(unread.cause, UnreadBlock::Unreadable);
             assert_eq!(
                 unread.cause.kind().as_str(),
                 "document/frontmatter-unreadable"
             );
-        }
-        for (spelling, derived) in [("plain", plain), ("tagged", tagged)] {
-            let problem = derived
-                .unread_frontmatter
-                .expect("refused")
-                .problem
-                .expect("a refusal the reader accounted for");
+            let problem = unread.problem.expect("a refusal the reader accounted for");
             assert!(
                 problem.contains("duplicate entry with key \"k\""),
                 "the {spelling} duplicate's finding does not name the repeated key: {problem:?}"
             );
         }
-    }
 
-    /// **The store's projection bound is not a fourth outcome a document can
-    /// reach.** The store refuses a frontmatter projection nesting past
-    /// `MAX_FRONTMATTER_DEPTH`, and that refusal would withdraw the whole
-    /// increment rather than one document — so the bound has to stand above what
-    /// any readable block can carry. The text layer refuses the deeper block
-    /// first, and a block it refuses is the degradation above: a row, and a
-    /// finding naming the cause. The ceiling is searched rather than assumed, so
-    /// either bound moving toward the other fails here.
-    #[test]
-    fn no_readable_block_nests_deeper_than_the_store_projects() {
         let block_nesting = |depth: usize| {
             let mut source = String::from("---\nk: ");
             source.push_str(&"[".repeat(depth));
@@ -3155,17 +3111,6 @@ rules:
             source.push_str("\n---\n# body\n");
             source
         };
-        let derive = |source: &str| {
-            let bytes = source.as_bytes();
-            map_document(
-                "note.md",
-                bytes,
-                norn_fs::ContentHash::of(bytes).to_string(),
-                &ContentModel::none(),
-            )
-            .expect("a document whose block went unread still derives")
-        };
-
         let refused = (1..=norn_store::MAX_FRONTMATTER_DEPTH)
             .find(|depth| derive(&block_nesting(*depth)).unread_frontmatter.is_some())
             .expect("the text layer reads every block the store's bound admits");
@@ -3186,96 +3131,39 @@ rules:
         );
     }
 
-    /// **Where the body starts differs by cause.** A closed block bounds its own
-    /// bytes, so an unreadable one is skipped whole and nothing inside it is
-    /// read. A block that never closes bounds nothing, so the document is body
-    /// from its first byte and the links and tags written in the lines that
-    /// opened like a block are the document's own body facts. The finding says
-    /// the block was read by nothing; it does not say the text is unread.
+    /// **The mapper extracts complete facts, whole-file spans and heading
+    /// body offsets, section-resolver heading/anchor readings, and block-scoped
+    /// frontmatter diagnostic counts.**
     #[test]
-    fn an_unclosed_block_bounds_nothing_so_its_text_reads_as_body() {
-        let derive = |source: &str| {
-            let bytes = source.as_bytes();
-            map_document(
-                "note.md",
-                bytes,
-                norn_fs::ContentHash::of(bytes).to_string(),
-                &ContentModel::none(),
-            )
-            .expect("a document whose block went unread still derives")
-            .facts
-        };
-
-        let unclosed = derive("---\ntags: [alpha]\nlink: [[Some Target]]\nnote: #hashtag\n");
-        assert_eq!(unclosed.body_offset, 0, "an unclosed block bounded a body");
-        assert_eq!(
-            unclosed
-                .tags
-                .iter()
-                .map(|t| t.name.as_str())
-                .collect::<Vec<_>>(),
-            ["hashtag"]
-        );
-        assert!(
-            unclosed.tags.iter().all(|t| t.source == TagSource::Body),
-            "a tag was attributed to a block nothing read"
-        );
-        assert_eq!(
-            unclosed
-                .links
-                .iter()
-                .map(|l| l.target.as_str())
-                .collect::<Vec<_>>(),
-            ["Some Target"]
-        );
-
-        // The same text inside a block that closes: the block is skipped whole,
-        // so none of it is read either as frontmatter or as body.
-        let closed = derive("---\ntags: [alpha]\nlink: [[Some Target]]\nnote: : :\n---\n# body\n");
-        assert!(closed.body_offset > 0, "a closed block bounded no body");
-        assert!(closed.tags.is_empty(), "a skipped block yielded a tag");
-        assert!(closed.links.is_empty(), "a skipped block yielded a link");
-    }
-
-    #[test]
-    fn mapper_is_the_complete_text_to_store_boundary() {
-        let source = b"---\ntags: [front]\nkind: note\n---\n# Heading\n[[target#Part|Title]] #body\nblock ^id\n";
+    fn mapper_extracts_complete_facts_whole_file_spans_section_readings_and_note_counts() {
+        let complete =
+            b"---\ntags: [front]\nkind: note\n---\n# Heading\n[[target#Part|Title]] #body\nblock ^id\n";
         let derived = map_document(
             "note.md",
-            source,
-            norn_fs::ContentHash::of(source).to_string(),
+            complete,
+            norn_fs::ContentHash::of(complete).to_string(),
             &ContentModel::none(),
         )
         .unwrap();
-        let facts = derived.facts;
         assert!(derived.unread_frontmatter.is_none());
-        assert!(facts.frontmatter().is_some());
-        assert_eq!(facts.headings.len(), 1);
-        assert_eq!(facts.links.len(), 1);
-        assert_eq!(facts.blocks.len(), 1);
-        assert_eq!(facts.tags.len(), 2);
-    }
+        assert!(derived.facts.frontmatter().is_some());
+        assert_eq!(derived.facts.headings.len(), 1);
+        assert_eq!(derived.facts.links.len(), 1);
+        assert_eq!(derived.facts.blocks.len(), 1);
+        assert_eq!(derived.facts.tags.len(), 2);
 
-    /// **Every stored span is a position in the whole file**: its byte offset
-    /// counts from the file's first byte and its line and column from the
-    /// file's first line, the frontmatter block included, for a body link, a
-    /// heading, a block and a body tag alike. A frontmatter-held position the
-    /// same bytes name beside them, so no two facts of one document are in
-    /// different frames. A heading's body offset is a whole-file offset too.
-    #[test]
-    fn every_stored_span_is_a_position_in_the_whole_file() {
-        let source = "---\ntitle: t\nrelated: \"[[front]]\"\n---\n# Heading\nsee [[target]] and #body\nblock ^id\n";
+        let spanned = "---\ntitle: t\nrelated: \"[[front]]\"\n---\n# Heading\nsee [[target]] and #body\nblock ^id\n";
         let facts = map_document(
             "note.md",
-            source.as_bytes(),
-            norn_fs::ContentHash::of(source.as_bytes()).to_string(),
+            spanned.as_bytes(),
+            norn_fs::ContentHash::of(spanned.as_bytes()).to_string(),
             &ContentModel::none(),
         )
         .unwrap()
         .facts;
         let at = |needle: &str| {
-            let offset = source.find(needle).expect("the needle is in the source");
-            span(norn_text::SourceSpan::at(source, offset))
+            let offset = spanned.find(needle).expect("the needle is in the source");
+            span(norn_text::SourceSpan::at(spanned, offset))
         };
         assert_eq!(facts.links.len(), 2);
         assert_eq!(facts.links[0].span, Some(at("[[front]]")));
@@ -3284,7 +3172,7 @@ rules:
         assert_eq!(facts.headings[0].span, at("# Heading"));
         assert_eq!(
             facts.headings[0].body_offset,
-            source.find("see [[target]]").unwrap() as u64,
+            spanned.find("see [[target]]").unwrap() as u64,
             "a heading's body offset is where the section's bytes start in the file"
         );
         assert_eq!(facts.blocks.len(), 1);
@@ -3292,36 +3180,30 @@ rules:
         assert_eq!(facts.tags.len(), 1);
         assert_eq!(facts.tags[0].span, Some(at("#body")));
         assert_eq!(facts.tags[0].span.unwrap().line, 6);
-    }
 
-    /// **Every heading and every heading anchor carries the readings the
-    /// text layer's section resolver matches them by**, so a store's predicate
-    /// over the stored readings and a get's section agree. Each reading is its
-    /// own field, and each is checked against a value no other field holds. A
-    /// Markdown fragment arrives decoded, and a link with no anchor, or an
-    /// empty one, carries none.
-    #[test]
-    fn headings_and_anchors_carry_the_section_resolvers_readings() {
-        let source = b"# Design  Notes
+        let anchored = b"# Design  Notes
 
 [[t#Top#Design  NOTES]] [x](t.md#My%20Top#Sub) [[t#]] [[t#^b]] [[t#^]] [[t]]
 ";
-        let facts = map_document(
+        let anchor_facts = map_document(
             "note.md",
-            source,
-            norn_fs::ContentHash::of(source).to_string(),
+            anchored,
+            norn_fs::ContentHash::of(anchored).to_string(),
             &ContentModel::none(),
         )
         .unwrap()
         .facts;
-        let readings: Vec<String> = facts
+        let readings: Vec<String> = anchor_facts
             .headings
             .iter()
             .map(|heading| heading.reading.clone())
             .collect();
         assert_eq!(readings, ["design notes"]);
-        let anchors: Vec<Option<LinkAnchor>> =
-            facts.links.iter().map(|link| link.anchor.clone()).collect();
+        let anchors: Vec<Option<LinkAnchor>> = anchor_facts
+            .links
+            .iter()
+            .map(|link| link.anchor.clone())
+            .collect();
         let heading = |written: &str, text: &str, marked: &str| {
             Some(LinkAnchor::Heading {
                 written: written.to_string(),
@@ -3344,26 +3226,13 @@ rules:
                 None,
             ]
         );
-    }
 
-    /// The count beside an absent frontmatter projection is what tells a
-    /// document with no block apart from one whose block did not read, so what
-    /// the mapper counts is the notes the text layer scoped to the block.
-    ///
-    /// Every code that layer raises is scoped to the block today, so no
-    /// document here is one the filter and a count of every note disagree
-    /// over. What the filter holds is the seam: a note the text layer raises
-    /// about something other than the block leaves this count through it, and
-    /// the scope of a code is that layer's own answer rather than a spelling
-    /// read here.
-    #[test]
-    fn the_frontmatter_note_count_separates_no_block_from_a_block_that_did_not_read() {
         for (source, projection, notes) in [
             (b"# Heading\nbody\n".to_vec(), false, 0),
             (b"---\ntitle: note\n---\nbody\n".to_vec(), true, 0),
             (b"---\ntitle: note\nbody\n".to_vec(), false, 1),
         ] {
-            let facts = map_document(
+            let note_facts = map_document(
                 "note.md",
                 &source,
                 norn_fs::ContentHash::of(&source).to_string(),
@@ -3373,49 +3242,45 @@ rules:
             .facts;
             let read = String::from_utf8(source).unwrap();
             assert_eq!(
-                facts.frontmatter().is_some(),
+                note_facts.frontmatter().is_some(),
                 projection,
                 "the projection of `{read}` is not what the block is"
             );
             assert_eq!(
-                facts.frontmatter_diagnostic_count, notes,
+                note_facts.frontmatter_diagnostic_count, notes,
                 "`{read}` raised another count of block-scoped notes"
             );
         }
     }
 
-    /// **The facet judges the tags the document already put on its row.** A
-    /// document carrying names the declared vocabulary does not admit plans one
-    /// finding per distinct name, each targeted at the name so a reader filters
-    /// the class without reading prose, and the admitted names plan nothing.
+    /// **A reporting tag facet plans one finding per distinct undeclared tag
+    /// (frontmatter before body), plans nothing when undeclared, and does not
+    /// judge undecodable documents.**
     #[test]
-    fn a_reporting_facet_plans_one_finding_per_undeclared_name() {
+    fn tag_facet_judges_declared_documents_and_skips_undeclared_or_quarantined() {
         let source = b"---\ntags: [front, ephemeral]\n---\n# Heading\n#area/work #draft #draft\n";
         let hash = norn_fs::ContentHash::of(source).to_string();
 
-        let plan = plan_document(
+        let reported = plan_document(
             Path::new("note.md"),
             "note.md",
             source,
-            hash,
+            hash.clone(),
             None,
             &reporting(),
             CaseFold::Exact,
         );
-
         assert!(
-            matches!(plan.change, Some(Change::Upsert(_))),
+            matches!(reported.change, Some(Change::Upsert(_))),
             "a facet breach cost the document the row it derives"
         );
-        let targets: Vec<Option<&str>> = plan
+        let targets: Vec<Option<&str>> = reported
             .findings
             .iter()
             .map(|finding| finding.target.as_deref())
             .collect();
-        // Frontmatter tags come before body tags on the row, as they do in
-        // the file, and a repeated name is one finding.
         assert_eq!(targets, vec![Some("ephemeral"), Some("draft")]);
-        for finding in &plan.findings {
+        for finding in &reported.findings {
             assert_eq!(finding.cause, Cause::TagBreach(TagBreach::Undeclared));
             assert_eq!(finding.cause.severity(), Severity::Warning);
             assert_eq!(
@@ -3424,22 +3289,12 @@ rules:
             );
         }
         assert_eq!(
-            plan.findings[0].detail,
+            reported.findings[0].detail,
             "`#ephemeral`, written in the frontmatter"
         );
-        assert_eq!(plan.findings[1].detail, "`#draft`, written in the body");
-    }
+        assert_eq!(reported.findings[1].detail, "`#draft`, written in the body");
 
-    /// The control on the case above: the same bytes under a vault that has
-    /// declared no tag vocabulary plan the upsert and nothing else. A facet
-    /// finding is the schema's judgment, so a vault that judges nothing has
-    /// none.
-    #[test]
-    fn the_same_document_plans_no_facet_finding_where_nothing_is_declared() {
-        let source = b"---\ntags: [front, ephemeral]\n---\n# Heading\n#area/work #draft #draft\n";
-        let hash = norn_fs::ContentHash::of(source).to_string();
-
-        let plan = plan_document(
+        let silent = plan_document(
             Path::new("note.md"),
             "note.md",
             source,
@@ -3448,31 +3303,20 @@ rules:
             &undeclaring(),
             CaseFold::Exact,
         );
+        assert!(matches!(silent.change, Some(Change::Upsert(_))));
+        assert!(silent.findings.is_empty());
 
-        assert!(matches!(plan.change, Some(Change::Upsert(_))));
-        assert!(plan.findings.is_empty());
-    }
-
-    /// **A document with no facts is judged against nothing.** A declaration
-    /// says what a document's facts must be, and a path that does not decode
-    /// has none — so the plan is the quarantine alone, whatever the facet
-    /// declares.
-    #[test]
-    fn a_document_that_does_not_decode_is_judged_against_no_facet() {
-        let source = b"# heading\n\xff".as_slice();
-        let hash = norn_fs::ContentHash::of(source).to_string();
-
-        let plan = plan_document(
+        let invalid = b"# heading\n\xff".as_slice();
+        let quarantined = plan_document(
             Path::new("note.md"),
             "note.md",
-            source,
-            hash,
+            invalid,
+            norn_fs::ContentHash::of(invalid).to_string(),
             None,
             &reporting(),
             CaseFold::Exact,
         );
-
-        let [finding] = &plan.findings[..] else {
+        let [finding] = &quarantined.findings[..] else {
             panic!("a refused document plans its quarantine and nothing else");
         };
         assert_eq!(
@@ -3480,23 +3324,6 @@ rules:
             Cause::Undecodable(Undecodable::BodyBytes),
             "a document with no facts was judged against the vault's declaration"
         );
-    }
-
-    /// A facet or rule breach leaves the document whole, so it is reported as
-    /// a warning — a rule breach at the floor its rules may raise — rather than
-    /// as the error a derivation defect is.
-    #[test]
-    fn the_two_finding_families_carry_the_severity_their_effect_on_derived_state_has() {
-        for cause in CAUSES {
-            let expected = match cause {
-                Cause::Unreadable
-                | Cause::UnreadableDirectory
-                | Cause::Undecodable(_)
-                | Cause::UnreadBlock(_) => Severity::Error,
-                Cause::TagBreach(_) | Cause::RuleBreach(_) => Severity::Warning,
-            };
-            assert_eq!(cause.severity(), expected, "`{}`", cause.kind());
-        }
     }
 
     /// A store holding `documents`, each derived through the host's own
@@ -3671,15 +3498,11 @@ rules:
         }
     }
 
-    /// **Find's field equality reads a value as a rule's selector reads it**:
-    /// a value not of its key's declared shape reads as no value — a list
-    /// under a key declared single, one value under a key declared a list, a
-    /// map anywhere — and a tag key, the `tags` carrier declared or not or a
-    /// key declared `tags`, compares under the tag fold with its `#` marker
-    /// optional, while any other key compares exactly as written.
+    /// **Find equality matches rule selectors across declared shapes, text/tag
+    /// keys, alias-stripped `link` keys, and typed `tags` carriers.**
     #[test]
-    fn find_equality_reads_a_value_as_the_rule_selectors_do() {
-        let documents: Vec<(&str, String)> = vec![
+    fn find_equality_agrees_with_rule_selectors_across_shapes_tags_links_and_typed_carriers() {
+        let shape_docs: Vec<(&str, String)> = vec![
             (
                 "single.md",
                 "---\nkind: a\nitems: [x]\nlabels: [Work]\ntags: [Work, '#Play']\ncode: A\n---\n"
@@ -3706,7 +3529,7 @@ fields:
   labels: { type: tags }
   code: { type: text }
 ",
-            &documents,
+            &shape_docs,
             &[
                 ("kind", "a"),
                 ("items", "x"),
@@ -3720,16 +3543,8 @@ fields:
                 ("code", "A"),
             ],
         );
-    }
 
-    /// **A key declared `link` compares by the link with its alias dropped**,
-    /// as a rule's selector does: two aliases of one link are one value, an
-    /// anchor, a case and a target spelled another way are another, a text
-    /// that is no link equals nothing, and a value of the wrong declared
-    /// shape is no value.
-    #[test]
-    fn find_equality_on_a_link_key_reads_as_the_selectors_do() {
-        let documents: Vec<(&str, String)> = vec![
+        let link_docs: Vec<(&str, String)> = vec![
             (
                 "bare.md",
                 "---\nproject: '[[alpha]]'\nrelated: ['[[alpha]]', plain]\n---\n".to_string(),
@@ -3764,7 +3579,7 @@ fields:
   project: { type: link, shape: single }
   related: { type: link, shape: list }
 ",
-            &documents,
+            &link_docs,
             &[
                 ("project", "[[alpha]]"),
                 ("project", "[[alpha|Other]]"),
@@ -3776,17 +3591,8 @@ fields:
                 ("related", "[[projects/alpha]]"),
             ],
         );
-    }
 
-    /// **The `tags` carrier declared with a typed order compares under the
-    /// tag fold, and only where its value reads as that type**, as its
-    /// equality key does: under `type: number`, `5` and `5.0` are one tag and
-    /// `05` another, since the fold compares the tag a value names rather
-    /// than its number, and `#5` — marked, so no number — and `abc` equal
-    /// nothing.
-    #[test]
-    fn find_equality_on_a_typed_tag_carrier_reads_as_the_selectors_do() {
-        let documents: Vec<(&str, String)> = vec![
+        let typed_tag_docs: Vec<(&str, String)> = vec![
             ("marked.md", "---\ntags: ['#5']\n---\n".to_string()),
             ("five.md", "---\ntags: [5]\n---\n".to_string()),
             ("padded.md", "---\ntags: ['05']\n---\n".to_string()),
@@ -3799,7 +3605,7 @@ fields:
         assert_find_equality_reads_as_the_selectors_do(
             "norn-host-typed-tag-carrier",
             "version: 1\nfields:\n  tags: { type: number }\n",
-            &documents,
+            &typed_tag_docs,
             &[("tags", "5"), ("tags", "05"), ("tags", "1")],
         );
     }
@@ -3841,25 +3647,15 @@ fields:
         ("g.md", "2026-03-06", "9.0", "z", "true"),
     ];
 
-    /// **One comparison rule governs the store's typed order and the
-    /// in-process comparison.** Documents are derived through the host's own
-    /// declaration and plan, written through a changeset, and found through
-    /// the builder: a typed sort, both ways, and a typed bound, equality,
-    /// inequality and membership part answer exactly what
-    /// [`TypedValue::compare`] answers over the same raw text — across a
-    /// mixed-offset pair, which the rule signals and orders by reading the
-    /// unstated side at offset zero, across a number whose text order is not
-    /// its numeric one, across `9` and `9.0`, two texts one number, and across
-    /// booleans whose raw text is not their boolean order. On a
-    /// key declared as text equality is over the raw text, so `1` written as a
-    /// number and `"1"` written as a string are one value to an equality part,
-    /// as they are to the rule.
+    /// **One comparison rule governs the store's typed order, predicates, and
+    /// mixed-offset advisories**, matching [`TypedValue::compare`] across
+    /// dates, numbers, booleans, and text.
     #[test]
-    fn the_stores_typed_order_and_the_in_process_comparison_are_one_rule() {
+    fn typed_order_and_mixed_offset_advisories_agree_with_in_process_comparison() {
         use std::cmp::Ordering;
 
         use norn_config::schema::{ComparisonSignal, FieldType, TypedValue};
-        use norn_wire::{Direction, Predicate, Sort, SortKey};
+        use norn_wire::{AnswerAdvisory, ComparedBy, Direction, Predicate, Sort, SortKey};
 
         let documents: Vec<(&str, String)> = COMPARED
             .iter()
@@ -3884,8 +3680,10 @@ fields:
             kind.read(&unquoted(raw))
                 .unwrap_or_else(|_| panic!("`{raw}` reads as {kind}"))
         };
+        let signals = |left: &TypedValue, right: &TypedValue| {
+            left.compare(right).signal == Some(ComparisonSignal::MixedOffset)
+        };
 
-        // Each typed key, with the raw text a compared row writes under it.
         let typed_keys: [(&str, FieldType, Written); 3] = [
             ("when", FieldType::Date, |row| row.1),
             ("weight", FieldType::Number, |row| row.2),
@@ -3899,7 +3697,6 @@ fields:
                     .expect("a compared document");
                 typed(kind, written(row))
             };
-            // The rule's order: the typed comparison, the path breaking a tie.
             let mut expected: Vec<String> = COMPARED.iter().map(|row| row.0.to_string()).collect();
             expected.sort_by(|left, right| {
                 value(left)
@@ -3907,12 +3704,36 @@ fields:
                     .ordering
                     .then_with(|| left.cmp(right))
             });
-            let ascending =
-                find(request().with_sort(Sort::new(SortKey::field(key), Direction::Ascending)));
+            let held: Vec<TypedValue> = COMPARED
+                .iter()
+                .map(|row| typed(kind, written(row)))
+                .collect();
+            let order_signals = held
+                .iter()
+                .any(|left| held.iter().any(|right| signals(left, right)));
+            assert_eq!(order_signals, kind == FieldType::Date, "`{key}`");
+
+            let ascending_found = vault
+                .found(request().with_sort(Sort::new(SortKey::field(key), Direction::Ascending)));
+            let ascending: Vec<String> = ascending_found
+                .rows
+                .iter()
+                .map(|row| row.path.as_str().to_string())
+                .collect();
             assert_eq!(
                 ascending, expected,
                 "`{key}` ascending is not the rule's order"
             );
+            assert_eq!(
+                ascending_found.advisories,
+                if order_signals {
+                    vec![AnswerAdvisory::mixed_offset(key, ComparedBy::Sort)]
+                } else {
+                    Vec::new()
+                },
+                "`{key}` sorted"
+            );
+
             let descending =
                 find(request().with_sort(Sort::new(SortKey::field(key), Direction::Descending)));
             expected.reverse();
@@ -3921,10 +3742,6 @@ fields:
                 "`{key}` descending is not the rule's order"
             );
 
-            // A bound, an equality and an inequality compare under the same
-            // rule, at every value as the one named: `after` is what the rule
-            // calls greater, `before` less, `eq` equal and `not_eq` anything
-            // else.
             let answered_by = |wanted: &dyn Fn(&TypedValue) -> bool| {
                 let mut matching: Vec<String> = COMPARED
                     .iter()
@@ -3938,35 +3755,48 @@ fields:
                 let raw = unquoted(written(row));
                 let bound = typed(kind, &raw);
                 let ordering = |found: &TypedValue| found.compare(&bound).ordering;
+                let part_signals = held.iter().any(|v| signals(v, &bound));
+                let expected_advisories = if part_signals {
+                    vec![AnswerAdvisory::mixed_offset(key, ComparedBy::Predicate)]
+                } else {
+                    Vec::new()
+                };
                 for (predicate, matching) in [
                     (
                         Predicate::after(key, raw.clone()),
-                        answered_by(&|found| ordering(found) == Ordering::Greater),
+                        Some(answered_by(&|found| ordering(found) == Ordering::Greater)),
                     ),
                     (
                         Predicate::before(key, raw.clone()),
-                        answered_by(&|found| ordering(found) == Ordering::Less),
+                        Some(answered_by(&|found| ordering(found) == Ordering::Less)),
                     ),
                     (
                         Predicate::equal_to(key, raw.clone()),
-                        answered_by(&|found| ordering(found) == Ordering::Equal),
+                        Some(answered_by(&|found| ordering(found) == Ordering::Equal)),
                     ),
                     (
                         Predicate::not_equal_to(key, raw.clone()),
-                        answered_by(&|found| ordering(found) != Ordering::Equal),
+                        Some(answered_by(&|found| ordering(found) != Ordering::Equal)),
                     ),
+                    (Predicate::in_any(key, [raw]), None),
                 ] {
-                    assert_eq!(
-                        find(request().with_predicates([predicate.clone()])),
-                        matching,
-                        "{predicate:?} does not answer what the rule does"
-                    );
+                    let found = vault.found(request().with_predicates([predicate.clone()]));
+                    if let Some(expected_paths) = matching {
+                        let got: Vec<String> = found
+                            .rows
+                            .iter()
+                            .map(|r| r.path.as_str().to_string())
+                            .collect();
+                        assert_eq!(
+                            got, expected_paths,
+                            "{predicate:?} does not answer what the rule does"
+                        );
+                    }
+                    assert_eq!(found.advisories, expected_advisories, "{predicate:?}");
                 }
             }
         }
 
-        // The mixed-offset pair: the rule signals it, orders the stated 09:00Z
-        // before the unstated 10:00, and the store's order agrees.
         let comparison = typed(FieldType::Date, "2026-03-04T09:00:00Z")
             .compare(&typed(FieldType::Date, "2026-03-04T10:00:00"));
         assert_eq!(comparison.signal, Some(ComparisonSignal::MixedOffset));
@@ -3975,7 +3805,6 @@ fields:
             find(request().with_sort(Sort::new(SortKey::field("when"), Direction::Ascending)));
         let at = |path: &str| by_when.iter().position(|found| found == path);
         assert!(at("a.md") < at("b.md"), "{by_when:?}");
-        // `10` before `9` as text; after it as a number.
         let by_weight =
             find(request().with_sort(Sort::new(SortKey::field("weight"), Direction::Ascending)));
         assert!(
@@ -3984,9 +3813,6 @@ fields:
             "{by_weight:?}"
         );
 
-        // Numeric-versus-text equality: one written as a number and one as a
-        // string are the one raw text, to the builder's equality and to the
-        // rule alike.
         assert_eq!(
             find(request().with_predicates([Predicate::equal_to("code", "1")])),
             ["a.md", "b.md"]
@@ -3997,9 +3823,6 @@ fields:
                 .ordering,
             Ordering::Equal
         );
-        // On a number, equality is the number's: `9`, `"9"` and `9.0` are
-        // one value to the rule, and to an equality or membership part named
-        // with any of the three spellings.
         for nine in ["9", "9.0", "\"9\""] {
             assert_eq!(
                 typed(FieldType::Number, "9")
@@ -4024,110 +3847,11 @@ fields:
         );
     }
 
-    /// **A find is advised of a mixed-offset comparison exactly where the
-    /// in-process comparison signals one.** Over the same raw text the rule
-    /// reads, a sort on each typed key is advised where some pair of the key's
-    /// values signals, and a bound, an equality, an inequality and a
-    /// membership part are advised where the value they name signals against
-    /// some value the key holds — whether or not the documents that value
-    /// decided reach the page. A number and a boolean never signal and are
-    /// never advised; the dates mix a stated offset with an unstated one, so
-    /// a date named with either spelling is advised, and so is the order.
+    /// **Matching is symmetric across bare, flow-sequence, and block-sequence
+    /// values, while bracketed request values are treated as literal text and
+    /// validated under the field's declared type.**
     #[test]
-    fn a_find_is_advised_exactly_where_the_in_process_comparison_signals() {
-        use norn_config::schema::{ComparisonSignal, FieldType, TypedValue};
-        use norn_wire::{AnswerAdvisory, ComparedBy, Direction, Predicate, Sort, SortKey};
-
-        let documents: Vec<(&str, String)> = COMPARED
-            .iter()
-            .map(|(path, when, weight, code, flag)| {
-                (
-                    *path,
-                    format!(
-                        "---\nwhen: {when}\nweight: {weight}\ncode: {code}\nflag: {flag}\n---\nbody\n"
-                    ),
-                )
-            })
-            .collect();
-        let vault = DerivedVault::new(
-            "norn-host-comparison-signal",
-            b"version: 1\nfields:\n  when:\n    type: date\n  weight:\n    type: number\n  code:\n    type: text\n  flag:\n    type: boolean\n",
-            &documents,
-        );
-        let unquoted = |raw: &str| raw.trim_matches('"').to_string();
-        let typed = |kind: FieldType, raw: &str| {
-            kind.read(&unquoted(raw))
-                .unwrap_or_else(|_| panic!("`{raw}` reads as {kind}"))
-        };
-        let signals = |left: &TypedValue, right: &TypedValue| {
-            left.compare(right).signal == Some(ComparisonSignal::MixedOffset)
-        };
-
-        let typed_keys: [(&str, FieldType, Written); 3] = [
-            ("when", FieldType::Date, |row| row.1),
-            ("weight", FieldType::Number, |row| row.2),
-            ("flag", FieldType::Boolean, |row| row.4),
-        ];
-        for (key, kind, written) in typed_keys {
-            let held: Vec<TypedValue> = COMPARED
-                .iter()
-                .map(|row| typed(kind, written(row)))
-                .collect();
-            let order_signals = held
-                .iter()
-                .any(|left| held.iter().any(|right| signals(left, right)));
-            let sorted = vault.found(
-                DerivedVault::request()
-                    .with_sort(Sort::new(SortKey::field(key), Direction::Ascending)),
-            );
-            assert_eq!(
-                sorted.advisories,
-                if order_signals {
-                    vec![AnswerAdvisory::mixed_offset(key, ComparedBy::Sort)]
-                } else {
-                    Vec::new()
-                },
-                "`{key}` sorted"
-            );
-            for row in &COMPARED {
-                let raw = unquoted(written(row));
-                let named = typed(kind, &raw);
-                let part_signals = held.iter().any(|value| signals(value, &named));
-                for part in [
-                    Predicate::after(key, raw.clone()),
-                    Predicate::before(key, raw.clone()),
-                    Predicate::equal_to(key, raw.clone()),
-                    Predicate::not_equal_to(key, raw.clone()),
-                    Predicate::in_any(key, [raw.clone()]),
-                ] {
-                    assert_eq!(
-                        vault
-                            .found(DerivedVault::request().with_predicates([part.clone()]))
-                            .advisories,
-                        if part_signals {
-                            vec![AnswerAdvisory::mixed_offset(key, ComparedBy::Predicate)]
-                        } else {
-                            Vec::new()
-                        },
-                        "{part:?}"
-                    );
-                }
-            }
-            // The dates are the key the rule signals over, both ways.
-            assert_eq!(order_signals, kind == FieldType::Date, "`{key}`");
-        }
-    }
-
-    /// **Matching is symmetric in the shape of the stored value.** A value
-    /// written bare, inside a flow sequence and inside a block sequence are
-    /// one value to an equality, an inequality, a range bound and a
-    /// membership part, under a declared number and under text alike: every
-    /// scalar a key holds is a value of the key wherever it stands among its
-    /// siblings, so `[9]` holds nine as `9` does, `[3, 9.0]` and a block list
-    /// holding nine hold it too, and a bound met by a value stored second in
-    /// a sequence meets the part exactly as one met by its first.
-    #[test]
-    fn a_value_written_bare_and_inside_a_sequence_meet_one_part_alike() {
+    fn find_predicates_match_bare_and_sequence_values_and_treat_brackets_as_literal() {
         use norn_wire::Predicate;
 
         let documents: Vec<(&str, String)> = vec![
@@ -4177,11 +3901,6 @@ fields:
                 "`{key}` not equal to {value}"
             );
         }
-
-        // `weight` holds nine second in `among.md` (`[3, 9.0]`) and `code`
-        // holds `a` second in `among.md` and `block.md` (`[b, a]` and its
-        // block-list twin, `b` then `a`): a range bound met only by that
-        // second value still meets the document.
         assert_eq!(
             find(Predicate::after("weight", "5")),
             holds_the_value,
@@ -4192,52 +3911,37 @@ fields:
             holds_the_value,
             "`code` before ab"
         );
-    }
 
-    /// **A predicate's value is literal text, read as the field's declared
-    /// type.** Brackets spelled inside a value's own text are that value's
-    /// literal text and nothing else: an equality or a one-value membership
-    /// asking for `[draft]` meets a document whose stored value is the quoted
-    /// YAML text `[draft]`, and meets no document holding the bare word
-    /// `draft`. On a field declared a number, a bracketed spelling such as
-    /// `[9]` names no number and is refused as unreadable rather than read as
-    /// a list.
-    #[test]
-    fn bracket_text_in_a_request_value_is_literal_and_read_as_its_declared_type() {
-        use norn_wire::Predicate;
-
-        let documents: Vec<(&str, &str)> = vec![
+        let literal_docs: Vec<(&str, String)> = [
             ("quoted.md", "code: \"[draft]\"\n"),
             ("draft.md", "code: draft\n"),
-        ];
-        let documents: Vec<(&str, String)> = documents
-            .into_iter()
-            .map(|(path, frontmatter)| (path, format!("---\n{frontmatter}---\nbody\n")))
-            .collect();
-        let vault = DerivedVault::new(
+        ]
+        .into_iter()
+        .map(|(path, frontmatter)| (path, format!("---\n{frontmatter}---\nbody\n")))
+        .collect();
+        let literal_vault = DerivedVault::new(
             "norn-host-bracketed-request-value",
             b"version: 1\nfields:\n  weight:\n    type: number\n  code:\n    type: text\n",
-            &documents,
+            &literal_docs,
         );
-        let find = |part: Predicate| vault.find(DerivedVault::request().with_predicates([part]));
-
+        let find_literal =
+            |part: Predicate| literal_vault.find(DerivedVault::request().with_predicates([part]));
         assert_eq!(
-            find(Predicate::equal_to("code", "[draft]")),
+            find_literal(Predicate::equal_to("code", "[draft]")),
             ["quoted.md"],
             "`code` equal to the literal text [draft]"
         );
         assert_eq!(
-            find(Predicate::in_any("code", ["[draft]".to_string()])),
+            find_literal(Predicate::in_any("code", ["[draft]".to_string()])),
             ["quoted.md"],
             "`code` in the literal text [draft]"
         );
-
         for part in [
             Predicate::equal_to("weight", "[9]"),
             Predicate::in_any("weight", ["[9]".to_string()]),
         ] {
             assert_eq!(
-                vault.find_refusal(DerivedVault::request().with_predicates([part.clone()])),
+                literal_vault.find_refusal(DerivedVault::request().with_predicates([part.clone()])),
                 norn_store::PageRefusal::UnreadableBound {
                     key: "weight".to_string(),
                     value: "[9]".to_string(),

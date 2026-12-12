@@ -47,24 +47,18 @@ mod tests {
         did_you_mean(asked, universe.iter().copied())
     }
 
-    /// A candidate stands within two edits; three is too far.
+    /// Candidates stay within two edits; ASCII case is free while non-ASCII case counts as an edit.
     #[test]
-    fn a_candidate_is_at_most_two_edits_away() {
+    fn edit_distance_and_ascii_case_folding() {
         let universe = ["status", "stat", "sta", "st", "statuses"];
         assert_eq!(suggest("status", &["statu", "stats", "statues"]).len(), 3);
         assert_eq!(suggest("statuz", &universe), ["status", "stat"]);
         assert!(suggest("due", &universe).is_empty());
-        // Insertions, removals and replacements each cost one.
         assert_eq!(suggest("tag", &["tags"]), ["tags"]);
         assert_eq!(suggest("tags", &["tag"]), ["tag"]);
         assert_eq!(suggest("tag", &["tug"]), ["tug"]);
         assert!(suggest("tag", &["tagsss"]).is_empty());
-    }
 
-    /// ASCII case is folded before the edits are counted, and the key is
-    /// offered as the universe spells it. Case outside ASCII is an edit.
-    #[test]
-    fn ascii_case_is_not_an_edit() {
         assert_eq!(suggest("Status", &["status"]), ["status"]);
         assert_eq!(suggest("due", &["DUE", "Due-date"]), ["DUE"]);
         assert_eq!(suggest("ÉTAT", &["état"]), ["état"], "one edit, at É");
@@ -74,9 +68,9 @@ mod tests {
         );
     }
 
-    /// Nearest first, then by the key's bytes, and three at most.
+    /// Nearest first, then by key bytes, capped at three, and deduplicated.
     #[test]
-    fn nearest_first_then_by_key_and_three_at_most() {
+    fn ordering_bound_and_deduplication() {
         assert_eq!(
             suggest("date", &["dates", "data", "gate", "date2", "Date", "dx"]),
             ["Date", "data", "date2"]
@@ -86,11 +80,6 @@ mod tests {
             ["a", "abc", "b"],
             "ties at one edit order by key"
         );
-    }
-
-    /// A universe that names one key twice offers it once.
-    #[test]
-    fn a_repeated_key_is_offered_once() {
         assert_eq!(suggest("stat", &["status", "status"]), ["status"]);
     }
 }

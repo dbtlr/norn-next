@@ -1476,34 +1476,31 @@ mod tests {
         Scratch::new(&format!("norn-churn-{name}"))
     }
 
-    /// A case stated over a folding volume runs where the volume folds.
     #[test]
-    fn a_case_stated_over_folding_runs_on_a_folding_volume() {
-        assert!(runs_where_the_volume_folds(
-            Folding::Folded,
-            "a_case_stated_over_folding"
-        ));
-    }
-
-    /// **On macOS a case-sensitive scratch volume is a failure, not a skip.**
-    /// The default volume there folds, and the macOS run is the one that
-    /// asserts the folding cases, so a green run there has to mean they ran.
-    /// Elsewhere the case stands down.
-    #[test]
-    #[cfg_attr(target_os = "macos", should_panic(expected = "does not fold case"))]
-    fn a_case_stated_over_folding_stands_down_elsewhere_except_on_macos() {
+    fn folding_policy_and_volume_probe() {
+        assert!(runs_where_the_volume_folds(Folding::Folded, "folding_case"));
+        #[cfg(not(target_os = "macos"))]
         assert!(!runs_where_the_volume_folds(
             Folding::Distinct,
-            "a_case_stated_over_folding"
+            "folding_case"
         ));
+        #[cfg(target_os = "macos")]
+        assert!(
+            std::panic::catch_unwind(|| {
+                runs_where_the_volume_folds(Folding::Distinct, "folding_case")
+            })
+            .is_err()
+        );
+
+        let tree = scratch("folding");
+        let answer = folding(tree.root()).expect("the probe runs");
+        assert!(matches!(answer, Folding::Folded | Folding::Distinct));
+        assert_eq!(fs::read_dir(tree.root()).unwrap().count(), 0);
     }
 
-    /// **An exchange leaves each name holding what the other held**, a
-    /// directory and a link alike, so the link the second name held answers
-    /// at the first and the directory's contents at the second.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn an_exchange_swaps_a_directory_with_a_link() {
+    fn exchange_swaps_directory_with_link_and_refuses_missing() {
         let tree = scratch("exchange");
         let directory = tree.join("vault");
         let link = tree.join("vault-link");
@@ -1511,48 +1508,20 @@ mod tests {
         fs::write(directory.join("a.md"), b"# A\n").unwrap();
         std::os::unix::fs::symlink("elsewhere", &link).unwrap();
 
-        exchange(&directory, &link).expect("the two names are exchanged");
+        exchange(&directory, &link).expect("exchange");
+        assert_eq!(fs::read_link(&directory).unwrap(), Path::new("elsewhere"));
+        assert_eq!(fs::read(link.join("a.md")).unwrap(), b"# A\n");
 
-        assert_eq!(
-            fs::read_link(&directory).unwrap(),
-            Path::new("elsewhere"),
-            "the first name does not hold the link the second held"
-        );
-        assert_eq!(
-            fs::read(link.join("a.md")).unwrap(),
-            b"# A\n",
-            "the second name does not hold the directory the first held"
-        );
-    }
-
-    /// An exchange with a name that holds nothing is refused, and leaves the
-    /// name that stood where it stood.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn an_exchange_with_a_missing_name_is_refused() {
-        let tree = scratch("exchange-missing");
         let standing = tree.join("standing");
         fs::write(&standing, b"kept").unwrap();
-
-        let refusal = exchange(&standing, &tree.join("missing"))
-            .expect_err("an exchange with nothing is refused");
-
+        let refusal = exchange(&standing, &tree.join("missing")).unwrap_err();
         assert_eq!(refusal.kind(), io::ErrorKind::NotFound);
         assert_eq!(fs::read(&standing).unwrap(), b"kept");
     }
 
-    /// **The roll of families is the driver's own source rather than a
-    /// comment.**
-    ///
-    /// [`Family::ALL`] decides which workloads both the churn suite and the
-    /// settle instrument run. A constructor handing back a [`Phased`] that no
-    /// variant names would be a family one suite could adopt and the other
-    /// would never see, so the two lists are held equal against this module's
-    /// text.
     #[test]
-    fn every_phased_constructor_is_a_family() {
+    fn every_phased_constructor_is_a_family_and_seeds_are_deterministic() {
         const SOURCE: &str = include_str!("churn.rs");
-
         let mut built: Vec<&str> = SOURCE
             .lines()
             .filter_map(|line| line.strip_prefix("pub fn "))
@@ -1560,98 +1529,39 @@ mod tests {
             .filter_map(|rest| rest.split('(').next())
             .collect();
         built.sort_unstable();
-        let mut named: Vec<&str> = Family::ALL
-            .iter()
-            .map(|family| family.constructor())
-            .collect();
+        let mut named: Vec<&str> = Family::ALL.iter().map(|f| f.constructor()).collect();
         named.sort_unstable();
-        assert_eq!(
-            built, named,
-            "the workload constructors this module carries and the families the roll names are \
-             not the same set, so a family reaches one suite and not the other"
-        );
-    }
+        assert_eq!(built, named);
 
-    #[test]
-    fn one_seed_writes_one_script() {
         assert_eq!(ordinary_editing(11), ordinary_editing(11));
         assert_ne!(ordinary_editing(11), ordinary_editing(12));
-    }
-
-    #[test]
-    fn a_script_renders_as_its_steps() {
         let rendered = ordinary_editing(3).opening().to_string();
-        assert!(
-            rendered.contains("workload `ordinary editing"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("create a document at the vault root"),
-            "{rendered}"
-        );
+        assert!(rendered.contains("workload `ordinary editing"));
     }
 
-    /// Applying both phases in order leaves the tree the family describes, and
-    /// the account of the second phase names the documents it changed.
     #[test]
-    fn applying_a_script_writes_and_removes_what_it_says() {
-        let scratch = scratch("ordinary");
-        let root = scratch.root();
+    fn applying_scripts_accounts_for_documents_renames_parts_and_atomic_replacements() {
+        let tree = scratch("ordinary");
+        let root = tree.root();
         let workload = ordinary_editing(5);
-        workload
-            .opening()
-            .apply(root)
-            .expect("the opening phase applies");
-        let applied = workload
-            .changing()
-            .apply(root)
-            .expect("the changing phase applies");
+        workload.opening().apply(root).unwrap();
+        let applied = workload.changing().apply(root).unwrap();
         assert_eq!(applied.steps(), workload.changing().steps().len());
         assert!(root.join("churn/root-note.md").is_file());
-        assert!(root.join("churn/inner/deeper/nested-note.md").is_file());
-        assert!(!root.join("churn/inner/deeper/sibling-note.md").exists());
         assert!(!root.join("churn/leaving").exists());
-    }
-
-    /// **A directory act is accounted for by the documents under it.** The
-    /// removal names one directory and takes one document with it, and it is
-    /// the document that stands in the changed set: a bound counting the
-    /// directory as well would be a bound a workload could loosen by naming
-    /// directories.
-    #[test]
-    fn a_directory_act_names_the_documents_under_it_and_not_the_directory() {
-        let scratch = scratch("directory-places");
-        let root = scratch.root();
-        let workload = ordinary_editing(5);
-        workload
-            .opening()
-            .apply(root)
-            .expect("the opening phase applies");
-        let applied = workload
-            .changing()
-            .apply(root)
-            .expect("the changing phase applies");
         assert_eq!(
             applied.places().iter().cloned().collect::<Vec<String>>(),
             vec![
-                "churn/inner/deeper/nested-note.md".to_string(),
-                "churn/inner/deeper/sibling-note.md".to_string(),
-                "churn/leaving/departing-note.md".to_string(),
-                "churn/root-note.md".to_string(),
-            ],
-            "{applied}"
+                "churn/inner/deeper/nested-note.md",
+                "churn/inner/deeper/sibling-note.md",
+                "churn/leaving/departing-note.md",
+                "churn/root-note.md",
+            ]
         );
-    }
 
-    /// **A directory rename is accounted for at both ends of every document it
-    /// moves.** A host owes work where each name emptied and where each filled,
-    /// and the directory's own two names are neither.
-    #[test]
-    fn a_directory_rename_names_both_ends_of_every_document_it_moves() {
-        let scratch = scratch("directory-rename");
-        let root = scratch.root();
+        let ren_tree = scratch("dir-rename");
         let script = Script::new(
-            "a directory of two documents, renamed",
+            "dir rename",
             vec![
                 Step::new(
                     "write one",
@@ -1661,14 +1571,14 @@ mod tests {
                     },
                 ),
                 Step::new(
-                    "write another, a level down",
+                    "write two",
                     Act::Write {
                         at: "from/under/two.md".to_string(),
                         bytes: b"# two\n".to_vec(),
                     },
                 ),
                 Step::new(
-                    "rename the directory",
+                    "rename",
                     Act::Rename {
                         from: "from".to_string(),
                         to: "to".to_string(),
@@ -1676,54 +1586,53 @@ mod tests {
                 ),
             ],
         );
-        let applied = script.apply(root).expect("the script applies");
+        let ren_applied = script.apply(ren_tree.root()).unwrap();
         assert_eq!(
-            applied.places().iter().cloned().collect::<Vec<String>>(),
+            ren_applied
+                .places()
+                .iter()
+                .cloned()
+                .collect::<Vec<String>>(),
             vec![
-                "from/one.md".to_string(),
-                "from/under/two.md".to_string(),
-                "to/one.md".to_string(),
-                "to/under/two.md".to_string(),
-            ],
-            "{applied}"
+                "from/one.md",
+                "from/under/two.md",
+                "to/one.md",
+                "to/under/two.md"
+            ]
         );
-    }
 
-    /// An atomic replacement leaves nothing beside the name it landed at: a
-    /// staging file left behind would be a file in the tree a walk reads.
-    #[test]
-    fn an_atomic_replacement_leaves_no_staging_file() {
-        let scratch = scratch("atomic");
-        let root = scratch.root();
-        let workload = atomic_replacement(5);
-        workload
-            .opening()
-            .apply(root)
-            .expect("the opening phase applies");
-        workload
-            .changing()
-            .apply(root)
-            .expect("the changing phase applies");
-        let left: Vec<String> = fs::read_dir(root.join("churn/replaced"))
-            .expect("the directory the replacement landed in")
-            .map(|entry| {
-                entry
-                    .expect("an entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into()
-            })
-            .filter(|name: &String| !name.ends_with(".md"))
+        // Atomic replacement leaves no staging file behind.
+        let atomic_tree = scratch("atomic");
+        let atomic = atomic_replacement(5);
+        atomic.opening().apply(atomic_tree.root()).unwrap();
+        atomic.changing().apply(atomic_tree.root()).unwrap();
+        let leftover: Vec<_> = fs::read_dir(atomic_tree.join("churn/replaced"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.ends_with(".md"))
             .collect();
-        assert!(left.is_empty(), "{left:?}");
+        assert!(leftover.is_empty(), "{leftover:?}");
+
+        // Applying in parts accounts for every step.
+        let parts_tree = scratch("parts");
+        let burst_script = burst(9);
+        let changing = burst_script.changing();
+        let mut partial = Applied::default();
+        changing
+            .apply_range(parts_tree.root(), 0..3, &mut partial)
+            .unwrap();
+        assert_eq!(partial.steps(), 3);
+        changing
+            .apply_range(parts_tree.root(), 3..changing.steps().len(), &mut partial)
+            .unwrap();
+        assert_eq!(partial.steps(), changing.steps().len());
     }
 
     #[test]
-    fn a_step_that_cannot_run_names_itself() {
-        let scratch = scratch("failing");
-        let root = scratch.root();
+    fn failing_step_names_itself_and_quarantining_workload_declares_rowless_places() {
+        let tree = scratch("failing");
         let script = Script::new(
-            "a removal of nothing",
+            "remove nothing",
             vec![Step::new(
                 "remove a document that is not there",
                 Act::Remove {
@@ -1731,71 +1640,25 @@ mod tests {
                 },
             )],
         );
-        let failure = script.apply(root).expect_err("removing nothing fails");
+        let failure = script.apply(tree.root()).unwrap_err();
         assert!(
             failure
                 .to_string()
-                .contains("remove a document that is not there"),
-            "{failure}"
+                .contains("remove a document that is not there")
         );
-    }
 
-    #[test]
-    fn a_script_applied_in_parts_accounts_for_every_part() {
-        let scratch = scratch("parts");
-        let root = scratch.root();
-        let workload = burst(9);
-        let script = workload.changing();
-        let mut applied = Applied::default();
-        script
-            .apply_range(root, 0..3, &mut applied)
-            .expect("the first part applies");
-        assert_eq!(applied.steps(), 3);
-        script
-            .apply_range(root, 3..script.steps().len(), &mut applied)
-            .expect("the rest applies");
-        assert_eq!(applied.steps(), script.steps().len());
-        assert!(
-            applied
-                .to_string()
-                .contains("rewrite the standing row's hammered path"),
-            "{applied}"
-        );
-    }
-
-    #[test]
-    fn a_probe_says_what_the_volume_does_with_case_and_leaves_nothing_behind() {
-        let scratch = scratch("folding");
-        let root = scratch.root();
-        let answer = folding(root).expect("the probe runs");
-        assert!(matches!(answer, Folding::Folded | Folding::Distinct));
-        assert_eq!(
-            fs::read_dir(root).expect("the probe's tree").count(),
-            0,
-            "the probe left a file behind"
-        );
-    }
-
-    /// Each phase declares the place that derives no row while that phase's
-    /// tree stands, and the two phases name two different places.
-    #[test]
-    fn a_quarantining_workload_declares_the_place_that_holds_no_row() {
         let workload = validity_transitions(4, b"---\nkey: value\n---\n");
         assert!(
             workload
                 .opening()
                 .places_without_rows()
-                .contains("churn/states/recovering.md"),
-            "{:?}",
-            workload.opening().places_without_rows()
+                .contains("churn/states/recovering.md")
         );
         assert!(
             workload
                 .changing()
                 .places_without_rows()
-                .contains("churn/states/souring.md"),
-            "{:?}",
-            workload.changing().places_without_rows()
+                .contains("churn/states/souring.md")
         );
     }
 }

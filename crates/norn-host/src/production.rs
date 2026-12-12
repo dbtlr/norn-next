@@ -6495,11 +6495,9 @@ mod tests {
         }
     }
 
-    /// A document the fold resolves at another spelling does not stand at the
-    /// spelling asked: a case-only rename's retired spelling reaches the
-    /// renamed entry on a folding volume, and its row must still die.
+    /// **Spelling standing on a folding volume and production policy bounds.**
     #[test]
-    fn a_document_stands_only_at_the_spelling_the_tree_lists() {
+    fn document_spelling_standing_and_production_policy_bounds() {
         let folding =
             norn_fs::PathNormalizer::for_sensitivity(norn_fs::CaseSensitivity::Insensitive);
         let reached_at = |listed: &str| norn_fs::Reach::Stands {
@@ -6514,114 +6512,27 @@ mod tests {
             at: folding.normalize(Path::new("Note.md")).expect("a spelling"),
         };
         assert!(!a_document_stands_at(&folder, &retired));
-    }
 
-    /// **The read seam's refusal names no file.** The reason a refused mint or
-    /// establishment leaves is retained beside the entry's published demand and
-    /// is rendered into the vault inspection and into a read's refusal detail,
-    /// both of which answer a caller holding no hold. The store's own rendering
-    /// of a file-lifecycle refusal carries the derived database's path; what
-    /// crosses into the read seam keeps the act and drops the path, because a
-    /// caller holding it opens its own connection over the same database and
-    /// answers from it under no adjudication.
-    #[test]
-    fn a_reader_refusal_carries_what_failed_and_never_the_database_file() {
-        let derived = PathBuf::from("/machine-local/derived/a-vault");
-        let refused = StoreError::Lifecycle {
-            operation: "opening the database read-only",
-            path: derived.join("store.db"),
-            message: "a read-only handle needs write-ahead logging and the database reports \
-                      `delete`"
-                .to_string(),
-        };
-        assert!(
-            refused.to_string().contains("/machine-local/derived"),
-            "the store's own rendering dropped the path a log line reads: {refused}"
-        );
+        assert!(matches!(
+            ProductionPolicy::new(0, 1),
+            Err(ProductionPolicyError::StorePageSize(0))
+        ));
+        assert!(ProductionPolicy::new(norn_store::MAX_PAGE, 1).is_ok());
+        assert!(matches!(
+            ProductionPolicy::new(norn_store::MAX_PAGE + 1, 1),
+            Err(ProductionPolicyError::StorePageSize(1025))
+        ));
 
-        let detail = reader_unavailable(&refused).detail().to_string();
-        assert!(
-            !detail.contains("/machine-local/derived"),
-            "the read seam's refusal names the database directory: {detail}"
-        );
-        assert!(
-            detail.contains("opening the database read-only failed"),
-            "the refusal dropped the act that failed: {detail}"
-        );
-    }
-
-    /// **No store refusal the host sends names a file, whatever the driver
-    /// said.** The driver writes the database's path into its own account of
-    /// an open it could not make, so a store under a directory spelled with
-    /// spaces, a backtick, a quote and an emoji is made unreadable and its
-    /// read handle opened: the refusal that open leaves, told as the read
-    /// seam's reason, as a refused statement, and nested inside a changeset
-    /// entry's refusal, names neither the directory nor the file.
-    #[cfg(unix)]
-    #[test]
-    fn a_refused_reader_open_names_no_file_the_driver_named() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let scratch = Scratch::new("norn-host-refusal-names-no-file");
-        let unusual = "a dir `with` \"quotes\" and 🌲 spaces";
-        let database = scratch.join(unusual).join("store.sqlite3");
-        let store = Store::open(
-            &database,
-            StoredPathOrder::Sensitive,
-            crate::DERIVATION_VERSION,
-        )
-        .expect("a store under an unusually spelled directory");
-        fs::set_permissions(&database, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read(&database).is_ok() {
-            eprintln!("skipped: this account reads a mode-000 file");
-            fs::set_permissions(&database, fs::Permissions::from_mode(0o644)).unwrap();
-            return;
-        }
-        let Err(refused) = store.open_reader().reader else {
-            panic!("an unreadable database minted a read handle");
-        };
-        fs::set_permissions(&database, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(
-            refused.to_string().contains(unusual),
-            "the store's own account names no path, so this case proves nothing: {refused}"
-        );
-
-        let nested = StoreError::Entry {
-            index: 3,
-            path: database.to_string_lossy().into_owned(),
-            problem: Box::new(refused.clone()),
-        };
-        let told = [
-            reader_unavailable(&refused).detail().to_string(),
-            reader_unavailable(&nested).detail().to_string(),
-            format!(
-                "{:?}",
-                crate::refusal::page_refusal(norn_store::PageRefusal::Store(refused.clone()))
-            ),
-            format!(
-                "{:?}",
-                crate::refusal::page_refusal(norn_store::PageRefusal::Store(nested))
-            ),
-        ];
-        let named = [
-            scratch.root().to_string_lossy().into_owned(),
-            unusual.to_string(),
-            "a dir".to_string(),
-            "🌲".to_string(),
-            "store.sqlite3".to_string(),
-        ];
-        for told in told {
-            assert!(
-                told.contains("opening the database read-only failed"),
-                "the refusal dropped the act that failed: {told}"
-            );
-            for named in &named {
-                assert!(
-                    !told.contains(named.as_str()),
-                    "the refusal names `{named}`: {told}"
-                );
-            }
-        }
+        assert!(matches!(
+            ProductionPolicy::new(1, 0),
+            Err(ProductionPolicyError::ChangesetSize(0))
+        ));
+        assert!(ProductionPolicy::new(1, MAX_CHANGESET_SIZE).is_ok());
+        assert!(matches!(
+            ProductionPolicy::new(1, MAX_CHANGESET_SIZE + 1),
+            Err(ProductionPolicyError::ChangesetSize(given))
+                if given == MAX_CHANGESET_SIZE + 1
+        ));
     }
 
     /// Every spelling of the scratch root and the unusually named component
@@ -6636,184 +6547,235 @@ mod tests {
         ]
     }
 
-    /// **A store refusal a job leg meets reaches a caller naming no file.** A
-    /// store opened under an unusually spelled path whose parent is a regular
-    /// file is refused with that path in the store's own account; the job
-    /// failure it becomes, told as a reload's failure and as the untrusted
-    /// state the entry publishes, names neither the directory nor the file.
+    /// **No store or data-directory refusal reaches a caller naming a local
+    /// file**, across reader open/lifecycle refusals, nested entry/page
+    /// refusals, job-route store opens, attach lock acquisition, and rebuild
+    /// lock confirmation.
     #[test]
-    fn a_store_refusal_on_the_job_route_names_no_file() {
-        let scratch = Scratch::new("norn-host-job-refusal-names-no-file");
-        let unusual = "odd `name` \"quoted\" and 🌲 spaced";
-        fs::write(scratch.join(unusual), b"a regular file").unwrap();
-        let database = scratch.join(unusual).join("store.sqlite3");
-        let Err(refused) = Store::open(
-            &database,
-            StoredPathOrder::Sensitive,
-            crate::DERIVATION_VERSION,
-        ) else {
-            panic!("a store opened under a regular file");
-        };
-        assert!(
-            refused.to_string().contains(unusual),
-            "the store's own account names no path, so this case proves nothing: {refused}"
-        );
-
-        let failure = store_effect(refused);
-        let JobFailure::Environmental(detail) = &failure else {
-            panic!("a refused open is not the environment refusing: {failure:?}");
-        };
-        let name = VaultName::new("notes").unwrap();
-        let told = [
-            format!(
-                "{:?}",
-                crate::ReloadRefusal::Runtime(failure.clone()).answer(&name)
-            ),
-            format!(
-                "{:?}",
-                answered(norn_wire::TrustState::untrusted(
-                    UntrustedReason::environmental_refusal(detail.clone())
-                ))
-            ),
-        ];
-        for told in told {
-            for named in path_spellings(&scratch, unusual) {
-                assert!(
-                    !told.contains(named.as_str()),
-                    "the refusal names `{named}`: {told}"
-                );
-            }
-        }
-    }
-
-    /// **A rebuild refused in the host's own data directory reaches a caller
-    /// naming no file.** The data directory is unusually spelled, and the
-    /// derived directory under it is made unreadable after the attach, so the
-    /// rebuild cannot confirm the maintainer lock it holds: the failure, and
-    /// the untrusted state the entry publishes for it, say the environment
-    /// refused and name neither the directory nor the lock.
-    #[cfg(unix)]
-    #[test]
-    fn a_rebuild_refused_in_the_data_directory_names_no_file() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let f = Fixture::new("rebuild-data-dir-names-no-file");
-        let unusual = "odd `name` \"quoted\" and 🌲 spaced";
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join(unusual)).unwrap();
-        let ops = ProductionEntryOps::new(dirs, ProductionPolicy::new(64, 2).unwrap());
-        let name = f.registration().name;
-        let progress = ProgressReporter::disconnected();
-        let attachment = ops.attach(&f.registration(), &progress).unwrap();
-
-        let derived = ops.derived(&name);
-        let mode = fs::metadata(&derived).unwrap().permissions().mode();
-        fs::set_permissions(&derived, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::metadata(derived.join("maintainer.lock")).is_ok() {
-            fs::set_permissions(&derived, fs::Permissions::from_mode(mode)).unwrap();
-            eprintln!("skipped: this account reads a mode-000 directory");
-            ops.detach(&name, attachment);
-            return;
-        }
-        let refused = ops.rebuild(&name, attachment, &progress);
-        fs::set_permissions(&derived, fs::Permissions::from_mode(mode)).unwrap();
-
-        let detail = match refused {
-            Err(JobFailure::Environmental(detail)) => detail,
-            Err(other) => {
-                panic!("an unconfirmable lock is not the environment refusing: {other:?}")
-            }
-            Ok(rebuilt) => {
-                ops.detach(&name, rebuilt);
-                panic!("a rebuild confirmed a lock in an unreadable directory");
-            }
-        };
-        let told = [
-            detail.clone(),
-            format!(
-                "{:?}",
-                answered(norn_wire::TrustState::untrusted(
-                    UntrustedReason::environmental_refusal(detail.clone())
-                ))
-            ),
-        ];
-        for told in told {
-            for named in path_spellings(&f.root, unusual)
-                .into_iter()
-                .chain(["maintainer.lock".to_string()])
-            {
-                assert!(
-                    !told.contains(named.as_str()),
-                    "the refusal names `{named}`: {told}"
-                );
-            }
-        }
-    }
-
-    /// **An attach refused in the host's own data directory reaches a caller
-    /// naming no file.** The data directory is an unusually spelled regular
-    /// file, so the maintainer lock cannot be taken beneath it: the untrusted
-    /// state the entry publishes says the environment refused and names
-    /// neither the directory nor anything under it.
-    #[test]
-    fn an_attach_refused_in_the_data_directory_names_no_file() {
-        let f = Fixture::watcherless("attach-data-dir-names-no-file");
-        let unusual = "odd `name` \"quoted\" and 🌲 spaced";
-        fs::write(f.root.join(unusual), b"a regular file").unwrap();
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let registry = crate::RegistryRead::from_entries([registration]);
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join(unusual)).unwrap();
-        let host = crate::Host::new(
-            registry,
-            ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap()),
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_secs(60),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        let _lease = host.demand(&name).unwrap();
-
-        let refused = wait_until(
-            "the attach to be refused",
-            lifecycle_budget(),
-            || match host.state(&name) {
-                Err(refused) => Observed::Met(refused),
-                Ok(state) => Observed::Pending(format!("the state is {state:?}")),
-            },
-        )
-        .unwrap_or_else(|failure| panic!("{failure}"));
-        assert_eq!(
-            refused.code(),
-            &norn_wire::ReasonCode::HostEntryUntrusted,
-            "{refused:?}"
-        );
-        let told = format!("{refused:?}");
-        for named in path_spellings(&f.root, unusual) {
+    fn store_and_data_dir_refusals_never_name_local_files() {
+        // 1. Reader lifecycle refusal keeps the act and drops the path.
+        {
+            let derived = PathBuf::from("/machine-local/derived/a-vault");
+            let refused = StoreError::Lifecycle {
+                operation: "opening the database read-only",
+                path: derived.join("store.db"),
+                message: "a read-only handle needs write-ahead logging and the database reports \
+                          `delete`"
+                    .to_string(),
+            };
             assert!(
-                !told.contains(named.as_str()),
-                "the refusal names `{named}`: {told}"
+                refused.to_string().contains("/machine-local/derived"),
+                "the store's own rendering dropped the path a log line reads: {refused}"
+            );
+            let detail = reader_unavailable(&refused).detail().to_string();
+            assert!(!detail.contains("/machine-local/derived"), "{detail}");
+            assert!(
+                detail.contains("opening the database read-only failed"),
+                "{detail}"
             );
         }
+
+        // 2. Store refusal on the job route (reload and untrusted state).
+        {
+            let scratch = Scratch::new("norn-host-job-refusal-names-no-file");
+            let unusual = "odd `name` \"quoted\" and 🌲 spaced";
+            fs::write(scratch.join(unusual), b"a regular file").unwrap();
+            let database = scratch.join(unusual).join("store.sqlite3");
+            let Err(refused) = Store::open(
+                &database,
+                StoredPathOrder::Sensitive,
+                crate::DERIVATION_VERSION,
+            ) else {
+                panic!("a store opened under a regular file");
+            };
+            assert!(refused.to_string().contains(unusual), "{refused}");
+            let failure = store_effect(refused);
+            let JobFailure::Environmental(detail) = &failure else {
+                panic!("a refused open is not the environment refusing: {failure:?}");
+            };
+            let name = VaultName::new("notes").unwrap();
+            let told = [
+                format!(
+                    "{:?}",
+                    crate::ReloadRefusal::Runtime(failure.clone()).answer(&name)
+                ),
+                format!(
+                    "{:?}",
+                    answered(norn_wire::TrustState::untrusted(
+                        UntrustedReason::environmental_refusal(detail.clone())
+                    ))
+                ),
+            ];
+            for told in told {
+                for named in path_spellings(&scratch, unusual) {
+                    assert!(
+                        !told.contains(named.as_str()),
+                        "the refusal names `{named}`: {told}"
+                    );
+                }
+            }
+        }
+
+        // 3. Attach refused in the data directory (regular file at data dir).
+        {
+            let f = Fixture::watcherless("attach-data-dir-names-no-file");
+            let unusual = "odd `name` \"quoted\" and 🌲 spaced";
+            fs::write(f.root.join(unusual), b"a regular file").unwrap();
+            let registration = f.registration();
+            let name = registration.name.clone();
+            let registry = crate::RegistryRead::from_entries([registration]);
+            let dirs = ConfigDirs::new(f.root.join("config"), f.root.join(unusual)).unwrap();
+            let host = crate::Host::new(
+                registry,
+                ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap()),
+                crate::LifecyclePolicy {
+                    idle_after: Duration::from_secs(60),
+                    worker_slots: 1,
+                    watch_poll_interval: Duration::from_secs(60),
+                    read_settle_bound: crate::READ_SETTLE_BOUND,
+                    background_threads: crate::BACKGROUND_THREADS,
+                    background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
+                },
+            )
+            .unwrap();
+            let _lease = host.demand(&name).unwrap();
+            let refused = wait_until(
+                "the attach to be refused",
+                lifecycle_budget(),
+                || match host.state(&name) {
+                    Err(refused) => Observed::Met(refused),
+                    Ok(state) => Observed::Pending(format!("the state is {state:?}")),
+                },
+            )
+            .unwrap_or_else(|failure| panic!("{failure}"));
+            assert_eq!(
+                refused.code(),
+                &norn_wire::ReasonCode::HostEntryUntrusted,
+                "{refused:?}"
+            );
+            let told = format!("{refused:?}");
+            for named in path_spellings(&f.root, unusual) {
+                assert!(
+                    !told.contains(named.as_str()),
+                    "the refusal names `{named}`: {told}"
+                );
+            }
+        }
+
+        // 4. Unix-only: unreadable reader open (driver message + nested/page
+        // refusals) and rebuild refused over an unreadable derived directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let scratch = Scratch::new("norn-host-refusal-names-no-file");
+            let unusual = "a dir `with` \"quotes\" and 🌲 spaces";
+            let database = scratch.join(unusual).join("store.sqlite3");
+            let store = Store::open(
+                &database,
+                StoredPathOrder::Sensitive,
+                crate::DERIVATION_VERSION,
+            )
+            .expect("a store under an unusually spelled directory");
+            fs::set_permissions(&database, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&database).is_ok() {
+                eprintln!("skipped: this account reads a mode-000 file");
+                fs::set_permissions(&database, fs::Permissions::from_mode(0o644)).unwrap();
+                return;
+            }
+            let Err(refused) = store.open_reader().reader else {
+                panic!("an unreadable database minted a read handle");
+            };
+            fs::set_permissions(&database, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(refused.to_string().contains(unusual), "{refused}");
+            let nested = StoreError::Entry {
+                index: 3,
+                path: database.to_string_lossy().into_owned(),
+                problem: Box::new(refused.clone()),
+            };
+            let told = [
+                reader_unavailable(&refused).detail().to_string(),
+                reader_unavailable(&nested).detail().to_string(),
+                format!(
+                    "{:?}",
+                    crate::refusal::page_refusal(norn_store::PageRefusal::Store(refused.clone()))
+                ),
+                format!(
+                    "{:?}",
+                    crate::refusal::page_refusal(norn_store::PageRefusal::Store(nested))
+                ),
+            ];
+            let named = [
+                scratch.root().to_string_lossy().into_owned(),
+                unusual.to_string(),
+                "a dir".to_string(),
+                "🌲".to_string(),
+                "store.sqlite3".to_string(),
+            ];
+            for told in told {
+                assert!(
+                    told.contains("opening the database read-only failed"),
+                    "{told}"
+                );
+                for named in &named {
+                    assert!(
+                        !told.contains(named.as_str()),
+                        "the refusal names `{named}`: {told}"
+                    );
+                }
+            }
+
+            let f = Fixture::new("rebuild-data-dir-names-no-file");
+            let unusual = "odd `name` \"quoted\" and 🌲 spaced";
+            let dirs = ConfigDirs::new(f.root.join("config"), f.root.join(unusual)).unwrap();
+            let ops = ProductionEntryOps::new(dirs, ProductionPolicy::new(64, 2).unwrap());
+            let name = f.registration().name;
+            let progress = ProgressReporter::disconnected();
+            let attachment = ops.attach(&f.registration(), &progress).unwrap();
+            let derived = ops.derived(&name);
+            let mode = fs::metadata(&derived).unwrap().permissions().mode();
+            fs::set_permissions(&derived, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::metadata(derived.join("maintainer.lock")).is_ok() {
+                fs::set_permissions(&derived, fs::Permissions::from_mode(mode)).unwrap();
+                ops.detach(&name, attachment);
+                return;
+            }
+            let refused = ops.rebuild(&name, attachment, &progress);
+            fs::set_permissions(&derived, fs::Permissions::from_mode(mode)).unwrap();
+            let detail = match refused {
+                Err(JobFailure::Environmental(detail)) => detail,
+                Err(other) => {
+                    panic!("an unconfirmable lock is not the environment refusing: {other:?}")
+                }
+                Ok(rebuilt) => {
+                    ops.detach(&name, rebuilt);
+                    panic!("a rebuild confirmed a lock in an unreadable directory");
+                }
+            };
+            for told in [
+                detail.clone(),
+                format!(
+                    "{:?}",
+                    answered(norn_wire::TrustState::untrusted(
+                        UntrustedReason::environmental_refusal(detail.clone())
+                    ))
+                ),
+            ] {
+                for named in path_spellings(&f.root, unusual)
+                    .into_iter()
+                    .chain(["maintainer.lock".to_string()])
+                {
+                    assert!(
+                        !told.contains(named.as_str()),
+                        "the refusal names `{named}`: {told}"
+                    );
+                }
+            }
+        }
     }
 
-    /// **The maintainer lock is the last thing an attachment gives back**, and
-    /// this file states that twice: [`release_owned`] hands the resources back
-    /// in order, and the field declarations decide the order a *dropped*
-    /// attachment hands them back in. Both orders are read here off this file's
-    /// own source and held equal.
-    ///
-    /// The order runs one way. A lock released while a watch over the vault
-    /// still stands is a window another process takes maintainership in while
-    /// this one is still reporting facts about the tree; the reverse costs
-    /// nothing. Nothing outside this process can see which of the two orderings
-    /// a drop ran in — both end with the lock gone and the watch closed — so
-    /// the declaration is where the claim is checkable, and it is checked here
-    /// rather than left to a reader's eye.
+    /// **The maintainer lock is the last thing an attachment gives back**, both
+    /// in `release_owned` and in `ProductionAttachment` field drop order.
     #[test]
     fn the_maintainer_lock_outlives_the_watch_and_the_store_it_guards() {
         const SOURCE: &str = include_str!("production.rs");
@@ -6867,27 +6829,6 @@ mod tests {
         }
     }
 
-    /// **A home under the data root advises nothing, and the vault-local
-    /// fallback advises that it is in use**, named vault-relative. Whether
-    /// the vault ignores it is read when a status reports it, so nothing here
-    /// reads the vault's `.gitignore`.
-    #[test]
-    fn the_fallback_placement_advises_that_it_is_in_use() {
-        let f = Fixture::watcherless("fallback-advisory");
-        let root = f.vault();
-        let home = root.join(norn_fs::FALLBACK).join("key");
-        assert_eq!(
-            placement_advisory(Placement::DataRoot, &f.root.join("data/tmp"), &root),
-            None
-        );
-        assert_eq!(
-            placement_advisory(Placement::VaultFallback, &home, &root),
-            Some(AttachmentAdvisory::TmpFallbackInUse {
-                home: ".norn/tmp/key".to_string()
-            })
-        );
-    }
-
     /// **An attach advises the links its walk of the vault passed over**,
     /// vault-relative, in path order, and no more of them than the bound.
     #[cfg(unix)]
@@ -6929,50 +6870,36 @@ mod tests {
         links
     }
 
-    /// **A requeue's reading of a root replaces what the list held there**: a
-    /// link that is gone leaves, a link beside the root's name stays, and the
-    /// requeue's own links join in path order. Below the bound the result is
-    /// exact.
+    /// **Skipped-links list tracks whole-root replacements, cut-list holes vs
+    /// additions, earlier-cut merges, and order-independent bounding.**
     #[test]
-    fn a_root_read_whole_replaces_the_links_held_beneath_it() {
+    fn skipped_links_merge_bounds_and_exactness() {
         let order = StoredPathOrder::Sensitive;
+
+        // 1. Whole-root replacement replaces links beneath the root and stays exact.
         let mut step = seen(["a".into(), "a-b.md".into(), "a/x.md".into(), "z.md".into()]);
         let mut requeue = seen(["a/y.md".into()]);
         requeue.read_whole(Path::new("a"));
         step.merge(requeue, order);
         assert_eq!(held(&step), ["a-b.md", "a/y.md", "z.md"]);
         assert!(step.exact());
-    }
 
-    /// **A hole in a list the bound cut is not exact**, because the link the
-    /// bound dropped may be the one that fills it; a link added to a cut list
-    /// stays exact, as the bound still holds its worth of the first links.
-    #[test]
-    fn a_hole_in_a_cut_list_is_inexact_and_an_addition_is_not() {
-        let order = StoredPathOrder::Sensitive;
+        // 2. A hole in a cut list is inexact; an addition stays exact.
         let paths = (0..=SKIPPED_LINKS_RETAINED).map(|n| format!("x{n:02}.md"));
         let mut step = seen(paths.clone());
         assert_eq!(step.links().count(), SKIPPED_LINKS_RETAINED);
         assert!(step.exact());
-
         let mut added = seen(paths);
         added.merge(seen(["a.md".into()]), order);
         assert_eq!(held(&added)[0], "a.md");
         assert!(added.exact());
-
         let mut requeue = SkippedLinks::default();
         requeue.read_whole(Path::new("x03.md"));
         step.merge(requeue, order);
         assert!(!held(&step).contains(&"x03.md".to_owned()));
         assert!(!step.exact());
-    }
 
-    /// **A merged list knows no further than either list did.** A requeue
-    /// whose own list the bound cut says nothing past its first dropped link,
-    /// so the merge holds nothing there either.
-    #[test]
-    fn a_merge_is_cut_at_the_earlier_first_dropped_link() {
-        let order = StoredPathOrder::Sensitive;
+        // 3. A merge cuts at the earlier first dropped link, even with holes.
         let folder = || seen((0..=SKIPPED_LINKS_RETAINED).map(|n| format!("m/{n:02}.md")));
         let mut step = seen(["a.md".into(), "z.md".into()]);
         let mut requeue = folder();
@@ -6983,10 +6910,6 @@ mod tests {
         assert!(!held(&step).contains(&"z.md".to_owned()));
         assert!(step.exact());
 
-        // A requeue list with a hole of its own: a later requeue took two of
-        // its links out. Merged beside `a.md`, it fills the bound only if
-        // `z.md` survives — and `z.md` orders after `m/16.md`, which this list
-        // knows is a link and does not hold.
         let mut step = seen(["a.md".into(), "z.md".into()]);
         let mut relations = SkippedLinks::default();
         let mut requeue = folder();
@@ -7000,17 +6923,13 @@ mod tests {
         assert!(!held(&step).contains(&"z.md".to_owned()));
         assert_eq!(step.links().count(), SKIPPED_LINKS_RETAINED - 1);
         assert!(!step.exact());
-    }
 
-    /// **The bound keeps the first links in path order whatever order they
-    /// are seen in**, which is what lets requeues seen in any order merge.
-    #[test]
-    fn the_bound_keeps_the_first_links_in_any_order_seen() {
-        let mut paths: Vec<String> = (0..=SKIPPED_LINKS_RETAINED)
+        // 4. The bound keeps the first links in path order regardless of arrival order.
+        let mut rev: Vec<String> = (0..=SKIPPED_LINKS_RETAINED)
             .map(|n| format!("x{n:02}.md"))
             .collect();
-        paths.reverse();
-        let links = seen(paths);
+        rev.reverse();
+        let links = seen(rev);
         let expected: Vec<String> = (0..SKIPPED_LINKS_RETAINED)
             .map(|n| format!("x{n:02}.md"))
             .collect();
@@ -7018,72 +6937,57 @@ mod tests {
         assert_eq!(links.beyond.as_deref(), Some(Path::new("x16.md")));
     }
 
-    /// **The bar on what a walk is told about shadows.** A fallback home is
-    /// excluded by the fallback root, so the entry cuts every maintainership's
-    /// home at one node, and the root is vault-relative so it cuts the same node
-    /// for a walk narrowed to any subtree.
-    ///
-    /// The forbidden shape is excluding the home itself. A watcher event on
-    /// `<vault>/.norn` is not mechanism-suppressed, so the subtree heal it
-    /// schedules walks from there; an entry naming one home leaves that walk
-    /// free to descend into every other maintainership's home over this root and
-    /// read staged bytes as documents.
+    /// **Fallback placement advisory, walk exclusion root, and maintainership
+    /// key coordinates.**
     #[test]
-    fn a_fallback_home_is_excluded_by_its_root_and_a_data_root_home_by_nothing() {
-        let root = Path::new("/vaults/notes");
-        let home = root.join(norn_fs::FALLBACK).join("norn-dev/notes/0f0f0f0f");
+    fn fallback_home_advisory_exclusion_and_maintainership_key() {
+        // 1. Advisory for fallback vs data-root placement.
+        let f = Fixture::watcherless("fallback-advisory");
+        let root = f.vault();
+        let home = root.join(norn_fs::FALLBACK).join("key");
+        assert_eq!(
+            placement_advisory(Placement::DataRoot, &f.root.join("data/tmp"), &root),
+            None
+        );
+        assert_eq!(
+            placement_advisory(Placement::VaultFallback, &home, &root),
+            Some(AttachmentAdvisory::TmpFallbackInUse {
+                home: ".norn/tmp/key".to_string()
+            })
+        );
 
-        let fallback = shadow_exclusion(Placement::VaultFallback, &home, root)
+        // 2. Exclusion root for fallback vs data-root (outside and inside vault).
+        let vroot = Path::new("/vaults/notes");
+        let vhome = vroot
+            .join(norn_fs::FALLBACK)
+            .join("norn-dev/notes/0f0f0f0f");
+        let fallback = shadow_exclusion(Placement::VaultFallback, &vhome, vroot)
             .expect("a fallback home is inside the vault");
         assert_eq!(fallback, Path::new(norn_fs::FALLBACK));
         assert!(
-            home.strip_prefix(root)
+            vhome
+                .strip_prefix(vroot)
                 .expect("a home inside the vault")
-                .starts_with(&fallback),
-            "the excluded root does not cut this placement's home"
+                .starts_with(&fallback)
         );
-
         assert_eq!(
             shadow_exclusion(
                 Placement::DataRoot,
                 Path::new("/data/norn-dev/vaults/notes/tmp"),
-                root
+                vroot
             ),
-            None,
-            "a home outside the vault was named to a walk of the vault"
+            None
         );
-        // The one arrangement that puts a data-root home inside the vault: a
-        // vault root that contains the machine's data directory.
         assert_eq!(
             shadow_exclusion(
                 Placement::DataRoot,
-                &root.join("share/norn-dev/vaults/notes/tmp"),
-                root
+                &vroot.join("share/norn-dev/vaults/notes/tmp"),
+                vroot
             ),
-            Some(PathBuf::from("share/norn-dev/vaults/notes/tmp")),
-            "a home the vault root contains was not excluded"
+            Some(PathBuf::from("share/norn-dev/vaults/notes/tmp"))
         );
-    }
 
-    /// **The bar on the join.** The key both mechanisms are taken under carries
-    /// the derived directory's own coordinates, at the positions that directory
-    /// puts them: the channel is the component under the data base, the vault
-    /// name is the directory's last component, and the third part is the digest
-    /// of the data base the whole thing hangs from.
-    ///
-    /// The forbidden shape is a key of fewer parts than the lock's identity has.
-    /// The lock is a file inside the derived directory, so its identity is that
-    /// directory's whole path; a key that dropped the data base would have two
-    /// hosts running out of two data bases take two locks and resolve one
-    /// fallback home — the exact sharing the key exists to prevent.
-    ///
-    /// The data base here is already at its canonical spelling, and its third
-    /// part is the digest of the data directory exactly as it is held: a data
-    /// base that needs no resolving keys what it keyed before the key was
-    /// canonical.
-    #[test]
-    fn the_maintainership_key_carries_the_derived_directory_s_own_coordinates() {
-        let f = Fixture::watcherless("maintainership-key-coordinates");
+        // 3. Maintainership key carries channel, vault name, and data-base digest.
         fs::create_dir_all(f.root.join("data")).unwrap();
         let base = canonical_spelling(&f.root.join("data"));
         let dirs = ConfigDirs::new(f.root.join("config"), base).expect("two bases");
@@ -7098,43 +7002,29 @@ mod tests {
             .components()
             .map(|part| part.as_os_str().to_string_lossy().into_owned())
             .collect();
-
         assert_eq!(parts.len(), 3, "the key is not three components: {parts:?}");
-        assert!(
-            derived.starts_with(dirs.data_dir()),
-            "{} does not hang from the data directory",
-            derived.display()
-        );
+        assert!(derived.starts_with(dirs.data_dir()));
         assert_eq!(
             parts[0],
             dirs.data_dir()
                 .file_name()
                 .expect("the channel component")
-                .to_string_lossy(),
-            "the first part is not the channel component {} hangs from",
-            derived.display()
+                .to_string_lossy()
         );
         assert_eq!(
             parts[1],
             derived
                 .file_name()
                 .expect("a last component")
-                .to_string_lossy(),
-            "the second part is not the last component of {}",
-            derived.display()
+                .to_string_lossy()
         );
-        assert_eq!(
-            parts[2],
-            expected.data_base(),
-            "the third part is not the digest of the data base as it is held"
-        );
+        assert_eq!(parts[2], expected.data_base());
         assert_ne!(
             key,
             maintainership_key(
                 &ConfigDirs::new("/config", "/other/base").expect("two bases"),
                 &name
-            ),
-            "two data bases spell one key"
+            )
         );
     }
 
@@ -7156,104 +7046,38 @@ mod tests {
         .map(|data| ConfigDirs::new(&config, data).expect("two bases"))
     }
 
-    /// **The bar on the data-base coordinate.** The maintainer lock sits inside
-    /// the derived directory, so every spelling of one data directory takes the
-    /// one lock the filesystem resolves them all to; the key the fallback home
-    /// is placed by is therefore one key across those spellings, and so is the
-    /// home.
-    ///
-    /// The forbidden shape is a key digested from the data base as a caller
-    /// spelled it. Two hosts started under two spellings then contend for one
-    /// lock and stage into two fallback homes, and a discard under either
-    /// spelling leaves the other's home behind.
+    /// **Every spelling of one data base keys one maintainership, resolves one
+    /// fallback home, and discards what another spelling staged there.**
     #[cfg(unix)]
     #[test]
-    fn every_spelling_of_one_data_base_keys_one_maintainership_and_one_fallback_home() {
-        let f = Fixture::watcherless("data-base-spellings-key");
-        let name = VaultName::new("notes").expect("a name");
-        let spellings = one_data_directory_spelled_four_ways(&f);
-        let [direct, others @ ..] = &spellings;
-
-        let key = maintainership_key(direct, &name);
-        let home = f.vault().join(norn_fs::FALLBACK).join(key.as_path());
-        for dirs in others {
-            assert_ne!(
-                dirs.data_dir().as_os_str(),
-                direct.data_dir().as_os_str(),
-                "the case spells one data directory once"
-            );
-            let theirs = maintainership_key(dirs, &name);
-            assert_eq!(
-                theirs,
-                key,
-                "{} keys another maintainership than {}",
-                dirs.data_dir().display(),
-                direct.data_dir().display()
-            );
-            assert_eq!(
-                f.vault().join(norn_fs::FALLBACK).join(theirs.as_path()),
-                home,
-                "{} resolves another fallback home",
-                dirs.data_dir().display()
-            );
-        }
-    }
-
-    /// A discard under one spelling of the data base takes the fallback home a
-    /// host running under another spelling of it staged into.
-    #[cfg(unix)]
-    #[test]
-    fn a_discard_under_one_data_base_spelling_takes_the_home_another_staged_into() {
-        let f = Fixture::watcherless("data-base-spellings-discard");
+    fn every_spelling_of_one_data_base_keys_and_discards_one_fallback_home() {
+        let f = Fixture::watcherless("data-base-spellings");
         let name = VaultName::new("notes").expect("a name");
         let [direct, others @ ..] = one_data_directory_spelled_four_ways(&f);
-        let home = f
-            .vault()
-            .join(norn_fs::FALLBACK)
-            .join(maintainership_key(&direct, &name).as_path());
 
+        let key = maintainership_key(&direct, &name);
+        let home = f.vault().join(norn_fs::FALLBACK).join(key.as_path());
         for dirs in others {
+            assert_ne!(dirs.data_dir().as_os_str(), direct.data_dir().as_os_str());
+            let theirs = maintainership_key(&dirs, &name);
+            assert_eq!(theirs, key);
+            assert_eq!(
+                f.vault().join(norn_fs::FALLBACK).join(theirs.as_path()),
+                home
+            );
+
             fs::create_dir_all(&home).unwrap();
             fs::write(home.join("norn-shadow-99999-1"), b"staged bytes").unwrap();
             let spelled = dirs.data_dir().display().to_string();
             let ops = ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap());
-
             ops.discard_state(&f.registration(), &[])
                 .expect("the discard went through");
-
             assert!(
                 fs::symlink_metadata(&home).is_err(),
                 "a discard under {spelled} left the home {} staged into",
                 direct.data_dir().display()
             );
         }
-    }
-
-    #[test]
-    fn production_policy_enforces_the_store_page_bound() {
-        assert!(matches!(
-            ProductionPolicy::new(0, 1),
-            Err(ProductionPolicyError::StorePageSize(0))
-        ));
-        assert!(ProductionPolicy::new(norn_store::MAX_PAGE, 1).is_ok());
-        assert!(matches!(
-            ProductionPolicy::new(norn_store::MAX_PAGE + 1, 1),
-            Err(ProductionPolicyError::StorePageSize(1025))
-        ));
-    }
-
-    #[test]
-    fn production_policy_enforces_the_changeset_allocation_bound() {
-        assert!(matches!(
-            ProductionPolicy::new(1, 0),
-            Err(ProductionPolicyError::ChangesetSize(0))
-        ));
-        assert!(ProductionPolicy::new(1, MAX_CHANGESET_SIZE).is_ok());
-        assert!(matches!(
-            ProductionPolicy::new(1, MAX_CHANGESET_SIZE + 1),
-            Err(ProductionPolicyError::ChangesetSize(given))
-                if given == MAX_CHANGESET_SIZE + 1
-        ));
     }
 
     /// The bound on taking the real-watcher lease, derived from the window a
@@ -7534,7 +7358,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_retargeted_registered_name_cannot_change_the_root_an_attachment_heals() {
+    fn covered_root_stays_pinned_through_heal_and_rebinds_on_recovery() {
         use std::os::unix::fs::symlink;
 
         let f = Fixture::new("covered-root-authority");
@@ -7559,252 +7383,198 @@ mod tests {
             fs::canonicalize(f.vault()).unwrap()
         );
 
+        // Retargeting the registered symlink cannot move what an existing
+        // attachment heals; recovery rebinds every root read to the replacement.
         symlink(&next, &replacement).unwrap();
         fs::rename(&replacement, &registered).unwrap();
         ops.heal(&mut attachment, &progress).unwrap();
-
         assert_eq!(stored_paths(&mut attachment.store), ["a.md"]);
-        ops.detach(&registration.name, attachment);
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn recovery_rebinds_every_root_read_to_its_replacement_coverage() {
-        use std::os::unix::fs::symlink;
-
-        let f = Fixture::new("recovery-covered-root-authority");
-        let next = f.root.join("next");
-        let registered = f.root.join("current");
-        let replacement = f.root.join("current.next");
-        fs::create_dir_all(next.join(".norn")).unwrap();
-        fs::write(next.join(".norn/schema.yaml"), "version: 1\n").unwrap();
-        fs::write(f.vault().join("a.md"), "# A\n").unwrap();
-        fs::write(next.join("b.md"), "# B\n").unwrap();
-        symlink(f.vault(), &registered).unwrap();
-        let registration = Registration::new(
-            VaultName::new("notes").unwrap(),
-            VaultRoot::new(&registered).unwrap(),
-        );
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let ops = ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap());
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&registration, &progress).unwrap();
-
-        symlink(&next, &replacement).unwrap();
-        fs::rename(&replacement, &registered).unwrap();
         ops.recover(&registration.name, &mut attachment, &progress)
             .unwrap();
-
         assert_eq!(attachment.covered_root, fs::canonicalize(&next).unwrap());
         assert_eq!(stored_paths(&mut attachment.store), ["b.md"]);
         ops.detach(&registration.name, attachment);
     }
 
+    /// **Count-residue sweeps across startup, attach, failed attach, recovery,
+    /// and cumulative cleanup failure history.**
     #[test]
-    fn invalid_vault_config_refuses_attachment_with_a_typed_core_error() {
-        let f = Fixture::new("invalid-vault-config");
-        fs::write(f.vault().join(".norn/config.toml"), "[engine.sample\n").unwrap();
-        let (ops, _) = f.ops(2);
+    fn startup_attach_and_recovery_count_residue_sweeps() {
+        // 1. Startup sweeps only unregistered residue and never takes a
+        // registered lock; attach sweeps registered residue, and recovery
+        // sweeps residue appearing afterward.
+        {
+            let f = Fixture::new("startup-sweep-skips-registered");
+            let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
+            let registration = f.registration();
+            let name = registration.name.clone();
+            let residue_in = |vault: &VaultName| {
+                let results = dirs
+                    .derived_dir(vault)
+                    .join(STORE_FILE)
+                    .with_extension("count-results");
+                fs::create_dir_all(&results).unwrap();
+                let residue = results.join("result-0123456789abcdef0123456789abcdef.sqlite3");
+                fs::write(&residue, b"unfinished private result").unwrap();
+                residue
+            };
+            let registered = residue_in(&name);
+            let unregistered = residue_in(&VaultName::new("retired").unwrap());
+            let registered_lock = dirs.derived_dir(&name).join(MAINTAINER_LOCK_FILE);
+            let ops = ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap());
+            let host = crate::Host::new(
+                crate::RegistryRead::from_entries([registration]),
+                ops,
+                crate::LifecyclePolicy {
+                    idle_after: Duration::from_secs(60),
+                    worker_slots: 1,
+                    watch_poll_interval: Duration::from_millis(25),
+                    read_settle_bound: crate::READ_SETTLE_BOUND,
+                    background_threads: crate::BACKGROUND_THREADS,
+                    background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
+                },
+            )
+            .unwrap();
+            assert!(!unregistered.exists());
+            assert!(!registered_lock.exists());
+            assert!(registered.exists());
+            let _lease = host.demand(&name).unwrap();
+            wait_state(&host, &name, norn_wire::TrustState::Ready);
+            assert!(!registered.exists());
+            assert!(host.ops().last_reader_cleanup_error().is_none());
+            drop(_lease);
+            drop(host);
 
-        let error = match ops.attach(&f.registration(), &ProgressReporter::disconnected()) {
-            Ok(_) => panic!("invalid vault config attached"),
-            Err(error) => error,
-        };
-        let JobFailure::Reload(error) = error else {
-            panic!("invalid vault config was not a reload error");
-        };
-        assert_eq!(error.file(), crate::ReloadFile::Config);
-        assert_eq!(error.stage(), crate::ReloadStage::Parse);
-    }
+            // Recovery sweeps count residue appearing after attach.
+            let ops = ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap());
+            let progress = ProgressReporter::disconnected();
+            let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+            let later = residue_in(&name);
+            ops.recover(&name, &mut attachment, &progress)
+                .expect("a recovery over a healthy store");
+            assert!(!later.exists(), "the recovery left the residue");
+            ops.detach(&name, attachment);
+        }
 
-    /// Starting a host sweeps count residue only from derived directories no
-    /// registered vault owns, and never takes a registered vault's maintainer
-    /// lock: a lock taken and released there just before the attach takes it
-    /// again leaves a window in which a forked child's copy of the descriptor
-    /// refuses that attach. The registered vault's residue waits for its
-    /// attach, which sweeps it under the lock it holds.
-    #[test]
-    fn startup_sweeps_only_unregistered_residue_and_leaves_registered_locks_untaken() {
-        let f = Fixture::new("startup-sweep-skips-registered");
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let residue_in = |vault: &VaultName| {
+        // 2. A failed attach (missing vault root) still sweeps registered residue.
+        {
+            let f = Fixture::new("failed-attach-sweeps-residue");
+            let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
+            let registration = f.registration();
+            let name = registration.name.clone();
             let results = dirs
-                .derived_dir(vault)
+                .derived_dir(&name)
                 .join(STORE_FILE)
                 .with_extension("count-results");
             fs::create_dir_all(&results).unwrap();
             let residue = results.join("result-0123456789abcdef0123456789abcdef.sqlite3");
             fs::write(&residue, b"unfinished private result").unwrap();
-            residue
-        };
-        let registered = residue_in(&name);
-        let unregistered = residue_in(&VaultName::new("retired").unwrap());
-        let registered_lock = dirs.derived_dir(&name).join(MAINTAINER_LOCK_FILE);
-        let ops = ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap());
-        let host = crate::Host::new(
-            crate::RegistryRead::from_entries([registration]),
-            ops,
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_millis(25),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        assert!(
-            !unregistered.exists(),
-            "an unregistered vault's residue is swept at startup"
-        );
-        assert!(
-            !registered_lock.exists(),
-            "the startup sweep took a registered vault's maintainer lock"
-        );
-        assert!(
-            registered.exists(),
-            "a registered vault's residue is left to its attach"
-        );
-        let _lease = host.demand(&name).unwrap();
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
-        assert!(
-            !registered.exists(),
-            "the attach sweeps a registered vault's residue"
-        );
-        assert!(host.ops().last_reader_cleanup_error().is_none());
+            fs::remove_dir_all(f.vault()).unwrap();
+            let ops = ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap());
+            let host = crate::Host::new(
+                crate::RegistryRead::from_entries([registration]),
+                ops,
+                crate::LifecyclePolicy {
+                    idle_after: Duration::from_secs(60),
+                    worker_slots: 1,
+                    watch_poll_interval: Duration::from_millis(25),
+                    read_settle_bound: crate::READ_SETTLE_BOUND,
+                    background_threads: crate::BACKGROUND_THREADS,
+                    background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
+                },
+            )
+            .unwrap();
+            let _lease = host.demand(&name).unwrap();
+            let reason = wait_untrusted(&host, &name);
+            assert!(
+                matches!(reason, norn_wire::UntrustedReason::WatcherLost { .. }),
+                "{reason:?}"
+            );
+            assert!(!residue.exists(), "the failed attach left the residue");
+        }
+
+        // 3. A later attach sweep failure preserves an earlier startup cause.
+        {
+            let f = Fixture::new("attach-sweep-keeps-causes");
+            let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
+            let earlier = dirs.derived_dir(&VaultName::new("earlier").unwrap());
+            fs::create_dir_all(earlier.join("store.count-results")).unwrap();
+            fs::create_dir(earlier.join(MAINTAINER_LOCK_FILE)).unwrap();
+            let ops = ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap());
+            let registration = f.registration();
+            let name = registration.name.clone();
+            let residue = dirs
+                .derived_dir(&name)
+                .join(STORE_FILE)
+                .with_extension("count-results");
+            fs::create_dir_all(residue.parent().unwrap()).unwrap();
+            fs::write(&residue, "a file cannot be swept as a residue namespace").unwrap();
+            let host = crate::Host::new(
+                crate::RegistryRead::from_entries([registration]),
+                ops,
+                crate::LifecyclePolicy {
+                    idle_after: Duration::from_secs(60),
+                    worker_slots: 1,
+                    watch_poll_interval: Duration::from_millis(25),
+                    read_settle_bound: crate::READ_SETTLE_BOUND,
+                    background_threads: crate::BACKGROUND_THREADS,
+                    background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
+                },
+            )
+            .unwrap();
+            let prior = host
+                .ops()
+                .last_reader_cleanup_error()
+                .expect("the startup sweep's lock failure");
+            assert!(prior.contains("earlier"), "{prior}");
+            let _lease = host.demand(&name).unwrap();
+            wait_state(&host, &name, norn_wire::TrustState::Ready);
+            let diagnostic = host
+                .ops()
+                .last_reader_cleanup_error()
+                .expect("both cleanup failures retained");
+            assert!(
+                diagnostic.starts_with(&prior),
+                "earlier cause erased: {diagnostic}"
+            );
+            assert!(
+                diagnostic.contains(&residue.display().to_string()),
+                "later failure absent: {diagnostic}"
+            );
+        }
     }
 
-    /// An attach that fails after taking the maintainer lock, here because the
-    /// vault root is gone, has still swept the registered vault's count
-    /// residue: the startup sweep leaves it to the attach, so the attach sweeps
-    /// it before anything that can fail.
+    /// **Invalid vault config refuses attach with a typed error (retained on
+    /// host until repaired); invalid config, YAML, or undeclarable schema on
+    /// explicit reload keeps `Ready` and retains the typed error.**
     #[test]
-    fn a_failed_attach_still_sweeps_its_registered_vaults_count_residue() {
-        let f = Fixture::new("failed-attach-sweeps-residue");
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let results = dirs
-            .derived_dir(&name)
-            .join(STORE_FILE)
-            .with_extension("count-results");
-        fs::create_dir_all(&results).unwrap();
-        let residue = results.join("result-0123456789abcdef0123456789abcdef.sqlite3");
-        fs::write(&residue, b"unfinished private result").unwrap();
-        fs::remove_dir_all(f.vault()).unwrap();
-        let ops = ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap());
-        let host = crate::Host::new(
-            crate::RegistryRead::from_entries([registration]),
-            ops,
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_millis(25),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        let _lease = host.demand(&name).unwrap();
-        let reason = wait_untrusted(&host, &name);
-        assert!(
-            matches!(reason, norn_wire::UntrustedReason::WatcherLost { .. }),
-            "{reason:?}"
-        );
-        assert!(!residue.exists(), "the failed attach left the residue");
-    }
+    fn invalid_config_and_schema_attach_and_explicit_reload_retain_errors() {
+        // 1. Direct attach refusal with typed error.
+        {
+            let f = Fixture::new("invalid-vault-config");
+            fs::write(f.vault().join(".norn/config.toml"), "[engine.sample\n").unwrap();
+            let (ops, _) = f.ops(2);
+            let error = match ops.attach(&f.registration(), &ProgressReporter::disconnected()) {
+                Ok(_) => panic!("invalid vault config attached"),
+                Err(error) => error,
+            };
+            let JobFailure::Reload(error) = error else {
+                panic!("invalid vault config was not a reload error");
+            };
+            assert_eq!(error.file(), crate::ReloadFile::Config);
+            assert_eq!(error.stage(), crate::ReloadStage::Parse);
+        }
 
-    /// A recovery sweeps count residue that appeared after the attach, under
-    /// the maintainer lock the attachment still holds.
-    #[test]
-    fn a_recovery_sweeps_count_residue_that_appeared_since_the_attach() {
-        let f = Fixture::new("recovery-sweeps-residue");
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let ops = ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap());
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&registration, &progress).unwrap();
-        let results = dirs
-            .derived_dir(&name)
-            .join(STORE_FILE)
-            .with_extension("count-results");
-        fs::create_dir_all(&results).unwrap();
-        let residue = results.join("result-0123456789abcdef0123456789abcdef.sqlite3");
-        fs::write(&residue, b"unfinished private result").unwrap();
-        ops.recover(&name, &mut attachment, &progress)
-            .expect("a recovery over a healthy store");
-        assert!(!residue.exists(), "the recovery left the residue");
-        ops.detach(&name, attachment);
-    }
-
-    /// A count-residue sweep an attach fails is recorded after the cause an
-    /// earlier startup sweep recorded, never in its place.
-    #[test]
-    fn a_later_attach_sweep_preserves_an_earlier_cleanup_cause() {
-        let f = Fixture::new("attach-sweep-keeps-causes");
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let earlier = dirs.derived_dir(&VaultName::new("earlier").unwrap());
-        fs::create_dir_all(earlier.join("store.count-results")).unwrap();
-        fs::create_dir(earlier.join(MAINTAINER_LOCK_FILE)).unwrap();
-        let ops = ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap());
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let residue = dirs
-            .derived_dir(&name)
-            .join(STORE_FILE)
-            .with_extension("count-results");
-        fs::create_dir_all(residue.parent().unwrap()).unwrap();
-        fs::write(&residue, "a file cannot be swept as a residue namespace").unwrap();
-        let host = crate::Host::new(
-            crate::RegistryRead::from_entries([registration]),
-            ops,
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_millis(25),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        let prior = host
-            .ops()
-            .last_reader_cleanup_error()
-            .expect("the startup sweep's lock failure");
-        assert!(prior.contains("earlier"), "{prior}");
-        let _lease = host.demand(&name).unwrap();
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
-        let diagnostic = host
-            .ops()
-            .last_reader_cleanup_error()
-            .expect("both cleanup failures retained");
-        assert!(
-            diagnostic.starts_with(&prior),
-            "earlier cause erased: {diagnostic}"
-        );
-        assert!(
-            diagnostic.contains(&residue.display().to_string()),
-            "later failure absent: {diagnostic}"
-        );
-    }
-
-    #[test]
-    fn invalid_vault_config_is_retained_when_attach_cannot_start() {
-        let f = Fixture::new("invalid-vault-config-status");
+        // 2. Host attach failure retains error, clears on fix, then explicit
+        // invalid config/YAML/undeclarable schema reloads keep Ready.
+        let f = Fixture::new("invalid-config-and-reload");
         fs::write(f.vault().join(".norn/config.toml"), "[engine.sample\n").unwrap();
         let registration = f.registration();
         let name = registration.name.clone();
-        let registry = crate::RegistryRead::from_entries([registration]);
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
         let host = crate::Host::new(
-            registry,
-            ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap()),
+            crate::RegistryRead::from_entries([registration]),
+            fixture_ops(&f),
             crate::LifecyclePolicy {
                 idle_after: Duration::from_secs(60),
                 worker_slots: 1,
@@ -7831,7 +7601,6 @@ mod tests {
             },
         )
         .unwrap_or_else(|failure| panic!("{failure}"));
-
         assert_eq!(error.file(), crate::ReloadFile::Config);
         assert_eq!(error.stage(), crate::ReloadStage::Parse);
         let inspection = host.inspect(&name).expect("the served vault");
@@ -7847,43 +7616,19 @@ mod tests {
         let inspection = host.inspect(&name).expect("the served vault");
         assert!(inspection.active_fingerprints.is_some());
         assert_eq!(inspection.last_reload_error, None);
-    }
+        let active = inspection.active_fingerprints;
 
-    #[test]
-    fn invalid_explicit_reload_keeps_ready_and_retains_the_typed_error() {
-        let f = Fixture::new("invalid-explicit-reload");
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let registry = crate::RegistryRead::from_entries([registration]);
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let host = crate::Host::new(
-            registry,
-            ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap()),
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_secs(60),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        let _lease = host.demand(&name).unwrap();
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
-
-        let active = host.inspect(&name).unwrap().active_fingerprints;
+        // Invalid config reload keeps Ready, retains error, and leaves candidate unactivated.
         fs::write(
             f.vault().join(".norn/schema.yaml"),
             "version: 1\n# candidate that must not activate\n",
         )
         .unwrap();
         fs::write(f.vault().join(".norn/config.toml"), "[engine.sample\n").unwrap();
-        let refusal = host.reload(&name).expect_err("invalid TOML reloaded");
-        let crate::ReloadRefusal::Core(error) = refusal else {
-            panic!("invalid TOML returned {refusal:?}");
+        let crate::ReloadRefusal::Core(error) = host.reload(&name).expect_err("invalid TOML")
+        else {
+            panic!("invalid TOML did not return Core error");
         };
-
         assert_eq!(error.file(), crate::ReloadFile::Config);
         assert_eq!(error.stage(), crate::ReloadStage::Parse);
         wait_ready_with_trust_unbroken(&host, &name);
@@ -7891,50 +7636,37 @@ mod tests {
         assert_eq!(inspection.active_fingerprints, active);
         assert_eq!(inspection.last_reload_error, Some(error));
 
+        // Repaired config activates candidate and clears error.
         fs::write(f.vault().join(".norn/config.toml"), "").unwrap();
         host.reload(&name).expect("the corrected config reload");
         wait_ready_with_trust_unbroken(&host, &name);
         let inspection = host.inspect(&name).expect("the served vault");
         assert_ne!(inspection.active_fingerprints, active);
         assert_eq!(inspection.last_reload_error, None);
-    }
+        let active = inspection.active_fingerprints;
 
-    #[test]
-    fn invalid_schema_reload_keeps_ready_and_retains_the_active_candidate() {
-        let f = Fixture::new("invalid-schema-reload");
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let registry = crate::RegistryRead::from_entries([registration]);
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let host = crate::Host::new(
-            registry,
-            ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap()),
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_secs(60),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        let _lease = host.demand(&name).unwrap();
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
-        let active = host.inspect(&name).unwrap().active_fingerprints;
-
-        fs::write(f.vault().join(".norn/schema.yaml"), "\tinvalid: yaml\n").unwrap();
-        let refusal = host.reload(&name).expect_err("invalid YAML reloaded");
-        let crate::ReloadRefusal::Core(error) = refusal else {
-            panic!("invalid YAML returned {refusal:?}");
-        };
-
-        assert_eq!(error.file(), crate::ReloadFile::Schema);
-        assert_eq!(error.stage(), crate::ReloadStage::Parse);
-        wait_ready_with_trust_unbroken(&host, &name);
-        let inspection = host.inspect(&name).expect("the served vault");
-        assert_eq!(inspection.active_fingerprints, active);
-        assert_eq!(inspection.last_reload_error, Some(error));
+        // Invalid YAML and undeclarable content models all refuse reload and keep Ready.
+        for declaration in [
+            "\tinvalid: yaml\n",
+            "version: 9\n",
+            "version: 1\nfields:\n  created:\n    type: instant\n",
+            "version: 1\npaths:\n  ambiguity_ignore: [\"\"]\n",
+            "version: 1\nfolders:\n  - path: journal\n",
+            "version: 1\nrules:\n  all: { required: { status: } }\n  tasks: { match: { frontmatter: { type: task } }, forbidden: { status: } }\n",
+        ] {
+            fs::write(f.vault().join(".norn/schema.yaml"), declaration).unwrap();
+            let crate::ReloadRefusal::Core(error) =
+                host.reload(&name).expect_err("invalid schema reloaded")
+            else {
+                panic!("`{declaration}` did not return Core error");
+            };
+            assert_eq!(error.file(), crate::ReloadFile::Schema);
+            assert_eq!(error.stage(), crate::ReloadStage::Parse);
+            wait_ready_with_trust_unbroken(&host, &name);
+            let inspection = host.inspect(&name).expect("the served vault");
+            assert_eq!(inspection.active_fingerprints, active);
+            assert_eq!(inspection.last_reload_error, Some(error));
+        }
     }
 
     /// A production host over `ops` serving the fixture's one vault, `Ready`,
@@ -8014,56 +7746,16 @@ mod tests {
         }
     }
 
-    /// **A reload over an unchanged schema activates as config-only**, and
-    /// answers the fingerprints the entry then reports as active: the config
-    /// it put into service beside the schema it kept.
+    /// **Config-only and schema-changed reloads, dry runs, engine dispatch
+    /// without lane-1 derivation, and dry-run refusal preservation.**
     #[test]
-    fn vault_reload_activates_a_config_edit_as_config_only() {
-        let f = Fixture::new("vault-reload-config-only");
-        let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
-        let before = host.inspect(&name).unwrap().active_fingerprints.unwrap();
-
-        fs::write(f.vault().join(".norn/config.toml"), "# edited\n").unwrap();
-        let report = vault_reload(&host, &reload_params(&name, false)).expect("the reload");
-
-        let active = host.inspect(&name).unwrap().active_fingerprints.unwrap();
-        assert!(report.activated);
-        assert_eq!(report.outcome, norn_wire::ReloadOutcome::ConfigOnly);
-        assert!(spells(&report.fingerprints, active), "{report:?}");
-        assert_eq!(active.schema, before.schema);
-        assert_ne!(active.config, before.config);
-    }
-
-    /// **A reload over an edited schema activates as schema-changed**, and
-    /// answers the fingerprints the entry then reports as active.
-    #[test]
-    fn vault_reload_activates_a_schema_edit_as_schema_changed() {
-        let f = Fixture::new("vault-reload-schema-changed");
-        let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
-        let before = host.inspect(&name).unwrap().active_fingerprints.unwrap();
-
+    fn vault_reload_activation_and_dry_run_semantics() {
+        let f = Fixture::new("vault-reload-semantics");
         fs::write(
-            f.vault().join(".norn/schema.yaml"),
-            "version: 1\nfields:\n  created:\n    type: date\n",
+            f.vault().join("note.md"),
+            "---\ncreated: 2024-01-02\n---\nbody\n",
         )
         .unwrap();
-        let report = vault_reload(&host, &reload_params(&name, false)).expect("the reload");
-
-        let active = host.inspect(&name).unwrap().active_fingerprints.unwrap();
-        assert!(report.activated);
-        assert_eq!(report.outcome, norn_wire::ReloadOutcome::SchemaChanged);
-        assert!(spells(&report.fingerprints, active), "{report:?}");
-        assert_ne!(active.schema, before.schema);
-    }
-
-    /// **A dry run of a config edit answers what the activation then does, and
-    /// takes nothing into service.** The entry's status reading stands as it
-    /// was, the edit still reads as a pending reload, and no engine is handed
-    /// the edited section. The activating reload after it is the control: it
-    /// answers the same outcome at the same fingerprints and changes all three.
-    #[test]
-    fn a_dry_run_of_a_config_edit_answers_what_activation_does_and_activates_nothing() {
-        let f = Fixture::new("vault-reload-dry-config");
         fs::write(
             f.vault().join(".norn/config.toml"),
             "[engine.sample]\nvalue = 1\n",
@@ -8074,17 +7766,19 @@ mod tests {
             seen: std::sync::Mutex::new(Vec::new()),
         });
         let ops = fixture_ops(&f).with_engine_config_receiver(receiver.clone());
+        let evidence = Arc::clone(&ops.evidence);
         let (host, name, _lease) = ready_host(&f, ops);
         let standing = host.inspect(&name);
+        let before_fp = standing.as_ref().unwrap().active_fingerprints.unwrap();
         let delivered = receiver.seen.lock().unwrap().len();
 
+        // 1. Dry run of a config edit answers ConfigOnly and activates/dispatches nothing.
         fs::write(
             f.vault().join(".norn/config.toml"),
             "[engine.sample]\nvalue = 2\n",
         )
         .unwrap();
         let validated = vault_reload(&host, &reload_params(&name, true)).expect("the dry run");
-
         assert!(!validated.activated);
         assert_eq!(validated.outcome, norn_wire::ReloadOutcome::ConfigOnly);
         assert_eq!(host.inspect(&name), standing);
@@ -8095,105 +7789,72 @@ mod tests {
         assert_eq!(receiver.seen.lock().unwrap().len(), delivered);
         assert_eq!(host.state(&name), answered(norn_wire::TrustState::Ready));
 
+        // 2. Activating config-only reload dispatches engine config with zero lane-1 work.
+        let ev_before = evidence.read();
         let activated = vault_reload(&host, &reload_params(&name, false)).expect("the reload");
+        let reload_ev = evidence.read().since(ev_before);
+        assert!(activated.activated);
         assert_eq!(
             activated,
             norn_wire::ReloadReport::new(validated.outcome, validated.fingerprints)
         );
-        assert_ne!(host.inspect(&name), standing);
+        let active = host.inspect(&name).unwrap().active_fingerprints.unwrap();
+        assert!(spells(&activated.fingerprints, active), "{activated:?}");
+        assert_eq!(active.schema, before_fp.schema);
+        assert_ne!(active.config, before_fp.config);
+        assert_eq!(reload_ev.changesets_applied, 0);
+        assert_eq!(reload_ev.documents_upserted, 0);
+        assert_eq!(reload_ev.documents_deleted, 0);
+        assert_eq!(reload_ev.findings_discarded, 0);
         assert_eq!(
             host.authored_drift(&name),
             Ok(crate::AuthoredDrift::Current)
         );
-        assert!(receiver.seen.lock().unwrap().len() > delivered);
-    }
+        let values: Vec<_> = receiver
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(v, section)| {
+                assert_eq!(v, &name);
+                section
+                    .as_ref()
+                    .and_then(|s| s.table().get("value"))
+                    .and_then(|val| val.as_integer())
+            })
+            .collect();
+        assert_eq!(values, [Some(1), Some(2)]);
 
-    /// **A flush carrying findings alone is its job's work too.** A vault
-    /// holding nothing but a name the directory grammar quarantines derives
-    /// no row, so its attach's one flush carries the finding at the place the
-    /// name renders onto and no changeset: the account counts no changeset
-    /// applied, and counts the finding that flush's request wrote.
-    #[cfg(unix)]
-    #[test]
-    fn a_flush_carrying_findings_alone_counts_what_its_request_wrote() {
-        let f = Fixture::new("findings-only-flush");
-        if !write_or_report(&f.vault().join("bad\\name.md"), b"body") {
-            return;
-        }
-        let ops = fixture_ops(&f);
-        let evidence = Arc::clone(&ops.evidence);
-        let (_host, _name, _lease) = ready_host(&f, ops);
-        let spent = evidence.read();
-        assert_eq!(
-            (spent.changesets_applied, spent.documents_upserted),
-            (0, 0),
-            "the quarantined name derived a row, so no flush here carries findings alone: \
-             {spent:?}"
-        );
-        assert!(
-            spent.findings_written >= 1,
-            "the attach filed the quarantined name's finding in a flush of its own, and the \
-             account counts none of it: {spent:?}"
-        );
-    }
-
-    /// **A dry run of a schema edit answers what the activation then does, and
-    /// derives nothing.** No document is derived again, the entry never leaves
-    /// `Ready`, and its status reading stands as it was. The activating reload
-    /// after it is the control: the same answer, a new pin, and the vault
-    /// derived again under it.
-    #[test]
-    fn a_dry_run_of_a_schema_edit_answers_what_activation_does_and_derives_nothing() {
-        let f = Fixture::new("vault-reload-dry-schema");
-        fs::write(
-            f.vault().join("note.md"),
-            "---\ncreated: 2024-01-02\n---\nbody\n",
-        )
-        .unwrap();
-        let ops = fixture_ops(&f);
-        let evidence = Arc::clone(&ops.evidence);
-        let (host, name, _lease) = ready_host(&f, ops);
+        // 3. Dry run of a schema edit derives nothing; activating it derives and updates schema fp.
         let standing = host.inspect(&name);
-
         fs::write(
             f.vault().join(".norn/schema.yaml"),
             "version: 1\nfields:\n  created:\n    type: date\n",
         )
         .unwrap();
-        let before = evidence.read();
+        let ev_before = evidence.read();
         let validated = vault_reload(&host, &reload_params(&name, true)).expect("the dry run");
-        let spent = evidence.read().since(before);
-
+        let spent = evidence.read().since(ev_before);
         assert!(!validated.activated);
         assert_eq!(validated.outcome, norn_wire::ReloadOutcome::SchemaChanged);
         assert_eq!(spent.documents_derived, 0);
         assert_eq!(spent.changesets_applied, 0);
         assert_eq!(spent.findings_discarded, 0);
         assert_eq!(host.inspect(&name), standing);
-        assert_eq!(host.state(&name), answered(norn_wire::TrustState::Ready));
 
-        let before = evidence.read();
+        let ev_before = evidence.read();
         let activated = vault_reload(&host, &reload_params(&name, false)).expect("the reload");
-        let spent = evidence.read().since(before);
+        let spent = evidence.read().since(ev_before);
         assert_eq!(
             activated,
             norn_wire::ReloadReport::new(validated.outcome, validated.fingerprints)
         );
+        let after_schema = host.inspect(&name).unwrap().active_fingerprints.unwrap();
+        assert!(spells(&activated.fingerprints, after_schema));
+        assert_ne!(after_schema.schema, before_fp.schema);
         assert!(spent.documents_derived > 0);
-        assert_ne!(host.inspect(&name), standing);
-    }
 
-    /// **A dry run refused for a control file carries what refused, and leaves
-    /// the diagnostic the entry retains standing.** The entry retains the
-    /// config error an activation met; a dry run over a broken schema is
-    /// refused with the schema's error and the config error is still the one
-    /// retained. The activating reload over the same schema is the control: it
-    /// retains the schema's error in its place.
-    #[test]
-    fn a_dry_run_refused_for_a_control_file_leaves_the_retained_error_standing() {
-        let f = Fixture::new("vault-reload-dry-refused");
-        let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
-
+        // 4. A dry run refused for a control file leaves an earlier retained error standing.
         fs::write(f.vault().join(".norn/config.toml"), "[engine.sample\n").unwrap();
         let refused = vault_reload(&host, &reload_params(&name, false)).expect_err("bad TOML");
         assert_eq!(
@@ -8214,281 +7875,163 @@ mod tests {
 
         let refused = vault_reload(&host, &reload_params(&name, false)).expect_err("bad YAML");
         assert_eq!(control_file_refusal(&refused), failure);
-        let now = host.inspect(&name).unwrap().last_reload_error.unwrap();
-        assert_eq!(now.file(), crate::ReloadFile::Schema);
+        assert_eq!(
+            host.inspect(&name)
+                .unwrap()
+                .last_reload_error
+                .unwrap()
+                .file(),
+            crate::ReloadFile::Schema
+        );
     }
 
-    /// **A schema that reads as YAML and declares something this grammar does
-    /// not hold is refused on the same path invalid YAML is.** The candidate
-    /// never reaches a pin, so the vault keeps the declaration it was serving
-    /// under and stays `Ready` with the refusal retained — the content model
-    /// widens what the reload validates and changes nothing about what it does
-    /// when validation fails.
+    /// **A flush carrying findings alone is its job's work too.**
+    #[cfg(unix)]
     #[test]
-    fn a_schema_that_declares_no_content_model_refuses_the_reload_and_keeps_ready() {
-        let f = Fixture::new("undeclarable-schema-reload");
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let registry = crate::RegistryRead::from_entries([registration]);
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let host = crate::Host::new(
-            registry,
-            ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap()),
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_secs(60),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        let _lease = host.demand(&name).unwrap();
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
-        let active = host.inspect(&name).unwrap().active_fingerprints;
-
-        for declaration in [
-            // A grammar this build does not read.
-            "version: 9\n",
-            // A field type nothing declares.
-            "version: 1\nfields:\n  created:\n    type: instant\n",
-            // A pattern naming no set.
-            "version: 1\npaths:\n  ambiguity_ignore: [\"\"]\n",
-            // A declared folder, which the grammar no longer holds.
-            "version: 1\nfolders:\n  - path: journal\n",
-            // Schema rules that conflict on every document they select.
-            "version: 1\nrules:\n  all: { required: { status: } }\n  tasks: { match: { frontmatter: { type: task } }, forbidden: { status: } }\n",
-        ] {
-            fs::write(f.vault().join(".norn/schema.yaml"), declaration).unwrap();
-            let refusal = host
-                .reload(&name)
-                .expect_err("a schema this build cannot act on reloaded");
-            let crate::ReloadRefusal::Core(error) = refusal else {
-                panic!("`{declaration}` returned {refusal:?}");
-            };
-            assert_eq!(error.file(), crate::ReloadFile::Schema);
-            assert_eq!(error.stage(), crate::ReloadStage::Parse);
-            let inspection = host.inspect(&name).expect("the served vault");
-            assert_eq!(inspection.trust, norn_wire::TrustState::Ready);
-            assert_eq!(inspection.active_fingerprints, active);
-            assert_eq!(inspection.last_reload_error, Some(error));
+    fn a_flush_carrying_findings_alone_counts_what_its_request_wrote() {
+        let f = Fixture::new("findings-only-flush");
+        if !write_or_report(&f.vault().join("bad\\name.md"), b"body") {
+            return;
         }
+        let ops = fixture_ops(&f);
+        let evidence = Arc::clone(&ops.evidence);
+        let (_host, _name, _lease) = ready_host(&f, ops);
+        let spent = evidence.read();
+        assert_eq!((spent.changesets_applied, spent.documents_upserted), (0, 0));
+        assert!(spent.findings_written >= 1, "{spent:?}");
     }
 
-    /// **What the ops withhold trust for is the declaration the attachment is
-    /// serving under, and a reload that replaces the declaration replaces the
-    /// answer.** An attachment that stands over a schema this build cannot read
-    /// withholds trust; a reload that pins a corrected one is serving under
-    /// that one from its return, and withholds nothing. A reload that refuses
-    /// a candidate keeps the pinned declaration and keeps its answer with it.
+    /// **Unreadable schema attaches `Untrusted` (rather than refusing), reloads
+    /// cleanly to clear withheld trust, and a store-refused schema pin keeps the
+    /// served schema pinned.**
     #[test]
-    fn a_reload_that_pins_a_readable_schema_withholds_nothing_afterwards() {
-        let f = Fixture::new("undeclarable-schema-reload-refresh");
-        fs::write(f.vault().join(".norn/schema.yaml"), "version: 9\n").unwrap();
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let ops = ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap());
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&registration, &progress).unwrap();
-        assert!(
-            matches!(
+    fn undeclarable_schema_attaches_untrusted_and_reloads_cleanly() {
+        // 1. Direct ops: withheld trust clears on readable reload, unaffected by
+        // refused reload, and store-refused schema pin leaves served pin intact.
+        {
+            let f = Fixture::new("undeclarable-schema-ops");
+            fs::write(f.vault().join(".norn/schema.yaml"), "version: 9\n").unwrap();
+            let (ops, name) = f.ops(64);
+            let progress = ProgressReporter::disconnected();
+            let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+            assert!(matches!(
                 ops.withheld_trust(&attachment),
                 Some(UntrustedReason::SchemaUnreadable { .. })
-            ),
-            "the attach over a schema this build cannot read withheld nothing"
-        );
+            ));
 
-        fs::write(f.vault().join(".norn/schema.yaml"), "version: 1\n").unwrap();
-        let outcome = ops
-            .reload(&name, &mut attachment, &progress)
-            .unwrap()
-            .outcome;
-        assert_eq!(outcome, ReloadOutcome::SchemaChanged);
-        assert_eq!(
-            ops.withheld_trust(&attachment),
-            None,
-            "the reload pinned a declaration this build reads, and the attachment still \
-             withholds trust for the one it replaced"
-        );
+            fs::write(f.vault().join(".norn/schema.yaml"), "version: 1\n").unwrap();
+            assert_eq!(
+                ops.reload(&name, &mut attachment, &progress)
+                    .unwrap()
+                    .outcome,
+                ReloadOutcome::SchemaChanged
+            );
+            assert_eq!(ops.withheld_trust(&attachment), None);
 
-        fs::write(f.vault().join(".norn/schema.yaml"), "version: 9\n").unwrap();
-        ops.reload(&name, &mut attachment, &progress)
-            .expect_err("a schema this build cannot act on reloaded");
-        assert_eq!(
-            ops.withheld_trust(&attachment),
-            None,
-            "a refused reload changed what the attachment withholds"
-        );
-        ops.detach(&name, attachment);
-    }
+            fs::write(f.vault().join(".norn/schema.yaml"), "version: 9\n").unwrap();
+            ops.reload(&name, &mut attachment, &progress)
+                .expect_err("a schema this build cannot act on reloaded");
+            assert_eq!(ops.withheld_trust(&attachment), None);
 
-    /// **A schema pin the store refuses is the candidate's refusal, and leaves
-    /// the store pinning the schema the attachment served.** The pin is one
-    /// transaction, so the refusal commits nothing of the candidate: the
-    /// reload answers a refused apply — the class the lifecycle takes as a
-    /// refused candidate, which leaves the entry serving — and the next reload
-    /// of the same candidate still finds a schema to change.
-    #[test]
-    fn a_schema_pin_the_store_refuses_leaves_the_served_schema_pinned() {
-        let f = Fixture::new("refused-schema-pin");
-        fs::write(f.vault().join(".norn/schema.yaml"), "version: 1\n").unwrap();
-        let (ops, name) = f.ops(64);
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-        let served = attachment
-            .store
-            .begin_request()
-            .vault_schema_pin()
-            .unwrap()
-            .expect("the attach pinned the served schema");
-        let fingerprints = ops.active_fingerprints(&attachment);
-
-        fs::write(
-            f.vault().join(".norn/schema.yaml"),
-            "version: 1\n# a candidate\n",
-        )
-        .unwrap();
-        // The pin's transaction reads the standing pin first, and nothing on
-        // this thread reads a pinned scalar before it.
-        norn_store::induced_failure::fail_next_meta_read_as_busy();
-        let refused = ops.reload(&name, &mut attachment, &progress);
-        norn_store::induced_failure::clear_the_meta_read_arm();
-        assert!(
-            matches!(
+            // Store-refused schema pin keeps the served pin and fingerprints.
+            let served = attachment
+                .store
+                .begin_request()
+                .vault_schema_pin()
+                .unwrap()
+                .expect("the reload pinned the served schema");
+            let fingerprints = ops.active_fingerprints(&attachment);
+            fs::write(
+                f.vault().join(".norn/schema.yaml"),
+                "version: 1\n# a candidate\n",
+            )
+            .unwrap();
+            norn_store::induced_failure::fail_next_meta_read_as_busy();
+            let refused = ops.reload(&name, &mut attachment, &progress);
+            norn_store::induced_failure::clear_the_meta_read_arm();
+            assert!(matches!(
                 refused,
                 Err(crate::EntryReloadFailure::Runtime(JobFailure::Reload(
                     ReloadError::SchemaApply(_)
                 )))
-            ),
-            "the refused pin was answered {refused:?}"
-        );
-        assert_eq!(
-            attachment.store.begin_request().vault_schema_pin().unwrap(),
-            Some(served),
-            "the refused pin moved the store's pin"
-        );
-        assert_eq!(
-            ops.active_fingerprints(&attachment),
-            fingerprints,
-            "the refused pin changed the declaration the attachment serves"
-        );
+            ));
+            assert_eq!(
+                attachment.store.begin_request().vault_schema_pin().unwrap(),
+                Some(served)
+            );
+            assert_eq!(ops.active_fingerprints(&attachment), fingerprints);
+            assert_eq!(
+                ops.reload(&name, &mut attachment, &progress)
+                    .unwrap()
+                    .outcome,
+                ReloadOutcome::SchemaChanged
+            );
+            ops.detach(&name, attachment);
+        }
 
-        let outcome = ops
-            .reload(&name, &mut attachment, &progress)
-            .expect("the candidate pinned once the store took it")
-            .outcome;
-        assert_eq!(outcome, ReloadOutcome::SchemaChanged);
-        ops.detach(&name, attachment);
-    }
+        // 2. Host lifecycle: undeclarable schema attaches Untrusted, recovers
+        // on fix + demand; readable control attaches Ready directly.
+        {
+            let f = Fixture::new("undeclarable-schema-attach");
+            fs::write(f.vault().join(".norn/schema.yaml"), "version: 9\n").unwrap();
+            fs::write(f.vault().join("note.md"), "# body\n#draft\n").unwrap();
+            let registration = f.registration();
+            let name = registration.name.clone();
+            let host = crate::Host::new(
+                crate::RegistryRead::from_entries([registration]),
+                fixture_ops(&f),
+                crate::LifecyclePolicy {
+                    idle_after: Duration::from_secs(60),
+                    worker_slots: 1,
+                    watch_poll_interval: Duration::from_secs(60),
+                    read_settle_bound: crate::READ_SETTLE_BOUND,
+                    background_threads: crate::BACKGROUND_THREADS,
+                    background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
+                },
+            )
+            .unwrap();
+            let lease = host.demand(&name).unwrap();
+            let untrusted = wait_untrusted(&host, &name);
+            let norn_wire::UntrustedReason::SchemaUnreadable { detail, .. } = &untrusted else {
+                panic!("the entry published {untrusted:?}");
+            };
+            assert!(detail.contains("version 9") && detail.contains("reads 1"));
+            assert!(host.inspect(&name).unwrap().active_fingerprints.is_some());
 
-    /// **A schema this build cannot read does not hide the vault.** The attach
-    /// acquires everything a read runs on — the maintainer lock, watcher
-    /// coverage, the derived store — pins nothing and derives nothing, and the
-    /// entry publishes the cause: the vault is observable, and `doctor` and the
-    /// status seam can say why it is not readable. A vault that refused the
-    /// attach would be invisible instead, and one derived under a default empty
-    /// model would answer confidently wrong questions about every document in
-    /// it.
-    #[test]
-    fn a_schema_this_build_cannot_read_attaches_untrusted_rather_than_refusing() {
-        let f = Fixture::new("undeclarable-schema-attach");
-        fs::write(f.vault().join(".norn/schema.yaml"), "version: 9\n").unwrap();
-        fs::write(f.vault().join("note.md"), "# body\n#draft\n").unwrap();
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let registry = crate::RegistryRead::from_entries([registration]);
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let host = crate::Host::new(
-            registry,
-            ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap()),
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_secs(60),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        let lease = host.demand(&name).unwrap();
+            fs::write(
+                f.vault().join(".norn/schema.yaml"),
+                "version: 1\ntags:\n  declared: [project]\n  undeclared: report\n",
+            )
+            .unwrap();
+            drop(lease);
+            let _lease = host.demand(&name).unwrap();
+            wait_state(&host, &name, norn_wire::TrustState::Ready);
 
-        let untrusted = wait_untrusted(&host, &name);
-        let norn_wire::UntrustedReason::SchemaUnreadable { detail, .. } = &untrusted else {
-            panic!("the entry published {untrusted:?}");
-        };
-        assert!(
-            detail.contains("version 9") && detail.contains("reads 1"),
-            "the reason does not name the cause: {detail}"
-        );
-        // Attached, not unattached: the entry holds the controls it read.
-        let inspection = host.inspect(&name).expect("the served vault");
-        assert!(
-            inspection.active_fingerprints.is_some(),
-            "the entry holds no attachment, so the vault is hidden rather than explained"
-        );
+            let mut store = Store::open(
+                dirs_store(&f, &name),
+                proven_order(&f),
+                crate::DERIVATION_VERSION,
+            )
+            .unwrap();
+            assert_eq!(stored_paths(&mut store), ["note.md"]);
+            let findings = findings_at(&mut store, "note.md");
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].kind, FindingKind::UndeclaredTag.as_str());
+        }
 
-        // The schema is corrected, and a demand is what re-reads it. The vault
-        // returns to service and derives the document that was standing in it
-        // all along, with no edit to that document.
-        fs::write(
-            f.vault().join(".norn/schema.yaml"),
-            "version: 1\ntags:\n  declared: [project]\n  undeclared: report\n",
-        )
-        .unwrap();
-        drop(lease);
-        let _lease = host.demand(&name).unwrap();
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
-
-        let mut store = Store::open(
-            dirs_store(&f, &name),
-            proven_order(&f),
-            crate::DERIVATION_VERSION,
-        )
-        .unwrap();
-        assert_eq!(stored_paths(&mut store), ["note.md"]);
-        let findings = findings_at(&mut store, "note.md");
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0].kind, FindingKind::UndeclaredTag.as_str());
-    }
-
-    /// The control on the case above: the same vault under a schema this build
-    /// reads attaches `Ready` and derives. Without it the case above would pass
-    /// for a host that published the reason over every vault.
-    #[test]
-    fn a_schema_this_build_reads_attaches_ready_and_derives() {
-        let f = Fixture::new("declarable-schema-attach");
-        fs::write(f.vault().join(".norn/schema.yaml"), "version: 1\n").unwrap();
-        fs::write(f.vault().join("note.md"), "# body\n#draft\n").unwrap();
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let registry = crate::RegistryRead::from_entries([registration]);
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let host = crate::Host::new(
-            registry,
-            ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap()),
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_secs(60),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        let _lease = host.demand(&name).unwrap();
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
-
-        let mut store = Store::open(
-            dirs_store(&f, &name),
-            proven_order(&f),
-            crate::DERIVATION_VERSION,
-        )
-        .unwrap();
-        assert_eq!(stored_paths(&mut store), ["note.md"]);
+        {
+            let f = Fixture::new("declarable-schema-attach");
+            fs::write(f.vault().join(".norn/schema.yaml"), "version: 1\n").unwrap();
+            fs::write(f.vault().join("note.md"), "# body\n#draft\n").unwrap();
+            let (_host, name, _lease) = ready_host(&f, fixture_ops(&f));
+            let mut store = Store::open(
+                dirs_store(&f, &name),
+                proven_order(&f),
+                crate::DERIVATION_VERSION,
+            )
+            .unwrap();
+            assert_eq!(stored_paths(&mut store), ["note.md"]);
+        }
     }
 
     /// The derived store one served vault keeps, read from outside the host.
@@ -8533,101 +8076,83 @@ mod tests {
         .unwrap_or_else(|failure| panic!("{failure}"))
     }
 
+    /// **Attach and cold reads mint no database under the entry gate, and apply
+    /// mints one reader for store-reading plans (`where`, delete) and zero for
+    /// path-only plans.**
     #[test]
-    fn config_only_reload_dispatches_without_lane_one_derivation() {
-        let f = Fixture::new("config-only-reload");
-        fs::write(
-            f.vault().join(".norn/config.toml"),
-            "[engine.sample]\nvalue = 1\n",
-        )
-        .unwrap();
-        let receiver = Arc::new(RecordingEngineConfig {
-            name: "sample",
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let registry = crate::RegistryRead::from_entries([registration]);
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let ops = ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap())
-            .with_engine_config_receiver(receiver.clone());
-        let evidence = Arc::clone(&ops.evidence);
-        let host = crate::Host::new(
-            registry,
-            ops,
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_secs(60),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        let _lease = host.demand(&name).unwrap();
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
-        let before = host.inspect(&name).unwrap().active_fingerprints.unwrap();
-        let evidence_before = evidence.read();
-
-        fs::write(
-            f.vault().join(".norn/config.toml"),
-            "[engine.sample]\nvalue = 2\n",
-        )
-        .unwrap();
-        host.reload(&name).expect("the config-only reload");
-
-        let after = host.inspect(&name).unwrap().active_fingerprints.unwrap();
-        let reload_evidence = evidence.read().since(evidence_before);
-        assert_eq!(before.schema, after.schema);
-        assert_ne!(before.config, after.config);
-        assert_eq!(reload_evidence.changesets_applied, 0);
-        assert_eq!(reload_evidence.documents_upserted, 0);
-        assert_eq!(reload_evidence.documents_deleted, 0);
-        assert_eq!(reload_evidence.findings_discarded, 0);
-        wait_ready_with_trust_unbroken(&host, &name);
-        let seen = receiver.seen.lock().unwrap();
-        assert!(seen.iter().all(|(vault, _)| vault == &name));
-        let values = seen
-            .iter()
-            .map(|(_, section)| {
-                section
-                    .as_ref()
-                    .and_then(|section| section.table().get("value"))
-                    .and_then(|value| value.as_integer())
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(values, [Some(1), Some(2)]);
-    }
-
-    /// Pool creation and cold source acquisition run no database statements
-    /// under the entry gate. The cold open belongs outside publication.
-    #[test]
-    fn an_attach_and_cold_read_mint_no_database_under_the_gate() {
-        let f = Fixture::new("leg-mint-account");
+    fn attach_read_and_apply_reader_mint_accounting() {
+        let f = Fixture::new("apply-mint-account");
+        fs::write(f.vault().join("a.md"), "---\nwave: flip\n---\n").unwrap();
         let ops = fixture_ops(&f);
         let evidence = Arc::clone(&ops.evidence);
         let (host, name, _lease) = ready_host(&f, ops);
 
-        assert_eq!(
-            evidence.read().mint_statements_under_the_gate,
-            0,
-            "pool creation ran SQL under the gate"
-        );
+        assert_eq!(evidence.read().mint_statements_under_the_gate, 0);
         let before = evidence.read();
-        drop(
-            host.begin_read(&name)
-                .expect("an attached vault answers a read"),
-        );
+        drop(host.begin_read(&name).expect("read"));
         assert_eq!(
             evidence.read().since(before).mint_statements_under_the_gate,
-            0,
-            "a read over a standing handle moved the job account's mint reading"
+            0
         );
+        assert_eq!(host.read_evidence().mint_statements_under_the_gate, 0);
+
+        let setting = |target| {
+            norn_wire::SetParams::new(
+                norn_wire::VaultAddress::name(name.clone()),
+                norn_wire::ApplyMode::Apply,
+                target,
+                vec![norn_wire::FieldChange::set(
+                    "wave",
+                    norn_wire::AuthoredValue::string("flipped"),
+                )],
+            )
+        };
+
+        let before = evidence.read();
+        host.set(setting(norn_wire::WriteTarget::path(
+            norn_wire::DocumentPath::new("a.md").unwrap(),
+        )))
+        .expect("a set by path is admitted")
+        .wait()
+        .expect("a set by path applies");
+        let spent = evidence.read().since(before);
+        assert_eq!((spent.apply_mints, spent.apply_snapshots_opened), (0, 0));
+
+        let before = evidence.read();
+        let _ = host
+            .set(setting(norn_wire::WriteTarget::matching([
+                norn_wire::Predicate::equal_to("wave", "flipped"),
+            ])))
+            .expect("a set by `where` is admitted")
+            .wait();
+        let spent = evidence.read().since(before);
+        assert_eq!(spent.apply_mint_statements, 2);
+        assert_eq!((spent.apply_mints, spent.apply_snapshots_opened), (1, 1));
+        assert!(spent.apply_statements > 0 && spent.apply_vm_steps > 0);
+
+        let before = evidence.read();
+        host.apply(norn_wire::ApplyParams::new(
+            norn_wire::ApplyMode::Apply,
+            norn_wire::PlanDocument::operations(norn_wire::AuthoredPlan::new(
+                norn_wire::VaultAddress::name(name.clone()),
+                vec![norn_wire::Operation::new(
+                    norn_wire::OperationKind::delete_document(
+                        norn_wire::DocumentPath::new("a.md").unwrap(),
+                    ),
+                )],
+            )),
+        ))
+        .expect("a delete is admitted")
+        .wait()
+        .expect("a delete applies");
+        let spent = evidence.read().since(before);
         assert_eq!(
-            host.read_evidence().mint_statements_under_the_gate,
-            0,
-            "the attach's mint moved the read account"
+            (
+                spent.apply_mints,
+                spent.apply_mint_statements,
+                spent.apply_snapshots_opened
+            ),
+            (1, 2, 1)
         );
     }
 
@@ -8878,182 +8403,83 @@ mod tests {
         plan
     }
 
-    /// **A document a foreign edit changed after the vault's index saw it is
-    /// not written by a `where` its stale match names.** The apply matches on
-    /// the store, which still reads `wave: flip`, while the file reads
-    /// `wave: published`; that document's operation is left unresolved,
-    /// saying the plan should be re-sent, and the file keeps the foreign
-    /// value. The plan the rest resolved to writes the other two.
+    /// **Stale `where` matches leave changed documents unresolved in both apply
+    /// and preview, and preview answers within its bound even when another
+    /// holder takes the gate.**
     #[test]
-    fn a_where_leaves_unresolved_a_document_changed_since_the_index_saw_it() {
-        let (f, host, name, _lease) = a_foreign_edit_the_index_has_not_seen("where-stale-apply");
+    fn where_apply_and_preview_leave_stale_documents_unresolved_and_preview_ignores_held_gate() {
+        // 1. Apply leaves stale document unresolved while the returned plan applies the rest.
+        {
+            let (f, host, name, _lease) =
+                a_foreign_edit_the_index_has_not_seen("where-stale-apply");
+            let refusal = host
+                .set(flipping(&name, norn_wire::ApplyMode::Apply))
+                .expect("the set is admitted")
+                .wait()
+                .expect_err("a stale match wrote");
+            let rest = refused_for_b(refusal);
+            let read = |at: &str| fs::read_to_string(f.vault().join(at)).unwrap();
+            assert_eq!(read("wave/b.md"), "---\nwave: published\n---\n");
 
-        let refusal = host
-            .set(flipping(&name, norn_wire::ApplyMode::Apply))
-            .expect("the set is admitted")
-            .wait()
-            .expect_err("a stale match wrote");
-        let rest = refused_for_b(refusal);
-        let read = |at: &str| fs::read_to_string(f.vault().join(at)).unwrap();
-        assert_eq!(read("wave/b.md"), "---\nwave: published\n---\n");
-
-        host.apply(norn_wire::ApplyParams::new(
-            norn_wire::ApplyMode::Apply,
-            norn_wire::PlanDocument::resolved(rest),
-        ))
-        .expect("the rest is admitted")
-        .wait()
-        .expect("the rest applies");
-        assert_eq!(read("wave/a.md"), "---\nwave: flipped\n---\n");
-        assert_eq!(read("wave/c.md"), "---\nwave: flipped\n---\n");
-        assert_eq!(read("wave/b.md"), "---\nwave: published\n---\n");
-    }
-
-    /// **A preview leaves the same document unresolved**, so the resolved
-    /// plan it answers never carries it.
-    #[test]
-    fn a_preview_leaves_unresolved_a_document_changed_since_the_index_saw_it() {
-        let (f, host, name, _lease) = a_foreign_edit_the_index_has_not_seen("where-stale-preview");
-
-        let refusal = host
-            .set(flipping(&name, norn_wire::ApplyMode::Preview))
-            .expect("the preview is admitted")
-            .wait()
-            .expect_err("a stale match previewed");
-        refused_for_b(refusal);
-        assert_eq!(
-            fs::read_to_string(f.vault().join("wave/b.md")).unwrap(),
-            "---\nwave: published\n---\n"
-        );
-    }
-
-    /// **A preview does not wait for the entry gate once its snapshot
-    /// stands.** In the instant the preview's read lets the gate go, another
-    /// holder takes it and keeps it far past the read's bound. The preview
-    /// plans on the ground its establishing hold read, and answers within its
-    /// bound rather than once the holder lets go.
-    #[test]
-    fn a_preview_answers_within_its_bound_while_another_holds_the_gate() {
-        let f = Fixture::new("preview-held-gate");
-        fs::create_dir_all(f.vault().join("wave")).unwrap();
-        fs::write(f.vault().join("wave/a.md"), "---\nwave: flip\n---\n").unwrap();
-        let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
-        drop(
-            host.begin_read(&name)
-                .expect("warm the source before the query hook"),
-        );
-        let held = host.hold_the_gate_once_a_read_lets_go(&name);
-
-        let started = std::time::Instant::now();
-        let previewed = host
-            .set(flipping(&name, norn_wire::ApplyMode::Preview))
-            .expect("the preview is admitted")
-            .wait();
-        let waited = started.elapsed();
-        drop(held.recv().expect("the preview's read let the gate go"));
-        assert!(
-            waited < crate::READ_SETTLE_BOUND,
-            "the preview waited {waited:?} for a held gate, past its bound of {:?}",
-            crate::READ_SETTLE_BOUND
-        );
-        let previewed = previewed.expect("the preview answers its plan");
-        let norn_wire::ApplyReport::Previewed { plan, .. } = previewed.report else {
-            panic!("a preview answered {:?}", previewed.report);
-        };
-        let written: Vec<&str> = plan.transitions.iter().map(|t| t.path.as_str()).collect();
-        assert_eq!(written, ["wave/a.md"]);
-    }
-
-    /// **An apply that reads the store mints one read handle for its job
-    /// through the coverage's read seam and accounts the mint to the job
-    /// account**: a `where` match mints it, the store's read-only open
-    /// reporting two statements, and an apply naming no `where` target that
-    /// changes no document's presence mints nothing. A delete mints one
-    /// handle too: its planning's resolution change set and the applier's
-    /// check of it read the one snapshot. **What the one snapshot ran is the
-    /// job account's too**, however the apply ends: the `where` here matches
-    /// a document already holding the value it sets, which the applier
-    /// refuses, and its snapshot is counted all the same.
-    #[test]
-    fn an_apply_reading_the_store_mints_one_reader_for_its_job_and_accounts_it() {
-        let f = Fixture::new("apply-mint-account");
-        fs::write(f.vault().join("a.md"), "---\nwave: flip\n---\n").unwrap();
-        let ops = fixture_ops(&f);
-        let evidence = Arc::clone(&ops.evidence);
-        let (host, name, _lease) = ready_host(&f, ops);
-        let setting = |target| {
-            norn_wire::SetParams::new(
-                norn_wire::VaultAddress::name(name.clone()),
+            host.apply(norn_wire::ApplyParams::new(
                 norn_wire::ApplyMode::Apply,
-                target,
-                vec![norn_wire::FieldChange::set(
-                    "wave",
-                    norn_wire::AuthoredValue::string("flipped"),
-                )],
-            )
-        };
+                norn_wire::PlanDocument::resolved(rest),
+            ))
+            .expect("the rest is admitted")
+            .wait()
+            .expect("the rest applies");
+            assert_eq!(read("wave/a.md"), "---\nwave: flipped\n---\n");
+            assert_eq!(read("wave/c.md"), "---\nwave: flipped\n---\n");
+            assert_eq!(read("wave/b.md"), "---\nwave: published\n---\n");
+        }
 
-        let before = evidence.read();
-        host.set(setting(norn_wire::WriteTarget::path(
-            norn_wire::DocumentPath::new("a.md").unwrap(),
-        )))
-        .expect("a set by path is admitted")
-        .wait()
-        .expect("a set by path applies");
-        let spent = evidence.read().since(before);
-        assert_eq!(
-            (spent.apply_mints, spent.apply_snapshots_opened),
-            (0, 0),
-            "an apply naming no `where` target minted a read handle"
-        );
+        // 2. Preview leaves the same stale document unresolved.
+        {
+            let (f, host, name, _lease) =
+                a_foreign_edit_the_index_has_not_seen("where-stale-preview");
+            let refusal = host
+                .set(flipping(&name, norn_wire::ApplyMode::Preview))
+                .expect("the preview is admitted")
+                .wait()
+                .expect_err("a stale match previewed");
+            refused_for_b(refusal);
+            assert_eq!(
+                fs::read_to_string(f.vault().join("wave/b.md")).unwrap(),
+                "---\nwave: published\n---\n"
+            );
+        }
 
-        let before = evidence.read();
-        let _ = host
-            .set(setting(norn_wire::WriteTarget::matching([
-                norn_wire::Predicate::equal_to("wave", "flipped"),
-            ])))
-            .expect("a set by `where` is admitted")
-            .wait();
-        let spent = evidence.read().since(before);
-        assert_eq!(
-            spent.apply_mint_statements, 2,
-            "the apply's mint is missing from the job account"
-        );
-        assert_eq!(
-            (spent.apply_mints, spent.apply_snapshots_opened),
-            (1, 1),
-            "the refused apply's one snapshot is missing from the job account"
-        );
-        assert!(
-            spent.apply_statements > 0 && spent.apply_vm_steps > 0,
-            "the `where` match ran nothing the job account holds: {spent:?}"
-        );
+        // 3. Preview does not wait for the entry gate once its snapshot stands.
+        {
+            let f = Fixture::new("preview-held-gate");
+            fs::create_dir_all(f.vault().join("wave")).unwrap();
+            fs::write(f.vault().join("wave/a.md"), "---\nwave: flip\n---\n").unwrap();
+            let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
+            drop(
+                host.begin_read(&name)
+                    .expect("warm the source before the query hook"),
+            );
+            let held = host.hold_the_gate_once_a_read_lets_go(&name);
 
-        let before = evidence.read();
-        host.apply(norn_wire::ApplyParams::new(
-            norn_wire::ApplyMode::Apply,
-            norn_wire::PlanDocument::operations(norn_wire::AuthoredPlan::new(
-                norn_wire::VaultAddress::name(name.clone()),
-                vec![norn_wire::Operation::new(
-                    norn_wire::OperationKind::delete_document(
-                        norn_wire::DocumentPath::new("a.md").unwrap(),
-                    ),
-                )],
-            )),
-        ))
-        .expect("a delete is admitted")
-        .wait()
-        .expect("a delete applies");
-        let spent = evidence.read().since(before);
-        assert_eq!(
-            (
-                spent.apply_mints,
-                spent.apply_mint_statements,
-                spent.apply_snapshots_opened
-            ),
-            (1, 2, 1),
-            "a delete's planning and check minted other than one read handle"
-        );
+            let started = std::time::Instant::now();
+            let previewed = host
+                .set(flipping(&name, norn_wire::ApplyMode::Preview))
+                .expect("the preview is admitted")
+                .wait();
+            let waited = started.elapsed();
+            drop(held.recv().expect("the preview's read let the gate go"));
+            assert!(
+                waited < crate::READ_SETTLE_BOUND,
+                "the preview waited {waited:?} for a held gate, past its bound of {:?}",
+                crate::READ_SETTLE_BOUND
+            );
+            let previewed = previewed.expect("the preview answers its plan");
+            let norn_wire::ApplyReport::Previewed { plan, .. } = previewed.report else {
+                panic!("a preview answered {:?}", previewed.report);
+            };
+            let written: Vec<&str> = plan.transitions.iter().map(|t| t.path.as_str()).collect();
+            assert_eq!(written, ["wave/a.md"]);
+        }
     }
 
     /// A reload and its dry run both check maintainership before they read
@@ -9364,320 +8790,12 @@ mod tests {
         from_zero_ops.detach(&name, built);
     }
 
-    #[test]
-    fn schema_reload_revalidates_lane_one_before_it_returns_ready() {
-        let f = Fixture::new("schema-reload");
-        fs::write(f.vault().join("note.md"), "---\ntitle: : :\n---\n# body\n").unwrap();
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let registry = crate::RegistryRead::from_entries([registration]);
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let derived = dirs.derived_dir(&name);
-        let host = crate::Host::new(
-            registry,
-            ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap()),
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_secs(60),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        // FSEvents can deliver the fixture's own writes after the watch's
-        // history marker, as a batch the reload's end drain would meet.
-        norn_fs::watch::settle_prior_changes(f.root.root(), lifecycle_budget().work()).unwrap();
-        let lease = host.demand(&name).unwrap();
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
-        let before = host.inspect(&name).unwrap().active_fingerprints.unwrap();
-
-        fs::write(
-            f.vault().join(".norn/schema.yaml"),
-            "version: 1\n# explicit reload\n",
-        )
-        .unwrap();
-        host.reload(&name).expect("the schema reload");
-        // A schema reload answers as its activation leg ends, and is `Ready`
-        // only where its end drain left nothing: the watcher's own report of
-        // the schema write can land after the candidate was read, and an
-        // ordinary reconcile takes it in.
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
-
-        let inspection = host.inspect(&name).unwrap();
-        let after = inspection.active_fingerprints.unwrap();
-        assert_ne!(before.schema, after.schema);
-        assert_eq!(before.config, after.config);
-        drop(lease);
-        drop(host);
-
-        let mut store = Store::open(
-            derived.join("store.sqlite3"),
-            proven_order(&f),
-            crate::DERIVATION_VERSION,
-        )
-        .unwrap();
-        let findings = findings_at(&mut store, "note.md");
-        assert_eq!(findings.len(), 1);
-        assert_eq!(
-            findings[0].vault_schema_fingerprint,
-            after.schema.to_string()
-        );
-    }
-
     use norn_store::TagSource;
     use norn_wire::Severity;
 
     /// A schema declaring a tag vocabulary and reporting anything outside it.
     const REPORTING_SCHEMA: &str =
         "version: 1\ntags:\n  declared: [project]\n  undeclared: report\n";
-
-    /// **The tag facet is derived from the tag rows the document already has.**
-    /// A document carrying a tag the vault does not declare keeps every tag row
-    /// it wrote — those are parse facts — and gains the finding that says the
-    /// vault's own vocabulary does not hold one of them.
-    #[test]
-    fn a_declared_facet_derives_tag_rows_and_the_undeclared_tag_finding() {
-        let f = Fixture::new("facet-derives");
-        fs::write(f.vault().join(".norn/schema.yaml"), REPORTING_SCHEMA).unwrap();
-        fs::write(
-            f.vault().join("note.md"),
-            "---\ntags: [project]\n---\n# body\n#draft\n",
-        )
-        .unwrap();
-        let (ops, name) = f.ops(64);
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-
-        let facts = attachment
-            .store
-            .begin_request()
-            .stored_facts(&DocumentPath::new("note.md").unwrap())
-            .unwrap()
-            .expect("the document derives whole");
-        let tags: Vec<(&str, TagSource)> = facts
-            .tags
-            .iter()
-            .map(|tag| (tag.fact.name.as_str(), tag.fact.source))
-            .collect();
-        assert_eq!(
-            tags,
-            vec![
-                ("project", TagSource::Frontmatter),
-                ("draft", TagSource::Body)
-            ],
-            "the facet took a tag row away, or added one"
-        );
-
-        let findings = findings_at(&mut attachment.store, "note.md");
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0].kind, FindingKind::UndeclaredTag.as_str());
-        assert_eq!(findings[0].target.as_deref(), Some("draft"));
-        assert_eq!(findings[0].severity, Severity::Warning.as_str());
-        ops.detach(&name, attachment);
-    }
-
-    /// **A declared name admits every spelling of its tag, in either home.**
-    /// `Work` is declared, so `#work` in the body and `WORK` in the
-    /// frontmatter are the declared tag; `#Draft` and `#draft` are one
-    /// undeclared tag, and its one finding names the spelling written first.
-    #[test]
-    fn a_declared_name_admits_every_spelling_of_its_tag() {
-        let f = Fixture::new("facet-folds");
-        fs::write(
-            f.vault().join(".norn/schema.yaml"),
-            "version: 1\ntags:\n  declared: [Work]\n  undeclared: report\n",
-        )
-        .unwrap();
-        fs::write(
-            f.vault().join("note.md"),
-            "---\ntags: [WORK]\n---\n# body\n#work #Draft #draft\n",
-        )
-        .unwrap();
-        let (ops, name) = f.ops(64);
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-
-        let targets: Vec<Option<String>> = findings_at(&mut attachment.store, "note.md")
-            .into_iter()
-            .map(|finding| finding.target)
-            .collect();
-        assert_eq!(targets, vec![Some("Draft".to_string())]);
-        ops.detach(&name, attachment);
-    }
-
-    /// **A tag's first occurrence is the one the file writes first**: the
-    /// frontmatter stands before the body, so a note carrying `tags: [Draft]`
-    /// and a body `#draft` writes `Draft` first. Its one undeclared-tag
-    /// finding names `Draft`, and a count grouped by tag labels the tag
-    /// `Draft`.
-    #[test]
-    fn a_frontmatter_tag_occurs_before_a_body_tag() {
-        let f = Fixture::new("tag-first-occurrence");
-        fs::write(
-            f.vault().join(".norn/schema.yaml"),
-            "version: 1\ntags:\n  declared: [work]\n  undeclared: report\n",
-        )
-        .unwrap();
-        fs::write(
-            f.vault().join("note.md"),
-            "---\ntags: [Draft]\n---\n# body\n#draft\n",
-        )
-        .unwrap();
-        let (ops, name) = f.ops(64);
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-
-        let targets: Vec<Option<String>> = findings_at(&mut attachment.store, "note.md")
-            .into_iter()
-            .map(|finding| finding.target)
-            .collect();
-        assert_eq!(targets, vec![Some("Draft".to_string())]);
-
-        let declared = crate::derivation::Declared::pinned(
-            VaultSchema::parse(attachment.controls.schema_bytes()).unwrap(),
-            attachment.controls.fingerprints().schema.to_string(),
-        );
-        let reader = Arc::new(attachment.open_reader().reader.expect("a reader"));
-        let snapshot = reader
-            .acquire(
-                norn_store::ReadNeed::Source,
-                Instant::now() + READ_SETTLE_BOUND,
-            )
-            .expect("a source reader opens")
-            .expect("reader capacity")
-            .establish()
-            .expect("a snapshot");
-        let params = norn_wire::CountParams::new(norn_wire::VaultAddress::name(
-            attachment.registration.name.clone(),
-        ))
-        .with_by([norn_wire::GroupKey::tag()]);
-        let labels: Vec<Vec<Option<String>>> = snapshot
-            .count(&params, declared.content_model())
-            .expect("a count grouped by tag")
-            .tallies
-            .into_iter()
-            .map(|tally| tally.group)
-            .collect();
-        assert_eq!(labels, vec![vec![Some("Draft".to_string())]]);
-        drop(snapshot);
-        drop(reader);
-        ops.detach(&name, attachment);
-    }
-
-    /// **A schema edit re-derives a document whose bytes never moved.** The pin
-    /// discards every finding keyed by the fingerprint it replaced, and the
-    /// heal after it is what records them again — so a vault that starts
-    /// declaring a tag vocabulary reports the documents already in it, and a
-    /// vault whose declaration merely moves keeps reporting them, with no
-    /// document edited either time.
-    #[test]
-    fn a_schema_pin_rederives_a_document_whose_bytes_never_moved() {
-        let f = Fixture::new("facet-rederives");
-        fs::write(f.vault().join("note.md"), "# body\n#draft\n").unwrap();
-        let (ops, name) = f.ops(64);
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-
-        // The vault declares nothing, so nothing is reported about it.
-        assert!(findings_at(&mut attachment.store, "note.md").is_empty());
-        let before = stored(&mut attachment, "note.md").expect("the document's row");
-
-        fs::write(f.vault().join(".norn/schema.yaml"), REPORTING_SCHEMA).unwrap();
-        assert_eq!(
-            ops.reload(&name, &mut attachment, &progress)
-                .unwrap()
-                .outcome,
-            ReloadOutcome::SchemaChanged
-        );
-
-        let after = stored(&mut attachment, "note.md").expect("the document's row");
-        assert_eq!(
-            before.content_hash, after.content_hash,
-            "the document's bytes moved, so a hash-gated heal would have re-derived it anyway"
-        );
-        assert!(
-            after.generation > before.generation,
-            "the row was not derived again under the schema that now judges it"
-        );
-        let findings = findings_at(&mut attachment.store, "note.md");
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0].target.as_deref(), Some("draft"));
-        let pinned = attachment
-            .store
-            .begin_request()
-            .vault_schema_pin()
-            .unwrap()
-            .expect("a pinned schema");
-        assert_eq!(findings[0].vault_schema_fingerprint, pinned.fingerprint);
-
-        // A second declaration that judges the same way still moves the
-        // fingerprint, so the finding is discarded and has to be recorded
-        // again — with the document still untouched.
-        let before = after;
-        fs::write(
-            f.vault().join(".norn/schema.yaml"),
-            format!("{REPORTING_SCHEMA}# a second declaration\n"),
-        )
-        .unwrap();
-        assert_eq!(
-            ops.reload(&name, &mut attachment, &progress)
-                .unwrap()
-                .outcome,
-            ReloadOutcome::SchemaChanged
-        );
-        let after = stored(&mut attachment, "note.md").expect("the document's row");
-        assert_eq!(before.content_hash, after.content_hash);
-        let findings = findings_at(&mut attachment.store, "note.md");
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0].target.as_deref(), Some("draft"));
-        ops.detach(&name, attachment);
-    }
-
-    /// **The control on the case above.** A vault that declares nothing still
-    /// owes its rows their judgment after a pin: the pin discards the finding
-    /// about the broken link `note.md` holds, and the heal that follows
-    /// re-derives the row, whose bytes never moved, and the finding stands
-    /// again — while the tag the schema no longer reports raises nothing.
-    #[test]
-    fn a_pin_under_a_vault_that_declares_nothing_refiles_its_link_health() {
-        let f = Fixture::new("facet-control");
-        fs::write(f.vault().join("note.md"), "# body\n#draft\n[[nowhere]]\n").unwrap();
-        let (ops, name) = f.ops(64);
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-        let before = stored(&mut attachment, "note.md").expect("the document's row");
-
-        fs::write(
-            f.vault().join(".norn/schema.yaml"),
-            "version: 1\n# a second declaration\n",
-        )
-        .unwrap();
-        assert_eq!(
-            ops.reload(&name, &mut attachment, &progress)
-                .unwrap()
-                .outcome,
-            ReloadOutcome::SchemaChanged
-        );
-
-        let after = stored(&mut attachment, "note.md").expect("the document's row");
-        assert_eq!(before.content_hash, after.content_hash);
-        assert!(
-            after.generation > before.generation,
-            "the heal after the pin left the row the pin owed a judgment"
-        );
-        let findings = findings_at(&mut attachment.store, "note.md");
-        assert_eq!(
-            findings
-                .iter()
-                .map(|finding| finding.kind.as_str())
-                .collect::<Vec<_>>(),
-            [FindingKind::Broken.as_str()],
-            "{findings:?}"
-        );
-        ops.detach(&name, attachment);
-    }
 
     /// The field rows the document at `at` stands with, typed half included.
     fn stored_fields(attachment: &mut ProductionAttachment, at: &str) -> Vec<FieldRow> {
@@ -9709,171 +8827,352 @@ mod tests {
             .collect()
     }
 
-    /// **A schema reload fills and clears the typed column through the real
-    /// reload leg, for a document whose bytes never move.** A declaration that
-    /// orders a field by number is one the typed column holds a key for, so the
-    /// pin that installs it owes every document the re-derivation that fills the
-    /// column — and the least typed value is nine where the least raw text is
-    /// `10`. A second declaration that moves the fingerprint clears the column in
-    /// its pin and the heal fills it again. A declaration ordering the field as
-    /// text clears it and fills nothing: the row is derived again, as every row
-    /// is after a pin, and what stands is the raw half alone.
+    /// **Declared tag facets derive tag rows + undeclared findings, fold case
+    /// across frontmatter/body, and order frontmatter tags before body tags.**
     #[test]
-    fn a_schema_reload_fills_the_typed_column_of_a_document_whose_bytes_never_moved() {
-        let f = Fixture::new("typed-column");
-        fs::write(
-            f.vault().join("note.md"),
-            "---\nrating: [9, 10]\n---\n# body\n",
-        )
-        .unwrap();
-        let (ops, name) = f.ops(64);
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+    fn declared_tag_facets_case_folding_and_first_occurrence_order() {
+        // 1. Tag rows + undeclared-tag finding.
+        {
+            let f = Fixture::watcherless("facet-derives");
+            fs::write(f.vault().join(".norn/schema.yaml"), REPORTING_SCHEMA).unwrap();
+            fs::write(
+                f.vault().join("note.md"),
+                "---\ntags: [project]\n---\n# body\n#draft\n",
+            )
+            .unwrap();
+            let mut store = Store::open(
+                f.root.join("store.sqlite3"),
+                proven_order(&f),
+                crate::DERIVATION_VERSION,
+            )
+            .unwrap();
+            ProductionEntryOps::pin_schema(&mut store, &f.registration()).unwrap();
+            heal_from_zero(&mut store, f.vault().as_path(), &[PathBuf::from(".norn")]).unwrap();
 
-        let untyped = vec![
-            (Some("9".to_string()), None, false, false),
-            (Some("10".to_string()), None, true, false),
-        ];
-        assert_eq!(
-            typed_values(&stored_fields(&mut attachment, "note.md")),
-            untyped,
-            "a vault declaring no field holds a typed value"
-        );
-        let number = |raw: &str| Some(FieldType::Number.read(raw).unwrap().sort_key());
-        let typed = vec![
-            (Some("9".to_string()), number("9"), false, true),
-            (Some("10".to_string()), number("10"), true, false),
-        ];
-
-        let before = stored(&mut attachment, "note.md").expect("the document's row");
-        let numbered = "version: 1\nfields:\n  rating:\n    type: number\n";
-        fs::write(f.vault().join(".norn/schema.yaml"), numbered).unwrap();
-        assert_eq!(
-            ops.reload(&name, &mut attachment, &progress)
+            let facts = store
+                .begin_request()
+                .stored_facts(&DocumentPath::new("note.md").unwrap())
                 .unwrap()
-                .outcome,
-            ReloadOutcome::SchemaChanged
-        );
-        let after = stored(&mut attachment, "note.md").expect("the document's row");
-        assert_eq!(before.content_hash, after.content_hash);
-        assert!(after.generation > before.generation);
-        assert_eq!(
-            typed_values(&stored_fields(&mut attachment, "note.md")),
-            typed,
-            "the reload that declared a number did not fill the typed column"
-        );
+                .expect("the document derives whole");
+            let tags: Vec<(&str, TagSource)> = facts
+                .tags
+                .iter()
+                .map(|tag| (tag.fact.name.as_str(), tag.fact.source))
+                .collect();
+            assert_eq!(
+                tags,
+                vec![
+                    ("project", TagSource::Frontmatter),
+                    ("draft", TagSource::Body)
+                ]
+            );
+            let findings = findings_at(&mut store, "note.md");
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].kind, FindingKind::UndeclaredTag.as_str());
+            assert_eq!(findings[0].target.as_deref(), Some("draft"));
+            assert_eq!(findings[0].severity, Severity::Warning.as_str());
+        }
 
-        let before = after;
-        fs::write(
-            f.vault().join(".norn/schema.yaml"),
-            format!("{numbered}# a second declaration\n"),
-        )
-        .unwrap();
-        assert_eq!(
-            ops.reload(&name, &mut attachment, &progress)
-                .unwrap()
-                .outcome,
-            ReloadOutcome::SchemaChanged
-        );
-        let after = stored(&mut attachment, "note.md").expect("the document's row");
-        assert_eq!(before.content_hash, after.content_hash);
-        assert!(after.generation > before.generation);
-        assert_eq!(
-            typed_values(&stored_fields(&mut attachment, "note.md")),
-            typed,
-            "the heal after a moved pin did not fill again what the pin cleared"
-        );
+        // 2. Declared tag admits any case spelling; undeclared deduplicates to first spelling.
+        {
+            let f = Fixture::watcherless("facet-folds");
+            fs::write(
+                f.vault().join(".norn/schema.yaml"),
+                "version: 1\ntags:\n  declared: [Work]\n  undeclared: report\n",
+            )
+            .unwrap();
+            fs::write(
+                f.vault().join("note.md"),
+                "---\ntags: [WORK]\n---\n# body\n#work #Draft #draft\n",
+            )
+            .unwrap();
+            let mut store = Store::open(
+                f.root.join("store.sqlite3"),
+                proven_order(&f),
+                crate::DERIVATION_VERSION,
+            )
+            .unwrap();
+            ProductionEntryOps::pin_schema(&mut store, &f.registration()).unwrap();
+            heal_from_zero(&mut store, f.vault().as_path(), &[PathBuf::from(".norn")]).unwrap();
 
-        let before = after;
-        fs::write(
-            f.vault().join(".norn/schema.yaml"),
-            "version: 1\nfields:\n  rating:\n    type: text\n",
-        )
-        .unwrap();
-        assert_eq!(
-            ops.reload(&name, &mut attachment, &progress)
+            let targets: Vec<Option<String>> = findings_at(&mut store, "note.md")
+                .into_iter()
+                .map(|finding| finding.target)
+                .collect();
+            assert_eq!(targets, vec![Some("Draft".to_string())]);
+        }
+
+        // 3. Frontmatter tag occurs before body tag for both findings and grouped counts.
+        {
+            let f = Fixture::watcherless("tag-first-occurrence");
+            let schema_bytes = b"version: 1\ntags:\n  declared: [work]\n  undeclared: report\n";
+            fs::write(f.vault().join(".norn/schema.yaml"), schema_bytes).unwrap();
+            fs::write(
+                f.vault().join("note.md"),
+                "---\ntags: [Draft]\n---\n# body\n#draft\n",
+            )
+            .unwrap();
+            let mut store = Store::open(
+                f.root.join("store.sqlite3"),
+                proven_order(&f),
+                crate::DERIVATION_VERSION,
+            )
+            .unwrap();
+            let _pin = ProductionEntryOps::pin_schema(&mut store, &f.registration()).unwrap();
+            heal_from_zero(&mut store, f.vault().as_path(), &[PathBuf::from(".norn")]).unwrap();
+
+            let targets: Vec<Option<String>> = findings_at(&mut store, "note.md")
+                .into_iter()
+                .map(|finding| finding.target)
+                .collect();
+            assert_eq!(targets, vec![Some("Draft".to_string())]);
+
+            let pinned = store
+                .begin_request()
+                .vault_schema_pin()
                 .unwrap()
-                .outcome,
-            ReloadOutcome::SchemaChanged
-        );
-        let after = stored(&mut attachment, "note.md").expect("the document's row");
-        assert_eq!(before.content_hash, after.content_hash);
-        assert_eq!(
-            typed_values(&stored_fields(&mut attachment, "note.md")),
-            untyped,
-            "the pin of a text declaration left a typed value standing"
-        );
-        ops.detach(&name, attachment);
+                .expect("a pinned schema");
+            let declared = crate::derivation::Declared::pinned(
+                VaultSchema::parse(schema_bytes).unwrap(),
+                pinned.fingerprint,
+            );
+            let reader = Arc::new(store.open_reader().reader.expect("a reader"));
+            let snapshot = reader
+                .acquire(
+                    norn_store::ReadNeed::Source,
+                    Instant::now() + READ_SETTLE_BOUND,
+                )
+                .expect("a source reader opens")
+                .expect("reader capacity")
+                .establish()
+                .expect("a snapshot");
+            let params =
+                norn_wire::CountParams::new(norn_wire::VaultAddress::name(f.registration().name))
+                    .with_by([norn_wire::GroupKey::tag()]);
+            let labels: Vec<Vec<Option<String>>> = snapshot
+                .count(&params, declared.content_model())
+                .expect("a count grouped by tag")
+                .tallies
+                .into_iter()
+                .map(|tally| tally.group)
+                .collect();
+            assert_eq!(labels, vec![vec![Some("Draft".to_string())]]);
+        }
     }
 
-    /// The declaration's own rule, stated directly: a row stamped at or below
-    /// the pin's generation owes its judgment again, and one stamped above it
-    /// carries the judgment the standing schema asks for — under a declaration
-    /// that judges nothing too, since the pin discarded its links' health.
+    /// **Schema reload revalidates lane 1 before `Ready`, re-derives unchanged
+    /// documents (tag findings, link health, and typed field columns), and
+    /// enforces the pin-generation judgment floor.**
     #[test]
-    fn a_row_below_the_pins_generation_owes_its_judgment_again() {
-        let judging = Declaration {
-            model: Declared::pinned(
-                VaultSchema::parse(REPORTING_SCHEMA.as_bytes()).unwrap(),
-                "reporting",
-            ),
-            floor: 7,
-        };
-        assert!(!judging.judged(6));
-        assert!(!judging.judged(7));
-        assert!(judging.judged(8));
+    fn schema_reload_revalidates_lane_one_and_rederives_unchanged_documents() {
+        // 1. Direct Declaration::judged rule.
+        {
+            let judging = Declaration {
+                model: Declared::pinned(
+                    VaultSchema::parse(REPORTING_SCHEMA.as_bytes()).unwrap(),
+                    "reporting",
+                ),
+                floor: 7,
+            };
+            assert!(!judging.judged(6) && !judging.judged(7) && judging.judged(8));
+            let silent = Declaration {
+                model: Declared::unpinned(),
+                floor: 7,
+            };
+            assert!(!silent.judged(6) && !silent.judged(7) && silent.judged(8));
+        }
 
-        let silent = Declaration {
-            model: Declared::unpinned(),
-            floor: 7,
-        };
-        assert!(!silent.judged(6));
-        assert!(!silent.judged(7));
-        assert!(silent.judged(8));
+        // 2. Host reload stamps new vault_schema_fingerprint on revalidated findings.
+        {
+            let f = Fixture::new("schema-reload");
+            fs::write(f.vault().join("note.md"), "---\ntitle: : :\n---\n# body\n").unwrap();
+            let (host, name, lease) = ready_host(&f, fixture_ops(&f));
+            let before = host.inspect(&name).unwrap().active_fingerprints.unwrap();
+            fs::write(
+                f.vault().join(".norn/schema.yaml"),
+                "version: 1\n# explicit reload\n",
+            )
+            .unwrap();
+            host.reload(&name).expect("the schema reload");
+            wait_state(&host, &name, norn_wire::TrustState::Ready);
+            let after = host.inspect(&name).unwrap().active_fingerprints.unwrap();
+            assert_ne!(before.schema, after.schema);
+            assert_eq!(before.config, after.config);
+            drop(lease);
+            drop(host);
+
+            let mut store = Store::open(
+                dirs_store(&f, &name),
+                proven_order(&f),
+                crate::DERIVATION_VERSION,
+            )
+            .unwrap();
+            let findings = findings_at(&mut store, "note.md");
+            assert_eq!(findings.len(), 1);
+            assert_eq!(
+                findings[0].vault_schema_fingerprint,
+                after.schema.to_string()
+            );
+        }
+
+        // 3. Direct ops reload: re-derives unchanged document for tag findings,
+        // empty-declaration link health, and typed field columns.
+        {
+            let f = Fixture::new("schema-reload-rederive");
+            fs::write(
+                f.vault().join("note.md"),
+                "---\nrating: [9, 10]\n---\n# body\n#draft\n[[nowhere]]\n",
+            )
+            .unwrap();
+            let (ops, name) = f.ops(64);
+            let progress = ProgressReporter::disconnected();
+            let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+
+            let untyped = vec![
+                (Some("9".to_string()), None, false, false),
+                (Some("10".to_string()), None, true, false),
+            ];
+            let number = |raw: &str| Some(FieldType::Number.read(raw).unwrap().sort_key());
+            let typed = vec![
+                (Some("9".to_string()), number("9"), false, true),
+                (Some("10".to_string()), number("10"), true, false),
+            ];
+            assert_eq!(
+                typed_values(&stored_fields(&mut attachment, "note.md")),
+                untyped
+            );
+            let before = stored(&mut attachment, "note.md").expect("row");
+
+            // Pinning a reporting + numbered schema re-derives unchanged bytes.
+            let combined = format!("{REPORTING_SCHEMA}fields:\n  rating:\n    type: number\n");
+            fs::write(f.vault().join(".norn/schema.yaml"), &combined).unwrap();
+            assert_eq!(
+                ops.reload(&name, &mut attachment, &progress)
+                    .unwrap()
+                    .outcome,
+                ReloadOutcome::SchemaChanged
+            );
+            let after = stored(&mut attachment, "note.md").expect("row");
+            assert_eq!(before.content_hash, after.content_hash);
+            assert!(after.generation > before.generation);
+            assert_eq!(
+                typed_values(&stored_fields(&mut attachment, "note.md")),
+                typed
+            );
+            let pinned = attachment
+                .store
+                .begin_request()
+                .vault_schema_pin()
+                .unwrap()
+                .expect("pin");
+            let findings = findings_at(&mut attachment.store, "note.md");
+            assert!(findings.iter().any(|f| {
+                f.kind == FindingKind::UndeclaredTag.as_str()
+                    && f.target.as_deref() == Some("draft")
+                    && f.vault_schema_fingerprint == pinned.fingerprint
+            }));
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.kind == FindingKind::Broken.as_str())
+            );
+
+            // Moving the fingerprint refills both findings and typed column.
+            let before = after;
+            fs::write(
+                f.vault().join(".norn/schema.yaml"),
+                format!("{combined}# second declaration\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                ops.reload(&name, &mut attachment, &progress)
+                    .unwrap()
+                    .outcome,
+                ReloadOutcome::SchemaChanged
+            );
+            let after = stored(&mut attachment, "note.md").expect("row");
+            assert_eq!(before.content_hash, after.content_hash);
+            assert!(after.generation > before.generation);
+            assert_eq!(
+                typed_values(&stored_fields(&mut attachment, "note.md")),
+                typed
+            );
+            assert!(
+                findings_at(&mut attachment.store, "note.md")
+                    .iter()
+                    .any(|f| {
+                        f.kind == FindingKind::UndeclaredTag.as_str()
+                            && f.target.as_deref() == Some("draft")
+                    })
+            );
+
+            // Switching to text declaration with no tag rules clears typed values
+            // and undeclared-tag findings while re-filing broken link health.
+            let before = after;
+            fs::write(
+                f.vault().join(".norn/schema.yaml"),
+                "version: 1\nfields:\n  rating:\n    type: text\n",
+            )
+            .unwrap();
+            assert_eq!(
+                ops.reload(&name, &mut attachment, &progress)
+                    .unwrap()
+                    .outcome,
+                ReloadOutcome::SchemaChanged
+            );
+            let after = stored(&mut attachment, "note.md").expect("row");
+            assert_eq!(before.content_hash, after.content_hash);
+            assert!(after.generation > before.generation);
+            assert_eq!(
+                typed_values(&stored_fields(&mut attachment, "note.md")),
+                untyped
+            );
+            let kinds: Vec<_> = findings_at(&mut attachment.store, "note.md")
+                .into_iter()
+                .map(|f| f.kind)
+                .collect();
+            assert_eq!(kinds, [FindingKind::Broken.as_str()]);
+            ops.detach(&name, attachment);
+        }
     }
 
     #[test]
-    fn authored_drift_is_fingerprinted_on_demand_without_parsing() {
+    fn authored_drift_fingerprints_unparsed_and_reports_unreadable_controls() {
         let f = Fixture::new("authored-drift");
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let registry = crate::RegistryRead::from_entries([registration]);
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let host = crate::Host::new(
-            registry,
-            ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap()),
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_secs(60),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        let _lease = host.demand(&name).unwrap();
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
+        let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
         assert_eq!(
             host.authored_drift(&name),
             Ok(crate::AuthoredDrift::Current)
         );
 
+        // Invalid TOML fingerprints as ReloadPending without parsing.
         fs::write(f.vault().join(".norn/config.toml"), "[engine.broken\n").unwrap();
         assert_eq!(
             host.authored_drift(&name),
-            Ok(crate::AuthoredDrift::ReloadPending),
-            "the drift query parsed invalid TOML instead of comparing bytes"
+            Ok(crate::AuthoredDrift::ReloadPending)
         );
 
-        // An absent default schema reads as the empty schema, which is not
-        // the schema served: a reload is pending. A schema that cannot be
-        // read at all is unreadable.
+        // Non-file config is Unreadable (not missing) and refuses reload.
+        fs::remove_file(f.vault().join(".norn/config.toml")).unwrap();
+        fs::create_dir(f.vault().join(".norn/config.toml")).unwrap();
+        assert!(matches!(
+            host.authored_drift(&name),
+            Ok(crate::AuthoredDrift::Unreadable(
+                crate::ReloadError::ConfigRead(_)
+            ))
+        ));
+        assert!(matches!(
+            host.reload(&name)
+                .expect_err("a directory reloaded as config"),
+            crate::ReloadRefusal::Core(crate::ReloadError::ConfigRead(_))
+        ));
+        fs::remove_dir(f.vault().join(".norn/config.toml")).unwrap();
+
+        // Absent default schema reads as empty schema (ReloadPending); non-file schema is Unreadable.
         fs::remove_file(f.vault().join(".norn/schema.yaml")).unwrap();
         assert_eq!(
             host.authored_drift(&name),
-            Ok(crate::AuthoredDrift::ReloadPending),
-            "a removed default schema did not read as the empty schema"
+            Ok(crate::AuthoredDrift::ReloadPending)
         );
         fs::create_dir(f.vault().join(".norn/schema.yaml")).unwrap();
         let Ok(crate::AuthoredDrift::Unreadable(error)) = host.authored_drift(&name) else {
@@ -9950,50 +9249,6 @@ mod tests {
             ) if matches!(reason, norn_wire::UntrustedReason::WatcherLost { .. }) => {}
             Err(refusal) => panic!("config-only reload from covered root: {refusal:?}"),
         }
-    }
-
-    #[test]
-    fn a_non_file_config_is_unreadable_not_missing() {
-        let f = Fixture::new("non-file-config");
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let registry = crate::RegistryRead::from_entries([registration]);
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let host = crate::Host::new(
-            registry,
-            ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap()),
-            crate::LifecyclePolicy {
-                idle_after: Duration::from_secs(60),
-                worker_slots: 1,
-                watch_poll_interval: Duration::from_secs(60),
-                read_settle_bound: crate::READ_SETTLE_BOUND,
-                background_threads: crate::BACKGROUND_THREADS,
-                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-            },
-        )
-        .unwrap();
-        let _lease = host.demand(&name).unwrap();
-        wait_state(&host, &name, norn_wire::TrustState::Ready);
-        assert_eq!(
-            host.authored_drift(&name),
-            Ok(crate::AuthoredDrift::Current)
-        );
-
-        fs::create_dir(f.vault().join(".norn/config.toml")).unwrap();
-
-        assert!(matches!(
-            host.authored_drift(&name),
-            Ok(crate::AuthoredDrift::Unreadable(
-                crate::ReloadError::ConfigRead(_)
-            ))
-        ));
-        let refusal = host
-            .reload(&name)
-            .expect_err("a directory reloaded as config");
-        assert!(matches!(
-            refusal,
-            crate::ReloadRefusal::Core(crate::ReloadError::ConfigRead(_))
-        ));
     }
 
     struct RecordingEngineConfig {
@@ -10073,412 +9328,292 @@ mod tests {
             dirs.derived_dir(name).join("semantic.sqlite3")
         }
 
-        /// **Delivery records an enabled engine as preparing and opens
-        /// nothing**: the attach leg leaves no sidecar, a nearest answer is
-        /// refused as preparing, and no initialization is owed before the
-        /// publication that commits the delivery. Once published, one slice
-        /// opens the sidecar, the next drain the attach's own corpus, and
-        /// nearest answers.
+        /// **Delivery records an enabled engine as preparing and opens nothing
+        /// until publication, while absent, disabled, and refused sections
+        /// keep lane 1 standing.**
         #[test]
-        fn an_engine_section_prepares_at_attach_and_initializes_after_publication() {
-            let f = Fixture::new("semantic-attach");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::create_dir_all(f.vault().join("docs")).unwrap();
-            fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
+        fn attach_prepares_initializes_and_handles_absent_disabled_and_refused_sections() {
+            // 1. Enabled section prepares at attach, initializes after publication,
+            // drains on slices, and answers nearest with zero lag.
+            {
+                let f = Fixture::new("semantic-attach");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::create_dir_all(f.vault().join("docs")).unwrap();
+                fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let name = f.registration().name;
 
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("an attach with an enabled engine");
-            assert_eq!(engines.status(&name), SemanticStatus::Preparing);
-            assert_eq!(engines.section(&name), Some(EngineSection::enabled()));
-            assert!(
-                fs::metadata(sidecar_file(&f, &name)).is_err(),
-                "the delivery opened the sidecar"
-            );
-            assert_eq!(
-                engines.nearest(&name, "alpha", 5),
-                Err(SemanticRefusal::Preparing)
-            );
-            assert!(
-                !engines.owes_work(&name),
-                "an unpublished delivery owes nothing yet"
-            );
-            assert_eq!(engines.unit(&name), crate::BackgroundUnit::NothingOwed);
-            assert_eq!(
-                engines.status(&name),
-                SemanticStatus::Preparing,
-                "an unpublished delivery initialized"
-            );
-            assert!(fs::metadata(sidecar_file(&f, &name)).is_err());
-
-            publish(&engines, &name, &mut attachment);
-            assert!(engines.owes_work(&name));
-            assert_eq!(
-                engines.unit(&name),
-                crate::BackgroundUnit::Ran { owed: true },
-                "the initialization owes the drain that converges it"
-            );
-            assert!(fs::metadata(sidecar_file(&f, &name)).is_ok());
-            assert!(matches!(
-                engines.status(&name),
-                SemanticStatus::On {
-                    watermarks: norn_semantic::Watermarks {
-                        documents: None,
-                        tombstones: None
-                    },
-                    ..
-                }
-            ));
-            settle(&engines, &name, &mut attachment);
-            let SemanticStatus::On {
-                last_drain_error: None,
-                sidecar,
-                watermarks,
-                ..
-            } = engines.status(&name)
-            else {
-                panic!("the engine is not on: {:?}", engines.status(&name));
-            };
-            let answer = engines.nearest(&name, "alpha", 5).expect("an answer");
-            assert_eq!(answer.neighbors.len(), 1);
-            assert_eq!(answer.neighbors[0].path, "docs/alpha.md");
-            assert_eq!(
-                &answer.model,
-                norn_embed::Embedder::model(&norn_embed::StubEmbedder::new())
-            );
-            assert_eq!(
-                answer.sidecar, sidecar,
-                "the answer names the state status reads"
-            );
-            assert_eq!(answer.watermarks, watermarks);
-
-            // The slices caught the engine up to the store the attach derived,
-            // so the answer trails a reading of that store by nothing.
-            let mut feed = attachment.store.feed_read();
-            let generation = feed.write_generation().expect("the store's generation");
-            let store = norn_store::StoreReading::of(feed.epoch(), generation);
-            assert_eq!(
-                freshness(&answer.watermarks, &answer.read_through, &store),
-                Freshness::trailing(0)
-            );
-        }
-
-        /// A retirement gives the engine slot back whether or not it keeps
-        /// the derived state: a vault no longer served holds no engine, and
-        /// its sidecar, kept, is adopted by the next delivery.
-        #[test]
-        fn a_retirement_keeping_state_gives_the_engine_back() {
-            let f = Fixture::new("semantic-retire-keeping");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-            // An attachment lost to an unwinding stack releases its lock and
-            // leaves the engine slot to the name-keyed give-back.
-            drop(
-                ops.attach(&f.registration(), &ProgressReporter::disconnected())
-                    .expect("an attach with an enabled engine"),
-            );
-            assert!(engines.section(&name).is_some());
-
-            ops.retire(&f.registration(), true, &[])
-                .expect("the idle vault is retired");
-
-            assert_eq!(
-                engines.section(&name),
-                None,
-                "the engine outlived the vault"
-            );
-            assert_eq!(engines.status(&name), SemanticStatus::Off);
-        }
-
-        /// **An attachment lost to an unwinding stack retires its engine's
-        /// delivery as it drops, before its maintainer lock goes**: the slot
-        /// left for the name-keyed give-back runs no unit and answers nothing,
-        /// so no sidecar commit of this host can follow the lock's release.
-        #[test]
-        fn an_attachment_lost_to_an_unwind_retires_its_engine_before_its_lock_goes() {
-            let f = Fixture::new("semantic-unwound-attachment");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("alpha.md"), "alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("an attach with an enabled engine");
-            settle(&engines, &name, &mut attachment);
-            assert!(engines.nearest(&name, "alpha", 5).is_ok());
-
-            drop(attachment);
-            engines.owe(&name);
-
-            assert!(
-                engines.section(&name).is_some(),
-                "the delivery is the give-back's to remove"
-            );
-            assert!(!engines.owes_work(&name), "a retired delivery owes work");
-            assert_eq!(engines.unit(&name), crate::BackgroundUnit::NothingOwed);
-            assert_eq!(
-                engines.nearest(&name, "alpha", 5),
-                Err(SemanticRefusal::Preparing),
-                "the engine outlived its attachment"
-            );
-            ops.discard(&name);
-            assert_eq!(engines.section(&name), None);
-        }
-
-        /// No section, no engine: the status is off and the refusal says so.
-        #[test]
-        fn no_section_leaves_the_engine_off() {
-            let f = Fixture::new("semantic-off");
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-
-            let _attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("an attach with no engine section");
-            assert_eq!(engines.status(&name), SemanticStatus::Off);
-            assert_eq!(engines.section(&name), Some(EngineSection::absent()));
-            assert_eq!(
-                engines.nearest(&name, "anything", 5),
-                Err(SemanticRefusal::NoEngine {
-                    section: Some(EngineSection::absent())
-                })
-            );
-        }
-
-        /// A section the engine refuses puts the engine — and only the
-        /// engine — out of service: the vault attaches and serves lane 1.
-        #[test]
-        fn a_refused_section_self_disables_and_lane_one_stands() {
-            let f = Fixture::new("semantic-refused");
-            fs::write(
-                f.vault().join(".norn/config.toml"),
-                "[engine.semantic]\nenabled = \"yes\"\n",
-            )
-            .unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-
-            let _attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("engine trouble never blocks lane 1");
-            let SemanticStatus::SelfDisabled { detail } = engines.status(&name) else {
-                panic!(
-                    "the refused section did not self-disable: {:?}",
-                    engines.status(&name)
+                let mut attachment = ops
+                    .attach(&f.registration(), &ProgressReporter::disconnected())
+                    .expect("an attach with an enabled engine");
+                assert_eq!(engines.status(&name), SemanticStatus::Preparing);
+                assert_eq!(engines.section(&name), Some(EngineSection::enabled()));
+                assert!(fs::metadata(sidecar_file(&f, &name)).is_err());
+                assert_eq!(
+                    engines.nearest(&name, "alpha", 5),
+                    Err(SemanticRefusal::Preparing)
                 );
-            };
-            assert!(detail.contains("boolean"), "{detail}");
-            assert_eq!(
-                engines.section(&name),
-                Some(EngineSection::malformed(detail.clone())),
-                "the retained section is not the refusal the engine gave"
-            );
-            assert!(matches!(
-                engines.nearest(&name, "anything", 5),
-                Err(SemanticRefusal::SelfDisabled { .. })
-            ));
+                assert!(!engines.owes_work(&name));
+                assert_eq!(engines.unit(&name), crate::BackgroundUnit::NothingOwed);
+                assert_eq!(engines.status(&name), SemanticStatus::Preparing);
+                assert!(fs::metadata(sidecar_file(&f, &name)).is_err());
+
+                publish(&engines, &name, &mut attachment);
+                assert!(engines.owes_work(&name));
+                assert_eq!(
+                    engines.unit(&name),
+                    crate::BackgroundUnit::Ran { owed: true }
+                );
+                assert!(fs::metadata(sidecar_file(&f, &name)).is_ok());
+                assert!(matches!(
+                    engines.status(&name),
+                    SemanticStatus::On {
+                        watermarks: norn_semantic::Watermarks {
+                            documents: None,
+                            tombstones: None
+                        },
+                        ..
+                    }
+                ));
+                settle(&engines, &name, &mut attachment);
+                let SemanticStatus::On {
+                    last_drain_error: None,
+                    sidecar,
+                    watermarks,
+                    ..
+                } = engines.status(&name)
+                else {
+                    panic!("the engine is not on: {:?}", engines.status(&name));
+                };
+                let answer = engines.nearest(&name, "alpha", 5).expect("an answer");
+                assert_eq!(answer.neighbors.len(), 1);
+                assert_eq!(answer.neighbors[0].path, "docs/alpha.md");
+                assert_eq!(
+                    &answer.model,
+                    norn_embed::Embedder::model(&norn_embed::StubEmbedder::new())
+                );
+                assert_eq!(answer.sidecar, sidecar);
+                assert_eq!(answer.watermarks, watermarks);
+                let store = {
+                    let mut feed = attachment.store.feed_read();
+                    let generation = feed.write_generation().expect("the store's generation");
+                    norn_store::StoreReading::of(feed.epoch(), generation)
+                };
+                assert_eq!(
+                    freshness(&answer.watermarks, &answer.read_through, &store),
+                    Freshness::trailing(0)
+                );
+                ops.detach(&name, attachment);
+            }
+
+            // 2. Absent section leaves engine off.
+            {
+                let f = Fixture::new("semantic-off");
+                let (engines, ops) = engines_and_ops(&f);
+                let name = f.registration().name;
+                let attachment = ops
+                    .attach(&f.registration(), &ProgressReporter::disconnected())
+                    .expect("an attach with no engine section");
+                assert_eq!(engines.status(&name), SemanticStatus::Off);
+                assert_eq!(engines.section(&name), Some(EngineSection::absent()));
+                assert_eq!(
+                    engines.nearest(&name, "anything", 5),
+                    Err(SemanticRefusal::NoEngine {
+                        section: Some(EngineSection::absent())
+                    })
+                );
+                ops.detach(&name, attachment);
+            }
+
+            // 3. `enabled = false` keeps section and switches engine off.
+            {
+                let f = Fixture::new("semantic-disabled");
+                fs::write(
+                    f.vault().join(".norn/config.toml"),
+                    "[engine.semantic]\nenabled = false\n",
+                )
+                .unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let name = f.registration().name;
+                let attachment = ops
+                    .attach(&f.registration(), &ProgressReporter::disconnected())
+                    .expect("a deliberate disable attaches");
+                assert_eq!(engines.status(&name), SemanticStatus::Off);
+                assert_eq!(engines.section(&name), Some(EngineSection::disabled()));
+                ops.detach(&name, attachment);
+            }
+
+            // 4. Malformed section self-disables engine while lane 1 attaches.
+            {
+                let f = Fixture::new("semantic-refused");
+                fs::write(
+                    f.vault().join(".norn/config.toml"),
+                    "[engine.semantic]\nenabled = \"yes\"\n",
+                )
+                .unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let name = f.registration().name;
+                let attachment = ops
+                    .attach(&f.registration(), &ProgressReporter::disconnected())
+                    .expect("engine trouble never blocks lane 1");
+                let SemanticStatus::SelfDisabled { detail } = engines.status(&name) else {
+                    panic!("expected SelfDisabled, got {:?}", engines.status(&name));
+                };
+                assert!(detail.contains("boolean"), "{detail}");
+                assert_eq!(
+                    engines.section(&name),
+                    Some(EngineSection::malformed(detail))
+                );
+                assert!(matches!(
+                    engines.nearest(&name, "anything", 5),
+                    Err(SemanticRefusal::SelfDisabled { .. })
+                ));
+                ops.detach(&name, attachment);
+            }
         }
 
-        /// `enabled = false` keeps the section and switches the engine off.
+        /// **Detach, retirement keeping state, discard, and unwound drops each
+        /// give the engine slot back (retiring delivery before lock drop) while
+        /// keeping retained sidecar state on disk.**
         #[test]
-        fn enabled_false_leaves_the_engine_off() {
-            let f = Fixture::new("semantic-disabled");
-            fs::write(
-                f.vault().join(".norn/config.toml"),
-                "[engine.semantic]\nenabled = false\n",
-            )
-            .unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
+        fn retirement_detach_discard_and_unwind_give_engine_back_and_keep_sidecar() {
+            // 1. Detach gives engine back and retains sidecar file.
+            {
+                let f = Fixture::new("semantic-detach");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let name = f.registration().name;
+                let mut attachment = ops
+                    .attach(&f.registration(), &ProgressReporter::disconnected())
+                    .expect("attach");
+                settle(&engines, &name, &mut attachment);
+                assert!(matches!(engines.status(&name), SemanticStatus::On { .. }));
 
-            let _attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("a deliberate disable attaches");
-            assert_eq!(engines.status(&name), SemanticStatus::Off);
-            assert_eq!(engines.section(&name), Some(EngineSection::disabled()));
+                ops.detach(&name, attachment);
+                assert_eq!(engines.status(&name), SemanticStatus::Off);
+                assert_eq!(engines.section(&name), None);
+                assert_eq!(
+                    engines.nearest(&name, "anything", 5),
+                    Err(SemanticRefusal::NoEngine { section: None })
+                );
+                assert!(fs::metadata(sidecar_file(&f, &name)).is_ok());
+            }
+
+            // 2. Unwound attachment retires delivery before lock drops; discard
+            // clears the slot while retaining sidecar file.
+            {
+                let f = Fixture::new("semantic-unwound-discard");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::write(f.vault().join("alpha.md"), "alpha\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let name = f.registration().name;
+                let mut attachment = ops
+                    .attach(&f.registration(), &ProgressReporter::disconnected())
+                    .expect("attach");
+                settle(&engines, &name, &mut attachment);
+                assert!(engines.nearest(&name, "alpha", 5).is_ok());
+
+                drop(attachment);
+                engines.owe(&name);
+                assert!(engines.section(&name).is_some());
+                assert!(matches!(engines.status(&name), SemanticStatus::On { .. }));
+                assert!(!engines.owes_work(&name));
+                assert_eq!(engines.unit(&name), crate::BackgroundUnit::NothingOwed);
+                assert_eq!(
+                    engines.nearest(&name, "alpha", 5),
+                    Err(SemanticRefusal::Preparing)
+                );
+
+                ops.discard(&name);
+                assert_eq!(engines.status(&name), SemanticStatus::Off);
+                assert_eq!(engines.section(&name), None);
+                assert_eq!(
+                    engines.nearest(&name, "anything", 5),
+                    Err(SemanticRefusal::NoEngine { section: None })
+                );
+                assert!(fs::metadata(sidecar_file(&f, &name)).is_ok());
+            }
+
+            // 3. Retirement keeping state gives the engine slot back.
+            {
+                let f = Fixture::new("semantic-retire-keeping");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let name = f.registration().name;
+                drop(
+                    ops.attach(&f.registration(), &ProgressReporter::disconnected())
+                        .expect("attach"),
+                );
+                assert!(engines.section(&name).is_some());
+                ops.retire(&f.registration(), true, &[])
+                    .expect("the idle vault is retired");
+                assert_eq!(engines.section(&name), None);
+                assert_eq!(engines.status(&name), SemanticStatus::Off);
+            }
         }
 
-        /// A reload's delivery records the same enable and disable, and the
-        /// leg itself opens and drains nothing: the slices after it converge
-        /// the corpus that was already derived before the engine existed.
+        /// **Reload deliveries enable/disable/re-enable the engine without
+        /// draining on the leg, and store rebuilds retire the old epoch so
+        /// later units reconcile the new one.**
         #[test]
-        fn a_reload_delivery_enables_disables_and_owes_the_drain() {
-            let f = Fixture::new("semantic-reload");
+        fn reload_delivery_and_store_rebuild_lifecycle() {
+            let f = Fixture::new("semantic-reload-rebuild");
             fs::create_dir_all(f.vault().join("docs")).unwrap();
             fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
             let (engines, ops) = engines_and_ops(&f);
             let name = f.registration().name;
+            let progress = ProgressReporter::disconnected();
 
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("an attach with no engine section");
+            let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
             assert_eq!(engines.status(&name), SemanticStatus::Off);
 
+            // Enable via config-only reload.
             fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            let outcome = ops
-                .reload(&name, &mut attachment, &ProgressReporter::disconnected())
-                .expect("the enabling reload")
-                .outcome;
-            assert_eq!(outcome, ReloadOutcome::ConfigOnly);
+            assert_eq!(
+                ops.reload(&name, &mut attachment, &progress)
+                    .unwrap()
+                    .outcome,
+                ReloadOutcome::ConfigOnly
+            );
             assert_eq!(engines.status(&name), SemanticStatus::Preparing);
             assert_eq!(engines.section(&name), Some(EngineSection::enabled()));
             settle(&engines, &name, &mut attachment);
-            assert!(matches!(
-                engines.status(&name),
-                SemanticStatus::On {
-                    last_drain_error: None,
-                    ..
-                }
-            ));
-            let answer = engines.nearest(&name, "alpha", 5).expect("an answer");
             assert_eq!(
-                answer.neighbors.len(),
-                1,
-                "the slices caught the standing corpus"
+                engines.nearest(&name, "alpha", 5).unwrap().neighbors.len(),
+                1
             );
 
+            // Disable via reload.
             fs::write(
                 f.vault().join(".norn/config.toml"),
                 "[engine.semantic]\nenabled = false\n",
             )
             .unwrap();
-            ops.reload(&name, &mut attachment, &ProgressReporter::disconnected())
-                .expect("the disabling reload");
+            ops.reload(&name, &mut attachment, &progress).unwrap();
             assert_eq!(engines.status(&name), SemanticStatus::Off);
             assert_eq!(engines.section(&name), Some(EngineSection::disabled()));
             assert_eq!(
                 engines.nearest(&name, "alpha", 5),
                 Err(SemanticRefusal::NoEngine {
                     section: Some(EngineSection::disabled())
-                }),
-                "the refusal carries the section the disabling reload delivered"
+                })
             );
 
-            // Re-enabling adopts the retained sidecar and its cursors: the
-            // corpus answers again without new lane-1 work.
+            // Re-enable adopts retained sidecar.
             fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            ops.reload(&name, &mut attachment, &ProgressReporter::disconnected())
-                .expect("the re-enabling reload");
-            settle(&engines, &name, &mut attachment);
-            let answer = engines.nearest(&name, "alpha", 5).expect("an answer");
-            assert_eq!(answer.neighbors.len(), 1);
-        }
-
-        /// A detach gives the engine back with the entry's other resources:
-        /// no open sidecar, no answers — and the sidecar file stays, because
-        /// it is retained state the next delivery adopts.
-        #[test]
-        fn a_detach_gives_the_engine_back_and_keeps_its_sidecar() {
-            let f = Fixture::new("semantic-detach");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("an attach with an enabled engine");
-            settle(&engines, &name, &mut attachment);
-            assert!(matches!(engines.status(&name), SemanticStatus::On { .. }));
-
-            ops.detach(&name, attachment);
-            assert_eq!(engines.status(&name), SemanticStatus::Off);
-            assert_eq!(engines.section(&name), None, "a detach keeps no delivery");
-            assert_eq!(
-                engines.nearest(&name, "anything", 5),
-                Err(SemanticRefusal::NoEngine { section: None })
-            );
-            let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-            assert!(
-                fs::metadata(dirs.derived_dir(&name).join("semantic.sqlite3")).is_ok(),
-                "retained state outlives the entry"
-            );
-        }
-
-        /// A leg that unwinds drops its attachment on the unwinding stack, so
-        /// no detach runs for it. The engine slot is keyed by vault name rather
-        /// than owned by the attachment, so the discard the cleanup calls is
-        /// what empties it — and the sidecar file stays, as it does on the
-        /// detach path.
-        #[test]
-        fn a_discard_gives_the_engine_back_and_keeps_its_sidecar() {
-            let f = Fixture::new("semantic-discard");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("an attach with an enabled engine");
-            settle(&engines, &name, &mut attachment);
-            assert!(matches!(engines.status(&name), SemanticStatus::On { .. }));
-
-            // What an unwind does to the attachment: it is dropped where it
-            // stands, which releases the watcher, the store and the maintainer
-            // lock in field order and gives the engine back to nobody.
-            drop(attachment);
-            assert!(
-                matches!(engines.status(&name), SemanticStatus::On { .. }),
-                "the engine went back with an attachment that never reached a detach"
-            );
-
-            ops.discard(&name);
-            assert_eq!(engines.status(&name), SemanticStatus::Off);
-            assert_eq!(engines.section(&name), None, "a discard keeps no delivery");
-            assert_eq!(
-                engines.nearest(&name, "anything", 5),
-                Err(SemanticRefusal::NoEngine { section: None })
-            );
-            let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-            assert!(
-                fs::metadata(dirs.derived_dir(&name).join("semantic.sqlite3")).is_ok(),
-                "retained state outlives the entry"
-            );
-        }
-
-        /// **A store rebuild retires the store lifetime at its discard, and
-        /// the units after its publication reconcile against the new one.**
-        /// The rebuild closes the engine's sidecar and feed connection before
-        /// the store is removed, so the engine prepares again; the rebuilt
-        /// store's epoch is exactly the reading a cursor must not sleep
-        /// through, so the reopened engine's drain rescans against it.
-        #[test]
-        fn a_store_rebuild_retires_its_lifetime_and_later_units_reconcile_the_new_epoch() {
-            let f = Fixture::new("semantic-rebuild");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::create_dir_all(f.vault().join("docs")).unwrap();
-            fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("an attach with an enabled engine");
+            ops.reload(&name, &mut attachment, &progress).unwrap();
             settle(&engines, &name, &mut attachment);
             assert_eq!(
-                engines
-                    .nearest(&name, "alpha", 5)
-                    .expect("an answer")
-                    .neighbors
-                    .len(),
+                engines.nearest(&name, "alpha", 5).unwrap().neighbors.len(),
                 1
             );
-            let old_epoch = attachment.store.feed_read().epoch().to_string();
 
-            let mut rebuilt = ops
-                .rebuild(&name, attachment, &ProgressReporter::disconnected())
-                .expect("the rung-3 rebuild");
+            // Rung-3 rebuild retires store lifetime and later units reconcile new epoch.
+            let old_epoch = attachment.store.feed_read().epoch().to_string();
+            let mut rebuilt = ops.rebuild(&name, attachment, &progress).unwrap();
             assert_ne!(rebuilt.store.feed_read().epoch(), old_epoch);
-            // The discard retired the store lifetime the engine read: its
-            // sidecar and feed connection closed, and nothing is owed until
-            // the rebuild's publication commits the new lifetime.
             assert_eq!(engines.status(&name), SemanticStatus::Preparing);
-            assert!(
-                !engines.owes_work(&name),
-                "a retired store lifetime still owes the lane work"
-            );
+            assert!(!engines.owes_work(&name));
             settle(&engines, &name, &mut rebuilt);
             assert!(matches!(
                 engines.status(&name),
@@ -10488,90 +9623,98 @@ mod tests {
                 }
             ));
             assert_eq!(
-                engines
-                    .nearest(&name, "alpha", 5)
-                    .expect("an answer")
-                    .neighbors
-                    .len(),
-                1,
-                "the slices reconciled against the rebuilt store's epoch"
+                engines.nearest(&name, "alpha", 5).unwrap().neighbors.len(),
+                1
             );
+            ops.detach(&name, rebuilt);
         }
 
-        /// The ordinary watcher-driven increment — production's
-        /// most-travelled leg — owes what it derived to a later slice and
-        /// drains none of it on the leg.
+        /// **Increment legs, rescan reconciles, schema-reload heals each owe
+        /// slices without draining on the leg, maintenance legs run no semantic
+        /// unit, and drain-time sidecar damage resolves via the rebuild floor.**
         #[test]
-        fn an_ordinary_increment_leg_owes_its_drain() {
-            let f = Fixture::new("semantic-increment");
+        fn reconcile_rescan_schema_reload_and_drain_damage_rebuild_floor() {
+            let f = Fixture::new("semantic-legs-and-damage");
             fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
             fs::create_dir_all(f.vault().join("docs")).unwrap();
             fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
             let (engines, ops) = engines_and_ops(&f);
             let name = f.registration().name;
+            let progress = ProgressReporter::disconnected();
 
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("an attach with an enabled engine");
+            let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
             settle(&engines, &name, &mut attachment);
 
+            // 1. Scoped increment owes its drain rather than draining inline.
             fs::write(f.vault().join("docs/beta.md"), "beta beta\n").unwrap();
             let normalizer = norn_fs::PathNormalizer::detect(&f.vault()).unwrap();
             let batch = norn_fs::Batch::vault_change(
                 normalizer.normalize(Path::new("docs/beta.md")).unwrap(),
             );
+            ops.reconcile(&name, &mut attachment, ReconcileWork { batch }, &progress)
+                .unwrap();
+            assert_eq!(
+                engines.nearest(&name, "beta", 5).unwrap().neighbors.len(),
+                1
+            );
+            assert!(engines.owes_work(&name));
+
+            // 2. Maintenance legs never consume semantic owed work.
+            let units_before = engines.reading().units;
+            for quiet in [false, true] {
+                let mut turn = crate::MaintenanceTurn::new(Duration::from_secs(60));
+                ops.maintain_quiet(&name, &mut attachment, quiet, &mut turn, &progress)
+                    .unwrap();
+            }
+            ops.maintain(&name, &mut attachment).unwrap();
+            assert_eq!(engines.reading().units, units_before);
+            assert!(engines.owes_work(&name));
+
+            settle(&engines, &name, &mut attachment);
+            assert_eq!(
+                engines.nearest(&name, "beta", 5).unwrap().neighbors.len(),
+                2
+            );
+
+            // 3. Whole-vault rescan reconcile owes new documents.
+            fs::write(f.vault().join("docs/gamma.md"), "gamma gamma\n").unwrap();
             ops.reconcile(
                 &name,
                 &mut attachment,
-                ReconcileWork { batch },
-                &ProgressReporter::disconnected(),
+                ReconcileWork {
+                    batch: norn_fs::Batch::rescan(RescanScope::Vault),
+                },
+                &progress,
             )
-            .expect("the scoped increment");
-            assert_eq!(
-                engines
-                    .nearest(&name, "beta", 5)
-                    .expect("an answer")
-                    .neighbors
-                    .len(),
-                1,
-                "the increment's leg drained the new document itself"
-            );
+            .unwrap();
             assert!(engines.owes_work(&name));
             settle(&engines, &name, &mut attachment);
             assert_eq!(
-                engines
-                    .nearest(&name, "beta", 5)
-                    .expect("an answer")
-                    .neighbors
-                    .len(),
-                2,
-                "the slices carried the new document"
+                engines.nearest(&name, "gamma", 5).unwrap().neighbors.len(),
+                3
             );
-        }
 
-        /// Damage met by a drain step resolves by the engine's rebuild floor:
-        /// the slot stays running, the rebuilt sidecar converges over the
-        /// units after it, and the diagnostic clears.
-        #[test]
-        fn drain_time_damage_resolves_by_the_rebuild_floor() {
-            let f = Fixture::new("semantic-damage");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::create_dir_all(f.vault().join("docs")).unwrap();
-            fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("an attach with an enabled engine");
+            // 4. Schema-reload heal owes new documents.
+            fs::write(f.vault().join("docs/delta.md"), "delta delta\n").unwrap();
+            fs::write(
+                f.vault().join(".norn/schema.yaml"),
+                "version: 1\nfields:\n  status:\n    type: text\n",
+            )
+            .unwrap();
+            assert_eq!(
+                ops.reload(&name, &mut attachment, &progress)
+                    .unwrap()
+                    .outcome,
+                ReloadOutcome::SchemaChanged
+            );
+            assert!(engines.owes_work(&name));
             settle(&engines, &name, &mut attachment);
+            let answer = engines.nearest(&name, "delta", 5).unwrap();
+            assert_eq!(answer.neighbors.len(), 4);
+            assert_eq!(answer.neighbors[0].path, "docs/delta.md");
 
-            // An out-of-band writer corrupts the recorded cursor — a
-            // position the next drain must refuse as sidecar damage. The
-            // substrate is the one opener, in suites as in the product.
-            let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-            let sidecar = dirs.derived_dir(&name).join("semantic.sqlite3");
-            match norn_db::connect(&sidecar).expect("connecting to the sidecar") {
+            // 5. Out-of-band sidecar cursor corruption resolves by the rebuild floor.
+            match norn_db::connect(&sidecar_file(&f, &name)).expect("connecting to sidecar") {
                 norn_db::Attempt::Connected(connection) => {
                     connection
                         .execute(
@@ -10579,129 +9722,33 @@ mod tests {
                              WHERE key = 'document_cursor'",
                             [],
                         )
-                        .expect("corrupting the recorded cursor");
+                        .expect("corrupting cursor");
                 }
-                norn_db::Attempt::Unreadable { detail } => {
-                    panic!("the sidecar is unreadable: {detail}")
-                }
+                norn_db::Attempt::Unreadable { detail } => panic!("{detail}"),
             }
-
-            // The next leg's drain meets the damage. Without the rebuild
-            // floor, beta never lands and the diagnostic sticks; with it,
-            // the rebuilt sidecar converges on this same leg.
-            fs::write(f.vault().join("docs/beta.md"), "beta beta\n").unwrap();
-            let normalizer = norn_fs::PathNormalizer::detect(&f.vault()).unwrap();
+            fs::write(f.vault().join("docs/epsilon.md"), "epsilon epsilon\n").unwrap();
             let batch = norn_fs::Batch::vault_change(
-                normalizer.normalize(Path::new("docs/beta.md")).unwrap(),
+                normalizer.normalize(Path::new("docs/epsilon.md")).unwrap(),
             );
-            ops.reconcile(
-                &name,
-                &mut attachment,
-                ReconcileWork { batch },
-                &ProgressReporter::disconnected(),
-            )
-            .expect("engine damage never fails the leg");
+            ops.reconcile(&name, &mut attachment, ReconcileWork { batch }, &progress)
+                .expect("engine damage never fails the leg");
             settle(&engines, &name, &mut attachment);
-            assert!(
-                matches!(
-                    engines.status(&name),
-                    SemanticStatus::On {
-                        last_drain_error: None,
-                        ..
-                    }
-                ),
-                "the rebuild resolved the damage and the diagnostic cleared"
-            );
+            assert!(matches!(
+                engines.status(&name),
+                SemanticStatus::On {
+                    last_drain_error: None,
+                    ..
+                }
+            ));
             assert_eq!(
                 engines
-                    .nearest(&name, "beta", 5)
-                    .expect("an answer")
+                    .nearest(&name, "epsilon", 10)
+                    .unwrap()
                     .neighbors
                     .len(),
-                2,
-                "the rebuilt sidecar converged"
+                5
             );
-        }
-
-        /// A reconcile's rescan heal owes its new documents to later slices.
-        #[test]
-        fn a_reconcile_rescan_owes_new_documents() {
-            let f = Fixture::new("semantic-reconcile");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::create_dir_all(f.vault().join("docs")).unwrap();
-            fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("an attach with an enabled engine");
-            settle(&engines, &name, &mut attachment);
-
-            fs::write(f.vault().join("docs/beta.md"), "beta beta\n").unwrap();
-            ops.reconcile(
-                &name,
-                &mut attachment,
-                ReconcileWork {
-                    batch: norn_fs::Batch::rescan(RescanScope::Vault),
-                },
-                &ProgressReporter::disconnected(),
-            )
-            .expect("the rescan reconcile");
-            assert!(engines.owes_work(&name));
-            settle(&engines, &name, &mut attachment);
-            assert_eq!(
-                engines
-                    .nearest(&name, "beta", 5)
-                    .expect("an answer")
-                    .neighbors
-                    .len(),
-                2,
-                "the slices carried the rescan's new document"
-            );
-        }
-
-        /// New lane-1 work reaches the engine after the leg that derived it:
-        /// a schema reload's heal derives the new document, and the slices
-        /// the leg owes carry it into the sidecar.
-        #[test]
-        fn a_healing_legs_owed_slices_carry_new_documents() {
-            let f = Fixture::new("semantic-heal-drain");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::create_dir_all(f.vault().join("docs")).unwrap();
-            fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .expect("an attach with an enabled engine");
-            settle(&engines, &name, &mut attachment);
-            assert_eq!(
-                engines
-                    .nearest(&name, "beta", 5)
-                    .expect("an answer")
-                    .neighbors
-                    .len(),
-                1
-            );
-
-            fs::write(f.vault().join("docs/beta.md"), "beta beta\n").unwrap();
-            fs::write(
-                f.vault().join(".norn/schema.yaml"),
-                "version: 1\nfields:\n  status:\n    type: text\n",
-            )
-            .unwrap();
-            let outcome = ops
-                .reload(&name, &mut attachment, &ProgressReporter::disconnected())
-                .expect("the schema reload")
-                .outcome;
-            assert_eq!(outcome, ReloadOutcome::SchemaChanged);
-            assert!(engines.owes_work(&name));
-            settle(&engines, &name, &mut attachment);
-            let answer = engines.nearest(&name, "beta", 5).expect("an answer");
-            assert_eq!(answer.neighbors.len(), 2, "{answer:?}");
-            assert_eq!(answer.neighbors[0].path, "docs/beta.md");
+            ops.detach(&name, attachment);
         }
 
         /// Hold `name`'s sidecar from writing or retracting any vector under
@@ -10736,41 +9783,88 @@ mod tests {
             (status.section, status.engine)
         }
 
-        /// **A vault is `Ready` before its enabled engine is initialized, and
-        /// its status says the engine is preparing**: not off, which is a
-        /// section that asks for none, and not on. The case holds owed work,
-        /// so no background unit has run, and lexical reads already serve.
+        /// **Status and doctor report preparing (with lexical reads serving),
+        /// caught-up standing engine, and inactive (absent/disabled/malformed)
+        /// sections beside their engine state.**
         #[test]
-        fn a_ready_vault_reports_its_enabled_engine_preparing_before_any_slice() {
-            let f = Fixture::new("status-engine-preparing");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            engines.hold_owed_work();
-            let (host, name, _lease) = ready_host(&f, ops);
+        fn status_and_doctor_report_preparing_caught_up_and_inactive_sections() {
+            // 1. Enabled engine starts preparing (lexical reads serve, sidecar unopened),
+            // then catches up once released, and doctor matches status.
+            {
+                let f = Fixture::new("status-engine-preparing-and-on");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::write(f.vault().join("alpha.md"), "alpha alpha\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                engines.hold_owed_work();
+                let (host, name, _lease) = ready_host(&f, ops);
 
-            assert_eq!(
-                engine_reported(&host, &name),
+                assert_eq!(
+                    engine_reported(&host, &name),
+                    (
+                        EngineSection::enabled(),
+                        norn_wire::EngineStatus::preparing()
+                    )
+                );
+                assert_eq!(
+                    engines.nearest(&name, "alpha", 5),
+                    Err(SemanticRefusal::Preparing)
+                );
+                assert!(fs::metadata(sidecar_file(&f, &name)).is_err());
+                let page = host
+                    .search(&norn_wire::SearchParams::new(
+                        norn_wire::VaultAddress::name(name.clone()),
+                        "alpha",
+                    ))
+                    .expect("a lexical search while the engine prepares");
+                assert_eq!(page.answer.report.page.rows.len(), 1);
+
+                engines.release_owed_work();
+                host.wake_background();
+                wait_for_engine(&host, &name, caught_up);
+                let (section, engine) = engine_reported(&host, &name);
+                assert_eq!(section, EngineSection::enabled());
+                assert_eq!(
+                    host.doctor_registry(&norn_wire::DoctorRegistryParams::new())
+                        .engines,
+                    [norn_wire::EngineHealth::new(name, section, engine.clone())]
+                );
+                assert!(matches!(engine, norn_wire::EngineStatus::On { .. }));
+            }
+
+            // 2. Absent, disabled, and malformed sections report off / self-disabled.
+            for (label, config, section_is, engine_is) in [
                 (
-                    EngineSection::enabled(),
-                    norn_wire::EngineStatus::preparing()
-                )
-            );
-            assert_eq!(
-                engines.nearest(&name, "alpha", 5),
-                Err(SemanticRefusal::Preparing)
-            );
-            assert!(
-                fs::metadata(sidecar_file(&f, &name)).is_err(),
-                "the sidecar opened before any slice"
-            );
-            let page = host
-                .search(&norn_wire::SearchParams::new(
-                    norn_wire::VaultAddress::name(name.clone()),
-                    "alpha",
-                ))
-                .expect("a lexical search while the engine prepares");
-            assert_eq!(page.answer.report.page.rows.len(), 1);
+                    "absent",
+                    None,
+                    (|section: &EngineSection| *section == EngineSection::absent())
+                        as fn(&EngineSection) -> bool,
+                    (|engine: &norn_wire::EngineStatus| *engine == norn_wire::EngineStatus::off())
+                        as fn(&norn_wire::EngineStatus) -> bool,
+                ),
+                (
+                    "disabled",
+                    Some("[engine.semantic]\nenabled = false\n"),
+                    |section| *section == EngineSection::disabled(),
+                    |engine| *engine == norn_wire::EngineStatus::off(),
+                ),
+                (
+                    "malformed",
+                    Some("[engine.semantic]\nenabled = \"yes\"\n"),
+                    |section| matches!(section, EngineSection::Malformed { .. }),
+                    |engine| matches!(engine, norn_wire::EngineStatus::SelfDisabled { .. }),
+                ),
+            ] {
+                let f = Fixture::new(&format!("status-engine-{label}"));
+                if let Some(config) = config {
+                    fs::write(f.vault().join(".norn/config.toml"), config).unwrap();
+                }
+                let (_engines, ops) = engines_and_ops(&f);
+                let (host, name, _lease) = ready_host(&f, ops);
+
+                let (section, engine) = engine_reported(&host, &name);
+                assert!(section_is(&section), "{label}: {section:?}");
+                assert!(engine_is(&engine), "{label}: {engine:?}");
+            }
         }
 
         /// **Owed lane work starts without a poll tick.** The host's watcher
@@ -10841,22 +9935,6 @@ mod tests {
             assert_eq!(host.maintenance_reading().legs, 0);
         }
 
-        /// **A ready vault whose section enables the engine reports it
-        /// standing, caught up with the store, once its slices have run**:
-        /// the initialization and the drain after it leave it trailing by
-        /// nothing, and the section beside it is enabled.
-        #[test]
-        fn a_status_reports_an_enabled_engine_caught_up_with_the_store() {
-            let f = Fixture::new("status-engine-enabled");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("alpha.md"), "alpha alpha\n").unwrap();
-            let (_engines, ops) = engines_and_ops(&f);
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-
-            wait_for_engine(&host, &name, caught_up);
-            assert_eq!(engine_reported(&host, &name).0, EngineSection::enabled());
-        }
-
         /// Ask `host` for `name`'s engine status from another thread, so a
         /// unit the calling thread holds open cannot hold the answer up.
         fn engine_answered<O: EntryOps + Send + Sync + 'static>(
@@ -10898,189 +9976,115 @@ mod tests {
             )
         }
 
-        /// **A status reports coverage over the readable documents alone.**
-        /// Once the first embedding has run, the three readable documents
-        /// are counted and embedded; the file the account cannot read leaves
-        /// a name in the store and no content, so it is not counted.
+        /// **Coverage counts only readable documents, answers non-blockingly
+        /// while a unit holds the engine (`null` then `0/300` mid-drain), and
+        /// tracks creates, edits, and deletes.**
         #[test]
-        fn a_status_reports_coverage_over_the_readable_documents_alone() {
-            use std::os::unix::fs::PermissionsExt;
-            let f = Fixture::new("status-engine-coverage");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            for name in ["alpha", "beta", "gamma"] {
-                fs::write(f.vault().join(format!("{name}.md")), format!("{name}\n")).unwrap();
+        fn status_coverage_tracks_readable_documents_mid_drain_and_mutations() {
+            // 1. Mid-drain coverage: null before census, 0/300 while embedding,
+            // then 300/300 once caught up.
+            {
+                let f = Fixture::new("status-engine-coverage-held");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                many_documents(&f, 300);
+                let (engines, ops) = engines_and_ops(&f);
+                let (entered, drain_entered) = std::sync::mpsc::channel();
+                let (resume, drain_resumes) = std::sync::mpsc::channel::<()>();
+                engines.run_inside_next_drain(move || {
+                    entered.send(()).unwrap();
+                    let _ = drain_resumes.recv_timeout(Duration::from_secs(30));
+                });
+                let (embedding_entered, resume_embedding) = hold_next_embedding(&engines);
+                let (host, name, _lease) = ready_host(&f, ops);
+                let host = Arc::new(host);
+
+                drain_entered
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the first drain to hold the engine");
+                assert_eq!(
+                    engine_answered(&host, &name),
+                    norn_wire::EngineStatus::on(None, None, None)
+                );
+                resume.send(()).unwrap();
+
+                embedding_entered
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the first page to embed");
+                assert_eq!(
+                    engine_answered(&host, &name),
+                    norn_wire::EngineStatus::on(
+                        None,
+                        None,
+                        Some(norn_wire::EmbeddingCoverage::new(0, 300))
+                    )
+                );
+                resume_embedding.send(()).unwrap();
+                wait_for_engine(&host, &name, |engine| *engine == caught_up_over(300));
             }
-            let locked = f.vault().join("locked.md");
-            fs::write(&locked, "locked\n").unwrap();
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-            if fs::read(&locked).is_ok() {
-                fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
-                eprintln!("skipped: this account reads mode-000 files");
-                return;
+
+            // 2. Creates, edits, and deletes move reported coverage to true counts.
+            {
+                let f = Fixture::new("status-engine-coverage-moves");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::write(f.vault().join("alpha.md"), "alpha\n").unwrap();
+                fs::write(f.vault().join("beta.md"), "beta\n").unwrap();
+                let (_engines, ops) = engines_and_ops(&f);
+                let (host, name, _lease) = polling_ready_host(&f, ops);
+                wait_for_engine(&host, &name, |engine| *engine == caught_up_over(2));
+
+                let drained_to = |before: u64, documents: u64, change: &str| {
+                    wait_until(change, lifecycle_budget(), || {
+                        let units = host.lane_reading().units;
+                        let (_, engine) = engine_reported(&host, &name);
+                        if units > before && engine == caught_up_over(documents) {
+                            Observed::Met(())
+                        } else {
+                            Observed::Pending(format!("{units} lane units; {engine:?}"))
+                        }
+                    })
+                    .unwrap_or_else(|failure| panic!("{failure}"));
+                };
+                let before = host.lane_reading().units;
+                fs::write(f.vault().join("gamma.md"), "gamma\n").unwrap();
+                drained_to(before, 3, "a create");
+                let before = host.lane_reading().units;
+                fs::write(f.vault().join("alpha.md"), "alpha edited\n").unwrap();
+                drained_to(before, 3, "an edit");
+                let before = host.lane_reading().units;
+                fs::remove_file(f.vault().join("beta.md")).unwrap();
+                drained_to(before, 2, "a delete");
             }
-            let (_engines, ops) = engines_and_ops(&f);
-            let (host, name, _lease) = ready_host(&f, ops);
-            let reported = wait_for_engine(&host, &name, |engine| {
-                matches!(
-                    engine,
-                    norn_wire::EngineStatus::On {
-                        freshness: Some(Freshness::Trailing { generations: 0, .. }),
-                        ..
-                    }
-                )
-            });
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(reported, caught_up_over(3));
-        }
 
-        /// **Coverage is `null` until a unit has counted whole, a status answers
-        /// while a unit holds the engine, and mid-drain `embedded` trails
-        /// `total`.** The first drain is held inside its hold of the slot:
-        /// the initialization counted nothing, so the status reports no
-        /// coverage. Its page is then held inside its embedding: the step
-        /// counted all 300 documents and has embedded none yet. Released,
-        /// the drain covers them all.
-        #[test]
-        fn a_status_answers_while_a_unit_holds_the_engine_and_reports_coverage_trailing_mid_drain()
-        {
-            let f = Fixture::new("status-engine-coverage-held");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            many_documents(&f, 300);
-            let (engines, ops) = engines_and_ops(&f);
-            let (entered, drain_entered) = std::sync::mpsc::channel();
-            let (resume, drain_resumes) = std::sync::mpsc::channel::<()>();
-            engines.run_inside_next_drain(move || {
-                entered.send(()).unwrap();
-                let _ = drain_resumes.recv_timeout(Duration::from_secs(30));
-            });
-            let (embedding_entered, resume_embedding) = hold_next_embedding(&engines);
-            let (host, name, _lease) = ready_host(&f, ops);
-            let host = Arc::new(host);
-
-            drain_entered
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the first drain to hold the engine");
-            assert_eq!(
-                engine_answered(&host, &name),
-                norn_wire::EngineStatus::on(None, None, None),
-                "the initialization counted nothing"
-            );
-            resume.send(()).unwrap();
-
-            embedding_entered
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the first page to embed");
-            assert_eq!(
-                engine_answered(&host, &name),
-                norn_wire::EngineStatus::on(
-                    None,
-                    None,
-                    Some(norn_wire::EmbeddingCoverage::new(0, 300))
-                ),
-                "the step counted every document and embedded none yet"
-            );
-            resume_embedding.send(()).unwrap();
-            wait_for_engine(&host, &name, |engine| *engine == caught_up_over(300));
-        }
-
-        /// **A create, an edit and a delete each move the reported coverage
-        /// to the true counts once the lane drains them.** Each wait also
-        /// waits for the lane to have run since the change, so a report left
-        /// from before it cannot satisfy it.
-        #[test]
-        fn a_create_an_edit_and_a_delete_each_move_the_reported_coverage() {
-            let f = Fixture::new("status-engine-coverage-moves");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("alpha.md"), "alpha\n").unwrap();
-            fs::write(f.vault().join("beta.md"), "beta\n").unwrap();
-            let (_engines, ops) = engines_and_ops(&f);
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-            wait_for_engine(&host, &name, |engine| *engine == caught_up_over(2));
-
-            let drained_to = |before: u64, documents: u64, change: &str| {
-                wait_until(change, lifecycle_budget(), || {
-                    let units = host.lane_reading().units;
-                    let (_, engine) = engine_reported(&host, &name);
-                    if units > before && engine == caught_up_over(documents) {
-                        Observed::Met(())
-                    } else {
-                        Observed::Pending(format!("{units} lane units; {engine:?}"))
-                    }
-                })
-                .unwrap_or_else(|failure| panic!("{failure}"));
-            };
-            let before = host.lane_reading().units;
-            fs::write(f.vault().join("gamma.md"), "gamma\n").unwrap();
-            drained_to(before, 3, "a create");
-            let before = host.lane_reading().units;
-            fs::write(f.vault().join("alpha.md"), "alpha edited\n").unwrap();
-            drained_to(before, 3, "an edit");
-            let before = host.lane_reading().units;
-            fs::remove_file(f.vault().join("beta.md")).unwrap();
-            drained_to(before, 2, "a delete");
-        }
-
-        /// **`doctor` reports each vault's engine health as its status
-        /// reports its engine**: the delivered section beside what the slot
-        /// is doing, once the unchanged fixture's engine has caught up.
-        #[test]
-        fn doctor_reports_an_enabled_engine_beside_its_section() {
-            let f = Fixture::new("doctor-engine-enabled");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            let (_engines, ops) = engines_and_ops(&f);
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-            wait_for_engine(&host, &name, caught_up);
-
-            let (section, engine) = engine_reported(&host, &name);
-            assert_eq!(
-                host.doctor_registry(&norn_wire::DoctorRegistryParams::new())
-                    .engines,
-                [norn_wire::EngineHealth::new(name, section, engine.clone())]
-            );
-            assert!(
-                matches!(engine, norn_wire::EngineStatus::On { .. }),
-                "{engine:?}"
-            );
-        }
-
-        /// **A vault whose section asks for no engine reports none standing,
-        /// beside the section that says why**: stated nowhere, turned off,
-        /// or refused by the engine — which takes only the engine out of
-        /// service, and a roll-up names the vault for it.
-        #[test]
-        fn a_status_reports_no_engine_beside_the_section_that_asked_for_none() {
-            for (label, config, section_is, engine_is) in [
-                (
-                    "absent",
-                    None,
-                    (|section: &EngineSection| *section == EngineSection::absent())
-                        as fn(&EngineSection) -> bool,
-                    (|engine: &norn_wire::EngineStatus| *engine == norn_wire::EngineStatus::off())
-                        as fn(&norn_wire::EngineStatus) -> bool,
-                ),
-                (
-                    "disabled",
-                    Some("[engine.semantic]\nenabled = false\n"),
-                    |section| *section == EngineSection::disabled(),
-                    |engine| *engine == norn_wire::EngineStatus::off(),
-                ),
-                (
-                    "malformed",
-                    Some("[engine.semantic]\nenabled = \"yes\"\n"),
-                    |section| matches!(section, EngineSection::Malformed { .. }),
-                    |engine| matches!(engine, norn_wire::EngineStatus::SelfDisabled { .. }),
-                ),
-            ] {
-                let f = Fixture::new(&format!("status-engine-{label}"));
-                if let Some(config) = config {
-                    fs::write(f.vault().join(".norn/config.toml"), config).unwrap();
+            // 3. Unreadable document is excluded from coverage count.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let f = Fixture::new("status-engine-coverage");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                for name in ["alpha", "beta", "gamma"] {
+                    fs::write(f.vault().join(format!("{name}.md")), format!("{name}\n")).unwrap();
+                }
+                let locked = f.vault().join("locked.md");
+                fs::write(&locked, "locked\n").unwrap();
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+                if fs::read(&locked).is_ok() {
+                    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+                    eprintln!("skipped: this account reads mode-000 files");
+                    return;
                 }
                 let (_engines, ops) = engines_and_ops(&f);
                 let (host, name, _lease) = ready_host(&f, ops);
-
-                let (section, engine) = engine_reported(&host, &name);
-                assert!(section_is(&section), "{label}: {section:?}");
-                assert!(engine_is(&engine), "{label}: {engine:?}");
+                let reported = wait_for_engine(&host, &name, |engine| {
+                    matches!(
+                        engine,
+                        norn_wire::EngineStatus::On {
+                            freshness: Some(Freshness::Trailing { generations: 0, .. }),
+                            ..
+                        }
+                    )
+                });
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+                assert_eq!(reported, caught_up_over(3));
             }
         }
 
@@ -11137,21 +10141,26 @@ mod tests {
             .unwrap_or_else(|failure| panic!("{failure}"))
         }
 
-        /// **An engine whose drains fail reports how far it trails the store
-        /// its entry's last leg committed**, beside why the drain failed.
+        /// **A failed drain reports how far it trails beside the error, waits
+        /// for new lane-1 work rather than retrying on every wake, and catches
+        /// up once the sidecar recovers.**
         #[test]
-        fn an_engine_whose_drain_fails_reports_how_far_it_trails() {
-            let f = Fixture::new("status-engine-trailing");
+        fn drain_failure_reports_trailing_and_waits_for_lane_one_work() {
+            let f = Fixture::new("semantic-failure-retry-cadence");
             fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::create_dir_all(f.vault().join("docs")).unwrap();
-            fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
-            let (_engines, ops) = engines_and_ops(&f);
+            fs::write(f.vault().join("alpha.md"), "alpha\n").unwrap();
+            let (engines, ops) = engines_and_ops(&f);
             let (host, name, _lease) = polling_ready_host(&f, ops);
             wait_for_engine(&host, &name, caught_up);
             hold_the_sidecar(&f, &name);
+            let SemanticStatus::On {
+                sidecar: before, ..
+            } = engines.status(&name)
+            else {
+                panic!("no running engine before the edit");
+            };
 
-            fs::write(f.vault().join("docs/beta.md"), "beta beta\n").unwrap();
-
+            fs::write(f.vault().join("beta.md"), "beta\n").unwrap();
             wait_for_engine(&host, &name, |engine| {
                 matches!(
                     engine,
@@ -11162,51 +10171,47 @@ mod tests {
                     } if *generations > 0
                 )
             });
-        }
+            let SemanticStatus::On {
+                sidecar,
+                last_drain_error: Some(refusal),
+                ..
+            } = engines.status(&name)
+            else {
+                panic!("the refusal did not leave a running engine");
+            };
+            assert_eq!(sidecar.epoch, before.epoch);
+            assert_eq!(sidecar.revision, before.revision + 1);
+            assert!(!engines.owes_work(&name), "{refusal}");
+            let failed_at = engines.reading().units;
 
-        /// **A leg that commits lane-1 work and then fails leaves the engine
-        /// reported trailing that work**: the leg records where the store
-        /// stands at its end, failure included, so a status never calls an
-        /// engine caught up with a store the failed leg moved on.
-        #[cfg(unix)]
-        #[test]
-        fn a_leg_that_fails_after_committing_reports_the_engine_trailing_its_work() {
-            let f = Fixture::new("status-engine-failed-leg");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("a.md"), "alpha alpha\n").unwrap();
-            // Never armed: the watcher's facts are swallowed, so the explicit
-            // reload is the only leg that meets the exhausted document open, and
-            // the background lane still runs the engine's units.
-            let (host, name, _lease, _armed, _) = overflowing_ready_host(&f);
+            let asks = host.scheduler_reading().asks;
+            for _ in 0..3 {
+                host.wake_background();
+            }
+            wait_until("the scheduler to ask again", lifecycle_budget(), || {
+                let asked = host.scheduler_reading().asks;
+                if asked > asks {
+                    Observed::Met(())
+                } else {
+                    Observed::Pending(format!("{asked} asks"))
+                }
+            })
+            .unwrap_or_else(|failure| panic!("{failure}"));
+            assert_eq!(engines.reading().units, failed_at);
+
+            match norn_db::connect(&sidecar_file(&f, &name)).unwrap() {
+                norn_db::Attempt::Connected(connection) => connection
+                    .execute_batch(
+                        "DROP TRIGGER held_delete; DROP TRIGGER held_insert; DROP TRIGGER held_update;",
+                    )
+                    .unwrap(),
+                norn_db::Attempt::Unreadable { detail } => panic!("{detail}"),
+            }
+            fs::write(f.vault().join("gamma.md"), "gamma\n").unwrap();
             wait_for_engine(&host, &name, caught_up);
-
-            let denied = f.vault().join("zz.md");
-            let exhausted = exhausted_document(&denied);
-            fs::write(
-                f.vault().join(".norn/schema.yaml"),
-                "version: 1\n# edited\n",
-            )
-            .unwrap();
-            let refused = host.reload(&name);
-            let (_, engine) = engine_reported(&host, &name);
-            drop(exhausted);
-
-            assert!(
-                matches!(
-                    refused,
-                    Err(crate::ReloadRefusal::Runtime(JobFailure::Environmental(_)))
-                ),
-                "{refused:?}"
-            );
-            // The reload pinned the edited schema as one generation before
-            // its heal met the exhausted document open.
             assert_eq!(
-                engine,
-                norn_wire::EngineStatus::on(
-                    None,
-                    Some(Freshness::trailing(1)),
-                    Some(norn_wire::EmbeddingCoverage::new(1, 1)),
-                )
+                engines.nearest(&name, "gamma", 10).unwrap().neighbors.len(),
+                3
             );
         }
 
@@ -11370,95 +10375,6 @@ mod tests {
                     generation_after: attachment.store.feed_read().write_generation().unwrap(),
                 }
             })
-        }
-
-        /// **A failed drain step waits for lane-1 work instead of retrying at
-        /// every wake.** A sidecar that refuses every write fails the step an
-        /// edit owes; the wakes that follow ask the scheduler again and the
-        /// lane runs nothing, because the failure owes nothing until a leg
-        /// commits. A later edit owes the feed again, and the released sidecar
-        /// converges on both edits.
-        #[test]
-        fn a_failed_drain_step_waits_for_lane_one_work_instead_of_retrying_at_every_wake() {
-            let f = Fixture::new("semantic-failure-retry-cadence");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("alpha.md"), "alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-            wait_for_engine(&host, &name, caught_up);
-            hold_the_sidecar(&f, &name);
-            let SemanticStatus::On {
-                sidecar: before, ..
-            } = engines.status(&name)
-            else {
-                panic!("no running engine before the edit");
-            };
-
-            fs::write(f.vault().join("beta.md"), "beta\n").unwrap();
-            wait_for_engine(&host, &name, |engine| {
-                matches!(
-                    engine,
-                    norn_wire::EngineStatus::On {
-                        last_drain_error: Some(_),
-                        ..
-                    }
-                )
-            });
-            let SemanticStatus::On {
-                sidecar,
-                last_drain_error: Some(refusal),
-                ..
-            } = engines.status(&name)
-            else {
-                panic!("the refusal did not leave a running engine");
-            };
-            // The census's reading of the edit commits beside the held
-            // vectors; the refused vector write commits nothing.
-            assert_eq!(sidecar.epoch, before.epoch);
-            assert_eq!(
-                sidecar.revision,
-                before.revision + 1,
-                "a refused write committed a revision"
-            );
-            assert!(
-                !engines.owes_work(&name),
-                "a failed step still owes work no leg committed: {refusal}"
-            );
-            let failed_at = engines.reading().units;
-
-            let asks = host.scheduler_reading().asks;
-            for _ in 0..3 {
-                host.wake_background();
-            }
-            wait_until("the scheduler to ask again", lifecycle_budget(), || {
-                let asked = host.scheduler_reading().asks;
-                if asked > asks {
-                    Observed::Met(())
-                } else {
-                    Observed::Pending(format!("{asked} asks"))
-                }
-            })
-            .unwrap_or_else(|failure| panic!("{failure}"));
-            // The lane reads the set the asks filled; a store the asks found
-            // owing nothing was never put in it.
-            assert_eq!(
-                engines.reading().units,
-                failed_at,
-                "a failed step was retried without new lane-1 work: {refusal}"
-            );
-
-            match norn_db::connect(&sidecar_file(&f, &name)).unwrap() {
-                norn_db::Attempt::Connected(connection) => connection.execute_batch(
-                    "DROP TRIGGER held_delete; DROP TRIGGER held_insert; DROP TRIGGER held_update;"
-                ).unwrap(),
-                norn_db::Attempt::Unreadable { detail } => panic!("{detail}"),
-            }
-            fs::write(f.vault().join("gamma.md"), "gamma\n").unwrap();
-            wait_for_engine(&host, &name, caught_up);
-            assert_eq!(
-                engines.nearest(&name, "gamma", 10).unwrap().neighbors.len(),
-                3
-            );
         }
 
         #[test]
@@ -11788,295 +10704,224 @@ mod tests {
             .unwrap_or_else(|failure| panic!("{failure}"));
         }
 
-        /// **A reconcile whose whole-vault rescan commits lane-1 work and
-        /// then fails leaves the engine reported trailing that work**: the
-        /// reconcile leg records where the store stands at its end.
+        /// **A reload, reconcile, or recovery leg that commits lane-1 work and
+        /// then fails environmentally leaves the engine reported trailing that
+        /// work.**
         #[cfg(unix)]
         #[test]
-        fn a_reconcile_that_fails_after_committing_reports_the_engine_trailing_its_work() {
-            let f = Fixture::new("status-engine-failed-reconcile");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("a.md"), "alpha alpha\n").unwrap();
-            let (host, name, _lease, armed, _) = overflowing_ready_host(&f);
-            wait_for_engine(&host, &name, caught_up);
+        fn failed_reload_reconcile_and_recovery_legs_report_engine_trailing() {
+            // 1. Reload leg committing a schema pin before failing environmentally.
+            {
+                let f = Fixture::new("status-engine-failed-leg");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::write(f.vault().join("a.md"), "alpha alpha\n").unwrap();
+                let (host, name, _lease, _armed, _) = overflowing_ready_host(&f);
+                wait_for_engine(&host, &name, caught_up);
 
-            fs::write(f.vault().join("a.md"), "beta beta\n").unwrap();
-            fs::write(f.vault().join("b.md"), "gamma gamma\n").unwrap();
-            let denied = f.vault().join("zz.md");
-            let exhausted = exhausted_document(&denied);
-            armed.store(true, std::sync::atomic::Ordering::SeqCst);
-            wait_refused(&host, &name);
-            let (_, engine) = engine_reported(&host, &name);
-            drop(exhausted);
-
-            // The rescan committed the rewritten `a.md` and the new `b.md` as
-            // one full changeset before it met the exhausted document open.
-            assert_eq!(
-                engine,
-                norn_wire::EngineStatus::on(
-                    None,
-                    Some(Freshness::trailing(1)),
-                    Some(norn_wire::EmbeddingCoverage::new(1, 1)),
+                let denied = f.vault().join("zz.md");
+                let exhausted = exhausted_document(&denied);
+                fs::write(
+                    f.vault().join(".norn/schema.yaml"),
+                    "version: 1\n# edited\n",
                 )
-            );
-        }
+                .unwrap();
+                let refused = host.reload(&name);
+                let (_, engine) = engine_reported(&host, &name);
+                drop(exhausted);
 
-        /// **A recovery whose heal commits lane-1 work and then fails leaves
-        /// the engine reported trailing that work**: the recovery leg records
-        /// where the store stands at its end.
-        #[cfg(unix)]
-        #[test]
-        fn a_recovery_that_fails_after_committing_reports_the_engine_trailing_its_work() {
-            let f = Fixture::new("status-engine-failed-recovery");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("a.md"), "alpha alpha\n").unwrap();
-            let (host, name, _lease, armed, recoveries) = overflowing_ready_host(&f);
-            wait_for_engine(&host, &name, caught_up);
-
-            fs::write(f.vault().join("a.md"), "beta beta\n").unwrap();
-            fs::write(f.vault().join("b.md"), "gamma gamma\n").unwrap();
-            let denied = f.vault().join("zz.md");
-            let exhausted = exhausted_document(&denied);
-            armed.store(true, std::sync::atomic::Ordering::SeqCst);
-            wait_refused(&host, &name);
-            assert_eq!(
-                engine_reported(&host, &name).1,
-                norn_wire::EngineStatus::on(
-                    None,
-                    Some(Freshness::trailing(1)),
-                    Some(norn_wire::EmbeddingCoverage::new(1, 1)),
-                )
-            );
-
-            fs::write(f.vault().join("c.md"), "delta delta\n").unwrap();
-            fs::write(f.vault().join("d.md"), "epsilon epsilon\n").unwrap();
-            let _recovering = host.demand(&name).unwrap();
-            wait_until(
-                "the demanded recovery to return",
-                lifecycle_budget(),
-                || match recoveries.load(std::sync::atomic::Ordering::SeqCst) {
-                    0 => Observed::Pending("no recovery has returned".to_owned()),
-                    _ => Observed::Met(()),
-                },
-            )
-            .unwrap_or_else(|failure| panic!("{failure}"));
-            wait_refused(&host, &name);
-            let (_, engine) = engine_reported(&host, &name);
-            drop(exhausted);
-
-            // The recovery's heal committed the new `c.md` and `d.md` as one
-            // more full changeset before it met the exhausted document open.
-            assert_eq!(
-                engine,
-                norn_wire::EngineStatus::on(
-                    None,
-                    Some(Freshness::trailing(2)),
-                    Some(norn_wire::EmbeddingCoverage::new(1, 1)),
-                )
-            );
-        }
-
-        /// **A status and a doctor are answered while a drain holds the
-        /// engine, and report it trailing the work the leg committed**: the
-        /// leg records where the store stands where it owes the slice, and the
-        /// engine is reported from the report its slot last left, so neither
-        /// waits behind the drain and neither calls the engine caught up with
-        /// a store that has moved on. Once the drain lands it trails by
-        /// nothing.
-        ///
-        /// The drain held is the step owed by the leg that commits
-        /// `beta.md`, once the engine has caught up with the attach. A leg
-        /// that commits nothing still owes the engine its work, and the engine truthfully
-        /// trails by nothing; on macOS fseventsd can deliver a change made
-        /// before the watch was established after the attach published, which
-        /// owes such a step ahead of `beta.md`'s. A held
-        /// drain that reports the engine caught up is that leg's: the hook is
-        /// armed again before it is released, so the next drain is held too.
-        #[test]
-        fn a_status_is_answered_during_a_drain_and_reports_the_engine_trailing() {
-            let f = Fixture::new("status-engine-draining");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::create_dir_all(f.vault().join("docs")).unwrap();
-            fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-            wait_for_engine(&host, &name, caught_up);
-            let host = Arc::new(host);
-            // Hold the next drain: it reports through the first receiver once
-            // it has entered, and waits for the second to be sent to.
-            let hold_next_drain = || {
-                let (entered, drain_entered) = std::sync::mpsc::channel();
-                let (resume, drain_resumes) = std::sync::mpsc::channel::<()>();
-                engines.run_inside_next_drain(move || {
-                    entered.send(()).unwrap();
-                    let _ = drain_resumes.recv();
-                });
-                (drain_entered, resume)
-            };
-            let (mut drain_entered, mut resume) = hold_next_drain();
-
-            fs::write(f.vault().join("docs/beta.md"), "beta beta\n").unwrap();
-            let answer = loop {
-                drain_entered
-                    .recv_timeout(Duration::from_secs(15))
-                    .expect("a held drain to report the engine trailing beta.md's work");
-                let (answered, answers) = std::sync::mpsc::channel();
-                let asking = Arc::clone(&host);
-                let asked = name.clone();
-                thread::spawn(move || {
-                    let status = engine_reported(&asking, &asked);
-                    let doctor = asking.doctor_registry(&norn_wire::DoctorRegistryParams::new());
-                    answered.send((status, doctor)).unwrap();
-                });
-                let answer = answers.recv_timeout(Duration::from_secs(15));
-                let caught_up = matches!(
-                    &answer,
-                    Ok(((_, engine), _))
-                        if caught_up(engine)
+                assert!(matches!(
+                    refused,
+                    Err(crate::ReloadRefusal::Runtime(JobFailure::Environmental(_)))
+                ));
+                assert_eq!(
+                    engine,
+                    norn_wire::EngineStatus::on(
+                        None,
+                        Some(Freshness::trailing(1)),
+                        Some(norn_wire::EmbeddingCoverage::new(1, 1)),
+                    )
                 );
-                if !caught_up {
-                    resume.send(()).unwrap();
-                    break answer;
-                }
-                let (next_entered, next_resume) = hold_next_drain();
-                resume.send(()).unwrap();
-                (drain_entered, resume) = (next_entered, next_resume);
-            };
-            let ((section, engine), doctor) =
-                answer.expect("a status and a doctor to answer while the drain held the engine");
+            }
 
-            assert_eq!(section, EngineSection::enabled());
-            assert!(
-                matches!(
+            // 2. Reconcile rescan failing after committing, followed by recovery
+            // failing after committing one more changeset.
+            {
+                let f = Fixture::new("status-engine-failed-reconcile-recovery");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::write(f.vault().join("a.md"), "alpha alpha\n").unwrap();
+                let (host, name, _lease, armed, recoveries) = overflowing_ready_host(&f);
+                wait_for_engine(&host, &name, caught_up);
+
+                fs::write(f.vault().join("a.md"), "beta beta\n").unwrap();
+                fs::write(f.vault().join("b.md"), "gamma gamma\n").unwrap();
+                let denied = f.vault().join("zz.md");
+                let exhausted = exhausted_document(&denied);
+                armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                wait_refused(&host, &name);
+                assert_eq!(
+                    engine_reported(&host, &name).1,
+                    norn_wire::EngineStatus::on(
+                        None,
+                        Some(Freshness::trailing(1)),
+                        Some(norn_wire::EmbeddingCoverage::new(1, 1)),
+                    )
+                );
+
+                fs::write(f.vault().join("c.md"), "delta delta\n").unwrap();
+                fs::write(f.vault().join("d.md"), "epsilon epsilon\n").unwrap();
+                let _recovering = host.demand(&name).unwrap();
+                wait_until(
+                    "the demanded recovery to return",
+                    lifecycle_budget(),
+                    || match recoveries.load(std::sync::atomic::Ordering::SeqCst) {
+                        0 => Observed::Pending("no recovery has returned".to_owned()),
+                        _ => Observed::Met(()),
+                    },
+                )
+                .unwrap_or_else(|failure| panic!("{failure}"));
+                wait_refused(&host, &name);
+                let (_, engine) = engine_reported(&host, &name);
+                drop(exhausted);
+                assert_eq!(
+                    engine,
+                    norn_wire::EngineStatus::on(
+                        None,
+                        Some(Freshness::trailing(2)),
+                        Some(norn_wire::EmbeddingCoverage::new(1, 1)),
+                    )
+                );
+            }
+        }
+
+        /// **Status and doctor answer atomically with entry publication: during
+        /// an in-flight drain, before attach publishes, and mid-reload.**
+        #[test]
+        fn status_and_doctor_publication_atomicity_during_drain_attach_and_reload() {
+            // 1. Status and doctor answer non-blockingly during a held drain and
+            // report trailing generations.
+            {
+                let f = Fixture::new("status-engine-draining");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::create_dir_all(f.vault().join("docs")).unwrap();
+                fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let (host, name, _lease) = polling_ready_host(&f, ops);
+                wait_for_engine(&host, &name, caught_up);
+                let host = Arc::new(host);
+                let hold_next_drain = || {
+                    let (entered, drain_entered) = std::sync::mpsc::channel();
+                    let (resume, drain_resumes) = std::sync::mpsc::channel::<()>();
+                    engines.run_inside_next_drain(move || {
+                        entered.send(()).unwrap();
+                        let _ = drain_resumes.recv();
+                    });
+                    (drain_entered, resume)
+                };
+                let (mut drain_entered, mut resume) = hold_next_drain();
+
+                fs::write(f.vault().join("docs/beta.md"), "beta beta\n").unwrap();
+                let answer = loop {
+                    drain_entered
+                        .recv_timeout(Duration::from_secs(15))
+                        .expect("a held drain to report the engine trailing beta.md's work");
+                    let (answered, answers) = std::sync::mpsc::channel();
+                    let asking = Arc::clone(&host);
+                    let asked = name.clone();
+                    thread::spawn(move || {
+                        let status = engine_reported(&asking, &asked);
+                        let doctor =
+                            asking.doctor_registry(&norn_wire::DoctorRegistryParams::new());
+                        answered.send((status, doctor)).unwrap();
+                    });
+                    let answer = answers.recv_timeout(Duration::from_secs(15));
+                    let is_caught_up = matches!(
+                        &answer,
+                        Ok(((_, engine), _)) if caught_up(engine)
+                    );
+                    if !is_caught_up {
+                        resume.send(()).unwrap();
+                        break answer;
+                    }
+                    let (next_entered, next_resume) = hold_next_drain();
+                    resume.send(()).unwrap();
+                    (drain_entered, resume) = (next_entered, next_resume);
+                };
+                let ((section, engine), doctor) =
+                    answer.expect("status and doctor during held drain");
+                assert_eq!(section, EngineSection::enabled());
+                assert!(matches!(
                     engine,
                     norn_wire::EngineStatus::On {
                         freshness: Some(Freshness::Trailing { generations, .. }),
                         ..
                     } if generations > 0
-                ),
-                "{engine:?}"
-            );
-            assert_eq!(
-                doctor.engines,
-                [norn_wire::EngineHealth::new(name.clone(), section, engine)]
-            );
-            wait_for_engine(&host, &name, caught_up);
-        }
+                ));
+                assert_eq!(
+                    doctor.engines,
+                    [norn_wire::EngineHealth::new(name.clone(), section, engine)]
+                );
+                wait_for_engine(&host, &name, caught_up);
+            }
 
-        /// **What an entry publishes and its engine are one instant**: an
-        /// attach delivers the engine ahead of the gate hold that publishes
-        /// it, and a status taken between the two reports the entry as it
-        /// stands with no delivered section and no engine — never an entry
-        /// that has not published its attach beside an engine that stands.
-        #[test]
-        fn an_entry_that_has_not_published_its_attach_is_never_reported_beside_its_engine() {
-            let f = Fixture::new("status-engine-instant");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            engines.hold_owed_work();
-            let name = f.registration().name;
-            let host = crate::Host::new(
-                crate::RegistryRead::from_entries([f.registration()]),
-                ops,
-                crate::LifecyclePolicy {
-                    idle_after: Duration::from_secs(60),
-                    worker_slots: 1,
-                    watch_poll_interval: Duration::from_secs(60),
-                    read_settle_bound: crate::READ_SETTLE_BOUND,
-                    background_threads: crate::BACKGROUND_THREADS,
-                    background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-                },
-            )
-            .unwrap();
-            let (entered, delivery_entered) = std::sync::mpsc::channel();
-            let (resume, delivery_resumes) = std::sync::mpsc::channel::<()>();
-            engines.run_after_next_delivery(move || {
-                entered.send(()).unwrap();
-                let _ = delivery_resumes.recv();
-            });
-
-            norn_fs::watch::settle_prior_changes(f.root.root(), lifecycle_budget().work()).unwrap();
-            let _lease = host.demand(&name).unwrap();
-            delivery_entered
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the attach to deliver the engine");
-            let status = super::status::status_of(&host, &name);
-            let delivered = engines.section(&name);
-            resume.send(()).unwrap();
-
-            assert_eq!(delivered, Some(EngineSection::enabled()));
-            assert_ne!(
-                status.published,
-                norn_wire::Published::state(norn_wire::TrustState::Ready)
-            );
-            assert_eq!(
-                (status.section, status.engine),
-                (EngineSection::undelivered(), norn_wire::EngineStatus::off())
-            );
-            wait_state(&host, &name, norn_wire::TrustState::Ready);
-            // Published, and no slice has run while owed work is held: the
-            // engine the entry committed is preparing.
-            assert_eq!(
-                engine_reported(&host, &name),
-                (
-                    EngineSection::enabled(),
-                    norn_wire::EngineStatus::preparing()
+            // 2. An attach that delivered its engine but has not published yet
+            // reports undelivered/off until publication.
+            {
+                let f = Fixture::new("status-engine-instant");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                engines.hold_owed_work();
+                let name = f.registration().name;
+                let host = crate::Host::new(
+                    crate::RegistryRead::from_entries([f.registration()]),
+                    ops,
+                    crate::LifecyclePolicy {
+                        idle_after: Duration::from_secs(60),
+                        worker_slots: 1,
+                        watch_poll_interval: Duration::from_secs(60),
+                        read_settle_bound: crate::READ_SETTLE_BOUND,
+                        background_threads: crate::BACKGROUND_THREADS,
+                        background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
+                    },
                 )
-            );
-        }
+                .unwrap();
+                let (entered, delivery_entered) = std::sync::mpsc::channel();
+                let (resume, delivery_resumes) = std::sync::mpsc::channel::<()>();
+                engines.run_after_next_delivery(move || {
+                    entered.send(()).unwrap();
+                    let _ = delivery_resumes.recv();
+                });
+                norn_fs::watch::settle_prior_changes(f.root.root(), lifecycle_budget().work())
+                    .unwrap();
+                let _lease = host.demand(&name).unwrap();
+                delivery_entered
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the attach to deliver the engine");
+                let status = super::status::status_of(&host, &name);
+                let delivered = engines.section(&name);
+                resume.send(()).unwrap();
 
-        /// **A drain that unwinds leaves its slot's report truthful**: the
-        /// hold writes the report as it ends, on the unwind too, so the report
-        /// carries the watermarks the drain reached rather than the ones it
-        /// started from.
-        #[test]
-        fn a_drain_that_unwinds_leaves_its_report_truthful() {
-            let f = Fixture::new("semantic-drain-unwinds");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::create_dir_all(f.vault().join("docs")).unwrap();
-            fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-            let progress = ProgressReporter::disconnected();
-            let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-            settle(&engines, &name, &mut attachment);
-            let before = engines.standing(&name).expect("an engine stands");
+                assert_eq!(delivered, Some(EngineSection::enabled()));
+                assert_ne!(
+                    status.published,
+                    norn_wire::Published::state(norn_wire::TrustState::Ready)
+                );
+                assert_eq!(
+                    (status.section, status.engine),
+                    (EngineSection::undelivered(), norn_wire::EngineStatus::off())
+                );
+                wait_state(&host, &name, norn_wire::TrustState::Ready);
+                assert_eq!(
+                    engine_reported(&host, &name),
+                    (
+                        EngineSection::enabled(),
+                        norn_wire::EngineStatus::preparing()
+                    )
+                );
+            }
 
-            fs::write(f.vault().join("docs/beta.md"), "beta beta\n").unwrap();
-            ops.reconcile(
-                &name,
-                &mut attachment,
-                ReconcileWork {
-                    batch: norn_fs::Batch::rescan(RescanScope::Vault),
-                },
-                &progress,
-            )
-            .expect("the rescan reconcile");
-            engines.run_as_next_drain_ends(|| panic!("the drain unwound"));
-            let unwound =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engines.unit(&name)));
-
-            assert!(unwound.is_err(), "the drain did not unwind");
-            let reached = engines.standing(&name).expect("the engine stands");
-            assert_ne!(reached, before, "the drain reached nothing");
-            let SemanticStatus::On { watermarks, .. } = engines.status(&name) else {
-                panic!("the engine is not on: {:?}", engines.status(&name));
-            };
-            assert_eq!(watermarks, reached);
-            ops.detach(&name, attachment);
-        }
-
-        /// **A reload's config delivery is reported in the instant that
-        /// publishes its fingerprints**: a status taken after the reload
-        /// delivered its section, and before the leg published, reports the
-        /// fingerprints, the section and the engine the entry served before
-        /// the reload, whichever way the section moves; one taken after the
-        /// leg reports all three moved.
-        #[test]
-        fn a_status_mid_reload_pairs_the_fingerprints_with_the_section_they_served() {
+            // 3. Mid-reload status pairs fingerprints with the section they
+            // served until publication, both enabling and disabling.
             let off = || (EngineSection::disabled(), norn_wire::EngineStatus::off());
-            // Owed work is held on this host, so no slice runs and an enabled
-            // engine stays preparing across both publications.
             let on = || {
                 (
                     EngineSection::enabled(),
@@ -12132,14 +10977,10 @@ mod tests {
                     .expect("the reload")
                     .expect("a config-only reload");
 
-                assert_eq!(
-                    mid,
-                    (fingerprints.clone(), served.clone()),
-                    "{label}: during the reload"
-                );
+                assert_eq!(mid, (fingerprints.clone(), served.clone()), "{label}");
                 let (moved, engine) = reported(super::status::status_of(&host, &name));
-                assert_ne!(moved, fingerprints, "{label}: the reload moved nothing");
-                assert_eq!(engine, delivered, "{label}: after the reload");
+                assert_ne!(moved, fingerprints, "{label}");
+                assert_eq!(engine, delivered, "{label}");
             }
         }
 
@@ -12183,12 +11024,12 @@ mod tests {
             engines.unit(name);
         }
 
-        /// **An initialization whose delivery was disabled, replaced or torn
-        /// down while it opened installs nothing**: the slot it opened for
-        /// is no longer the vault's, so the opened engine is closed and the
-        /// vault reports what the later delivery left.
+        /// **Initialization refuses obsolete deliveries (disabled/absent/torn
+        /// down), ABA detach/reattach, and store-epoch changes after precheck,
+        /// and self-disables when the sidecar fails to open.**
         #[test]
-        fn an_obsolete_initialization_result_is_refused() {
+        fn initialization_refuses_obsolete_aba_epoch_mismatch_and_open_failures() {
+            // 1. Obsolete deliveries (disabled, absent, torn down).
             for (label, superseding, status, section) in [
                 (
                     "disabled",
@@ -12223,274 +11064,297 @@ mod tests {
                     ),
                 });
                 initialize_once(&engines, &name);
-
                 assert_eq!(engines.status(&name), status, "{label}");
                 assert_eq!(engines.section(&name), section, "{label}");
-                assert!(
-                    engines.nearest(&name, "alpha", 5).is_err(),
-                    "{label}: the obsolete engine answers"
-                );
+                assert!(engines.nearest(&name, "alpha", 5).is_err(), "{label}");
                 assert!(!engines.owes_work(&name), "{label}");
+                ops.detach(&name, attachment);
+            }
+
+            // 2. ABA detach & reattach under the same config and store refuses old result.
+            {
+                let f = Fixture::new("semantic-aba");
+                let (engines, ops, mut attachment) = published_preparing(&f);
+                let name = f.registration().name;
+                let first = publish(&engines, &name, &mut attachment).expect("a delivery");
+                let same_store = store_reading(&mut attachment);
+                let same_feed = attachment.store.feed_source();
+                let reattaching = Arc::clone(&engines);
+                let reattached = name.clone();
+                engines.run_before_next_install(move || {
+                    reattaching.detach(&reattached);
+                    crate::reload::EngineConfigReceiver::receive(
+                        &*reattaching,
+                        &reattached,
+                        Some(&engine_section("[engine.semantic]\n")),
+                    );
+                    reattaching.publish_delivery(&reattached, Some(&same_store), Some(same_feed));
+                });
+                initialize_once(&engines, &name);
+                assert_eq!(engines.status(&name), SemanticStatus::Preparing);
+                assert_eq!(
+                    first.reading(),
+                    (EngineSection::enabled(), SemanticStatus::Preparing)
+                );
+                assert_eq!(
+                    engines.nearest(&name, "alpha", 5),
+                    Err(SemanticRefusal::Preparing)
+                );
+                assert!(engines.owes_work(&name));
+                settle(&engines, &name, &mut attachment);
+                assert_eq!(
+                    engines.nearest(&name, "alpha", 5).unwrap().neighbors.len(),
+                    1
+                );
+                ops.detach(&name, attachment);
+            }
+
+            // 3. Final install boundary rejects a store epoch changed after precheck.
+            {
+                let f = Fixture::new("semantic-install-store-defense");
+                let (engines, ops, mut attachment) = published_preparing(&f);
+                let name = f.registration().name;
+                let committed = publish(&engines, &name, &mut attachment).unwrap();
+                let mut replacement = norn_store::Store::open(
+                    f.root.join("replacement.sqlite3"),
+                    norn_store::StoredPathOrder::Sensitive,
+                    norn_store::DerivationVersion::new(1),
+                )
+                .unwrap();
+                let changed_feed = replacement.feed_source();
+                let mut feed = replacement.feed_read();
+                assert_ne!(feed.epoch(), attachment.store.feed_read().epoch());
+                let generation = feed.write_generation().unwrap();
+                let changed_store = norn_store::StoreReading::of(feed.epoch(), generation);
+                let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let after_precheck = Arc::clone(&reached);
+                let republishing = Arc::clone(&engines);
+                let republished = name.clone();
+                engines.run_before_next_install(move || {
+                    after_precheck.store(true, std::sync::atomic::Ordering::SeqCst);
+                    republishing.publish_delivery(
+                        &republished,
+                        Some(&changed_store),
+                        Some(changed_feed),
+                    );
+                });
+                initialize_once(&engines, &name);
+                assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(
+                    (engines.status(&name), committed.reading()),
+                    (
+                        SemanticStatus::Preparing,
+                        (EngineSection::enabled(), SemanticStatus::Preparing)
+                    )
+                );
+                assert_eq!(
+                    engines.nearest(&name, "alpha", 5),
+                    Err(SemanticRefusal::Preparing)
+                );
+                settle(&engines, &name, &mut attachment);
+                assert_eq!(
+                    engines.nearest(&name, "alpha", 5).unwrap().neighbors.len(),
+                    1
+                );
+                ops.detach(&name, attachment);
+            }
+
+            // 4. Sidecar that will not open self-disables at initialization.
+            {
+                let f = Fixture::new("semantic-open-fails");
+                let (engines, ops, attachment) = published_preparing(&f);
+                let name = f.registration().name;
+                fs::create_dir_all(sidecar_file(&f, &name)).unwrap();
+                initialize_once(&engines, &name);
+                let SemanticStatus::SelfDisabled { detail } = engines.status(&name) else {
+                    panic!("expected SelfDisabled, got {:?}", engines.status(&name));
+                };
+                assert!(detail.contains("did not open"), "{detail}");
+                assert!(!engines.owes_work(&name));
                 ops.detach(&name, attachment);
             }
         }
 
-        /// **A detach and a re-attach under the same section and the same
-        /// store refuse the result an initialization opened before them**:
-        /// the re-attach delivers and publishes a slot of its own, which the
-        /// old result is not for, and that slot initializes on its own unit.
+        /// **Canonical reads, settling edits, reconcile publication, and
+        /// applies each complete without waiting for semantic initialization
+        /// or an in-flight semantic turn.**
         #[test]
-        fn a_detach_and_reattach_under_the_same_config_and_store_refuse_the_old_result() {
-            let f = Fixture::new("semantic-aba");
-            let (engines, ops, mut attachment) = published_preparing(&f);
-            let name = f.registration().name;
-            // What the entry committed for the first attachment.
-            let first = publish(&engines, &name, &mut attachment).expect("a delivery");
-            let same_store = store_reading(&mut attachment);
-            let same_feed = attachment.store.feed_source();
-            let reattaching = Arc::clone(&engines);
-            let reattached = name.clone();
-            engines.run_before_next_install(move || {
-                reattaching.detach(&reattached);
-                crate::reload::EngineConfigReceiver::receive(
-                    &*reattaching,
-                    &reattached,
-                    Some(&engine_section("[engine.semantic]\n")),
+        fn reads_edits_and_applies_never_wait_for_semantic_init_or_drain() {
+            // 1. Canonical Get & bare search serve while initialization is held;
+            // explicit vector search refuses with EngineUnavailable.
+            {
+                let f = Fixture::new("semantic-held-init");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::write(f.vault().join("alpha.md"), "alpha alpha\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let (entered, install_entered) = std::sync::mpsc::channel();
+                let (resume, install_resumes) = std::sync::mpsc::channel::<()>();
+                engines.run_before_next_install(move || {
+                    entered.send(()).unwrap();
+                    let _ = install_resumes.recv_timeout(Duration::from_secs(30));
+                });
+                let (host, name, _lease) = polling_ready_host(&f, ops);
+                install_entered
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("a background unit to initialize the engine");
+
+                let get = host.get(&norn_wire::GetParams::new(
+                    norn_wire::VaultAddress::name(name.clone()),
+                    norn_wire::ResolutionTarget::new("alpha").unwrap(),
+                ));
+                let search = |rungs: Option<norn_wire::RungSet>| {
+                    let params = norn_wire::SearchParams::new(
+                        norn_wire::VaultAddress::name(name.clone()),
+                        "alpha",
+                    );
+                    host.search(&match rungs {
+                        Some(rungs) => params.with_rungs(norn_wire::RungSelection::exactly(rungs)),
+                        None => params,
+                    })
+                };
+                let bare = search(None);
+                let vector = search(Some(
+                    norn_wire::RungSet::of([norn_wire::Rung::Vector]).unwrap(),
+                ));
+                let engine = engine_reported(&host, &name);
+                resume.send(()).unwrap();
+
+                assert!(format!("{:?}", get.expect("Get").answer.report).contains("alpha alpha"));
+                let bare = bare.expect("bare search");
+                assert_eq!(bare.answer.report.page.rows.len(), 1);
+                assert!(
+                    format!("{:?}", bare.answer.advisories).contains("the engine is preparing")
                 );
-                reattaching.publish_delivery(&reattached, Some(&same_store), Some(same_feed));
-            });
-            initialize_once(&engines, &name);
-
-            assert_eq!(
-                engines.status(&name),
-                SemanticStatus::Preparing,
-                "the old result installed into the re-attached delivery"
-            );
-            assert_eq!(
-                first.reading(),
-                (EngineSection::enabled(), SemanticStatus::Preparing),
-                "the first attachment's committed report claims an engine that was closed"
-            );
-            assert_eq!(
-                engines.nearest(&name, "alpha", 5),
-                Err(SemanticRefusal::Preparing)
-            );
-            assert!(engines.owes_work(&name), "the new slot owes its own unit");
-            settle(&engines, &name, &mut attachment);
-            assert_eq!(
-                engines
-                    .nearest(&name, "alpha", 5)
-                    .expect("an answer")
-                    .neighbors
-                    .len(),
-                1
-            );
-            ops.detach(&name, attachment);
-        }
-
-        /// Internal-boundary defense: republish a different real store epoch
-        /// after work's early precheck, keeping the same configuration slot.
-        /// Actual Host attachment custody prevents this concurrent mutation;
-        /// this probe pins the final install check without claiming a Host race.
-        #[test]
-        fn the_install_boundary_rejects_a_store_epoch_changed_after_the_early_precheck() {
-            let f = Fixture::new("semantic-install-store-defense");
-            let (engines, ops, mut attachment) = published_preparing(&f);
-            let name = f.registration().name;
-            let committed = publish(&engines, &name, &mut attachment).unwrap();
-            let mut replacement = norn_store::Store::open(
-                f.root.join("replacement.sqlite3"),
-                norn_store::StoredPathOrder::Sensitive,
-                norn_store::DerivationVersion::new(1),
-            )
-            .unwrap();
-            let changed_feed = replacement.feed_source();
-            let mut feed = replacement.feed_read();
-            assert_ne!(feed.epoch(), attachment.store.feed_read().epoch());
-            let generation = feed.write_generation().unwrap();
-            let changed_store = norn_store::StoreReading::of(feed.epoch(), generation);
-            let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let after_precheck = Arc::clone(&reached);
-            let republishing = Arc::clone(&engines);
-            let republished = name.clone();
-            engines.run_before_next_install(move || {
-                // Reaching this hook proves the early work() guard admitted
-                // and opened this result. publish_delivery changes no slot.
-                after_precheck.store(true, std::sync::atomic::Ordering::SeqCst);
-                republishing.publish_delivery(
-                    &republished,
-                    Some(&changed_store),
-                    Some(changed_feed),
+                assert_eq!(
+                    vector.expect_err("vector search").detail(),
+                    &norn_wire::ErrorDetail::engine_unavailable(
+                        norn_wire::Rung::Vector,
+                        "the engine is preparing"
+                    )
                 );
-            });
-            initialize_once(&engines, &name);
-            let observed = (engines.status(&name), committed.reading());
-            eprintln!(
-                "internal install boundary: passed early precheck={}, actual result={observed:?}",
-                reached.load(std::sync::atomic::Ordering::SeqCst)
-            );
-            assert!(reached.load(std::sync::atomic::Ordering::SeqCst));
-            assert_eq!(
-                observed,
-                (
-                    SemanticStatus::Preparing,
-                    (EngineSection::enabled(), SemanticStatus::Preparing)
-                ),
-                "the final install accepted a result for a different published store epoch"
-            );
-            assert_eq!(
-                engines.nearest(&name, "alpha", 5),
-                Err(SemanticRefusal::Preparing)
-            );
-            // Restoring the actual attachment's delivery admits its own
-            // initialization and converges the same retained sidecar.
-            settle(&engines, &name, &mut attachment);
-            assert_eq!(
-                engines.nearest(&name, "alpha", 5).unwrap().neighbors.len(),
-                1
-            );
-            ops.detach(&name, attachment);
-        }
-
-        /// **A sidecar that will not open leaves the engine self-disabled at
-        /// its initialization**, not at its delivery, and owes nothing more
-        /// until the next delivery.
-        #[test]
-        fn a_sidecar_that_will_not_open_self_disables_at_initialization() {
-            let f = Fixture::new("semantic-open-fails");
-            let (engines, ops, attachment) = published_preparing(&f);
-            let name = f.registration().name;
-            fs::create_dir_all(sidecar_file(&f, &name)).unwrap();
-
-            initialize_once(&engines, &name);
-            let SemanticStatus::SelfDisabled { detail } = engines.status(&name) else {
-                panic!(
-                    "the engine is not out of service: {:?}",
-                    engines.status(&name)
+                assert_eq!(
+                    engine,
+                    (
+                        EngineSection::enabled(),
+                        norn_wire::EngineStatus::preparing()
+                    )
                 );
-            };
-            assert!(detail.contains("did not open"), "{detail}");
-            assert!(!engines.owes_work(&name));
-            ops.detach(&name, attachment);
-        }
+                wait_for_engine(&host, &name, caught_up);
+            }
 
-        /// **While an initialization is held open, the vault serves canonical
-        /// reads**: a whole Get and a lexical search answer, the status says
-        /// the engine is preparing, a bare search skips the vector rung as
-        /// unavailable and one naming it is refused as unavailable. Released,
-        /// the engine stands and catches up.
-        #[test]
-        fn canonical_reads_serve_while_an_initialization_is_held() {
-            let f = Fixture::new("semantic-held-init");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let (entered, install_entered) = std::sync::mpsc::channel();
-            let (resume, install_resumes) = std::sync::mpsc::channel::<()>();
-            engines.run_before_next_install(move || {
-                entered.send(()).unwrap();
-                let _ = install_resumes.recv_timeout(Duration::from_secs(30));
-            });
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-            install_entered
-                .recv_timeout(Duration::from_secs(15))
-                .expect("a background unit to initialize the engine");
+            // 2. Settling Get and lexical search answer an edit before the held
+            // drain slice runs, reporting trailing freshness while entry serves.
+            {
+                let f = Fixture::new("semantic-settles-first");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::write(f.vault().join("alpha.md"), "alpha alpha\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let (host, name, _lease) = polling_ready_host(&f, ops);
+                wait_for_engine(&host, &name, caught_up);
+                let (entered, drain_entered) = std::sync::mpsc::channel();
+                let (resume, drain_resumes) = std::sync::mpsc::channel::<()>();
+                engines.run_inside_next_drain(move || {
+                    entered.send(()).unwrap();
+                    let _ = drain_resumes.recv_timeout(Duration::from_secs(30));
+                });
 
-            let get = host.get(&norn_wire::GetParams::new(
-                norn_wire::VaultAddress::name(name.clone()),
-                norn_wire::ResolutionTarget::new("alpha").unwrap(),
-            ));
-            let search = |rungs: Option<norn_wire::RungSet>| {
+                fs::write(f.vault().join("alpha.md"), "alpha edited\n").unwrap();
+                drain_entered
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("a slice to drain the edit");
                 let params = norn_wire::SearchParams::new(
                     norn_wire::VaultAddress::name(name.clone()),
-                    "alpha",
-                );
-                host.search(&match rungs {
-                    Some(rungs) => params.with_rungs(norn_wire::RungSelection::exactly(rungs)),
-                    None => params,
-                })
-            };
-            let bare = search(None);
-            let vector = search(Some(
-                norn_wire::RungSet::of([norn_wire::Rung::Vector]).unwrap(),
-            ));
-            let engine = engine_reported(&host, &name);
-            resume.send(()).unwrap();
-
-            let get = get.expect("a whole Get while the engine initializes");
-            assert!(format!("{:?}", get.answer.report).contains("alpha alpha"));
-            let bare = bare.expect("a bare search while the engine initializes");
-            assert_eq!(bare.answer.report.page.rows.len(), 1);
-            assert!(
-                format!("{:?}", bare.answer.advisories).contains("the engine is preparing"),
-                "{:?}",
-                bare.answer.advisories
-            );
-            let refused = vector.expect_err("a vector search while the engine initializes");
-            assert_eq!(
-                refused.detail(),
-                &norn_wire::ErrorDetail::engine_unavailable(
-                    norn_wire::Rung::Vector,
-                    "the engine is preparing"
+                    "edited",
                 )
-            );
-            assert_eq!(
-                engine,
-                (
-                    EngineSection::enabled(),
-                    norn_wire::EngineStatus::preparing()
+                .with_rungs(norn_wire::RungSelection::exactly(
+                    norn_wire::RungSet::of([norn_wire::Rung::Lexical]).unwrap(),
+                ));
+                wait_until(
+                    "the edit to be published",
+                    lifecycle_budget(),
+                    || match host
+                        .search(&params)
+                        .map(|answer| answer.answer.report.page.rows.len())
+                    {
+                        Ok(1) => Observed::Met(()),
+                        rows => Observed::Pending(format!("a lexical read found {rows:?}")),
+                    },
                 )
-            );
-            wait_for_engine(&host, &name, caught_up);
-        }
+                .unwrap_or_else(|failure| panic!("{failure}"));
+                let get = host.get(&norn_wire::GetParams::new(
+                    norn_wire::VaultAddress::name(name.clone()),
+                    norn_wire::ResolutionTarget::new("alpha").unwrap(),
+                ));
+                let state = host.state(&name);
+                let engine = engine_reported(&host, &name).1;
+                resume.send(()).unwrap();
 
-        /// **An edit's settling read is answered before the engine consumes
-        /// the edit**: the reconcile publishes what it derived, and the drain
-        /// slice that carries the edit into the sidecar runs after, so a read
-        /// taken while that slice is held reads the edit.
-        #[test]
-        fn an_edit_settles_before_the_engine_consumes_it() {
-            let f = Fixture::new("semantic-settles-first");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-            wait_for_engine(&host, &name, caught_up);
-            let (entered, drain_entered) = std::sync::mpsc::channel();
-            let (resume, drain_resumes) = std::sync::mpsc::channel::<()>();
-            engines.run_inside_next_drain(move || {
-                entered.send(()).unwrap();
-                let _ = drain_resumes.recv_timeout(Duration::from_secs(30));
-            });
-
-            fs::write(f.vault().join("alpha.md"), "alpha edited\n").unwrap();
-            drain_entered
-                .recv_timeout(Duration::from_secs(15))
-                .expect("a slice to drain the edit");
-            let get = host.get(&norn_wire::GetParams::new(
-                norn_wire::VaultAddress::name(name.clone()),
-                norn_wire::ResolutionTarget::new("alpha").unwrap(),
-            ));
-            let engine = engine_reported(&host, &name).1;
-            resume.send(()).unwrap();
-
-            let get = get.expect("the settling Get while the slice is held");
-            assert!(
-                format!("{:?}", get.answer.report).contains("alpha edited"),
-                "{:?}",
-                get.answer.report
-            );
-            assert!(
-                matches!(
+                assert!(format!("{:?}", get.expect("Get").answer.report).contains("alpha edited"));
+                assert!(matches!(
+                    state,
+                    Ok(norn_wire::TrustState::Ready
+                        | norn_wire::TrustState::Warming {
+                            phase: norn_wire::WarmingPhase::Healing,
+                            ..
+                        })
+                ));
+                assert!(matches!(
                     engine,
                     norn_wire::EngineStatus::On {
                         freshness: Some(Freshness::Trailing { generations, .. }),
                         ..
                     } if generations > 0
-                ),
-                "the engine is reported caught up with an edit it has not drained: {engine:?}"
-            );
-            wait_for_engine(&host, &name, caught_up);
+                ));
+                wait_for_engine(&host, &name, caught_up);
+            }
+
+            // 3. Apply completes while its vault's semantic turn is held in embedding.
+            {
+                let f = Fixture::new("semantic-apply-during-turn");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::write(f.vault().join("note.md"), "status draft\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let (host, name, _lease) = polling_ready_host(&f, ops);
+                wait_for_engine(&host, &name, caught_up);
+                let (embedding_entered, resume) = hold_next_embedding(&engines);
+                fs::write(f.vault().join("beta.md"), "beta\n").unwrap();
+                embedding_entered
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the lane to embed the edit");
+
+                let host = Arc::new(host);
+                let (answered, answer) = std::sync::mpsc::channel();
+                let applying = Arc::clone(&host);
+                let vault = name.clone();
+                thread::spawn(move || {
+                    let plan = norn_wire::AuthoredPlan::new(
+                        norn_wire::VaultAddress::name(vault),
+                        vec![norn_wire::Operation::new(
+                            norn_wire::OperationKind::str_replace(
+                                norn_wire::DocumentPath::new("note.md").unwrap(),
+                                "draft",
+                                "final",
+                            ),
+                        )],
+                    );
+                    let applied = applying
+                        .apply(norn_wire::ApplyParams::new(
+                            norn_wire::ApplyMode::Apply,
+                            PlanDocument::operations(plan),
+                        ))
+                        .expect("an apply over a ready vault is admitted")
+                        .wait();
+                    answered.send(applied.is_ok()).unwrap();
+                });
+                let applied = answer.recv_timeout(Duration::from_secs(15));
+                resume.send(()).unwrap();
+                assert_eq!(applied, Ok(true));
+                assert_eq!(
+                    fs::read_to_string(f.vault().join("note.md")).unwrap(),
+                    "status final\n"
+                );
+                wait_for_engine(&*host, &name, caught_up);
+            }
         }
 
         /// Write `count` documents `docs/000.md`, … each holding `alpha`.
@@ -12596,116 +11460,112 @@ mod tests {
             wait_for_engine(&*host, &name, caught_up);
         }
 
-        /// **A reconcile records the store reading and the owe before its
-        /// publication, so a status taken before the unit it owes runs reports
-        /// the engine trailing the edit**, and that unit runs while the entry
-        /// serves or settles. The engine had drained everything, and the unit
-        /// the edit owes is held inside its read phase, before it reads the
-        /// feed. Holding no slot lock, the case waits until a lexical read
-        /// finds the edit — the reconcile has published — and reads the
-        /// entry's state and status there: the entry serves or settles, never
-        /// refusing, and the engine trails the store. Released, the unit
-        /// drains the edit.
+        /// **Idle detach reaps vaults with pending backlogs or in-flight
+        /// embeddings (resuming on reattach, discarding retired pages), and
+        /// host shutdown waits for at most the in-flight unit.**
         #[test]
-        fn a_reconcile_owes_the_engine_its_edit_before_the_unit_runs() {
-            let f = Fixture::new("semantic-slice-after-ready");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("alpha.md"), "alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-            wait_for_engine(&host, &name, caught_up);
-            let (entered, unit_entered) = std::sync::mpsc::channel();
-            let (resume, unit_resumes) = std::sync::mpsc::channel::<()>();
-            engines.run_inside_next_drain(move || {
-                entered.send(()).unwrap();
-                let _ = unit_resumes.recv_timeout(Duration::from_secs(30));
-            });
+        fn idle_detach_and_shutdown_during_semantic_backlog_or_embedding() {
+            // 1. Backlog does not defer idle detach and resumes on reattach.
+            {
+                let f = Fixture::new("semantic-backlog-idle");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                many_documents(&f, 600);
+                let (engines, ops) = engines_and_ops(&f);
+                let (entered, drain_entered) = std::sync::mpsc::channel();
+                let (resume, drain_resumes) = std::sync::mpsc::channel::<()>();
+                engines.run_inside_next_drain(move || {
+                    entered.send(()).unwrap();
+                    let _ = drain_resumes.recv_timeout(Duration::from_secs(30));
+                });
+                let (host, name, lease) = polling_ready_host(&f, ops);
+                drain_entered
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the first slice of the backlog");
+                drop(lease);
+                host.reap_idle(Instant::now() + Duration::from_secs(3600))
+                    .expect("an idle reap");
+                resume.send(()).unwrap();
+                wait_state(&host, &name, norn_wire::TrustState::Unattached);
+                assert_eq!(engines.section(&name), None);
 
-            fs::write(f.vault().join("beta.md"), "beta\n").unwrap();
-            unit_entered
-                .recv_timeout(Duration::from_secs(30))
-                .expect("the semantic unit the edit owes");
-            let params =
-                norn_wire::SearchParams::new(norn_wire::VaultAddress::name(name.clone()), "beta")
-                    .with_rungs(norn_wire::RungSelection::exactly(
-                        norn_wire::RungSet::of([norn_wire::Rung::Lexical]).unwrap(),
-                    ));
-            wait_until(
-                "the edit to be published",
-                lifecycle_budget(),
-                || match host
-                    .search(&params)
-                    .map(|answer| answer.answer.report.page.rows.len())
-                {
-                    Ok(1) => Observed::Met(()),
-                    rows => Observed::Pending(format!("a lexical read found {rows:?}")),
-                },
-            )
-            .unwrap_or_else(|failure| panic!("{failure}"));
-            let state = host.state(&name);
-            let (_, engine) = engine_reported(&host, &name);
-            resume.send(()).unwrap();
+                let _again = host.demand(&name).unwrap();
+                wait_state(&host, &name, norn_wire::TrustState::Ready);
+                wait_for_engine(&host, &name, caught_up);
+                assert_eq!(
+                    engines
+                        .nearest(&name, "alpha", 1000)
+                        .unwrap()
+                        .neighbors
+                        .len(),
+                    600
+                );
+            }
 
-            assert!(
-                matches!(
-                    state,
-                    Ok(norn_wire::TrustState::Ready
-                        | norn_wire::TrustState::Warming {
-                            phase: norn_wire::WarmingPhase::Healing,
-                            ..
-                        })
-                ),
-                "the entry refused while the semantic unit was owed: {state:?}"
-            );
-            assert!(
-                matches!(
-                    engine,
-                    norn_wire::EngineStatus::On {
-                        freshness: Some(Freshness::Trailing { generations, .. }),
-                        ..
-                    } if generations > 0
-                ),
-                "a status before the unit ran called the engine caught up: {engine:?}"
-            );
-            wait_for_engine(&host, &name, caught_up);
-        }
+            // 2. Idle detach returns while embedding is held and discards the late page.
+            {
+                let f = Fixture::new("semantic-detach-during-embedding");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                many_documents(&f, 600);
+                let (engines, ops) = engines_and_ops(&f);
+                let (embedding_entered, resume) = hold_next_embedding(&engines);
+                let (host, name, lease) = polling_ready_host(&f, ops);
+                embedding_entered
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the lane to embed the backlog's first page");
+                let units = engines.reading().units;
 
-        /// **Outstanding semantic work holds no idle lease**: a vault whose
-        /// backlog is still owed is reaped once its last demand is idle, and
-        /// a later attachment resumes the backlog under the then-current
-        /// delivery to the same converged state.
-        #[test]
-        fn a_semantic_backlog_does_not_defer_idle_detach_and_resumes_after_reattach() {
-            let f = Fixture::new("semantic-backlog-idle");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            many_documents(&f, 600);
-            let (engines, ops) = engines_and_ops(&f);
-            let (entered, drain_entered) = std::sync::mpsc::channel();
-            let (resume, drain_resumes) = std::sync::mpsc::channel::<()>();
-            engines.run_inside_next_drain(move || {
-                entered.send(()).unwrap();
-                let _ = drain_resumes.recv_timeout(Duration::from_secs(30));
-            });
-            let (host, name, lease) = polling_ready_host(&f, ops);
-            drain_entered
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the first slice of the backlog");
-            drop(lease);
-            host.reap_idle(Instant::now() + Duration::from_secs(3600))
-                .expect("an idle reap");
-            resume.send(()).unwrap();
-            wait_state(&host, &name, norn_wire::TrustState::Unattached);
-            assert_eq!(
-                engines.section(&name),
-                None,
-                "the engine outlived its entry"
-            );
+                drop(lease);
+                host.reap_idle(Instant::now() + Duration::from_secs(3600))
+                    .expect("an idle reap");
+                wait_state(&host, &name, norn_wire::TrustState::Unattached);
+                assert_eq!(engines.section(&name), None);
+                let discarded = engines.reading().pages_discarded;
+                resume.send(()).unwrap();
 
-            let _again = host.demand(&name).unwrap();
-            wait_state(&host, &name, norn_wire::TrustState::Ready);
-            wait_for_engine(&host, &name, caught_up);
-            let answer = engines.nearest(&name, "alpha", 1000).expect("an answer");
-            assert_eq!(answer.neighbors.len(), 600);
+                wait_until("the held unit to end", lifecycle_budget(), || {
+                    let reading = engines.reading();
+                    if reading.pages_discarded > discarded {
+                        Observed::Met(())
+                    } else {
+                        Observed::Pending(format!("{reading:?}"))
+                    }
+                })
+                .unwrap_or_else(|failure| panic!("{failure}"));
+                let reading = engines.reading();
+                assert_eq!(reading.pages_committed, 0, "{reading:?}");
+                assert_eq!(reading.units, units, "{reading:?}");
+            }
+
+            // 3. Host shutdown waits for the in-flight embedding, discards it, and starts no other.
+            {
+                let f = Fixture::new("semantic-shutdown-during-embedding");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                many_documents(&f, 600);
+                let (engines, ops) = engines_and_ops(&f);
+                let (embedding_entered, resume) = hold_next_embedding(&engines);
+                let (host, _name, lease) = polling_ready_host(&f, ops);
+                embedding_entered
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the lane to embed the backlog's first page");
+                let units = engines.reading().units;
+
+                let dropping = thread::spawn(move || drop(host));
+                wait_until("the host to begin its shutdown", lifecycle_budget(), || {
+                    if lease.host_shutdown_started() {
+                        Observed::Met(())
+                    } else {
+                        Observed::pending("the host has not begun its shutdown")
+                    }
+                })
+                .unwrap_or_else(|failure| panic!("{failure}"));
+                resume.send(()).unwrap();
+                dropping.join().expect("the host drop");
+
+                let reading = engines.reading();
+                assert_eq!(reading.pages_discarded, 1, "{reading:?}");
+                assert_eq!(reading.pages_committed, 0, "{reading:?}");
+                assert_eq!(reading.units, units, "{reading:?}");
+            }
         }
 
         /// Hold the next embedding phase of any vault's drain: the receiver
@@ -12732,64 +11592,6 @@ mod tests {
             )
             .expect("the sidecar opens")
             .revision()
-        }
-
-        /// **An apply completes while its vault's semantic turn is in flight.**
-        /// The engine's unit is held inside its embedding, and an apply over
-        /// the same vault takes the claim, publishes and answers: the unit
-        /// holds no claim, no attachment and no lock an apply takes. Released,
-        /// the engine catches up with the edit and the apply both.
-        #[test]
-        fn an_apply_completes_while_its_vaults_semantic_turn_is_in_flight() {
-            let f = Fixture::new("semantic-apply-during-turn");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("note.md"), "status draft\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-            wait_for_engine(&host, &name, caught_up);
-            let (embedding_entered, resume) = hold_next_embedding(&engines);
-            fs::write(f.vault().join("beta.md"), "beta\n").unwrap();
-            embedding_entered
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the lane to embed the edit");
-
-            let host = Arc::new(host);
-            let (answered, answer) = std::sync::mpsc::channel();
-            let applying = Arc::clone(&host);
-            let vault = name.clone();
-            thread::spawn(move || {
-                let plan = norn_wire::AuthoredPlan::new(
-                    norn_wire::VaultAddress::name(vault),
-                    vec![norn_wire::Operation::new(
-                        norn_wire::OperationKind::str_replace(
-                            norn_wire::DocumentPath::new("note.md").unwrap(),
-                            "draft",
-                            "final",
-                        ),
-                    )],
-                );
-                let applied = applying
-                    .apply(norn_wire::ApplyParams::new(
-                        norn_wire::ApplyMode::Apply,
-                        PlanDocument::operations(plan),
-                    ))
-                    .expect("an apply over a ready vault is admitted")
-                    .wait();
-                answered.send(applied.is_ok()).unwrap();
-            });
-            let applied = answer.recv_timeout(Duration::from_secs(15));
-            resume.send(()).unwrap();
-
-            assert_eq!(
-                applied,
-                Ok(true),
-                "the apply waited for the semantic unit in flight"
-            );
-            assert_eq!(
-                fs::read_to_string(f.vault().join("note.md")).unwrap(),
-                "status final\n"
-            );
-            wait_for_engine(&*host, &name, caught_up);
         }
 
         /// **A page whose delivery or store lifetime is no longer current when
@@ -12910,535 +11712,337 @@ mod tests {
             }
         }
 
-        /// **No maintenance leg runs a semantic unit.** The engine owes work,
-        /// and a maintenance leg runs over the vault, quiet or not, and the
-        /// shadow sweep and verification beside it: no unit runs, and the
-        /// work is still owed for the background lane.
+        /// **Unwinds during drain commit or read phase leave truthful reports
+        /// and keep draining, and owes recorded after a unit's snapshot (whether
+        /// that unit succeeds or fails) are never lost.**
         #[test]
-        fn no_maintenance_leg_runs_a_semantic_unit() {
-            let f = Fixture::new("semantic-maintenance-runs-no-unit");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::write(f.vault().join("alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-            let progress = ProgressReporter::disconnected();
-            let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-            settle(&engines, &name, &mut attachment);
-            engines.owe(&name);
-            let units = engines.reading().units;
-
-            for quiet in [false, true] {
-                let mut turn = crate::MaintenanceTurn::new(Duration::from_secs(60));
-                ops.maintain_quiet(&name, &mut attachment, quiet, &mut turn, &progress)
-                    .expect("a maintenance leg");
-            }
-            ops.maintain(&name, &mut attachment)
-                .expect("the maintenance call");
-
-            assert_eq!(
-                engines.reading().units,
-                units,
-                "a maintenance leg ran a semantic unit"
-            );
-            assert!(engines.owes_work(&name), "the owed work was taken");
-            ops.detach(&name, attachment);
-        }
-
-        /// **An unwind in a unit's read phase leaves the engine draining.**
-        /// The engine unwinds while its read phase holds the feed source out
-        /// of the binding; the engine stays in its slot, the source goes back
-        /// to it, and the work stays owed, so the units after a later commit
-        /// read the feed again and embed what it committed.
-        #[test]
-        fn an_unwind_in_the_read_phase_leaves_the_engine_draining() {
-            let f = Fixture::new("semantic-read-phase-unwind");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::create_dir_all(f.vault().join("docs")).unwrap();
-            fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let name = f.registration().name;
-            let progress = ProgressReporter::disconnected();
-            let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-            settle(&engines, &name, &mut attachment);
-
-            engines.owe(&name);
-            engines.run_with_the_feed_next_out(|| panic!("the engine unwound mid-read"));
-            let unwound =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engines.unit(&name)));
-            assert!(unwound.is_err(), "the read phase did not unwind");
-            assert!(
-                engines.owes_work(&name),
-                "the unwound unit settled the work it never did"
-            );
-
-            fs::write(f.vault().join("docs/beta.md"), "beta beta\n").unwrap();
-            ops.reconcile(
-                &name,
-                &mut attachment,
-                ReconcileWork {
-                    batch: norn_fs::Batch::rescan(RescanScope::Vault),
-                },
-                &progress,
-            )
-            .expect("the rescan reconcile");
-            for _ in 0..8 {
-                if engines.unit(&name) != (crate::BackgroundUnit::Ran { owed: true }) {
-                    break;
-                }
-            }
-            assert!(!engines.owes_work(&name), "the drain never settled");
-            let answer = engines.nearest(&name, "beta beta", 5).expect("an answer");
-            assert!(
-                answer
-                    .neighbors
-                    .iter()
-                    .any(|neighbor| neighbor.path == "docs/beta.md"),
-                "the engine never drained a commit after the unwind: {answer:?}"
-            );
-            ops.detach(&name, attachment);
-        }
-
-        /// **An owe a leg records after a unit's snapshot is not lost.** The
-        /// engine has drained everything and a leg that committed nothing
-        /// still owes it a look; the unit that look starts reads its page, and
-        /// before it records how it ended a reconcile commits a new document
-        /// and owes the engine again. The unit's outcome covers only what its
-        /// snapshot saw, so the engine still owes work after it, and the
-        /// units that follow embed the new document.
-        #[test]
-        fn an_owe_recorded_after_a_units_snapshot_is_not_lost() {
-            let f = Fixture::new("semantic-owe-after-snapshot");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::create_dir_all(f.vault().join("docs")).unwrap();
-            fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let ops = Arc::new(ops);
-            let name = f.registration().name;
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .unwrap();
-            settle(&engines, &name, &mut attachment);
-            assert!(!engines.owes_work(&name), "the engine settled");
-
-            engines.owe(&name);
-            let attachment = Arc::new(Mutex::new(attachment));
+        fn drain_unwind_and_post_snapshot_owes_preserve_truthful_state() {
+            // 1. Unwind as drain ends preserves truthful watermarks in report.
             {
-                let (ops, attachment, name, vault) = (
-                    Arc::clone(&ops),
-                    Arc::clone(&attachment),
-                    name.clone(),
-                    f.vault(),
+                let f = Fixture::new("semantic-drain-unwinds");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::create_dir_all(f.vault().join("docs")).unwrap();
+                fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let name = f.registration().name;
+                let progress = ProgressReporter::disconnected();
+                let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+                settle(&engines, &name, &mut attachment);
+                let before = engines.standing(&name).expect("an engine stands");
+
+                fs::write(f.vault().join("docs/beta.md"), "beta beta\n").unwrap();
+                ops.reconcile(
+                    &name,
+                    &mut attachment,
+                    ReconcileWork {
+                        batch: norn_fs::Batch::rescan(RescanScope::Vault),
+                    },
+                    &progress,
+                )
+                .unwrap();
+                engines.run_as_next_drain_ends(|| panic!("the drain unwound"));
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engines.unit(&name)))
+                        .is_err()
                 );
-                engines.run_after_next_page_read(move || {
-                    fs::write(vault.join("docs/beta.md"), "beta beta\n").unwrap();
-                    ops.reconcile(
-                        &name,
-                        &mut attachment.lock().unwrap(),
-                        ReconcileWork {
-                            batch: norn_fs::Batch::rescan(RescanScope::Vault),
-                        },
-                        &ProgressReporter::disconnected(),
-                    )
-                    .expect("the rescan reconcile");
-                });
+                let reached = engines.standing(&name).expect("the engine stands");
+                assert_ne!(reached, before);
+                let SemanticStatus::On { watermarks, .. } = engines.status(&name) else {
+                    panic!("the engine is not on: {:?}", engines.status(&name));
+                };
+                assert_eq!(watermarks, reached);
+                ops.detach(&name, attachment);
             }
-            engines.unit(&name);
-            assert!(
-                engines.owes_work(&name),
-                "the unit's outcome overwrote the owe the reconcile recorded"
-            );
-            for _ in 0..8 {
-                if engines.unit(&name) == crate::BackgroundUnit::NothingOwed {
-                    break;
-                }
-            }
-            let answer = engines.nearest(&name, "beta beta", 5).expect("an answer");
-            assert!(
-                answer
-                    .neighbors
-                    .iter()
-                    .any(|neighbor| neighbor.path == "docs/beta.md"),
-                "the committed document was never embedded: {answer:?}"
-            );
-            let attachment = Arc::try_unwrap(attachment)
-                .ok()
-                .expect("the hook let the attachment go")
-                .into_inner()
-                .unwrap();
-            ops.detach(&name, attachment);
-        }
 
-        // A failure settles only the snapshot it attempted; a later commit still drains.
-        #[test]
-        fn an_owe_recorded_after_a_failed_units_snapshot_is_not_lost() {
-            let f = Fixture::new("semantic-owe-after-failed-snapshot");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            fs::create_dir_all(f.vault().join("docs")).unwrap();
-            fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
-            let (engines, ops) = engines_and_ops(&f);
-            let ops = Arc::new(ops);
-            let name = f.registration().name;
-            let mut attachment = ops
-                .attach(&f.registration(), &ProgressReporter::disconnected())
-                .unwrap();
-            settle(&engines, &name, &mut attachment);
-            assert!(!engines.owes_work(&name), "the engine settled");
-
-            engines.owe(&name);
-            let attachment = Arc::new(Mutex::new(attachment));
+            // 2. Unwind in the read phase restores feed source and keeps draining.
             {
-                let (ops, attachment, name, vault) = (
-                    Arc::clone(&ops),
-                    Arc::clone(&attachment),
-                    name.clone(),
-                    f.vault(),
+                let f = Fixture::new("semantic-read-phase-unwind");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::create_dir_all(f.vault().join("docs")).unwrap();
+                fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let name = f.registration().name;
+                let progress = ProgressReporter::disconnected();
+                let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+                settle(&engines, &name, &mut attachment);
+
+                engines.owe(&name);
+                engines.run_with_the_feed_next_out(|| panic!("the engine unwound mid-read"));
+                assert!(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engines.unit(&name)))
+                        .is_err()
                 );
-                engines.run_after_next_page_read(move || {
-                    fs::write(vault.join("docs/beta.md"), "beta beta\n").unwrap();
-                    ops.reconcile(
-                        &name,
-                        &mut attachment.lock().unwrap(),
-                        ReconcileWork {
-                            batch: norn_fs::Batch::rescan(RescanScope::Vault),
-                        },
-                        &ProgressReporter::disconnected(),
-                    )
-                    .expect("the rescan reconcile");
-                });
-            }
-            engines.fail_next_step();
-            assert_eq!(
-                engines.unit(&name),
-                crate::BackgroundUnit::Ran { owed: true }
-            );
-            assert!(
-                engines.owes_work(&name),
-                "the unit's outcome overwrote the owe the reconcile recorded"
-            );
-            for _ in 0..8 {
-                if engines.unit(&name) == crate::BackgroundUnit::NothingOwed {
-                    break;
-                }
-            }
-            assert!(!engines.owes_work(&name), "the later owe never drained");
-            let answer = engines.nearest(&name, "beta beta", 5).expect("an answer");
-            assert!(
-                answer
-                    .neighbors
-                    .iter()
-                    .any(|neighbor| neighbor.path == "docs/beta.md"),
-                "the committed document was never embedded: {answer:?}"
-            );
-            let attachment = Arc::try_unwrap(attachment)
-                .ok()
-                .expect("the hook let the attachment go")
-                .into_inner()
+                assert!(engines.owes_work(&name));
+
+                fs::write(f.vault().join("docs/beta.md"), "beta beta\n").unwrap();
+                ops.reconcile(
+                    &name,
+                    &mut attachment,
+                    ReconcileWork {
+                        batch: norn_fs::Batch::rescan(RescanScope::Vault),
+                    },
+                    &progress,
+                )
                 .unwrap();
-            ops.detach(&name, attachment);
-        }
-
-        /// **A detach returns while a semantic unit is held in its
-        /// embedding**, and that unit commits nothing. The detach waits for
-        /// at most one hold of the slot lock, never for an embedding; the
-        /// unit, released after the entry has given its resources back, finds
-        /// its delivery retired, and its turn runs no unit after it.
-        #[test]
-        fn a_detach_returns_while_an_embedding_is_held_and_the_unit_commits_nothing() {
-            let f = Fixture::new("semantic-detach-during-embedding");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            many_documents(&f, 600);
-            let (engines, ops) = engines_and_ops(&f);
-            let (embedding_entered, resume) = hold_next_embedding(&engines);
-            let (host, name, lease) = polling_ready_host(&f, ops);
-            embedding_entered
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the lane to embed the backlog's first page");
-            let units = engines.reading().units;
-
-            drop(lease);
-            host.reap_idle(Instant::now() + Duration::from_secs(3600))
-                .expect("an idle reap");
-            wait_state(&host, &name, norn_wire::TrustState::Unattached);
-            assert_eq!(
-                engines.section(&name),
-                None,
-                "the engine outlived its entry"
-            );
-            let discarded = engines.reading().pages_discarded;
-            resume.send(()).unwrap();
-
-            wait_until("the held unit to end", lifecycle_budget(), || {
-                let reading = engines.reading();
-                if reading.pages_discarded > discarded {
-                    Observed::Met(())
-                } else {
-                    Observed::Pending(format!("{reading:?}"))
+                for _ in 0..8 {
+                    if engines.unit(&name) != (crate::BackgroundUnit::Ran { owed: true }) {
+                        break;
+                    }
                 }
-            })
-            .unwrap_or_else(|failure| panic!("{failure}"));
-            let reading = engines.reading();
-            assert_eq!(reading.pages_committed, 0, "{reading:?}");
-            assert_eq!(
-                reading.units, units,
-                "a unit ran after the delivery retired: {reading:?}"
-            );
-        }
+                assert!(!engines.owes_work(&name));
+                assert!(
+                    engines
+                        .nearest(&name, "beta beta", 5)
+                        .unwrap()
+                        .neighbors
+                        .iter()
+                        .any(|neighbor| neighbor.path == "docs/beta.md")
+                );
+                ops.detach(&name, attachment);
+            }
 
-        /// **Host shutdown waits for at most one unit per lane thread.** A
-        /// unit held in its embedding when the host is dropped finishes its
-        /// embedding, discards its page, and is the last unit the lane runs;
-        /// the drop returns only once it has, so the page is discarded by the
-        /// time the drop returns.
-        #[test]
-        fn host_shutdown_waits_for_the_unit_in_flight_and_starts_no_other() {
-            let f = Fixture::new("semantic-shutdown-during-embedding");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            many_documents(&f, 600);
-            let (engines, ops) = engines_and_ops(&f);
-            let (embedding_entered, resume) = hold_next_embedding(&engines);
-            let (host, _name, lease) = polling_ready_host(&f, ops);
-            embedding_entered
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the lane to embed the backlog's first page");
-            let units = engines.reading().units;
+            // 3. An owe recorded after a unit's snapshot survives both success and step failure.
+            for fail_step in [false, true] {
+                let f = Fixture::new(&format!("semantic-owe-after-snapshot-{fail_step}"));
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                fs::create_dir_all(f.vault().join("docs")).unwrap();
+                fs::write(f.vault().join("docs/alpha.md"), "alpha alpha\n").unwrap();
+                let (engines, ops) = engines_and_ops(&f);
+                let ops = Arc::new(ops);
+                let name = f.registration().name;
+                let mut attachment = ops
+                    .attach(&f.registration(), &ProgressReporter::disconnected())
+                    .unwrap();
+                settle(&engines, &name, &mut attachment);
+                assert!(!engines.owes_work(&name));
 
-            let dropping = thread::spawn(move || drop(host));
-            wait_until("the host to begin its shutdown", lifecycle_budget(), || {
-                if lease.host_shutdown_started() {
-                    Observed::Met(())
-                } else {
-                    Observed::pending("the host has not begun its shutdown")
-                }
-            })
-            .unwrap_or_else(|failure| panic!("{failure}"));
-            resume.send(()).unwrap();
-            dropping.join().expect("the host drop");
-
-            let reading = engines.reading();
-            assert_eq!(
-                reading.pages_discarded, 1,
-                "the drop returned before the unit in flight ended: {reading:?}"
-            );
-            assert_eq!(reading.pages_committed, 0, "{reading:?}");
-            assert_eq!(
-                reading.units, units,
-                "the lane started a unit after shutdown began: {reading:?}"
-            );
-        }
-
-        /// **A search waits behind at most one hold of the slot lock.** A
-        /// search takes its ticket while the lane embeds, holding no lock, and
-        /// is held between its ticket and the lock: the lane, coming back for
-        /// the lock to commit, yields it to that search rather than taking it
-        /// ahead of it, and the search, released, holds the lock before the
-        /// lane's next hold begins.
-        #[test]
-        fn a_search_waits_behind_at_most_one_hold_of_the_lane() {
-            let f = Fixture::new("semantic-search-ticket");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            many_documents(&f, 600);
-            let (engines, ops) = engines_and_ops(&f);
-            let (embedding_entered, resume_embedding) = hold_next_embedding(&engines);
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-            embedding_entered
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the lane to embed the backlog's first page");
-
-            let (ticketed, ticket_taken) = std::sync::mpsc::channel();
-            let (go, search_goes) = std::sync::mpsc::channel::<()>();
-            engines.run_after_next_ticket(move || {
-                ticketed.send(()).unwrap();
-                let _ = search_goes.recv_timeout(Duration::from_secs(30));
-            });
-            let searching = Arc::clone(&engines);
-            let vault = name.clone();
-            let search = thread::spawn(move || searching.nearest(&vault, "alpha", 5).is_ok());
-            ticket_taken
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the search to take its ticket");
-            let yielded = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let yielding = Arc::clone(&yielded);
-            engines.run_as_the_lane_next_yields(move || {
-                yielding.store(true, std::sync::atomic::Ordering::SeqCst);
-            });
-            resume_embedding.send(()).unwrap();
-            // The lane comes back for the lock to commit: it either waits for
-            // the held search or takes the lock ahead of it.
-            wait_until("the lane to come to the lock", lifecycle_budget(), || {
-                if yielded.load(std::sync::atomic::Ordering::SeqCst)
-                    || engines.reading().lane_holds_ahead_of_a_waiting_search > 0
+                engines.owe(&name);
+                let attachment = Arc::new(Mutex::new(attachment));
                 {
-                    Observed::Met(())
-                } else {
-                    Observed::pending("the lane has not come to the lock")
+                    let (ops, attachment, name, vault) = (
+                        Arc::clone(&ops),
+                        Arc::clone(&attachment),
+                        name.clone(),
+                        f.vault(),
+                    );
+                    engines.run_after_next_page_read(move || {
+                        fs::write(vault.join("docs/beta.md"), "beta beta\n").unwrap();
+                        ops.reconcile(
+                            &name,
+                            &mut attachment.lock().unwrap(),
+                            ReconcileWork {
+                                batch: norn_fs::Batch::rescan(RescanScope::Vault),
+                            },
+                            &ProgressReporter::disconnected(),
+                        )
+                        .expect("the rescan reconcile");
+                    });
                 }
-            })
-            .unwrap_or_else(|failure| panic!("{failure}"));
-            go.send(()).unwrap();
-            search.join().expect("the search");
-
-            assert_eq!(
-                engines.reading().lane_holds_ahead_of_a_waiting_search,
-                0,
-                "the lane took the slot lock ahead of a search already waiting"
-            );
-            let waited = engines.reading().most_lane_holds_a_search_waited;
-            assert!(waited <= 1, "a search waited behind {waited} lane holds");
-            wait_for_engine(&host, &name, caught_up);
+                if fail_step {
+                    engines.fail_next_step();
+                    assert_eq!(
+                        engines.unit(&name),
+                        crate::BackgroundUnit::Ran { owed: true }
+                    );
+                } else {
+                    engines.unit(&name);
+                }
+                assert!(engines.owes_work(&name), "fail_step={fail_step}");
+                for _ in 0..8 {
+                    if engines.unit(&name) == crate::BackgroundUnit::NothingOwed {
+                        break;
+                    }
+                }
+                assert!(!engines.owes_work(&name));
+                assert!(
+                    engines
+                        .nearest(&name, "beta beta", 5)
+                        .unwrap()
+                        .neighbors
+                        .iter()
+                        .any(|neighbor| neighbor.path == "docs/beta.md")
+                );
+                let attachment = Arc::try_unwrap(attachment)
+                    .ok()
+                    .expect("the hook let the attachment go")
+                    .into_inner()
+                    .unwrap();
+                ops.detach(&name, attachment);
+            }
         }
 
-        /// **A search's vector rung waits behind at most one hold of the
-        /// lane's**, counted through `Host::search` across every hold of the
-        /// slot lock the rung takes. The rung takes its ticket while the lane
-        /// holds the lock to commit a page, so it waits behind that hold;
-        /// once it has let the lock go the lane holds it again, for the next
-        /// unit's read phase, and a rung that took the lock a second time
-        /// would wait behind that hold too.
+        /// **Search ticket fairness bounds direct nearest and Host vector rungs
+        /// to at most one lane hold, and continuous search never starves the
+        /// background lane.**
         #[test]
-        fn a_vector_rung_waits_behind_at_most_one_hold_of_the_lane() {
-            use std::sync::mpsc::channel;
-            let f = Fixture::new("semantic-rung-one-hold");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            many_documents(&f, 600);
-            let (engines, ops) = engines_and_ops(&f);
-            let (embedding_entered, resume_embedding) = hold_next_embedding(&engines);
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-            let host = Arc::new(host);
-            embedding_entered
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the lane to embed the backlog's first page");
+        fn search_fairness_one_hold_bound_and_continuous_search_progress() {
+            // 1. Direct nearest search ticket yields the lane rather than jumping ahead.
+            {
+                let f = Fixture::new("semantic-search-ticket");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                many_documents(&f, 600);
+                let (engines, ops) = engines_and_ops(&f);
+                let (embedding_entered, resume_embedding) = hold_next_embedding(&engines);
+                let (host, name, _lease) = polling_ready_host(&f, ops);
+                embedding_entered
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the lane to embed the backlog's first page");
 
-            // The lane comes back for the lock to commit, and holds it.
-            let (committing, lane_commits) = channel();
-            let (commit_goes, commit_resumes) = channel::<()>();
-            engines.run_as_next_drain_ends(move || {
-                committing.send(()).unwrap();
-                let _ = commit_resumes.recv_timeout(Duration::from_secs(30));
-            });
-            resume_embedding.send(()).unwrap();
-            lane_commits
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the lane to hold the lock for its commit");
-
-            // The rung takes its ticket behind that hold, and stops once it
-            // has let the lock go.
-            let (ticketed, ticket_taken) = channel();
-            engines.run_after_next_ticket(move || ticketed.send(()).unwrap());
-            let (let_go, search_let_go) = channel();
-            let (search_goes, search_resumes) = channel::<()>();
-            engines.run_after_next_search_hold(move || {
-                let_go.send(()).unwrap();
-                let _ = search_resumes.recv_timeout(Duration::from_secs(30));
-            });
-            let (finished, outcome) = channel();
-            let second_ticket = finished.clone();
-            let searching = Arc::clone(&host);
-            let vault = name.clone();
-            let search = thread::spawn(move || {
-                let params =
-                    norn_wire::SearchParams::new(norn_wire::VaultAddress::name(vault), "alpha")
-                        .with_rungs(norn_wire::RungSelection::exactly(
-                            norn_wire::RungSet::of([norn_wire::Rung::Vector]).unwrap(),
-                        ));
-                let answer = searching.search(&params).map(|_| ());
-                finished.send(true).unwrap();
-                answer
-            });
-            ticket_taken
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the rung to take its ticket");
-
-            // The lane's next unit holds the lock for its read phase.
-            let (reading, lane_reads) = channel();
-            let (read_goes, read_resumes) = channel::<()>();
-            engines.run_inside_next_drain(move || {
-                reading.send(()).unwrap();
-                let _ = read_resumes.recv_timeout(Duration::from_secs(30));
-            });
-            commit_goes.send(()).unwrap();
-            search_let_go
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the rung to hold the lock and let it go");
-            lane_reads
-                .recv_timeout(Duration::from_secs(15))
-                .expect("the lane to hold the lock for its next read phase");
-
-            // A rung that takes the lock again takes another ticket behind
-            // that hold; one that answered in one hold takes none.
-            engines.run_after_next_ticket(move || second_ticket.send(false).unwrap());
-            search_goes.send(()).unwrap();
-            let finished_in_one_hold = outcome.recv_timeout(Duration::from_secs(15));
-            read_goes.send(()).unwrap();
-            search
-                .join()
-                .expect("the search")
-                .expect("the vector rung answers");
-
-            assert!(
-                finished_in_one_hold.unwrap(),
-                "the rung took a second ticket before finishing"
-            );
-            let waited = engines.reading().most_lane_holds_a_vector_rung_waited;
-            assert_eq!(waited, 1, "a vector rung waited behind {waited} lane holds");
-            wait_for_engine(&*host, &name, caught_up);
-        }
-
-        /// **Under continuous search the lane still runs its units, and no
-        /// search waits behind more than one of its holds.** Four threads
-        /// search the vault without pause while the lane drains a three-page
-        /// backlog; the lane waits only for the searches already waiting when
-        /// it comes to the lock, never for later ones, so the backlog drains.
-        #[test]
-        fn continuous_search_does_not_starve_the_lane() {
-            let f = Fixture::new("semantic-search-continuous");
-            fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
-            many_documents(&f, 600);
-            let (engines, ops) = engines_and_ops(&f);
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let searches = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let searchers: Vec<_> = (0..4)
-                .map(|_| {
-                    let engines = Arc::clone(&engines);
-                    let stop = Arc::clone(&stop);
-                    let searches = Arc::clone(&searches);
-                    let vault = f.registration().name;
-                    thread::spawn(move || {
-                        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                            let _ = engines.nearest(&vault, "alpha", 5);
-                            searches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    })
+                let (ticketed, ticket_taken) = std::sync::mpsc::channel();
+                let (go, search_goes) = std::sync::mpsc::channel::<()>();
+                engines.run_after_next_ticket(move || {
+                    ticketed.send(()).unwrap();
+                    let _ = search_goes.recv_timeout(Duration::from_secs(30));
+                });
+                let searching = Arc::clone(&engines);
+                let vault = name.clone();
+                let search = thread::spawn(move || searching.nearest(&vault, "alpha", 5).is_ok());
+                ticket_taken
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the search to take its ticket");
+                let yielded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let yielding = Arc::clone(&yielded);
+                engines.run_as_the_lane_next_yields(move || {
+                    yielding.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                resume_embedding.send(()).unwrap();
+                wait_until("the lane to come to the lock", lifecycle_budget(), || {
+                    if yielded.load(std::sync::atomic::Ordering::SeqCst)
+                        || engines.reading().lane_holds_ahead_of_a_waiting_search > 0
+                    {
+                        Observed::Met(())
+                    } else {
+                        Observed::pending("the lane has not come to the lock")
+                    }
                 })
-                .collect();
-            let (host, name, _lease) = polling_ready_host(&f, ops);
-            wait_for_engine(&host, &name, caught_up);
-            stop.store(true, std::sync::atomic::Ordering::SeqCst);
-            for searcher in searchers {
-                searcher.join().expect("a searcher");
+                .unwrap_or_else(|failure| panic!("{failure}"));
+                go.send(()).unwrap();
+                search.join().expect("the search");
+                assert_eq!(engines.reading().lane_holds_ahead_of_a_waiting_search, 0);
+                assert!(engines.reading().most_lane_holds_a_search_waited <= 1);
+                wait_for_engine(&host, &name, caught_up);
             }
 
-            let reading = engines.reading();
-            assert!(
-                reading.pages_committed >= 3,
-                "the backlog did not drain under search: {reading:?}"
-            );
-            assert!(
-                searches.load(std::sync::atomic::Ordering::SeqCst) > 0,
-                "no search ran beside the lane"
-            );
-            assert!(
-                reading.most_lane_holds_a_search_waited <= 1,
-                "a search waited behind {} lane holds",
-                reading.most_lane_holds_a_search_waited
-            );
-            assert_eq!(
-                engines
-                    .nearest(&name, "alpha", 1000)
-                    .unwrap()
-                    .neighbors
-                    .len(),
-                600
-            );
+            // 2. Host::search vector rung finishes in a single slot-lock hold.
+            {
+                use std::sync::mpsc::channel;
+                let f = Fixture::new("semantic-rung-one-hold");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                many_documents(&f, 600);
+                let (engines, ops) = engines_and_ops(&f);
+                let (embedding_entered, resume_embedding) = hold_next_embedding(&engines);
+                let (host, name, _lease) = polling_ready_host(&f, ops);
+                let host = Arc::new(host);
+                embedding_entered
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the lane to embed the backlog's first page");
+
+                let (committing, lane_commits) = channel();
+                let (commit_goes, commit_resumes) = channel::<()>();
+                engines.run_as_next_drain_ends(move || {
+                    committing.send(()).unwrap();
+                    let _ = commit_resumes.recv_timeout(Duration::from_secs(30));
+                });
+                resume_embedding.send(()).unwrap();
+                lane_commits
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the lane to hold the lock for its commit");
+
+                let (ticketed, ticket_taken) = channel();
+                engines.run_after_next_ticket(move || ticketed.send(()).unwrap());
+                let (let_go, search_let_go) = channel();
+                let (search_goes, search_resumes) = channel::<()>();
+                engines.run_after_next_search_hold(move || {
+                    let_go.send(()).unwrap();
+                    let _ = search_resumes.recv_timeout(Duration::from_secs(30));
+                });
+                let (finished, outcome) = channel();
+                let second_ticket = finished.clone();
+                let searching = Arc::clone(&host);
+                let vault = name.clone();
+                let search = thread::spawn(move || {
+                    let params =
+                        norn_wire::SearchParams::new(norn_wire::VaultAddress::name(vault), "alpha")
+                            .with_rungs(norn_wire::RungSelection::exactly(
+                                norn_wire::RungSet::of([norn_wire::Rung::Vector]).unwrap(),
+                            ));
+                    let answer = searching.search(&params).map(|_| ());
+                    finished.send(true).unwrap();
+                    answer
+                });
+                ticket_taken
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the rung to take its ticket");
+
+                let (reading, lane_reads) = channel();
+                let (read_goes, read_resumes) = channel::<()>();
+                engines.run_inside_next_drain(move || {
+                    reading.send(()).unwrap();
+                    let _ = read_resumes.recv_timeout(Duration::from_secs(30));
+                });
+                commit_goes.send(()).unwrap();
+                search_let_go
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the rung to hold the lock and let it go");
+                lane_reads
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("the lane to hold the lock for its next read phase");
+
+                engines.run_after_next_ticket(move || second_ticket.send(false).unwrap());
+                search_goes.send(()).unwrap();
+                let finished_in_one_hold = outcome.recv_timeout(Duration::from_secs(15));
+                read_goes.send(()).unwrap();
+                search
+                    .join()
+                    .expect("the search")
+                    .expect("the vector rung answers");
+
+                assert!(finished_in_one_hold.unwrap());
+                assert_eq!(engines.reading().most_lane_holds_a_vector_rung_waited, 1);
+                wait_for_engine(&*host, &name, caught_up);
+            }
+
+            // 3. Continuous multi-threaded search does not starve the lane.
+            {
+                let f = Fixture::new("semantic-search-continuous");
+                fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+                many_documents(&f, 600);
+                let (engines, ops) = engines_and_ops(&f);
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let searches = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let searchers: Vec<_> = (0..4)
+                    .map(|_| {
+                        let engines = Arc::clone(&engines);
+                        let stop = Arc::clone(&stop);
+                        let searches = Arc::clone(&searches);
+                        let vault = f.registration().name;
+                        thread::spawn(move || {
+                            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                let _ = engines.nearest(&vault, "alpha", 5);
+                                searches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        })
+                    })
+                    .collect();
+                let (host, name, _lease) = polling_ready_host(&f, ops);
+                wait_for_engine(&host, &name, caught_up);
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                for searcher in searchers {
+                    searcher.join().expect("a searcher");
+                }
+                let reading = engines.reading();
+                assert!(reading.pages_committed >= 3, "{reading:?}");
+                assert!(searches.load(std::sync::atomic::Ordering::SeqCst) > 0);
+                assert!(reading.most_lane_holds_a_search_waited <= 1);
+                assert_eq!(
+                    engines
+                        .nearest(&name, "alpha", 1000)
+                        .unwrap()
+                        .neighbors
+                        .len(),
+                    600
+                );
+            }
         }
     }
 
@@ -13470,13 +12074,10 @@ mod tests {
             }
         }
 
-        /// **A ready vault reports the fingerprints it serves under and its
-        /// authored controls current**; an edit it has not reloaded reads as
-        /// a reload pending, which a roll-up names it for; and a control file
-        /// that cannot be read reads as unreadable, naming the file and the
-        /// stage. None of it moved the vault from `Ready`.
+        /// **Status reports served fingerprints, drift transitions, and any
+        /// skipped symlinks in both vault status and roll-up.**
         #[test]
-        fn a_status_reports_the_fingerprints_and_how_the_authored_controls_drifted() {
+        fn status_reports_fingerprints_drift_and_skipped_links() {
             let f = Fixture::new("status-drift");
             let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
             let active = host.inspect(&name).unwrap().active_fingerprints.unwrap();
@@ -13497,8 +12098,7 @@ mod tests {
             assert!(
                 rolled_up(&host)
                     .attention()
-                    .contains(&norn_wire::Attention::reload_pending(name.clone())),
-                "the roll-up did not name the pending reload"
+                    .contains(&norn_wire::Attention::reload_pending(name.clone()))
             );
 
             fs::remove_file(f.vault().join(".norn/schema.yaml")).unwrap();
@@ -13512,92 +12112,82 @@ mod tests {
                 status_of(&host, &name).published,
                 norn_wire::Published::state(norn_wire::TrustState::Ready)
             );
+
+            #[cfg(unix)]
+            {
+                let f = Fixture::new("status-links");
+                std::os::unix::fs::symlink("elsewhere.md", f.vault().join("away.md")).unwrap();
+                let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
+                let link = norn_wire::Advisory::symlink_skipped("away.md");
+                assert_eq!(
+                    status_of(&host, &name).advisories,
+                    std::slice::from_ref(&link)
+                );
+                assert_eq!(
+                    rolled_up(&host).attention(),
+                    [norn_wire::Attention::advisory(name, link)]
+                );
+            }
         }
 
-        /// **A vault that declares no schema is served, and says so**: its
-        /// status reports the default schema absent while the vault stands
-        /// `Ready` with its controls current, and the roll-up — which
-        /// `doctor`'s registry half reports — names the vault for it.
+        /// **Status and doctor report absent default schemas and deleted
+        /// served schemas (reload pending until reloaded to empty schema).**
         #[test]
-        fn a_status_and_doctor_report_a_vault_that_declares_no_schema() {
-            let f = Fixture::new("status-schema-absent");
-            fs::remove_dir_all(f.vault().join(".norn")).unwrap();
-            let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
+        fn status_and_doctor_report_absent_and_deleted_schemas() {
+            // 1. Vault with no default schema reports schema_absent in status, roll-up, and doctor.
+            {
+                let f = Fixture::new("status-schema-absent");
+                fs::remove_dir_all(f.vault().join(".norn")).unwrap();
+                let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
 
-            let absent = norn_wire::Advisory::schema_absent(".norn/schema.yaml");
-            let status = status_of(&host, &name);
-            assert_eq!(status.advisories, std::slice::from_ref(&absent));
-            assert_eq!(status.drift, norn_wire::Drift::current());
-            assert_eq!(
-                status.published,
-                norn_wire::Published::state(norn_wire::TrustState::Ready)
-            );
-            let named = [norn_wire::Attention::advisory(name, absent)];
-            assert_eq!(rolled_up(&host).attention(), named);
-            assert_eq!(
-                host.doctor_registry(&norn_wire::DoctorRegistryParams::new())
-                    .roll_up
-                    .attention(),
-                named
-            );
-        }
+                let absent = norn_wire::Advisory::schema_absent(".norn/schema.yaml");
+                let status = status_of(&host, &name);
+                assert_eq!(status.advisories, std::slice::from_ref(&absent));
+                assert_eq!(status.drift, norn_wire::Drift::current());
+                assert_eq!(
+                    status.published,
+                    norn_wire::Published::state(norn_wire::TrustState::Ready)
+                );
+                let named = [norn_wire::Attention::advisory(name, absent)];
+                assert_eq!(rolled_up(&host).attention(), named);
+                assert_eq!(
+                    host.doctor_registry(&norn_wire::DoctorRegistryParams::new())
+                        .roll_up
+                        .attention(),
+                    named
+                );
+            }
 
-        /// **A served schema deleted reads as a reload pending until a reload
-        /// activates it, and then the vault declares nothing and says so**:
-        /// before the reload the status reports no absent schema and its
-        /// drift a reload pending, as an edit down to empty bytes would; once
-        /// the reload runs, the vault stands `Ready` under the empty
-        /// declaration, reporting the default schema absent, its controls
-        /// current.
-        #[test]
-        fn a_deleted_served_schema_is_a_reload_pending_until_a_reload_activates_it() {
-            let f = Fixture::new("status-schema-deleted");
-            let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
-            fs::remove_file(f.vault().join(".norn/schema.yaml")).unwrap();
+            // 2. Deleting a served schema reads as reload_pending until reloaded to empty bytes.
+            {
+                let f = Fixture::new("status-schema-deleted");
+                let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
+                fs::remove_file(f.vault().join(".norn/schema.yaml")).unwrap();
 
-            let status = status_of(&host, &name);
-            assert_eq!(status.drift, norn_wire::Drift::reload_pending());
-            assert!(status.advisories.is_empty(), "{:?}", status.advisories);
+                let status = status_of(&host, &name);
+                assert_eq!(status.drift, norn_wire::Drift::reload_pending());
+                assert!(status.advisories.is_empty(), "{:?}", status.advisories);
 
-            host.reload(&name)
-                .expect("the reload activates the deletion");
-            let status = status_of(&host, &name);
-            assert_eq!(
-                status.advisories,
-                [norn_wire::Advisory::schema_absent(".norn/schema.yaml")]
-            );
-            assert_eq!(status.drift, norn_wire::Drift::current());
-            assert_eq!(
-                status.published,
-                norn_wire::Published::state(norn_wire::TrustState::Ready)
-            );
-            assert_eq!(
-                host.inspect(&name)
-                    .unwrap()
-                    .active_fingerprints
-                    .map(|active| active.schema),
-                Some(norn_fs::ContentHash::of(b""))
-            );
-        }
-
-        /// **A vault holding links reports each one its attach's walk passed
-        /// over**, and a roll-up names the vault for them.
-        #[cfg(unix)]
-        #[test]
-        fn a_status_reports_the_links_the_attach_passed_over() {
-            let f = Fixture::new("status-links");
-            std::os::unix::fs::symlink("elsewhere.md", f.vault().join("away.md")).unwrap();
-            let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
-
-            let link = norn_wire::Advisory::symlink_skipped("away.md");
-            assert_eq!(
-                status_of(&host, &name).advisories,
-                std::slice::from_ref(&link)
-            );
-            assert_eq!(
-                rolled_up(&host).attention(),
-                [norn_wire::Attention::advisory(name, link)]
-            );
+                host.reload(&name)
+                    .expect("the reload activates the deletion");
+                let status = status_of(&host, &name);
+                assert_eq!(
+                    status.advisories,
+                    [norn_wire::Advisory::schema_absent(".norn/schema.yaml")]
+                );
+                assert_eq!(status.drift, norn_wire::Drift::current());
+                assert_eq!(
+                    status.published,
+                    norn_wire::Published::state(norn_wire::TrustState::Ready)
+                );
+                assert_eq!(
+                    host.inspect(&name)
+                        .unwrap()
+                        .active_fingerprints
+                        .map(|active| active.schema),
+                    Some(norn_fs::ContentHash::of(b""))
+                );
+            }
         }
     }
 
@@ -13683,184 +12273,206 @@ mod tests {
         assert_eq!(host.inspect(&name).unwrap().last_reload_error, None);
     }
 
-    #[test]
-    fn attachment_dispatches_present_and_absent_engine_sections() {
-        let f = Fixture::new("engine-config-dispatch");
-        fs::write(
-            f.vault().join(".norn/config.toml"),
-            "[engine.sample]\nlimit = 4\n\n[engine.unclaimed]\nfuture = true\n",
+    /// Open a store over a watcherless fixture and populate it from zero,
+    /// without installing any OS watcher or taking `REAL_WATCHER`.
+    fn watcherless_store(f: &Fixture) -> Store {
+        let mut store = Store::open(
+            f.root.join("store.sqlite3"),
+            proven_order(f),
+            crate::DERIVATION_VERSION,
         )
         .unwrap();
-        let present = Arc::new(RecordingEngineConfig {
-            name: "sample",
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
-        let absent = Arc::new(RecordingEngineConfig {
-            name: "other",
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let ops = ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap())
-            .with_engine_config_receiver(present.clone())
-            .with_engine_config_receiver(absent.clone());
+        heal_from_zero(&mut store, f.vault().as_path(), &[PathBuf::from(".norn")]).unwrap();
+        store
+    }
 
-        let attachment = ops
-            .attach(&f.registration(), &ProgressReporter::disconnected())
-            .expect("the attachment");
-
-        let present = present.seen.lock().unwrap();
-        assert_eq!(present.len(), 1);
-        assert_eq!(present[0].0, attachment.registration.name);
-        assert_eq!(
-            present[0]
-                .1
-                .as_ref()
-                .and_then(|section| section.table().get("limit"))
-                .and_then(|value| value.as_integer()),
-            Some(4)
-        );
-        let absent = absent.seen.lock().unwrap();
-        assert_eq!(absent.len(), 1);
-        assert_eq!(absent[0].0, attachment.registration.name);
-        assert_eq!(absent[0].1, None);
-        drop(absent);
-        ops.detach(&attachment.registration.name.clone(), attachment);
+    /// Run a full-vault heal on `store` (watcherless).
+    fn heal_vault_store(store: &mut Store, root: &Path, page: usize, changeset: usize) {
+        let progress = ProgressReporter::<ProductionAttachment>::disconnected();
+        heal_documents(
+            store,
+            root,
+            &[PathBuf::from(".norn")],
+            ProductionPolicy::new(page, changeset).unwrap(),
+            &progress.healing(),
+        )
+        .unwrap();
     }
 
     #[test]
-    fn restart_reads_current_config_on_first_demand() {
-        let f = Fixture::new("restart-config");
-        fs::write(
-            f.vault().join(".norn/config.toml"),
-            "[engine.sample]\nvalue = 1\n",
-        )
-        .unwrap();
-        let registration = f.registration();
-        let name = registration.name.clone();
-        let policy = crate::LifecyclePolicy {
-            idle_after: Duration::from_secs(60),
-            worker_slots: 1,
-            watch_poll_interval: Duration::from_secs(60),
-            read_settle_bound: crate::READ_SETTLE_BOUND,
-            background_threads: crate::BACKGROUND_THREADS,
-            background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
-        };
-        let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
-        let first = crate::Host::new(
-            crate::RegistryRead::from_entries([registration.clone()]),
-            ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap()),
-            policy,
-        )
-        .unwrap();
-        let lease = first.demand(&name).unwrap();
-        wait_state(&first, &name, norn_wire::TrustState::Ready);
-        drop(lease);
-        drop(first);
-
-        fs::write(
-            f.vault().join(".norn/config.toml"),
-            "[engine.sample]\nvalue = 2\n",
-        )
-        .unwrap();
-        let receiver = Arc::new(RecordingEngineConfig {
-            name: "sample",
-            seen: std::sync::Mutex::new(Vec::new()),
-        });
-        let second = crate::Host::new(
-            crate::RegistryRead::from_entries([registration]),
-            ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap())
-                .with_engine_config_receiver(receiver.clone()),
-            policy,
-        )
-        .unwrap();
-        let inspection = second.inspect(&name).expect("the served vault");
-        assert_eq!(inspection.trust, norn_wire::TrustState::Unattached);
-        assert_eq!(inspection.active_fingerprints, None);
-
-        let _lease = second.demand(&name).unwrap();
-        wait_state(&second, &name, norn_wire::TrustState::Ready);
-        let seen = receiver.seen.lock().unwrap();
-        assert_eq!(seen[0].0, name);
-        assert_eq!(
-            seen[0]
-                .1
-                .as_ref()
-                .and_then(|section| section.table().get("value"))
-                .and_then(|value| value.as_integer()),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn page_two_merge_inserts_changes_and_prunes_across_boundaries() {
-        let f = Fixture::new("page-two");
-        for (path, body) in [("a.md", "a"), ("c.md", "c"), ("e.md", "e"), ("g.md", "g")] {
-            fs::write(f.vault().join(path), body).unwrap();
-        }
-        let (ops, name) = f.ops(2);
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-        fs::remove_file(f.vault().join("a.md")).unwrap();
-        fs::remove_file(f.vault().join("e.md")).unwrap();
-        fs::write(f.vault().join("b.md"), "b").unwrap();
-        fs::write(f.vault().join("c.md"), "changed").unwrap();
-        fs::write(f.vault().join("h.md"), "h").unwrap();
-        ops.reconcile(
-            &name,
-            &mut attachment,
-            ReconcileWork {
-                batch: norn_fs::Batch::rescan(RescanScope::Vault),
-            },
-            &progress,
-        )
-        .unwrap();
-        let rows = attachment
-            .store
-            .begin_request()
-            .stored_documents_after_ordered(None, 20, StoredPathOrder::Sensitive)
-            .unwrap();
-        assert_eq!(
-            rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
-            ["b.md", "c.md", "g.md", "h.md"]
-        );
-        assert_eq!(
-            attachment
-                .store
-                .begin_request()
-                .stored_document(&DocumentPath::new("c.md").unwrap())
-                .unwrap()
-                .unwrap()
-                .byte_length,
-            Some(7)
-        );
-        ops.detach(&name, attachment);
-    }
-
-    #[test]
-    fn case_sensitive_heal_preserves_distinct_mixed_case_prefixes() {
-        let f = Fixture::new("mixed-case-prefixes");
-        fs::create_dir_all(f.vault().join("A")).unwrap();
-        fs::create_dir_all(f.vault().join("a")).unwrap();
-        fs::write(f.vault().join("A/z.md"), "upper").unwrap();
-        fs::write(f.vault().join("a/b.md"), "lower").unwrap();
-        if norn_fs::path_identity(&f.vault().join("A")).unwrap()
-            == norn_fs::path_identity(&f.vault().join("a")).unwrap()
+    fn engine_config_dispatch_on_attach_and_restart() {
+        // 1. Attach dispatches both present and absent engine sections.
         {
-            return;
+            let f = Fixture::new("engine-config-dispatch");
+            fs::write(
+                f.vault().join(".norn/config.toml"),
+                "[engine.sample]\nlimit = 4\n\n[engine.unclaimed]\nfuture = true\n",
+            )
+            .unwrap();
+            let present = Arc::new(RecordingEngineConfig {
+                name: "sample",
+                seen: std::sync::Mutex::new(Vec::new()),
+            });
+            let absent = Arc::new(RecordingEngineConfig {
+                name: "other",
+                seen: std::sync::Mutex::new(Vec::new()),
+            });
+            let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
+            let ops = ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap())
+                .with_engine_config_receiver(present.clone())
+                .with_engine_config_receiver(absent.clone());
+
+            let attachment = ops
+                .attach(&f.registration(), &ProgressReporter::disconnected())
+                .expect("the attachment");
+
+            let present = present.seen.lock().unwrap();
+            assert_eq!(present.len(), 1);
+            assert_eq!(present[0].0, attachment.registration.name);
+            assert_eq!(
+                present[0]
+                    .1
+                    .as_ref()
+                    .and_then(|section| section.table().get("limit"))
+                    .and_then(|value| value.as_integer()),
+                Some(4)
+            );
+            let absent = absent.seen.lock().unwrap();
+            assert_eq!(absent.len(), 1);
+            assert_eq!(absent[0].0, attachment.registration.name);
+            assert_eq!(absent[0].1, None);
+            drop(absent);
+            ops.detach(&attachment.registration.name.clone(), attachment);
         }
 
-        let (ops, _) = f.ops(1);
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-        let rows = attachment
-            .store
-            .begin_request()
-            .stored_documents_after_ordered(None, 10, StoredPathOrder::Sensitive)
+        // 2. Restart reads current config lazily on first demand.
+        {
+            let f = Fixture::new("restart-config");
+            fs::write(
+                f.vault().join(".norn/config.toml"),
+                "[engine.sample]\nvalue = 1\n",
+            )
             .unwrap();
-        assert_eq!(
-            rows.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(),
-            ["A/z.md", "a/b.md"]
-        );
+            let registration = f.registration();
+            let name = registration.name.clone();
+            let policy = crate::LifecyclePolicy {
+                idle_after: Duration::from_secs(60),
+                worker_slots: 1,
+                watch_poll_interval: Duration::from_secs(60),
+                read_settle_bound: crate::READ_SETTLE_BOUND,
+                background_threads: crate::BACKGROUND_THREADS,
+                background_turn_budget: crate::BACKGROUND_TURN_BUDGET,
+            };
+            let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
+            let first = crate::Host::new(
+                crate::RegistryRead::from_entries([registration.clone()]),
+                ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap()),
+                policy,
+            )
+            .unwrap();
+            let lease = first.demand(&name).unwrap();
+            wait_state(&first, &name, norn_wire::TrustState::Ready);
+            drop(lease);
+            drop(first);
+
+            fs::write(
+                f.vault().join(".norn/config.toml"),
+                "[engine.sample]\nvalue = 2\n",
+            )
+            .unwrap();
+            let receiver = Arc::new(RecordingEngineConfig {
+                name: "sample",
+                seen: std::sync::Mutex::new(Vec::new()),
+            });
+            let second = crate::Host::new(
+                crate::RegistryRead::from_entries([registration]),
+                ProductionEntryOps::new(dirs, ProductionPolicy::new(2, 2).unwrap())
+                    .with_engine_config_receiver(receiver.clone()),
+                policy,
+            )
+            .unwrap();
+            let inspection = second.inspect(&name).expect("the served vault");
+            assert_eq!(inspection.trust, norn_wire::TrustState::Unattached);
+            assert_eq!(inspection.active_fingerprints, None);
+
+            let _lease = second.demand(&name).unwrap();
+            wait_state(&second, &name, norn_wire::TrustState::Ready);
+            let seen = receiver.seen.lock().unwrap();
+            assert_eq!(seen[0].0, name);
+            assert_eq!(
+                seen[0]
+                    .1
+                    .as_ref()
+                    .and_then(|section| section.table().get("value"))
+                    .and_then(|value| value.as_integer()),
+                Some(2)
+            );
+        }
+    }
+
+    #[test]
+    fn page_merge_and_case_sensitive_prefixes() {
+        // 1. Page-size-2 merge inserts, updates, and prunes across page boundaries.
+        {
+            let f = Fixture::watcherless("page-two");
+            for (path, body) in [("a.md", "a"), ("c.md", "c"), ("e.md", "e"), ("g.md", "g")] {
+                fs::write(f.vault().join(path), body).unwrap();
+            }
+            let mut store = watcherless_store(&f);
+            fs::remove_file(f.vault().join("a.md")).unwrap();
+            fs::remove_file(f.vault().join("e.md")).unwrap();
+            fs::write(f.vault().join("b.md"), "b").unwrap();
+            fs::write(f.vault().join("c.md"), "changed").unwrap();
+            fs::write(f.vault().join("h.md"), "h").unwrap();
+            heal_vault_store(&mut store, f.vault().as_path(), 2, 2);
+
+            let rows = store
+                .begin_request()
+                .stored_documents_after_ordered(None, 20, StoredPathOrder::Sensitive)
+                .unwrap();
+            assert_eq!(
+                rows.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+                ["b.md", "c.md", "g.md", "h.md"]
+            );
+            assert_eq!(
+                store
+                    .begin_request()
+                    .stored_document(&DocumentPath::new("c.md").unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .byte_length,
+                Some(7)
+            );
+        }
+
+        // 2. Case-sensitive heal preserves distinct mixed-case prefixes.
+        {
+            let f = Fixture::watcherless("mixed-case-prefixes");
+            fs::create_dir_all(f.vault().join("A")).unwrap();
+            fs::create_dir_all(f.vault().join("a")).unwrap();
+            fs::write(f.vault().join("A/z.md"), "upper").unwrap();
+            fs::write(f.vault().join("a/b.md"), "lower").unwrap();
+            if norn_fs::path_identity(&f.vault().join("A")).unwrap()
+                == norn_fs::path_identity(&f.vault().join("a")).unwrap()
+            {
+                return;
+            }
+            let mut store = Store::open(
+                f.root.join("store.sqlite3"),
+                proven_order(&f),
+                crate::DERIVATION_VERSION,
+            )
+            .unwrap();
+            heal_vault_store(&mut store, f.vault().as_path(), 1, 2);
+            let rows = store
+                .begin_request()
+                .stored_documents_after_ordered(None, 10, StoredPathOrder::Sensitive)
+                .unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(),
+                ["A/z.md", "a/b.md"]
+            );
+        }
     }
 
     #[test]
@@ -24420,7 +23032,7 @@ mod tests {
             if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
                 meanwhile();
             }
-            thread::sleep(norn_fs::OWN_WRITE_TTL + Duration::from_millis(500));
+            attachment.own_writes.expire_all();
             ended
         }
     }

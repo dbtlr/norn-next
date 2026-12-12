@@ -189,11 +189,11 @@ mod tests {
     use super::*;
     use crate::ApplyProgress;
 
-    /// A request's tally is what its own thread added while it ran: what this
-    /// thread added before the window opened is no request's, and what
-    /// another thread adds at the same time is never this one's.
+    /// A request's tally is isolated to its own thread and window, an apply's
+    /// worker tally transfers back through `ApplyProgress` exactly once, and
+    /// totals sum across measured requests.
     #[test]
-    fn a_tally_is_what_its_own_thread_added_while_it_ran() {
+    fn request_tally_isolates_threads_transfers_apply_progress_once_and_sums_requests() {
         let evidence = RequestEvidence::default();
         visit_registrations(100);
         let ((), tally) = evidence.measure(|| {
@@ -212,13 +212,7 @@ mod tests {
         let reading = evidence.read();
         assert_eq!(reading.requests, 1);
         assert_eq!(reading.tally, tally);
-    }
 
-    /// An apply's job records its cost on the worker; the caller's request
-    /// counts it once the apply is answered, and only once.
-    #[test]
-    fn an_apply_tally_travels_back_on_its_progress_once() {
-        let evidence = RequestEvidence::default();
         let progress = ApplyProgress::default();
         let worker = progress.clone();
         std::thread::spawn(move || {
@@ -231,26 +225,26 @@ mod tests {
         })
         .join()
         .unwrap();
-        let ((), tally) = evidence.measure(|| {
+        let ((), apply_tally) = evidence.measure(|| {
             progress.hand_tally_to_this_thread();
             progress.hand_tally_to_this_thread();
         });
         assert_eq!(
-            (tally.statements, tally.vm_steps, tally.fs_reads),
+            (
+                apply_tally.statements,
+                apply_tally.vm_steps,
+                apply_tally.fs_reads
+            ),
             (7, 70, 3)
         );
-    }
 
-    /// The totals sum every measured request.
-    #[test]
-    fn the_totals_sum_every_measured_request() {
-        let evidence = RequestEvidence::default();
         for count in [1, 2, 3] {
             evidence.measure(|| visit_entries(count));
         }
-        let reading = evidence.read();
-        assert_eq!(reading.requests, 3);
-        assert_eq!(reading.tally.entries_visited, 6);
+        let totals = evidence.read();
+        assert_eq!(totals.requests, 5);
+        assert_eq!(totals.tally.entries_visited, 7);
+        assert_eq!(totals.tally.statements, 7);
     }
 
     /// **A refused read still counts what it ran.** A `get` of a target that

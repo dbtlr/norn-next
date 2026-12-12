@@ -2003,10 +2003,12 @@ mod tests {
     use norn_testkit::scratch::Scratch;
 
     #[test]
-    fn rebuilding_preserves_retention_configuration_without_reusing_result_ownership() {
-        let scratch = Scratch::new("store-rebuild-count-policy");
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: reading the directory back.
+    fn rebuild_retention_policy_and_discard_at() {
+        let scratch = Scratch::new("store-rebuild-and-discard");
+        let path = scratch.join("derived").join("store.sqlite3");
         let mut store = Store::open(
-            scratch.join("store.sqlite3"),
+            &path,
             StoredPathOrder::Sensitive,
             crate::DerivationVersion::new(1),
         )
@@ -2028,75 +2030,13 @@ mod tests {
         assert_eq!(actual.max_result_bytes, policy.max_result_bytes);
         assert_eq!(actual.total_bytes, policy.total_bytes);
         assert!(!Arc::ptr_eq(&previous, &rebuilt.count_results));
-    }
 
-    /// **A reader cannot write, and it is not the writer's connection.** The
-    /// open takes neither the write flag nor create, and SQLite reports the
-    /// database read-only on this connection: the refusal of a write is the
-    /// connection's own rather than a rule a read path has to keep, which is
-    /// what makes a warm read's zero derivation structural.
-    #[test]
-    fn a_snapshot_refuses_a_write_and_reads_beside_the_writer() {
-        let scratch = Scratch::new("norn-store-reader-refuses-writes");
-        let mut store = Store::open(
-            scratch.join("derived").join("store.sqlite3"),
-            StoredPathOrder::Sensitive,
-            crate::DerivationVersion::new(1),
-        )
-        .expect("a store opens");
-
-        let reader = Arc::new(
-            store
-                .open_reader()
-                .reader
-                .expect("a live store mints a reader"),
-        );
-        let snapshot = reader
-            .try_take()
-            .expect("a handle nothing is reading holds its connection")
-            .establish()
-            .expect("a snapshot");
-        assert!(
-            snapshot
-                .connection()
-                .is_readonly(norn_db::rusqlite::MAIN_DB)
-                .expect("SQLite reports the mode the database is open in"),
-            "the snapshot's connection is open for writing"
-        );
-        snapshot
-            .connection()
-            .execute("INSERT INTO meta (key, value) VALUES ('probe', 1)", [])
-            .expect_err("a read-only connection refused nothing");
-
-        // The writer's own connection is another connection, and it still
-        // writes: the refusal above is the reader's and not the file's.
-        drop(snapshot);
-        store
-            .begin_request()
-            .pin_vault_schema(b"version: 1\n", "a-fingerprint")
-            .expect("the writer still writes");
-    }
-
-    /// A database discarded without being opened is gone with every sidecar
-    /// beside it, and discarding one that is not there answers.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: reading the directory back.
-    fn a_database_discarded_at_its_path_is_gone_with_its_sidecars() {
-        let scratch = Scratch::new("norn-store-discard-at");
-        let path = scratch.join("derived").join("store.sqlite3");
-        let store = Store::open(
-            &path,
-            StoredPathOrder::Sensitive,
-            crate::DerivationVersion::new(1),
-        )
-        .expect("a store opens");
         let wal = scratch.join("derived").join("store.sqlite3-wal");
         std::fs::write(&wal, b"").expect("a sidecar beside the database");
-        drop(store);
+        drop(rebuilt);
 
         Store::discard_at(&path).expect("the database is discarded");
         Store::discard_at(&path).expect("an absent database is already discarded");
-
         assert_eq!(
             std::fs::read_dir(scratch.join("derived")).unwrap().count(),
             0,
@@ -2104,161 +2044,74 @@ mod tests {
         );
     }
 
-    /// **The connection is out of the handle only while a read holds it.** A
-    /// turn that establishes nothing gives it back where it drops, and a
-    /// snapshot gives it back where the read ends, so the next read finds a
-    /// handle it can take without waiting.
+    /// **Read-only enforcement, turn/snapshot connection return, establishing
+    /// reading/counters, and thread-local SQLite statement counting.**
     #[test]
-    fn a_turn_that_establishes_nothing_gives_the_connection_back() {
-        let scratch = Scratch::new("norn-store-reader-turn");
-        let store = Store::open(
+    fn snapshot_readonly_turn_lifecycle_and_statement_counting() {
+        let scratch = Scratch::new("norn-store-reader-lifecycle");
+        let mut store = Store::open(
             scratch.join("derived").join("store.sqlite3"),
             StoredPathOrder::Sensitive,
             crate::DerivationVersion::new(1),
         )
         .expect("a store opens");
-        let reader = Arc::new(
-            store
-                .open_reader()
-                .reader
-                .expect("a live store mints a reader"),
-        );
 
-        let turn = reader.try_take().expect("a free handle hands out its turn");
-        assert!(
-            reader.try_take().is_none(),
-            "a handle whose connection a turn holds handed out a second turn"
-        );
-        drop(turn);
-
-        let snapshot = reader
-            .try_take()
-            .expect("the dropped turn kept the connection")
-            .establish()
-            .expect("a snapshot");
-        assert!(
-            reader.try_take().is_none(),
-            "a handle whose connection a snapshot holds handed out a turn"
-        );
-        drop(snapshot);
-        assert!(
-            reader.try_take().is_some(),
-            "the ended read kept the connection"
-        );
-    }
-
-    /// The establishing statement is one, and it is the one the reading is
-    /// read off: a deferred `BEGIN` takes no snapshot, so the generation read
-    /// is what makes the snapshot real.
-    #[test]
-    fn establishing_a_snapshot_runs_one_statement_and_reports_the_reading() {
-        let scratch = Scratch::new("norn-store-reader-establish");
-        let store = Store::open(
-            scratch.join("derived").join("store.sqlite3"),
-            StoredPathOrder::Sensitive,
-            crate::DerivationVersion::new(1),
-        )
-        .expect("a store opens");
-        let reader = Arc::new(
-            store
-                .open_reader()
-                .reader
-                .expect("a live store mints a reader"),
-        );
-
-        let snapshot = reader
-            .try_take()
-            .expect("a free handle hands out its turn")
-            .establish()
-            .expect("a snapshot");
-        assert_eq!(snapshot.counters().snapshots_opened(), 1);
-        assert_eq!(
-            snapshot.counters().statements_executed(),
-            1,
-            "establishing one snapshot ran something other than the one establishing statement"
-        );
-        assert_eq!(
-            snapshot.reading().epoch(),
-            store.epoch(),
-            "the snapshot names a database its handle was not minted from"
-        );
-    }
-
-    /// **SQLite counts what a handle's connection runs, on the thread that
-    /// runs it.** The mint's statements run before the connection counts, so
-    /// minting moves nothing. An establishment is the deferred `BEGIN` and the
-    /// establishing statement, a statement a read runs on the snapshot is one
-    /// more whether or not anything counted it by hand, and the drop that ends
-    /// the snapshot is its `ROLLBACK`. A turn that establishes nothing ran
-    /// nothing, and a statement the store's own writing connection runs is not
-    /// a reader's: those are the controls, because a count that moved with
-    /// every turn or every statement on the thread would say nothing about the
-    /// reader.
-    #[test]
-    fn a_readers_connection_counts_each_statement_sqlite_runs_on_it() {
-        let scratch = Scratch::new("norn-store-reader-statements-run");
-        let store = Store::open(
-            scratch.join("derived").join("store.sqlite3"),
-            StoredPathOrder::Sensitive,
-            crate::DerivationVersion::new(1),
-        )
-        .expect("a store opens");
         let run = SnapshotReader::statements_run_on_this_thread;
         let before = run();
         let minted = store.open_reader();
         let reader = Arc::new(minted.reader.expect("a live store mints a reader"));
-        assert_eq!(
-            (run() - before, minted.statements),
-            (0, 2),
-            "the mint's statements were counted as the reader's, or the mint carried none"
-        );
+        assert_eq!((run() - before, minted.statements), (0, 2));
 
-        drop(reader.try_take().expect("a free handle hands out its turn"));
-        assert_eq!(
-            run() - before,
-            0,
-            "a turn that established nothing was counted as a statement"
-        );
+        // Taking and dropping an unestablished turn holds exclusively, runs nothing, and returns it.
+        let turn = reader.try_take().expect("a free handle hands out its turn");
+        assert!(reader.try_take().is_none());
+        drop(turn);
+        assert_eq!(run() - before, 0);
 
+        // Establishing runs BEGIN + generation read, reports epoch, and refuses writes.
         let snapshot = reader
             .try_take()
             .expect("the dropped turn gave the connection back")
             .establish()
             .expect("a snapshot");
+        assert!(reader.try_take().is_none());
         let established = SNAPSHOT_ESTABLISHMENT_STATEMENTS;
-        assert_eq!(
-            (run() - before, established),
-            (2, 2),
-            "establishing ran something other than the BEGIN and the establishing statement"
-        );
+        assert_eq!((run() - before, established), (2, 2));
+        assert_eq!(snapshot.counters().snapshots_opened(), 1);
+        assert_eq!(snapshot.counters().statements_executed(), 1);
+        assert_eq!(snapshot.reading().epoch(), store.epoch());
+
         last_write_generation(snapshot.connection()).expect("a generation read");
-        assert_eq!(
-            run() - before,
-            established + 1,
-            "a statement run on the snapshot and counted by nothing else is missing"
-        );
+        assert_eq!(run() - before, established + 1);
         last_write_generation(store.database.connection()).expect("the writer reads its own");
-        assert_eq!(
-            run() - before,
-            established + 1,
-            "a statement on the store's own connection was counted as the reader's"
+        assert_eq!(run() - before, established + 1);
+
+        assert!(
+            snapshot
+                .connection()
+                .is_readonly(norn_db::rusqlite::MAIN_DB)
+                .expect("SQLite reports read-only mode")
         );
+        snapshot
+            .connection()
+            .execute("INSERT INTO meta (key, value) VALUES ('probe', 1)", [])
+            .expect_err("a read-only connection refused nothing");
+
         drop(snapshot);
-        assert_eq!(
-            run() - before,
-            established + 2,
-            "the ROLLBACK that ends the snapshot is missing"
-        );
+        assert_eq!(run() - before, established + 2);
+        assert!(reader.try_take().is_some());
+
+        // The writer's own connection still writes.
+        store
+            .begin_request()
+            .pin_vault_schema(b"version: 1\n", "a-fingerprint")
+            .expect("the writer still writes");
     }
 
-    /// **An unwind between taking the connection and establishing gives the
-    /// connection back.** A turn is the connection out of the handle and not
-    /// yet inside a snapshot, so a panic there is the one moment the handle
-    /// could be left empty for good — and a handle left empty is an entry
-    /// every later read waits on a connection nothing holds for. The turn's
-    /// drop runs on the unwinding thread, which is what puts it back.
+    /// **An unwind before or after `BEGIN` returns the connection clean to its
+    /// handle so the next read establishes cleanly.**
     #[test]
-    fn a_turn_an_unwind_drops_gives_the_connection_back() {
+    fn unwinding_turns_and_establishments_return_the_connection() {
         let scratch = Scratch::new("norn-store-reader-unwind");
         let store = Store::open(
             scratch.join("derived").join("store.sqlite3"),
@@ -2277,45 +2130,15 @@ mod tests {
             let _turn = reader.try_take().expect("a free handle hands out its turn");
             panic!("a read that took the connection and never established");
         }));
-        assert!(
-            unwound.is_err(),
-            "the read that was to unwind holding the connection returned instead"
-        );
+        assert!(unwound.is_err());
 
         let snapshot = reader
             .try_take()
             .expect("the unwound turn kept the handle's connection")
             .establish()
             .expect("a snapshot");
-        assert_eq!(
-            snapshot.counters().snapshots_opened(),
-            1,
-            "the read after the unwind established no snapshot"
-        );
-    }
-
-    /// **An unwind between an establishment's `BEGIN` and its snapshot being
-    /// handed out gives the connection back, with no transaction open on
-    /// it.** The connection is inside a transaction and inside no snapshot
-    /// there, so a turn that let it go with the unwind would leave the handle
-    /// empty for good, and one that gave it back as it stood would hand the
-    /// next read a connection whose `BEGIN` refuses. The read after the unwind
-    /// establishing on the same handle is what holds both.
-    #[test]
-    fn an_establishment_an_unwind_leaves_after_its_begin_gives_the_connection_back() {
-        let scratch = Scratch::new("norn-store-reader-unwind-after-begin");
-        let store = Store::open(
-            scratch.join("derived").join("store.sqlite3"),
-            StoredPathOrder::Sensitive,
-            crate::DerivationVersion::new(1),
-        )
-        .expect("a store opens");
-        let reader = Arc::new(
-            store
-                .open_reader()
-                .reader
-                .expect("a live store mints a reader"),
-        );
+        assert_eq!(snapshot.counters().snapshots_opened(), 1);
+        drop(snapshot);
 
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::induced_failure::unwind_after_the_next_snapshot_opens();
@@ -2324,21 +2147,14 @@ mod tests {
                 .expect("a free handle hands out its turn")
                 .establish()
         }));
-        assert!(
-            unwound.is_err(),
-            "the establishment armed to unwind after its BEGIN returned instead"
-        );
+        assert!(unwound.is_err());
 
         let snapshot = reader
             .try_take()
             .expect("the unwound establishment kept the handle's connection")
             .establish()
             .expect("the connection came back with the unwound establishment's transaction open");
-        assert_eq!(
-            snapshot.counters().snapshots_opened(),
-            1,
-            "the read after the unwind established no snapshot"
-        );
+        assert_eq!(snapshot.counters().snapshots_opened(), 1);
     }
 
     /// One document written into the store, so a read has rows to answer from.
@@ -2360,22 +2176,15 @@ mod tests {
             .expect("a changeset that writes one document");
     }
 
-    /// **A full-text read is judged by running it, because explaining it
-    /// cannot judge it.** FTS5 runs `PRAGMA data_version` on the connection
-    /// for itself, once for every `MATCH` and once for every `fts5vocab` read,
-    /// so a statement authorizer that refuses that pragma refuses every
-    /// full-text read this schema is built on — while `EXPLAIN QUERY PLAN`
-    /// over the identical statement still returns a clean plan, because
-    /// explaining a virtual table never runs it. An `EXPLAIN` bar would
-    /// therefore certify a statement no read can execute. This case executes
-    /// the match and the vocabulary read and asserts their rows.
+    /// **A snapshot executes FTS5 match/vocab queries and every SQL shape a
+    /// read builder composes under the read-only statement authorizer.**
     #[test]
-    fn a_snapshot_runs_the_full_text_statements_this_schema_is_built_on() {
+    fn snapshot_executes_full_text_and_all_read_builder_sql_shapes() {
         const MATCHED: &str = "SELECT documents.path FROM documents_fts
              JOIN documents ON documents.id = documents_fts.rowid
              WHERE documents_fts MATCH ?1";
 
-        let scratch = Scratch::new("norn-store-reader-full-text");
+        let scratch = Scratch::new("norn-store-reader-full-text-shapes");
         let mut store = Store::open(
             scratch.join("derived").join("store.sqlite3"),
             StoredPathOrder::Sensitive,
@@ -2404,11 +2213,7 @@ mod tests {
             .expect("a full-text match runs on a snapshot connection")
             .collect::<Result<_, _>>()
             .expect("the rows a full-text match answered");
-        assert_eq!(
-            matched,
-            vec!["notes/first.md".to_string()],
-            "a full-text match answered rows other than the document whose body carries the term"
-        );
+        assert_eq!(matched, vec!["notes/first.md".to_string()]);
 
         let indexed: Vec<String> = connection
             .prepare("SELECT term FROM documents_fts_vocab ORDER BY term")
@@ -2417,13 +2222,8 @@ mod tests {
             .expect("a vocabulary read runs on a snapshot connection")
             .collect::<Result<_, _>>()
             .expect("the rows a vocabulary read answered");
-        assert!(
-            indexed.contains(&"interloper".to_string()),
-            "the index this snapshot reads holds no term the written body carries: {indexed:?}"
-        );
+        assert!(indexed.contains(&"interloper".to_string()));
 
-        // The plan for that same statement, which is what an EXPLAIN bar reads
-        // and the reason the two assertions above read rows instead.
         let plan = snapshot
             .database()
             .emitted_plan(MATCHED, ["interloper"])
@@ -2431,43 +2231,8 @@ mod tests {
         assert!(
             plan.steps
                 .iter()
-                .any(|step| step.detail.contains("documents_fts")),
-            "the plan of a full-text match names no virtual table: {:?}",
-            plan.steps
+                .any(|step| step.detail.contains("documents_fts"))
         );
-    }
-
-    /// **The read surface a snapshot connection has is the set of statements
-    /// that run on it.** Every shape a read builder composes is executed here
-    /// and answers its row: a join, a subquery, a recursive common table
-    /// expression, an aggregate with `GROUP BY` and `HAVING`, a window
-    /// function, a `UNION`, ordering with a bounded page, the json1 functions
-    /// a frontmatter projection is read with, `sqlite_master`, and a bound
-    /// parameter. A shape the statement authorizer refuses is a surface this
-    /// connection does not have, whatever a plan taken of it reports.
-    #[test]
-    fn a_snapshot_runs_every_shape_a_read_builder_composes() {
-        let scratch = Scratch::new("norn-store-reader-shapes");
-        let mut store = Store::open(
-            scratch.join("derived").join("store.sqlite3"),
-            StoredPathOrder::Sensitive,
-            crate::DerivationVersion::new(1),
-        )
-        .expect("a store opens");
-        write_one_document(&mut store, "notes/first.md", "the interloper walked in");
-
-        let reader = Arc::new(
-            store
-                .open_reader()
-                .reader
-                .expect("a live store mints a reader"),
-        );
-        let snapshot = reader
-            .try_take()
-            .expect("a handle nothing is reading holds its connection")
-            .establish()
-            .expect("a snapshot");
-        let connection = snapshot.connection();
 
         for (shape, sql) in [
             (
@@ -2525,6 +2290,6 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("a bound parameter on a snapshot connection");
-        assert_eq!(bound, 1, "a bound parameter matched no row");
+        assert_eq!(bound, 1);
     }
 }

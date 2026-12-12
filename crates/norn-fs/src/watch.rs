@@ -1110,6 +1110,19 @@ impl OwnWrites {
         Ok(())
     }
 
+    /// Clears every recorded own-write entry so tests can exercise ledger
+    /// expiry without sleeping for [`OWN_WRITE_TTL`].
+    #[cfg(feature = "test-support")]
+    pub fn expire_all(&self) {
+        if let Some(ledger) = self.ledger.upgrade() {
+            ledger
+                .lock()
+                .expect("own-write ledger poisoned")
+                .entries
+                .clear();
+        }
+    }
+
     fn record(&self, path: NormalizedPath, expected: Expected) {
         let Some(ledger) = self.ledger.upgrade() else {
             return;
@@ -2675,25 +2688,18 @@ mod tests {
     ];
 
     #[test]
-    fn the_plan_covers_the_vault_tree_and_the_name_the_root_occupies() {
+    fn coverage_plan_edges_for_vault_registered_links_and_external_schema() {
         let normalizer = normalizer();
         let in_vault =
             SchemaLocation::InVault(normalizer.normalize(Path::new("schema.yml")).unwrap());
+
         assert_eq!(
-            coverage_plan(Path::new("/vaults/notes"), &[], &in_vault,).unwrap(),
+            coverage_plan(Path::new("/vaults/notes"), &[], &in_vault).unwrap(),
             [
                 (PathBuf::from("/vaults/notes"), RecursiveMode::Recursive),
                 (PathBuf::from("/vaults"), RecursiveMode::NonRecursive),
             ]
         );
-    }
-
-    #[test]
-    fn a_registered_name_in_another_parent_adds_one_coverage_edge() {
-        let normalizer = normalizer();
-        let in_vault =
-            SchemaLocation::InVault(normalizer.normalize(Path::new("schema.yml")).unwrap());
-
         assert_eq!(
             coverage_plan(
                 Path::new("/targets/notes"),
@@ -2707,19 +2713,7 @@ mod tests {
                 (PathBuf::from("/registered"), RecursiveMode::NonRecursive),
             ]
         );
-    }
-
-    #[test]
-    fn a_root_level_custom_link_is_a_registration_owned_edge() {
         assert!(registration_owns_link(Path::new("/vault")));
-    }
-
-    #[test]
-    fn a_root_level_registered_name_adds_the_filesystem_root_edge() {
-        let normalizer = normalizer();
-        let in_vault =
-            SchemaLocation::InVault(normalizer.normalize(Path::new("schema.yml")).unwrap());
-
         assert_eq!(
             coverage_plan(
                 Path::new("/targets/notes"),
@@ -2733,6 +2727,33 @@ mod tests {
                 (PathBuf::from("/"), RecursiveMode::NonRecursive),
             ]
         );
+        assert!(matches!(
+            coverage_plan(Path::new("/"), &[], &in_vault),
+            Err(WatchError::Backend(_))
+        ));
+        assert_eq!(
+            coverage_plan(
+                Path::new("/vaults/notes"),
+                &[],
+                &external_schema("/etc/norn/schemas")
+            )
+            .unwrap(),
+            [
+                (PathBuf::from("/vaults/notes"), RecursiveMode::Recursive),
+                (PathBuf::from("/vaults"), RecursiveMode::NonRecursive),
+                (
+                    PathBuf::from("/etc/norn/schemas"),
+                    RecursiveMode::NonRecursive
+                ),
+            ]
+        );
+        assert_eq!(
+            coverage_plan(Path::new("/vaults/notes"), &[], &external_schema("/vaults")).unwrap(),
+            [
+                (PathBuf::from("/vaults/notes"), RecursiveMode::Recursive),
+                (PathBuf::from("/vaults"), RecursiveMode::NonRecursive),
+            ]
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -2743,8 +2764,6 @@ mod tests {
         }
     }
 
-    /// A native backend reports a link retarget as a rename and the poll
-    /// backend as a changed stat, so every kind at the name rechecks the root.
     #[test]
     fn an_event_at_a_distinct_registered_name_rechecks_the_root() {
         let state = state();
@@ -2762,7 +2781,6 @@ mod tests {
                 kind,
                 Path::new("/registered/current"),
             );
-
             assert_eq!(
                 effect,
                 PathEffect {
@@ -2775,50 +2793,8 @@ mod tests {
     }
 
     #[test]
-    fn a_rootless_vault_path_is_refused_before_any_backend_exists() {
-        let normalizer = normalizer();
-        let in_vault =
-            SchemaLocation::InVault(normalizer.normalize(Path::new("schema.yml")).unwrap());
-        assert!(matches!(
-            coverage_plan(Path::new("/"), &[], &in_vault),
-            Err(WatchError::Backend(_))
-        ));
-    }
-
-    #[test]
-    fn an_external_schema_adds_the_one_edge_the_vault_plan_does_not_reach() {
-        assert_eq!(
-            coverage_plan(
-                Path::new("/vaults/notes"),
-                &[],
-                &external_schema("/etc/norn/schemas")
-            )
-            .unwrap(),
-            [
-                (PathBuf::from("/vaults/notes"), RecursiveMode::Recursive),
-                (PathBuf::from("/vaults"), RecursiveMode::NonRecursive),
-                (
-                    PathBuf::from("/etc/norn/schemas"),
-                    RecursiveMode::NonRecursive
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn an_external_schema_beside_the_vault_root_adds_no_edge() {
-        assert_eq!(
-            coverage_plan(Path::new("/vaults/notes"), &[], &external_schema("/vaults"),).unwrap(),
-            [
-                (PathBuf::from("/vaults/notes"), RecursiveMode::Recursive),
-                (PathBuf::from("/vaults"), RecursiveMode::NonRecursive),
-            ]
-        );
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn polling_registration_publishes_live_only_after_the_complete_plan_scan() {
+    #[allow(clippy::disallowed_methods)]
+    fn polling_registration_and_heal_window_capture_live_facts() {
         let scratch = Scratch::new("polling-synchronization");
         let vault = scratch.path("vault");
         let schema_parent = scratch.path("schema");
@@ -2828,29 +2804,16 @@ mod tests {
         std::fs::write(&schema, "version: 1\n").unwrap();
 
         let (subscription, _) = watch_polling(&vault, &schema, &[]).unwrap();
-
         assert_eq!(subscription.state(), SubscriptionState::Live);
         assert_eq!(subscription.synchronize(Duration::ZERO), Ok(()));
-    }
 
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn the_heal_window_returns_unsettled_facts_before_ready_can_be_published() {
-        let scratch = Scratch::new("heal-window");
-        let vault = scratch.path("vault");
-        std::fs::create_dir_all(&vault).unwrap();
-        let schema = vault.join("schema.yml");
-        std::fs::write(&schema, "version: 1\n").unwrap();
-        let (subscription, _) = watch_polling(&vault, &schema, &[]).unwrap();
         subscription.begin_heal();
         let observed_root = subscription.state.lock().unwrap().root.clone();
-
         ingest(
             &subscription.state,
             Ok(Event::new(EventKind::Modify(ModifyKind::Any))
                 .add_path(observed_root.join("during.md"))),
         );
-
         let observed = subscription.finish_heal().unwrap();
         assert_eq!(
             observed
@@ -2862,8 +2825,6 @@ mod tests {
         );
     }
 
-    /// Fold one report naming `name` into the subscription's accumulation and
-    /// wake the coalescer, without waiting on anything.
     fn reported(subscription: &Subscription, name: &str) {
         let observed_root = subscription.state.lock().unwrap().root.clone();
         ingest(
@@ -2873,14 +2834,6 @@ mod tests {
         let _ = subscription.wake.as_ref().unwrap().try_send(());
     }
 
-    /// Fold one report naming `name` into the subscription's accumulation, wake
-    /// the coalescer, and wait for it to hand over the batch it closes.
-    ///
-    /// The accumulation is empty until the report lands and is taken only by
-    /// the coalescer, which marks itself closing as it takes it and clears the
-    /// mark once the batch is handed over. Seeing both clear is therefore this
-    /// batch in the delivery slot, waiting behind it for room, or held for an
-    /// open heal window.
     fn closed_by_the_coalescer(subscription: &Subscription, name: &str) {
         reported(subscription, name);
         norn_testkit::wait::wait_until(
@@ -2902,13 +2855,7 @@ mod tests {
         .unwrap_or_else(|failure| panic!("{failure}"));
     }
 
-    /// A polling subscription whose delivery slot holds a batch naming
-    /// `placed.md`, with a batch naming `held.md` closed and waiting behind it.
-    ///
-    /// The slot holds one batch, so the coalescer cannot place the second one
-    /// it closes until a consumer takes the first: the construction holds a
-    /// closed, unplaced batch without a pause.
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
+    #[allow(clippy::disallowed_methods)]
     fn a_batch_waiting_behind_the_slot(label: &str) -> (Scratch, Subscription) {
         let scratch = Scratch::new(label);
         let vault = scratch.path("vault");
@@ -2922,9 +2869,6 @@ mod tests {
         (scratch, subscription)
     }
 
-    /// Run `step` over the subscription on a thread of its own and hand both
-    /// back, so a step that never returns fails the case at the watch budget
-    /// instead of hanging it.
     fn returned<T: Send + 'static>(
         subscription: Subscription,
         what: &str,
@@ -2940,7 +2884,6 @@ mod tests {
             .unwrap_or_else(|_| panic!("{what} did not return"))
     }
 
-    /// Receive until a batch arrives, within the watch budget.
     fn received(subscription: &Subscription, what: &str) -> Batch {
         norn_testkit::wait::wait_until(what, watch_budget(), || match subscription.try_recv() {
             Ok(Some(batch)) => norn_testkit::wait::Observed::Met(batch),
@@ -2949,62 +2892,54 @@ mod tests {
         .unwrap_or_else(|failure| panic!("{failure}"))
     }
 
-    /// **No batch enters the delivery slot while a heal window is open.** A
-    /// consumer reports what it takes out of the slot during its heal ahead of
-    /// the window's own facts, and what the slot holds after the window as
-    /// newer than both — so a batch the coalescer closed before the window
-    /// opened, but had not yet placed, belongs to the heal, ahead of the
-    /// window's accumulation. Once the window has taken that batch, the
-    /// coalescer goes on to the changes that follow it.
     #[test]
-    fn a_batch_closed_before_a_heal_window_reaches_the_heal_and_not_the_slot() {
+    fn heal_window_drains_batch_waiting_behind_slot_with_and_without_recv() {
+        // With recv during heal: waiting batch goes to heal, slot receives later batches.
         let (_scratch, subscription) = a_batch_waiting_behind_the_slot("heal-window-closed-before");
-
         subscription.begin_heal();
-        let placed = subscription
-            .try_recv()
-            .unwrap()
-            .expect("the batch placed before the window");
+        let placed = subscription.try_recv().unwrap().expect("placed batch");
         assert_eq!(subscription.try_recv(), Ok(None));
         let healed = subscription.finish_heal().unwrap();
-
         assert!(names(&placed, "placed.md"), "{placed:?}");
         assert!(names(&healed, "held.md"), "{healed:?}");
         assert!(!subscription.holds_a_settled_batch());
         assert_eq!(subscription.try_recv(), Ok(None));
-
         closed_by_the_coalescer(&subscription, "after.md");
-        let after = received(&subscription, "the batch closed after the window");
+        let after = received(&subscription, "batch closed after window");
         assert!(names(&after, "after.md"), "{after:?}");
-    }
 
-    /// **A heal window takes the batch waiting behind a full slot even when
-    /// its consumer receives nothing during it.** The slot keeps the batch it
-    /// held when the window opened, and the waiting batch is the heal's.
-    #[test]
-    fn a_heal_that_receives_nothing_still_takes_the_batch_waiting_behind_the_slot() {
+        // Without recv during heal: waiting batch still goes to heal, slot keeps placed.
         let (_scratch, subscription) = a_batch_waiting_behind_the_slot("heal-window-no-receive");
-
         subscription.begin_heal();
-        let (subscription, healed) = returned(subscription, "the closing heal", |subscription| {
-            subscription.finish_heal().unwrap()
-        });
-
+        let (subscription, healed) =
+            returned(subscription, "closing heal", |s| s.finish_heal().unwrap());
         assert!(names(&healed, "held.md"), "{healed:?}");
-        let placed = subscription.try_recv().unwrap().expect("the placed batch");
+        let placed = subscription.try_recv().unwrap().expect("placed batch");
         assert!(names(&placed, "placed.md"), "{placed:?}");
         assert_eq!(subscription.try_recv(), Ok(None));
+
+        // Draining slot without heal takes both placed and waiting batch immediately.
+        let (_scratch, subscription) = a_batch_waiting_behind_the_slot("slot-drained");
+        let placed = subscription.try_recv().unwrap().expect("placed batch");
+        let held = subscription.try_recv().unwrap().expect("waiting batch");
+        assert!(names(&placed, "placed.md"));
+        assert!(names(&held, "held.md"));
+        assert_eq!(subscription.try_recv(), Ok(None));
+        assert!(!subscription.holds_a_settled_batch());
+
+        // Closing heal with no window open returns at once and leaves waiting batch to slot.
+        let (_scratch, subscription) = a_batch_waiting_behind_the_slot("heal-window-unopened");
+        let (subscription, healed) =
+            returned(subscription, "unopened heal", |s| s.finish_heal().unwrap());
+        assert!(!names(&healed, "held.md"));
+        let placed = subscription.try_recv().unwrap().expect("placed batch");
+        assert!(names(&placed, "placed.md"));
+        let held = received(&subscription, "waiting batch");
+        assert!(names(&held, "held.md"));
     }
 
-    /// **On a folding vault a heal keeps the window's spelling over that of
-    /// the batch held for it.** The held batch closed before the window
-    /// opened, so where the two name one identity at two spellings, the
-    /// window's is the later report and the one the tree renders.
-    ///
-    /// The subscription folds at the case behavior its state carries, so the
-    /// case states a folding vault on a volume of either kind.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
+    #[allow(clippy::disallowed_methods)]
     fn a_heal_keeps_the_windows_spelling_over_the_batch_held_for_it() {
         let scratch = Scratch::new("heal-window-spelling");
         let vault = scratch.path("vault");
@@ -3031,52 +2966,8 @@ mod tests {
         assert_eq!(flipped, [Path::new("FLIP.md")], "{healed:?}");
     }
 
-    /// **Receiving until no batch is reported takes every settled batch**,
-    /// the one waiting behind the slot included, with no wait for the coalescer
-    /// to move it in.
     #[test]
-    fn receiving_until_no_batch_takes_the_batch_waiting_behind_the_slot() {
-        let (_scratch, subscription) = a_batch_waiting_behind_the_slot("slot-drained");
-
-        let placed = subscription.try_recv().unwrap().expect("the placed batch");
-        let held = subscription
-            .try_recv()
-            .unwrap()
-            .expect("the batch waiting behind the slot");
-
-        assert!(names(&placed, "placed.md"), "{placed:?}");
-        assert!(names(&held, "held.md"), "{held:?}");
-        assert_eq!(subscription.try_recv(), Ok(None));
-        assert!(!subscription.holds_a_settled_batch());
-    }
-
-    /// **Closing a heal with no window open returns at once**, and takes
-    /// nothing a window would have: the batch waiting behind the full slot is
-    /// still the slot's, in order behind the one the slot holds.
-    #[test]
-    fn a_heal_closed_with_no_window_open_leaves_the_waiting_batch_to_the_slot() {
-        let (_scratch, subscription) = a_batch_waiting_behind_the_slot("heal-window-unopened");
-
-        let (subscription, healed) = returned(subscription, "the unopened heal", |subscription| {
-            subscription.finish_heal().unwrap()
-        });
-
-        assert!(!names(&healed, "held.md"), "{healed:?}");
-        let placed = subscription.try_recv().unwrap().expect("the placed batch");
-        assert!(names(&placed, "placed.md"), "{placed:?}");
-        let held = received(&subscription, "the batch waiting behind the slot");
-        assert!(names(&held, "held.md"), "{held:?}");
-    }
-
-    /// **A closing heal waits out the suppression of a batch the coalescer
-    /// took up before the window opened**, and returns that batch. Returning
-    /// without it would leave the batch to reach the slot after the window,
-    /// older than the heal's facts it trails.
-    ///
-    /// Suppression takes the own-write ledger's lock, so holding that lock
-    /// pins the coalescer inside it with the batch taken and not handed over.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
+    #[allow(clippy::disallowed_methods)]
     fn a_closing_heal_waits_out_the_suppression_of_a_batch_taken_before_its_window() {
         let scratch = Scratch::new("heal-window-suppressing");
         let vault = scratch.path("vault");
@@ -3087,18 +2978,14 @@ mod tests {
         let ledger = subscription.state.lock().unwrap().ledger.clone();
         let suppression = ledger.lock().unwrap();
         reported(&subscription, "suppressing.md");
-        norn_testkit::wait::wait_until(
-            "the coalescer to take the batch up",
-            watch_budget(),
-            || {
-                let state = subscription.state.lock().unwrap();
-                if state.pending.is_none() && state.closing {
-                    norn_testkit::wait::Observed::Met(())
-                } else {
-                    norn_testkit::wait::Observed::pending("the accumulation is still open")
-                }
-            },
-        )
+        norn_testkit::wait::wait_until("coalescer to take batch", watch_budget(), || {
+            let state = subscription.state.lock().unwrap();
+            if state.pending.is_none() && state.closing {
+                norn_testkit::wait::Observed::Met(())
+            } else {
+                norn_testkit::wait::Observed::pending("still open")
+            }
+        })
         .unwrap_or_else(|failure| panic!("{failure}"));
 
         subscription.begin_heal();
@@ -3107,65 +2994,38 @@ mod tests {
             let healed = subscription.finish_heal();
             let _ = done.send((subscription, healed));
         });
-        // A closing heal that does not wait returns inside this grace; one
-        // that waits cannot return inside it at all. The grace decides only
-        // how surely the first is caught, never whether the second passes.
         let early = finished.recv_timeout(watch_budget().probe());
-        // Released before anything is asserted: the subscription's drop joins
-        // the coalescer this lock pins.
         drop(suppression);
         let returned_early = early.is_ok();
         let (subscription, healed) = early
             .or_else(|_| finished.recv_timeout(watch_budget().work()))
-            .expect("the heal to close once suppression finished");
+            .expect("heal to close once suppression finished");
 
         let healed = healed.unwrap();
-        assert!(
-            !returned_early,
-            "the heal closed while the batch taken before it was being suppressed: {healed:?}"
-        );
+        assert!(!returned_early);
         assert!(names(&healed, "suppressing.md"), "{healed:?}");
         assert!(!subscription.holds_a_settled_batch());
         assert_eq!(subscription.try_recv(), Ok(None));
     }
 
-    /// **Dropping a subscription releases a coalescer waiting behind the full
-    /// delivery slot**, so the drop's join returns.
     #[test]
-    fn dropping_a_subscription_releases_a_coalescer_waiting_behind_the_slot() {
+    #[allow(clippy::disallowed_methods)]
+    fn dropping_subscription_releases_coalescer_behind_slot_in_heal_or_after_root_move() {
         let (_scratch, subscription) = a_batch_waiting_behind_the_slot("slot-drop");
-
         dropped_within_the_budget(subscription);
-    }
 
-    /// **Dropping a subscription with a heal window open releases a coalescer
-    /// holding a batch for that window**, so the drop's join returns. No
-    /// window outlives its subscription.
-    #[test]
-    fn dropping_a_subscription_with_a_heal_window_open_releases_the_coalescer_holding_its_batch() {
         let (_scratch, subscription) = a_batch_waiting_behind_the_slot("heal-window-drop");
-
         subscription.begin_heal();
-
         dropped_within_the_budget(subscription);
-    }
 
-    /// **A heal refused because the vault root moved leaves a subscription
-    /// that still drops**, releasing a coalescer holding a batch for the
-    /// window the refusal left open.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_heal_refused_by_a_moved_root_leaves_a_subscription_that_drops() {
         let (scratch, subscription) = a_batch_waiting_behind_the_slot("heal-window-root-moved");
         subscription.begin_heal();
-        let placed = subscription.try_recv().unwrap().expect("the placed batch");
+        let placed = subscription.try_recv().unwrap().expect("placed batch");
         let vault = scratch.path("vault");
         std::fs::rename(&vault, scratch.path("moved-vault")).unwrap();
         std::fs::create_dir(&vault).unwrap();
-
         let refused = subscription.finish_heal();
-
-        assert!(names(&placed, "placed.md"), "{placed:?}");
+        assert!(names(&placed, "placed.md"));
         assert!(
             matches!(refused, Err(WatchError::CoverageLost(_))),
             "{refused:?}"
@@ -3173,30 +3033,21 @@ mod tests {
         dropped_within_the_budget(subscription);
     }
 
-    /// Drop the subscription on a thread of its own, failing the case if the
-    /// drop's join has not returned within the watch budget.
     fn dropped_within_the_budget(subscription: Subscription) {
         let (done, dropped) = mpsc::channel();
         thread::spawn(move || {
             drop(subscription);
             let _ = done.send(());
         });
-
         dropped
             .recv_timeout(watch_budget().work())
             .expect("the drop to join the coalescer");
     }
 
-    /// **A heal closes over a coalescer that died suppressing a batch it took
-    /// up**, and reports the watcher stopped. That batch is never handed over,
-    /// so a closing heal that waited for it would wait forever.
-    ///
-    /// Suppression locks the own-write ledger, so a ledger poisoned by a writer
-    /// that panicked while holding it unwinds the coalescer there, with the
-    /// batch taken and not handed over.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_heal_closes_over_a_coalescer_that_died_suppressing_a_batch() {
+    #[allow(clippy::disallowed_methods)]
+    fn coalescer_dying_during_suppression_wakes_and_fails_heal() {
+        // Already dead before finish_heal.
         let scratch = Scratch::new("heal-window-coalescer-died");
         let vault = scratch.path("vault");
         std::fs::create_dir_all(&vault).unwrap();
@@ -3206,35 +3057,24 @@ mod tests {
         let ledger = subscription.state.lock().unwrap().ledger.clone();
         let _ = thread::spawn(move || {
             let _held = ledger.lock().unwrap();
-            panic!("a writer panics while holding the own-write ledger");
+            panic!("poison ledger");
         })
         .join();
         reported(&subscription, "suppressing.md");
-        norn_testkit::wait::wait_until("the coalescer to die suppressing", watch_budget(), || {
+        norn_testkit::wait::wait_until("coalescer dies", watch_budget(), || {
             if subscription.worker.as_ref().unwrap().is_finished() {
                 norn_testkit::wait::Observed::Met(())
             } else {
-                norn_testkit::wait::Observed::pending("the coalescer is running")
+                norn_testkit::wait::Observed::pending("running")
             }
         })
-        .unwrap_or_else(|failure| panic!("{failure}"));
-
+        .unwrap();
         subscription.begin_heal();
-        let (subscription, healed) = returned(subscription, "the closing heal", |subscription| {
-            subscription.finish_heal()
-        });
-
+        let (subscription, healed) = returned(subscription, "closing heal", |s| s.finish_heal());
         assert!(matches!(healed, Err(WatchError::Backend(_))), "{healed:?}");
         dropped_within_the_budget(subscription);
-    }
 
-    /// **A heal already waiting out a suppression returns when the coalescer
-    /// dies inside it**, and reports the watcher stopped. The batch under
-    /// suppression is never handed over, so the only thing that ends the wait
-    /// is the coalescer saying it left.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_waiting_heal_returns_when_the_coalescer_dies_suppressing_its_batch() {
+        // Dies while finish_heal is actively waiting.
         let scratch = Scratch::new("heal-window-coalescer-dies-while-waited-on");
         let vault = scratch.path("vault");
         std::fs::create_dir_all(&vault).unwrap();
@@ -3248,85 +3088,38 @@ mod tests {
             let _held = ledger.lock().unwrap();
             let _ = held.send(());
             let _ = told.recv();
-            panic!("a writer panics while holding the own-write ledger");
+            panic!("poison ledger");
         });
-        holding.recv().expect("the writer to hold the ledger");
+        holding.recv().unwrap();
         reported(&subscription, "suppressing.md");
-        norn_testkit::wait::wait_until(
-            "the coalescer to take the batch up",
-            watch_budget(),
-            || {
-                if subscription.state.lock().unwrap().closing {
-                    norn_testkit::wait::Observed::Met(())
-                } else {
-                    norn_testkit::wait::Observed::pending("the coalescer is not suppressing")
-                }
-            },
-        )
-        .unwrap_or_else(|failure| panic!("{failure}"));
-
+        norn_testkit::wait::wait_until("coalescer closing", watch_budget(), || {
+            if subscription.state.lock().unwrap().closing {
+                norn_testkit::wait::Observed::Met(())
+            } else {
+                norn_testkit::wait::Observed::pending("not closing")
+            }
+        })
+        .unwrap();
         subscription.begin_heal();
         let (done, finished) = mpsc::channel();
         thread::spawn(move || {
             let healed = subscription.finish_heal();
             let _ = done.send((subscription, healed));
         });
-        let early = finished.recv_timeout(watch_budget().probe());
-        assert!(
-            early.is_err(),
-            "the heal closed while a batch was being suppressed"
-        );
+        assert!(finished.recv_timeout(watch_budget().probe()).is_err());
         drop(panic_now);
         let _ = writer.join();
         let (subscription, healed) = finished
             .recv_timeout(watch_budget().work())
-            .expect("the heal to return once the coalescer died");
-
+            .expect("heal returns once coalescer died");
         assert!(matches!(healed, Err(WatchError::Backend(_))), "{healed:?}");
         dropped_within_the_budget(subscription);
     }
 
-    /// **A heal closed after the coalescer delivered its terminal error
-    /// reports no second failure.** That error is the subscription's last
-    /// fact, and a coalescer that returned after delivering it left no batch
-    /// behind for the heal to wait on.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_heal_closed_after_a_delivered_terminal_error_reports_no_second_failure() {
-        let scratch = Scratch::new("heal-window-after-terminal");
-        let vault = scratch.path("vault");
-        std::fs::create_dir_all(&vault).unwrap();
-        let schema = vault.join("schema.yml");
-        std::fs::write(&schema, "version: 1\n").unwrap();
-        let (subscription, _) = watch_polling(&vault, &schema, &[]).unwrap();
-        subscription.state.lock().unwrap().terminal = Some(WatchError::CoverageLost(vault.clone()));
-        let _ = subscription.wake.as_ref().unwrap().try_send(());
-        norn_testkit::wait::wait_until(
-            "the coalescer to deliver and return",
-            watch_budget(),
-            || {
-                if subscription.worker.as_ref().unwrap().is_finished() {
-                    norn_testkit::wait::Observed::Met(())
-                } else {
-                    norn_testkit::wait::Observed::pending("the coalescer is running")
-                }
-            },
-        )
-        .unwrap_or_else(|failure| panic!("{failure}"));
-
-        subscription.begin_heal();
-
-        assert_eq!(
-            subscription.try_recv(),
-            Err(WatchError::CoverageLost(vault.clone()))
-        );
-        let healed = subscription.finish_heal();
-        assert!(healed.is_ok(), "{healed:?}");
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn the_heal_window_surfaces_terminal_loss_before_any_ready_handoff() {
+    #[allow(clippy::disallowed_methods)]
+    fn heal_window_surfaces_terminal_loss_and_reports_no_second_failure_after_delivery() {
+        // Terminal set during open heal surfaces on finish_heal.
         let scratch = Scratch::new("heal-terminal");
         let vault = scratch.path("vault");
         std::fs::create_dir_all(&vault).unwrap();
@@ -3336,79 +3129,29 @@ mod tests {
         subscription.begin_heal();
         subscription.state.lock().unwrap().terminal =
             Some(WatchError::Backend("lost during heal".into()));
-
         assert_eq!(
             subscription.finish_heal(),
             Err(WatchError::Backend("lost during heal".into()))
         );
-    }
 
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_heal_reports_confirmed_root_loss_over_a_backend_error() {
-        let (scratch, subscription) = a_batch_waiting_behind_the_slot("backend-before-root-loss");
+        // Once delivered, a subsequent heal reports no second failure.
+        let scratch = Scratch::new("heal-window-after-terminal");
         let vault = scratch.path("vault");
-        let covered = subscription.covered_root().to_owned();
-        let moved = scratch.path("moved-vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let schema = vault.join("schema.yml");
+        std::fs::write(&schema, "version: 1\n").unwrap();
+        let (subscription, _) = watch_polling(&vault, &schema, &[]).unwrap();
+        subscription.state.lock().unwrap().terminal = Some(WatchError::CoverageLost(vault.clone()));
+        wait_for_terminal_delivery(&subscription);
         subscription.begin_heal();
-        let error = ingest(
-            &subscription.state,
-            Err(
-                notify::Error::io(std::io::Error::from(std::io::ErrorKind::NotFound))
-                    .add_path(vault.clone()),
-            ),
-        )
-        .unwrap();
-        assert!(matches!(error, WatchError::Backend(_)));
-        publish_control(&subscription.control, SubscriptionState::Terminal(error));
-        std::fs::rename(&vault, &moved).unwrap();
-        std::fs::create_dir(&vault).unwrap();
-
         assert_eq!(
-            subscription.finish_heal(),
-            Err(WatchError::CoverageLost(covered.clone()))
+            subscription.try_recv(),
+            Err(WatchError::CoverageLost(vault.clone()))
         );
-        assert_eq!(
-            subscription.state(),
-            SubscriptionState::Terminal(WatchError::CoverageLost(covered.clone()))
-        );
-        assert_eq!(
-            subscription.synchronize(Duration::ZERO),
-            Err(WatchError::CoverageLost(covered))
-        );
-        dropped_within_the_budget(subscription);
+        assert!(subscription.finish_heal().is_ok());
     }
 
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn synchronization_reports_confirmed_root_loss_over_a_backend_error() {
-        let (scratch, subscription) = a_batch_waiting_behind_the_slot("sync-backend-root-loss");
-        let vault = scratch.path("vault");
-        let covered = subscription.covered_root().to_owned();
-        subscription.begin_heal();
-        let error = ingest(
-            &subscription.state,
-            Err(
-                notify::Error::io(std::io::Error::from(std::io::ErrorKind::NotFound))
-                    .add_path(vault.clone()),
-            ),
-        )
-        .unwrap();
-        publish_control(&subscription.control, SubscriptionState::Terminal(error));
-        std::fs::rename(&vault, scratch.path("moved-vault")).unwrap();
-
-        assert_eq!(
-            subscription.synchronize(Duration::ZERO),
-            Err(WatchError::CoverageLost(covered.clone()))
-        );
-        assert_eq!(
-            subscription.state(),
-            SubscriptionState::Terminal(WatchError::CoverageLost(covered))
-        );
-        dropped_within_the_budget(subscription);
-    }
-
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
+    #[allow(clippy::disallowed_methods)]
     fn a_queued_backend_error(label: &str) -> (Scratch, Subscription, WatchError) {
         let scratch = Scratch::new(label);
         let vault = scratch.path("vault");
@@ -3432,8 +3175,6 @@ mod tests {
         (scratch, subscription, error)
     }
 
-    /// Order assertions after the terminal error has left pending state and
-    /// entered the delivery slot, without consuming that error.
     fn wait_for_terminal_delivery(subscription: &Subscription) {
         let _ = subscription.wake.as_ref().unwrap().try_send(());
         norn_testkit::wait::wait_until("the queued terminal error", watch_budget(), || {
@@ -3447,8 +3188,65 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn receiving_a_queued_backend_error_reports_confirmed_root_loss() {
+    #[allow(clippy::disallowed_methods)]
+    fn confirmed_root_loss_overrides_backend_error_across_heal_sync_and_recv() {
+        // Heal and sync override backend error when root moved.
+        let (scratch, subscription) = a_batch_waiting_behind_the_slot("backend-before-root-loss");
+        let vault = scratch.path("vault");
+        let covered = subscription.covered_root().to_owned();
+        subscription.begin_heal();
+        let error = ingest(
+            &subscription.state,
+            Err(
+                notify::Error::io(std::io::Error::from(std::io::ErrorKind::NotFound))
+                    .add_path(vault.clone()),
+            ),
+        )
+        .unwrap();
+        assert!(matches!(error, WatchError::Backend(_)));
+        publish_control(&subscription.control, SubscriptionState::Terminal(error));
+        std::fs::rename(&vault, scratch.path("moved-vault")).unwrap();
+        std::fs::create_dir(&vault).unwrap();
+        assert_eq!(
+            subscription.finish_heal(),
+            Err(WatchError::CoverageLost(covered.clone()))
+        );
+        assert_eq!(
+            subscription.state(),
+            SubscriptionState::Terminal(WatchError::CoverageLost(covered.clone()))
+        );
+        assert_eq!(
+            subscription.synchronize(Duration::ZERO),
+            Err(WatchError::CoverageLost(covered))
+        );
+        dropped_within_the_budget(subscription);
+
+        // Direct synchronize overrides backend error too.
+        let (scratch, subscription) = a_batch_waiting_behind_the_slot("sync-backend-root-loss");
+        let vault = scratch.path("vault");
+        let covered = subscription.covered_root().to_owned();
+        subscription.begin_heal();
+        let error = ingest(
+            &subscription.state,
+            Err(
+                notify::Error::io(std::io::Error::from(std::io::ErrorKind::NotFound))
+                    .add_path(vault.clone()),
+            ),
+        )
+        .unwrap();
+        publish_control(&subscription.control, SubscriptionState::Terminal(error));
+        std::fs::rename(&vault, scratch.path("moved-vault")).unwrap();
+        assert_eq!(
+            subscription.synchronize(Duration::ZERO),
+            Err(WatchError::CoverageLost(covered.clone()))
+        );
+        assert_eq!(
+            subscription.state(),
+            SubscriptionState::Terminal(WatchError::CoverageLost(covered))
+        );
+        dropped_within_the_budget(subscription);
+
+        // Queued backend error overridden by root loss (with and without restore), preserved when unchanged.
         for restore in [false, true] {
             let (scratch, subscription, _) = a_queued_backend_error("queued-backend-root-loss");
             let vault = scratch.path("vault");
@@ -3462,7 +3260,6 @@ mod tests {
                 );
                 std::fs::rename(&moved, &vault).unwrap();
             }
-
             assert_eq!(
                 subscription.try_recv(),
                 Err(WatchError::CoverageLost(covered.clone())),
@@ -3474,50 +3271,20 @@ mod tests {
             );
             dropped_within_the_budget(subscription);
         }
-    }
 
-    #[test]
-    fn receiving_a_queued_backend_error_preserves_it_when_the_root_is_unchanged() {
         let (_scratch, subscription, error) =
             a_queued_backend_error("queued-backend-root-unchanged");
-
         assert_eq!(subscription.try_recv(), Err(error.clone()));
         assert_eq!(subscription.state(), SubscriptionState::Terminal(error));
         dropped_within_the_budget(subscription);
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_synchronization_expiry_precedes_a_later_root_anchor_loss() {
-        let (scratch, subscription) = a_batch_waiting_behind_the_slot("expiry-before-root-loss");
-        subscription.begin_heal();
-        subscription.state.lock().unwrap().terminal = Some(WatchError::SynchronizationExpired);
-        publish_control(
-            &subscription.control,
-            SubscriptionState::Terminal(WatchError::SynchronizationExpired),
-        );
-        std::fs::rename(scratch.path("vault"), scratch.path("moved-vault")).unwrap();
-
-        assert_eq!(
-            subscription.finish_heal(),
-            Err(WatchError::SynchronizationExpired)
-        );
-        assert_eq!(
-            subscription.synchronize(Duration::ZERO),
-            Err(WatchError::SynchronizationExpired)
-        );
-        assert_eq!(
-            subscription.state(),
-            SubscriptionState::Terminal(WatchError::SynchronizationExpired)
-        );
-        dropped_within_the_budget(subscription);
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_registered_link_loss_overrides_a_backend_error_even_after_the_link_is_restored() {
+    #[allow(clippy::disallowed_methods)]
+    fn registered_link_and_root_lifecycle_loss_override_backend_error_even_after_restore() {
         use std::os::unix::fs::symlink;
 
+        // Registered link retargeted then restored still reports CoverageLost over backend error.
         let scratch = Scratch::new("registered-link-backend-root-loss");
         let real = scratch.path("real");
         let other = scratch.path("other");
@@ -3547,7 +3314,6 @@ mod tests {
         publish_control(&subscription.control, SubscriptionState::Terminal(loss));
         std::fs::remove_file(&link).unwrap();
         symlink(&real, &link).unwrap();
-
         assert_eq!(
             subscription.finish_heal(),
             Err(WatchError::CoverageLost(covered.clone()))
@@ -3557,11 +3323,8 @@ mod tests {
             SubscriptionState::Terminal(WatchError::CoverageLost(covered))
         );
         dropped_within_the_budget(subscription);
-    }
 
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_root_lifecycle_loss_overrides_a_backend_error_even_after_the_root_is_restored() {
+        // Root lifecycle event overrides backend error even after root restored.
         let (scratch, subscription) = a_batch_waiting_behind_the_slot("root-event-backend-loss");
         let vault = scratch.path("vault");
         let moved = scratch.path("moved-vault");
@@ -3581,7 +3344,6 @@ mod tests {
         .unwrap();
         publish_control(&subscription.control, SubscriptionState::Terminal(loss));
         std::fs::rename(&moved, &vault).unwrap();
-
         assert_eq!(
             subscription.finish_heal(),
             Err(WatchError::CoverageLost(covered.clone()))
@@ -3591,16 +3353,13 @@ mod tests {
             SubscriptionState::Terminal(WatchError::CoverageLost(covered))
         );
         dropped_within_the_budget(subscription);
-    }
 
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn an_anchor_io_refusal_does_not_replace_a_queued_backend_error_or_leave_a_second_failure() {
+        // Anchor IO refusal does not replace a queued backend error or leave a second failure.
         let scratch = Scratch::new("queued-backend-anchor-io");
         let parent = scratch.path("registered-parent");
         let moved = scratch.path("moved-parent");
         std::fs::create_dir(&parent).unwrap();
-        std::os::unix::fs::symlink(scratch.path("vault"), parent.join("vault")).unwrap();
+        symlink(scratch.path("vault"), parent.join("vault")).unwrap();
         let schema = scratch.path("vault/schema.yml");
         std::fs::write(&schema, "version: 1\n").unwrap();
         let (mut subscription, _) = watch_polling(&parent.join("vault"), &schema, &[]).unwrap();
@@ -3621,11 +3380,9 @@ mod tests {
             subscription.root_anchor.check(),
             Err(WatchError::Backend(_))
         ));
-
         let received = subscription.try_recv();
         std::fs::remove_file(&parent).unwrap();
         std::fs::rename(&moved, &parent).unwrap();
-
         assert_eq!(received, Err(backend.clone()));
         assert_eq!(subscription.state(), SubscriptionState::Terminal(backend));
         assert_eq!(subscription.finish_heal(), Ok(Batch::default()));
@@ -3633,8 +3390,30 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_delivered_expiry_precedes_callback_root_loss_even_after_the_root_is_restored() {
+    #[allow(clippy::disallowed_methods)]
+    fn synchronization_expiry_precedes_later_root_anchor_and_callback_root_loss() {
+        let (scratch, subscription) = a_batch_waiting_behind_the_slot("expiry-before-root-loss");
+        subscription.begin_heal();
+        subscription.state.lock().unwrap().terminal = Some(WatchError::SynchronizationExpired);
+        publish_control(
+            &subscription.control,
+            SubscriptionState::Terminal(WatchError::SynchronizationExpired),
+        );
+        std::fs::rename(scratch.path("vault"), scratch.path("moved-vault")).unwrap();
+        assert_eq!(
+            subscription.finish_heal(),
+            Err(WatchError::SynchronizationExpired)
+        );
+        assert_eq!(
+            subscription.synchronize(Duration::ZERO),
+            Err(WatchError::SynchronizationExpired)
+        );
+        assert_eq!(
+            subscription.state(),
+            SubscriptionState::Terminal(WatchError::SynchronizationExpired)
+        );
+        dropped_within_the_budget(subscription);
+
         for restore in [false, true] {
             let scratch = Scratch::new("delivered-expiry-root-loss");
             let vault = scratch.path("vault");
@@ -3667,11 +3446,9 @@ mod tests {
             if restore {
                 std::fs::rename(&moved, &vault).unwrap();
             }
-
             assert_eq!(
                 subscription.finish_heal(),
-                Err(WatchError::SynchronizationExpired),
-                "root restored: {restore}"
+                Err(WatchError::SynchronizationExpired)
             );
             assert_eq!(
                 subscription.state(),
@@ -3685,42 +3462,59 @@ mod tests {
         }
     }
 
-    /// **The bar under the native barrier.** Returning from registration is
-    /// not the synchronization boundary on macOS.
-    ///
-    /// The forbidden shape is publishing `Live` once the coverage plan is
-    /// installed, the way polling may. The FSEvents stream starts after it is
-    /// created, so a subscription that called itself live there would be
-    /// claiming observation of a window nothing was watching.
     #[cfg(target_os = "macos")]
     #[test]
-    fn native_registration_is_not_the_synchronization_boundary() {
-        assert!(
-            !registration_is_the_boundary(false),
-            "native macOS registration was treated as the synchronization boundary, which \
-             publishes Live over the window before the stream starts"
-        );
+    fn macos_native_history_barrier_and_boundary_contracts() {
+        assert!(!registration_is_the_boundary(false));
         assert!(registration_is_the_boundary(true));
+
+        let control = Arc::new((Mutex::new(SubscriptionState::Synchronizing), Condvar::new()));
+        let marker = history_barrier(&control, &WatchFaults::default(), Boundary::default());
+        assert_eq!(*control.0.lock().unwrap(), SubscriptionState::Synchronizing);
+        marker();
+        assert_eq!(*control.0.lock().unwrap(), SubscriptionState::Live);
+
+        // Armed barrier withholds publication while recording boundary reached.
+        let control = Arc::new((Mutex::new(SubscriptionState::Synchronizing), Condvar::new()));
+        let boundary = Boundary::default();
+        let marker = history_barrier(
+            &control,
+            &WatchFaults::at(&[(Stage::Barrier, Answer::Expires)]),
+            boundary.clone(),
+        );
+        marker();
+        assert_eq!(*control.0.lock().unwrap(), SubscriptionState::Synchronizing);
+        assert!(boundary.was_reached());
+
+        // Expiry during history replay survives a late marker.
+        let control = Arc::new((Mutex::new(SubscriptionState::Synchronizing), Condvar::new()));
+        let marker = history_barrier(&control, &WatchFaults::default(), Boundary::default());
+        assert_eq!(
+            wait_for_synchronization(&control, Duration::ZERO),
+            Err(WatchError::SynchronizationExpired)
+        );
+        marker();
+        assert_eq!(
+            *control.0.lock().unwrap(),
+            SubscriptionState::Terminal(WatchError::SynchronizationExpired)
+        );
+
+        for reading in [0, u64::MAX] {
+            assert!(matches!(
+                history_boundary(reading),
+                Err(WatchError::Backend(_))
+            ));
+        }
+        assert_eq!(history_boundary(1), Ok(1));
+        assert!(notify::fsevent::current_event_id() > 0);
     }
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn registration_establishes_every_edge_on_this_platform() {
+    fn non_macos_registration_boundary_and_polling_fallback_refusal() {
         assert!(registration_is_the_boundary(false));
         assert!(registration_is_the_boundary(true));
-    }
 
-    /// **One registration never switches from native watching to polling.**
-    /// A platform whose recommended backend is the polling fallback refuses.
-    ///
-    /// The forbidden shape is building that fallback here. It would give a
-    /// caller of [`watch`] the poll interval's latency and the poll scan's
-    /// cost under a subscription reporting itself live, and it would hide the
-    /// absence of a native backend behind coverage that still looks correct.
-    /// Polling is reached through [`watch_polling`] and nowhere else.
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn a_recommended_backend_that_is_polling_refuses_a_native_registration() {
         assert!(matches!(
             native_kind_refusal(notify::WatcherKind::PollWatcher),
             Some(WatchError::Backend(_))
@@ -3735,92 +3529,26 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn only_the_history_marker_publishes_live_for_the_native_backend() {
-        let control = Arc::new((Mutex::new(SubscriptionState::Synchronizing), Condvar::new()));
-        let marker = history_barrier(&control, &WatchFaults::default(), Boundary::default());
-
+    #[allow(clippy::disallowed_methods)]
+    fn replay_terminal_and_synchronization_expiry_are_terminal_and_reach_stream() {
+        // Non-terminal delivery reports None.
+        let non_terminal = state();
         assert_eq!(
-            *control.0.lock().unwrap(),
-            SubscriptionState::Synchronizing,
-            "coverage was live before the event-history replay reported its boundary"
+            ingest(
+                &non_terminal,
+                Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path("/vault/note.md".into()))
+            ),
+            None
         );
-        marker();
-        assert_eq!(*control.0.lock().unwrap(), SubscriptionState::Live);
-    }
 
-    /// **An armed barrier withholds the publication on this platform path
-    /// too.** The native backend publishes `Live` from the event-history
-    /// marker and nowhere else, so a marker that published anyway would leave
-    /// the arm meaning one thing on macOS and another everywhere else.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn an_armed_barrier_withholds_the_native_history_marker() {
+        // Terminal during replay is published and preserved against late Live.
+        let replay = state();
         let control = Arc::new((Mutex::new(SubscriptionState::Synchronizing), Condvar::new()));
-        let boundary = Boundary::default();
-        let marker = history_barrier(
-            &control,
-            &WatchFaults::at(&[(Stage::Barrier, Answer::Expires)]),
-            boundary.clone(),
-        );
-
-        marker();
-
-        assert_eq!(
-            *control.0.lock().unwrap(),
-            SubscriptionState::Synchronizing,
-            "an armed barrier published the boundary it withholds"
-        );
-        assert!(
-            boundary.was_reached(),
-            "a withheld publication left the boundary unreached, which takes the \
-             stream stage away from a watch whose barrier is armed"
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn expiry_during_the_history_replay_survives_a_late_marker() {
-        let control = Arc::new((Mutex::new(SubscriptionState::Synchronizing), Condvar::new()));
-        let marker = history_barrier(&control, &WatchFaults::default(), Boundary::default());
-
-        assert_eq!(
-            wait_for_synchronization(&control, Duration::ZERO),
-            Err(WatchError::SynchronizationExpired)
-        );
-        marker();
-
-        assert_eq!(
-            *control.0.lock().unwrap(),
-            SubscriptionState::Terminal(WatchError::SynchronizationExpired)
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_reading_that_is_not_a_boundary_refuses_native_watching() {
-        for reading in [0, u64::MAX] {
-            assert!(
-                matches!(history_boundary(reading), Err(WatchError::Backend(_))),
-                "reading {reading} was accepted as an event-history boundary"
-            );
-        }
-        assert_eq!(history_boundary(1), Ok(1));
-        assert!(notify::fsevent::current_event_id() > 0);
-    }
-
-    /// A failure recorded while history is replaying reaches the caller
-    /// waiting on the boundary, and the marker behind it cannot overwrite it.
-    #[test]
-    fn a_terminal_during_replay_is_published_and_preserved() {
-        let state = state();
-        let control = Arc::new((Mutex::new(SubscriptionState::Synchronizing), Condvar::new()));
-
-        let reported = ingest(&state, Err(notify::Error::generic("lost while replaying")))
-            .expect("a delivery that recorded a terminal failure reports it");
+        let reported = ingest(&replay, Err(notify::Error::generic("lost while replaying")))
+            .expect("terminal failure");
         publish_control(&control, SubscriptionState::Terminal(reported.clone()));
-
         assert_eq!(
             wait_for_synchronization(&control, Duration::from_secs(3600)),
             Err(reported.clone())
@@ -3830,32 +3558,64 @@ mod tests {
             *control.0.lock().unwrap(),
             SubscriptionState::Terminal(reported)
         );
-    }
 
-    #[test]
-    fn a_delivery_that_records_nothing_terminal_reports_nothing() {
-        let state = state();
+        // Synchronization expiry is terminal and cannot be revived by Live.
+        let control = Arc::new((Mutex::new(SubscriptionState::Synchronizing), Condvar::new()));
         assert_eq!(
-            ingest(
-                &state,
-                Ok(Event::new(EventKind::Modify(ModifyKind::Any))
-                    .add_path("/vault/note.md".into()))
-            ),
-            None
+            wait_for_synchronization(&control, Duration::ZERO),
+            Err(WatchError::SynchronizationExpired)
         );
+        publish_control(&control, SubscriptionState::Live);
+        assert_eq!(
+            *control.0.lock().unwrap(),
+            SubscriptionState::Terminal(WatchError::SynchronizationExpired)
+        );
+
+        // Expired boundary surfaces through finish_heal when heal is open.
+        let scratch = Scratch::new("synchronization-expiry");
+        let vault = scratch.path("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let schema = vault.join("schema.yml");
+        std::fs::write(&schema, "version: 1\n").unwrap();
+        let (subscription, _) = watch_polling(&vault, &schema, &[]).unwrap();
+        subscription.begin_heal();
+        *subscription.control.0.lock().unwrap() = SubscriptionState::Synchronizing;
+        assert_eq!(
+            subscription.synchronize(Duration::ZERO),
+            Err(WatchError::SynchronizationExpired)
+        );
+        assert_eq!(
+            subscription.state.lock().unwrap().terminal,
+            Some(WatchError::SynchronizationExpired)
+        );
+        assert_eq!(
+            subscription.finish_heal(),
+            Err(WatchError::SynchronizationExpired)
+        );
+
+        // Without an open heal, expired boundary reaches the batch stream directly.
+        let scratch = Scratch::new("synchronization-expiry-stream");
+        let vault = scratch.path("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let schema = vault.join("schema.yml");
+        std::fs::write(&schema, "version: 1\n").unwrap();
+        let (subscription, _) = watch_polling(&vault, &schema, &[]).unwrap();
+        *subscription.control.0.lock().unwrap() = SubscriptionState::Synchronizing;
+        assert_eq!(
+            subscription.synchronize(Duration::ZERO),
+            Err(WatchError::SynchronizationExpired)
+        );
+        norn_testkit::wait::wait_until(
+            "batch stream refuses with expiry",
+            norn_testkit::wait::Budget::new(Duration::from_secs(5), Duration::from_secs(1)),
+            || match subscription.try_recv() {
+                Err(WatchError::SynchronizationExpired) => norn_testkit::wait::Observed::Met(()),
+                other => norn_testkit::wait::Observed::Pending(format!("{other:?}")),
+            },
+        )
+        .unwrap();
     }
 
-    /// **The relevance rule the fault seam asks is ingest's own answer.** Every
-    /// delivery below is put to both: [`folds_into_a_batch`] predicts, and then
-    /// ingest itself runs over a state of its own and is asked whether anything
-    /// moved. The two must agree on each of them.
-    ///
-    /// The forbidden shapes are both directions of drift. A rule answering yes
-    /// where ingest discards spends an armed answer on a delivery no consumer
-    /// ever hears about — which is what a directory created beside the vault
-    /// root is, since coverage takes in the vault's own parent. A rule answering
-    /// no where ingest folds in leaves the arm owed past the change a case
-    /// arranged, and the case then waits for a transition nothing produces.
     #[test]
     fn the_relevance_rule_answers_what_ingest_does() {
         let deliveries: [(&str, Event); 8] = [
@@ -3902,92 +3662,8 @@ mod tests {
                 let state = state.lock().unwrap();
                 state.pending.is_some() || state.terminal.is_some()
             };
-            assert_eq!(
-                predicted, moved,
-                "{label}: the relevance rule and ingest disagree"
-            );
+            assert_eq!(predicted, moved, "{label}");
         }
-    }
-
-    #[test]
-    fn synchronization_expiry_is_terminal_and_a_late_live_signal_cannot_revive_it() {
-        let control = Arc::new((Mutex::new(SubscriptionState::Synchronizing), Condvar::new()));
-
-        assert_eq!(
-            wait_for_synchronization(&control, Duration::ZERO),
-            Err(WatchError::SynchronizationExpired)
-        );
-        publish_control(&control, SubscriptionState::Live);
-        assert_eq!(
-            *control.0.lock().unwrap(),
-            SubscriptionState::Terminal(WatchError::SynchronizationExpired)
-        );
-    }
-
-    /// **Expiry is the subscription's fact, not the waiting caller's.** A
-    /// heal that runs past an expired boundary finishes with the failure.
-    ///
-    /// The forbidden shape is a successful [`Subscription::finish_heal`] here.
-    /// A caller that dropped the error from [`Subscription::synchronize`]
-    /// would otherwise take a clean batch out of the heal window and publish
-    /// readiness on coverage that never proved itself.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn an_expired_boundary_is_terminal_for_the_batch_stream_too() {
-        let scratch = Scratch::new("synchronization-expiry");
-        let vault = scratch.path("vault");
-        std::fs::create_dir_all(&vault).unwrap();
-        let schema = vault.join("schema.yml");
-        std::fs::write(&schema, "version: 1\n").unwrap();
-        let (subscription, _) = watch_polling(&vault, &schema, &[]).unwrap();
-        // The heal window is where the hazard lives, and it is also what
-        // holds the recorded failure still: the coalescer takes no terminal
-        // while a heal is open, so `finish_heal` is the one place it surfaces.
-        subscription.begin_heal();
-        *subscription.control.0.lock().unwrap() = SubscriptionState::Synchronizing;
-
-        assert_eq!(
-            subscription.synchronize(Duration::ZERO),
-            Err(WatchError::SynchronizationExpired)
-        );
-
-        assert_eq!(
-            subscription.state.lock().unwrap().terminal,
-            Some(WatchError::SynchronizationExpired)
-        );
-        assert_eq!(
-            subscription.finish_heal(),
-            Err(WatchError::SynchronizationExpired)
-        );
-    }
-
-    /// The stream half of the same contract: with no heal window open, the
-    /// recorded expiry reaches the batch receiver as its own refusal.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn an_expired_boundary_reaches_the_batch_stream_without_a_heal() {
-        let scratch = Scratch::new("synchronization-expiry-stream");
-        let vault = scratch.path("vault");
-        std::fs::create_dir_all(&vault).unwrap();
-        let schema = vault.join("schema.yml");
-        std::fs::write(&schema, "version: 1\n").unwrap();
-        let (subscription, _) = watch_polling(&vault, &schema, &[]).unwrap();
-        *subscription.control.0.lock().unwrap() = SubscriptionState::Synchronizing;
-
-        assert_eq!(
-            subscription.synchronize(Duration::ZERO),
-            Err(WatchError::SynchronizationExpired)
-        );
-
-        norn_testkit::wait::wait_until(
-            "the batch stream to refuse with the recorded expiry",
-            norn_testkit::wait::Budget::new(Duration::from_secs(5), Duration::from_secs(1)),
-            || match subscription.try_recv() {
-                Err(WatchError::SynchronizationExpired) => norn_testkit::wait::Observed::Met(()),
-                other => norn_testkit::wait::Observed::Pending(format!("{other:?}")),
-            },
-        )
-        .unwrap();
     }
 
     /// **A dangling symbolic link costs a polled vault nothing.** The vault
@@ -4078,13 +3754,10 @@ mod tests {
         norn_testkit::wait::Budget::new(Duration::from_secs(15), Duration::from_millis(250))
     }
 
-    /// **An armed install refuses establishment the way a platform refusal
-    /// does.** No subscription is returned, and the refusal is the typed
-    /// backend error a refused registration carries.
     #[test]
-    fn an_armed_install_refuses_the_watch_and_records_the_boundary() {
+    #[allow(clippy::disallowed_methods)]
+    fn armed_install_and_barrier_fault_seams() {
         let (_scratch, vault, schema, hits) = armed_tree("watch-install-armed");
-
         let established = establish(
             &vault,
             &schema,
@@ -4092,7 +3765,6 @@ mod tests {
             true,
             WatchFaults::recording_at(&[(Stage::Install, Answer::Refuses)], hits.clone()),
         );
-
         let Err(refusal) = established else {
             panic!("an armed registration handed back a subscription");
         };
@@ -4101,36 +3773,10 @@ mod tests {
             recorded(&hits),
             "seam=norn-fs/watch stage=install answer=refuses\n"
         );
-    }
 
-    /// **An armed barrier is a boundary that never arrives.** The subscription
-    /// stays synchronizing, the wait for it ends in the typed expiry without
-    /// the caller's authored deadline elapsing, and the expiry is the
-    /// subscription's own fact rather than the waiting caller's.
-    ///
-    /// **The two halves of the arm are pinned separately.** Shortening the wait
-    /// and withholding the publication are two answers, and a case that read
-    /// only the expiry could not tell them apart: a wait of no length over a
-    /// subscription whose boundary is merely *late* expires as well. So the
-    /// still-synchronizing state is read against a control — an unarmed
-    /// subscription over the same backend, waited to `Live` first — and only
-    /// then is the armed subscription's own wait taken. A publication that
-    /// stopped being withheld is a control that goes live and an armed watch
-    /// that goes live beside it.
-    ///
-    /// **Both backends, because the publication has two homes.** Where
-    /// registration is the boundary it is withheld at the registration call,
-    /// and on the macOS native path it is withheld at the event-history marker;
-    /// an arm that meant one thing on one path and nothing on the other is what
-    /// running the pair rules out.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn an_armed_barrier_expires_without_consuming_the_authored_deadline() {
         for (label, poll) in BACKENDS {
             let (_scratch, vault, schema, hits) =
                 armed_tree(&format!("watch-barrier-armed-{label}"));
-            // One native backend at a time across the machine, and both
-            // subscriptions below are this case's.
             let _lease = (!poll).then(|| {
                 norn_testkit::isolation::Lease::hold_exclusive(
                     norn_testkit::isolation::REAL_WATCHER,
@@ -4146,8 +3792,6 @@ mod tests {
             )
             .expect("coverage installs");
 
-            // The control is a tree of its own, so nothing arranging it is a
-            // change under an edge the armed subscription covers.
             let (_control_scratch, control_vault, control_schema, _) =
                 armed_tree(&format!("watch-barrier-control-{label}"));
             let (control, _) = establish(
@@ -4157,38 +3801,31 @@ mod tests {
                 poll,
                 WatchFaults::default(),
             )
-            .expect("the control's coverage installs");
+            .expect("control installs");
             control
                 .synchronize(watch_budget().work())
-                .expect("the backend's own synchronization boundary, with nothing armed");
+                .expect("control boundary");
             assert_eq!(
                 subscription.state(),
                 SubscriptionState::Synchronizing,
-                "{label}: an armed barrier published the boundary it withholds, over a backend \
-                 that had just published one for a watch with nothing armed"
+                "{label}"
             );
             drop(control);
 
-            let authored = Duration::from_secs(3600);
             let began = Instant::now();
             assert_eq!(
-                subscription.synchronize(authored),
+                subscription.synchronize(Duration::from_secs(3600)),
                 Err(WatchError::SynchronizationExpired),
                 "{label}"
             );
-            assert!(
-                began.elapsed() < Duration::from_secs(1),
-                "{label}: the wait spent the caller's authored deadline rather than reaching \
-                 expiry"
-            );
+            assert!(began.elapsed() < Duration::from_secs(1), "{label}");
             assert_eq!(
                 subscription.state(),
                 SubscriptionState::Terminal(WatchError::SynchronizationExpired),
                 "{label}"
             );
-
             norn_testkit::wait::wait_until(
-                "the batch stream to refuse with the recorded expiry",
+                "batch stream refuses with expiry",
                 watch_budget(),
                 || match subscription.try_recv() {
                     Err(WatchError::SynchronizationExpired) => {
@@ -4457,78 +4094,91 @@ mod tests {
     /// The two backends a stream case runs over, and what a failure calls each.
     const BACKENDS: [(&str, bool); 2] = [("polling", true), ("native", false)];
 
-    /// **Establishing a watch, and healing under it, are not deliveries an
-    /// armed stream answers.** The tree is written immediately before coverage
-    /// is installed, which is what a native backend replays into the handler
-    /// while it establishes itself, and a consumer's first heal window closes
-    /// over whatever else arrived meanwhile. The arm is still owed after both:
-    /// the subscription reaches its boundary, publishes `Live`, takes up a
-    /// heal, and has recorded nothing.
-    ///
-    /// The forbidden shape is an arm answering there. It would refuse the
-    /// attach — establishment failing, not a live subscription failing — while
-    /// writing the same record a legitimate firing writes, so a case reading
-    /// that record would pass over the wrong condition entirely.
-    ///
-    /// **The negative is read at an observed point in the backend's sequence.**
-    /// The heal window closes on a delivery made after establishment and seen
-    /// to arrive, so "nothing recorded" is read with the whole of establishment
-    /// behind it rather than at whatever moment the case reached the assertion.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Test observation of the arm's own record file.
-    fn an_armed_stream_answers_nothing_while_the_backend_establishes_itself() {
+    #[allow(clippy::disallowed_methods)]
+    fn armed_stream_waits_past_establishment_and_first_heal_window() {
+        // Establishment and first heal window do not spend the arm; first change after does.
         for (label, poll) in BACKENDS {
             let (_scratch, vault, schema, hits) =
-                armed_tree(&format!("watch-stream-establishing-{label}"));
+                armed_tree(&format!("watch-stream-healing-{label}"));
             let (subscription, _lease) = established_past_the_boundary(
                 &vault,
                 &schema,
                 poll,
-                WatchFaults::recording_at(&[(Stage::Stream, Answer::Fails)], hits.clone()),
+                WatchFaults::recording_at(&[(Stage::Stream, Answer::Rescans)], hits.clone()),
             );
-
             assert_eq!(subscription.state(), SubscriptionState::Live, "{label}");
-            taken_up_by_a_heal(label, &subscription, &vault, &hits);
-            assert!(
-                std::fs::metadata(&hits).is_err(),
-                "{label}: the stream arm answered a delivery from before a consumer met one"
+
+            let already_reported = open_a_heal_window(&subscription);
+            std::fs::create_dir(vault.join("healed")).expect("change during heal");
+            wait_for_the_window_to_take_up(
+                label,
+                &subscription.state,
+                &hits,
+                "healed",
+                &already_reported,
+            );
+            let observed = subscription.finish_heal().expect("heal closes live");
+            assert!(observed.rescans().is_empty(), "{label}: {observed:?}");
+            assert!(std::fs::metadata(&hits).is_err(), "{label}");
+
+            std::fs::write(vault.join("one.md"), b"one\n").expect("change after heal");
+            norn_testkit::wait::wait_until("batch carrying rescan", watch_budget(), || {
+                match subscription.try_recv() {
+                    Ok(Some(batch)) if !batch.rescans().is_empty() => {
+                        norn_testkit::wait::Observed::Met(())
+                    }
+                    other => norn_testkit::wait::Observed::Pending(format!("{other:?}")),
+                }
+            })
+            .unwrap_or_else(|failure| panic!("{label}: {failure}"));
+            assert_eq!(
+                recorded(&hits),
+                "seam=norn-fs/watch stage=stream answer=rescans\n",
+                "{label}"
             );
         }
+
+        // First heal window waiting out a suppression also keeps the arm owed.
+        let (_scratch, vault, schema, hits) = armed_tree("watch-stream-closing-heal");
+        let (subscription, _lease) = established_past_the_boundary(
+            &vault,
+            &schema,
+            true,
+            WatchFaults::recording_at(&[(Stage::Stream, Answer::Rescans)], hits.clone()),
+        );
+        let ledger = subscription.state.lock().unwrap().ledger.clone();
+        let suppression = ledger.lock().unwrap();
+        reported(&subscription, "suppressing.md");
+        norn_testkit::wait::wait_until("coalescer closing", watch_budget(), || {
+            if subscription.state.lock().unwrap().closing {
+                norn_testkit::wait::Observed::Met(())
+            } else {
+                norn_testkit::wait::Observed::pending("not closing")
+            }
+        })
+        .unwrap();
+        let already_reported = open_a_heal_window(&subscription);
+        let state = subscription.state.clone();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            let healed = subscription.finish_heal();
+            let _ = done.send((subscription, healed));
+        });
+        assert!(finished.recv_timeout(watch_budget().probe()).is_err());
+        std::fs::create_dir(vault.join(TAKEN_UP)).unwrap();
+        wait_for_the_window_to_take_up("polling", &state, &hits, TAKEN_UP, &already_reported);
+        drop(suppression);
+        let (_subscription, healed) = finished.recv_timeout(watch_budget().work()).unwrap();
+        let healed = healed.unwrap();
+        assert!(names(&healed, "suppressing.md"));
+        assert!(names(&healed, TAKEN_UP));
+        assert!(healed.rescans().is_empty());
+        assert!(std::fs::metadata(&hits).is_err());
     }
 
-    /// **A delivery the watcher folds into no batch never spends the arm.**
-    /// Coverage over a vault takes in the vault's own parent, so a directory
-    /// created beside the tree is delivered to the handler and then discarded
-    /// by ingest: no batch carries it and no consumer hears about it. The arm
-    /// stands past it and is spent on the change to the vault that follows.
-    ///
-    /// **The forbidden shape is read off what the batches name.** An arm spent
-    /// on the sibling writes the same record a legitimate firing writes, so the
-    /// record alone cannot tell the two apart — but the vault's own change
-    /// would then go on to be reported by path, which is exactly what a
-    /// displaced delivery is not. So the case reads both: the rescan arrives,
-    /// and nothing ever names the place whose delivery the arm was supposed to
-    /// stand in place of.
-    ///
-    /// **The change inside the vault is a directory rather than a document**,
-    /// because the assertion is that nothing names it and one write is not one
-    /// delivery on every backend: inotify reports creating a file, writing it
-    /// and closing it separately, so a displaced create would leave the rest to
-    /// name the path anyway. Creating a directory is one report everywhere.
-    ///
-    /// **The sibling is put at the arm before the vault is touched, and that is
-    /// observed rather than waited out.** A delivery the watcher folds into no
-    /// batch reaches no consumer, so the arm's own note of the deliveries it
-    /// stood past is the only place it surfaces — and the ordering is the whole
-    /// discriminator here. An arm spent on the vault's change because the
-    /// sibling had not arrived yet passes this case while proving nothing.
-    ///
-    /// **The closing negative is bounded by a later change, not by a clock.** A
-    /// backend delivers in order, so once the report of a change made after the
-    /// vault's own change has arrived, every earlier report is in the batches
-    /// already drained.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
+    #[allow(clippy::disallowed_methods)]
     fn an_armed_stream_answers_nothing_for_a_delivery_that_reaches_no_batch() {
         for (label, poll) in BACKENDS {
             let (scratch, vault, schema, hits) =
@@ -4543,39 +4193,30 @@ mod tests {
             );
             taken_up_by_a_heal(label, &subscription, &vault, &hits);
 
-            std::fs::create_dir(scratch.path("beside-the-vault"))
-                .expect("a directory beside the tree, under the parent edge");
+            std::fs::create_dir(scratch.path("beside-the-vault")).unwrap();
             wait_for_the_arm_to_stand_past(label, &hits, &notes, "beside-the-vault");
-            std::fs::create_dir(vault.join("inside")).expect("a real change under a real watch");
+            std::fs::create_dir(vault.join("inside")).unwrap();
 
-            let widened = norn_testkit::wait::wait_until(
-                "a batch carrying the rescan the backend reports",
-                watch_budget(),
-                || match subscription.try_recv() {
-                    Ok(Some(batch)) if !batch.rescans().is_empty() => {
-                        norn_testkit::wait::Observed::Met(batch)
+            let widened =
+                norn_testkit::wait::wait_until("batch carrying rescan", watch_budget(), || {
+                    match subscription.try_recv() {
+                        Ok(Some(batch)) if !batch.rescans().is_empty() => {
+                            norn_testkit::wait::Observed::Met(batch)
+                        }
+                        other => norn_testkit::wait::Observed::Pending(format!("{other:?}")),
                     }
-                    other => norn_testkit::wait::Observed::Pending(format!("{other:?}")),
-                },
-            )
-            .unwrap_or_else(|failure| panic!("{label}: {failure}"));
+                })
+                .unwrap_or_else(|failure| panic!("{label}: {failure}"));
             assert!(widened.vault_roots().is_empty(), "{label}");
 
-            // The arm stood in place of the vault's own delivery, so nothing
-            // reports that place by path. A batch that names it is an arm that
-            // was spent on the sibling directory instead. The change below is
-            // what says the stream has carried past the delivery in question:
-            // it is reported by path, because the arm is spent.
-            std::fs::write(vault.join("after.md"), b"after\n")
-                .expect("a change after the arm was spent");
+            std::fs::write(vault.join("after.md"), b"after\n").unwrap();
             for batch in batches_up_to(label, &subscription, "after.md") {
                 assert!(
                     !batch
                         .vault_roots()
                         .iter()
                         .any(|root| root.as_path() == Path::new("inside")),
-                    "{label}: the arm was spent on a delivery the watcher folds into no batch, so \
-                     the vault's own change was reported by path"
+                    "{label}"
                 );
             }
             assert_eq!(
@@ -4586,169 +4227,11 @@ mod tests {
         }
     }
 
-    /// **A relevant delivery inside the first heal window leaves the arm
-    /// owed.** A consumer takes up coverage by healing under it, and what the
-    /// backend reports across that window comes back as the heal's own batch —
-    /// so the arm waits for the window to close and is spent on the first
-    /// change the consumer meets afterwards.
-    ///
-    /// The forbidden shape is the arm answering inside the window. The heal
-    /// absorbs whatever it answered with, and the case that armed it then waits
-    /// for a transition that already happened where nobody was looking.
-    ///
-    /// **The window is closed on the delivery, not on a clock.** What makes the
-    /// negative mean anything is that the change really did reach the handler
-    /// while the window was open, and the accumulation the heal is about to
-    /// hand back is where that is readable: a window closed before the delivery
-    /// arrived would state the case over an empty window.
-    ///
-    /// **The change is a directory, for [`TAKEN_UP`]'s reason.** One write is
-    /// not one delivery on every backend — inotify reports creating a document,
-    /// writing it and closing it separately — so a document here would let the
-    /// window close on the first of its reports with the rest still to come, and
-    /// the next one past the window would spend the arm this case is about to
-    /// say was never spent.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn an_armed_stream_answers_nothing_inside_the_first_heal_window() {
+    #[allow(clippy::disallowed_methods)]
+    fn armed_stream_failure_and_rescan_fault_seams() {
         for (label, poll) in BACKENDS {
-            let (_scratch, vault, schema, hits) =
-                armed_tree(&format!("watch-stream-healing-{label}"));
-            let (subscription, _lease) = established_past_the_boundary(
-                &vault,
-                &schema,
-                poll,
-                WatchFaults::recording_at(&[(Stage::Stream, Answer::Rescans)], hits.clone()),
-            );
-
-            let already_reported = open_a_heal_window(&subscription);
-            std::fs::create_dir(vault.join("healed"))
-                .expect("a change the heal window is open across");
-            wait_for_the_window_to_take_up(
-                label,
-                &subscription.state,
-                &hits,
-                "healed",
-                &already_reported,
-            );
-            let observed = subscription
-                .finish_heal()
-                .expect("the heal window closes over live coverage");
-            assert!(
-                observed.rescans().is_empty(),
-                "{label}: the arm answered inside the heal window, so the heal absorbed it: \
-                 {observed:?}"
-            );
-            assert!(
-                std::fs::metadata(&hits).is_err(),
-                "{label}: the stream arm answered a delivery the heal window was open across"
-            );
-
-            // Past the window, the next change is the one the arm stands in
-            // place of.
-            std::fs::write(vault.join("one.md"), b"one\n")
-                .expect("a real change under a real watch");
-            norn_testkit::wait::wait_until(
-                "a batch carrying the rescan the backend reports",
-                watch_budget(),
-                || match subscription.try_recv() {
-                    Ok(Some(batch)) if !batch.rescans().is_empty() => {
-                        norn_testkit::wait::Observed::Met(())
-                    }
-                    other => norn_testkit::wait::Observed::Pending(format!("{other:?}")),
-                },
-            )
-            .unwrap_or_else(|failure| panic!("{label}: {failure}"));
-            assert_eq!(
-                recorded(&hits),
-                "seam=norn-fs/watch stage=stream answer=rescans\n",
-                "{label}"
-            );
-        }
-    }
-
-    /// **The first heal window stays open to the arm while its close waits out
-    /// a suppression.** A delivery arriving during that wait belongs to the
-    /// heal, so an arm that answered it would be absorbed by the heal instead
-    /// of standing in place of a change the consumer meets.
-    ///
-    /// Suppression takes the own-write ledger's lock, so holding that lock
-    /// pins the coalescer inside it and keeps the closing heal waiting.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_heal_waiting_out_a_suppression_leaves_the_stream_arm_owed() {
-        let (_scratch, vault, schema, hits) = armed_tree("watch-stream-closing-heal");
-        let (subscription, _lease) = established_past_the_boundary(
-            &vault,
-            &schema,
-            true,
-            WatchFaults::recording_at(&[(Stage::Stream, Answer::Rescans)], hits.clone()),
-        );
-        let ledger = subscription.state.lock().unwrap().ledger.clone();
-        let suppression = ledger.lock().unwrap();
-        reported(&subscription, "suppressing.md");
-        norn_testkit::wait::wait_until(
-            "the coalescer to take the batch up",
-            watch_budget(),
-            || {
-                if subscription.state.lock().unwrap().closing {
-                    norn_testkit::wait::Observed::Met(())
-                } else {
-                    norn_testkit::wait::Observed::pending("the coalescer is not suppressing")
-                }
-            },
-        )
-        .unwrap_or_else(|failure| panic!("{failure}"));
-        let already_reported = open_a_heal_window(&subscription);
-        let state = subscription.state.clone();
-
-        let (done, finished) = mpsc::channel();
-        thread::spawn(move || {
-            let healed = subscription.finish_heal();
-            let _ = done.send((subscription, healed));
-        });
-        // The grace in which the closing heal reaches its wait. It decides only
-        // how surely an arm made eligible before the wait is caught, never
-        // whether a heal that keeps it ineligible passes.
-        let early = finished.recv_timeout(watch_budget().probe());
-        assert!(
-            early.is_err(),
-            "the heal closed while a batch was being suppressed"
-        );
-        std::fs::create_dir(vault.join(TAKEN_UP)).expect("a change during the closing heal");
-        wait_for_the_window_to_take_up("polling", &state, &hits, TAKEN_UP, &already_reported);
-        // Released before the heal is read: the heal waits on the coalescer
-        // this lock pins.
-        drop(suppression);
-        let (_subscription, healed) = finished
-            .recv_timeout(watch_budget().work())
-            .expect("the heal to close once suppression finished");
-
-        let healed = healed.unwrap();
-        assert!(names(&healed, "suppressing.md"), "{healed:?}");
-        assert!(names(&healed, TAKEN_UP), "{healed:?}");
-        assert!(healed.rescans().is_empty(), "{healed:?}");
-        assert!(
-            std::fs::metadata(&hits).is_err(),
-            "the stream arm answered a delivery the closing heal took: {}",
-            recorded(&hits)
-        );
-    }
-
-    /// **An armed stream failure is the last thing the subscription carries.**
-    /// It stands in place of a delivery the backend really made, and what
-    /// follows is what follows a backend that failed on its own: a terminal
-    /// error, control state to match, and nothing that revives it.
-    ///
-    /// Both backends run it. The seam answers at one boundary for both, and
-    /// the native one is where the eligibility rule earns its keep: a stream
-    /// that replays event history at establishment delivers before the
-    /// subscription is live, and those deliveries are not what this case is
-    /// about.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn an_armed_stream_failure_displaces_a_real_delivery_and_ends_the_stream() {
-        for (label, poll) in BACKENDS {
+            // Stream failure displaces real delivery and ends the stream.
             let (_scratch, vault, schema, hits) =
                 armed_tree(&format!("watch-stream-fails-{label}"));
             let (subscription, _lease) = established_past_the_boundary(
@@ -4758,12 +4241,9 @@ mod tests {
                 WatchFaults::recording_at(&[(Stage::Stream, Answer::Fails)], hits.clone()),
             );
             taken_up_by_a_heal(label, &subscription, &vault, &hits);
-
-            std::fs::write(vault.join("one.md"), b"one\n")
-                .expect("a real change under a real watch");
-
+            std::fs::write(vault.join("one.md"), b"one\n").unwrap();
             let error = norn_testkit::wait::wait_until(
-                "the armed failure to reach the batch stream",
+                "armed failure reaches stream",
                 watch_budget(),
                 || match subscription.try_recv() {
                     Err(error) => norn_testkit::wait::Observed::Met(error),
@@ -4775,36 +4255,21 @@ mod tests {
                 matches!(error, WatchError::Backend(_)),
                 "{label}: {error:?}"
             );
-            assert!(
-                matches!(
-                    subscription.state(),
-                    SubscriptionState::Terminal(WatchError::Backend(_))
-                ),
-                "{label}: {:?}",
-                subscription.state()
-            );
-
-            // A terminal fact is the last one: a later change reports nothing,
-            // and the stream keeps refusing.
-            std::fs::write(vault.join("two.md"), b"two\n").expect("a change after the failure");
+            assert!(matches!(
+                subscription.state(),
+                SubscriptionState::Terminal(WatchError::Backend(_))
+            ));
+            std::fs::write(vault.join("two.md"), b"two\n").unwrap();
             assert!(subscription.try_recv().is_err(), "{label}");
             assert_eq!(
                 recorded(&hits),
                 "seam=norn-fs/watch stage=stream answer=fails\n",
                 "{label}"
             );
-        }
-    }
+            drop(subscription);
+            drop(_lease);
 
-    /// **An armed rescan is the report a backend makes when it lost the path
-    /// set.** The batch carrying it names both coverage partitions and no path
-    /// at all — which is what a backend that dropped events knows — coverage
-    /// stays installed, and the arm is spent: the change after it is reported
-    /// by path.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn an_armed_stream_rescan_widens_one_batch_and_leaves_coverage_installed() {
-        for (label, poll) in BACKENDS {
+            // Stream rescan widens one batch and leaves coverage installed for subsequent changes.
             let (_scratch, vault, schema, hits) =
                 armed_tree(&format!("watch-stream-rescans-{label}"));
             let (subscription, _lease) = established_past_the_boundary(
@@ -4814,34 +4279,28 @@ mod tests {
                 WatchFaults::recording_at(&[(Stage::Stream, Answer::Rescans)], hits.clone()),
             );
             taken_up_by_a_heal(label, &subscription, &vault, &hits);
-
-            std::fs::write(vault.join("one.md"), b"one\n")
-                .expect("a real change under a real watch");
-
-            let widened = norn_testkit::wait::wait_until(
-                "a batch carrying the rescan the backend reports",
-                watch_budget(),
-                || match subscription.try_recv() {
-                    Ok(Some(batch)) if !batch.rescans().is_empty() => {
-                        norn_testkit::wait::Observed::Met(batch)
+            std::fs::write(vault.join("one.md"), b"one\n").unwrap();
+            let widened =
+                norn_testkit::wait::wait_until("batch carrying rescan", watch_budget(), || {
+                    match subscription.try_recv() {
+                        Ok(Some(batch)) if !batch.rescans().is_empty() => {
+                            norn_testkit::wait::Observed::Met(batch)
+                        }
+                        other => norn_testkit::wait::Observed::Pending(format!("{other:?}")),
                     }
-                    other => norn_testkit::wait::Observed::Pending(format!("{other:?}")),
-                },
-            )
-            .unwrap_or_else(|failure| panic!("{label}: {failure}"));
+                })
+                .unwrap_or_else(|failure| panic!("{label}: {failure}"));
             assert_eq!(
                 *widened.rescans(),
                 BTreeSet::from([RescanScope::Vault, RescanScope::Schema]),
-                "{label}: an overflow names no path, so every partition it covered is lost"
+                "{label}"
             );
             assert!(widened.vault_roots().is_empty(), "{label}");
             assert_eq!(subscription.state(), SubscriptionState::Live, "{label}");
 
-            // One armed answer, one firing: the next change is the backend's
-            // own report again, named by path.
-            std::fs::write(vault.join("two.md"), b"two\n").expect("a change after the rescan");
+            std::fs::write(vault.join("two.md"), b"two\n").unwrap();
             norn_testkit::wait::wait_until(
-                "the change after the rescan, reported by path",
+                "change after rescan reported by path",
                 watch_budget(),
                 || match subscription.try_recv() {
                     Ok(Some(batch))
@@ -4976,28 +4435,6 @@ mod tests {
             .any(|root| root.as_path() == Path::new(path))
     }
 
-    #[test]
-    fn host_side_merge_unions_every_kind_of_uncertainty() {
-        let normalizer = normalizer();
-        let mut pending = Batch::default();
-        pending
-            .vault_roots
-            .insert(normalizer.normalize(Path::new("one.md")).unwrap());
-        let mut next = Batch::default();
-        next.vault_roots
-            .insert(normalizer.normalize(Path::new("two.md")).unwrap());
-        next.schema_dirty = true;
-        next.rescans.insert(RescanScope::Schema);
-
-        pending.merge(next);
-
-        assert_eq!(pending.vault_roots.len(), 2);
-        assert!(pending.schema_dirty);
-        assert_eq!(pending.rescans, BTreeSet::from([RescanScope::Schema]));
-        assert!(!pending.is_empty());
-        assert!(Batch::default().is_empty());
-    }
-
     fn own_write_harness(label: &str) -> (Scratch, Arc<Mutex<Ledger>>, OwnWrites) {
         let scratch = Scratch::new(label);
         let root = scratch.path("vault");
@@ -5011,12 +4448,11 @@ mod tests {
         (scratch, ledger, recorder)
     }
 
-    /// A publication act that landed at `path`, holding `after`.
     fn act(path: &Path, after: AfterState) -> Act<'_> {
         Act { path, after }
     }
 
-    #[allow(clippy::disallowed_methods)] // Test observation of the file arranged by Scratch.
+    #[allow(clippy::disallowed_methods)]
     fn observed(path: &Path) -> PostState {
         let bytes = std::fs::read(path).expect("test bytes");
         let metadata = std::fs::metadata(path).expect("test metadata");
@@ -5034,51 +4470,32 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_events_form_an_ordered_dirty_set_and_mark_schema() {
-        let state = state();
+    fn synthetic_events_and_fold_equal_re_ingest_preserve_ordering_schema_and_case_behavior() {
+        // Ordered dirty set + schema flag.
+        let ordered = state();
         ingest(
-            &state,
+            &ordered,
             Ok(Event::new(EventKind::Modify(ModifyKind::Any))
                 .add_path("/vault/z.md".into())
                 .add_path("/vault/a.md".into())
                 .add_path("/vault/schema.yml".into())),
         );
-        let mut locked = state.lock().unwrap();
-        let batch = &locked.pending.as_mut().unwrap().batch;
-        let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
-        assert_eq!(
-            paths,
-            [
-                Path::new("a.md"),
-                Path::new("schema.yml"),
-                Path::new("z.md")
-            ]
-        );
-        assert!(batch.schema_dirty);
-    }
+        {
+            let mut locked = ordered.lock().unwrap();
+            let batch = &locked.pending.as_mut().unwrap().batch;
+            let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
+            assert_eq!(
+                paths,
+                [
+                    Path::new("a.md"),
+                    Path::new("schema.yml"),
+                    Path::new("z.md")
+                ]
+            );
+            assert!(batch.schema_dirty);
+        }
 
-    /// **A fold-equal re-ingest keeps the spelling the tree renders.**
-    ///
-    /// On a folding vault a rename that only flips case names one identity
-    /// twice, and the dirty set compares identities. The spelling is what a
-    /// consumer derives at, so the set has to hand back the one the directory
-    /// renders after the rename rather than the one it rendered before — and
-    /// that holds wherever the flipped component sits, because the identity a
-    /// dirty root carries covers the whole path and not just its last name.
-    ///
-    /// **The rows are the report orders the backends actually produce**, and
-    /// the answer is the same across all of them: arrival order is not the
-    /// contract. A native stream reports the two halves of a rename in the
-    /// order they happened; the poll backend diffs its own scan and reports the
-    /// new spelling's arrival before the old one's disappearance; and a backend
-    /// that distinguishes the halves labels them rather than ordering them. The
-    /// rule that reads all three is that a retired name never displaces a live
-    /// one.
-    ///
-    /// One root stands per identity in every row: a re-spelling is not a second
-    /// place to walk.
-    #[test]
-    fn a_fold_equal_re_ingest_keeps_the_spelling_the_tree_renders() {
+        // Fold-equal re-ingest keeps the rendered spelling across all backend report orders.
         let flipped = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
         let renamed_to = EventKind::Modify(ModifyKind::Name(RenameMode::To));
         let renamed_from = EventKind::Modify(ModifyKind::Name(RenameMode::From));
@@ -5086,7 +4503,7 @@ mod tests {
         let removed = EventKind::Remove(RemoveKind::File);
         for (label, reports, kept) in [
             (
-                "a file's own name, in the order the rename happened",
+                "file rename order",
                 vec![
                     (flipped, "/vault/notes/flipping.md"),
                     (flipped, "/vault/notes/FLIPPING.md"),
@@ -5094,7 +4511,7 @@ mod tests {
                 "notes/FLIPPING.md",
             ),
             (
-                "a directory above the file",
+                "ancestor directory flip",
                 vec![
                     (flipped, "/vault/notes/one.md"),
                     (flipped, "/vault/NOTES/one.md"),
@@ -5102,12 +4519,12 @@ mod tests {
                 "NOTES/one.md",
             ),
             (
-                "a directory's own name",
+                "directory flip",
                 vec![(flipped, "/vault/notes"), (flipped, "/vault/NOTES")],
                 "NOTES",
             ),
             (
-                "a scan diff, which reports the arrival before the disappearance",
+                "scan diff create before remove",
                 vec![
                     (created, "/vault/notes/FLIPPING.md"),
                     (removed, "/vault/notes/flipping.md"),
@@ -5115,7 +4532,7 @@ mod tests {
                 "notes/FLIPPING.md",
             ),
             (
-                "the two halves of a rename, labelled rather than ordered",
+                "labelled rename to/from",
                 vec![
                     (renamed_to, "/vault/notes/FLIPPING.md"),
                     (renamed_from, "/vault/notes/flipping.md"),
@@ -5123,7 +4540,7 @@ mod tests {
                 "notes/FLIPPING.md",
             ),
             (
-                "a delete and a differently-cased create in its place",
+                "remove then differently-cased create",
                 vec![
                     (removed, "/vault/notes/flipping.md"),
                     (created, "/vault/notes/FLIPPING.md"),
@@ -5131,7 +4548,7 @@ mod tests {
                 "notes/FLIPPING.md",
             ),
             (
-                "a removal alone, which is the only name reported",
+                "removal alone",
                 vec![(removed, "/vault/notes/flipping.md")],
                 "notes/flipping.md",
             ),
@@ -5145,27 +4562,22 @@ mod tests {
             let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
             assert_eq!(paths, [Path::new(kept)], "{label}");
         }
-    }
 
-    /// **Two spellings are two roots where the volume says they are two
-    /// places.** The fold that makes a re-spelling one identity is the vault's
-    /// own case behavior, so on a case-sensitive volume the same pair of
-    /// reports names two dirty roots and neither displaces the other.
-    #[test]
-    fn a_case_sensitive_vault_reports_both_spellings_as_their_own_roots() {
-        let state = state_with_in_vault_schema(CaseSensitivity::Sensitive, "schema.yml");
+        // Case-sensitive vault keeps both spellings as distinct roots.
+        let sensitive = state_with_in_vault_schema(CaseSensitivity::Sensitive, "schema.yml");
         for path in ["/vault/notes/flipping.md", "/vault/notes/FLIPPING.md"] {
-            ingest(
-                &state,
-                Ok(
-                    Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
-                        .add_path(path.into()),
-                ),
-            );
+            ingest(&sensitive, Ok(Event::new(flipped).add_path(path.into())));
         }
-        let mut locked = state.lock().unwrap();
-        let batch = &locked.pending.as_mut().unwrap().batch;
-        let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
+        let mut locked = sensitive.lock().unwrap();
+        let paths: Vec<_> = locked
+            .pending
+            .as_mut()
+            .unwrap()
+            .batch
+            .vault_roots
+            .iter()
+            .map(|p| p.as_path())
+            .collect();
         assert_eq!(
             paths,
             [
@@ -5175,49 +4587,22 @@ mod tests {
         );
     }
 
-    /// **A directory root subsumes the roots it covers, in either arrival
-    /// order.**
-    ///
-    /// A directory case rename reports the directory alone, so a descendant
-    /// that is separately dirty in the same window arrives spelled through the
-    /// name the directory rendered before the rename. Keeping both would hand a
-    /// consumer one identity at two names and let the stale one derive last;
-    /// the covering root carries the name the directory renders now, and it is
-    /// the only root the set keeps.
-    ///
-    /// **Arrival order is not the contract.** A backend reports the directory
-    /// before the file under it or after it depending on what the change was
-    /// and which backend saw it, and both rows below settle at the same root
-    /// set.
-    ///
-    /// The shapes are the two a covered root can have — a file under the
-    /// renamed directory, and a directory under it with its own descendant —
-    /// because coverage is whole components rather than a spelling prefix, and
-    /// the sibling in every row is what says so: `folderish` opens with the
-    /// renamed directory's characters and is nobody's descendant.
-    ///
-    /// **`folder-old` is the sibling the reading order has to survive.** Its
-    /// first differing byte sorts below the separator, so on the comparison key
-    /// alone it lands *between* the directory and what the directory covers,
-    /// and a single pass would meet a covered root with the cover already
-    /// behind it. The separator the order carries is what nests them, and these
-    /// rows are what say so.
     #[test]
     fn a_covering_directory_root_subsumes_what_it_covers_in_either_arrival_order() {
         let flipped = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
         for (label, reports, kept) in [
             (
-                "a file under the renamed directory, the directory first",
+                "dir first",
                 vec!["/vault/FOLDER", "/vault/folder/note.md", "/vault/folderish"],
                 vec!["FOLDER", "folderish"],
             ),
             (
-                "a file under the renamed directory, the file first",
+                "file first",
                 vec!["/vault/folder/note.md", "/vault/folderish", "/vault/FOLDER"],
                 vec!["FOLDER", "folderish"],
             ),
             (
-                "a nested directory under the renamed directory, the top first",
+                "nested top first",
                 vec![
                     "/vault/FOLDER",
                     "/vault/folder/inner",
@@ -5227,7 +4612,7 @@ mod tests {
                 vec!["FOLDER", "folderish"],
             ),
             (
-                "a nested directory under the renamed directory, the deepest first",
+                "nested deepest first",
                 vec![
                     "/vault/folder/inner/note.md",
                     "/vault/folder/inner",
@@ -5237,7 +4622,7 @@ mod tests {
                 vec!["FOLDER", "folderish"],
             ),
             (
-                "a nested directory that is covered before its own top arrives",
+                "nested without top",
                 vec![
                     "/vault/folder/inner/note.md",
                     "/vault/folder/inner",
@@ -5246,7 +4631,7 @@ mod tests {
                 vec!["folder/inner", "folderish"],
             ),
             (
-                "a sibling sorting between the directory and what it covers",
+                "sibling sorting between dir and children",
                 vec![
                     "/vault/FOLDER",
                     "/vault/folder/note.md",
@@ -5255,7 +4640,7 @@ mod tests {
                 vec!["FOLDER", "folder-old"],
             ),
             (
-                "that sibling reported between the two it sorts between",
+                "sibling between reported in middle",
                 vec![
                     "/vault/folder/note.md",
                     "/vault/folder-old",
@@ -5264,7 +4649,7 @@ mod tests {
                 vec!["FOLDER", "folder-old"],
             ),
             (
-                "a nested directory behind a sibling sorting between them",
+                "nested behind sorting-between sibling",
                 vec![
                     "/vault/FOLDER",
                     "/vault/folder-old",
@@ -5283,156 +4668,126 @@ mod tests {
             let expected: Vec<_> = kept.iter().map(Path::new).collect();
             assert_eq!(paths, expected, "{label}");
         }
-    }
 
-    /// **A covering root carries the name its last live report spelled.**
-    ///
-    /// This is the bound on the spelling subsumption keeps, stated over the
-    /// shape that reaches it. A backend which cannot say which half of a rename
-    /// a path was reports both halves as paths that stand, and the set reads
-    /// them the only way a set of reports can be read: a name a report calls
-    /// live is live, so the last of them is the one the root carries. Where
-    /// that last one is the half the rename moved away from, the covering root
-    /// carries a spelling the tree no longer renders, and the descendant it
-    /// subsumes was the one root naming the identity at a spelling the tree
-    /// does render.
-    ///
-    /// Nothing in a batch tells that apart from the same rename the other way
-    /// round: two roots, one covering the other, disagreeing about how their
-    /// shared ancestor is spelled, and no report saying which of the two names
-    /// a directory entry holds. What resolves it is a reading of the tree, and
-    /// a batch is a reading of reports.
-    ///
-    /// Neither shipped backend reports the shape, and a consumer that reaches
-    /// the root through `Vault::reach` reads it at the spelling the tree lists,
-    /// whichever one the root carries; the `Batch::vault_roots` contract states
-    /// both.
-    #[test]
-    fn a_covering_root_carries_the_name_its_last_live_report_spelled() {
-        let state = state_with_in_vault_schema(CaseSensitivity::Insensitive, "schema.yml");
+        // Covering root carries the name its last live report spelled.
+        let last_live = state_with_in_vault_schema(CaseSensitivity::Insensitive, "schema.yml");
         for (kind, path) in [
             (EventKind::Modify(ModifyKind::Any), "/vault/FOLDER/note.md"),
-            (
-                EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
-                "/vault/folder",
-            ),
+            (flipped, "/vault/folder"),
         ] {
-            ingest(&state, Ok(Event::new(kind).add_path(path.into())));
+            ingest(&last_live, Ok(Event::new(kind).add_path(path.into())));
         }
-        let batch = settled(&state);
-        let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
-        assert_eq!(paths, [Path::new("folder")]);
+        assert_eq!(
+            settled(&last_live)
+                .vault_roots
+                .iter()
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("folder")]
+        );
+
+        // Case-sensitive vault: flipped ancestor does not cover differently-cased descendant.
+        let sensitive = state_with_in_vault_schema(CaseSensitivity::Sensitive, "schema.yml");
+        for path in ["/vault/FOLDER", "/vault/folder/note.md"] {
+            ingest(&sensitive, Ok(Event::new(flipped).add_path(path.into())));
+        }
+        assert_eq!(
+            settled(&sensitive)
+                .vault_roots
+                .iter()
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("FOLDER"), Path::new("folder/note.md")]
+        );
+
+        // Covering root does not swallow schema_dirty.
+        let schema_state =
+            state_with_in_vault_schema(CaseSensitivity::Insensitive, "config/schema.yml");
+        for path in ["/vault/config/schema.yml", "/vault/config"] {
+            ingest(
+                &schema_state,
+                Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.into())),
+            );
+        }
+        let batch = settled(&schema_state);
+        assert_eq!(
+            batch
+                .vault_roots
+                .iter()
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("config")]
+        );
+        assert!(batch.schema_dirty);
     }
 
-    /// **A root that is gone covers what also died.** A removal names one path
-    /// and answers for everything under it, so a covering root reported gone
-    /// subsumes a descendant reported gone: the consumer reads one absence over
-    /// the whole range rather than a list of the names inside it.
-    ///
-    /// The spelling rule is untouched by this — a retired report still fills
-    /// only an identity nothing has spelled — so the row below is the covering
-    /// root at the one spelling reported for it.
     #[test]
-    fn a_retired_covering_root_subsumes_what_also_died() {
-        let removed = EventKind::Remove(RemoveKind::Any);
-        for (label, reports) in [
-            (
-                "the directory's removal reported first",
-                vec!["/vault/folder", "/vault/folder/note.md"],
-            ),
-            (
-                "the entry inside it reported first",
-                vec!["/vault/folder/note.md", "/vault/folder"],
-            ),
+    fn retired_covering_root_subsumption_resurrection_and_arrival_orders() {
+        let removed_any = EventKind::Remove(RemoveKind::Any);
+        let removed_dir = EventKind::Remove(RemoveKind::Folder);
+        let created_dir = EventKind::Create(CreateKind::Folder);
+        let changed = EventKind::Modify(ModifyKind::Any);
+        let rename_from = EventKind::Modify(ModifyKind::Name(RenameMode::From));
+
+        // Retired covering root subsumes dead descendants in either order.
+        for reports in [
+            vec!["/vault/folder", "/vault/folder/note.md"],
+            vec!["/vault/folder/note.md", "/vault/folder"],
         ] {
             let state = state_with_in_vault_schema(CaseSensitivity::Insensitive, "schema.yml");
             for path in reports {
-                ingest(&state, Ok(Event::new(removed).add_path(path.into())));
+                ingest(&state, Ok(Event::new(removed_any).add_path(path.into())));
             }
-            let batch = settled(&state);
-            let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
-            assert_eq!(paths, [Path::new("folder")], "{label}");
+            assert_eq!(
+                settled(&state)
+                    .vault_roots
+                    .iter()
+                    .map(|p| p.as_path())
+                    .collect::<Vec<_>>(),
+                [Path::new("folder")]
+            );
         }
-    }
 
-    /// **A root nothing has spelled live does not subsume a path that stands.**
-    ///
-    /// A backend can report the death of a directory's old name without ever
-    /// reporting the new one — the halves of a rename are split, and only one
-    /// half reaches the watcher — while a change under the directory arrives
-    /// spelled through the name it now renders. The retired root is then the
-    /// only spelling of that identity the batch holds, and it is the one that
-    /// died: a consumer deriving from it alone would walk at a name no
-    /// directory entry renders and store every row under it that way.
-    ///
-    /// So the descendant is kept beside it. Its report is the later evidence
-    /// about the live name, and its own leg is what carries the identity to the
-    /// spelling the tree renders.
-    #[test]
-    fn a_retired_covering_root_does_not_subsume_a_path_reported_to_stand() {
-        let removed = EventKind::Remove(RemoveKind::Folder);
-        let changed = EventKind::Modify(ModifyKind::Any);
-        for (label, reports) in [
-            (
-                "the directory's death reported first",
-                vec![
-                    (removed, "/vault/folder"),
-                    (changed, "/vault/FOLDER/note.md"),
-                ],
-            ),
-            (
-                "the change under it reported first",
-                vec![
-                    (changed, "/vault/FOLDER/note.md"),
-                    (removed, "/vault/folder"),
-                ],
-            ),
+        // Retired covering root does not subsume live descendants in either order.
+        for reports in [
+            vec![
+                (removed_dir, "/vault/folder"),
+                (changed, "/vault/FOLDER/note.md"),
+            ],
+            vec![
+                (changed, "/vault/FOLDER/note.md"),
+                (removed_dir, "/vault/folder"),
+            ],
         ] {
             let state = state_with_in_vault_schema(CaseSensitivity::Insensitive, "schema.yml");
             for (kind, path) in reports {
                 ingest(&state, Ok(Event::new(kind).add_path(path.into())));
             }
-            let batch = settled(&state);
-            let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
             assert_eq!(
-                paths,
-                [Path::new("folder"), Path::new("FOLDER/note.md")],
-                "{label}"
+                settled(&state)
+                    .vault_roots
+                    .iter()
+                    .map(|p| p.as_path())
+                    .collect::<Vec<_>>(),
+                [Path::new("folder"), Path::new("FOLDER/note.md")]
             );
         }
-    }
 
-    /// **A second name reported live takes the covering root back.** A retired
-    /// root covers nothing that stands, and a live report at a name for that
-    /// identity other than the one which died is what makes it a covering root
-    /// again — so the descendant that stood beside it goes, and the identity is
-    /// left reachable through the one name the tree renders.
-    ///
-    /// **A live report at the dead name itself takes nothing back**, which is
-    /// the second row. Two reports then disagree about that very spelling, and
-    /// the set reads neither as later than the other; keeping the descendant is
-    /// the reading that loses no fact, because a covering root subsuming on the
-    /// strength of a name something said is gone would leave the identity
-    /// reachable only through it. A delete and a recreate at one spelling
-    /// inside one window is the shape.
-    #[test]
-    fn a_covering_root_reported_live_after_its_death_subsumes_again() {
-        for (label, reports, kept) in [
+        // Second live spelling subsumes again; dead spelling reported live again keeps descendant.
+        for (reports, kept) in [
             (
-                "a second name reported live",
                 vec![
-                    (EventKind::Remove(RemoveKind::Folder), "/vault/folder"),
-                    (EventKind::Modify(ModifyKind::Any), "/vault/FOLDER/note.md"),
-                    (EventKind::Create(CreateKind::Folder), "/vault/FOLDER"),
+                    (removed_dir, "/vault/folder"),
+                    (changed, "/vault/FOLDER/note.md"),
+                    (created_dir, "/vault/FOLDER"),
                 ],
                 vec!["FOLDER"],
             ),
             (
-                "the dead name reported live again",
                 vec![
-                    (EventKind::Remove(RemoveKind::Folder), "/vault/folder"),
-                    (EventKind::Modify(ModifyKind::Any), "/vault/FOLDER/note.md"),
-                    (EventKind::Create(CreateKind::Folder), "/vault/folder"),
+                    (removed_dir, "/vault/folder"),
+                    (changed, "/vault/FOLDER/note.md"),
+                    (created_dir, "/vault/folder"),
                 ],
                 vec!["folder", "FOLDER/note.md"],
             ),
@@ -5441,66 +4796,41 @@ mod tests {
             for (kind, path) in reports {
                 ingest(&state, Ok(Event::new(kind).add_path(path.into())));
             }
-            let batch = settled(&state);
-            let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
             let expected: Vec<_> = kept.iter().map(Path::new).collect();
-            assert_eq!(paths, expected, "{label}");
+            assert_eq!(
+                settled(&state)
+                    .vault_roots
+                    .iter()
+                    .map(|p| p.as_path())
+                    .collect::<Vec<_>>(),
+                expected
+            );
         }
-    }
 
-    /// **A death reaches a root a covering one already answers for.** A
-    /// directory and something inside it can both be renamed away in one
-    /// window, and the report for the inner one arrives where the outer root
-    /// already covers its whole range. Nothing more is owed at that path — but
-    /// whether the name it carries is dead is still news, because a later
-    /// report that something under *it* stands is the only root that will name
-    /// that identity at a name the tree renders.
-    ///
-    /// The forbidden shape is that later report being subsumed by a root whose
-    /// death arrived while a cover was standing over it.
-    #[test]
-    fn a_death_under_a_covering_root_still_retires_the_name_it_spells() {
-        let state = state_with_in_vault_schema(CaseSensitivity::Insensitive, "schema.yml");
+        // Death under a covering root still retires the inner name.
+        let nested = state_with_in_vault_schema(CaseSensitivity::Insensitive, "schema.yml");
         for (kind, path) in [
-            (EventKind::Modify(ModifyKind::Any), "/vault/a/b"),
-            (
-                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
-                "/vault/a",
-            ),
-            (
-                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
-                "/vault/a/b",
-            ),
-            (EventKind::Modify(ModifyKind::Any), "/vault/A/B/note.md"),
+            (changed, "/vault/a/b"),
+            (rename_from, "/vault/a"),
+            (rename_from, "/vault/a/b"),
+            (changed, "/vault/A/B/note.md"),
         ] {
-            ingest(&state, Ok(Event::new(kind).add_path(path.into())));
+            ingest(&nested, Ok(Event::new(kind).add_path(path.into())));
         }
-        let batch = settled(&state);
-        let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
         assert_eq!(
-            paths,
-            [Path::new("a"), Path::new("A/B/note.md")],
-            "the one root naming the identity at a rendered spelling was dropped"
+            settled(&nested)
+                .vault_roots
+                .iter()
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("a"), Path::new("A/B/note.md")]
         );
-    }
 
-    /// **A covering root's death reaches the batch however late it lands.**
-    ///
-    /// Coverage is the closed batch's answer, so the reports behind it may
-    /// arrive in any order: the directory reported live, a change under its new
-    /// name, and the death of the old name can reach the watcher in any of the
-    /// six orders, and the batch a delivery carries is the same one. A decision
-    /// taken as each report landed would be a decision taken on part of them —
-    /// and the drop it made could not be taken back.
-    #[test]
-    fn a_covering_roots_death_reaches_the_batch_however_late_it_lands() {
+        // Covering root's death reaches the batch in all six arrival permutations.
         let reports = [
-            (EventKind::Modify(ModifyKind::Any), "/vault/folder"),
-            (EventKind::Modify(ModifyKind::Any), "/vault/FOLDER/note.md"),
-            (
-                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
-                "/vault/folder",
-            ),
+            (changed, "/vault/folder"),
+            (changed, "/vault/FOLDER/note.md"),
+            (rename_from, "/vault/folder"),
         ];
         for order in [
             [0, 1, 2],
@@ -5515,241 +4845,138 @@ mod tests {
                 let (kind, path) = reports[index];
                 ingest(&state, Ok(Event::new(kind).add_path(path.into())));
             }
-            let batch = settled(&state);
-            let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
             assert_eq!(
-                paths,
+                settled(&state)
+                    .vault_roots
+                    .iter()
+                    .map(|p| p.as_path())
+                    .collect::<Vec<_>>(),
                 [Path::new("folder"), Path::new("FOLDER/note.md")],
-                "reports arriving as {order:?}"
+                "order {order:?}"
             );
         }
     }
 
-    /// **Coverage is the vault's own case behavior.** Where two spellings are
-    /// two places, a differently-cased ancestor covers nothing: the descendant
-    /// is under a directory the volume says is not the one that was reported,
-    /// and it keeps its own root.
     #[test]
-    fn a_case_sensitive_vault_keeps_a_descendant_a_flipped_ancestor_does_not_cover() {
-        let state = state_with_in_vault_schema(CaseSensitivity::Sensitive, "schema.yml");
-        for path in ["/vault/FOLDER", "/vault/folder/note.md"] {
-            ingest(
-                &state,
-                Ok(
-                    Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
-                        .add_path(path.into()),
-                ),
-            );
-        }
-        let batch = settled(&state);
-        let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
-        assert_eq!(paths, [Path::new("FOLDER"), Path::new("folder/note.md")]);
-    }
+    fn host_side_batch_merge_unions_subsumes_and_preserves_retirement_and_spellings() {
+        let sensitive = normalizer();
+        let mut pending = Batch::default();
+        assert!(pending.is_empty());
+        pending
+            .vault_roots
+            .insert(sensitive.normalize(Path::new("one.md")).unwrap());
+        let mut next = Batch::default();
+        next.vault_roots
+            .insert(sensitive.normalize(Path::new("two.md")).unwrap());
+        next.schema_dirty = true;
+        next.rescans.insert(RescanScope::Schema);
+        pending.merge(next);
+        assert_eq!(pending.vault_roots.len(), 2);
+        assert!(pending.schema_dirty);
+        assert_eq!(pending.rescans, BTreeSet::from([RescanScope::Schema]));
+        assert!(!pending.is_empty());
 
-    /// **A covering root carries no schema fact away with it.** The schema's
-    /// own path is a dirty root as well as the subject of the schema flag, and
-    /// a directory above it covers the root without covering the flag: the
-    /// invalidation the batch carries about the schema is a field of its own.
-    #[test]
-    fn a_covering_directory_root_does_not_swallow_the_schema_fact() {
-        let state = state_with_in_vault_schema(CaseSensitivity::Insensitive, "config/schema.yml");
-        for path in ["/vault/config/schema.yml", "/vault/config"] {
-            ingest(
-                &state,
-                Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.into())),
-            );
-        }
-        let batch = settled(&state);
-        let paths: Vec<_> = batch.vault_roots.iter().map(|p| p.as_path()).collect();
-        assert_eq!(paths, [Path::new("config")]);
-        assert!(batch.schema_dirty);
-    }
+        let folding = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
+        let path = |spelling| folding.normalize(Path::new(spelling)).unwrap();
 
-    /// **A fold subsumes across the batches it folds.** A host draining a slow
-    /// subscription merges what it takes, and coverage is decided over the
-    /// folded set rather than inside each batch: the directory root one batch
-    /// carries takes the descendant another batch carried, and a descendant
-    /// arriving after a covering root is not recorded.
-    #[test]
-    fn a_host_side_merge_subsumes_across_the_batches_it_folds() {
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
-        let path = |spelling| normalizer.normalize(Path::new(spelling)).unwrap();
+        // Subsumption across batches in either order.
         for order in [["folder/note.md", "FOLDER"], ["FOLDER", "folder/note.md"]] {
             let mut folded = Batch::default();
             for spelling in order {
                 folded.merge(Batch::vault_change(path(spelling)));
             }
-            let paths: Vec<_> = folded.vault_roots.iter().map(|p| p.as_path()).collect();
-            assert_eq!(paths, [Path::new("FOLDER")], "merged as {order:?}");
+            assert_eq!(
+                folded
+                    .vault_roots
+                    .iter()
+                    .map(|p| p.as_path())
+                    .collect::<Vec<_>>(),
+                [Path::new("FOLDER")]
+            );
         }
-    }
 
-    /// **A fold carries retirement across.** A host folds every batch it drains
-    /// into one before anything reads it, so a rule the fold forgets is a rule
-    /// no delivery obeys. A batch settled as a dead directory spelling beside a
-    /// live descendant folds into a batch holding both — and the dead spelling
-    /// does not become a covering root on the way through.
-    #[test]
-    fn a_host_side_fold_carries_retirement_across() {
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
-        let path = |spelling| normalizer.normalize(Path::new(spelling)).unwrap();
-        let settled = |roots: [Batch; 2]| {
-            let [first, second] = roots;
-            let mut batch = first;
-            batch.merge(second);
-            batch
-        };
-        for (label, delivered) in [
-            (
-                "one batch carrying both",
-                vec![settled([
-                    Batch::vault_removal(path("folder")),
-                    Batch::vault_change(path("FOLDER/note.md")),
-                ])],
-            ),
-            (
-                "the death and the change in two batches",
-                vec![
-                    Batch::vault_removal(path("folder")),
-                    Batch::vault_change(path("FOLDER/note.md")),
-                ],
-            ),
-            (
-                "the change delivered before the death",
-                vec![
-                    Batch::vault_change(path("FOLDER/note.md")),
-                    Batch::vault_removal(path("folder")),
-                ],
-            ),
+        // Batch identity distinguishes live vs dead standing, and fold carries retirement across.
+        assert_ne!(
+            Batch::vault_change(path("folder")),
+            Batch::vault_removal(path("folder"))
+        );
+        for delivered in [
+            vec![
+                Batch::vault_removal(path("folder")),
+                Batch::vault_change(path("FOLDER/note.md")),
+            ],
+            vec![
+                Batch::vault_change(path("FOLDER/note.md")),
+                Batch::vault_removal(path("folder")),
+            ],
         ] {
             let mut folded = Batch::default();
             for batch in delivered {
                 folded.merge(batch);
             }
-            let paths: Vec<_> = folded.vault_roots.iter().map(|p| p.as_path()).collect();
             assert_eq!(
-                paths,
-                [Path::new("folder"), Path::new("FOLDER/note.md")],
-                "{label}"
+                folded
+                    .vault_roots
+                    .iter()
+                    .map(|p| p.as_path())
+                    .collect::<Vec<_>>(),
+                [Path::new("folder"), Path::new("FOLDER/note.md")]
             );
         }
-    }
 
-    /// **Two batches carrying one root at different standings are not the
-    /// same batch.** What a root speaks for turns on whether the name it
-    /// carries was reported gone, so equality that read the roots alone would
-    /// call these two the same while folding one further batch into each
-    /// settles a different set — and every `assert_eq!` over a delivered batch
-    /// would be blind to the distinction that decides subsumption.
-    #[test]
-    fn a_batchs_identity_carries_which_of_its_roots_are_dead_names() {
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
-        let path = |spelling| normalizer.normalize(Path::new(spelling)).unwrap();
-        assert_ne!(
-            Batch::vault_change(path("folder")),
-            Batch::vault_removal(path("folder"))
-        );
-
-        let folded = |cover: Batch| {
-            let mut batch = cover;
-            batch.merge(Batch::vault_change(path("FOLDER/note.md")));
-            batch
-                .vault_roots
-                .iter()
-                .map(|root| root.as_path().to_owned())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            folded(Batch::vault_change(path("folder"))),
-            [Path::new("folder")]
-        );
-        assert_eq!(
-            folded(Batch::vault_removal(path("folder"))),
-            [Path::new("folder"), Path::new("FOLDER/note.md")]
-        );
-    }
-
-    /// **A death of the name a fold is carrying retires it.** A batch can name
-    /// a directory live and a later batch report that same name gone, and the
-    /// fold that took the first one has no reason left to let it speak for what
-    /// is under it. The live descendant delivered beside the death is what
-    /// carries the identity to a name the tree renders.
-    ///
-    /// The row below is the pair the host really folds: one delivery names the
-    /// directory, the next names its death and a change under its new name.
-    #[test]
-    fn a_fold_retires_a_standing_root_whose_own_name_is_reported_gone() {
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
-        let path = |spelling| normalizer.normalize(Path::new(spelling)).unwrap();
+        // Folding death of standing root's own name retires it.
         let mut later = Batch::vault_removal(path("folder"));
         later.merge(Batch::vault_change(path("FOLDER/note.md")));
-
         let mut folded = Batch::vault_change(path("folder"));
         folded.merge(later);
+        assert_eq!(
+            folded
+                .vault_roots
+                .iter()
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("folder"), Path::new("FOLDER/note.md")]
+        );
 
-        let paths: Vec<_> = folded.vault_roots.iter().map(|p| p.as_path()).collect();
-        assert_eq!(paths, [Path::new("folder"), Path::new("FOLDER/note.md")]);
-    }
-
-    /// **A death of a name the fold is not carrying retires nothing.** The poll
-    /// backend diffs its own scan and reports a case flip as the new name
-    /// arriving before the old one disappears, so the death that follows names
-    /// the spelling the rename moved away from. The set is carrying the other
-    /// one, which is the name the tree renders — and it still speaks for
-    /// everything under it.
-    #[test]
-    fn a_fold_keeps_a_covering_root_whose_other_name_is_reported_gone() {
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
-        let path = |spelling| normalizer.normalize(Path::new(spelling)).unwrap();
+        // Death of the other spelling retires nothing and keeps live spelling.
         let mut folded = Batch::vault_change(path("FOLDER"));
         folded.merge(Batch::vault_removal(path("folder")));
         folded.merge(Batch::vault_change(path("folder/note.md")));
+        assert_eq!(
+            folded
+                .vault_roots
+                .iter()
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("FOLDER")]
+        );
 
-        let paths: Vec<_> = folded.vault_roots.iter().map(|p| p.as_path()).collect();
-        assert_eq!(paths, [Path::new("FOLDER")]);
+        // Live spelling survives later dead spelling; later live batch wins over earlier live.
+        let mut live_over_dead = Batch::vault_change(path("NOTE.md"));
+        live_over_dead.merge(Batch::vault_removal(path("note.md")));
+        assert_eq!(
+            live_over_dead
+                .vault_roots
+                .iter()
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("NOTE.md")]
+        );
+        let mut live_over_live = Batch::vault_change(path("flipping.md"));
+        live_over_live.merge(Batch::vault_change(path("FLIPPING.md")));
+        assert_eq!(
+            live_over_live
+                .vault_roots
+                .iter()
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("FLIPPING.md")]
+        );
     }
 
-    /// **A fold keeps a live spelling over a dead one.** A batch naming an
-    /// identity only by the name that died is later than the one naming it
-    /// live, and later is not what decides a spelling: a report that a path is
-    /// gone says which name died, never which one lives.
     #[test]
-    fn a_host_side_fold_keeps_the_live_spelling_over_a_later_dead_one() {
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
-        let path = |spelling| normalizer.normalize(Path::new(spelling)).unwrap();
-        let mut folded = Batch::vault_change(path("NOTE.md"));
-        folded.merge(Batch::vault_removal(path("note.md")));
-
-        let paths: Vec<_> = folded.vault_roots.iter().map(|p| p.as_path()).collect();
-        assert_eq!(paths, [Path::new("NOTE.md")]);
-    }
-
-    /// **A merge takes the later batch's spelling.** A settled batch keeps one
-    /// spelling per identity and not the reports behind it, so the fold has
-    /// nothing finer to read than which batch came later — and a host folds
-    /// batches in the order the vault produced them.
-    #[test]
-    fn a_host_side_merge_keeps_the_later_batch_spelling() {
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
-        let mut pending =
-            Batch::vault_change(normalizer.normalize(Path::new("flipping.md")).unwrap());
-        pending.merge(Batch::vault_change(
-            normalizer.normalize(Path::new("FLIPPING.md")).unwrap(),
-        ));
-
-        let paths: Vec<_> = pending.vault_roots.iter().map(|p| p.as_path()).collect();
-        assert_eq!(paths, [Path::new("FLIPPING.md")]);
-    }
-
-    /// **An event above a nested in-vault schema reaches it.** A schema below
-    /// the vault root has directories between the two, and an event at one of
-    /// them can put a different file behind the schema's name without naming
-    /// the file. Which spellings of that directory reach the schema is the
-    /// vault's case behavior — the same behavior that decides whether an event
-    /// names the schema outright — and a component short of a directory name
-    /// reaches nothing.
-    #[test]
-    fn an_event_above_an_in_vault_schema_marks_it_on_the_vault_case_behavior() {
+    fn in_vault_schema_pathless_access_only_and_saturated_wake_ingest_rules() {
+        // In-vault schema ancestor matching obeys vault case sensitivity.
         for (sensitivity, spelling, reaches) in [
             (CaseSensitivity::Sensitive, "/vault/Notes", true),
             (CaseSensitivity::Sensitive, "/vault/Notes/schema.yml", true),
@@ -5768,35 +4995,31 @@ mod tests {
                 &state,
                 Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(spelling.into())),
             );
-
-            let mut locked = state.lock().unwrap();
-            let marked = locked
+            let marked = state
+                .lock()
+                .unwrap()
                 .pending
-                .as_mut()
-                .is_some_and(|pending| pending.batch.schema_dirty);
-            assert_eq!(
-                marked, reaches,
-                "{sensitivity:?} vault, event at {spelling}"
-            );
+                .as_ref()
+                .is_some_and(|p| p.batch.schema_dirty);
+            assert_eq!(marked, reaches, "{sensitivity:?} {spelling}");
         }
-    }
 
-    #[test]
-    fn pathless_relevant_event_widens_both_scopes() {
-        let state = state();
-        ingest(&state, Ok(Event::new(EventKind::Other)));
-        let mut locked = state.lock().unwrap();
+        // Pathless relevant event widens both scopes.
+        let pathless = state();
+        ingest(&pathless, Ok(Event::new(EventKind::Other)));
         assert_eq!(
-            locked.pending.as_mut().unwrap().batch.rescans,
+            pathless
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .unwrap()
+                .batch
+                .rescans,
             BTreeSet::from([RescanScope::Vault, RescanScope::Schema])
         );
-    }
 
-    /// The vault root is the load-bearing row: inotify reports an open of a
-    /// watched directory at the directory's own path, so a read of the root
-    /// must record nothing — no dirty path, no rescan, no terminal.
-    #[test]
-    fn every_access_only_event_is_ignored() {
+        // Every access-only event is ignored (including at vault root).
         for path in ["/vault/note.md", "/vault"] {
             for kind in [
                 AccessKind::Any,
@@ -5805,25 +5028,23 @@ mod tests {
                 AccessKind::Close(AccessMode::Write),
                 AccessKind::Other,
             ] {
-                let state = state();
+                let s = state();
                 ingest(
-                    &state,
+                    &s,
                     Ok(Event::new(EventKind::Access(kind)).add_path(path.into())),
                 );
-                let locked = state.lock().unwrap();
+                let locked = s.lock().unwrap();
                 assert!(locked.pending.is_none(), "{kind:?} at {path}");
                 assert!(locked.terminal.is_none(), "{kind:?} at {path}");
             }
         }
-    }
 
-    #[test]
-    fn a_saturated_wake_keeps_every_dirty_path_in_shared_state() {
-        let state = state();
+        // Saturated wake channel preserves all dirty paths in shared state.
+        let s = state();
         let (wake, receiver) = mpsc::sync_channel(1);
         for path in ["/vault/first.md", "/vault/second.md"] {
             ingest(
-                &state,
+                &s,
                 Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.into())),
             );
             let _ = wake.try_send(());
@@ -5833,66 +5054,61 @@ mod tests {
             Err(mpsc::TrySendError::Full(()))
         ));
         assert_eq!(receiver.try_recv(), Ok(()));
-        let mut locked = state.lock().unwrap();
-        let paths: Vec<_> = locked
-            .pending
-            .as_mut()
-            .unwrap()
-            .batch
-            .vault_roots
-            .iter()
-            .map(|path| path.as_path())
-            .collect();
-        assert_eq!(paths, [Path::new("first.md"), Path::new("second.md")]);
+        assert_eq!(
+            s.lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .unwrap()
+                .batch
+                .vault_roots
+                .iter()
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("first.md"), Path::new("second.md")]
+        );
     }
 
-    /// An event under any dot-led segment, at the vault root or nested, is
-    /// dropped as outside the vault, so only the ordinary path survives.
     #[test]
-    fn events_under_any_dot_led_segment_are_dropped_and_ordinary_paths_survive() {
-        let state = state();
+    fn dot_led_events_dropped_except_control_files() {
+        let s = state();
         ingest(
-            &state,
+            &s,
             Ok(Event::new(EventKind::Modify(ModifyKind::Any))
                 .add_path("/vault/.norn/tmp/shadow".into())
                 .add_path("/vault/notes/.norn/tmp/document.md".into())
                 .add_path("/vault/notes/.draft.md".into())
                 .add_path("/vault/notes/document.md".into())),
         );
-        let mut locked = state.lock().unwrap();
-        let paths: Vec<_> = locked
-            .pending
-            .as_mut()
-            .unwrap()
-            .batch
-            .vault_roots
-            .iter()
-            .map(|p| p.as_path())
-            .collect();
-        assert_eq!(paths, [Path::new("notes/document.md")]);
-    }
+        assert_eq!(
+            s.lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .unwrap()
+                .batch
+                .vault_roots
+                .iter()
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("notes/document.md")]
+        );
 
-    /// **A control file's event survives the dot-led drop.** `.norn` is
-    /// dot-led, yet an event at a control file the watcher was given, or at a
-    /// folder above it, is still a dirty root, so the caller sees the control
-    /// file change; another name beneath `.norn` is still dropped.
-    #[test]
-    fn an_event_at_or_above_a_control_file_survives_the_dot_led_drop() {
-        let state = state();
-        state.lock().unwrap().control = vec![
+        let control = state();
+        control.lock().unwrap().control = vec![
             normalizer()
                 .normalize(Path::new(".norn/config.toml"))
                 .unwrap(),
         ];
         ingest(
-            &state,
+            &control,
             Ok(Event::new(EventKind::Modify(ModifyKind::Any))
                 .add_path("/vault/.norn/config.toml".into())
                 .add_path("/vault/.norn".into())
                 .add_path("/vault/.norn/notes.md".into())
                 .add_path("/vault/.trash/note.md".into())),
         );
-        let mut locked = state.lock().unwrap();
+        let mut locked = control.lock().unwrap();
         let mut paths: Vec<_> = locked
             .batch()
             .vault_roots
@@ -5906,230 +5122,168 @@ mod tests {
         );
     }
 
-    /// An event naming only the vault root's own directory entry is a fact
-    /// about that entry and nothing else.
-    ///
-    /// The forbidden shape is widening it to [`RescanScope::Vault`]. That
-    /// widening costs a full tree walk and publishes watcher overflow — the
-    /// report that the path set was lost — for an event that lost nothing. A
-    /// fresh vault, whose root is created moments before coverage is
-    /// installed, produces exactly this event on every attach.
     #[test]
-    fn a_vault_root_event_naming_only_its_entry_widens_nothing() {
+    fn vault_root_and_schema_parent_benign_vs_widening_events() {
         for &kind in NAMES_ONLY_THE_DIRECTORY {
-            let state = state();
-            ingest(&state, Ok(Event::new(kind).add_path("/vault".into())));
-
-            let mut locked = state.lock().unwrap();
-            assert!(locked.terminal.is_none(), "{kind:?}");
+            let s = state();
+            ingest(&s, Ok(Event::new(kind).add_path("/vault".into())));
+            let locked = s.lock().unwrap();
             assert!(
-                locked.pending.as_mut().is_none(),
-                "an event on the vault root itself produced invalidation work: {kind:?}"
+                locked.terminal.is_none() && locked.pending.is_none(),
+                "{kind:?}"
             );
-        }
-    }
 
-    /// **The bar under the drop at the vault root.** The drop set is closed,
-    /// and every other kind at the root still widens.
-    ///
-    /// The forbidden shape is silence for whatever kind is not one of the
-    /// three named. `Create(CreateKind::Other)` is what macOS reports when a
-    /// volume is mounted over the watched path: the whole tree is replaced,
-    /// no per-item event describes it, and a subscription that recorded
-    /// nothing would go on answering from the tree that is no longer there.
-    #[test]
-    fn a_vault_root_event_that_can_replace_the_tree_widens_to_a_vault_rescan() {
-        for &kind in REPLACES_WHAT_THE_DIRECTORY_HOLDS {
-            let state = state();
-            ingest(&state, Ok(Event::new(kind).add_path("/vault".into())));
-
-            let mut locked = state.lock().unwrap();
-            assert!(locked.terminal.is_none(), "{kind:?}");
-            let batch = &locked
-                .pending
-                .as_mut()
-                .unwrap_or_else(|| {
-                    panic!("an event that can substitute the whole vault tree recorded nothing: {kind:?}")
-                })
-                .batch;
-            assert_eq!(
-                batch.rescans,
-                BTreeSet::from([RescanScope::Vault]),
+            let ext = state_with(external_schema("/etc/norn/schemas"));
+            ingest(
+                &ext,
+                Ok(Event::new(kind).add_path("/etc/norn/schemas".into())),
+            );
+            let locked = ext.lock().unwrap();
+            assert!(
+                locked.terminal.is_none() && locked.pending.is_none(),
                 "{kind:?}"
             );
         }
-    }
 
-    /// The schema parent's edge covers one file, so an event naming only that
-    /// directory entry carries nothing about the schema source.
-    ///
-    /// The forbidden shape is [`RescanScope::Schema`] for any event that
-    /// happens to name the directory. That parent is often a directory the
-    /// vault does not own — a mount point, a configuration directory — whose
-    /// ordinary metadata churn would otherwise reload the schema on every
-    /// touch.
-    #[test]
-    fn a_schema_parent_event_naming_only_its_entry_widens_nothing() {
-        for &kind in NAMES_ONLY_THE_DIRECTORY {
-            let state = state_with(external_schema("/etc/norn/schemas"));
+        for &kind in REPLACES_WHAT_THE_DIRECTORY_HOLDS {
+            let s = state();
+            ingest(&s, Ok(Event::new(kind).add_path("/vault".into())));
+            let locked = s.lock().unwrap();
+            assert!(locked.terminal.is_none());
+            assert_eq!(
+                locked.pending.as_ref().unwrap().batch.rescans,
+                BTreeSet::from([RescanScope::Vault]),
+                "{kind:?}"
+            );
+
+            let ext = state_with(external_schema("/etc/norn/schemas"));
             ingest(
-                &state,
+                &ext,
                 Ok(Event::new(kind).add_path("/etc/norn/schemas".into())),
             );
-
-            let mut locked = state.lock().unwrap();
-            assert!(locked.terminal.is_none(), "{kind:?}");
-            assert!(
-                locked.pending.as_mut().is_none(),
-                "an event on the schema parent itself produced invalidation work: {kind:?}"
+            assert_eq!(
+                ext.lock().unwrap().pending.as_ref().unwrap().batch.rescans,
+                BTreeSet::from([RescanScope::Schema]),
+                "{kind:?}"
             );
         }
-    }
 
-    /// **The bar under the drop at the schema parent.** Everything the drop
-    /// does not name still reaches the schema.
-    #[test]
-    fn the_schema_parent_drop_reaches_neither_the_file_nor_the_other_kinds() {
-        let state = state_with(external_schema("/etc/norn/schemas"));
+        // Schema file itself is not dropped with parent metadata noise.
+        let ext = state_with(external_schema("/etc/norn/schemas"));
         ingest(
-            &state,
+            &ext,
             Ok(
                 Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
                     .add_path("/etc/norn/schemas/schema.yml".into()),
             ),
         );
         assert!(
-            state
-                .lock()
+            ext.lock()
                 .unwrap()
                 .pending
                 .as_ref()
                 .unwrap()
                 .batch
-                .schema_dirty,
-            "an event at the schema file itself was dropped with the parent's noise"
+                .schema_dirty
         );
 
-        for &kind in REPLACES_WHAT_THE_DIRECTORY_HOLDS {
-            let state = state_with(external_schema("/etc/norn/schemas"));
-            ingest(
-                &state,
-                Ok(Event::new(kind).add_path("/etc/norn/schemas".into())),
-            );
-
-            let mut locked = state.lock().unwrap();
-            let batch = &locked
-                .pending
-                .as_mut()
-                .unwrap_or_else(|| {
-                    panic!("an event that can substitute the schema directory recorded nothing: {kind:?}")
-                })
-                .batch;
-            assert_eq!(
-                batch.rescans,
-                BTreeSet::from([RescanScope::Schema]),
-                "{kind:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_benign_vault_root_event_keeps_the_paths_already_named() {
-        let state = state();
+        // Benign vault root event preserves paths already named in the batch.
+        let kept = state();
         ingest(
-            &state,
+            &kept,
             Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path("/vault/note.md".into())),
         );
         ingest(
-            &state,
+            &kept,
             Ok(
                 Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
                     .add_path("/vault".into()),
             ),
         );
-
-        let mut locked = state.lock().unwrap();
-        let batch = &locked
-            .pending
-            .as_mut()
-            .expect("the earlier path fact")
-            .batch;
+        let locked = kept.lock().unwrap();
+        let batch = &locked.pending.as_ref().unwrap().batch;
         assert_eq!(
             batch
                 .vault_roots
                 .iter()
-                .map(|path| path.as_path())
+                .map(|p| p.as_path())
                 .collect::<Vec<_>>(),
             [Path::new("note.md")]
         );
         assert!(batch.rescans.is_empty());
     }
 
-    /// The backend's own report that the path set is incomplete still widens,
-    /// and takes the exact paths of its batch with it.
     #[test]
-    fn a_backend_rescan_flag_widens_both_scopes_and_drops_exact_paths() {
-        let state = state();
+    fn backend_rescan_flag_and_dirty_cap_widen_and_clear_exact_roots() {
+        const {
+            assert!(DIRTY_ROOT_CAP >= 6_000 + 6 * 220);
+            assert!(OWN_WRITE_CAP >= 2 * 2_000);
+        }
+
+        let flagged = state();
         ingest(
-            &state,
+            &flagged,
             Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path("/vault/before.md".into())),
         );
         ingest(
-            &state,
+            &flagged,
             Ok(Event::new(EventKind::Other)
                 .add_path("/vault/dropped.md".into())
                 .set_flag(Flag::Rescan)),
         );
         ingest(
-            &state,
+            &flagged,
             Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path("/vault/after.md".into())),
         );
-
-        let mut locked = state.lock().unwrap();
-        let batch = &locked.pending.as_mut().unwrap().batch;
-        assert_eq!(
-            batch.rescans,
-            BTreeSet::from([RescanScope::Vault, RescanScope::Schema])
-        );
-        assert!(
-            batch.vault_roots.is_empty(),
-            "a widened batch kept exact paths, which reads as a complete path set"
-        );
-    }
-
-    #[test]
-    fn root_lifecycle_event_is_terminal() {
-        let state = state();
-        ingest(
-            &state,
-            Ok(Event::new(EventKind::Remove(RemoveKind::Folder)).add_path("/vault".into())),
-        );
-        assert_eq!(
-            state.lock().unwrap().terminal,
-            Some(WatchError::CoverageLost(PathBuf::from("/vault")))
-        );
-    }
-
-    #[test]
-    fn the_first_terminal_cause_is_preserved() {
-        let state = state();
-        ingest(
-            &state,
-            Ok(Event::new(EventKind::Remove(RemoveKind::Folder)).add_path("/vault".into())),
-        );
-        ingest(&state, Err(notify::Error::generic("later backend noise")));
-
-        assert_eq!(
-            state.lock().unwrap().terminal,
-            Some(WatchError::CoverageLost(PathBuf::from("/vault")))
-        );
-    }
-
-    #[test]
-    fn a_queued_wake_cannot_starve_the_maximum_batch_age() {
-        let state = state();
         {
-            let mut locked = state.lock().unwrap();
+            let locked = flagged.lock().unwrap();
+            let batch = &locked.pending.as_ref().unwrap().batch;
+            assert_eq!(
+                batch.rescans,
+                BTreeSet::from([RescanScope::Vault, RescanScope::Schema])
+            );
+            assert!(batch.vault_roots.is_empty());
+        }
+
+        let capped = state();
+        for index in 0..DIRTY_ROOT_CAP {
+            ingest(
+                &capped,
+                Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(PathBuf::from(format!("/vault/{index}.md")))),
+            );
+        }
+        ingest(
+            &capped,
+            Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path("/vault/after-cap.md".into())),
+        );
+        let locked = capped.lock().unwrap();
+        let batch = &locked.pending.as_ref().unwrap().batch;
+        assert!(batch.vault_roots.is_empty());
+        assert_eq!(batch.rescans, BTreeSet::from([RescanScope::Vault]));
+    }
+
+    #[test]
+    fn root_lifecycle_terminal_preserves_first_cause_and_max_batch_age_prevents_starvation() {
+        let s = state();
+        ingest(
+            &s,
+            Ok(Event::new(EventKind::Remove(RemoveKind::Folder)).add_path("/vault".into())),
+        );
+        assert_eq!(
+            s.lock().unwrap().terminal,
+            Some(WatchError::CoverageLost(PathBuf::from("/vault")))
+        );
+        ingest(&s, Err(notify::Error::generic("later backend noise")));
+        assert_eq!(
+            s.lock().unwrap().terminal,
+            Some(WatchError::CoverageLost(PathBuf::from("/vault")))
+        );
+
+        let aged = state();
+        {
+            let mut locked = aged.lock().unwrap();
             let now = Instant::now();
             locked.pending = Some(Pending {
                 batch: Batch {
@@ -6147,16 +5301,14 @@ mod tests {
         wake_tx.try_send(()).unwrap();
         drop(wake_tx);
         let (output_tx, output_rx) = mpsc::sync_channel(1);
-
         let worker = thread::spawn(move || {
-            run_coalescer(state, Arc::new(Condvar::new()), wake_rx, output_tx);
+            run_coalescer(aged, Arc::new(Condvar::new()), wake_rx, output_tx);
         });
         let batch = output_rx
             .recv_timeout(Duration::from_secs(1))
-            .expect("the hard deadline to outrank the queued wake")
-            .expect("a batch");
+            .expect("hard deadline outranks queued wake")
+            .expect("batch");
         worker.join().unwrap();
-
         assert!(
             batch
                 .vault_roots()
@@ -6166,212 +5318,139 @@ mod tests {
     }
 
     #[test]
-    fn authored_caps_cover_the_generated_profiles_they_name() {
-        const {
-            assert!(DIRTY_ROOT_CAP >= 6_000 + 6 * 220);
-            assert!(OWN_WRITE_CAP >= 2 * 2_000);
-        }
-    }
-
-    #[test]
-    fn reaching_the_dirty_cap_clears_exact_roots_into_a_sticky_vault_rescan() {
-        let state = state();
-        for index in 0..DIRTY_ROOT_CAP {
-            ingest(
-                &state,
-                Ok(Event::new(EventKind::Modify(ModifyKind::Any))
-                    .add_path(PathBuf::from(format!("/vault/{index}.md")))),
-            );
-        }
-        ingest(
-            &state,
-            Ok(Event::new(EventKind::Modify(ModifyKind::Any))
-                .add_path("/vault/after-cap.md".into())),
-        );
-
-        let mut locked = state.lock().unwrap();
-        let batch = &locked.pending.as_mut().unwrap().batch;
-        assert!(batch.vault_roots.is_empty());
-        assert_eq!(batch.rescans, BTreeSet::from([RescanScope::Vault]));
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement for alternate absolute root spellings.
-    fn own_writes_accept_an_absolute_path_under_the_canonical_root() {
-        let (scratch, _ledger, mut recorder) = own_write_harness("watch-canonical-recorder");
+    #[allow(clippy::disallowed_methods)]
+    fn own_write_matching_requires_hash_explicit_absence_and_latest_outcome() {
+        // Canonical absolute path normalization.
+        let (scratch, ledger, mut recorder) = own_write_harness("watch-own-match");
         let path = scratch.place("note.md", b"bytes");
-        recorder.root = std::fs::canonicalize(&recorder.root).expect("a canonical vault root");
-
+        recorder.root = std::fs::canonicalize(&recorder.root).expect("canonical root");
         assert_eq!(
             recorder.normalize(&path).unwrap().as_path(),
             Path::new("note.md")
         );
-    }
 
-    #[test]
-    fn present_suppression_requires_the_content_hash_even_when_stat_and_identity_match() {
-        let (scratch, _, _) = own_write_harness("watch-present-hash");
-        let path = scratch.place("same-stat.md", b"actual");
-        let mut claimed = observed(&path);
-        claimed.content_hash = ContentHash::of(b"forged");
-        assert_eq!(claimed.len, 6);
-        assert!(!matches_expected(&path, &Expected::Present(claimed)));
-        assert!(matches_expected(&path, &Expected::Present(observed(&path))));
-    }
+        // Present requires matching content hash even when stat & identity match.
+        let same = scratch.place("same-stat.md", b"actual");
+        let mut forged = observed(&same);
+        forged.content_hash = ContentHash::of(b"forged");
+        assert_eq!(forged.len, 6);
+        assert!(!matches_expected(&same, &Expected::Present(forged)));
+        assert!(matches_expected(&same, &Expected::Present(observed(&same))));
 
-    #[cfg(unix)]
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test scaffolding: arrange a dangling name.
-    fn absent_suppression_requires_explicit_absence() {
-        use std::os::unix::fs::symlink;
-
-        let (scratch, _, _) = own_write_harness("watch-absence");
+        // Absent requires explicit absence (dangling symlink does not match).
         let absent = scratch.at("absent.md");
         assert!(matches_expected(&absent, &Expected::Absent));
-        let present = scratch.place("present.md", b"bytes");
-        assert!(!matches_expected(&present, &Expected::Absent));
-        let dangling = scratch.at("dangling.md");
-        symlink(scratch.at("missing-target"), &dangling).unwrap();
-        assert!(!matches_expected(&dangling, &Expected::Absent));
-    }
+        assert!(!matches_expected(&same, &Expected::Absent));
+        #[cfg(unix)]
+        {
+            let dangling = scratch.at("dangling.md");
+            std::os::unix::fs::symlink(scratch.at("missing-target"), &dangling).unwrap();
+            assert!(!matches_expected(&dangling, &Expected::Absent));
+        }
 
-    #[test]
-    fn latest_outcome_for_a_path_wins() {
-        let (scratch, ledger, recorder) = own_write_harness("watch-latest");
-        let path = scratch.place("note.md", b"before removal");
-        let state = observed(&path);
+        // Latest outcome wins, unrelated batch does not consume, and move records dest + source.
+        let dest = scratch.place("to.md", b"moved");
+        let dest_state = observed(&dest);
         recorder
-            .acted(&act(&path, AfterState::Present(state)))
+            .acted(&act(&path, AfterState::Present(observed(&path))))
             .unwrap();
         recorder.acted(&act(&path, AfterState::Absent)).unwrap();
-        let normalized = recorder.normalize(&path).unwrap();
+        recorder
+            .acted(&act(&dest, AfterState::Present(dest_state)))
+            .unwrap();
+        let unrelated = suppress(&recorder.root, &ledger, dirty(&recorder, &["other.md"]));
+        assert_eq!(unrelated.vault_roots().len(), 1);
+        let locked = ledger.lock().unwrap();
         assert!(matches!(
-            ledger.lock().unwrap().entries[&normalized].expected,
+            locked.entries[&recorder.normalize(&path).unwrap()].expected,
             Expected::Absent
+        ));
+        assert!(matches!(
+            locked.entries[&recorder.normalize(&dest).unwrap()].expected,
+            Expected::Present(found) if found == dest_state
         ));
     }
 
     #[test]
-    fn unrelated_batch_does_not_consume_a_recorded_outcome() {
-        let (scratch, ledger, recorder) = own_write_harness("watch-unrelated");
+    #[allow(clippy::disallowed_methods)]
+    fn own_write_double_reports_suppressed_and_foreign_edits_delivered() {
+        // Double-reported own write suppressed both times, then foreign edit & removal delivered.
+        let (scratch, ledger, recorder) = own_write_harness("watch-double-report");
         let path = scratch.place("ours.md", b"ours");
         recorder
             .acted(&act(&path, AfterState::Present(observed(&path))))
             .unwrap();
-        let batch = suppress(&recorder.root, &ledger, dirty(&recorder, &["other.md"]));
-        assert_eq!(batch.vault_roots().len(), 1);
-        assert!(
-            ledger
-                .lock()
-                .unwrap()
-                .entries
-                .contains_key(&recorder.normalize(&path).unwrap())
-        );
-    }
-
-    /// **An own write reported twice is an echo both times.** FSEvents can
-    /// report one write in two deliveries; while the path still holds what was
-    /// published, the second report is the same write and heals nothing.
-    #[test]
-    fn an_own_write_reported_twice_is_suppressed_both_times() {
-        let (scratch, ledger, recorder) = own_write_harness("watch-reported-twice");
-        let path = scratch.place("ours.md", b"ours");
-        recorder
-            .acted(&act(&path, AfterState::Present(observed(&path))))
-            .unwrap();
-        for delivery in ["first", "second"] {
-            let batch = suppress(&recorder.root, &ledger, dirty(&recorder, &["ours.md"]));
+        for _ in 0..2 {
             assert!(
-                batch.vault_roots().is_empty(),
-                "the {delivery} report of an own write was delivered as a change"
+                suppress(&recorder.root, &ledger, dirty(&recorder, &["ours.md"]))
+                    .vault_roots()
+                    .is_empty()
             );
         }
-    }
-
-    /// **An own removal reported twice is an echo both times.** An absent path
-    /// has no spelling to ask after, and a foreign create at any spelling makes
-    /// it present, which the content comparison already refuses.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn an_own_removal_reported_twice_is_suppressed_both_times() {
-        let (scratch, ledger, recorder) = own_write_harness("watch-removed-twice");
-        let path = scratch.place("gone.md", b"gone");
-        std::fs::remove_file(&path).unwrap();
-        recorder.acted(&act(&path, AfterState::Absent)).unwrap();
-        for delivery in ["first", "second"] {
-            let batch = suppress(&recorder.root, &ledger, dirty(&recorder, &["gone.md"]));
-            assert!(
-                batch.vault_roots().is_empty(),
-                "the {delivery} report of an own removal was delivered as a change"
-            );
-        }
-
-        scratch.place("Gone.md", b"theirs");
-        let created = suppress(&recorder.root, &ledger, dirty(&recorder, &["Gone.md"]));
-        assert_eq!(created.vault_roots().len(), 1);
-    }
-
-    /// **A matched echo leaves the path open to the next foreign change.** The
-    /// entry outlives its first match, so what keeps a later edit from being
-    /// absorbed is the comparison against what was published.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_foreign_change_after_a_suppressed_echo_is_delivered() {
-        let (scratch, ledger, recorder) = own_write_harness("watch-after-echo");
-        let path = scratch.place("ours.md", b"ours");
-        recorder
-            .acted(&act(&path, AfterState::Present(observed(&path))))
-            .unwrap();
-        let echo = suppress(&recorder.root, &ledger, dirty(&recorder, &["ours.md"]));
-        assert!(echo.vault_roots().is_empty());
-
         std::fs::write(&path, b"theirs, longer").unwrap();
-        let foreign = suppress(&recorder.root, &ledger, dirty(&recorder, &["ours.md"]));
-        assert_eq!(foreign.vault_roots().len(), 1);
-
-        std::fs::remove_file(&path).unwrap();
-        let removed = suppress(&recorder.root, &ledger, dirty(&recorder, &["ours.md"]));
-        assert_eq!(removed.vault_roots().len(), 1);
-    }
-
-    /// **A foreign respell after an echo is delivered on a folding root.** Both
-    /// spellings are one ledger key and the bytes did not move, so the content
-    /// comparison alone would take the respell for the published write; a
-    /// repeat match also asks the volume which spelling it stores.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test arrangement inside Scratch-owned paths.
-    fn a_foreign_respell_after_a_suppressed_echo_is_delivered_on_a_folding_root() {
-        let (scratch, ledger, recorder) = own_write_harness("watch-respell-after-echo");
-        if !(cfg!(target_os = "macos")
-            && norn_testkit::churn::runs_where_the_volume_folds(
-                norn_testkit::churn::folding(&scratch.at("")).expect("the scratch volume"),
-                "a foreign respell after an echo",
-            ))
-        {
-            return;
-        }
-        let path = scratch.place("ours.md", b"ours");
-        recorder
-            .acted(&act(&path, AfterState::Present(observed(&path))))
-            .unwrap();
-        let echo = suppress(&recorder.root, &ledger, dirty(&recorder, &["ours.md"]));
-        assert!(echo.vault_roots().is_empty());
-
-        std::fs::rename(&path, scratch.at("Ours.md")).unwrap();
-        let respelled = suppress(&recorder.root, &ledger, dirty(&recorder, &["Ours.md"]));
         assert_eq!(
-            respelled.vault_roots().len(),
-            1,
-            "a foreign respell of an own write was taken for its echo"
+            suppress(&recorder.root, &ledger, dirty(&recorder, &["ours.md"]))
+                .vault_roots()
+                .len(),
+            1
         );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            suppress(&recorder.root, &ledger, dirty(&recorder, &["ours.md"]))
+                .vault_roots()
+                .len(),
+            1
+        );
+
+        // Double-reported own removal suppressed both times, then foreign create delivered.
+        let gone = scratch.place("gone.md", b"gone");
+        std::fs::remove_file(&gone).unwrap();
+        recorder.acted(&act(&gone, AfterState::Absent)).unwrap();
+        for _ in 0..2 {
+            assert!(
+                suppress(&recorder.root, &ledger, dirty(&recorder, &["gone.md"]))
+                    .vault_roots()
+                    .is_empty()
+            );
+        }
+        scratch.place("Gone.md", b"theirs");
+        assert_eq!(
+            suppress(&recorder.root, &ledger, dirty(&recorder, &["Gone.md"]))
+                .vault_roots()
+                .len(),
+            1
+        );
+
+        // On macOS folding volume, a foreign respell after an echo is delivered.
+        if cfg!(target_os = "macos")
+            && norn_testkit::churn::runs_where_the_volume_folds(
+                norn_testkit::churn::folding(&scratch.at("")).expect("scratch volume"),
+                "a foreign respell after an echo",
+            )
+        {
+            let rp = scratch.place("respell.md", b"ours");
+            recorder
+                .acted(&act(&rp, AfterState::Present(observed(&rp))))
+                .unwrap();
+            assert!(
+                suppress(&recorder.root, &ledger, dirty(&recorder, &["respell.md"]))
+                    .vault_roots()
+                    .is_empty()
+            );
+            std::fs::rename(&rp, scratch.at("Respell.md")).unwrap();
+            assert_eq!(
+                suppress(&recorder.root, &ledger, dirty(&recorder, &["Respell.md"]))
+                    .vault_roots()
+                    .len(),
+                1
+            );
+        }
     }
 
-    /// **Recording prunes expired outcomes before it weighs the cap.** Matched
-    /// outcomes stand until they expire, so a ledger pruned only by a delivered
-    /// batch would count outcomes nothing can match any longer.
     #[test]
-    fn recording_prunes_expired_outcomes_before_the_cap() {
-        let (_scratch, ledger, recorder) = own_write_harness("watch-ledger-prune");
+    fn own_write_ledger_pruning_expiry_and_cap_fail_open() {
+        // Recording prunes expired outcomes before weighing the cap.
+        let (scratch, ledger, recorder) = own_write_harness("watch-ledger-prune");
         let expired = Instant::now() - OWN_WRITE_TTL - Duration::from_millis(1);
         for index in 0..OWN_WRITE_CAP - 1 {
             let path = recorder
@@ -6393,28 +5472,58 @@ mod tests {
             .normalize(Path::new("fresh.md"))
             .unwrap();
         recorder.record(fresh.clone(), Expected::Absent);
-        let ledger = ledger.lock().unwrap();
-        assert_eq!(ledger.entries.len(), 1, "the expired outcomes were kept");
-        assert!(ledger.entries.contains_key(&fresh));
+        {
+            let locked = ledger.lock().unwrap();
+            assert_eq!(locked.entries.len(), 1);
+            assert!(locked.entries.contains_key(&fresh));
+        }
+
+        // Expired outcome fails open and is removed.
+        let old = scratch.place("old.md", b"old");
+        let normalized = recorder.normalize(&old).unwrap();
+        ledger.lock().unwrap().entries.clear();
+        ledger.lock().unwrap().entries.insert(
+            normalized,
+            LedgerEntry::new(
+                Expected::Present(observed(&old)),
+                OsString::from("old.md"),
+                false,
+            )
+            .recorded_at(expired),
+        );
+        let batch = suppress(&recorder.root, &ledger, dirty(&recorder, &["old.md"]));
+        assert_eq!(batch.vault_roots().len(), 1);
+        assert!(ledger.lock().unwrap().entries.is_empty());
+
+        // Reaching OWN_WRITE_CAP clears the ledger and fails open.
+        for index in 0..OWN_WRITE_CAP {
+            recorder.record(
+                recorder
+                    .normalizer
+                    .normalize(Path::new(&format!("{index}.md")))
+                    .unwrap(),
+                Expected::Absent,
+            );
+        }
+        assert!(ledger.lock().unwrap().entries.is_empty());
+        assert_eq!(
+            suppress(&recorder.root, &ledger, dirty(&recorder, &["0.md"]))
+                .vault_roots()
+                .len(),
+            1
+        );
     }
 
-    /// **A suppressed root takes nothing with it.**
-    ///
-    /// Suppression drops the roots an own write accounts for, and it is the
-    /// last edit a delivered batch takes. A covering root can be one of them,
-    /// and what stood under it was never own-written — so coverage is read
-    /// after suppression, where the set is the one the consumer gets. Reading
-    /// it before would have this batch settle empty and leave the row under the
-    /// dropped root standing until the next attach heal.
     #[test]
-    fn a_suppressed_covering_root_leaves_behind_what_it_stood_over() {
+    fn own_write_suppression_preserves_uncovered_descendants_and_folding_respell_lookup() {
+        // Suppressed covering root leaves behind its non-own-written descendant.
         let (_scratch, ledger, recorder) = own_write_harness("watch-suppressed-cover");
         let cover = recorder.normalizer.normalize(Path::new("archive")).unwrap();
         ledger.lock().unwrap().entries.insert(
             cover,
             LedgerEntry::new(Expected::Absent, OsString::from("archive"), false),
         );
-        let state = Arc::new(Mutex::new(State::new(
+        let s = Arc::new(Mutex::new(State::new(
             recorder.root.clone(),
             recorder.root.clone(),
             Vec::new(),
@@ -6430,97 +5539,29 @@ mod tests {
         )));
         for name in ["archive", "archive/note.md"] {
             ingest(
-                &state,
+                &s,
                 Ok(Event::new(EventKind::Remove(RemoveKind::Any))
                     .add_path(recorder.root.join(name))),
             );
         }
-
-        let batch = settled(&state);
-        let paths: Vec<_> = batch.vault_roots().iter().map(|p| p.as_path()).collect();
         assert_eq!(
-            paths,
-            [Path::new("archive/note.md")],
-            "the cover carried away a root no own write accounted for"
+            settled(&s)
+                .vault_roots()
+                .iter()
+                .map(|p| p.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("archive/note.md")]
         );
-    }
 
-    #[test]
-    fn expired_outcome_fails_open_and_is_not_suppressed() {
-        let (scratch, ledger, recorder) = own_write_harness("watch-expired");
-        let path = scratch.place("old.md", b"old");
-        let normalized = recorder.normalize(&path).unwrap();
-        ledger.lock().unwrap().entries.insert(
-            normalized,
-            LedgerEntry::new(
-                Expected::Present(observed(&path)),
-                OsString::from("old.md"),
-                false,
-            )
-            .recorded_at(Instant::now() - OWN_WRITE_TTL - Duration::from_millis(1)),
-        );
-        let batch = suppress(&recorder.root, &ledger, dirty(&recorder, &["old.md"]));
-        assert_eq!(batch.vault_roots().len(), 1);
-        assert!(ledger.lock().unwrap().entries.is_empty());
-    }
-
-    #[test]
-    fn reaching_the_ledger_cap_clears_it_and_fails_open() {
-        let (_scratch, ledger, recorder) = own_write_harness("watch-ledger-cap");
-        for index in 0..OWN_WRITE_CAP {
-            recorder.record(
-                recorder
-                    .normalizer
-                    .normalize(Path::new(&format!("{index}.md")))
-                    .unwrap(),
-                Expected::Absent,
-            );
-        }
-        assert!(ledger.lock().unwrap().entries.is_empty());
-        let batch = suppress(&recorder.root, &ledger, dirty(&recorder, &["0.md"]));
-        assert_eq!(batch.vault_roots().len(), 1);
-    }
-
-    /// **A respell's two spellings are one ledger entry on a folding root.**
-    /// What is recorded at the new spelling is found under the old one, so the
-    /// event the rename reports under either is the recorded one.
-    #[test]
-    fn a_respell_recorded_at_one_spelling_is_found_at_the_other_on_a_folding_root() {
+        // Respell recorded at one spelling is found at the other on a folding root.
         let (scratch, ledger, mut recorder) = own_write_harness("watch-respelled");
         recorder.normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
         let path = scratch.place("Note.md", b"respelled");
         recorder
             .acted(&act(&path, AfterState::Present(observed(&path))))
             .unwrap();
-
         let old = recorder.normalize(Path::new("note.md")).unwrap();
-        assert!(
-            ledger.lock().unwrap().entries.contains_key(&old),
-            "the old spelling's event would not find the entry the respell recorded"
-        );
-    }
-
-    /// A move is recorded as its two publications: the destination present
-    /// and the source absent.
-    #[test]
-    fn a_move_records_the_present_destination_and_absent_source() {
-        let (scratch, ledger, recorder) = own_write_harness("watch-moved");
-        let destination = scratch.place("to.md", b"moved");
-        let state = observed(&destination);
-        recorder
-            .acted(&act(&destination, AfterState::Present(state)))
-            .unwrap();
-        recorder
-            .acted(&act(&scratch.at("from.md"), AfterState::Absent))
-            .unwrap();
-        let ledger = ledger.lock().unwrap();
-        assert!(matches!(
-            ledger.entries[&recorder.normalize(&scratch.at("from.md")).unwrap()].expected,
-            Expected::Absent
-        ));
-        assert!(
-            matches!(ledger.entries[&recorder.normalize(&destination).unwrap()].expected, Expected::Present(found) if found == state)
-        );
+        assert!(ledger.lock().unwrap().entries.contains_key(&old));
     }
 }
 

@@ -233,12 +233,18 @@ fn a_drain_pages_past_its_page_bound() {
     let scratch = Scratch::new("paging");
     let mut store = scratch.store();
     // Comfortably past the drain's page bound of 256.
-    for serial in 0..300 {
-        let at = format!("docs/{serial:03}.md");
-        let hash = format!("hash-{serial}");
-        let body = format!("body {serial}\n");
-        write_document(&mut store, &document(&at, &hash, &body));
-    }
+    crate::common::apply_changes(
+        &mut store,
+        (0..300)
+            .map(|serial| {
+                norn_store::Change::Upsert(document(
+                    &format!("docs/{serial:03}.md"),
+                    &format!("hash-{serial}"),
+                    &format!("body {serial}\n"),
+                ))
+            })
+            .collect(),
+    );
 
     let embedder = CountingEmbedder::new();
     let mut engine = scratch.engine(embedder.clone());
@@ -259,9 +265,10 @@ fn a_drain_pages_past_its_page_bound() {
     }));
 
     // Every path dies, so the retraction loop crosses its own page seam too.
-    for serial in 0..300 {
-        record_death(&mut store, &format!("docs/{serial:03}.md"));
-    }
+    let gone: Vec<String> = (0..300)
+        .map(|serial| format!("docs/{serial:03}.md"))
+        .collect();
+    crate::common::delete_all(&mut store, &gone);
     let report = engine.drain(&mut store.feed_read()).expect("a drain");
     assert_eq!(report.retracted, 300);
     assert_eq!(engine.projection().expect("a projection"), Vec::new());

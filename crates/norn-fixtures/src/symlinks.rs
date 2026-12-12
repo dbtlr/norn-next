@@ -371,7 +371,9 @@ mod tests {
     };
 
     #[test]
-    fn every_requested_link_is_planned_once() {
+    fn symlink_planning_determinism_uniqueness_and_species_bounds() {
+        assert!(sample(Symlinks::NONE, 3).is_empty());
+
         let links = sample(FOUR, 3);
         assert_eq!(links.len(), FOUR.total());
         let mut paths: Vec<&str> = links.iter().map(|l| l.path.as_str()).collect();
@@ -379,35 +381,36 @@ mod tests {
         let total = paths.len();
         paths.dedup();
         assert_eq!(paths.len(), total, "a link path repeats");
-    }
 
-    #[test]
-    fn the_knob_turned_off_plans_nothing() {
-        assert!(sample(Symlinks::NONE, 3).is_empty());
-    }
-
-    /// The species a link is planned as is the species it reads back as,
-    /// judged lexically. The two filesystem-answered species are separated by
-    /// [`classify`] against a real tree, in the integration suite.
-    #[test]
-    fn an_outbound_target_leaves_the_vault_and_the_others_do_not() {
-        for link in sample(FOUR, 5) {
+        for link in &links {
             let resolved = resolved_in_vault(&link.path, &link.target);
             match link.species {
                 Species::Outbound => assert!(
                     resolved.is_none(),
-                    "`{}` -> `{}` was planned outbound and stays inside the vault",
+                    "`{}` -> `{}` stayed inside the vault",
                     link.path,
                     link.target
                 ),
+                Species::Dangling => {
+                    assert!(resolved.is_some());
+                    assert!(link.target.starts_with("removed-"), "{}", link.target);
+                }
                 _ => assert!(
                     resolved.is_some(),
-                    "`{}` -> `{}` leaves the vault and was not planned outbound",
+                    "`{}` -> `{}` left the vault",
                     link.path,
                     link.target
                 ),
             }
         }
+
+        let spelling = |links: &[PlannedLink]| {
+            links
+                .iter()
+                .map(|l| format!("{} -> {}", l.path, l.target))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spelling(&sample(FOUR, 21)), spelling(&sample(FOUR, 21)));
     }
 
     /// More directory links than any shipped profile carries. A traversal
@@ -480,41 +483,12 @@ mod tests {
     }
 
     #[test]
-    fn a_dangling_target_names_a_path_no_profile_emits() {
-        for link in sample(FOUR, 9) {
-            if link.species == Species::Dangling {
-                assert!(link.target.starts_with("removed-"), "{}", link.target);
-            }
-        }
-    }
-
-    #[test]
-    fn one_seed_plans_one_set_of_links() {
-        let first = sample(FOUR, 21);
-        let second = sample(FOUR, 21);
-        let spelling = |links: &[PlannedLink]| {
-            links
-                .iter()
-                .map(|l| format!("{} -> {}", l.path, l.target))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(spelling(&first), spelling(&second));
-    }
-
-    #[test]
-    fn relative_targets_climb_only_as_far_as_the_common_prefix() {
+    fn relative_targets_and_vault_resolution_boundaries() {
         assert_eq!(relative("notes", "notes/alpha.md"), "alpha.md");
         assert_eq!(relative("notes/drafts", "notes/alpha.md"), "../alpha.md");
         assert_eq!(relative("", "notes/alpha.md"), "notes/alpha.md");
-        assert_eq!(
-            relative("a/b/c", "d/e.md"),
-            "../../../d/e.md",
-            "a target sharing no prefix climbs to the root"
-        );
-    }
+        assert_eq!(relative("a/b/c", "d/e.md"), "../../../d/e.md");
 
-    #[test]
-    fn resolution_follows_a_relative_target_back_to_a_vault_path() {
         assert_eq!(
             resolved_in_vault("notes/drafts/link.md", "../alpha.md"),
             Some("notes/alpha.md".to_string())
@@ -523,65 +497,48 @@ mod tests {
             resolved_in_vault("link.md", "./notes/alpha.md"),
             Some("notes/alpha.md".to_string())
         );
-    }
-
-    #[test]
-    fn a_target_that_climbs_past_the_root_or_starts_at_one_leaves_the_vault() {
-        assert_eq!(resolved_in_vault("notes/link", "../../outside"), None);
-        assert_eq!(resolved_in_vault("link", "../outside"), None);
-        assert_eq!(resolved_in_vault("notes/link", "/etc/passwd"), None);
-    }
-
-    #[test]
-    fn an_outbound_target_escapes_from_however_deep_the_link_sits() {
+        for (link, target) in [
+            ("notes/link", "../../outside"),
+            ("link", "../outside"),
+            ("notes/link", "/etc/passwd"),
+        ] {
+            assert_eq!(resolved_in_vault(link, target), None);
+        }
         for dir in ["", "notes", "notes/drafts", "a/b/c/d"] {
             let target = format!("{}../shared-attachments/x.pdf", "../".repeat(depth(dir)));
-            assert_eq!(
-                resolved_in_vault(&join(dir, "link"), &target),
-                None,
-                "a link in `{dir}` did not escape with `{target}`"
-            );
+            assert_eq!(resolved_in_vault(&join(dir, "link"), &target), None);
         }
     }
 
     #[test]
-    fn a_platform_without_symlinks_refuses_instead_of_emitting_a_short_tree() {
+    #[allow(clippy::disallowed_methods)] // Reads back the directory it probes.
+    fn symlink_refusals_and_filesystem_probe() {
         let refusal = platform_refusal("tiny", 4, false)
             .expect("a platform that cannot create links must refuse");
         assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
         let message = refusal.to_string();
-        assert!(message.contains("tiny"), "{message}");
-        assert!(message.contains('4'), "{message}");
-    }
-
-    #[test]
-    fn a_platform_that_can_create_links_and_a_profile_asking_for_none_both_proceed() {
+        assert!(
+            message.contains("tiny") && message.contains('4'),
+            "{message}"
+        );
         assert!(platform_refusal("tiny", 4, true).is_none());
         assert!(platform_refusal("tiny", 0, false).is_none());
-    }
 
-    #[test]
-    fn a_filesystem_refusal_names_the_profile_the_count_and_the_directory() {
-        let refusal = filesystem_refusal("tiny", 4, Path::new("/mnt/exfat/vault"));
-        assert_eq!(refusal.kind(), io::ErrorKind::Unsupported);
-        let message = refusal.to_string();
-        assert!(message.contains("tiny"), "{message}");
-        assert!(message.contains('4'), "{message}");
-        assert!(message.contains("/mnt/exfat/vault"), "{message}");
-    }
+        let fs_refusal = filesystem_refusal("tiny", 4, Path::new("/mnt/exfat/vault"));
+        assert_eq!(fs_refusal.kind(), io::ErrorKind::Unsupported);
+        let fs_message = fs_refusal.to_string();
+        assert!(
+            fs_message.contains("tiny")
+                && fs_message.contains('4')
+                && fs_message.contains("/mnt/exfat/vault"),
+            "{fs_message}"
+        );
 
-    /// The probe answers for the filesystem it is pointed at, and the
-    /// directory it answered about is exactly as it found it.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Reads back the directory it probes.
-    fn the_probe_answers_and_leaves_the_directory_as_it_found_it() {
         let scratch = norn_testkit::scratch::Scratch::new("norn-fixtures-probe");
         let dir = scratch.root();
-
         assert_eq!(
             creatable_in(dir).expect("probing a scratch directory"),
-            SUPPORTED,
-            "the probe disagreed with the build about this platform"
+            SUPPORTED
         );
         assert_eq!(
             std::fs::read_dir(dir)
@@ -590,14 +547,9 @@ mod tests {
             0,
             "the probe left an entry behind"
         );
-    }
-
-    /// A directory that is not there carries no link. The probe answers `no`
-    /// rather than failing, because the answer it is asked for is whether a
-    /// link can be created and the answer is the same either way.
-    #[test]
-    fn a_probe_of_a_directory_that_is_not_there_answers_no() {
-        let absent = Path::new("/norn-fixtures-no-such-directory/inner");
-        assert!(!creatable_in(absent).expect("probing an absent directory"));
+        assert!(
+            !creatable_in(Path::new("/norn-fixtures-no-such-directory/inner"))
+                .expect("probing an absent directory")
+        );
     }
 }

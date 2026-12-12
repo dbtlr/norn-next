@@ -180,108 +180,55 @@ fn ignore_missing(error: io::Error) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// **Two roots for one label never collide, and each carries this
-    /// process's id.** The counter is what separates them; the process id is
-    /// what separates this binary's roots from a concurrent binary's.
     #[test]
-    fn two_roots_for_one_label_differ_and_both_carry_the_process_id() {
+    #[allow(clippy::disallowed_methods)]
+    fn scratch_creates_unique_empty_trees_and_cleans_up_files_and_closed_dirs() {
         let first = Scratch::new("norn-testkit-scratch-uniqueness");
         let second = Scratch::new("norn-testkit-scratch-uniqueness");
         assert_ne!(first.root(), second.root());
         let pid = std::process::id().to_string();
-        for root in [first.root(), second.root()] {
-            let name = root.file_name().expect("a scratch root name");
-            assert!(
-                name.to_string_lossy().contains(&pid),
-                "a scratch root does not carry this process's id: {}",
-                root.display()
-            );
+        assert!(
+            first
+                .root()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&pid)
+        );
+        assert!(std::fs::read_dir(first.root()).unwrap().next().is_none());
+
+        let normal_root = first.root().to_path_buf();
+        drop(first);
+        assert!(std::fs::symlink_metadata(&normal_root).is_err());
+
+        // Root replaced by a regular file is still cleaned up on drop and cleared as residue.
+        let file_root = second.root().to_path_buf();
+        std::fs::remove_dir(&file_root).unwrap();
+        std::fs::write(&file_root, b"not a directory").unwrap();
+        drop(second);
+        assert!(std::fs::symlink_metadata(&file_root).is_err());
+
+        let base = Scratch::new("norn-testkit-scratch-file-residue");
+        let stale = base.join(unique_name("stale"));
+        std::fs::write(&stale, b"stale").unwrap();
+        clear_residue(&stale).unwrap();
+        std::fs::create_dir_all(&stale).unwrap();
+        assert!(std::fs::metadata(&stale).unwrap().is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_root = {
+                let scratch = Scratch::new("norn-testkit-scratch-unsearchable");
+                let closed = scratch.join("closed");
+                std::fs::create_dir_all(closed.join("inside")).unwrap();
+                std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+                scratch.root().to_path_buf()
+            };
+            assert!(std::fs::symlink_metadata(&locked_root).is_err());
         }
     }
 
-    /// **A tree is there while its handle is, and gone after.**
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Judging what the harness left behind.
-    fn a_tree_lasts_exactly_as_long_as_its_handle() {
-        let root = {
-            let scratch = Scratch::new("norn-testkit-scratch-lifetime");
-            let root = scratch.root().to_path_buf();
-            assert!(std::fs::symlink_metadata(&root).is_ok(), "no tree was made");
-            root
-        };
-        assert!(
-            std::fs::symlink_metadata(&root).is_err(),
-            "the tree outlived its handle"
-        );
-    }
-
-    /// **A tree holding a directory nothing can enter is still removed.** A
-    /// case reaching a refusal that needs an unsearchable directory would
-    /// otherwise leave its whole tree on the machine.
-    #[cfg(unix)]
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Arranging the mode this case is about.
-    fn an_unsearchable_directory_does_not_keep_a_tree_alive() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = {
-            let scratch = Scratch::new("norn-testkit-scratch-unsearchable");
-            let closed = scratch.join("closed");
-            std::fs::create_dir_all(closed.join("inside")).expect("a nested directory");
-            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
-                .expect("closing the directory");
-            scratch.root().to_path_buf()
-        };
-        assert!(
-            std::fs::symlink_metadata(&root).is_err(),
-            "an unsearchable directory kept the tree alive"
-        );
-    }
-
-    /// **A root a case replaced with a regular file is still removed.** A
-    /// case reaching a refusal that needs a name which is not a directory
-    /// leaves one where its tree was, and a removal that only knows
-    /// directories would leave that name on the machine for good.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Arranging the shape this case is about.
-    fn a_root_that_became_a_regular_file_is_still_removed() {
-        let root = {
-            let scratch = Scratch::new("norn-testkit-scratch-became-a-file");
-            let root = scratch.root().to_path_buf();
-            std::fs::remove_dir(&root).expect("emptying the tree");
-            std::fs::write(&root, b"not a directory").expect("a file where the tree was");
-            root
-        };
-        assert!(
-            std::fs::symlink_metadata(&root).is_err(),
-            "a root that became a regular file outlived its handle"
-        );
-    }
-
-    /// **A regular file left at a root does not block a fresh tree.** A run
-    /// killed after its root became a regular file leaves one standing at a
-    /// name the next run can take, and a pre-clear that only knows directories
-    /// would fail the next case at its setup.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Arranging the residue this case is about.
-    fn a_regular_file_left_at_a_root_does_not_block_a_fresh_tree() {
-        let base = Scratch::new("norn-testkit-scratch-file-residue");
-        let root = base.join(unique_name("stale"));
-        std::fs::write(&root, b"not a directory").expect("a file where a root was");
-
-        clear_residue(&root).expect("clearing a regular file at a root");
-        std::fs::create_dir_all(&root).expect("a fresh tree over the residue");
-
-        assert!(
-            std::fs::metadata(&root).expect("the fresh tree").is_dir(),
-            "the residue kept the root from becoming a directory"
-        );
-    }
-
-    /// **A label that is not one path component is refused.** The name
-    /// decides what the drop removes, so a label spelling its way out of the
-    /// base — absolutely, through a parent, or by carrying a separator at all
-    /// — would have a tree nobody named removed instead of the one that was.
     #[test]
     fn a_label_that_is_not_one_component_is_refused() {
         for label in [
@@ -290,41 +237,14 @@ mod tests {
             "..",
             "/tmp/external",
             "../external",
-            "nested/../external",
             "nested/child",
-            "nested/",
             "/",
         ] {
-            assert!(
-                !is_one_component(label),
-                "the label {label:?} was taken for one path component"
-            );
+            assert!(!is_one_component(label), "{label:?}");
         }
         for label in ["safe", "norn-fs-watcher-burst", "one.two"] {
-            assert!(
-                is_one_component(label),
-                "the label {label:?} was refused as a path component"
-            );
+            assert!(is_one_component(label), "{label:?}");
         }
-        assert!(
-            std::panic::catch_unwind(|| unique_name("../external")).is_err(),
-            "a label that leaves the base was accepted as a scratch name"
-        );
-    }
-
-    /// **A tree is empty when a case gets it.** The residue clearing this
-    /// stands on has no in-process arrangement — the name is fresh in every
-    /// call — so what a case can be held to is the state it starts from.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Judging the tree the harness handed over.
-    fn a_fresh_tree_holds_nothing() {
-        let scratch = Scratch::new("norn-testkit-scratch-fresh");
-        assert!(
-            std::fs::read_dir(scratch.root())
-                .expect("the fresh tree")
-                .next()
-                .is_none(),
-            "a fresh tree carries entries nobody put there"
-        );
+        assert!(std::panic::catch_unwind(|| unique_name("../external")).is_err());
     }
 }

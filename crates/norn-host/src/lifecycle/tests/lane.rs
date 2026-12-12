@@ -61,121 +61,101 @@ fn wait_for_lane_units(ops: &FakeOps, count: usize) {
     .unwrap_or_else(|failure| panic!("{failure}"));
 }
 
-/// **Owed lane work starts at its wake, with no poll tick.** The vault owes
-/// three units, and nothing but the scheduler's wake announces them: the
-/// lane runs all three although the watcher poll is a minute away, and no
-/// maintenance leg carries any of them.
+/// **Owed lane work starts at its wake without a poll tick, and turns honour
+/// both the turn budget and the one-unit floor.**
 #[test]
-fn owed_lane_work_starts_at_its_wake_without_a_poll_tick() {
-    let ops = Arc::new(FakeOps::default());
-    let name = VaultName::new("notes").unwrap();
-    let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
-    owe(&ops, &name, 3);
-    host.wake_background();
-    wait_for_lane_units(&ops, 3);
-    assert_eq!(host.lane_reading().units, 3, "{:?}", host.lane_reading());
-    assert_eq!(ops.maintenances.load(Ordering::SeqCst), 0);
-    drop((leases, host));
-}
-
-/// **A background turn ends within its budget plus one unit.** The vault owes
-/// far more 10 ms units than a 30 ms budget holds. Each turn stops at the
-/// first unit boundary at or past the budget, checked against the units'
-/// own measured durations rather than a count fixed for an unloaded machine:
-///
-/// - a turn that is not the last reached the budget on its own clock, so a
-///   lane that stopped early (one unit per turn while units fit) fails;
-/// - the units before its last one finished inside the budget, so a lane that
-///   ran past the boundary fails;
-/// - the budget check that let its last unit through read a clock still
-///   inside the budget, so a lane that took another unit after the budget
-///   was spent fails. That is the reading the decision itself used, so no
-///   scheduling delay after it can move it past a boundary the lane honoured;
-///   a turn's first unit runs with no check and reads zero.
-///
-/// A runner that oversleeps a 10 ms unit past the budget ends every turn
-/// after one unit, which these properties allow.
-#[test]
-fn a_background_turn_ends_within_its_budget_plus_one_unit() {
-    let ops = Arc::new(FakeOps::default());
-    *ops.lane_unit_cost.lock().unwrap() = Duration::from_millis(10);
-    let budget = Duration::from_millis(30);
-    let name = VaultName::new("notes").unwrap();
-    let (host, leases) = ready_vaults_under(&ops, &[&name], budget);
-    owe(&ops, &name, 12);
-    host.wake_background();
-    wait_for_lane_units(&ops, 12);
-    wait_until(
-        "the last turn to be recorded",
-        lifecycle_wait_budget(),
-        || {
-            let reading = host.lane_reading();
-            if reading.units == 12 {
-                Observed::Met(())
-            } else {
-                Observed::pending(format!("{reading:?}"))
-            }
-        },
-    )
-    .unwrap_or_else(|failure| panic!("{failure}"));
-    let reading = host.lane_reading();
-    let turns = host.shared.lane.turn_log();
-    let took = ops.lane_unit_took.lock().unwrap().clone();
-    assert_eq!(turns.len() as u64, reading.turns, "{reading:?}");
-    assert_eq!(took.len(), 12, "{took:?}");
-    let mut next_unit = 0;
-    for (index, turn) in turns.iter().copied().enumerate() {
-        let (units, clock) = (turn.units as usize, turn.took);
-        let mine = &took[next_unit..next_unit + units];
-        next_unit += units;
-        let before_last: Duration = mine[..units - 1].iter().sum();
-        let describe = format!("turn {index} ran {units} units {mine:?} in {clock:?}; {turns:?}");
-        // The lane checks the budget only between units, so every unit but
-        // the last began with the clock still inside it.
-        assert!(before_last < budget, "past the boundary: {describe}");
-        if index + 1 < turns.len() {
-            // The store was still owed, so only the budget ended the turn.
-            assert!(clock >= budget, "stopped short of the budget: {describe}");
-        }
-        assert!(
-            turn.last_began < budget,
-            "let a unit through past the budget at {:?}: {describe}",
-            turn.last_began
-        );
+fn owed_lane_work_and_turn_budget_boundaries() {
+    // Owed work starts at wake with no poll tick and no maintenance leg.
+    {
+        let ops = Arc::new(FakeOps::default());
+        let name = VaultName::new("notes").unwrap();
+        let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
+        owe(&ops, &name, 3);
+        host.wake_background();
+        wait_for_lane_units(&ops, 3);
+        assert_eq!(host.lane_reading().units, 3, "{:?}", host.lane_reading());
+        assert_eq!(ops.maintenances.load(Ordering::SeqCst), 0);
+        drop((leases, host));
     }
-    drop((leases, host));
-}
 
-/// **A budget too small for any unit runs exactly one unit per background
-/// turn**, which the unit counter beside the turn's clock shows.
-#[test]
-fn a_budget_too_small_for_any_unit_runs_exactly_one_unit_per_turn() {
-    let ops = Arc::new(FakeOps::default());
-    let name = VaultName::new("notes").unwrap();
-    let (host, leases) = ready_vaults_under(&ops, &[&name], Duration::ZERO);
-    owe(&ops, &name, 5);
-    host.wake_background();
-    wait_for_lane_units(&ops, 5);
-    wait_until(
-        "the last turn to be recorded",
-        lifecycle_wait_budget(),
-        || {
-            let reading = host.lane_reading();
-            if reading.units == 5 {
-                Observed::Met(())
-            } else {
-                Observed::pending(format!("{reading:?}"))
+    // A turn ends at the first unit boundary at or past its budget.
+    {
+        let ops = Arc::new(FakeOps::default());
+        *ops.lane_unit_cost.lock().unwrap() = Duration::from_millis(10);
+        let budget = Duration::from_millis(30);
+        let name = VaultName::new("notes").unwrap();
+        let (host, leases) = ready_vaults_under(&ops, &[&name], budget);
+        owe(&ops, &name, 12);
+        host.wake_background();
+        wait_for_lane_units(&ops, 12);
+        wait_until(
+            "the last turn to be recorded",
+            lifecycle_wait_budget(),
+            || {
+                let reading = host.lane_reading();
+                if reading.units == 12 {
+                    Observed::Met(())
+                } else {
+                    Observed::pending(format!("{reading:?}"))
+                }
+            },
+        )
+        .unwrap_or_else(|failure| panic!("{failure}"));
+        let reading = host.lane_reading();
+        let turns = host.shared.lane.turn_log();
+        let took = ops.lane_unit_took.lock().unwrap().clone();
+        assert_eq!(turns.len() as u64, reading.turns, "{reading:?}");
+        assert_eq!(took.len(), 12, "{took:?}");
+        let mut next_unit = 0;
+        for (index, turn) in turns.iter().copied().enumerate() {
+            let (units, clock) = (turn.units as usize, turn.took);
+            let mine = &took[next_unit..next_unit + units];
+            next_unit += units;
+            let before_last: Duration = mine[..units - 1].iter().sum();
+            let describe =
+                format!("turn {index} ran {units} units {mine:?} in {clock:?}; {turns:?}");
+            assert!(before_last < budget, "past the boundary: {describe}");
+            if index + 1 < turns.len() {
+                assert!(clock >= budget, "stopped short of the budget: {describe}");
             }
-        },
-    )
-    .unwrap_or_else(|failure| panic!("{failure}"));
-    let reading = host.lane_reading();
-    assert_eq!(
-        (reading.turns, reading.most_units_in_a_turn),
-        (5, 1),
-        "{reading:?}"
-    );
-    drop((leases, host));
+            assert!(
+                turn.last_began < budget,
+                "let a unit through past the budget at {:?}: {describe}",
+                turn.last_began
+            );
+        }
+        drop((leases, host));
+    }
+
+    // A zero budget runs exactly one unit per turn.
+    {
+        let ops = Arc::new(FakeOps::default());
+        let name = VaultName::new("notes").unwrap();
+        let (host, leases) = ready_vaults_under(&ops, &[&name], Duration::ZERO);
+        owe(&ops, &name, 5);
+        host.wake_background();
+        wait_for_lane_units(&ops, 5);
+        wait_until(
+            "the last turn to be recorded",
+            lifecycle_wait_budget(),
+            || {
+                let reading = host.lane_reading();
+                if reading.units == 5 {
+                    Observed::Met(())
+                } else {
+                    Observed::pending(format!("{reading:?}"))
+                }
+            },
+        )
+        .unwrap_or_else(|failure| panic!("{failure}"));
+        let reading = host.lane_reading();
+        assert_eq!(
+            (reading.turns, reading.most_units_in_a_turn),
+            (5, 1),
+            "{reading:?}"
+        );
+        drop((leases, host));
+    }
 }
 
 /// **One store with a large backlog cannot starve another.** The large
@@ -314,80 +294,63 @@ fn wait_for_units_not_run(ops: &FakeOps, count: usize) {
     .unwrap_or_else(|failure| panic!("{failure}"));
 }
 
-/// **A unit its environment refused is retried at a deadline, with no wake.**
-/// The refusal ends the turn and leaves the work owed; nothing but the
-/// scheduler's own retry deadline asks the store again — the watcher poll is
-/// a minute away and no leg commits — and the retried turn runs the unit.
+/// **Refused and unwound units retry at the retry deadline without a wake,
+/// and an ask finishing after a refusal preserves that deadline.**
 #[test]
-fn a_refused_unit_is_retried_at_a_deadline_without_a_wake() {
-    let ops = Arc::new(FakeOps::default());
-    let name = VaultName::new("notes").unwrap();
-    let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
-    ops.refuse_lane_unit.store(true, Ordering::SeqCst);
-    owe(&ops, &name, 1);
-    host.wake_background();
-    wait_for_units_not_run(&ops, 1);
-    let wakes = host.scheduler_reading().wakes;
-    wait_for_lane_units(&ops, 1);
-    assert_eq!(
-        host.scheduler_reading().wakes,
-        wakes,
-        "a wake, not the retry deadline, asked the store again"
-    );
-    assert!(host.scheduler_reading().deadlines >= 1);
-    drop((leases, host));
-}
+fn refused_and_unwound_units_retry_at_deadline_without_losing_deadline() {
+    for (panic_instead, label) in [(false, "refused"), (true, "unwound")] {
+        let ops = Arc::new(FakeOps::default());
+        let name = VaultName::new("notes").unwrap();
+        let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
+        if panic_instead {
+            ops.panic_in_lane_unit.store(true, Ordering::SeqCst);
+        } else {
+            ops.refuse_lane_unit.store(true, Ordering::SeqCst);
+        }
+        owe(&ops, &name, 1);
+        host.wake_background();
+        wait_for_units_not_run(&ops, 1);
+        let wakes = host.scheduler_reading().wakes;
+        wait_for_lane_units(&ops, 1);
+        assert_eq!(
+            host.scheduler_reading().wakes,
+            wakes,
+            "{label}: a wake, not the retry deadline, asked the store again"
+        );
+        if !panic_instead {
+            assert!(host.scheduler_reading().deadlines >= 1);
+        }
+        drop((leases, host));
+    }
 
-/// An ask finishing after a refusal cannot overwrite the lane's retry deadline.
-#[test]
-fn an_ask_finishing_after_a_refusal_keeps_its_retry_deadline() {
-    let ops = Arc::new(FakeOps::default());
-    let name = VaultName::new("notes").unwrap();
-    let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
-    let (entered, entering) = std::sync::mpsc::channel();
-    let (resume, resumed) = std::sync::mpsc::channel();
-    host.shared.scheduler.run_before_next_sleep(move || {
-        entered.send(()).unwrap();
-        resumed.recv_timeout(Duration::from_secs(10)).unwrap();
-    });
-    let began = Instant::now();
-    ops.refuse_lane_unit.store(true, Ordering::SeqCst);
-    owe(&ops, &name, 1);
-    let turns = host.lane_reading().turns;
-    host.wake_background();
-    entering.recv_timeout(Duration::from_secs(10)).unwrap();
-    wait_for_units_not_run(&ops, 1);
-    wait_for_lane_turns(&host, turns + 1);
-    let wakes = host.scheduler_reading().wakes;
-    let deadlines = host.scheduler_reading().deadlines;
-    assert!(began.elapsed() < super::super::lane::BACKGROUND_RETRY_AFTER);
-    resume.send(()).unwrap();
-    wait_for_lane_units(&ops, 1);
-    assert_eq!(host.scheduler_reading().wakes, wakes);
-    assert!(host.scheduler_reading().deadlines > deadlines);
-    drop((leases, host));
-}
-
-/// **A store whose turn unwound is queued again.** The unwind is caught at
-/// the lane's seam and takes none of the work owed; the store is asked again
-/// at the retry deadline, with no wake, and its unit runs.
-#[test]
-fn a_store_whose_turn_unwound_is_queued_again() {
-    let ops = Arc::new(FakeOps::default());
-    let name = VaultName::new("notes").unwrap();
-    let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
-    ops.panic_in_lane_unit.store(true, Ordering::SeqCst);
-    owe(&ops, &name, 1);
-    host.wake_background();
-    wait_for_units_not_run(&ops, 1);
-    let wakes = host.scheduler_reading().wakes;
-    wait_for_lane_units(&ops, 1);
-    assert_eq!(
-        host.scheduler_reading().wakes,
-        wakes,
-        "a wake, not the retry deadline, asked the store again"
-    );
-    drop((leases, host));
+    // An ask finishing after a refusal cannot overwrite the lane's retry deadline.
+    {
+        let ops = Arc::new(FakeOps::default());
+        let name = VaultName::new("notes").unwrap();
+        let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
+        let (entered, entering) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        host.shared.scheduler.run_before_next_sleep(move || {
+            entered.send(()).unwrap();
+            resumed.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        let began = Instant::now();
+        ops.refuse_lane_unit.store(true, Ordering::SeqCst);
+        owe(&ops, &name, 1);
+        let turns = host.lane_reading().turns;
+        host.wake_background();
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        wait_for_units_not_run(&ops, 1);
+        wait_for_lane_turns(&host, turns + 1);
+        let wakes = host.scheduler_reading().wakes;
+        let deadlines = host.scheduler_reading().deadlines;
+        assert!(began.elapsed() < super::super::lane::BACKGROUND_RETRY_AFTER);
+        resume.send(()).unwrap();
+        wait_for_lane_units(&ops, 1);
+        assert_eq!(host.scheduler_reading().wakes, wakes);
+        assert!(host.scheduler_reading().deadlines > deadlines);
+        drop((leases, host));
+    }
 }
 
 /// Record that `name`'s entry stands on the store lifetime `epoch`, as a leg
@@ -418,55 +381,48 @@ fn wait_for_lane_turns(host: &Host<Arc<FakeOps>>, count: u64) {
     .unwrap_or_else(|failure| panic!("{failure}"));
 }
 
-/// **Damage a feed read meets is judged for the store lifetime it read, and
-/// schedules the rebuild once.** The entry stands on the lifetime the unit
-/// read: the verdict is published and the rebuild runs, and it runs once.
+/// **Feed-read damage is judged against the entry's current store lifetime or,
+/// when unrecorded, the ops' lifetime: matching lifetimes schedule one rebuild
+/// while stale lifetimes schedule nothing.**
 #[test]
-fn damage_a_feed_read_meets_schedules_the_rebuild_once() {
-    let ops = Arc::new(FakeOps::default());
-    let name = VaultName::new("notes").unwrap();
-    let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
-    stand_on(&host, &name, "lifetime-a");
-    ops.block_rebuild.store(true, Ordering::SeqCst);
-    *ops.lane_unit_damage.lock().unwrap() = Some("lifetime-a".to_string());
-    owe(&ops, &name, 1);
-    host.wake_background();
+fn feed_damage_judges_against_current_or_ops_store_lifetime() {
+    // Matching entry store lifetime publishes verdict and rebuilds once.
+    {
+        let ops = Arc::new(FakeOps::default());
+        let name = VaultName::new("notes").unwrap();
+        let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
+        stand_on(&host, &name, "lifetime-a");
+        ops.block_rebuild.store(true, Ordering::SeqCst);
+        *ops.lane_unit_damage.lock().unwrap() = Some("lifetime-a".to_string());
+        owe(&ops, &name, 1);
+        host.wake_background();
 
-    wait_for_flag("rebuild_started", &ops.rebuild_started);
-    assert_eq!(host.state(&name), answered(damaged_by_the_feed()));
-    ops.rebuild_release.store(true, Ordering::SeqCst);
-    wait_for_state(&host, &name, TrustState::Ready);
-    wait_for_lane_units(&ops, 1);
-    assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 1);
-    drop((leases, host));
-}
+        wait_for_flag("rebuild_started", &ops.rebuild_started);
+        assert_eq!(host.state(&name), answered(damaged_by_the_feed()));
+        ops.rebuild_release.store(true, Ordering::SeqCst);
+        wait_for_state(&host, &name, TrustState::Ready);
+        wait_for_lane_units(&ops, 1);
+        assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 1);
+        drop((leases, host));
+    }
 
-/// **A verdict over a store lifetime the entry no longer stands on schedules
-/// nothing.** The unit read a lifetime a rebuild has since replaced: its turn
-/// ends with the entry still serving and no rebuild scheduled.
-#[test]
-fn damage_a_feed_read_meets_in_an_old_lifetime_schedules_nothing() {
-    let ops = Arc::new(FakeOps::default());
-    let name = VaultName::new("notes").unwrap();
-    let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
-    stand_on(&host, &name, "lifetime-b");
-    *ops.lane_unit_damage.lock().unwrap() = Some("lifetime-a".to_string());
-    owe(&ops, &name, 1);
-    host.wake_background();
+    // Stale entry store lifetime schedules nothing and stays Ready.
+    {
+        let ops = Arc::new(FakeOps::default());
+        let name = VaultName::new("notes").unwrap();
+        let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
+        stand_on(&host, &name, "lifetime-b");
+        *ops.lane_unit_damage.lock().unwrap() = Some("lifetime-a".to_string());
+        owe(&ops, &name, 1);
+        host.wake_background();
 
-    wait_for_lane_turns(&host, 1);
-    assert_eq!(host.state(&name), answered(TrustState::Ready));
-    assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 0);
-    drop((leases, host));
-}
+        wait_for_lane_turns(&host, 1);
+        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 0);
+        drop((leases, host));
+    }
 
-/// **Where the entry records no store reading, the ops answer for the
-/// lifetime.** A host that composes no engine records none, and its store's
-/// verification still reads one lifetime: the ops' own binding of it decides.
-/// A verdict over the lifetime the ops hold schedules the rebuild once; one
-/// over another lifetime schedules nothing.
-#[test]
-fn damage_a_unit_meets_is_judged_by_the_ops_lifetime_where_the_entry_records_none() {
+    // When entry records no store reading, ops' held lifetime decides.
     for (held, rebuilds) in [("lifetime-a", 1), ("lifetime-b", 0)] {
         let ops = Arc::new(FakeOps::default());
         let name = VaultName::new("notes").unwrap();
@@ -483,94 +439,89 @@ fn damage_a_unit_meets_is_judged_by_the_ops_lifetime_where_the_entry_records_non
     }
 }
 
-/// **A verdict a unit in flight brings back after its entry's stance moved to
-/// refuse schedules nothing.** The unit read the lifetime the entry still
-/// stands on, and no rebuild is owed or held: the entry's trust was withdrawn
-/// for an environmental refusal while the unit ran, so only the refusing
-/// stance tells the judgment that the verdict is not this entry's to act on.
+/// **In-flight feed damage returning after the stance moves to refuse or while
+/// a rebuild is already running schedules no extra rebuild and carries no
+/// stale verdict.**
 #[test]
-fn damage_a_feed_read_meets_after_the_stance_refuses_schedules_nothing() {
-    let ops = Arc::new(FakeOps::default());
-    let name = VaultName::new("notes").unwrap();
-    let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
-    stand_on(&host, &name, "lifetime-a");
-    ops.block_lane_unit.store(true, Ordering::SeqCst);
-    *ops.lane_unit_damage.lock().unwrap() = Some("lifetime-a".to_string());
-    owe(&ops, &name, 1);
-    host.wake_background();
-    wait_for_flag("lane_unit_started", &ops.lane_unit_started);
-    let refused = TrustState::untrusted(UntrustedReason::environmental_refusal(
-        "the environment refused the store",
-    ));
+fn in_flight_feed_damage_during_refusal_or_rebuild_schedules_nothing_extra() {
+    // Entry moved to environmental refusal while unit was in flight.
     {
+        let ops = Arc::new(FakeOps::default());
+        let name = VaultName::new("notes").unwrap();
+        let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
+        stand_on(&host, &name, "lifetime-a");
+        ops.block_lane_unit.store(true, Ordering::SeqCst);
+        *ops.lane_unit_damage.lock().unwrap() = Some("lifetime-a".to_string());
+        owe(&ops, &name, 1);
+        host.wake_background();
+        wait_for_flag("lane_unit_started", &ops.lane_unit_started);
+        let refused = TrustState::untrusted(UntrustedReason::environmental_refusal(
+            "the environment refused the store",
+        ));
+        {
+            let entry = host.shared.entries.get(&name).unwrap();
+            let mut state = entry.gate.lock().unwrap();
+            state.trust = refused.clone();
+            assert_eq!(state.read_stance(), ReadStance::Refuse);
+            assert!(!state.owes_a_rung());
+        }
+
+        ops.lane_unit_release.store(true, Ordering::SeqCst);
+        wait_for_lane_turns(&host, 1);
+        assert_eq!(host.state(&name), answered(refused));
+        assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 0);
         let entry = host.shared.entries.get(&name).unwrap();
-        let mut state = entry.gate.lock().unwrap();
-        state.trust = refused.clone();
-        assert_eq!(state.read_stance(), ReadStance::Refuse);
-        assert!(!state.owes_a_rung());
+        assert!(
+            entry
+                .gate
+                .lock()
+                .unwrap()
+                .damage_met_under_a_claim
+                .is_none(),
+            "the verdict was carried for a later publication"
+        );
+        drop((leases, host));
     }
 
-    ops.lane_unit_release.store(true, Ordering::SeqCst);
-    wait_for_lane_turns(&host, 1);
-    assert_eq!(host.state(&name), answered(refused));
-    assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 0);
-    let entry = host.shared.entries.get(&name).unwrap();
-    assert!(
-        entry
-            .gate
-            .lock()
-            .unwrap()
-            .damage_met_under_a_claim
-            .is_none(),
-        "the verdict was carried for a later publication"
-    );
-    drop((leases, host));
-}
+    // Rebuild already in flight while unit returns a damage verdict.
+    {
+        let ops = Arc::new(FakeOps::default());
+        let name = VaultName::new("notes").unwrap();
+        let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
+        stand_on(&host, &name, "lifetime-a");
+        ops.block_lane_unit.store(true, Ordering::SeqCst);
+        *ops.lane_unit_damage.lock().unwrap() = Some("lifetime-a".to_string());
+        owe(&ops, &name, 1);
+        host.wake_background();
+        wait_for_flag("lane_unit_started", &ops.lane_unit_started);
 
-/// **A verdict a unit in flight brings back while the rebuild runs schedules
-/// no second rebuild.** The unit read the lifetime the entry still records —
-/// a rebuild in flight has not yet recorded the store that replaces it — so
-/// only the entry's refusing stance tells the verdict is stale: the rebuild
-/// ends at `Ready`, and it is the only one.
-#[test]
-fn damage_a_feed_read_meets_during_a_rebuild_schedules_no_second_rebuild() {
-    let ops = Arc::new(FakeOps::default());
-    let name = VaultName::new("notes").unwrap();
-    let (host, leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
-    stand_on(&host, &name, "lifetime-a");
-    ops.block_lane_unit.store(true, Ordering::SeqCst);
-    *ops.lane_unit_damage.lock().unwrap() = Some("lifetime-a".to_string());
-    owe(&ops, &name, 1);
-    host.wake_background();
-    wait_for_flag("lane_unit_started", &ops.lane_unit_started);
+        ops.block_rebuild.store(true, Ordering::SeqCst);
+        let hold = host
+            .begin_read(&name)
+            .expect("a ready entry answers a read");
+        host.withdraw_for_read_damage(&hold, "the store is damaged".to_string());
+        drop(hold);
+        wait_for_flag("rebuild_started", &ops.rebuild_started);
 
-    // A read meets the damage first, and its rebuild is under way.
-    ops.block_rebuild.store(true, Ordering::SeqCst);
-    let hold = host
-        .begin_read(&name)
-        .expect("a ready entry answers a read");
-    host.withdraw_for_read_damage(&hold, "the store is damaged".to_string());
-    drop(hold);
-    wait_for_flag("rebuild_started", &ops.rebuild_started);
-
-    ops.lane_unit_release.store(true, Ordering::SeqCst);
-    wait_for_lane_turns(&host, 1);
-    ops.rebuild_release.store(true, Ordering::SeqCst);
-    wait_for_state(&host, &name, TrustState::Ready);
-    assert_eq!(
-        ops.rebuilds.load(Ordering::SeqCst),
-        1,
-        "a stale verdict scheduled a second rebuild"
-    );
-    let entry = host.shared.entries.get(&name).unwrap();
-    assert!(
-        entry
-            .gate
-            .lock()
-            .unwrap()
-            .damage_met_under_a_claim
-            .is_none(),
-        "a stale verdict is carried to the end of the rebuild"
-    );
-    drop((leases, host));
+        ops.lane_unit_release.store(true, Ordering::SeqCst);
+        wait_for_lane_turns(&host, 1);
+        ops.rebuild_release.store(true, Ordering::SeqCst);
+        wait_for_state(&host, &name, TrustState::Ready);
+        assert_eq!(
+            ops.rebuilds.load(Ordering::SeqCst),
+            1,
+            "a stale verdict scheduled a second rebuild"
+        );
+        let entry = host.shared.entries.get(&name).unwrap();
+        assert!(
+            entry
+                .gate
+                .lock()
+                .unwrap()
+                .damage_met_under_a_claim
+                .is_none(),
+            "a stale verdict is carried to the end of the rebuild"
+        );
+        drop((leases, host));
+    }
 }

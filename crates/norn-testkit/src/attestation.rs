@@ -161,40 +161,21 @@ fn parse(line: &str) -> Option<ArmHit> {
 mod tests {
     use super::*;
 
-    /// A write-seam record's path is percent-encoded where it writes it, so a
-    /// path holding a space or an `=` stays one field.
     #[test]
-    fn a_write_record_with_an_encoded_path_is_one_field_each() {
+    fn record_parsing_handles_encoded_paths_empty_lines_and_attestation_checks() {
         let hit = parse("seam=norn-fs/write stage=swap ordinal=2 path=a%20b/c%3Dd.md answer=ends")
             .expect("a record");
+        assert_eq!(hit.get(SEAM), Some("norn-fs/write"));
         assert_eq!(hit.get("path"), Some("a%20b/c%3Dd.md"));
         assert_eq!(hit.get("ordinal"), Some("2"));
-        assert_eq!(hit.get("answer"), Some("ends"));
-    }
-
-    #[test]
-    fn a_record_is_read_field_by_field() {
-        let hit = parse("seam=norn-fs/write stage=swap answer=ends").expect("a record");
-        assert_eq!(hit.get(SEAM), Some("norn-fs/write"));
-        assert_eq!(hit.get("stage"), Some("swap"));
         assert_eq!(hit.get("missing"), None);
         assert!(hit.carries(&[("stage", "swap"), ("answer", "ends")]));
         assert!(!hit.carries(&[("stage", "create")]));
-    }
 
-    /// A line saying nothing is not a record. A child that wrote a blank line,
-    /// or a trailing newline, has not attested to reaching anything.
-    #[test]
-    fn a_line_with_no_field_is_no_record() {
         assert_eq!(parse(""), None);
         assert_eq!(parse("   "), None);
         assert_eq!(parse("no-fields-here"), None);
-    }
 
-    /// The absence assertion is what a bypassed-hook pin rests on, so it has to
-    /// hold over a reading that found nothing at all.
-    #[test]
-    fn nothing_recorded_reaches_nothing() {
         let empty = Attestation::default();
         assert!(!empty.holds(&[(SEAM, "norn-fs/write")]));
         empty.assert_never_reached("an unarmed run", &[(SEAM, "norn-fs/write")]);

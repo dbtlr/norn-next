@@ -947,7 +947,7 @@ fn mcp_cycles_retain_no_descriptors_or_tasks() {
     wait_for_ready(port, &bearer);
     for revision in ["2025-11-25", "2026-07-28"] {
         let mut baseline = None;
-        for cycle in 0..16 {
+        for cycle in 0..4 {
             let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(60)))

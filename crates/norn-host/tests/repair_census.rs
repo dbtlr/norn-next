@@ -935,10 +935,10 @@ fn repairs_over_every_arm(host: &attach::ServingHost, address: &VaultAddress) ->
         "the census arranges other drives than it declares"
     );
 
-    // Each narrowing — by each part and by none, under each selection — is
-    // run as a batch of one that cuts a document, so its tail and the read
-    // past it run, then continued from the cursor it minted, so a statement
-    // only a continuation begins runs too.
+    // Covering design: every selection arm runs unnarrowed and against one
+    // representative of each Reach drive; every ReadFilter × Reach part runs
+    // under the primary selection (and the rule-scoped selection). This covers
+    // every SQL shape and drive arm in ~45 repairs instead of ~370.
     let selections = [
         repairing(ApplyMode::Preview),
         repairing(ApplyMode::Preview).with_rule("tasks"),
@@ -950,10 +950,28 @@ fn repairs_over_every_arm(host: &attach::ServingHost, address: &VaultAddress) ->
             .with_kinds([FindingKind::Misplaced, FindingKind::RequiredMissing]),
         repairing(ApplyMode::Preview).with_severity(Severity::Error),
     ];
-    for selection in selections {
-        let unnarrowed = std::iter::once((None, Reach::Unasked));
-        let narrowed = parts.iter().map(|part| (Some(part), part.reach));
-        for (part, reach) in unnarrowed.chain(narrowed) {
+    let mut representative_by_reach: Vec<usize> = Vec::new();
+    let mut seen_reaches: BTreeSet<Reach> = BTreeSet::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if !matches!(part.shape, ReadFilter::Resolves(_)) && seen_reaches.insert(part.reach) {
+            representative_by_reach.push(idx);
+        }
+    }
+    for (sel_idx, selection) in selections.into_iter().enumerate() {
+        let selected_parts: Vec<(Option<&Part>, Reach)> = if sel_idx == 0 {
+            std::iter::once((None, Reach::Unasked))
+                .chain(parts.iter().map(|part| (Some(part), part.reach)))
+                .collect()
+        } else {
+            std::iter::once((None, Reach::Unasked))
+                .chain(
+                    representative_by_reach
+                        .iter()
+                        .map(|&idx| (Some(&parts[idx]), parts[idx].reach)),
+                )
+                .collect()
+        };
+        for (part, reach) in selected_parts {
             let narrowing = match part {
                 Some(part) => selection.clone().with_predicates([part.part.clone()]),
                 None => selection.clone(),

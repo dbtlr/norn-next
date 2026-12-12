@@ -2,9 +2,8 @@
 //!
 //! Every case here works over a [`Scratch`]: two temporary base directories
 //! standing in for the XDG bases, and the [`ConfigDirs`] built over them. No
-//! case reads or sets an environment variable — that is the one entry point
-//! the environment suite exercises, and it lives in its own binary so that
-//! nothing here runs beside a process-wide write.
+//! case mutates process-wide environment variables in-process: `environment`
+//! spawns isolated child processes with explicit `.env(...)` bindings.
 
 use std::path::{Path, PathBuf};
 

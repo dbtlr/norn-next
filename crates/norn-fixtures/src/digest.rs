@@ -210,23 +210,30 @@ mod tests {
     }
 
     #[test]
-    fn matches_the_published_vectors() {
-        assert_eq!(
-            digest_of(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            digest_of(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            digest_of(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-    }
+    fn sha256_matches_published_vectors_and_streaming_boundaries() {
+        for (input, expected) in [
+            (
+                b"".as_slice(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc".as_slice(),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_slice(),
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ] {
+            assert_eq!(digest_of(input), expected);
+        }
 
-    #[test]
-    fn is_independent_of_how_the_input_is_split() {
+        // 1000 bytes crosses several 64-byte blocks and the padding boundary.
+        assert_eq!(
+            digest_of(&vec![b'a'; 1000]),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
+
         let mut whole = Sha256::new();
         whole.update(b"the quick brown fox jumps over the lazy dog");
         let mut split = Sha256::new();
@@ -234,16 +241,6 @@ mod tests {
         split.update(b"fox jumps over ");
         split.update(b"the lazy dog");
         assert_eq!(whole.finish(), split.finish());
-    }
-
-    #[test]
-    fn spans_a_multi_block_message() {
-        // 1000 bytes crosses several 64-byte blocks and the padding boundary.
-        let input = vec![b'a'; 1000];
-        assert_eq!(
-            digest_of(&input),
-            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
-        );
     }
 
     #[test]

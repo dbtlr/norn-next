@@ -285,45 +285,26 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_stat_parser_uses_the_start_field_after_a_name_with_a_closing_parenthesis() {
-        let stat = "41 (worker) name) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987 20";
-        assert_eq!(linux_start_ticks(41, stat).unwrap(), 987);
-    }
+    fn linux_stat_parser_handles_parentheses_non_utf8_and_malformed_lines() {
+        let start = "41 (worker) name) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987 20";
+        assert_eq!(linux_start_ticks(41, start).unwrap(), 987);
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_stat_reads_state_and_group_after_a_name_holding_parentheses() {
-        let stat = b"4242 (a) (b) c)) Z 1 4200 4200 0 -1 4194560 0 0\n";
-        let stat = LinuxStat::parse(4242, stat).unwrap();
+        let parens =
+            LinuxStat::parse(4242, b"4242 (a) (b) c)) Z 1 4200 4200 0 -1 4194560 0 0\n").unwrap();
+        assert_eq!(parens.state().unwrap(), b'Z');
+        assert_eq!(parens.pgrp().unwrap(), 4200);
 
-        assert_eq!(stat.state().unwrap(), b'Z');
-        assert_eq!(stat.pgrp().unwrap(), 4200);
-    }
+        let raw = LinuxStat::parse(4242, b"4242 (\xff\xfe) S 1 4200 4200").unwrap();
+        assert_eq!(raw.pgrp().unwrap(), 4200);
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_stat_reads_fields_after_a_name_that_is_not_text() {
-        let stat = b"4242 (\xff\xfe) S 1 4200 4200";
-        let stat = LinuxStat::parse(4242, stat).unwrap();
-
-        assert_eq!(stat.pgrp().unwrap(), 4200);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_truncated_or_malformed_linux_stat_line_yields_no_state_and_group() {
         assert!(LinuxStat::parse(4242, b"4242 (sleep").is_err());
-        for stat in [
+        for bad in [
             &b"4242 (sleep) S 1"[..],
             b"4242 (sleep) S 1 x",
             b"4242 (sleep) SS 1 4200",
         ] {
-            let stat = LinuxStat::parse(4242, stat).unwrap();
-            assert!(
-                stat.state().is_err() || stat.pgrp().is_err(),
-                "{:?}",
-                stat.after_name
-            );
+            let parsed = LinuxStat::parse(4242, bad).unwrap();
+            assert!(parsed.state().is_err() || parsed.pgrp().is_err());
         }
     }
 }

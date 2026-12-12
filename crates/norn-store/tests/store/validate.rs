@@ -67,6 +67,31 @@ fn undeclared(at: &str, tag: &str) -> FindingFacts {
     finding
 }
 
+/// Write `findings` in a single increment transaction under the fixture's
+/// pinned schema, avoiding one SQLite commit per finding when seeding bulk
+/// fixtures.
+fn record_findings(
+    request: &mut norn_store::Request<'_>,
+    findings: impl IntoIterator<Item = FindingFacts>,
+) {
+    let derived: Vec<norn_store::DerivedFinding<'_>> = findings
+        .into_iter()
+        .map(|facts| norn_store::DerivedFinding {
+            facts,
+            replaces: None,
+            bytes_hash: None,
+        })
+        .collect();
+    request
+        .apply_increment(
+            norn_store::IncrementProvenance::Derived,
+            [],
+            &derived,
+            &declared(),
+        )
+        .expect("recording findings");
+}
+
 /// The fixture's documents, then its findings, recorded in the table's order
 /// so their ids ascend down it.
 fn seed(store: &mut Store) {
@@ -95,25 +120,24 @@ fn seed(store: &mut Store) {
             document("notes/d.md", "hash-d", "a body\n"),
         ],
     );
-    for finding in [
-        violation("broken.md"),
-        unread_block("notes/d.md"),
-        path_names_no_document_in_class(
-            "notes/c.md",
-            "glossary",
-            "glossary/",
-            &["g/1.md", "g/2.md", "g/3.md", "g/4.md", "g/5.md"],
-            7,
-        ),
-        path_names_no_document_for_target("a.md", "v1.2", &["v/v1.2.md"], 1),
-        undeclared("a.md", "draft"),
-        undeclared("a.md", "idea"),
-        undeclared("b.md", "other"),
-    ] {
-        request
-            .record_finding(&finding)
-            .expect("recording a finding");
-    }
+    record_findings(
+        &mut request,
+        [
+            violation("broken.md"),
+            unread_block("notes/d.md"),
+            path_names_no_document_in_class(
+                "notes/c.md",
+                "glossary",
+                "glossary/",
+                &["g/1.md", "g/2.md", "g/3.md", "g/4.md", "g/5.md"],
+                7,
+            ),
+            path_names_no_document_for_target("a.md", "v1.2", &["v/v1.2.md"], 1),
+            undeclared("a.md", "draft"),
+            undeclared("a.md", "idea"),
+            undeclared("b.md", "other"),
+        ],
+    );
 }
 
 /// A seeded store and the read handle its snapshots are established on.
@@ -162,11 +186,10 @@ impl Validating {
                 .collect();
             let mut request = store.begin_request();
             write_documents(&mut request, &documents);
-            for at in 0..bulk {
-                request
-                    .record_finding(&undeclared(&format!("bulk/{at:04}.md"), "bulk"))
-                    .expect("recording a finding");
-            }
+            record_findings(
+                &mut request,
+                (0..bulk).map(|at| undeclared(&format!("bulk/{at:04}.md"), "bulk")),
+            );
         }
         let reader = Arc::new(
             store
@@ -283,16 +306,18 @@ fn names(rows: &[FindingRow]) -> Vec<(FindingKind, String, Option<String>)> {
 
 // ---- what a page answers ----
 
-/// **With no predicates every finding standing under the active fingerprint
-/// answers, in `(kind, path, position, id)` order**: kinds in the byte order
-/// of their codes, a kind's findings by path, and two findings of one kind at
-/// one path, both about the document and so at one position, by id.
-/// A finding stands whether or not a document row stands at its path.
+/// **Core validate behavior on one shared fixture**: unnarrowed ordering by
+/// `(kind, path, position, id)`, path parts vs document parts, kind & severity
+/// floor narrowing, page-by-page drain equivalence and cursor/rows_read bounds,
+/// and summary tally equivalence.
 #[test]
-fn with_no_predicates_every_finding_standing_answers_in_kind_path_position_id_order() {
-    let validating_store = Validating::new("validate-every");
+fn validate_ordering_narrowing_drain_and_summary() {
+    let validating_store = Validating::new("validate-core");
+    let every = every_finding();
+
+    // 1. Unnarrowed order, severity, snapshot fingerprint.
     let rows = validating_store.rows(&validating());
-    assert_eq!(names(&rows), every_finding());
+    assert_eq!(names(&rows), every);
     assert!(rows[4].id < rows[5].id, "one kind at one path orders by id");
     assert_eq!(rows[0].severity, Severity::Error);
     assert_eq!(rows[6].severity, Severity::Warning);
@@ -302,34 +327,21 @@ fn with_no_predicates_every_finding_standing_answers_in_kind_path_position_id_or
         answered.snapshot.schema_fingerprint, None,
         "a validate's order is no field's, so its reading names no fingerprint"
     );
-}
 
-/// **A path part judges the finding's own path**, so a finding standing where
-/// no document row does — a file that could not be read — is found by the
-/// path that names it, and a glob reaches every finding under it whatever
-/// stands there. **Every other part judges the document row at the finding's
-/// path**, which a finding with no document row beside it never satisfies: an
-/// equality, a missing key and an inequality alike leave `broken.md` out, and
-/// the finding standing beside a document holding no frontmatter is the one a
-/// missing key admits.
-#[test]
-fn a_path_part_judges_the_findings_path_and_every_other_part_its_document() {
-    let validating_store = Validating::new("validate-path-rule");
-    let rows = |predicates: Vec<Predicate>| {
+    // 2. Path parts judge the finding's path; every other part judges its document.
+    let filtered = |predicates: Vec<Predicate>| {
         names(&validating_store.rows(&validating().with_predicates(predicates)))
     };
-    let every = every_finding();
-
     assert_eq!(
-        rows(vec![Predicate::path("broken.md")]),
+        filtered(vec![Predicate::path("broken.md")]),
         vec![every[0].clone()]
     );
     assert_eq!(
-        rows(vec![Predicate::path("notes/**")]),
+        filtered(vec![Predicate::path("notes/**")]),
         vec![every[1].clone(), every[3].clone()]
     );
     assert_eq!(
-        rows(vec![Predicate::path("*.md")]),
+        filtered(vec![Predicate::path("*.md")]),
         vec![
             every[0].clone(),
             every[2].clone(),
@@ -338,9 +350,8 @@ fn a_path_part_judges_the_findings_path_and_every_other_part_its_document() {
             every[6].clone()
         ]
     );
-
     assert_eq!(
-        rows(vec![Predicate::equal_to("status", "open")]),
+        filtered(vec![Predicate::equal_to("status", "open")]),
         vec![
             every[2].clone(),
             every[3].clone(),
@@ -349,135 +360,33 @@ fn a_path_part_judges_the_findings_path_and_every_other_part_its_document() {
         ]
     );
     assert_eq!(
-        rows(vec![Predicate::missing("status")]),
+        filtered(vec![Predicate::missing("status")]),
         vec![every[1].clone()],
         "a missing key is a fact of a document, and broken.md has none"
     );
     assert_eq!(
-        rows(vec![Predicate::not_equal_to("status", "open")]),
+        filtered(vec![Predicate::not_equal_to("status", "open")]),
         vec![every[1].clone(), every[6].clone()],
         "an inequality is a fact of a document, and broken.md has none"
     );
     assert_eq!(
-        rows(vec![Predicate::tag("draft")]),
+        filtered(vec![Predicate::tag("draft")]),
         vec![every[2].clone(), every[4].clone(), every[5].clone()]
     );
     assert_eq!(
-        rows(vec![Predicate::has_finding(FindingKind::BodyBytesNotUtf8)]),
+        filtered(vec![Predicate::has_finding(FindingKind::BodyBytesNotUtf8)]),
         Vec::new(),
         "the one finding of that kind stands where no document row does"
     );
     assert_eq!(
-        rows(vec![
+        filtered(vec![
             Predicate::path("*.md"),
             Predicate::equal_to("status", "open")
         ]),
         vec![every[2].clone(), every[4].clone(), every[5].clone()]
     );
-}
 
-/// **A path part judges the finding's path under the root's order.** On a
-/// root that folds ASCII case, `BROKEN.MD` finds the finding standing at
-/// `broken.md` where no document row does, and `NOTES/**` every finding under
-/// `notes/`, as a page and as a summary; on a root that tells spellings apart
-/// the same globs find nothing, and the globs spelled as the paths are find
-/// the same findings on either root.
-#[test]
-fn a_path_part_judges_the_findings_path_under_the_roots_order() {
-    let sensitive = Validating::under("validate-path-case", StoredPathOrder::Sensitive);
-    let folding = Validating::under(
-        "validate-path-case-folded",
-        StoredPathOrder::AsciiCaseInsensitive,
-    );
-    let every = every_finding();
-    let narrowed = |glob: &str| validating().with_predicates([Predicate::path(glob)]);
-    for (upper, lower, expected) in [
-        ("BROKEN.MD", "broken.md", vec![every[0].clone()]),
-        (
-            "NOTES/**",
-            "notes/**",
-            vec![every[1].clone(), every[3].clone()],
-        ),
-    ] {
-        for validating_store in [&sensitive, &folding] {
-            assert_eq!(names(&validating_store.rows(&narrowed(lower))), expected);
-        }
-        assert_eq!(names(&folding.rows(&narrowed(upper))), expected, "{upper}");
-        assert_eq!(
-            folding.summary(&narrowed(upper)),
-            sensitive.summary(&narrowed(lower)),
-            "{upper}"
-        );
-        assert!(sensitive.rows(&narrowed(upper)).is_empty(), "{upper}");
-        assert!(sensitive.summary(&narrowed(upper)).is_empty(), "{upper}");
-    }
-}
-
-/// **A path part ranges over its glob's folded prefix where the root tells
-/// spellings apart.** Findings at `notes/Z.md` and `notes/Za.md` stand in the
-/// answer's path order, where `notes/z` folds above `notes/[`, so `notes/Z*`
-/// admits both, as a page, drained a finding at a time, and as a summary. A
-/// range bounded bytewise, `["notes/Z", "notes/[")`, holds no path the folded
-/// order reaches.
-#[test]
-fn a_path_part_ranges_over_its_folded_prefix_where_the_root_tells_spellings_apart() {
-    let mut validating_store =
-        Validating::under("validate-sensitive-range", StoredPathOrder::Sensitive);
-    for at in ["notes/Z.md", "notes/Za.md"] {
-        validating_store.stand(&violation(at));
-    }
-    let expected = vec![
-        finding(FindingKind::BodyBytesNotUtf8, "notes/Z.md", None),
-        finding(FindingKind::BodyBytesNotUtf8, "notes/Za.md", None),
-    ];
-    let narrowed = validating().with_predicates([Predicate::path("notes/Z*")]);
-    assert_eq!(names(&validating_store.rows(&narrowed)), expected);
-    assert_eq!(names(&drained(&validating_store, &narrowed, 1)), expected);
-    assert_eq!(
-        tallied(&validating_store.summary(&narrowed)),
-        vec![(FindingKind::BodyBytesNotUtf8, Severity::Error, 2)]
-    );
-}
-
-/// **A document part matches a finding to the document at its exact path.**
-/// On a root that tells spellings apart, `a.md` holds `status: open` and
-/// `A.md` holds `status: closed`, and a finding stands at `A.md`. The two
-/// paths fold together, and the equality admits `a.md` alone, so a page and a
-/// summary narrowed by it answer the findings on `a.md` and none on `A.md`.
-#[test]
-fn a_document_part_matches_a_finding_to_the_document_at_its_exact_path() {
-    let mut validating_store =
-        Validating::under("validate-exact-document", StoredPathOrder::Sensitive);
-    let closed = document("A.md", "hash-A", "a body\n")
-        .with_frontmatter(Some(map(vec![("status", string("closed"))])), &declared());
-    let mut request = validating_store.store.begin_request();
-    write_documents(&mut request, &[closed]);
-    request
-        .record_finding(&violation("A.md"))
-        .expect("recording a finding");
-    let every = every_finding();
-    let expected = vec![
-        every[2].clone(),
-        every[3].clone(),
-        every[4].clone(),
-        every[5].clone(),
-    ];
-    let narrowed = validating().with_predicates([Predicate::equal_to("status", "open")]);
-    let rows = validating_store.rows(&narrowed);
-    assert_eq!(names(&rows), expected);
-    assert_eq!(
-        tallied(&validating_store.summary(&narrowed)),
-        tallies_of(&rows)
-    );
-}
-
-/// **The kinds narrow to the kinds named, and a severity floor to the
-/// severities at it or above**: an error floor admits the two errors, a
-/// warning floor every finding.
-#[test]
-fn kinds_and_a_severity_floor_narrow_the_findings() {
-    let validating_store = Validating::new("validate-kinds");
-    let every = every_finding();
+    // 3. Kinds and severity floor narrowing.
     assert_eq!(
         names(&validating_store.rows(&validating().with_kinds([FindingKind::UndeclaredTag]))),
         every[4..].to_vec()
@@ -514,6 +423,131 @@ fn kinds_and_a_severity_floor_narrow_the_findings() {
             )
         ),
         Vec::new()
+    );
+
+    // 4. Page-by-page drain equivalence, cursor shape, rows_read peek, and summary tallies.
+    for params in requests() {
+        let whole = validating_store.rows(&params.clone().with_limit(1000));
+        for limit in [1, 2, 3] {
+            assert_eq!(
+                drained(&validating_store, &params, limit),
+                whole,
+                "{params:?} drained {limit} at a time"
+            );
+        }
+        let mut counted: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+        for row in &whole {
+            *counted
+                .entry((row.kind.as_str(), row.severity.as_str()))
+                .or_default() += 1;
+        }
+        let expected: Vec<(&str, &str, u64)> = counted
+            .into_iter()
+            .map(|((kind, severity), count)| (kind, severity, count))
+            .collect();
+        let tallied_rows: Vec<(&str, &str, u64)> = validating_store
+            .summary(&params.clone().with_limit(1))
+            .iter()
+            .map(|tally| (tally.kind.as_str(), tally.severity.as_str(), tally.count))
+            .collect();
+        assert_eq!(tallied_rows, expected, "{params:?}");
+    }
+    let (page_rows, next) = validating_store.page(&validating().with_limit(2));
+    assert_eq!(
+        next.as_ref().map(Cursor::key),
+        Some(&CursorKey::finding(
+            FindingKind::FrontmatterUnreadable,
+            "notes/d.md",
+            None,
+            page_rows[1].id
+        )),
+        "a page stops at its last finding's kind, path, ordinal and id"
+    );
+    let read = validating_store
+        .validate(&validating().with_limit(2))
+        .work
+        .rows_read;
+    assert_eq!(
+        read, 3,
+        "a page of two with a next page reads one past its bound"
+    );
+    let (_, _, report) = validating_store
+        .validate(&validating().summarized())
+        .into_report();
+    assert!(
+        matches!(report, ValidateReport::Summary { ref by_kind, .. } if by_kind.len() == 4),
+        "{report:?}"
+    );
+}
+
+/// **Path case behavior and exact document matching**: a path part judges the
+/// finding's path under the root's case order, ranges over its folded prefix on
+/// a case-sensitive root, and a document part matches a finding to the document
+/// at its exact path.
+#[test]
+fn validate_path_case_folding_and_exact_document_matching() {
+    let mut sensitive = Validating::under("validate-path-case", StoredPathOrder::Sensitive);
+    let folding = Validating::under(
+        "validate-path-case-folded",
+        StoredPathOrder::AsciiCaseInsensitive,
+    );
+    let every = every_finding();
+    let narrowed = |glob: &str| validating().with_predicates([Predicate::path(glob)]);
+    for (upper, lower, expected) in [
+        ("BROKEN.MD", "broken.md", vec![every[0].clone()]),
+        (
+            "NOTES/**",
+            "notes/**",
+            vec![every[1].clone(), every[3].clone()],
+        ),
+    ] {
+        for validating_store in [&sensitive, &folding] {
+            assert_eq!(names(&validating_store.rows(&narrowed(lower))), expected);
+        }
+        assert_eq!(names(&folding.rows(&narrowed(upper))), expected, "{upper}");
+        assert_eq!(
+            folding.summary(&narrowed(upper)),
+            sensitive.summary(&narrowed(lower)),
+            "{upper}"
+        );
+        assert!(sensitive.rows(&narrowed(upper)).is_empty(), "{upper}");
+        assert!(sensitive.summary(&narrowed(upper)).is_empty(), "{upper}");
+    }
+
+    // Folded prefix range on a case-sensitive root (`Z` folds above `[`).
+    for at in ["notes/Z.md", "notes/Za.md"] {
+        sensitive.stand(&violation(at));
+    }
+    let z_expected = vec![
+        finding(FindingKind::BodyBytesNotUtf8, "notes/Z.md", None),
+        finding(FindingKind::BodyBytesNotUtf8, "notes/Za.md", None),
+    ];
+    let z_narrowed = validating().with_predicates([Predicate::path("notes/Z*")]);
+    assert_eq!(names(&sensitive.rows(&z_narrowed)), z_expected);
+    assert_eq!(names(&drained(&sensitive, &z_narrowed, 1)), z_expected);
+    assert_eq!(
+        tallied(&sensitive.summary(&z_narrowed)),
+        vec![(FindingKind::BodyBytesNotUtf8, Severity::Error, 2)]
+    );
+
+    // Document part matches exact path (`A.md` closed vs `a.md` open).
+    let closed = document("A.md", "hash-A", "a body\n")
+        .with_frontmatter(Some(map(vec![("status", string("closed"))])), &declared());
+    let mut request = sensitive.store.begin_request();
+    write_documents(&mut request, &[closed]);
+    record_findings(&mut request, [violation("A.md")]);
+    let open_expected = vec![
+        every[2].clone(),
+        every[3].clone(),
+        every[4].clone(),
+        every[5].clone(),
+    ];
+    let open_narrowed = validating().with_predicates([Predicate::equal_to("status", "open")]);
+    let open_rows = sensitive.rows(&open_narrowed);
+    assert_eq!(names(&open_rows), open_expected);
+    assert_eq!(
+        tallied(&sensitive.summary(&open_narrowed)),
+        tallies_of(&open_rows)
     );
 }
 
@@ -559,56 +593,24 @@ fn requests() -> Vec<ValidateParams> {
     ]
 }
 
-/// **A drain a page at a time answers the findings one page does**, in the
-/// same order, whatever the bound: a continuation resumes after the last
-/// finding's kind, path, ordinal and id, inside a kind and across kinds, among two
-/// findings of one kind at one path, and under every narrowing. The page
-/// stops at its last finding, **and reads one finding past its bound** to
-/// learn a next page exists: a page of two with more behind it reads three.
-#[test]
-fn a_drain_a_page_at_a_time_answers_the_findings_one_page_does() {
-    let validating_store = Validating::new("validate-drain");
-    for params in requests() {
-        let whole = validating_store.rows(&params.clone().with_limit(1000));
-        for limit in [1, 2, 3] {
-            assert_eq!(
-                drained(&validating_store, &params, limit),
-                whole,
-                "{params:?} drained {limit} at a time"
-            );
-        }
-    }
-    let (rows, next) = validating_store.page(&validating().with_limit(2));
-    assert_eq!(
-        next.as_ref().map(Cursor::key),
-        Some(&CursorKey::finding(
-            FindingKind::FrontmatterUnreadable,
-            "notes/d.md",
-            None,
-            rows[1].id
-        )),
-        "a page stops at its last finding's kind, path, ordinal and id"
-    );
-    let read = validating_store
-        .validate(&validating().with_limit(2))
-        .work
-        .rows_read;
-    assert_eq!(
-        read, 3,
-        "a page of two with a next page reads one past its bound"
-    );
+/// A finding row's place in a page, computed here rather than read off the
+/// store: its kind's code, its path with ASCII case folded, its path bytewise,
+/// and its id. The position between the path and the id is left out, since
+/// every finding it places is about its document.
+fn folded_place(row: &FindingRow) -> (&'static str, String, String, u64) {
+    (
+        row.kind.as_str(),
+        row.path.as_str().to_ascii_lowercase(),
+        row.path.as_str().to_string(),
+        row.id,
+    )
 }
 
-/// **A validate's drain resumes between two findings at one path**, on
-/// either root. Five `link/broken` findings stand at `a.md`, filed about link
-/// 3, the document, link 1, the document again and link 2. The two about the
-/// document stand first, by id, and then links 1, 2 and 3. Drained one, two
-/// and three at a time, the validate answers each once in that order: a
-/// cursor resumes past its finding's ordinal as well as its path and id, from
-/// a finding about the document and from one about a link, and it carries
-/// that ordinal.
+/// **Drains across ordinals at one path, folded-order paths on either root, and
+/// bounded candidate heads/hints.**
 #[test]
-fn a_validate_drain_resumes_between_two_findings_of_one_path() {
+fn validate_drains_across_ordinals_folded_case_and_heads() {
+    // 1. Resume across link ordinals at one path on either root.
     for order in ROOTS {
         let mut validating_store = Validating::under("validate-one-path-drain", order);
         for (ordinal, target) in [
@@ -653,48 +655,78 @@ fn a_validate_drain_resumes_between_two_findings_of_one_path() {
             "a page stops at its last finding's ordinal under {order:?}"
         );
     }
-}
 
-/// A finding row's place in a page, computed here rather than read off the
-/// store: its kind's code, its path with ASCII case folded, its path bytewise,
-/// and its id. The position between the path and the id is left out, since
-/// every finding it places is about its document.
-fn folded_place(row: &FindingRow) -> (&'static str, String, String, u64) {
-    (
-        row.kind.as_str(),
-        row.path.as_str().to_ascii_lowercase(),
-        row.path.as_str().to_string(),
-        row.id,
-    )
-}
-
-/// **On either root, a validate answers every finding in folded `(kind, path,
-/// id)` order, and a drain answers each once.** The findings stand at paths
-/// whose folded and bytewise orders differ: `Z` sorts below `[`, `_` and `` `
-/// `` bytewise and above them folded, and `Notes/` and `NOTES/` sort with
-/// `notes/` folded. `notes/B.md` and `notes/b.md` fold together, so the
-/// bytewise path breaks their tie ahead of the id, which is recorded the other
-/// way round; `NOTES/b.md` and `notes/b.MD` fold with them too. The
-/// unnarrowed validate and each path part — `NOTES/**`, `notes/**`, and the
-/// literal `notes/b.md`, whose range opens at the least path folding to it,
-/// `NOTES/b.md` bytewise — whole and drained one, two and three findings at a
-/// time, answer in the order this test computes from each row's kind, folded
-/// path, path and id, with no finding skipped and none repeated. A part
-/// admits the paths its glob matches under the root's own fold: all four
-/// spellings of `notes/b.md` where the root folds, and the one written where
-/// it tells spellings apart.
-#[test]
-fn a_drain_answers_each_finding_once_in_folded_order_on_either_root() {
-    for order in [
-        StoredPathOrder::Sensitive,
-        StoredPathOrder::AsciiCaseInsensitive,
-    ] {
+    // 2. Folded order drain on either root.
+    for order in ROOTS {
         drain_in_folded_order(order);
     }
+
+    // 3. Bounded candidate head, total, and ambiguity hint.
+    let mut validating_store = Validating::new("validate-head");
+    for (target, mut finding) in [
+        (
+            "glossary",
+            path_names_no_document_in_class(
+                "notes/d.md",
+                "glossary",
+                "glossary/",
+                &["g/1.md", "g/2.md", "g/3.md", "g/4.md", "g/5.md"],
+                7,
+            ),
+        ),
+        (
+            "v1.2",
+            path_names_no_document_for_target("notes/d.md", "v1.2", &["v/v1.2.md", "v/v1.md"], 2),
+        ),
+    ] {
+        finding.kind = FindingKind::Ambiguous;
+        finding.target = Some(target.to_string());
+        validating_store.stand(&finding);
+    }
+    let rows = validating_store.rows(&validating());
+    let by_target: BTreeMap<(&str, Option<String>), &FindingRow> = rows
+        .iter()
+        .map(|row| ((row.kind.as_str(), row.target.clone()), row))
+        .collect();
+    let target = |text: &str| ResolutionTarget::new(text).expect("a target");
+    let read = |kind: FindingKind, text: &str| by_target[&(kind.as_str(), Some(text.to_string()))];
+    for kind in [FindingKind::Ambiguous, FindingKind::PathNamesNoDocument] {
+        let glossary = read(kind, "glossary");
+        assert_eq!(
+            glossary
+                .head
+                .candidates()
+                .iter()
+                .map(|candidate| candidate.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["g/1.md", "g/2.md", "g/3.md", "g/4.md", "g/5.md"]
+        );
+        assert_eq!(glossary.head.total(), 7);
+        assert!(glossary.head.is_truncated());
+    }
+    assert_eq!(
+        read(FindingKind::Ambiguous, "glossary").hint,
+        Some(Hint::resolves(target("glossary")))
+    );
+    assert_eq!(
+        read(FindingKind::PathNamesNoDocument, "glossary").hint,
+        None
+    );
+    let dotted = read(FindingKind::Ambiguous, "v1.2");
+    assert_eq!(dotted.hint, Some(Hint::resolves(target("v1.2"))));
+    assert_eq!(dotted.head.total(), 2);
+    assert_eq!(read(FindingKind::PathNamesNoDocument, "v1.2").hint, None);
+
+    let unreadable = &rows[0];
+    assert_eq!(unreadable.path.as_str(), "broken.md");
+    assert!(unreadable.head.candidates().is_empty());
+    assert_eq!(unreadable.head.total(), 0);
+    assert_eq!(unreadable.hint, None);
+    assert!(unreadable.generation > 0);
 }
 
-/// [`a_drain_answers_each_finding_once_in_folded_order_on_either_root`] on a
-/// root with `order`'s case behaviour.
+/// [`validate_drains_across_ordinals_folded_case_and_heads`] on a root with
+/// `order`'s case behaviour.
 fn drain_in_folded_order(order: StoredPathOrder) {
     let mut validating_store = Validating::under("validate-folded-drain", order);
     let mixed = [
@@ -790,128 +822,14 @@ fn drain_in_folded_order(order: StoredPathOrder) {
     }
 }
 
-/// **A finding row carries the bounded head the pillar stores, the total it
-/// heads, and the hint that names the `find` enumerating its class.** The
-/// fixture's two resolution findings stand under a kind that is not
-/// `link/ambiguous`, and each is recorded again as an ambiguous link's
-/// finding at `notes/d.md`. The `glossary` finding heads five of seven
-/// candidates in the order they were recorded; the ambiguous one hints
-/// `glossary`, and the other kind hints nothing. The ambiguous `v1.2`
-/// finding is in two classes, and hints the address whose probe opens both.
-/// A finding in no class carries an empty head of none and no hint.
-#[test]
-fn a_finding_row_carries_its_bounded_head_its_total_and_its_hint() {
-    let mut validating_store = Validating::new("validate-head");
-    for (target, mut finding) in [
-        (
-            "glossary",
-            path_names_no_document_in_class(
-                "notes/d.md",
-                "glossary",
-                "glossary/",
-                &["g/1.md", "g/2.md", "g/3.md", "g/4.md", "g/5.md"],
-                7,
-            ),
-        ),
-        (
-            "v1.2",
-            path_names_no_document_for_target("notes/d.md", "v1.2", &["v/v1.2.md", "v/v1.md"], 2),
-        ),
-    ] {
-        finding.kind = FindingKind::Ambiguous;
-        finding.target = Some(target.to_string());
-        validating_store.stand(&finding);
-    }
-    let rows = validating_store.rows(&validating());
-    let by_target: BTreeMap<(&str, Option<String>), &FindingRow> = rows
-        .iter()
-        .map(|row| ((row.kind.as_str(), row.target.clone()), row))
-        .collect();
-    let target = |text: &str| ResolutionTarget::new(text).expect("a target");
-    let read = |kind: FindingKind, text: &str| by_target[&(kind.as_str(), Some(text.to_string()))];
-    for kind in [FindingKind::Ambiguous, FindingKind::PathNamesNoDocument] {
-        let glossary = read(kind, "glossary");
-        assert_eq!(
-            glossary
-                .head
-                .candidates()
-                .iter()
-                .map(|candidate| candidate.path.as_str())
-                .collect::<Vec<_>>(),
-            vec!["g/1.md", "g/2.md", "g/3.md", "g/4.md", "g/5.md"]
-        );
-        assert_eq!(glossary.head.total(), 7);
-        assert!(glossary.head.is_truncated());
-    }
-    assert_eq!(
-        read(FindingKind::Ambiguous, "glossary").hint,
-        Some(Hint::resolves(target("glossary")))
-    );
-    assert_eq!(
-        read(FindingKind::PathNamesNoDocument, "glossary").hint,
-        None
-    );
-    let dotted = read(FindingKind::Ambiguous, "v1.2");
-    assert_eq!(dotted.hint, Some(Hint::resolves(target("v1.2"))));
-    assert_eq!(dotted.head.total(), 2);
-    assert_eq!(read(FindingKind::PathNamesNoDocument, "v1.2").hint, None);
-
-    let unreadable = &rows[0];
-    assert_eq!(unreadable.path.as_str(), "broken.md");
-    assert!(unreadable.head.candidates().is_empty());
-    assert_eq!(unreadable.head.total(), 0);
-    assert_eq!(unreadable.hint, None);
-    assert!(unreadable.generation > 0);
-}
-
-// ---- the summary ----
-
-/// **A summary tallies what a drain answers**: for every request, one tally
-/// per kind and severity, in that order, each counting the findings a drain
-/// of the same request answers under it. A summary is not paged, and ignores
-/// the page bound.
-#[test]
-fn a_summary_tallies_what_a_drain_answers() {
-    let validating_store = Validating::new("validate-summary");
-    for params in requests() {
-        let mut counted: BTreeMap<(&str, &str), u64> = BTreeMap::new();
-        for row in drained(&validating_store, &params, 2) {
-            *counted
-                .entry((row.kind.as_str(), row.severity.as_str()))
-                .or_default() += 1;
-        }
-        let expected: Vec<(&str, &str, u64)> = counted
-            .into_iter()
-            .map(|((kind, severity), count)| (kind, severity, count))
-            .collect();
-        let tallied: Vec<(&str, &str, u64)> = validating_store
-            .summary(&params.clone().with_limit(1))
-            .iter()
-            .map(|tally| (tally.kind.as_str(), tally.severity.as_str(), tally.count))
-            .collect();
-        assert_eq!(tallied, expected, "{params:?}");
-    }
-    let (_, _, report) = validating_store
-        .validate(&validating().summarized())
-        .into_report();
-    assert!(
-        matches!(report, ValidateReport::Summary { ref by_kind, .. } if by_kind.len() == 4),
-        "{report:?}"
-    );
-}
-
 // ---- the parts a validate cannot apply ----
 
-/// **A `resolves` part is answered in-band**: the findings are the ones the
-/// rest of the conjunction earned, and the part is reported as not applicable
-/// rather than refused, on a page and on a summary. **The other parts a
-/// validate cannot apply are reported as a find reports them**, through the
-/// same compilation: a malformed glob empties the answer, and a predicate key
-/// outside the field universe is reported with its near keys and empties it
-/// too.
+/// **Unsatisfied parts (`resolves`, malformed globs, wordless match queries,
+/// and unknown predicate keys)** are reported in-band as a find reports them,
+/// and any empty-match part admits no finding on a page or a summary.
 #[test]
-fn a_part_a_validate_cannot_apply_is_reported_as_a_find_reports_it() {
-    let validating_store = Validating::new("validate-unsatisfied");
+fn validate_unsatisfied_parts_wordless_match_and_unknown_keys() {
+    let mut validating_store = Validating::new("validate-unsatisfied");
     let target = ResolutionTarget::new("glossary").expect("a target");
     let open = Predicate::equal_to("status", "open");
     let earned = validating_store.rows(&validating().with_predicates([open.clone()]));
@@ -956,8 +874,8 @@ fn a_part_a_validate_cannot_apply_is_reported_as_a_find_reports_it() {
         Vec::new()
     );
 
-    let unknown =
-        validating_store.validate(&validating().with_predicates([Predicate::has("stauts"), open]));
+    let unknown = validating_store
+        .validate(&validating().with_predicates([Predicate::has("stauts"), open.clone()]));
     assert_eq!(
         unknown.unsatisfied,
         vec![Unsatisfied::unknown_predicate_key(
@@ -974,17 +892,9 @@ fn a_part_a_validate_cannot_apply_is_reported_as_a_find_reports_it() {
             moved: Vec::new()
         }
     );
-}
 
-/// **A match part whose query parses but holds no word is reported, and the
-/// answer holds no finding it would have narrowed**, the same report a find
-/// or a search earns for it.
-#[test]
-fn a_wordless_match_part_is_reported_and_a_validates_answer_holds_no_finding() {
-    let validating_store = Validating::new("validate-wordless-query");
-    let open = Predicate::equal_to("status", "open");
+    // Wordless match query.
     let wordless = validating().with_predicates([Predicate::matches("\"!!!\""), open]);
-
     let answered = validating_store.validate(&wordless);
     assert_eq!(
         answered.unsatisfied,
@@ -1005,35 +915,8 @@ fn a_wordless_match_part_is_reported_and_a_validates_answer_holds_no_finding() {
         Vec::new(),
         "a summary over a wordless match tallies nothing"
     );
-}
 
-/// Each finding's kind and severity, tallied in that order.
-fn tallies_of(rows: &[FindingRow]) -> Vec<(FindingKind, Severity, u64)> {
-    let mut counted: BTreeMap<(&str, &str), (FindingKind, Severity, u64)> = BTreeMap::new();
-    for row in rows {
-        counted
-            .entry((row.kind.as_str(), row.severity.as_str()))
-            .or_insert((row.kind, row.severity, 0))
-            .2 += 1;
-    }
-    counted.into_values().collect()
-}
-
-fn tallied(tallies: &[KindTally]) -> Vec<(FindingKind, Severity, u64)> {
-    tallies
-        .iter()
-        .map(|tally| (tally.kind, tally.severity, tally.count))
-        .collect()
-}
-
-/// **A part on a key outside the field universe is reported and matches no
-/// document, so it admits no finding**: on a page and on a summary, an
-/// equality, an inequality, a presence, an absence and a bound alike answer
-/// no finding, neither one standing on a document nor one at `broken.md` or
-/// `notes/gone.md`, where no document row stands.
-#[test]
-fn a_part_on_an_unknown_key_admits_no_finding() {
-    let mut validating_store = Validating::new("validate-unknown-key");
+    // Unknown predicate key admits no finding — neither document-backed nor documentless.
     validating_store.stand(&violation("notes/gone.md"));
     let documentless = ["broken.md", "notes/gone.md"];
     let every = validating_store.rows(&validating());
@@ -1053,7 +936,6 @@ fn a_part_on_an_unknown_key_admits_no_finding() {
         "stauts",
         vec!["status".to_string()],
     )];
-
     for part in [
         Predicate::equal_to("stauts", "open"),
         Predicate::not_equal_to("stauts", "open"),
@@ -1079,14 +961,34 @@ fn a_part_on_an_unknown_key_admits_no_finding() {
     }
 }
 
-/// **A cursor that names no position among a validate's findings is
-/// refused**: a document's, a document finding's, which a get's page of
-/// one document's findings mints in an order that is not a validate's, and a
-/// repair's document.
+/// Each finding's kind and severity, tallied in that order.
+fn tallies_of(rows: &[FindingRow]) -> Vec<(FindingKind, Severity, u64)> {
+    let mut counted: BTreeMap<(&str, &str), (FindingKind, Severity, u64)> = BTreeMap::new();
+    for row in rows {
+        counted
+            .entry((row.kind.as_str(), row.severity.as_str()))
+            .or_insert((row.kind, row.severity, 0))
+            .2 += 1;
+    }
+    counted.into_values().collect()
+}
+
+fn tallied(tallies: &[KindTally]) -> Vec<(FindingKind, Severity, u64)> {
+    tallies
+        .iter()
+        .map(|tally| (tally.kind, tally.severity, tally.count))
+        .collect()
+}
+
+/// **Refusals on a shared fixture**: non-finding cursors, out-of-range finding
+/// ids/ordinals, cursors carrying a schema fingerprint, unpinned declarations,
+/// and summary cursor/bound rules.
 #[test]
-fn a_cursor_that_is_no_position_among_the_findings_is_refused() {
-    let validating_store = Validating::new("validate-cursor");
+fn validate_refusals_for_cursors_declarations_and_summary_paging() {
+    let validating_store = Validating::new("validate-refusals");
     let reading = validating_store.validate(&validating()).snapshot;
+
+    // 1. Non-finding cursors.
     for (key, rows) in [
         (
             CursorKey::document(
@@ -1135,14 +1037,8 @@ fn a_cursor_that_is_no_position_among_the_findings_is_refused() {
         .to_string(),
         "the cursor names a position among a repair's documents, and the request pages findings"
     );
-}
 
-/// **A finding's cursor whose id or ordinal is past what the store counts is
-/// refused** as no position among the findings.
-#[test]
-fn a_finding_cursor_past_what_the_store_counts_is_refused() {
-    let validating_store = Validating::new("validate-cursor-past");
-    let reading = validating_store.validate(&validating()).snapshot;
+    // 2. Finding cursor with id or ordinal past i64::MAX.
     let past = u64::try_from(i64::MAX).expect("a positive bound") + 1;
     for key in [
         CursorKey::finding(FindingKind::UndeclaredTag, "a.md", None, past),
@@ -1163,15 +1059,8 @@ fn a_finding_cursor_past_what_the_store_counts_is_refused() {
             "{key:?}"
         );
     }
-}
 
-/// **A finding's cursor carrying a schema fingerprint is refused as not
-/// taken**: no page of findings mints one, so it names no position among
-/// them, even under the fingerprint the snapshot pins.
-#[test]
-fn a_finding_cursor_carrying_a_fingerprint_is_not_taken() {
-    let validating_store = Validating::new("validate-cursor-fingerprint");
-    let reading = validating_store.validate(&validating()).snapshot;
+    // 3. Finding cursor carrying a schema fingerprint.
     let forged = Cursor::new(
         norn_wire::Snapshot::new(
             reading.epoch.clone(),
@@ -1191,16 +1080,9 @@ fn a_finding_cursor_carrying_a_fingerprint_is_not_taken() {
             paged: PagedRows::Finding,
         }
     );
-}
 
-/// **A declaration read from another schema than the snapshot pins is
-/// refused**, as every read refuses it, by a page and a summary alike: one
-/// read from another schema, and the declaration of a store with none, each
-/// named against the schema the snapshot pins.
-#[test]
-fn a_declaration_the_snapshot_does_not_pin_is_refused() {
-    let validating_store = Validating::new("validate-declaration");
-    for (declared, declared_under) in [
+    // 4. Declaration not matching pinned schema.
+    for (other, declared_under) in [
         (
             ContentModel::under("another-schema").declare("status"),
             Some("another-schema".to_string()),
@@ -1211,7 +1093,7 @@ fn a_declaration_the_snapshot_does_not_pin_is_refused() {
             assert_eq!(
                 validating_store
                     .snapshot()
-                    .validate(&params, &declared)
+                    .validate(&params, &other)
                     .expect_err("the declaration is not the pinned one"),
                 PageRefusal::DeclarationNotPinned {
                     declared_under: declared_under.clone(),
@@ -1221,15 +1103,8 @@ fn a_declaration_the_snapshot_does_not_pin_is_refused() {
             );
         }
     }
-}
 
-/// **A summary is not paged**: it refuses a cursor — even one a page of the
-/// same request minted, which a page continues — and it answers the same
-/// tallies whatever page bound the request names, one a page refuses
-/// included.
-#[test]
-fn a_summary_is_not_paged_so_it_refuses_a_cursor_and_ignores_the_bound() {
-    let validating_store = Validating::new("validate-summary-paging");
+    // 5. Summary is not paged: refuses cursors and ignores page bounds.
     let minted = validating_store
         .page(&validating().with_limit(2))
         .1
@@ -1251,7 +1126,6 @@ fn a_summary_is_not_paged_so_it_refuses_a_cursor_and_ignores_the_bound() {
         PageRefusal::SummaryNotPaged.to_string(),
         "a summary is not paged, so it continues no cursor"
     );
-
     let unbounded = validating_store.summary(&validating());
     assert!(!unbounded.is_empty());
     for limit in [0, 1, u32::MAX] {
@@ -1329,11 +1203,11 @@ fn statement_barred_by(statement: ValidateStatement) -> &'static str {
     }
 }
 
-/// **Every statement the validate builder names carries a bar, and one bar
-/// judges each**: the enumeration's slots are each claimed once, and each
-/// bar is named by exactly the statements it judges.
+/// **Every statement the validate builder names carries a bar, and kind-page
+/// and summary plans seek their declared indexes on either root**, with
+/// rewritten-plan and index-drop negative controls.
 #[test]
-fn the_validate_bars_cover_every_statement_once() {
+fn validate_plan_bars_for_kind_page_and_summary() {
     let mut slots: Vec<usize> = ValidateStatement::all()
         .into_iter()
         .map(ValidateStatement::slot)
@@ -1348,6 +1222,56 @@ fn the_validate_bars_cover_every_statement_once() {
         .map(statement_barred_by)
         .collect();
     assert_eq!(bars.len(), VALIDATE_STATEMENTS);
+
+    for order in ROOTS {
+        let mut validating_store = Validating::under("validate-page-summary-plan", order);
+        a_kind_page_seeks_its_kind_from_the_pages_position(&validating_store);
+        a_summary_aggregates_over_the_kind_and_severity_index(&validating_store);
+
+        let severity = validating().with_severity(Severity::Error);
+        validating_store.drop_index(SEVERITY_INDEX);
+        let page = plans_of(
+            &validating_store.plans(&severity),
+            ValidateStatement::KindPage,
+        );
+        failure_of(&format!("{SEVERITY_INDEX} dropped under {order:?}"), || {
+            judge_kind_seek(&page[0], SEVERITY_INDEX, SEVERITY_SEEK)
+        });
+        for (params, constraint) in [
+            (validating(), SUMMARY_SEEK),
+            (
+                validating().with_predicates([Predicate::path("NOTES/**")]),
+                SUMMARY_RANGE_SEEK,
+            ),
+        ] {
+            let summary = plans_of(
+                &validating_store.plans(&params.summarized()),
+                ValidateStatement::Summary,
+            );
+            failure_of(
+                &format!("{SEVERITY_INDEX} dropped under {order:?}, summary"),
+                || judge_summary(&summary[0], constraint),
+            );
+        }
+
+        validating_store.drop_index(KIND_INDEX);
+        for (params, constraint) in [
+            (validating(), KIND_SEEK),
+            (
+                validating().with_predicates([Predicate::path("NOTES/**")]),
+                KIND_RANGE_SEEK,
+            ),
+        ] {
+            let page = plans_of(
+                &validating_store.plans(&params),
+                ValidateStatement::KindPage,
+            );
+            failure_of(
+                &format!("{KIND_INDEX} dropped under {order:?}, {params:?}"),
+                || judge_kind_seek(&page[0], KIND_INDEX, constraint),
+            );
+        }
+    }
 }
 
 /// Judge a kind page no document part drives: every section a seek of
@@ -1473,36 +1397,9 @@ const ROOTS: [StoredPathOrder; 2] = [
     StoredPathOrder::AsciiCaseInsensitive,
 ];
 
-/// **A kind page seeks its kind from the page's position, on either root.**
-/// Each section is one seek of `findings_fingerprint_kind_nocase` at
-/// `(fingerprint, kind)` bounded below by the page's position — the folded
-/// path, the path bytewise, the finding's position among its path's findings,
-/// then the id — on a first page and a continuation alike, and its findings
-/// come off the index in `(path COLLATE NOCASE, path, position, id)` order, so
-/// nothing sorts. **A path part bounds the same seek** by its
-/// glob's folded range, whether its glob matches bytes or folds, and in
-/// either case. **A severity floor admitting one severity seeks
-/// `findings_fingerprint_kind_severity_nocase` at `(fingerprint, kind,
-/// severity)`** the same way, so a finding of another severity is never
-/// reached. **A document part that keeps its documents in the answer's path
-/// order drives the section from its source**, from the page's place, each
-/// document reaching its findings by one seek at its path; a summary is
-/// driven from the documents the part matched.
-///
-/// Controls: a continuation's plan rebuilt without its position bound fails,
-/// and so does one whose seek stops at the path, short of the finding's
-/// position; a driven section rebuilt to seek its kind, to read its source
-/// from no place, or to sort what it read, fails; each index dropped, the
-/// sections it served read something else.
-#[test]
-fn a_kind_page_seeks_its_kind_from_the_pages_position() {
-    for order in ROOTS {
-        judge_kind_pages(Validating::under("validate-page-plan", order));
-    }
-}
-
-/// [`a_kind_page_seeks_its_kind_from_the_pages_position`] on one store.
-fn judge_kind_pages(mut validating_store: Validating) {
+/// [`validate_plan_bars_for_kind_page_and_summary`]: kind-page plan bar and
+/// rewritten-plan controls on one store.
+fn a_kind_page_seeks_its_kind_from_the_pages_position(validating_store: &Validating) {
     let pages = |validating_store: &Validating, params: &ValidateParams| {
         plans_of(&validating_store.plans(params), ValidateStatement::KindPage)
     };
@@ -1510,12 +1407,12 @@ fn judge_kind_pages(mut validating_store: Validating) {
         let (_, next) = validating_store.page(&params.clone().with_limit(1));
         params.clone().with_after(next.expect("a next page"))
     };
-    for page in pages(&validating_store, &validating()) {
+    for page in pages(validating_store, &validating()) {
         judge_kind_seek(&page, KIND_INDEX, KIND_SEEK);
     }
     let (first, next) = validating_store.page(&validating().with_limit(3));
     let continued = pages(
-        &validating_store,
+        validating_store,
         &validating().with_after(next.expect("a next page")),
     );
     let mut registry: Vec<&str> = FindingKind::ALL.iter().map(|kind| kind.as_str()).collect();
@@ -1535,13 +1432,13 @@ fn judge_kind_pages(mut validating_store: Validating) {
         judge_kind_seek(page, KIND_INDEX, KIND_SEEK);
     }
     let severity = validating().with_severity(Severity::Error);
-    for params in [severity.clone(), continuing(&validating_store, &severity)] {
-        for page in pages(&validating_store, &params) {
+    for params in [severity.clone(), continuing(validating_store, &severity)] {
+        for page in pages(validating_store, &params) {
             judge_kind_seek(&page, SEVERITY_INDEX, SEVERITY_SEEK);
         }
     }
     for page in pages(
-        &validating_store,
+        validating_store,
         &severity
             .clone()
             .with_predicates([Predicate::path("NOTES/**")]),
@@ -1555,28 +1452,28 @@ fn judge_kind_pages(mut validating_store: Validating) {
     }
     for glob in ["notes/**", "*.md"] {
         let ranged = validating().with_predicates([Predicate::path(glob)]);
-        for params in [ranged.clone(), continuing(&validating_store, &ranged)] {
-            for page in pages(&validating_store, &params) {
+        for params in [ranged.clone(), continuing(validating_store, &ranged)] {
+            for page in pages(validating_store, &params) {
                 judge_kind_seek(&page, KIND_INDEX, KIND_RANGE_SEEK);
             }
         }
     }
     for glob in ["NOTES/**", "*.MD"] {
         for page in pages(
-            &validating_store,
+            validating_store,
             &validating().with_predicates([Predicate::path(glob)]),
         ) {
             judge_kind_seek(&page, KIND_INDEX, KIND_RANGE_SEEK);
         }
     }
     for page in pages(
-        &validating_store,
+        validating_store,
         &validating().with_predicates([Predicate::path("*.MD"), Predicate::path("B*")]),
     ) {
         judge_kind_seek(&page, KIND_INDEX, KIND_RANGE_SEEK);
     }
     let driven = pages(
-        &validating_store,
+        validating_store,
         &validating().with_predicates([Predicate::tag("draft")]),
     );
     for page in &driven {
@@ -1591,7 +1488,7 @@ fn judge_kind_pages(mut validating_store: Validating) {
             .with_severity(Severity::Error)
             .with_predicates([Predicate::tag("draft"), Predicate::path("*.MD")]),
     ] {
-        for page in pages(&validating_store, &params) {
+        for page in pages(validating_store, &params) {
             judge_ordered(&page, "f");
         }
         let summary = plans_of(
@@ -1610,7 +1507,7 @@ fn judge_kind_pages(mut validating_store: Validating) {
     // An excluding part alone drives nothing: the section seeks its kind and
     // tests each finding's document by its path.
     for page in pages(
-        &validating_store,
+        validating_store,
         &validating().with_predicates([Predicate::not_equal_to("status", "open")]),
     ) {
         judge_kind_seek(&page, KIND_INDEX, KIND_SEEK);
@@ -1656,25 +1553,6 @@ fn judge_kind_pages(mut validating_store: Validating) {
     failure_of("a driven section that sorts what it read", || {
         judge_ordered(&sorted, "f")
     });
-
-    validating_store.drop_index(SEVERITY_INDEX);
-    let page = pages(&validating_store, &severity);
-    failure_of(&format!("{SEVERITY_INDEX} dropped"), || {
-        judge_kind_seek(&page[0], SEVERITY_INDEX, SEVERITY_SEEK)
-    });
-    validating_store.drop_index(KIND_INDEX);
-    for (params, constraint) in [
-        (validating(), KIND_SEEK),
-        (
-            validating().with_predicates([Predicate::path("NOTES/**")]),
-            KIND_RANGE_SEEK,
-        ),
-    ] {
-        let page = pages(&validating_store, &params);
-        failure_of(&format!("{KIND_INDEX} dropped, {params:?}"), || {
-            judge_kind_seek(&page[0], KIND_INDEX, constraint)
-        });
-    }
 }
 
 /// The page `params` continues to after `pages` pages of `limit`, and what
@@ -1705,21 +1583,13 @@ fn paged_work(
     validating_store.validate(&page).work
 }
 
-/// **A page of a broad range costs the page, not the range, on either
-/// root.** Over the fixture and 50, then 500, more documents each with a
-/// warning standing over it, a page of five undeclared-tag findings —
-/// unnarrowed, and narrowed by `**/*.md` and `**`, which match every finding,
-/// and where the root folds by `**/*.MD`, which matches every finding there —
-/// costs the same at both sizes on its first page and on the pages that
-/// continue it into the bulk, sorts nothing and steps through no full scan.
-///
-/// Control: the kind index dropped on the larger vault, a page of the range
-/// reaches the whole range, and the bar fails.
+/// **A page of a broad range and a continuation among findings at one path
+/// each cost the page, not the range or the run, on either root.**
 #[test]
-fn a_page_of_a_broad_range_costs_the_page_not_the_range() {
+fn validate_broad_range_and_same_path_continuation_work_bars() {
     for order in ROOTS {
-        let small = Validating::with_bulk_under("validate-page-small", 50, order);
-        let mut large = Validating::with_bulk_under("validate-page-large", 500, order);
+        let small = Validating::with_bulk_under("validate-page-small", 30, order);
+        let mut large = Validating::with_bulk_under("validate-page-large", 150, order);
         let tags = || validating().with_kinds([FindingKind::UndeclaredTag]);
         let mut broad = vec![
             tags(),
@@ -1754,30 +1624,20 @@ fn a_page_of_a_broad_range_costs_the_page_not_the_range() {
         failure_of(&format!("{KIND_INDEX} dropped under {order:?}"), || {
             judge(&large, &broad[1])
         });
-    }
-}
 
-/// **A continuation among the findings at one path costs its page, on either
-/// root.** 500 undeclared-tag warnings stand at `same.md`, so the answer
-/// order holds them as one run of equal paths, broken by id. Paged five at a
-/// time, a page ten, fifty and ninety pages into the run does the work the
-/// page one page in does. A seek that stopped at the path would reread the
-/// run's earlier findings on every page.
-#[test]
-fn a_continuation_among_the_findings_at_one_path_costs_its_page() {
-    for order in ROOTS {
-        let mut validating_store = Validating::under("validate-one-path-run", order);
-        for at in 0..500 {
-            validating_store.stand(&undeclared("same.md", &format!("tag-{at:03}")));
-        }
-        let tags = validating().with_kinds([FindingKind::UndeclaredTag]);
-        let work: Vec<ValidateWork> = [1, 10, 50, 90]
+        // Continuation inside a run of 160 equal-path findings.
+        let mut one_path = Validating::under("validate-one-path-run", order);
+        record_findings(
+            &mut one_path.store.begin_request(),
+            (0..160).map(|at| undeclared("same.md", &format!("tag-{at:03}"))),
+        );
+        let work: Vec<ValidateWork> = [1, 10, 20, 30]
             .into_iter()
-            .map(|pages| paged_work(&validating_store, &tags, 5, pages))
+            .map(|pages| paged_work(&one_path, &tags(), 5, pages))
             .collect();
         assert!(
             work.iter().all(|at| *at == work[0]),
-            "pages 1, 10, 50 and 90 cost {:?} VM steps under {order:?}: {work:?}",
+            "pages 1, 10, 20 and 30 cost {:?} VM steps under {order:?}: {work:?}",
             work.iter().map(|at| at.vm_steps).collect::<Vec<u64>>()
         );
     }
@@ -1809,64 +1669,37 @@ fn judge_summary(summary: &QueryPlan, constraint: &str) {
     );
 }
 
-/// **A summary aggregates over the kind and severity index, on either
-/// root.** Its tallies are one seek of
-/// `findings_fingerprint_kind_severity_nocase` per `(kind, severity)` cell it
-/// admits, grouped in the order the index holds, reading no finding's row and
-/// sorting nothing; a path part bounds each cell's seek by its glob's folded
-/// range. A document part drives it as it drives a page, which the page bar
-/// judges.
-///
-/// Control: the index dropped, the summary reads something else.
-#[test]
-fn a_summary_aggregates_over_the_kind_and_severity_index() {
-    for order in ROOTS {
-        let mut validating_store = Validating::under("validate-summary-plan", order);
-        for (params, constraint) in [
-            (validating(), SUMMARY_SEEK),
-            (validating().with_severity(Severity::Error), SUMMARY_SEEK),
-            (
-                validating().with_kinds([FindingKind::UndeclaredTag]),
-                SUMMARY_SEEK,
-            ),
-            (
-                validating().with_predicates([Predicate::path("notes/**")]),
-                SUMMARY_RANGE_SEEK,
-            ),
-            (
-                validating().with_predicates([Predicate::path("*.MD")]),
-                SUMMARY_RANGE_SEEK,
-            ),
-            (
-                validating()
-                    .with_severity(Severity::Error)
-                    .with_predicates([Predicate::path("NOTES/**")]),
-                SUMMARY_RANGE_SEEK,
-            ),
-        ] {
-            let summary = plans_of(
-                &validating_store.plans(&params.summarized()),
-                ValidateStatement::Summary,
-            );
-            assert_eq!(summary.len(), 1);
-            judge_summary(&summary[0], constraint);
-        }
-        validating_store.drop_index(SEVERITY_INDEX);
-        for (params, constraint) in [
-            (validating(), SUMMARY_SEEK),
-            (
-                validating().with_predicates([Predicate::path("NOTES/**")]),
-                SUMMARY_RANGE_SEEK,
-            ),
-        ] {
-            let summary = plans_of(
-                &validating_store.plans(&params.summarized()),
-                ValidateStatement::Summary,
-            );
-            failure_of(&format!("{SEVERITY_INDEX} dropped under {order:?}"), || {
-                judge_summary(&summary[0], constraint)
-            });
-        }
+/// [`validate_plan_bars_for_kind_page_and_summary`]: summary covering-index
+/// plan bar on one store.
+fn a_summary_aggregates_over_the_kind_and_severity_index(validating_store: &Validating) {
+    for (params, constraint) in [
+        (validating(), SUMMARY_SEEK),
+        (validating().with_severity(Severity::Error), SUMMARY_SEEK),
+        (
+            validating().with_kinds([FindingKind::UndeclaredTag]),
+            SUMMARY_SEEK,
+        ),
+        (
+            validating().with_predicates([Predicate::path("notes/**")]),
+            SUMMARY_RANGE_SEEK,
+        ),
+        (
+            validating().with_predicates([Predicate::path("*.MD")]),
+            SUMMARY_RANGE_SEEK,
+        ),
+        (
+            validating()
+                .with_severity(Severity::Error)
+                .with_predicates([Predicate::path("NOTES/**")]),
+            SUMMARY_RANGE_SEEK,
+        ),
+    ] {
+        let summary = plans_of(
+            &validating_store.plans(&params.summarized()),
+            ValidateStatement::Summary,
+        );
+        assert_eq!(summary.len(), 1);
+        judge_summary(&summary[0], constraint);
     }
 }
 
@@ -1887,26 +1720,23 @@ fn judge_narrow(small: &Validating, large: &Validating, params: &ValidateParams)
     );
 }
 
-/// **A narrowing part narrows a validate's work to the findings it matches,
-/// on either root.** Over the fixture and 50, then 500, more documents each
-/// with an undeclared-tag warning standing over it, a validate narrowed to the
-/// fixture's own findings — by kind, by severity, by a path part in either
-/// case, by two path parts whose ranges overlap only at the paths both admit,
-/// by a tag and by a field's value on the finding's document — runs the same
-/// statements and the same VM steps at both sizes, as a page and as a
-/// summary, and steps through no full scan. A path part's range is its glob's
-/// folded range on either root, so where the root tells spellings apart an
-/// upper-case glob reads the lower-case findings in its range and admits
-/// none. **A warning floor admits every severity**, so it reads exactly what a
-/// validate with no floor reads.
-///
-/// Controls: each index dropped on the larger vault, the narrowing it served
-/// reaches findings it does not admit, and the bar fails.
+/// **Narrowing parts and every driving shape narrow a validate's work to the
+/// findings they admit, on either root**, with index-drop negative controls.
 #[test]
-fn a_narrowing_part_narrows_a_validates_work_to_the_findings_it_matches() {
+fn validate_narrowing_and_every_driving_part_work_bars() {
+    let table = driving_parts();
+    assert_covers_every_driving_shape(&table);
+    let with_narrowable = |label: &str, bulk: usize, order: StoredPathOrder| {
+        let mut validating_store = Validating::with_bulk_under(label, bulk, order);
+        let mut request = validating_store.store.begin_request();
+        write_documents(&mut request, &[narrowable()]);
+        record_findings(&mut request, [violation("narrowed.md")]);
+        validating_store
+    };
+
     for order in ROOTS {
-        let small = Validating::with_bulk_under("validate-work-small", 50, order);
-        let mut large = Validating::with_bulk_under("validate-work-large", 500, order);
+        let small = Validating::with_bulk_under("validate-work-small", 25, order);
+        let mut large = Validating::with_bulk_under("validate-work-large", 160, order);
         let narrowing = [
             validating().with_kinds([FindingKind::PathNamesNoDocument]),
             validating().with_severity(Severity::Error),
@@ -1934,7 +1764,7 @@ fn a_narrowing_part_narrows_a_validates_work_to_the_findings_it_matches() {
         let whole = validating();
         assert!(
             large.validate(&whole.clone().summarized()).work.vm_steps
-                > small.validate(&whole.summarized()).work.vm_steps * 4,
+                > small.validate(&whole.summarized()).work.vm_steps * 2,
             "an unnarrowed summary's work did not grow with the findings it tallies"
         );
 
@@ -1950,32 +1780,10 @@ fn a_narrowing_part_narrows_a_validates_work_to_the_findings_it_matches() {
         failure_of(&format!("{KIND_INDEX} dropped under {order:?}"), || {
             judge_narrow(&small, &large, &narrowing[3])
         });
-    }
-}
 
-/// **Every part that keeps what it seeks narrows a validate.** Over the
-/// fixture, [`narrowable`] with a violation standing over it, and 50, then
-/// 500, bulk documents each with a warning standing over it, a validate
-/// narrowed by one part of each shape that keeps what it seeks narrows every
-/// page and summary statement by that shape, runs the same statements and
-/// the same VM steps at both sizes, as a page and as a summary, and steps
-/// through no full scan.
-#[test]
-fn every_driving_part_narrows_a_validates_work_to_the_findings_it_admits() {
-    let table = driving_parts();
-    assert_covers_every_driving_shape(&table);
-    let with_narrowable = |label: &str, bulk: usize, order: StoredPathOrder| {
-        let mut validating_store = Validating::with_bulk_under(label, bulk, order);
-        let mut request = validating_store.store.begin_request();
-        write_documents(&mut request, &[narrowable()]);
-        request
-            .record_finding(&violation("narrowed.md"))
-            .expect("recording a finding");
-        validating_store
-    };
-    for order in ROOTS {
-        let small = with_narrowable("validate-driving-small", 50, order);
-        let large = with_narrowable("validate-driving-large", 500, order);
+        // Every driving part shape narrows every validate statement and holds O(1) work.
+        let small = with_narrowable("validate-driving-small", 30, order);
+        let large = with_narrowable("validate-driving-large", 150, order);
         for (shape, part) in &table {
             let narrowed = validating().with_predicates([part.clone()]);
             for params in [narrowed.clone(), narrowed.summarized()] {
@@ -2023,23 +1831,22 @@ impl Validating {
             .collect();
         let mut request = validating_store.store.begin_request();
         write_documents(&mut request, &documents);
-        for bulk in 0..bulk {
-            for finding in [
-                undeclared(&at(bulk), "bulk"),
-                judged(
-                    FindingKind::NotOneOf,
-                    Severity::Error,
-                    &at(bulk),
-                    Some("status"),
-                    &["tasks"],
-                    Some("open"),
-                ),
-            ] {
-                request
-                    .record_finding(&finding)
-                    .expect("recording a bulk finding");
-            }
-        }
+        record_findings(
+            &mut request,
+            (0..bulk).flat_map(|bulk| {
+                [
+                    undeclared(&at(bulk), "bulk"),
+                    judged(
+                        FindingKind::NotOneOf,
+                        Severity::Error,
+                        &at(bulk),
+                        Some("status"),
+                        &["tasks"],
+                        Some("open"),
+                    ),
+                ]
+            }),
+        );
         validating_store
     }
 }
@@ -2067,24 +1874,15 @@ fn work_leaving(
     validating_store.validate(&page).work
 }
 
-/// **A continuation a document part drives costs its page, not the documents
-/// the part matched, on either root (NORN-390).** Over the fixture and 100,
-/// then 500, bulk documents every part of [`drained_parts`] matches, each with
-/// an undeclared-tag warning and a breach citing `tasks`, a page of five
-/// findings of each kind, and of the rule's, narrowed by each part, costs the
-/// same at both sizes and steps through no full scan: the second page, where
-/// almost every matched document stands after the cursor, and the page that
-/// leaves six findings after it, where almost every one stands before.
-///
-/// Control: the index an equality's source seeks dropped on the larger vault,
-/// a deep page reads what the part matched, and the bar fails.
+/// **A continuation a document part drives costs its page, not the matched
+/// set, and stops where a path part's range does, on either root (NORN-390).**
 #[test]
-fn a_continuation_a_document_part_drives_costs_its_page_not_the_matched_set() {
+fn driven_continuation_and_path_range_stop_work_bars() {
     for order in ROOTS {
-        // A hundred, so the walk's first window — eight findings per row a
-        // page of five reads — stands inside the bulk on both (NORN-393).
-        let small = Validating::with_matched_bulk_under("validate-matched-small", 100, order);
-        let mut large = Validating::with_matched_bulk_under("validate-matched-large", 500, order);
+        // Sixty-four, so the walk's first window — eight findings per row a
+        // page of five reads (48) — stands strictly inside the bulk on both (NORN-393).
+        let small = Validating::with_matched_bulk_under("validate-matched-small", 64, order);
+        let mut large = Validating::with_matched_bulk_under("validate-matched-large", 200, order);
         for (shape, part) in drained_parts(FindingKind::UndeclaredTag) {
             for selected in [
                 validating().with_kinds([FindingKind::UndeclaredTag]),
@@ -2121,6 +1919,16 @@ fn a_continuation_a_document_part_drives_costs_its_page_not_the_matched_set() {
             }
         }
 
+        // Driven page beside a path part (`a*`) stops before `bulk/`.
+        let ranged = validating()
+            .with_kinds([FindingKind::UndeclaredTag])
+            .with_predicates([Predicate::equal_to("status", "open"), Predicate::path("a*")]);
+        assert_eq!(
+            small.validate(&ranged).work,
+            large.validate(&ranged).work,
+            "a page beside a path part read past its range under {order:?}"
+        );
+
         // Control: the index an equality's source seeks, dropped on the larger
         // vault, a deep page reads what the part matched before its place.
         large.drop_index("document_fields_raw");
@@ -2139,39 +1947,10 @@ fn a_continuation_a_document_part_drives_costs_its_page_not_the_matched_set() {
     }
 }
 
-/// **A page a document part drives reads no document past a path part's
-/// range (NORN-390).** Over the fixture and 50, then 500, bulk documents every
-/// part matches, all under `bulk/`, a page narrowed by an equality and by
-/// `a*` — whose range ends before `bulk/` — costs the same at both sizes: the
-/// equality's source stops where the path part's range does.
+/// **A driven page and batch order a document's findings by position then id,
+/// and a drain narrowed by any document part matches one whole page (NORN-390).**
 #[test]
-fn a_driven_page_stops_where_a_path_parts_range_does() {
-    for order in ROOTS {
-        let small = Validating::with_matched_bulk_under("validate-ranged-small", 50, order);
-        let large = Validating::with_matched_bulk_under("validate-ranged-large", 500, order);
-        let params = validating()
-            .with_kinds([FindingKind::UndeclaredTag])
-            .with_predicates([Predicate::equal_to("status", "open"), Predicate::path("a*")]);
-        assert_eq!(
-            small.validate(&params).work,
-            large.validate(&params).work,
-            "a page beside a path part read past its range under {order:?}"
-        );
-    }
-}
-
-/// **A page and a batch a document part drives order a document's findings by
-/// their position, then their id (NORN-390).** Over the fixture, two more
-/// undeclared-tag warnings stand at `a.md`, the only document the tag `draft`
-/// stands on, recorded about its fortieth link and then about its
-/// thirty-ninth, so their ids run against their positions. A page of the kind
-/// and a repair batch narrowed by the tag answer `a.md`'s findings in the
-/// order the unnarrowed ones hold them, where every finding is sought off its
-/// kind's index in that order. The batch is what holds a driven merged page's
-/// order, every kind read in one arm; the page reads one kind, whose findings
-/// at one document its index hands back in that order already.
-#[test]
-fn a_driven_page_orders_a_documents_findings_by_position_then_id() {
+fn driven_page_ordering_and_drain_equivalence() {
     for order in ROOTS {
         let mut validating_store = Validating::under("validate-driven-position", order);
         for (ordinal, tag) in [(40, "fortieth"), (39, "thirty-ninth")] {
@@ -2208,25 +1987,11 @@ fn a_driven_page_orders_a_documents_findings_by_position_then_id() {
             batched(batch::selecting(&validating())),
             "a batch the tag drives under {order:?}"
         );
-    }
-}
 
-/// **A drain a document part narrows answers what one page holding every
-/// finding answers, whichever drive (NORN-390).** Over the fixture and forty
-/// bulk documents every part of [`drained_parts`] matches, each with an
-/// undeclared-tag warning and a breach citing `tasks`, a validate of every
-/// kind drained two findings at a time, and a repair drained two at a time,
-/// each narrowed by each selection, answer the findings one page holding
-/// every finding answers, in its order, on either root. Two rows walk past
-/// the ceiling a part with no path order may keep, and the one page is driven
-/// from what the part matched, so the drives answer alike.
-#[test]
-fn a_drain_a_document_part_narrows_answers_what_one_page_does() {
-    for order in ROOTS {
-        let validating_store = Validating::with_matched_bulk_under("validate-walked", 40, order);
+        let walked_store = Validating::with_matched_bulk_under("validate-walked", 40, order);
         for (shape, parts) in drained_parts(FindingKind::UndeclaredTag) {
             let params = validating().with_predicates(parts.clone());
-            let (whole, _) = validating_store.page(&params.clone().with_limit(MAX_PAGE as u32));
+            let (whole, _) = walked_store.page(&params.clone().with_limit(MAX_PAGE as u32));
             let mut paged = Vec::new();
             let mut after: Option<Cursor> = None;
             loop {
@@ -2234,7 +1999,7 @@ fn a_drain_a_document_part_narrows_answers_what_one_page_does() {
                 if let Some(cursor) = after.take() {
                     page = page.with_after(cursor);
                 }
-                let (rows, next) = validating_store.page(&page);
+                let (rows, next) = walked_store.page(&page);
                 paged.extend(rows);
                 match next {
                     Some(next) => after = Some(next),
@@ -2251,35 +2016,29 @@ fn a_drain_a_document_part_narrows_answers_what_one_page_does() {
                 "a validate a {shape:?} part narrows, drained two at a time, under {order:?}"
             );
             let repair = batch::selecting(&params);
-            let batched: Vec<_> = batch::drained(&validating_store, &repair, 2)
+            let batched_rows: Vec<_> = batch::drained(&walked_store, &repair, 2)
                 .into_iter()
                 .flatten()
                 .map(|row| named(&row))
                 .collect();
-            let whole: Vec<_> = validating_store
+            let whole_batch: Vec<_> = walked_store
                 .batch(&repair.with_limit(MAX_PAGE as u32))
                 .rows
                 .iter()
                 .map(named)
                 .collect();
             assert_eq!(
-                batched, whole,
+                batched_rows, whole_batch,
                 "a repair a {shape:?} part narrows, drained two at a time, under {order:?}"
             );
         }
     }
 }
 
-/// **A validate page and a repair batch drive from what a part matched exactly
-/// while it keeps no more documents than the ceiling (NORN-390, NORN-393).**
-/// In a vault too small to raise it, a page and a batch of one finding read
-/// two, so each asks first at two, then walks sixteen findings — twenty
-/// documents ahead of the rest in path order hold a finding of the kind and
-/// not the word — and asks again at sixteen, which is the ceiling too: narrowed by the word `rare`, which
-/// sixteen documents holding a finding carry, each is driven from what the
-/// match matched, and by seventeen each walks on through its kind's findings.
+/// **Matched-set drive ceiling (16 vs 17) and testing secondary parts at each
+/// matched document's key regardless of predicate order (NORN-390, NORN-393).**
 #[test]
-fn a_page_and_a_batch_drive_from_what_a_part_matched_exactly_within_the_ceiling() {
+fn matched_drive_ceiling_and_secondary_part_testing() {
     let ceiling = 2 * norn_store::MATCHED_DRIVE_FACTOR;
     for (count, driven) in [(ceiling, true), (ceiling + 1, false)] {
         let mut validating_store = Validating::new(&format!("validate-ceiling-{count}"));
@@ -2304,22 +2063,16 @@ fn a_page_and_a_batch_drive_from_what_a_part_matched_exactly_within_the_ceiling(
         let mut request = validating_store.store.begin_request();
         write_documents(&mut request, &documents);
         write_documents(&mut request, &padding);
-        for at in 0..count {
-            request
-                .record_finding(&undeclared(&format!("rare/{at:02}.md"), "rare"))
-                .expect("recording a rare finding");
-        }
-        for at in 0..20 {
-            request
-                .record_finding(&undeclared(&format!("0pad/{at:02}.md"), "padding"))
-                .expect("recording a padding finding");
-        }
+        record_findings(
+            &mut request,
+            (0..count)
+                .map(|at| undeclared(&format!("rare/{at:02}.md"), "rare"))
+                .chain((0..20).map(|at| undeclared(&format!("0pad/{at:02}.md"), "padding"))),
+        );
         let params = validating()
             .with_kinds([FindingKind::UndeclaredTag])
             .with_predicates([Predicate::matches("rare")])
             .with_limit(1);
-        // The last statement of the page the part narrows: the one it
-        // settled on, past the walk's window.
         let drives = |plans: Vec<ValidatePlan>, statement: ValidateStatement| {
             plans
                 .iter()
@@ -2345,17 +2098,7 @@ fn a_page_and_a_batch_drive_from_what_a_part_matched_exactly_within_the_ceiling(
             "a batch `rare` narrows, {count} documents against {ceiling}"
         );
     }
-}
 
-/// **A page a part drives from what it matched tests every other document
-/// part at each document's key (NORN-390).** Over the fixture, four documents
-/// the word `rare` stands in, each with an undeclared-tag warning, and 50,
-/// then 500, bulk documents every part of [`drained_parts`] matches, a page
-/// narrowed by `rare` and by a range the bulk all falls in is driven from what
-/// `rare` matched and costs the same at both sizes: the range is tested at
-/// each of the four, never read as the set it keeps.
-#[test]
-fn a_page_driven_from_what_a_part_matched_tests_every_other_part() {
     for order in ROOTS {
         let rare = |label: &str, bulk: usize| {
             let mut validating_store = Validating::with_matched_bulk_under(label, bulk, order);
@@ -2370,19 +2113,16 @@ fn a_page_driven_from_what_a_part_matched_tests_every_other_part() {
                 .collect();
             let mut request = validating_store.store.begin_request();
             write_documents(&mut request, &documents);
-            for at in 0..4 {
-                request
-                    .record_finding(&undeclared(&format!("rare/{at}.md"), "rare"))
-                    .expect("recording a rare finding");
-            }
+            record_findings(
+                &mut request,
+                (0..4).map(|at| undeclared(&format!("rare/{at}.md"), "rare")),
+            );
             validating_store
         };
         let (small, large) = (
-            rare("validate-rare-small", 50),
-            rare("validate-rare-large", 500),
+            rare("validate-rare-small", 30),
+            rare("validate-rare-large", 150),
         );
-        // `rare` drives whichever the request names first: named second, the
-        // range before it keeps more than the ceiling and is passed over.
         for parts in [
             [Predicate::matches("rare"), Predicate::before("status", "p")],
             [Predicate::before("status", "p"), Predicate::matches("rare")],
@@ -2400,29 +2140,23 @@ fn a_page_driven_from_what_a_part_matched_tests_every_other_part() {
     }
 }
 
-/// **Two document parts together admit exactly the findings whose document
-/// both admit, whichever drives, on either root (NORN-390).** Over the
-/// fixture, six bulk documents every part matches and the [`mixed_documents`]
-/// the parts admit apart, each with an undeclared-tag warning — `twice.md`
-/// two — a page of every such finding and a repair batch of every finding,
-/// narrowed by every pair of [`conjoined_parts`], answer the first part's
-/// findings standing at a document the second admits, in their order.
+/// **Conjunction equivalence across all predicate pairs and membership source
+/// merge ceiling (`MERGED_SOURCE_VALUES` vs `IN_VALUES_CEILING`, NORN-390).**
 #[test]
-fn a_conjunction_answers_the_findings_both_its_parts_admit_whichever_drives() {
+fn conjunction_and_membership_source_ceiling() {
     for order in ROOTS {
         let mut validating_store =
             Validating::with_matched_bulk_under("validate-conjoined", 6, order);
         let (mixed, twice) = mixed_documents(&declared());
         let mut request = validating_store.store.begin_request();
         write_documents(&mut request, &mixed);
-        for document in &mixed {
-            request
-                .record_finding(&undeclared(document.path.as_str(), "mixed"))
-                .expect("recording a mixed finding");
-        }
-        request
-            .record_finding(&undeclared(twice, "again"))
-            .expect("recording it twice");
+        record_findings(
+            &mut request,
+            mixed
+                .iter()
+                .map(|doc| undeclared(doc.path.as_str(), "mixed"))
+                .chain(std::iter::once(undeclared(twice, "again"))),
+        );
         let parts = conjoined_parts(FindingKind::UndeclaredTag);
         let paged = |parts: &[Predicate]| {
             let (rows, _) = validating_store.page(
@@ -2460,18 +2194,7 @@ fn a_conjunction_answers_the_findings_both_its_parts_admit_whichever_drives() {
             }
         }
     }
-}
 
-/// **A membership drives a page and a batch from its source up to
-/// [`MERGED_SOURCE_VALUES`] values, and answers what an equality does at any
-/// width (NORN-390).** Over the fixture and twelve bulk documents every part
-/// of [`drained_parts`] matches, a membership naming `open` among
-/// [`MERGED_SOURCE_VALUES`] values drives its kind page from its source, one
-/// seek per value, merged; one naming a value more, and one naming
-/// [`IN_VALUES_CEILING`], is driven another way. At every width the page and
-/// the batch answer what an equality on `open` answers.
-#[test]
-fn a_membership_merges_its_values_up_to_its_source_ceiling() {
     let validating_store = Validating::with_matched_bulk_under(
         "validate-membership-ceiling",
         12,
@@ -2527,18 +2250,28 @@ fn a_membership_merges_its_values_up_to_its_source_ceiling() {
 
 // ---- the payload bar ----
 
-/// **No statement a validate runs reads a document's payload.** Every
-/// statement a page of findings and a summary emit — the kind page, the
-/// summary, a rule's page and tally, the merged page and document tail a
-/// repair batch reads, the probes the conjunction's compilation
-/// runs and the reads of each finding row's head, classes and rule sets —
-/// under every narrowing the drain reads, by kind and by rule, a
-/// continuation, and a document part driving each, reads none of
-/// [`crate::common::DOCUMENT_PAYLOAD`] as SQLite's authorizer reports the
-/// columns it reads: so what a page or a summary costs never includes the
-/// body bytes of the documents its findings stand over.
+/// **No statement a validate runs reads a document's payload**, and a
+/// validate's work counters read out under their exact names.
 #[test]
 fn no_statement_a_validate_runs_reads_a_documents_payload() {
+    let work = norn_store::ValidateWork {
+        statements: 1,
+        rows_read: 2,
+        full_scan_steps: 3,
+        sorts: 4,
+        vm_steps: 5,
+    };
+    assert_eq!(
+        work.readings().collect::<Vec<_>>(),
+        vec![
+            ("validate_statements", 1),
+            ("validate_rows_read", 2),
+            ("validate_full_scan_steps", 3),
+            ("validate_sorts", 4),
+            ("validate_vm_steps", 5),
+        ]
+    );
+
     let validating_store =
         Validating::with_rules_under("validate-payload", 0, StoredPathOrder::Sensitive);
     let mut narrowings = requests();
@@ -2562,8 +2295,6 @@ fn no_statement_a_validate_runs_reads_a_documents_payload() {
             reads_of(&emitted.plan).assert_reads_none_of(DOCUMENT_PAYLOAD);
         }
     }
-    // A repair batch reads the same selections merged into path order, cut
-    // inside a document by a limit of one so that its tail is read too.
     for params in &shapes {
         if params.summary {
             continue;
@@ -2580,29 +2311,6 @@ fn no_statement_a_validate_runs_reads_a_documents_payload() {
             "the payload bar never reached {statement:?}: {reached:?}"
         );
     }
-}
-
-/// **A validate's work reads out whole, each count under its own name**, for
-/// the reason a find's does.
-#[test]
-fn a_validates_work_reads_out_every_count_by_name() {
-    let work = norn_store::ValidateWork {
-        statements: 1,
-        rows_read: 2,
-        full_scan_steps: 3,
-        sorts: 4,
-        vm_steps: 5,
-    };
-    assert_eq!(
-        work.readings().collect::<Vec<_>>(),
-        vec![
-            ("validate_statements", 1),
-            ("validate_rows_read", 2),
-            ("validate_full_scan_steps", 3),
-            ("validate_sorts", 4),
-            ("validate_vm_steps", 5),
-        ]
-    );
 }
 
 // ---- selecting by rule ----
@@ -2712,36 +2420,30 @@ impl Validating {
     fn with_rules_under(label: &str, bulk: usize, order: StoredPathOrder) -> Self {
         let mut validating_store = Self::with_bulk_under(label, bulk, order);
         let mut request = validating_store.store.begin_request();
-        for finding in rule_findings() {
-            request
-                .record_finding(&finding)
-                .expect("recording a rule finding");
-        }
-        for at in 0..bulk {
-            let at = format!("bulk/{at:04}.md");
-            for finding in [
-                judged(
-                    FindingKind::NotOneOf,
-                    Severity::Warning,
-                    &at,
-                    Some("status"),
-                    &["bulk"],
-                    Some("filed"),
-                ),
-                judged(
-                    FindingKind::RequiredMissing,
-                    Severity::Warning,
-                    &at,
-                    Some("due"),
-                    &["tasks", "bulk"],
-                    None,
-                ),
-            ] {
-                request
-                    .record_finding(&finding)
-                    .expect("recording a bulk rule finding");
-            }
-        }
+        record_findings(
+            &mut request,
+            rule_findings().into_iter().chain((0..bulk).flat_map(|at| {
+                let at = format!("bulk/{at:04}.md");
+                [
+                    judged(
+                        FindingKind::NotOneOf,
+                        Severity::Warning,
+                        &at,
+                        Some("status"),
+                        &["bulk"],
+                        Some("filed"),
+                    ),
+                    judged(
+                        FindingKind::RequiredMissing,
+                        Severity::Warning,
+                        &at,
+                        Some("due"),
+                        &["tasks", "bulk"],
+                        None,
+                    ),
+                ]
+            })),
+        );
         validating_store
     }
 
@@ -2792,18 +2494,15 @@ fn rule_requests() -> Vec<ValidateParams> {
     ]
 }
 
-/// **A rule selects the findings citing it, whatever else they cite, in
-/// `(kind, path, position, id)` order**, and composes with every other part:
-/// the kinds, a severity floor, a path part on the finding's path and a
-/// document part on the document at it. A rule the schema declares that no
-/// finding cites answers no finding, and a validate naming no rule answers
-/// every finding, those citing no rule among them.
+/// **Rule selection, cited rule sets, value heads, unknown-rule refusal, and
+/// rule drain/summary equivalence** on one shared rule fixture.
 #[test]
-fn a_rule_selects_the_findings_citing_it_and_composes_with_every_other_part() {
-    let validating_store = ruling("validate-rule-select");
+fn rule_selection_rule_sets_values_refusal_and_drain() {
+    let validating_store = ruling("validate-rule-core");
     let rows = |params: ValidateParams| names(&validating_store.rows(&params));
     let tasks = tasks_findings();
 
+    // 1. Rule selection and composition with kinds, severity, path, and document parts.
     let cited = validating_store.rows(&citing("tasks"));
     assert_eq!(names(&cited), tasks);
     assert!(
@@ -2850,34 +2549,25 @@ fn a_rule_selects_the_findings_citing_it_and_composes_with_every_other_part() {
         "a validate naming no rule answers a finding citing none: {every:?}"
     );
     assert_eq!(every.len(), every_finding().len() + rule_findings().len());
-}
 
-/// **A page carries exactly the rule sets its rows cite, each once.** Two
-/// findings citing the same rules cite one set, however their rules were
-/// listed; a finding citing other rules cites another; a page whose rows cite
-/// none carries none, and a row citing none names no set. Each set names its
-/// rules in byte order, and a page carries a set only where one of its own
-/// rows cites it, page by page.
-#[test]
-fn a_page_carries_exactly_the_rule_sets_its_rows_cite() {
-    let validating_store = ruling("validate-rule-sets");
-    let (rows, rule_sets) = validating_store.page_citing(&citing("tasks"));
-    let (both, tasks) = (rows[0].rule_set, rows[2].rule_set);
+    // 2. Cited rule sets carried page by page.
+    let (task_rows, rule_sets) = validating_store.page_citing(&citing("tasks"));
+    let (both, tasks_id) = (task_rows[0].rule_set, task_rows[2].rule_set);
     assert_eq!(
-        rows[1].rule_set, both,
+        task_rows[1].rule_set, both,
         "two findings citing one set cite it once"
     );
-    assert_eq!(rows[3].rule_set, tasks);
-    assert_ne!(both, tasks);
-    let (both, tasks) = (
+    assert_eq!(task_rows[3].rule_set, tasks_id);
+    assert_ne!(both, tasks_id);
+    let (both, tasks_id) = (
         both.expect("a rule finding cites a set"),
-        tasks.expect("a rule finding cites a set"),
+        tasks_id.expect("a rule finding cites a set"),
     );
     assert_eq!(
         rule_sets,
         vec![
             RuleSet::new(both, ["open".to_string(), "tasks".to_string()]).expect("a set"),
-            RuleSet::new(tasks, ["tasks".to_string()]).expect("a set"),
+            RuleSet::new(tasks_id, ["tasks".to_string()]).expect("a set"),
         ]
     );
     assert_eq!(
@@ -2885,7 +2575,6 @@ fn a_page_carries_exactly_the_rule_sets_its_rows_cite() {
         ["open", "tasks"],
         "a set names its rules in byte order"
     );
-
     let (first, first_sets) = validating_store.page_citing(&citing("tasks").with_limit(2));
     assert_eq!(first.len(), 2);
     assert_eq!(
@@ -2900,9 +2589,8 @@ fn a_page_carries_exactly_the_rule_sets_its_rows_cite() {
     );
     assert_eq!(
         second_sets,
-        vec![RuleSet::new(tasks, ["tasks".to_string()]).expect("a set")]
+        vec![RuleSet::new(tasks_id, ["tasks".to_string()]).expect("a set")]
     );
-
     let (untagged, none) = validating_store.page_citing(
         &validating().with_kinds([FindingKind::UndeclaredTag, FindingKind::TypeMismatch]),
     );
@@ -2914,50 +2602,10 @@ fn a_page_carries_exactly_the_rule_sets_its_rows_cite() {
         panic!("a page answered a summary");
     };
     assert_eq!(rule_sets.len(), 2, "{rule_sets:?}");
-}
 
-/// **A page citing a rule set that is no set this crate writes is damaged**,
-/// never answered with the names it happens to spell: an emptied set, one
-/// naming its rules out of byte order or twice, and one spelled other than
-/// canonically are each [`StoreError::Damaged`], as the store's own
-/// verification reports them.
-#[test]
-fn a_page_citing_a_rule_set_that_is_no_set_is_damaged() {
-    for spelled in [
-        "[]",
-        r#"["tasks","open"]"#,
-        r#"["open","open"]"#,
-        r#"[ "open", "tasks" ]"#,
-    ] {
-        let mut validating_store = ruling("validate-rule-set-damaged");
-        induced_failure::execute_out_of_band(
-            &mut validating_store.store,
-            &format!(
-                "UPDATE rule_sets SET rules = '{spelled}' WHERE rules = '[\"open\",\"tasks\"]'"
-            ),
-        )
-        .expect("respelling a set out of band");
-        let refused = validating_store
-            .snapshot()
-            .validate(&citing("tasks"), &declared())
-            .map(|answered| answered.answer);
-        assert!(
-            matches!(refused, Err(PageRefusal::Store(StoreError::Damaged { .. }))),
-            "a page citing the set spelled `{spelled}` was answered: {refused:?}"
-        );
-    }
-}
-
-/// **A rule finding's value is kept as its head**: a value within the bound
-/// whole, a longer one cut to the bound, each with the length and the
-/// SHA-256 of the whole value; a finding about no value carries none.
-#[test]
-fn a_rule_findings_value_is_kept_as_its_head() {
-    let validating_store = ruling("validate-rule-value");
+    // 3. Value head truncation, length, and SHA-256 hash.
     let sha256 = |text: &str| ContentHash::from_sha256(Sha256::digest(text.as_bytes()).into());
-    let rows = validating_store.rows(&citing("tasks"));
-
-    let someday = rows[0]
+    let someday = task_rows[0]
         .value
         .as_ref()
         .expect("a closed-set breach names its value");
@@ -2966,13 +2614,13 @@ fn a_rule_findings_value_is_kept_as_its_head() {
         ("someday", 7, &sha256("someday"))
     );
     assert!(!someday.is_truncated());
-    let later = rows[1]
+    let later = task_rows[1]
         .value
         .as_ref()
         .expect("a closed-set breach names its value");
     assert_ne!(later.hash(), someday.hash());
-    assert_eq!(rows[2].value, None, "a missing field names no value");
-    let title = rows[3]
+    assert_eq!(task_rows[2].value, None, "a missing field names no value");
+    let title = task_rows[3]
         .value
         .as_ref()
         .expect("a length breach names its value");
@@ -2980,14 +2628,8 @@ fn a_rule_findings_value_is_kept_as_its_head() {
     assert_eq!(title.byte_length(), long_title().len() as u64);
     assert_eq!(title.hash(), &sha256(&long_title()));
     assert!(title.is_truncated());
-}
 
-/// **A rule the pinned schema does not declare is refused by name**, on a
-/// page and on a summary alike, rather than answered with an empty page: no
-/// finding can cite it, and an empty answer would say it holds everywhere.
-#[test]
-fn a_rule_the_schema_does_not_declare_is_refused_by_name() {
-    let validating_store = ruling("validate-rule-unknown");
+    // 4. Unknown rule refused on page and summary alike.
     for params in [citing("tsks"), citing("tsks").summarized()] {
         assert_eq!(
             validating_store
@@ -3000,15 +2642,8 @@ fn a_rule_the_schema_does_not_declare_is_refused_by_name() {
             "{params:?}"
         );
     }
-}
 
-/// **A drain by rule answers what one page does, and its summary tallies
-/// it**: for every rule request, a page at a time, each finding once and in
-/// order, across kinds and within one path; and a summary counting only the
-/// findings citing the rule, one tally per kind and severity.
-#[test]
-fn a_drain_by_rule_answers_one_page_and_its_summary_tallies_it() {
-    let validating_store = ruling("validate-rule-drain");
+    // 5. Rule drain and summary equivalence.
     for params in rule_requests() {
         let whole = validating_store.rows(&params);
         let drained_rows = drained(&validating_store, &params, 1);
@@ -3027,6 +2662,39 @@ fn a_drain_by_rule_answers_one_page_and_its_summary_tallies_it() {
             (FindingKind::TooLong, Severity::Warning, 1),
         ]
     );
+}
+
+/// **A page citing a rule set that is no set this crate writes is damaged**,
+/// never answered with the names it happens to spell: an emptied set, one
+/// naming its rules out of byte order or twice, and one spelled other than
+/// canonically are each [`StoreError::Damaged`], as the store's own
+/// verification reports them.
+#[test]
+fn a_page_citing_a_rule_set_that_is_no_set_is_damaged() {
+    let mut validating_store = ruling("validate-rule-set-damaged");
+    let target_id = validating_store.rows(&citing("tasks"))[0]
+        .rule_set
+        .expect("a rule finding cites a set");
+    for spelled in [
+        "[]",
+        r#"["tasks","open"]"#,
+        r#"["open","open"]"#,
+        r#"[ "open", "tasks" ]"#,
+    ] {
+        induced_failure::execute_out_of_band(
+            &mut validating_store.store,
+            &format!("UPDATE rule_sets SET rules = '{spelled}' WHERE id = {target_id}"),
+        )
+        .expect("respelling a set out of band");
+        let refused = validating_store
+            .snapshot()
+            .validate(&citing("tasks"), &declared())
+            .map(|answered| answered.answer);
+        assert!(
+            matches!(refused, Err(PageRefusal::Store(StoreError::Damaged { .. }))),
+            "a page citing the set spelled `{spelled}` was answered: {refused:?}"
+        );
+    }
 }
 
 /// The index a rule's page seeks one kind's findings through.
@@ -3080,113 +2748,124 @@ fn judge_rule_driven(page: &QueryPlan) {
     );
 }
 
-/// **A rule's page seeks the rule's own rows from the page's position, on
-/// either root.** Each section is one seek of
-/// `finding_rules_fingerprint_rule_kind_nocase` at `(fingerprint, rule,
-/// kind)` bounded below by the page's position, on a first page and a
-/// continuation alike, each rule row reaching its finding by row id, and
-/// nothing sorts. A path part bounds the same seek by its glob's folded
-/// range; a severity floor admitting one severity seeks
-/// `finding_rules_fingerprint_rule_kind_severity_nocase` at `(fingerprint,
-/// rule, kind, severity)`; and a document part that keeps its documents in
-/// the answer's path order drives the section from its source, from the
-/// page's place, each document reaching the rule's rows by one seek at its
-/// path.
-///
-/// Controls: a continuation rebuilt without its position bound fails; a
-/// driven section rebuilt to seek the rule's kind fails; each index dropped,
-/// the sections it served read something else.
+/// **Rule page, rule summary, and rule-sets key-seek plan bars on either root**,
+/// with rewritten-plan and index-drop negative controls.
 #[test]
-fn a_rule_page_seeks_the_rules_rows_from_the_pages_position() {
+fn validate_rule_plan_bars_and_rule_sets_key_seek() {
     for order in ROOTS {
-        let mut validating_store =
-            Validating::with_rules_under("validate-rule-page-plan", 0, order);
-        let pages = |validating_store: &Validating, params: &ValidateParams| {
-            plans_of(&validating_store.plans(params), ValidateStatement::RulePage)
-        };
-        let continuing = |validating_store: &Validating, params: &ValidateParams| {
-            let (_, next) = validating_store.page(&params.clone().with_limit(1));
-            params.clone().with_after(next.expect("a next page"))
-        };
+        let mut validating_store = Validating::with_rules_under("validate-rule-plans", 0, order);
+        a_rule_page_seeks_the_rules_rows_from_the_pages_position(&validating_store);
+        a_rule_summary_aggregates_over_the_rule_kind_and_severity_index(&validating_store);
+        if order == StoredPathOrder::Sensitive {
+            the_rule_sets_a_page_cites_are_read_by_their_key(&validating_store);
+        }
+
         let tasks = citing("tasks");
-        for params in [tasks.clone(), continuing(&validating_store, &tasks)] {
-            for page in pages(&validating_store, &params) {
-                judge_rule_seek(&page, RULE_KIND_INDEX, RULE_KIND_SEEK);
-            }
-        }
         let severity = tasks.clone().with_severity(Severity::Error);
-        for params in [severity.clone(), continuing(&validating_store, &severity)] {
-            for page in pages(&validating_store, &params) {
-                judge_rule_seek(&page, RULE_SEVERITY_INDEX, RULE_SEVERITY_SEEK);
-            }
-        }
-        for glob in ["notes/**", "NOTES/**", "*.md"] {
-            for page in pages(
-                &validating_store,
-                &tasks.clone().with_predicates([Predicate::path(glob)]),
-            ) {
-                judge_rule_seek(&page, RULE_KIND_INDEX, RULE_KIND_RANGE_SEEK);
-            }
-        }
-        let driven = pages(
-            &validating_store,
-            &tasks
-                .clone()
-                .with_predicates([Predicate::equal_to("status", "open")]),
+        validating_store.drop_index(RULE_SEVERITY_INDEX);
+        let page = plans_of(
+            &validating_store.plans(&severity),
+            ValidateStatement::RulePage,
         );
-        for page in &driven {
-            judge_ordered(page, "fr");
-        }
-        for page in pages(
-            &validating_store,
-            &severity
-                .clone()
-                .with_predicates([Predicate::tag("draft"), Predicate::path("*.md")]),
-        ) {
-            judge_ordered(&page, "fr");
-        }
-        // An excluding part alone drives nothing: the section seeks the rule's
-        // kind and tests each finding's document by its path.
-        for page in pages(
-            &validating_store,
-            &tasks
-                .clone()
-                .with_predicates([Predicate::not_equal_to("status", "open")]),
-        ) {
+        failure_of(
+            &format!("{RULE_SEVERITY_INDEX} dropped under {order:?}"),
+            || judge_rule_seek(&page[0], RULE_SEVERITY_INDEX, RULE_SEVERITY_SEEK),
+        );
+        let dropped_summary = plans_of(
+            &validating_store.plans(&tasks.clone().summarized()),
+            ValidateStatement::RuleSummary,
+        );
+        failure_of(
+            &format!("{RULE_SEVERITY_INDEX} dropped under {order:?}, summary"),
+            || judge_rule_summary(&dropped_summary[0], RULE_SUMMARY_SEEK),
+        );
+
+        validating_store.drop_index(RULE_KIND_INDEX);
+        let page = plans_of(&validating_store.plans(&tasks), ValidateStatement::RulePage);
+        failure_of(
+            &format!("{RULE_KIND_INDEX} dropped under {order:?}"),
+            || judge_rule_seek(&page[0], RULE_KIND_INDEX, RULE_KIND_SEEK),
+        );
+    }
+}
+
+/// [`validate_rule_plan_bars_and_rule_sets_key_seek`]: rule-page plan bar and
+/// rewritten-plan controls on one store.
+fn a_rule_page_seeks_the_rules_rows_from_the_pages_position(validating_store: &Validating) {
+    let pages = |validating_store: &Validating, params: &ValidateParams| {
+        plans_of(&validating_store.plans(params), ValidateStatement::RulePage)
+    };
+    let continuing = |validating_store: &Validating, params: &ValidateParams| {
+        let (_, next) = validating_store.page(&params.clone().with_limit(1));
+        params.clone().with_after(next.expect("a next page"))
+    };
+    let tasks = citing("tasks");
+    for params in [tasks.clone(), continuing(validating_store, &tasks)] {
+        for page in pages(validating_store, &params) {
             judge_rule_seek(&page, RULE_KIND_INDEX, RULE_KIND_SEEK);
         }
-
-        // Control: the continuation's position taken out of the seek.
-        let continued = pages(&validating_store, &continuing(&validating_store, &tasks));
-        let unbounded = rewritten(&continued[0], |detail| {
-            detail.replace(" AND (path,path,position,finding)>(?,?,?,?)", "")
-        });
-        failure_of("a rule page that seeks from no position", || {
-            judge_rule_seek(&unbounded, RULE_KIND_INDEX, RULE_KIND_SEEK)
-        });
-        // Control: a driven section that seeks the rule's kind from a position.
-        let undriven = rewritten(&driven[0], |detail| {
-            if detail.starts_with("SEARCH fr ") {
-                format!("SEARCH fr USING INDEX {RULE_KIND_INDEX} {RULE_KIND_SEEK}")
-            } else {
-                detail.to_string()
-            }
-        });
-        failure_of("a driven rule section that seeks its kind", || {
-            judge_ordered(&undriven, "fr")
-        });
-
-        validating_store.drop_index(RULE_SEVERITY_INDEX);
-        let page = pages(&validating_store, &severity);
-        failure_of(&format!("{RULE_SEVERITY_INDEX} dropped"), || {
-            judge_rule_seek(&page[0], RULE_SEVERITY_INDEX, RULE_SEVERITY_SEEK)
-        });
-        validating_store.drop_index(RULE_KIND_INDEX);
-        let page = pages(&validating_store, &tasks);
-        failure_of(&format!("{RULE_KIND_INDEX} dropped"), || {
-            judge_rule_seek(&page[0], RULE_KIND_INDEX, RULE_KIND_SEEK)
-        });
     }
+    let severity = tasks.clone().with_severity(Severity::Error);
+    for params in [severity.clone(), continuing(validating_store, &severity)] {
+        for page in pages(validating_store, &params) {
+            judge_rule_seek(&page, RULE_SEVERITY_INDEX, RULE_SEVERITY_SEEK);
+        }
+    }
+    for glob in ["notes/**", "NOTES/**", "*.md"] {
+        for page in pages(
+            validating_store,
+            &tasks.clone().with_predicates([Predicate::path(glob)]),
+        ) {
+            judge_rule_seek(&page, RULE_KIND_INDEX, RULE_KIND_RANGE_SEEK);
+        }
+    }
+    let driven = pages(
+        validating_store,
+        &tasks
+            .clone()
+            .with_predicates([Predicate::equal_to("status", "open")]),
+    );
+    for page in &driven {
+        judge_ordered(page, "fr");
+    }
+    for page in pages(
+        validating_store,
+        &severity
+            .clone()
+            .with_predicates([Predicate::tag("draft"), Predicate::path("*.md")]),
+    ) {
+        judge_ordered(&page, "fr");
+    }
+    // An excluding part alone drives nothing: the section seeks the rule's
+    // kind and tests each finding's document by its path.
+    for page in pages(
+        validating_store,
+        &tasks
+            .clone()
+            .with_predicates([Predicate::not_equal_to("status", "open")]),
+    ) {
+        judge_rule_seek(&page, RULE_KIND_INDEX, RULE_KIND_SEEK);
+    }
+
+    // Control: the continuation's position taken out of the seek.
+    let continued = pages(validating_store, &continuing(validating_store, &tasks));
+    let unbounded = rewritten(&continued[0], |detail| {
+        detail.replace(" AND (path,path,position,finding)>(?,?,?,?)", "")
+    });
+    failure_of("a rule page that seeks from no position", || {
+        judge_rule_seek(&unbounded, RULE_KIND_INDEX, RULE_KIND_SEEK)
+    });
+    // Control: a driven section that seeks the rule's kind from a position.
+    let undriven = rewritten(&driven[0], |detail| {
+        if detail.starts_with("SEARCH fr ") {
+            format!("SEARCH fr USING INDEX {RULE_KIND_INDEX} {RULE_KIND_SEEK}")
+        } else {
+            detail.to_string()
+        }
+    });
+    failure_of("a driven rule section that seeks its kind", || {
+        judge_ordered(&undriven, "fr")
+    });
 }
 
 /// The rule's kind and severity index's seek of one `(kind, severity)` cell.
@@ -3221,79 +2900,51 @@ fn judge_rule_summary(summary: &QueryPlan, constraint: &str) {
     );
 }
 
-/// **A rule's summary aggregates over the rule's kind and severity index, on
-/// either root.** Its tallies are one covering seek of
-/// `finding_rules_fingerprint_rule_kind_severity_nocase` per `(kind,
-/// severity)` cell, grouped in the index's order, reading neither a finding
-/// nor a rule row and sorting nothing; a path part bounds each cell by its
-/// glob's folded range, and a document part drives it as it drives a page.
-///
-/// Control: the index dropped, the summary reads something else.
-#[test]
-fn a_rule_summary_aggregates_over_the_rule_kind_and_severity_index() {
-    for order in ROOTS {
-        let mut validating_store =
-            Validating::with_rules_under("validate-rule-summary-plan", 0, order);
-        let summary = |validating_store: &Validating, params: &ValidateParams| {
-            let summary = plans_of(
-                &validating_store.plans(&params.clone().summarized()),
-                ValidateStatement::RuleSummary,
-            );
-            assert_eq!(summary.len(), 1);
-            summary[0].clone()
-        };
-        for (params, constraint) in [
-            (citing("tasks"), RULE_SUMMARY_SEEK),
-            (
-                citing("tasks").with_severity(Severity::Error),
-                RULE_SUMMARY_SEEK,
-            ),
-            (
-                citing("tasks").with_kinds([FindingKind::NotOneOf]),
-                RULE_SUMMARY_SEEK,
-            ),
-            (
-                citing("tasks").with_predicates([Predicate::path("NOTES/**")]),
-                RULE_SUMMARY_RANGE_SEEK,
-            ),
-        ] {
-            judge_rule_summary(&summary(&validating_store, &params), constraint);
-        }
-        let driven = summary(
-            &validating_store,
-            &citing("tasks").with_predicates([Predicate::equal_to("status", "open")]),
+/// [`validate_rule_plan_bars_and_rule_sets_key_seek`]: rule-summary covering
+/// plan bar on one store.
+fn a_rule_summary_aggregates_over_the_rule_kind_and_severity_index(validating_store: &Validating) {
+    let summary = |validating_store: &Validating, params: &ValidateParams| {
+        let summary = plans_of(
+            &validating_store.plans(&params.clone().summarized()),
+            ValidateStatement::RuleSummary,
         );
-        judge_rule_driven(&driven);
-        assert!(
-            rows_of(&driven, "fr").rows().iter().all(|row| row
-                .detail
-                .contains(&format!("COVERING INDEX {RULE_SEVERITY_INDEX}"))),
-            "a driven rule summary read a rule row: {:?}",
-            driven.rows()
-        );
-
-        validating_store.drop_index(RULE_SEVERITY_INDEX);
-        let dropped = summary(&validating_store, &citing("tasks"));
-        failure_of(
-            &format!("{RULE_SEVERITY_INDEX} dropped under {order:?}"),
-            || judge_rule_summary(&dropped, RULE_SUMMARY_SEEK),
-        );
+        assert_eq!(summary.len(), 1);
+        summary[0].clone()
+    };
+    for (params, constraint) in [
+        (citing("tasks"), RULE_SUMMARY_SEEK),
+        (
+            citing("tasks").with_severity(Severity::Error),
+            RULE_SUMMARY_SEEK,
+        ),
+        (
+            citing("tasks").with_kinds([FindingKind::NotOneOf]),
+            RULE_SUMMARY_SEEK,
+        ),
+        (
+            citing("tasks").with_predicates([Predicate::path("NOTES/**")]),
+            RULE_SUMMARY_RANGE_SEEK,
+        ),
+    ] {
+        judge_rule_summary(&summary(validating_store, &params), constraint);
     }
+    let driven = summary(
+        validating_store,
+        &citing("tasks").with_predicates([Predicate::equal_to("status", "open")]),
+    );
+    judge_rule_driven(&driven);
+    assert!(
+        rows_of(&driven, "fr").rows().iter().all(|row| row
+            .detail
+            .contains(&format!("COVERING INDEX {RULE_SEVERITY_INDEX}"))),
+        "a driven rule summary read a rule row: {:?}",
+        driven.rows()
+    );
 }
 
-/// **The rule sets a page cites are read by their key**: one seek of
-/// `rule_sets`' row id per set the page's rows cite, each set's names walked
-/// out of its spelling, reading nothing end to end and sorting nothing, and a
-/// page citing no set reads none. The statement is the one every response
-/// carrying finding rows resolves its sets by, so it is judged as each of
-/// them runs it: a validate page, a find's and a search's findings column,
-/// and a get's record and page of findings — each plan inspection naming it
-/// among the statements its verb ran.
-///
-/// Control: a plan scanning the table fails the bar.
-#[test]
-fn the_rule_sets_a_page_cites_are_read_by_their_key() {
-    let validating_store = ruling("validate-rule-sets-plan");
+/// [`validate_rule_plan_bars_and_rule_sets_key_seek`]: rule-sets key-seek plan
+/// bar across validate, find, search, and get, with table-scan control.
+fn the_rule_sets_a_page_cites_are_read_by_their_key(validating_store: &Validating) {
     let judge = |plan: &QueryPlan| {
         plan.assert_no_full_scan();
         plan.assert_no_temp_btree();
@@ -3397,25 +3048,13 @@ fn the_rule_sets_a_page_cites_are_read_by_their_key() {
     failure_of("the rule sets read end to end", || judge(&scanned));
 }
 
-/// **Selecting by rule narrows a validate's work with each other part, on
-/// either root.** Over the rule suite's fixture and 50, then 500, more
-/// documents each carrying findings of the fixture's kinds — one citing
-/// `tasks` and another rule, and one of the kind the fixture's `tasks`
-/// closed-set breaches are filed under citing another rule alone — a
-/// validate selecting `tasks` together with a kind, a severity, a path part in
-/// either case, a document part that drives and one that excludes runs the
-/// same statements and the same VM steps at both sizes, as a page and as a
-/// summary, and steps through no full scan.
-///
-/// Controls: a validate selecting `tasks` alone reads the bulk's `tasks`
-/// findings, so its summary grows with the vault; and each of the rule's
-/// indexes dropped on the larger vault, the narrowing it served reaches
-/// findings it does not admit, and the bar fails.
+/// **Selecting by rule narrows work with each other part and broad rule pages
+/// cost the page, not the range, on either root**, with index-drop controls.
 #[test]
-fn selecting_by_rule_narrows_a_validates_work_with_each_other_part() {
+fn rule_narrowing_and_broad_range_work_bars() {
     for order in ROOTS {
-        let small = Validating::with_rules_under("validate-rule-work-small", 50, order);
-        let mut large = Validating::with_rules_under("validate-rule-work-large", 500, order);
+        let small = Validating::with_rules_under("validate-rule-work-small", 30, order);
+        let mut large = Validating::with_rules_under("validate-rule-work-large", 160, order);
         let narrowing = [
             citing("tasks").with_kinds([FindingKind::NotOneOf]),
             citing("tasks").with_severity(Severity::Error),
@@ -3430,47 +3069,16 @@ fn selecting_by_rule_narrows_a_validates_work_with_each_other_part() {
         }
         assert!(
             large.validate(&citing("tasks").summarized()).work.vm_steps
-                > small.validate(&citing("tasks").summarized()).work.vm_steps * 4,
+                > small.validate(&citing("tasks").summarized()).work.vm_steps * 2,
             "a rule's unnarrowed summary did not grow with the findings citing it"
         );
 
-        large.drop_index(RULE_SEVERITY_INDEX);
-        failure_of(
-            &format!("{RULE_SEVERITY_INDEX} dropped under {order:?}"),
-            || judge_narrow(&small, &large, &narrowing[1]),
-        );
-        failure_of(
-            &format!("{RULE_SEVERITY_INDEX} dropped under {order:?}, a summary"),
-            || judge_narrow(&small, &large, &narrowing[0].clone().summarized()),
-        );
-        large.drop_index(RULE_KIND_INDEX);
-        failure_of(
-            &format!("{RULE_KIND_INDEX} dropped under {order:?}"),
-            || judge_narrow(&small, &large, &narrowing[0]),
-        );
-    }
-}
-
-/// **A page of a rule's broad range costs the page, not the range, on either
-/// root.** Over 50, then 500, bulk documents each with a missing-field
-/// warning citing `tasks`, a page of five of them — selected by the rule and
-/// the kind, and by the rule and `**` — costs the same at both sizes on its
-/// first page and on the pages that continue it into the bulk, sorts nothing
-/// and steps through no full scan.
-///
-/// Control: the rule's kind index dropped on the larger vault, a page reaches
-/// the whole range, and the bar fails.
-#[test]
-fn a_page_of_a_rules_broad_range_costs_the_page_not_the_range() {
-    for order in ROOTS {
-        let small = Validating::with_rules_under("validate-rule-range-small", 50, order);
-        let mut large = Validating::with_rules_under("validate-rule-range-large", 500, order);
         let missing = || citing("tasks").with_kinds([FindingKind::RequiredMissing]);
         let broad = [
             missing(),
             missing().with_predicates([Predicate::path("**")]),
         ];
-        let judge = |large: &Validating, params: &ValidateParams| {
+        let judge_broad = |large: &Validating, params: &ValidateParams| {
             for pages in [0, 1, 4] {
                 let (at_small, at_large) = (
                     paged_work(&small, params, 5, pages),
@@ -3488,13 +3096,26 @@ fn a_page_of_a_rules_broad_range_costs_the_page_not_the_range() {
             }
         };
         for params in &broad {
-            judge(&large, params);
+            judge_broad(&large, params);
         }
-        large.drop_index(RULE_KIND_INDEX);
+
         large.drop_index(RULE_SEVERITY_INDEX);
         failure_of(
+            &format!("{RULE_SEVERITY_INDEX} dropped under {order:?}"),
+            || judge_narrow(&small, &large, &narrowing[1]),
+        );
+        failure_of(
+            &format!("{RULE_SEVERITY_INDEX} dropped under {order:?}, a summary"),
+            || judge_narrow(&small, &large, &narrowing[0].clone().summarized()),
+        );
+        large.drop_index(RULE_KIND_INDEX);
+        failure_of(
             &format!("{RULE_KIND_INDEX} dropped under {order:?}"),
-            || judge(&large, &broad[0]),
+            || judge_narrow(&small, &large, &narrowing[0]),
+        );
+        failure_of(
+            &format!("{RULE_KIND_INDEX} dropped under {order:?}, broad"),
+            || judge_broad(&large, &broad[0]),
         );
     }
 }

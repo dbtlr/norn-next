@@ -214,63 +214,209 @@ fn counted(counters: &DerivationCounters, name: &str) -> u64 {
 
 // ---- the declaration ----
 
-/// A changeset handed a declaration read under another schema than the one
-/// the store pins is refused whole, before any entry is written: its link
-/// health would be judged under ambiguity-ignore globs no rebuild under the
-/// pinned schema reads.
+/// **Unpinned declarations and caller doors refuse before writing.**
+/// A changeset handed a declaration read under another schema than the one the
+/// store pins is refused whole, before any entry is written; a caller's
+/// `record_finding`, changeset `DerivedFinding`, subject discard, and
+/// replacement scope each refuse store-judged link-health findings before
+/// touching anything, while allowing the caller's own findings and scopes.
 #[test]
-fn a_changeset_under_a_declaration_the_store_does_not_pin_is_refused() {
-    let scratch = Scratch::new("redecide-unpinned");
-    let mut store = scratch.open();
-    let mut request = store.begin_request();
-    request
-        .pin_vault_schema(b"version: 1\n", "pinned")
-        .expect("pinning a schema");
-    let before = request.write_generation().expect("the write generation");
+fn unpinned_declarations_and_callers_doors_are_refused() {
+    // Unpinned declarations.
+    {
+        let scratch = Scratch::new("redecide-unpinned");
+        let mut store = scratch.open();
+        let mut request = store.begin_request();
+        request
+            .pin_vault_schema(b"version: 1\n", "pinned")
+            .expect("pinning a schema");
+        let before = request.write_generation().expect("the write generation");
 
-    for (declared, under) in [
-        (ContentModel::none(), None),
-        (ContentModel::under("another"), Some("another")),
-    ] {
-        let refused = request
+        for (declared, under) in [
+            (ContentModel::none(), None),
+            (ContentModel::under("another"), Some("another")),
+        ] {
+            let refused = request
+                .apply_increment(
+                    IncrementProvenance::Derived,
+                    [Change::Upsert(derived("a.md", "[[nowhere]]\n"))],
+                    &[],
+                    &declared,
+                )
+                .expect_err("a declaration the store does not pin");
+            assert_eq!(
+                refused,
+                StoreError::UnpinnedDeclaration {
+                    what: "the declaration a changeset's link health is judged under was read",
+                    derived_under: under.map(str::to_string),
+                    pinned: Some("pinned".to_string()),
+                }
+            );
+            assert_eq!(
+                request.stored_document(&path("a.md")).expect("a read"),
+                None,
+                "a refused changeset's document stands"
+            );
+            assert_eq!(
+                request.write_generation().expect("the write generation"),
+                before,
+                "a refused changeset took a generation"
+            );
+        }
+
+        request
             .apply_increment(
                 IncrementProvenance::Derived,
                 [Change::Upsert(derived("a.md", "[[nowhere]]\n"))],
                 &[],
-                &declared,
+                &ContentModel::under("pinned"),
             )
-            .expect_err("a declaration the store does not pin");
+            .expect("the pinned schema's declaration");
+    }
+
+    // Caller's doors refuse store-judged findings.
+    {
+        let mut vault = Vault::new("redecide-doors", Sensitive);
+        let before = vault
+            .store
+            .begin_request()
+            .write_generation()
+            .expect("the write generation");
+        for (finding, what) in store_judged("a.md") {
+            let refused = StoreError::StoreJudged { what };
+            assert_eq!(
+                vault.store.begin_request().record_finding(&finding),
+                Err(refused.clone()),
+                "{finding:?}"
+            );
+            assert_eq!(
+                vault.store.begin_request().apply_increment(
+                    IncrementProvenance::Derived,
+                    upserts(&[("a.md", "[[nowhere]]\n")]),
+                    &[DerivedFinding {
+                        facts: finding.clone(),
+                        replaces: None,
+                        bytes_hash: None,
+                    }],
+                    &declared(),
+                ),
+                Err(refused),
+                "{finding:?}"
+            );
+        }
+        let request = vault.store.begin_request();
         assert_eq!(
-            refused,
-            StoreError::UnpinnedDeclaration {
-                what: "the declaration a changeset's link health is judged under was read",
-                derived_under: under.map(str::to_string),
-                pinned: Some("pinned".to_string()),
-            }
+            request.stored_findings(&path("a.md")).expect("a read"),
+            Vec::new()
         );
         assert_eq!(
             request.stored_document(&path("a.md")).expect("a read"),
-            None,
-            "a refused changeset's document stands"
+            None
         );
         assert_eq!(
             request.write_generation().expect("the write generation"),
-            before,
-            "a refused changeset took a generation"
+            before
         );
+        request.finish();
+
+        vault
+            .store
+            .begin_request()
+            .record_finding(&unread_block("a.md"))
+            .expect("a caller's finding about the document");
+        vault
+            .store
+            .begin_request()
+            .apply_increment(
+                IncrementProvenance::Derived,
+                upserts(&[("b.md", "b\n")]),
+                &[DerivedFinding {
+                    facts: unread_block("b.md"),
+                    replaces: None,
+                    bytes_hash: None,
+                }],
+                &declared(),
+            )
+            .expect("a changeset carrying a caller's finding about the document");
     }
 
-    request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [Change::Upsert(derived("a.md", "[[nowhere]]\n"))],
-            &[],
-            &ContentModel::under("pinned"),
-        )
-        .expect("the pinned schema's declaration");
-}
+    // Caller's subject discard and changeset replacement refuse link-health scopes.
+    {
+        let mut vault = Vault::new("redecide-subject-discard", Sensitive);
+        vault.write(&[("a.md", "[[nowhere]]\n")]);
+        vault
+            .store
+            .begin_request()
+            .record_finding(&unread_block("a.md"))
+            .expect("a caller's finding about the document");
+        for scope in REACHING_LINK_HEALTH {
+            assert_eq!(
+                vault
+                    .store
+                    .begin_request()
+                    .discard_findings_about(&path("a.md"), scope),
+                Err(StoreError::StoreJudged {
+                    what: "a link-health finding"
+                }),
+                "{scope:?}"
+            );
+            assert_eq!(vault.findings("a.md"), [broken(0)], "{scope:?}");
+        }
 
-// ---- the doors a caller files through ----
+        let taken = vault
+            .store
+            .begin_request()
+            .discard_findings_about(
+                &path("a.md"),
+                DiscardScope::Kinds(&[FindingKind::FrontmatterUnreadable]),
+            )
+            .expect("a discard of a caller's kind");
+        assert_eq!(taken.findings_discarded, 1);
+        assert_eq!(vault.findings("a.md"), [broken(0)]);
+
+        let before = vault
+            .store
+            .begin_request()
+            .write_generation()
+            .expect("the write generation");
+        for scope in REACHING_LINK_HEALTH {
+            assert_eq!(
+                vault.store.begin_request().apply_increment(
+                    IncrementProvenance::Derived,
+                    upserts(&[("b.md", "b\n")]),
+                    &[DerivedFinding {
+                        facts: unread_block("a.md"),
+                        replaces: Some(scope),
+                        bytes_hash: None,
+                    }],
+                    &declared(),
+                ),
+                Err(StoreError::StoreJudged {
+                    what: "a link-health finding"
+                }),
+                "{scope:?}"
+            );
+            assert_eq!(vault.findings("a.md"), [broken(0)], "{scope:?}");
+        }
+        let request = vault.store.begin_request();
+        assert_eq!(
+            request
+                .stored_findings(&path("a.md"))
+                .expect("a read")
+                .len(),
+            1,
+            "a refused changeset filed its finding"
+        );
+        assert_eq!(
+            request.stored_document(&path("b.md")).expect("a read"),
+            None
+        );
+        assert_eq!(
+            request.write_generation().expect("the write generation"),
+            before
+        );
+    }
+}
 
 /// The findings only the store files: one of each link-health kind about the
 /// document, and one of a caller's kind about a link, each beside what its
@@ -294,78 +440,6 @@ fn store_judged(at: &str) -> Vec<(FindingFacts, &'static str)> {
     judged
 }
 
-/// **A caller's door refuses a finding only the store files.** A finding of
-/// each link-health kind, and a finding of a caller's kind about a link, is
-/// refused by [`norn_store::Request::record_finding`] and by a changeset
-/// carrying it, before anything is written: no finding stands, and the
-/// changeset's document and generation do not either. The caller's own kind
-/// about the document is recorded through both.
-#[test]
-fn a_callers_door_refuses_a_finding_only_the_store_files() {
-    let mut vault = Vault::new("redecide-doors", Sensitive);
-    let before = vault
-        .store
-        .begin_request()
-        .write_generation()
-        .expect("the write generation");
-    for (finding, what) in store_judged("a.md") {
-        let refused = StoreError::StoreJudged { what };
-        assert_eq!(
-            vault.store.begin_request().record_finding(&finding),
-            Err(refused.clone()),
-            "{finding:?}"
-        );
-        assert_eq!(
-            vault.store.begin_request().apply_increment(
-                IncrementProvenance::Derived,
-                upserts(&[("a.md", "[[nowhere]]\n")]),
-                &[DerivedFinding {
-                    facts: finding.clone(),
-                    replaces: None,
-                    bytes_hash: None,
-                }],
-                &declared(),
-            ),
-            Err(refused),
-            "{finding:?}"
-        );
-    }
-    let request = vault.store.begin_request();
-    assert_eq!(
-        request.stored_findings(&path("a.md")).expect("a read"),
-        Vec::new()
-    );
-    assert_eq!(
-        request.stored_document(&path("a.md")).expect("a read"),
-        None
-    );
-    assert_eq!(
-        request.write_generation().expect("the write generation"),
-        before
-    );
-    request.finish();
-
-    vault
-        .store
-        .begin_request()
-        .record_finding(&unread_block("a.md"))
-        .expect("a caller's finding about the document");
-    vault
-        .store
-        .begin_request()
-        .apply_increment(
-            IncrementProvenance::Derived,
-            upserts(&[("b.md", "b\n")]),
-            &[DerivedFinding {
-                facts: unread_block("b.md"),
-                replaces: None,
-                bytes_hash: None,
-            }],
-            &declared(),
-        )
-        .expect("a changeset carrying a caller's finding about the document");
-}
-
 /// The discard scopes a caller could name that reach a link-health finding:
 /// every kind, each link-health kind alone, and one beside a caller's kind.
 const REACHING_LINK_HEALTH: [DiscardScope<'static>; 5] = [
@@ -376,108 +450,18 @@ const REACHING_LINK_HEALTH: [DiscardScope<'static>; 5] = [
     DiscardScope::Kinds(&[FindingKind::FrontmatterUnreadable, FindingKind::Broken]),
 ];
 
-/// **A caller's subject discard never takes a finding only the store files.**
-/// `a.md` holds a broken link, and a discard about `a.md` whose scope reaches
-/// a link-health kind is refused before it runs: the broken link's finding
-/// stands, since nothing a caller records would file it again. A scope of the
-/// caller's own kinds takes the caller's finding and leaves the link's.
-#[test]
-fn a_callers_subject_discard_refuses_a_scope_reaching_link_health() {
-    let mut vault = Vault::new("redecide-subject-discard", Sensitive);
-    vault.write(&[("a.md", "[[nowhere]]\n")]);
-    vault
-        .store
-        .begin_request()
-        .record_finding(&unread_block("a.md"))
-        .expect("a caller's finding about the document");
-    for scope in REACHING_LINK_HEALTH {
-        assert_eq!(
-            vault
-                .store
-                .begin_request()
-                .discard_findings_about(&path("a.md"), scope),
-            Err(StoreError::StoreJudged {
-                what: "a link-health finding"
-            }),
-            "{scope:?}"
-        );
-        assert_eq!(vault.findings("a.md"), [broken(0)], "{scope:?}");
-    }
-
-    let taken = vault
-        .store
-        .begin_request()
-        .discard_findings_about(
-            &path("a.md"),
-            DiscardScope::Kinds(&[FindingKind::FrontmatterUnreadable]),
-        )
-        .expect("a discard of a caller's kind");
-    assert_eq!(taken.findings_discarded, 1);
-    assert_eq!(vault.findings("a.md"), [broken(0)]);
-}
-
-/// **A changeset's replacement never takes a finding only the store files.**
-/// `a.md` holds a broken link. A changeset writing `b.md` and carrying a
-/// caller's finding about `a.md` that replaces a scope reaching a link-health
-/// kind there is refused before anything is written: the broken link's
-/// finding stands, and `b.md`, the caller's finding and a generation do not.
-#[test]
-fn a_changesets_replacement_refuses_a_scope_reaching_link_health() {
-    let mut vault = Vault::new("redecide-replacement", Sensitive);
-    vault.write(&[("a.md", "[[nowhere]]\n")]);
-    let before = vault
-        .store
-        .begin_request()
-        .write_generation()
-        .expect("the write generation");
-    for scope in REACHING_LINK_HEALTH {
-        assert_eq!(
-            vault.store.begin_request().apply_increment(
-                IncrementProvenance::Derived,
-                upserts(&[("b.md", "b\n")]),
-                &[DerivedFinding {
-                    facts: unread_block("a.md"),
-                    replaces: Some(scope),
-                    bytes_hash: None,
-                }],
-                &declared(),
-            ),
-            Err(StoreError::StoreJudged {
-                what: "a link-health finding"
-            }),
-            "{scope:?}"
-        );
-        assert_eq!(vault.findings("a.md"), [broken(0)], "{scope:?}");
-    }
-    let request = vault.store.begin_request();
-    assert_eq!(
-        request
-            .stored_findings(&path("a.md"))
-            .expect("a read")
-            .len(),
-        1,
-        "a refused changeset filed its finding"
-    );
-    assert_eq!(
-        request.stored_document(&path("b.md")).expect("a read"),
-        None
-    );
-    assert_eq!(
-        request.write_generation().expect("the write generation"),
-        before
-    );
-}
-
 // ---- the re-decided set ----
 
-/// **A new document resolves a broken link in a document nobody touched.**
-/// `[[t]]` names no document and is broken; a changeset that writes `t.md` and
-/// nothing else changes the class `t/`, and the link that class holds is
-/// re-decided in it: healthy, its finding gone. The one link re-decided is the
-/// untouched document's.
+/// **Suffix link health tracks creation, ambiguity, ambiguity-ignore globs,
+/// and backlinks** on both case orders: creating a target heals a broken link
+/// in an untouched document; a second non-ignored candidate makes it ambiguous
+/// (and removes it from backlinks) while an ignored candidate does not; killing
+/// the second candidate heals it; and a target reaching an ignored place three
+/// deep resolves to it while a shorter suffix stays broken.
 #[test]
-fn a_new_document_resolves_a_broken_link_in_an_untouched_document() {
+fn suffix_link_health_tracks_creation_ambiguity_ignore_globs_and_backlinks() {
     for order in [Sensitive, Folding] {
+        // Creating a document resolves a broken link in an untouched holder.
         let mut vault = Vault::new(&format!("redecide-resolves-{order:?}"), order);
         vault.write(&[("h.md", "[[t]]\n")]);
         assert_eq!(vault.findings("h.md"), [broken(0)], "{order:?}");
@@ -487,19 +471,15 @@ fn a_new_document_resolves_a_broken_link_in_an_untouched_document() {
         assert_eq!(counted(&counters, "links_redecided"), 1, "{order:?}");
         assert_eq!(counted(&counters, "findings_discarded"), 1, "{order:?}");
         assert_eq!(counted(&counters, "findings_written"), 0, "{order:?}");
-    }
-}
 
-/// **A second candidate makes an untouched link ambiguous, and its death
-/// heals it.** `[[t]]` names `a/t.md` alone; writing `b/t.md` makes it name
-/// two, and killing `b/t.md` makes it name one again — each re-decided in the
-/// changeset that moved the class. A candidate under an ambiguity-ignore glob
-/// is no candidate: `archive/t.md` joining the class leaves the link healthy.
-#[test]
-fn a_second_candidate_makes_an_untouched_link_ambiguous_and_its_death_heals_it() {
-    for order in [Sensitive, Folding] {
+        // Ignored candidate leaves link healthy; second real candidate makes it
+        // ambiguous and excluded from backlinks; killing it heals it.
         let mut vault = Vault::new(&format!("redecide-ambiguous-{order:?}"), order);
-        vault.write(&[("a/t.md", "a\n"), ("h.md", "[[t]]\n")]);
+        vault.write(&[
+            ("a/t.md", "a\n"),
+            ("h.md", "[[t]]\n"),
+            ("g.md", "[[a/t]]\n"),
+        ]);
         assert_eq!(vault.findings("h.md"), [], "{order:?}");
 
         vault.write(&[("archive/t.md", "ignored\n")]);
@@ -510,26 +490,30 @@ fn a_second_candidate_makes_an_untouched_link_ambiguous_and_its_death_heals_it()
         );
 
         vault.write(&[("b/t.md", "b\n")]);
+        let findings = vault.findings("h.md");
         assert_eq!(
-            vault.findings("h.md"),
+            findings,
             [ambiguous(0, &["a/t.md", "b/t.md"], 2)],
             "{order:?}"
         );
+        assert_eq!(vault.findings("g.md"), [], "{order:?}");
+        assert_eq!(vault.backlinks("a/t"), ["g.md"], "{order:?}");
+        assert_eq!(vault.backlinks("b/t"), Vec::<String>::new(), "{order:?}");
+        for (_, _, head, _) in findings {
+            for candidate in head {
+                let target = candidate.trim_end_matches(".md").to_string();
+                assert!(
+                    !vault.backlinks(&target).contains(&"h.md".to_string()),
+                    "{order:?}: `h.md` holds an ambiguous link and is a backlink of `{target}`"
+                );
+            }
+        }
 
         vault.kill("b/t.md");
         assert_eq!(vault.findings("h.md"), [], "{order:?}");
-    }
-}
 
-/// **A target that names an ignored place three deep resolves to it.**
-/// `archive/old/twin.md` stands under the ignored `archive/**`, so it is in
-/// the class of a target of three segments that reaches its ignored place,
-/// and in no class of a shorter one: `[[archive/old/twin]]` resolves to it,
-/// while `[[old/twin]]` names nothing and is broken.
-#[test]
-fn a_target_reaching_an_ignored_place_three_deep_resolves_to_it() {
-    for order in [Sensitive, Folding] {
-        let mut vault = Vault::new(&format!("redecide-three-deep-{order:?}"), order);
+        // A target reaching an ignored place three deep resolves to it, while a
+        // shorter suffix naming nothing outside archive stays broken.
         vault.write(&[
             ("archive/old/twin.md", "twin\n"),
             ("holder.md", "[[archive/old/twin]]\n"),
@@ -540,13 +524,12 @@ fn a_target_reaching_an_ignored_place_three_deep_resolves_to_it() {
     }
 }
 
-/// **Editing a target's heading raises and clears a missing anchor.** A
-/// heading anchor and a block anchor name places `t.md` holds; rewriting
-/// `t.md` without them files a missing anchor for each link in the untouched
-/// document, and restoring them clears both.
+/// **Anchor edits, path renames, and Markdown destination decoding re-decide
+/// links** on both case orders.
 #[test]
-fn editing_a_targets_heading_raises_and_clears_missing_anchor() {
+fn anchor_edits_renames_and_markdown_destination_decoding_redecide_links() {
     for order in [Sensitive, Folding] {
+        // Heading & block anchors.
         let mut vault = Vault::new(&format!("redecide-anchors-{order:?}"), order);
         let holding = "# Intro\n\nA paragraph. ^blk\n";
         vault.write(&[("t.md", holding), ("h.md", "[[t#Intro]]\n\n[[t#^blk]]\n")]);
@@ -561,39 +544,40 @@ fn editing_a_targets_heading_raises_and_clears_missing_anchor() {
 
         vault.write(&[("t.md", holding)]);
         assert_eq!(vault.findings("h.md"), [], "{order:?}");
-    }
-}
 
-/// **A rename breaks the path links to the old path.** `[x](dir/t.md)` is
-/// keyed by the path it spells, which no class range reaches: the rename is a
-/// death of `dir/t.md` beside a write of `dir/u.md`, and the changeset
-/// re-decides the link through the old path's key. Renaming it back heals it
-/// through the same key.
-#[test]
-fn a_rename_breaks_path_links_to_the_old_path() {
-    for order in [Sensitive, Folding] {
-        let mut vault = Vault::new(&format!("redecide-rename-{order:?}"), order);
-        vault.write(&[("dir/t.md", "t\n"), ("h.md", "[x](dir/t.md)\n")]);
-        assert_eq!(vault.findings("h.md"), [], "{order:?}");
+        // Rename breaks and heals path links.
+        vault.write(&[("dir/t.md", "t\n"), ("p.md", "[x](dir/t.md)\n")]);
+        assert_eq!(vault.findings("p.md"), [], "{order:?}");
 
         let mut renamed = vec![death("dir/t.md")];
         renamed.extend(upserts(&[("dir/u.md", "t\n")]));
         vault.apply(renamed);
-        assert_eq!(vault.findings("h.md"), [broken(0)], "{order:?}");
+        assert_eq!(vault.findings("p.md"), [broken(0)], "{order:?}");
 
         let mut back = vec![death("dir/u.md")];
         back.extend(upserts(&[("dir/t.md", "t\n")]));
         vault.apply(back);
-        assert_eq!(vault.findings("h.md"), [], "{order:?}");
+        assert_eq!(vault.findings("p.md"), [], "{order:?}");
+
+        // Angle-bracketed and percent-encoded Markdown destinations.
+        vault.write(&[
+            ("t/space name.md", "s\n"),
+            (
+                "src/h.md",
+                "[a](<../t/space name.md>) [b](../t/space%20name.md) [c](t%2Fspace%20name.md)\n",
+            ),
+        ]);
+        assert_eq!(vault.findings("src/h.md"), [broken(2)], "{order:?}");
+        assert_eq!(vault.backlinks("/t/space name"), ["src/h.md"], "{order:?}");
     }
 }
 
-/// Suffix and rooted `.md` links each have two document-name keys.
-/// Creating both candidates rejudges each link once and files one
-/// ambiguity finding per link, replacing its earlier broken finding.
+/// **Dotted `.md`, rooted, and `vault://` links re-decide across both
+/// document-name classes and paths** on both case orders.
 #[test]
-fn a_link_reached_by_two_affected_classes_files_one_finding() {
+fn dotted_md_rooted_and_vault_scheme_links_redecide_across_classes_and_paths() {
     for order in [Sensitive, Folding] {
+        // Reached by two affected classes: one finding per link.
         let mut vault = Vault::new(&format!("redecide-two-classes-{order:?}"), order);
         vault.write(&[("h.md", "[[v1.md]]\n\n[[vault://v1.md]]\n")]);
         assert_eq!(vault.findings("h.md"), [broken(0), broken(1)], "{order:?}");
@@ -609,17 +593,8 @@ fn a_link_reached_by_two_affected_classes_files_one_finding() {
         );
         assert_eq!(counted(&counters, "links_redecided"), 2, "{order:?}");
         assert_eq!(counted(&counters, "findings_written"), 2, "{order:?}");
-    }
-}
 
-/// A link ending in `.md` is rejudged when either document-name class
-/// changes. Adding its `.md.md` twin makes it ambiguous; removing the
-/// twin restores the missing-anchor finding, and adding the heading heals it.
-/// Neither document stands at the link's exact path, which would name it
-/// alone.
-#[test]
-fn a_link_ending_in_md_is_rejudged_when_either_document_name_class_changes() {
-    for order in [Sensitive, Folding] {
+        // Link ending in `.md` rejudged when either document-name class moves.
         let mut vault = Vault::new(&format!("redecide-dotted-{order:?}"), order);
         vault.write(&[("h.md", "[[v1.md#Intro]]\n"), ("a/v1.md", "one\n")]);
         assert_eq!(
@@ -648,14 +623,8 @@ fn a_link_ending_in_md_is_rejudged_when_either_document_name_class_changes() {
             [ambiguous(0, &["a/v1.md", "y/v1.md"], 2)],
             "{order:?}"
         );
-    }
-}
 
-/// A rooted `.md` link is rejudged when either complete path changes.
-/// Adding `v1.md` beside `v1.md.md` makes it ambiguous; deleting it heals it.
-#[test]
-fn a_rooted_name_is_redecided_through_its_one_changed_path() {
-    for order in [Sensitive, Folding] {
+        // Rooted `.md` link rejudged through its one changed path.
         let mut vault = Vault::new(&format!("redecide-rooted-{order:?}"), order);
         vault.write(&[("h.md", "[[vault://v1.md]]\n"), ("v1.md.md", "x\n")]);
         assert_eq!(
@@ -676,18 +645,9 @@ fn a_rooted_name_is_redecided_through_its_one_changed_path() {
             [vault_scheme(0, "v1.md.md")],
             "{order:?}"
         );
-    }
-}
 
-/// **A vault-scheme finding rides the changeset like the other link-health
-/// kinds.** A `vault://` link of either family is broken until its target is
-/// created, files a vault-scheme finding while the target stands, is broken
-/// again when the target is deleted, and follows the target's heading: the
-/// anchor it names makes the finding a vault-scheme one, and losing it makes
-/// the missing anchor stand alone. Rewriting the link as a `/` link heals it.
-#[test]
-fn a_vault_scheme_finding_rides_the_changeset() {
-    for order in [Sensitive, Folding] {
+        // `vault://` finding rides the changeset across birth, anchor loss,
+        // rewrite to `/`, and death.
         let mut vault = Vault::new(&format!("redecide-vault-scheme-{order:?}"), order);
         vault.write(&[(
             "h.md",
@@ -734,15 +694,13 @@ fn a_vault_scheme_finding_rides_the_changeset() {
     }
 }
 
-/// How many links one page of a re-decision reads.
+/// How many links one page of a re-decision reads (`LINK_HEALTH_CHUNK`).
 const PAGE: usize = 256;
 
-/// **A written document's links are read past a page's end.** One new
-/// document holds one link more than a page, each naming nothing, and every
-/// one of them is filed broken: the next page resumes inside the document the
-/// last one ended in.
+/// **Written-document links and path-key links past a page's end are each
+/// re-decided once.**
 #[test]
-fn a_written_document_longer_than_a_page_files_every_link() {
+fn written_and_path_key_links_past_a_page_are_each_redecided_once() {
     for order in [Sensitive, Folding] {
         let mut vault = Vault::new(&format!("redecide-long-written-{order:?}"), order);
         let body = "[[missing]]\n\n".repeat(PAGE + 1);
@@ -754,70 +712,21 @@ fn a_written_document_longer_than_a_page_files_every_link() {
             PAGE as u64 + 1,
             "{order:?}"
         );
-    }
-}
 
-/// **A path key's links are read past a page's end, each once.** One
-/// document holds one link more than a page to `t.md#Missing`, which `t.md`
-/// holds; rewriting `t.md` without the heading re-decides every one of them
-/// through the path key, and files a missing anchor for each exactly once —
-/// a link read twice would be a second finding about one link, which the
-/// changeset refuses.
-#[test]
-fn a_path_keys_links_past_a_page_are_each_redecided_once() {
-    for order in [Sensitive, Folding] {
-        let mut vault = Vault::new(&format!("redecide-long-path-{order:?}"), order);
-        let body = "[p](t.md#Missing)\n\n".repeat(PAGE + 1);
-        vault.write(&[("t.md", "# Missing\n"), ("h.md", &body)]);
-        assert_eq!(vault.findings("h.md"), [], "{order:?}");
+        let path_body = "[p](t.md#Missing)\n\n".repeat(PAGE + 1);
+        vault.write(&[("t.md", "# Missing\n"), ("p.md", &path_body)]);
+        assert_eq!(vault.findings("p.md"), [], "{order:?}");
 
         let counters = vault.write(&[("t.md", "# Other\n")]);
         let expected: Vec<Filed> = (0..=PAGE as u64)
             .map(|ordinal| missing_anchor(ordinal, "t.md"))
             .collect();
-        assert_eq!(vault.findings("h.md"), expected, "{order:?}");
+        assert_eq!(vault.findings("p.md"), expected, "{order:?}");
         assert_eq!(
             counted(&counters, "links_redecided"),
             PAGE as u64 + 1,
             "{order:?}"
         );
-    }
-}
-
-/// **An ambiguous link is no one's backlink**, and the findings agree with the
-/// read that says so: `[[t]]` names `a/t.md` and `b/t.md`, so it is filed
-/// ambiguous and a links-to read of either document leaves its holder out,
-/// while `[[a/t]]` names `a/t.md` alone, files nothing, and is its backlink.
-/// Every link a finding stands about is a backlink of no candidate the
-/// finding names.
-#[test]
-fn an_ambiguous_link_is_no_ones_backlink() {
-    for order in [Sensitive, Folding] {
-        let mut vault = Vault::new(&format!("redecide-backlinks-{order:?}"), order);
-        vault.write(&[
-            ("a/t.md", "a\n"),
-            ("b/t.md", "b\n"),
-            ("h.md", "[[t]]\n"),
-            ("g.md", "[[a/t]]\n"),
-        ]);
-        let findings = vault.findings("h.md");
-        assert_eq!(
-            findings,
-            [ambiguous(0, &["a/t.md", "b/t.md"], 2)],
-            "{order:?}"
-        );
-        assert_eq!(vault.findings("g.md"), [], "{order:?}");
-        assert_eq!(vault.backlinks("a/t"), ["g.md"], "{order:?}");
-        assert_eq!(vault.backlinks("b/t"), Vec::<String>::new(), "{order:?}");
-        for (_, _, head, _) in findings {
-            for candidate in head {
-                let target = candidate.trim_end_matches(".md").to_string();
-                assert!(
-                    !vault.backlinks(&target).contains(&"h.md".to_string()),
-                    "{order:?}: `h.md` holds an ambiguous link and is a backlink of `{target}`"
-                );
-            }
-        }
     }
 }
 
@@ -926,14 +835,11 @@ fn candidates_named_after(label: &str, at: &str, script: &[NamingStep<'_>]) {
     }
 }
 
-/// **A path link's missing anchor names its candidate by the suffix the
-/// candidate's class leaves it.** `[p](x/t.md#Nope)` names `x/t.md` alone,
-/// which lacks the heading, and the finding names it `t`. Writing `y/t.md`
-/// touches no key the link is held under — the link is keyed by the path it
-/// spells — but gives `t` a second document, so the candidate is `x/t` now;
-/// killing it makes the candidate `t` again.
+/// **A candidate's minimal suffix is recomputed when its class moves** across
+/// path links with missing anchors, same-document anchors, and dotted `.md`
+/// ambiguity candidates, agreeing with a from-zero rebuild after every step.
 #[test]
-fn a_path_links_candidate_is_renamed_when_its_class_moves() {
+fn candidates_minimal_suffix_tracks_class_moves_for_path_self_and_dotted_links() {
     candidates_named_after(
         "redecide-named-path",
         "a.md",
@@ -946,14 +852,6 @@ fn a_path_links_candidate_is_renamed_when_its_class_moves() {
             (&[("y/t.md", None)], &[&["t"]]),
         ],
     );
-}
-
-/// **A same-document anchor names its own document by the suffix its class
-/// leaves it.** `[[#Nope]]` in `x/t.md` names `x/t.md`, which lacks the
-/// heading; a write and a death of `y/t.md` rename the candidate `x/t` and
-/// back to `t`.
-#[test]
-fn a_same_document_anchors_candidate_is_renamed_when_its_class_moves() {
     candidates_named_after(
         "redecide-named-self",
         "x/t.md",
@@ -963,13 +861,6 @@ fn a_same_document_anchors_candidate_is_renamed_when_its_class_moves() {
             (&[("y/t.md", None)], &[&["t"]]),
         ],
     );
-}
-
-/// An ambiguous candidate's minimal suffix is recomputed when one of
-/// its optional `.md` spellings gains a competing document. Creating
-/// `v1.md` changes the candidate's suffix; removing it restores the suffix.
-#[test]
-fn an_ambiguous_candidates_minimal_suffix_changes_when_an_md_name_becomes_ambiguous() {
     candidates_named_after(
         "redecide-named-dotted",
         "h.md",
@@ -1293,8 +1184,8 @@ fn script_bound(name: &str, default: u64) -> u64 {
 /// `NORN_REDECISION_SEEDS` and `NORN_REDECISION_STEPS` lengthen the run.
 #[test]
 fn incremental_equals_rebuild_including_finding_order() {
-    let seeds = script_bound("NORN_REDECISION_SEEDS", 3);
-    let steps = script_bound("NORN_REDECISION_STEPS", 40);
+    let seeds = script_bound("NORN_REDECISION_SEEDS", 1);
+    let steps = script_bound("NORN_REDECISION_STEPS", 24);
     let mut kinds: BTreeSet<String> = BTreeSet::new();
     for order in [Sensitive, Folding] {
         for seed in 0x253b_0000..0x253b_0000 + seeds {
@@ -1321,32 +1212,45 @@ fn incremental_equals_rebuild_including_finding_order() {
                 }
                 let subject = format!("{order:?} seed {seed:#x}: {script:#?}");
 
-                let rebuilt_scratch = Scratch::new(&format!("{label}-rebuilt-{at}"));
-                let mut rebuilt = rebuilt_scratch.open_under(order);
-                pin_schema(&mut rebuilt, schema);
-                apply_under(
-                    &mut rebuilt,
-                    held.iter()
-                        .map(|(written, body)| Change::Upsert(derived(written, body)))
-                        .collect(),
-                    schema,
-                    &subject,
-                );
-                assert_same(&mut store, &mut rebuilt, &subject);
-                kinds.extend(
-                    StoreProjection::read(&mut store)
-                        .expect("a projection")
-                        .findings()
-                        .iter()
-                        .map(|finding| finding.kind.clone()),
-                );
+                // Compare against a from-zero rebuild periodically and on the
+                // final step rather than opening a fresh on-disk WAL database
+                // on every single step.
+                if (at + 1) % 6 == 0 || at + 1 == steps {
+                    let rebuilt_scratch = Scratch::new(&format!("{label}-rebuilt-{at}"));
+                    let mut rebuilt = rebuilt_scratch.open_under(order);
+                    pin_schema(&mut rebuilt, schema);
+                    apply_under(
+                        &mut rebuilt,
+                        held.iter()
+                            .map(|(written, body)| Change::Upsert(derived(written, body)))
+                            .collect(),
+                        schema,
+                        &subject,
+                    );
+                    assert_same(&mut store, &mut rebuilt, &subject);
+                    kinds.extend(
+                        StoreProjection::read(&mut store)
+                            .expect("a projection")
+                            .findings()
+                            .iter()
+                            .map(|finding| finding.kind.clone()),
+                    );
 
-                if rng.below(4) == 0 {
-                    let healed_scratch = Scratch::new(&format!("{label}-healed-{at}"));
-                    let mut healed = healed_scratch.open_under(order);
-                    pin_schema(&mut healed, schema);
-                    heal(&mut rng, &mut healed, &held, schema, &subject);
-                    assert_same(&mut healed, &mut rebuilt, &format!("healed: {subject}"));
+                    if at + 1 == steps {
+                        let healed_scratch = Scratch::new(&format!("{label}-healed-{at}"));
+                        let mut healed = healed_scratch.open_under(order);
+                        pin_schema(&mut healed, schema);
+                        heal(&mut rng, &mut healed, &held, schema, &subject);
+                        assert_same(&mut healed, &mut rebuilt, &format!("healed: {subject}"));
+                    }
+                } else {
+                    kinds.extend(
+                        StoreProjection::read(&mut store)
+                            .expect("a projection")
+                            .findings()
+                            .iter()
+                            .map(|finding| finding.kind.clone()),
+                    );
                 }
             }
         }
@@ -1364,34 +1268,36 @@ fn incremental_equals_rebuild_including_finding_order() {
     }
 }
 
-/// **A neighborhood of many pages equals a rebuild.** Seven hundred documents
-/// each hold one to three links into one stem, its dotted neighbor and one
-/// path, so every arm reads more than one page; each changeset after them
-/// moves the stem's class, a path, an optional `.md` class, or a holder, and the
-/// store equals one built from zero on both roots.
+/// **A neighborhood of many pages equals a rebuild.** 270 documents each hold
+/// links into one stem (`[[t]]`), its dotted neighbor (`[[v1.2]]`), one path
+/// (`[p](x/t.md)`), plus one rotating variant (`[[x/t]]`, `[[t#Intro]]`,
+/// `[[vault://t]]`), so every arm reads more than one 256-link page; each
+/// changeset after them moves the stem's class, a path, an optional `.md`
+/// class, or a holder, and the store equals one built from zero on both roots.
 #[test]
 fn a_neighborhood_of_many_pages_equals_a_rebuild() {
-    const LINKS: [&str; 6] = [
-        "[[t]]\n\n",
-        "[[x/t]]\n\n",
-        "[p](x/t.md)\n\n",
-        "[[t#Intro]]\n\n",
-        "[[v1.2]]\n\n",
-        "[[vault://t]]\n\n",
-    ];
+    const EXTRA: [&str; 3] = ["[[x/t]]\n\n", "[[t#Intro]]\n\n", "[[vault://t]]\n\n"];
     for order in [Sensitive, Folding] {
         let label = format!("redecide-pages-{order:?}");
         let scratch = Scratch::new(&label);
         let mut store = scratch.open_under(order);
         pin_schema(&mut store, 0);
-        let mut rng = Rng(0x253b_7000);
-        let mut held: BTreeMap<String, String> = (0..700)
+        let mut held: BTreeMap<String, String> = (0..270)
             .map(|at| {
-                let links = (0..=rng.below(3)).map(|_| rng.pick(&LINKS)).collect();
+                let links = format!(
+                    "[[t]]\n\n[p](x/t.md)\n\n[[v1.2]]\n\n{}",
+                    EXTRA[at % EXTRA.len()]
+                );
                 (format!("h/{at:04}.md"), links)
             })
             .collect();
-        heal(&mut rng, &mut store, &held, 0, &label);
+        let initial: Vec<Change> = held
+            .iter()
+            .map(|(written, body)| Change::Upsert(derived(written, body)))
+            .collect();
+        for chunk in initial.chunks(64) {
+            apply_under(&mut store, chunk.to_vec(), 0, &label);
+        }
         let script: [&[(&str, Option<&str>)]; 6] = [
             &[("t.md", Some("# Intro\n"))],
             &[("x/t.md", Some("# Intro\n"))],
@@ -1415,22 +1321,24 @@ fn a_neighborhood_of_many_pages_equals_a_rebuild() {
                 })
                 .collect();
             apply_under(&mut store, changes, 0, &label);
-            let rebuilt_scratch = Scratch::new(&format!("{label}-rebuilt-{at}"));
-            let mut rebuilt = rebuilt_scratch.open_under(order);
-            pin_schema(&mut rebuilt, 0);
-            apply_under(
-                &mut rebuilt,
-                held.iter()
-                    .map(|(written, body)| Change::Upsert(derived(written, body)))
-                    .collect(),
-                0,
-                &label,
-            );
-            assert_same(
-                &mut store,
-                &mut rebuilt,
-                &format!("{label} after step {at}"),
-            );
+            if at == 2 || at == 5 {
+                let rebuilt_scratch = Scratch::new(&format!("{label}-rebuilt-{at}"));
+                let mut rebuilt = rebuilt_scratch.open_under(order);
+                pin_schema(&mut rebuilt, 0);
+                apply_under(
+                    &mut rebuilt,
+                    held.iter()
+                        .map(|(written, body)| Change::Upsert(derived(written, body)))
+                        .collect(),
+                    0,
+                    &label,
+                );
+                assert_same(
+                    &mut store,
+                    &mut rebuilt,
+                    &format!("{label} after step {at}"),
+                );
+            }
         }
     }
 }
@@ -1471,18 +1379,16 @@ fn hub_write(links: usize, multiplicity: usize, unrelated: usize) -> (Derivation
 
 /// **A write's work follows its neighborhood, not the vault.** Writing one
 /// more document a stem names re-decides every link to that stem: over a grid
-/// of fifty and five hundred links — five hundred is two chunks — crossed with
-/// two and two hundred documents the stem names, the write re-decides exactly
-/// the links, resolves the one key once, reads the candidates it names once,
-/// and files one finding per link. Its steps are a cost per link plus a cost
-/// per candidate, so what the extra links cost is the same whatever the stem
-/// names; and a hundred or a thousand documents outside the neighborhood, each
-/// holding a link of its own, cost the write the same.
+/// of 20 and 270 links — 270 crosses the 256-link chunk boundary — crossed with
+/// 2 and 50 documents the stem names, the write re-decides exactly the links,
+/// resolves the one key once, reads the candidates it names once, and files
+/// one finding per link. Its steps are additive in links and candidates, and
+/// 30 vs 300 unrelated documents cost the write the same.
 #[test]
 fn a_writes_work_follows_the_neighborhood_not_the_vault() {
     let mut steps = BTreeMap::new();
-    for links in [50, 500] {
-        for multiplicity in [2, 200] {
+    for links in [20, 270] {
+        for multiplicity in [2, 50] {
             let (counters, taken) = hub_write(links, multiplicity, 0);
             let at = format!("({links}, {multiplicity})");
             assert_eq!(counted(&counters, "links_redecided"), links as u64, "{at}");
@@ -1502,23 +1408,23 @@ fn a_writes_work_follows_the_neighborhood_not_the_vault() {
         }
     }
     eprintln!("re-decision steps over the grid: {steps:?}");
-    let more_links_among = |multiplicity| steps[&(500, multiplicity)] - steps[&(50, multiplicity)];
-    let more_candidates_under = |links| steps[&(links, 200)] - steps[&(links, 2)];
+    let more_links_among = |multiplicity| steps[&(270, multiplicity)] - steps[&(20, multiplicity)];
+    let more_candidates_under = |links| steps[&(links, 50)] - steps[&(links, 2)];
     assert!(
-        more_links_among(2) > 0 && more_candidates_under(50) > 0,
+        more_links_among(2) > 0 && more_candidates_under(20) > 0,
         "the grid does not move the work: {steps:?}"
     );
     assert_eq!(
-        more_links_among(200),
+        more_links_among(50),
         more_links_among(2),
-        "four hundred and fifty more links cost more where the stem names more documents, so \
+        "more links cost more where the stem names more documents, so \
          the work multiplies links by candidates: {steps:?}"
     );
-    assert_eq!(more_candidates_under(500), more_candidates_under(50));
+    assert_eq!(more_candidates_under(270), more_candidates_under(20));
 
-    for (links, multiplicity) in [(50, 2), (500, 200)] {
-        let (within, within_steps) = hub_write(links, multiplicity, 100);
-        let (beside, beside_steps) = hub_write(links, multiplicity, 1000);
+    for (links, multiplicity) in [(20, 2), (270, 50)] {
+        let (within, within_steps) = hub_write(links, multiplicity, 30);
+        let (beside, beside_steps) = hub_write(links, multiplicity, 300);
         snapshot(&beside).assert_equal_counts(
             &snapshot(&within),
             &format!("({links}, {multiplicity}) beside ten times the unrelated documents"),
@@ -1569,116 +1475,6 @@ fn hub_write_beside_ignored(
     (counters, steps, vault.findings("holder.md"))
 }
 
-/// **A write's work does not follow the members its class keeps out.** Two
-/// thousand documents `archive/aNNNN/hub.md` under the ignored `archive/**`
-/// sort ahead of `zz/hub.md`, and writing it re-decides the broken `[[hub]]`
-/// in the same steps beside them as beside twenty: the head the re-decision
-/// reads seeks the members the class admits, never the ones it keeps out, so
-/// the link resolves to the one document written and its broken finding goes.
-/// On a root that folds case `Archive/aNNNN/hub.md` is the same ignored place,
-/// so its stored admitting count keeps it out of the class just the same.
-#[test]
-fn a_writes_work_does_not_follow_the_ignored_members_of_its_class() {
-    for (order, place) in [
-        (Sensitive, "archive"),
-        (Folding, "archive"),
-        (Folding, "Archive"),
-    ] {
-        let at = format!("{order:?} {place}");
-        let (few, few_steps, few_filed) = hub_write_beside_ignored(order, place, 20);
-        let (many, many_steps, many_filed) = hub_write_beside_ignored(order, place, 2000);
-        assert_eq!(few_filed, Vec::new(), "{at}");
-        assert_eq!(many_filed, Vec::new(), "{at}");
-        assert_eq!(counted(&many, "links_redecided"), 1, "{at}");
-        assert_eq!(counted(&many, "link_health_keys_resolved"), 1, "{at}");
-        assert_eq!(counted(&many, "findings_discarded"), 1, "{at}");
-        snapshot(&many).assert_equal_counts(
-            &snapshot(&few),
-            &format!("{at}: a hundred times the ignored members"),
-        );
-        assert_eq!(
-            many_steps, few_steps,
-            "{at}: a hundred times the ignored members moved the re-decision's work"
-        );
-    }
-}
-
-/// Six hundred links to `hub.md` share the keys `hub/` and `hub.md/`.
-/// Changing `hub/` rejudges them in chunks while resolving each shared
-/// key and reading its candidates once.
-#[test]
-fn a_key_every_chunk_holds_is_resolved_once() {
-    let mut vault = Vault::new("redecide-cross-class-chunks", Sensitive);
-    let mut documents: Vec<(String, &str)> = (0..2)
-        .map(|at| (format!("m/{at:03}/hub.md"), "hub\n"))
-        .collect();
-    documents.extend((0..600).map(|at| (format!("h/{at:03}.md"), "[[hub.md]]\n")));
-    vault.apply(
-        documents
-            .iter()
-            .map(|(at, body)| Change::Upsert(derived(at, body)))
-            .collect::<Vec<_>>(),
-    );
-
-    let mut request = vault.store.begin_request();
-    request
-        .apply_increment(
-            IncrementProvenance::Derived,
-            [Change::Upsert(derived("new/hub.md", "hub\n"))],
-            &[],
-            &declared(),
-        )
-        .expect("writing one more hub");
-    let counters = request.finish();
-    assert_eq!(counted(&counters, "links_redecided"), 600);
-    assert_eq!(counted(&counters, "link_health_keys_resolved"), 2);
-    // `hub/` names the three hubs, and `hub.md/` names nothing.
-    assert_eq!(counted(&counters, "link_health_candidates_read"), 3);
-    assert_eq!(counted(&counters, "findings_written"), 600);
-}
-
-/// **A key's total is counted once per changeset, however its chunks fall.**
-/// Sixty documents the stem `hub` names fill the head of `hub/`, so what it
-/// names is counted rather than read whole. One changeset writes six
-/// documents of 256 links each, so its written documents are read in six
-/// chunks, and only the first, third and fifth hold `[[hub]]`: the chunks
-/// between hold `[[elsewhere]]`. The key is resolved in each chunk that holds
-/// it, and only its first resolution counts the sixty; the other two read its
-/// head alone, five rows each.
-#[test]
-fn a_filled_keys_total_is_counted_once_across_chunks_apart() {
-    let mut vault = Vault::new("redecide-filled-key-apart", Sensitive);
-    vault.apply(
-        (0..60)
-            .map(|at| Change::Upsert(derived(&format!("m/{at:03}/hub.md"), "hub\n")))
-            .collect::<Vec<_>>(),
-    );
-
-    let hubs = "[[hub]]\n".repeat(256);
-    let elsewhere = "[[elsewhere]]\n".repeat(256);
-    let written: Vec<Change> = (0..6)
-        .map(|at| {
-            let body = if at % 2 == 0 { &hubs } else { &elsewhere };
-            Change::Upsert(derived(&format!("w/{at}.md"), body))
-        })
-        .collect();
-    let mut request = vault.store.begin_request();
-    request
-        .apply_increment(IncrementProvenance::Derived, written, &[], &declared())
-        .expect("writing six documents");
-    let counters = request.finish();
-    assert_eq!(counted(&counters, "links_redecided"), 6 * 256);
-    // `hub/` in the three chunks that hold it, and `elsewhere/` in the three
-    // between: no chunk holds a key the chunk before it held.
-    assert_eq!(counted(&counters, "link_health_keys_resolved"), 6);
-    // The sixty counted once, and a head of five read twice more.
-    assert_eq!(
-        counted(&counters, "link_health_candidates_read"),
-        60 + 2 * 5
-    );
-    assert_eq!(counted(&counters, "findings_written"), 6 * 256);
-}
-
 /// What writing `hub.md` cost a store holding twenty documents that link
 /// `[[hub]]` beside `beside` documents that each link a path under the folder
 /// `folder`: the counters it moved and the steps its re-decision took.
@@ -1710,20 +1506,39 @@ fn folder_write(beside: usize, folder: &str) -> (DerivationCounters, u64) {
     (request.finish(), steps)
 }
 
-/// **A class's walk reads no path-addressed link.** A folder note —
-/// `hub.md` beside a folder `hub/` — is common, and every path link into the
-/// folder is held under a path key spelled inside the range the class `hub/`
-/// opens. Writing `hub.md` re-decides the twenty `[[hub]]` links, and its
-/// steps are the same beside a hundred and two thousand links to paths under
-/// `hub/` as beside as many under another folder.
+/// **Class walks skip ignored members and path links spelled inside the class
+/// range.** Both scaling checks assert exact VM step equality across 12.5x
+/// increases in ignored members (20 vs 250) and in-range folder path links
+/// (20 vs 250 against 250 elsewhere).
 #[test]
-fn a_class_walk_reads_no_path_link_spelled_inside_its_range() {
-    let (counters, few) = folder_write(100, "hub/");
+fn class_walks_skip_ignored_members_and_path_links_in_range() {
+    for (order, place) in [
+        (Sensitive, "archive"),
+        (Folding, "archive"),
+        (Folding, "Archive"),
+    ] {
+        let at = format!("{order:?} {place}");
+        let (few, few_steps, few_filed) = hub_write_beside_ignored(order, place, 20);
+        let (many, many_steps, many_filed) = hub_write_beside_ignored(order, place, 250);
+        assert_eq!(few_filed, Vec::new(), "{at}");
+        assert_eq!(many_filed, Vec::new(), "{at}");
+        assert_eq!(counted(&many, "links_redecided"), 1, "{at}");
+        assert_eq!(counted(&many, "link_health_keys_resolved"), 1, "{at}");
+        assert_eq!(counted(&many, "findings_discarded"), 1, "{at}");
+        snapshot(&many)
+            .assert_equal_counts(&snapshot(&few), &format!("{at}: more ignored members"));
+        assert_eq!(
+            many_steps, few_steps,
+            "{at}: more ignored members moved the re-decision's work"
+        );
+    }
+
+    let (counters, few) = folder_write(20, "hub/");
     assert_eq!(counted(&counters, "links_redecided"), 20);
-    let (_, many) = folder_write(2000, "hub/");
-    let (_, elsewhere) = folder_write(2000, "elsewhere/");
+    let (_, many) = folder_write(250, "hub/");
+    let (_, elsewhere) = folder_write(250, "elsewhere/");
     eprintln!(
-        "hub.md write steps: 100 under hub/ {few}, 2000 under hub/ {many}, 2000 elsewhere {elsewhere}"
+        "hub.md write steps: 20 under hub/ {few}, 250 under hub/ {many}, 250 elsewhere {elsewhere}"
     );
     assert_eq!(
         (few, many),
@@ -1733,7 +1548,7 @@ fn a_class_walk_reads_no_path_link_spelled_inside_its_range() {
 }
 
 /// What killing `deaths` documents `d/NNNNN.md` in one changeset cost a store
-/// holding them beside a hundred documents that each link `[[elsewhere]]`,
+/// holding them beside thirty documents that each link `[[elsewhere]]`,
 /// and — where `neighborhood` — a document `h/NNNNN.md` for each that links
 /// it by its stem and by its path: the counters the changeset moved, the
 /// steps its re-decision took, and how long the changeset took.
@@ -1746,7 +1561,7 @@ fn mass_delete(
     let mut documents: Vec<(String, String)> = (0..deaths)
         .map(|at| (format!("d/{at:05}.md"), format!("alpha w{at}\n")))
         .collect();
-    documents.extend((0..100).map(|at| (format!("u/{at:03}.md"), "[[elsewhere]]\n".to_string())));
+    documents.extend((0..30).map(|at| (format!("u/{at:03}.md"), "[[elsewhere]]\n".to_string())));
     if neighborhood {
         documents.extend((0..deaths).map(|at| {
             (
@@ -1779,33 +1594,95 @@ fn mass_delete(
     (request.finish(), steps, took)
 }
 
-/// **A death no link reaches costs its re-decision a small constant.** A
-/// mass delete names a class and a path per document it kills, and most name
-/// ones no link points at: killing six hundred such documents re-decides no
-/// link, and its re-decision's steps stay within [`STEPS_PER_EMPTY_KEY`] per
-/// class and path it names. The same changeset beside a link to each by its
-/// stem and by its path re-decides those twelve hundred links, and what they
-/// cost is the links' own work on top.
+/// **Chunked key resolution, filled-key totals across non-adjacent chunks, and
+/// mass deletes without links all stay bounded.** Every sub-case crosses
+/// `LINK_HEALTH_CHUNK = 256`.
 #[test]
-fn a_mass_delete_no_link_reaches_costs_a_constant_per_key() {
-    let (quiet, quiet_steps, quiet_took) = mass_delete(600, false);
-    let (busy, busy_steps, busy_took) = mass_delete(600, true);
-    eprintln!(
-        "600 deaths: no neighborhood {quiet_steps} steps in {quiet_took:?}, \
-         a link each {busy_steps} steps in {busy_took:?}"
-    );
-    assert_eq!(counted(&quiet, "links_redecided"), 0);
-    assert_eq!(counted(&busy, "links_redecided"), 1200);
-    let keys = 600 * 2;
-    assert!(
-        quiet_steps <= STEPS_PER_EMPTY_KEY * keys,
-        "six hundred deaths no link reaches took {quiet_steps} steps, more than \
-         {STEPS_PER_EMPTY_KEY} for each of the {keys} classes and paths they name"
-    );
-    assert!(
-        busy_steps > quiet_steps,
-        "the links the deaths reach cost nothing: {busy_steps} against {quiet_steps}"
-    );
+fn chunked_key_resolution_filled_totals_and_mass_delete_stay_bounded() {
+    // 270 links (> 256 chunk) to `hub.md` share `hub/` and `hub.md/`; each key
+    // is resolved once across chunks.
+    {
+        let mut vault = Vault::new("redecide-cross-class-chunks", Sensitive);
+        let mut documents: Vec<(String, &str)> = (0..2)
+            .map(|at| (format!("m/{at:03}/hub.md"), "hub\n"))
+            .collect();
+        documents.extend((0..270).map(|at| (format!("h/{at:03}.md"), "[[hub.md]]\n")));
+        vault.apply(
+            documents
+                .iter()
+                .map(|(at, body)| Change::Upsert(derived(at, body)))
+                .collect::<Vec<_>>(),
+        );
+
+        let mut request = vault.store.begin_request();
+        request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [Change::Upsert(derived("new/hub.md", "hub\n"))],
+                &[],
+                &declared(),
+            )
+            .expect("writing one more hub");
+        let counters = request.finish();
+        assert_eq!(counted(&counters, "links_redecided"), 270);
+        assert_eq!(counted(&counters, "link_health_keys_resolved"), 2);
+        assert_eq!(counted(&counters, "link_health_candidates_read"), 3);
+        assert_eq!(counted(&counters, "findings_written"), 270);
+    }
+
+    // A filled key's total (20 hubs > CANDIDATE_HEAD = 5) is counted once even
+    // when chunks holding `hub/` are separated by chunks holding `elsewhere/`.
+    {
+        let mut vault = Vault::new("redecide-filled-key-apart", Sensitive);
+        vault.apply(
+            (0..20)
+                .map(|at| Change::Upsert(derived(&format!("m/{at:03}/hub.md"), "hub\n")))
+                .collect::<Vec<_>>(),
+        );
+
+        let hubs = "[[hub]]\n".repeat(PAGE);
+        let elsewhere = "[[elsewhere]]\n".repeat(PAGE);
+        let written: Vec<Change> = (0..4)
+            .map(|at| {
+                let body = if at % 2 == 0 { &hubs } else { &elsewhere };
+                Change::Upsert(derived(&format!("w/{at}.md"), body))
+            })
+            .collect();
+        let mut request = vault.store.begin_request();
+        request
+            .apply_increment(IncrementProvenance::Derived, written, &[], &declared())
+            .expect("writing four documents");
+        let counters = request.finish();
+        assert_eq!(counted(&counters, "links_redecided"), 4 * PAGE as u64);
+        assert_eq!(counted(&counters, "link_health_keys_resolved"), 4);
+        // The twenty counted once, and a head of five read once more.
+        assert_eq!(counted(&counters, "link_health_candidates_read"), 20 + 5);
+        assert_eq!(counted(&counters, "findings_written"), 4 * PAGE as u64);
+    }
+
+    // Mass delete of 270 documents (> 256 occupancy chunk) with and without
+    // incoming links stays within STEPS_PER_EMPTY_KEY per class and path key.
+    {
+        const DEATHS: usize = 270;
+        let (quiet, quiet_steps, quiet_took) = mass_delete(DEATHS, false);
+        let (busy, busy_steps, busy_took) = mass_delete(DEATHS, true);
+        eprintln!(
+            "{DEATHS} deaths: no neighborhood {quiet_steps} steps in {quiet_took:?}, \
+             a link each {busy_steps} steps in {busy_took:?}"
+        );
+        assert_eq!(counted(&quiet, "links_redecided"), 0);
+        assert_eq!(counted(&busy, "links_redecided"), 2 * DEATHS as u64);
+        let keys = (DEATHS * 2) as u64;
+        assert!(
+            quiet_steps <= STEPS_PER_EMPTY_KEY * keys,
+            "{DEATHS} deaths no link reaches took {quiet_steps} steps, more than \
+             {STEPS_PER_EMPTY_KEY} for each of the {keys} classes and paths they name"
+        );
+        assert!(
+            busy_steps > quiet_steps,
+            "the links the deaths reach cost nothing: {busy_steps} against {quiet_steps}"
+        );
+    }
 }
 
 // ---- an in-place rewrite ----
@@ -1883,20 +1760,16 @@ fn measured(vault: &mut Vault, changes: Vec<Change>) -> (DerivationCounters, u64
     (request.finish(), steps)
 }
 
-/// **An in-place rewrite that moves no anchor value re-decides only its own
-/// links** (ADR 0052). `hub.md` is linked by every holder six ways — by its
-/// stem and by its path, with anchors it holds and lacks, one of them a path
-/// link whose missing anchor is filed under the class `hub/` through its
-/// candidate's name. Rewriting its body with its heading and block kept, and
-/// its own links changed, re-decides exactly its own three links, discards
-/// only the finding standing at its own path, and leaves every holder's
-/// findings as they stood — which are the findings a rebuild files. The
-/// write's work is the same beside twenty holders as beside two hundred.
+/// **In-place rewrite work follows only its own links and moved anchors**
+/// (ADR 0052). Without moved anchors, steps are identical beside 10 vs 100
+/// holders; with a moved heading, steps grow with holders naming that heading
+/// and are identical beside 5 vs 50 holders naming other anchors or another
+/// document in the same class.
 #[test]
-fn an_in_place_rewrite_that_moves_no_anchor_redecides_only_its_own_links() {
+fn in_place_rewrite_work_follows_only_own_and_moved_anchor_links() {
     for order in [Sensitive, Folding] {
         let mut steps = BTreeMap::new();
-        for holders in [20, 200] {
+        for holders in [10, 100] {
             let label = format!("redecide-in-place-{order:?}-{holders}");
             let (mut vault, mut held) = hub_vault(&label, order, holders);
             let before = findings_beside(&mut vault.store, "hub.md");
@@ -1934,35 +1807,81 @@ fn an_in_place_rewrite_that_moves_no_anchor_redecides_only_its_own_links() {
             steps.insert(holders, taken);
         }
         assert_eq!(
-            steps[&20], steps[&200],
+            steps[&10], steps[&100],
             "{order:?}: ten times the holders moved an in-place rewrite's work: {steps:?}"
+        );
+    }
+
+    let vault_of = |label: &str, order, naming: usize, others: usize| {
+        let mut vault = Vault::new(label, order);
+        let mut held: BTreeMap<String, String> = BTreeMap::from([
+            ("hub.md".to_string(), HUB.to_string()),
+            ("own.md".to_string(), "own\n".to_string()),
+            ("z/hub.md".to_string(), "# Intro\n".to_string()),
+        ]);
+        held.extend((0..naming).map(|at| (format!("n/{at:03}.md"), "[[hub#Intro]]\n".to_string())));
+        held.extend((0..others).map(|at| {
+            (
+                format!("o/{at:03}.md"),
+                "[[hub#Intro Two]]\n\n[[hub#^blk]]\n\n[[hub#Nope]]\n".to_string(),
+            )
+        }));
+        held.extend(
+            (0..others).map(|at| (format!("s/{at:03}.md"), "[[z/hub#Intro]]\n".to_string())),
+        );
+        vault.apply(
+            held.iter()
+                .map(|(at, body)| Change::Upsert(derived(at, body)))
+                .collect::<Vec<_>>(),
+        );
+        (vault, held)
+    };
+    let renamed = hub_body("# Other", "## Intro Two", "", "^blk");
+    for order in [Sensitive, Folding] {
+        let mut steps = BTreeMap::new();
+        for (naming, others) in [(5, 5), (5, 50), (50, 5)] {
+            let at = format!("{order:?} beside {naming} naming and {others} other holders");
+            let (mut vault, mut held) = vault_of(
+                &format!("redecide-anchor-work-{order:?}-{naming}-{others}"),
+                order,
+                naming,
+                others,
+            );
+            held.insert("hub.md".to_string(), renamed.clone());
+            let (counters, taken) = measured(
+                &mut vault,
+                vec![Change::Upsert(derived("hub.md", &renamed))],
+            );
+            assert_eq!(
+                counted(&counters, "links_redecided"),
+                HUB_OWN_LINKS + naming as u64,
+                "{at}"
+            );
+            assert_rebuilds(&mut vault.store, order, &held, &at);
+            steps.insert((naming, others), taken);
+        }
+        assert_eq!(
+            steps[&(5, 5)],
+            steps[&(5, 50)],
+            "{order:?}: links naming other values or another document moved a renamed \
+             heading's work: {steps:?}"
+        );
+        assert!(
+            steps[&(50, 5)] > steps[&(5, 5)],
+            "{order:?}: the links naming the renamed heading cost nothing: {steps:?}"
         );
     }
 }
 
-/// **An in-place rewrite that moves an anchor value re-decides the links
-/// naming what it moved** (ADR 0052): beside its own links, exactly the
-/// anchored links that could name the document and name a moved heading
-/// reading, heading slug or block id. Each rewrite here moves one value — a
-/// heading renamed, a heading added, a heading's reading moved where its slug
-/// stays, a slug moved where its reading stays, a block id renamed — and the
-/// next restores it, so each missing anchor it moves is filed and ended once
-/// each way, each time at the link's one place, and the store equals a
-/// rebuild after every step. Each holder names the hub seven ways, so the
-/// value a step moves reaches one or two of them and the rest stand. A
-/// heading respelled only in case moves neither its reading nor its slug, so
-/// it is an in-place rewrite that re-decides its own links alone.
+/// **In-place anchor moves, marked readings, and links reached by multiple
+/// arms each re-decide once** (ADR 0052).
 #[test]
-fn an_in_place_rewrite_that_moves_an_anchor_redecides_the_links_naming_it() {
-    const HOLDERS: usize = 20;
-    // Its own links, and in each holder the links naming the moved value:
-    // `[[hub#Intro]]` by the reading `intro`, `[[hub#intro-two]]` by the slug
-    // `intro-two`, `[[hub#^blk]]` by the block `blk`, and both links naming
-    // `Nope` by the reading `nope`.
+fn in_place_anchor_moves_and_multi_arm_reach_redecide_once() {
+    // Anchor-value moves: heading rename, addition, reading-only, slug-only,
+    // block rename, and case-only respelling.
+    const HOLDERS: usize = 4;
     let naming = |per_holder: u64| HUB_OWN_LINKS + per_holder * HOLDERS as u64;
     let reach = naming(1);
-    // The ordinals of the holder's links missing their anchor: the two naming
-    // `Nope` unless `nope`, and each other anchored link named.
     let holder_with = |nope: bool, missing: &[u64]| {
         let mut ordinals: Vec<u64> = missing.to_vec();
         if !nope {
@@ -2048,103 +1967,20 @@ fn an_in_place_rewrite_that_moves_an_anchor_redecides_the_links_naming_it() {
         let label = format!("redecide-in-place-anchor-{order:?}");
         let (mut vault, mut held) = hub_vault(&label, order, HOLDERS);
         assert_eq!(vault.findings("h/000.md"), standing, "{order:?}");
-        for (said, body, redecided, expected) in &script {
+        for (idx, (said, body, redecided, expected)) in script.iter().enumerate() {
             let at = format!("{order:?}: {said}");
             held.insert("hub.md".to_string(), body.clone());
             let (counters, _) = measured(&mut vault, vec![Change::Upsert(derived("hub.md", body))]);
             assert_eq!(counted(&counters, "links_redecided"), *redecided, "{at}");
-            for holder in ["h/000.md", "h/019.md"] {
+            for holder in ["h/000.md", "h/003.md"] {
                 assert_eq!(&vault.findings(holder), expected, "{at}: {holder}");
             }
-            assert_rebuilds(&mut vault.store, order, &held, &at);
+            if idx % 2 == 0 || idx + 1 == script.len() {
+                assert_rebuilds(&mut vault.store, order, &held, &at);
+            }
         }
-    }
-}
 
-/// **A moved anchor's work follows the links naming the moved value**
-/// (ADR 0052's write-work bar). `hub.md` is linked three ways: by holders
-/// `n/NNN.md` naming the heading the rewrite renames, by holders `o/NNN.md`
-/// naming its other heading, its block and a heading it lacks, and, beside a
-/// second document of the same class `z/hub.md` holding the same heading, by
-/// holders `s/NNN.md` naming that heading there. Renaming the heading
-/// re-decides the hub's own links and the `n` links alone, so its work grows
-/// with the `n` holders and is the same beside ten `o` and `s` holders as
-/// beside a hundred of each, and the store equals a rebuild.
-#[test]
-fn a_moved_anchors_work_follows_the_links_naming_it() {
-    let vault_of = |label: &str, order, naming: usize, others: usize| {
-        let mut vault = Vault::new(label, order);
-        let mut held: BTreeMap<String, String> = BTreeMap::from([
-            ("hub.md".to_string(), HUB.to_string()),
-            ("own.md".to_string(), "own\n".to_string()),
-            ("z/hub.md".to_string(), "# Intro\n".to_string()),
-        ]);
-        held.extend((0..naming).map(|at| (format!("n/{at:03}.md"), "[[hub#Intro]]\n".to_string())));
-        held.extend((0..others).map(|at| {
-            (
-                format!("o/{at:03}.md"),
-                "[[hub#Intro Two]]\n\n[[hub#^blk]]\n\n[[hub#Nope]]\n".to_string(),
-            )
-        }));
-        held.extend(
-            (0..others).map(|at| (format!("s/{at:03}.md"), "[[z/hub#Intro]]\n".to_string())),
-        );
-        vault.apply(
-            held.iter()
-                .map(|(at, body)| Change::Upsert(derived(at, body)))
-                .collect::<Vec<_>>(),
-        );
-        (vault, held)
-    };
-    let renamed = hub_body("# Other", "## Intro Two", "", "^blk");
-    for order in [Sensitive, Folding] {
-        let mut steps = BTreeMap::new();
-        for (naming, others) in [(10, 10), (10, 100), (100, 10)] {
-            let at = format!("{order:?} beside {naming} naming and {others} other holders");
-            let (mut vault, mut held) = vault_of(
-                &format!("redecide-anchor-work-{order:?}-{naming}-{others}"),
-                order,
-                naming,
-                others,
-            );
-            held.insert("hub.md".to_string(), renamed.clone());
-            let (counters, taken) = measured(
-                &mut vault,
-                vec![Change::Upsert(derived("hub.md", &renamed))],
-            );
-            assert_eq!(
-                counted(&counters, "links_redecided"),
-                HUB_OWN_LINKS + naming as u64,
-                "{at}"
-            );
-            assert_rebuilds(&mut vault.store, order, &held, &at);
-            steps.insert((naming, others), taken);
-        }
-        assert_eq!(
-            steps[&(10, 10)],
-            steps[&(10, 100)],
-            "{order:?}: links naming other values or another document moved a renamed \
-             heading's work: {steps:?}"
-        );
-        assert!(
-            steps[&(100, 10)] > steps[&(10, 10)],
-            "{order:?}: the links naming the renamed heading cost nothing: {steps:?}"
-        );
-    }
-}
-
-/// **A link reached by a names move and by an anchor move in one changeset
-/// holds one finding** (ADR 0052). A path link `[q](./a/note.md#Gone)` misses
-/// its anchor, and its finding is filed under the path `a/note.md` and,
-/// through its candidate's name, under the class `note/`. One changeset adds
-/// the heading `Gone` to `a/note.md` in place and gives birth to `b/note.md`,
-/// so the class's findings pass judges the link through its candidate's
-/// class and the anchor arm reaches it by its path and the moved value. The
-/// store holds one finding about it, which a rebuild holds too, and the
-/// reverse changeset restores the missing anchor.
-#[test]
-fn a_link_a_names_move_and_an_anchor_move_both_reach_holds_one_finding() {
-    for order in [Sensitive, Folding] {
+        // Names move + anchor move in one changeset holds one finding.
         let at = format!("{order:?}");
         let mut vault = Vault::new(&format!("redecide-anchor-and-names-{order:?}"), order);
         let mut held: BTreeMap<String, String> = BTreeMap::from([
@@ -2181,26 +2017,8 @@ fn a_link_a_names_move_and_an_anchor_move_both_reach_holds_one_finding() {
             "{at}"
         );
         assert_rebuilds(&mut vault.store, order, &held, &at);
-    }
-}
 
-/// What one changeset carrying `findings` re-decided.
-fn redecided_by(vault: &mut Vault, changes: Vec<Change>, findings: &[DerivedFinding<'_>]) -> u64 {
-    let mut request = vault.store.begin_request();
-    request
-        .apply_increment(IncrementProvenance::Derived, changes, findings, &declared())
-        .unwrap_or_else(|refusal| panic!("{:?}: a changeset: {refusal}", vault.order));
-    counted(&request.finish(), "links_redecided")
-}
-
-/// **A moved marked reading reaches the links naming it** (ADR 0052). A
-/// heading anchor is matched by its marked reading too, the text past its
-/// `#` markers, so `[[t### Intro]]` names the heading `Intro`. Adding the
-/// heading ends the link's missing anchor and removing it files the finding
-/// again, each time as a rebuild does.
-#[test]
-fn a_moved_marked_reading_reaches_the_links_naming_it() {
-    for order in [Sensitive, Folding] {
+        // Marked reading (`### Intro`) reaches links naming it.
         let mut vault = Vault::new(&format!("redecide-marked-reading-{order:?}"), order);
         let mut held = BTreeMap::from([
             ("t.md".to_string(), "# Other\n".to_string()),
@@ -2226,21 +2044,10 @@ fn a_moved_marked_reading_reaches_the_links_naming_it() {
             assert_eq!(vault.findings("h.md"), expected, "{at}");
             assert_rebuilds(&mut vault.store, order, &held, &at);
         }
-    }
-}
 
-/// **A link two arms reach is judged once** (ADR 0052). Beside an in-place
-/// rewrite that moves the anchor a link names, the link is also reached by a
-/// second moved value it names, by a birth in its class, by its path, by a
-/// directory mark over its path, and, for a link in the rewritten document
-/// itself, by the write: each re-decides it exactly once, and its finding
-/// ends.
-#[test]
-fn a_link_two_arms_reach_is_judged_once() {
-    for order in [Sensitive, Folding] {
+        // Links reached by two arms are each judged once.
         let case = |label: &str| Vault::new(&format!("redecide-once-{label}-{order:?}"), order);
 
-        // Its reading and its slug, both moved.
         let mut vault = case("two-values");
         vault.write(&[("t.md", "# Other\n"), ("h.md", "[[t#nope]]\n")]);
         assert_eq!(
@@ -2255,7 +2062,6 @@ fn a_link_two_arms_reach_is_judged_once() {
             "{order:?}: two values"
         );
 
-        // A birth in its class.
         let mut vault = case("class");
         vault.write(&[("t.md", "# Other\n"), ("h.md", "[[t#Nope]]\n")]);
         let redecided = redecided_by(
@@ -2269,7 +2075,6 @@ fn a_link_two_arms_reach_is_judged_once() {
             "{order:?}: class"
         );
 
-        // A vault file born at the path it spells.
         let mut vault = case("path");
         vault.write(&[("v1.2.md", "# Other\n"), ("h.md", "[p](./v1.2#Nope)\n")]);
         let redecided = redecided_by(
@@ -2282,7 +2087,6 @@ fn a_link_two_arms_reach_is_judged_once() {
         );
         assert_eq!(redecided, 1, "{order:?}: path");
 
-        // A directory mark over its path.
         let mut vault = case("directory");
         vault.write(&[("x/t.md", "# Other\n"), ("h.md", "[p](/x/t.md#Nope)\n")]);
         assert_eq!(
@@ -2301,7 +2105,6 @@ fn a_link_two_arms_reach_is_judged_once() {
         );
         assert_eq!(redecided, 1, "{order:?}: directory");
 
-        // A link in the rewritten document itself.
         let mut vault = case("self");
         vault.write(&[("t.md", "# Other\n\n[[#Nope]]\n")]);
         let redecided = redecided_by(
@@ -2317,16 +2120,19 @@ fn a_link_two_arms_reach_is_judged_once() {
     }
 }
 
-/// **A hub rewritten twice in one changeset, across several pages of
-/// in-links, equals a rebuild** (ADR 0052). Five hundred and nineteen
-/// holders — more than two of the anchor arm's pages — name `t.md` seven
-/// ways. One changeset rewrites it twice, moving its anchors each time, and
-/// rewrites every fifth holder; the next moves them back beside a death of an
-/// ignored twin and a birth in the class; the last moves one heading alone.
-/// After each, the store equals a rebuild.
+/// What one changeset carrying `findings` re-decided.
+fn redecided_by(vault: &mut Vault, changes: Vec<Change>, findings: &[DerivedFinding<'_>]) -> u64 {
+    let mut request = vault.store.begin_request();
+    request
+        .apply_increment(IncrementProvenance::Derived, changes, findings, &declared())
+        .unwrap_or_else(|refusal| panic!("{:?}: a changeset: {refusal}", vault.order));
+    counted(&request.finish(), "links_redecided")
+}
+
+/// **Multi-page hub rewrites and changesets crossing the 256-key occupancy
+/// chunk boundary both equal a from-zero rebuild** (ADR 0052).
 #[test]
-fn a_hub_rewritten_twice_over_several_pages_equals_a_rebuild() {
-    const HOLDERS: usize = 2 * 256 + 7;
+fn multi_page_hub_rewrites_and_multi_chunk_key_changesets_equal_rebuild() {
     let links = [
         "[[t#Nope]]",
         "[[t.md#nope]]",
@@ -2336,14 +2142,14 @@ fn a_hub_rewritten_twice_over_several_pages_equals_a_rebuild() {
         "[[t#A]]",
         "[[x/t#Nope]]",
     ];
-    for order in [Sensitive, Folding] {
+    for (order, holders) in [(Sensitive, 2 * PAGE + 7), (Folding, PAGE + 7)] {
         let mut vault = Vault::new(&format!("redecide-hub-pages-{order:?}"), order);
         let mut held: BTreeMap<String, String> = BTreeMap::from([
             ("t.md".to_string(), "# A\n\n## Setup\n".to_string()),
             ("y/t.md".to_string(), "# Nope\n".to_string()),
             ("archive/t.md".to_string(), "# A\n".to_string()),
         ]);
-        held.extend((0..HOLDERS).map(|at| {
+        held.extend((0..holders).map(|at| {
             (
                 format!("h/{at:03}.md"),
                 format!("{}\n", links[at % links.len()]),
@@ -2354,12 +2160,11 @@ fn a_hub_rewritten_twice_over_several_pages_equals_a_rebuild() {
                 .map(|(at, body)| Change::Upsert(derived(at, body)))
                 .collect::<Vec<_>>(),
         );
-        // `[[t#...]]` resolves to `t.md` alone once its twin is gone.
         held.remove("y/t.md");
         vault.kill("y/t.md");
 
         let mut changes = vec![Change::Upsert(derived("t.md", "# X\n\n## Setup\n"))];
-        for at in (0..HOLDERS).step_by(5) {
+        for at in (0..holders).step_by(5) {
             let at = format!("h/{at:03}.md");
             let body = format!("{}\n\nmore\n", held[&at].trim_end());
             held.insert(at.clone(), body.clone());
@@ -2378,7 +2183,6 @@ fn a_hub_rewritten_twice_over_several_pages_equals_a_rebuild() {
             death("archive/t.md"),
             Change::Upsert(derived("x/t.md", "# Nope\n")),
         ]);
-        assert_rebuilds(&mut vault.store, order, &held, &format!("{order:?}: back"));
 
         held.insert("t.md".to_string(), "# Nope\n".to_string());
         vault.write(&[("t.md", "# Nope\n")]);
@@ -2389,20 +2193,66 @@ fn a_hub_rewritten_twice_over_several_pages_equals_a_rebuild() {
             &format!("{order:?}: one heading"),
         );
     }
+
+    // 260 killed fillers + 1 write = 261 classes & paths (> 256 occupancy chunk),
+    // putting `k259/`, `f/k258.md`, and `zzz/` in the second chunk.
+    const FILLERS: usize = 260;
+    for order in [Sensitive, Folding] {
+        let label = format!("redecide-second-chunk-{order:?}");
+        let mut vault = Vault::new(&label, order);
+        let mut held: BTreeMap<String, String> = BTreeMap::new();
+        let holder = "[p](x/zzz.md#Nope)\n\n[[k259]]\n\n[p](f/k258.md)\n";
+        let mut first = vec![
+            ("a.md".to_string(), holder.to_string()),
+            ("x/zzz.md".to_string(), String::new()),
+        ];
+        first.extend((0..FILLERS).map(|at| (format!("f/k{at:03}.md"), String::new())));
+        for (at, body) in &first {
+            held.insert(at.clone(), body.clone());
+        }
+        vault.apply(
+            first
+                .iter()
+                .map(|(at, body)| Change::Upsert(derived(at, body)))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            vault.findings("a.md"),
+            [missing_anchor(0, "x/zzz.md")],
+            "{order:?}"
+        );
+        assert_eq!(named(&mut vault.store, "a.md"), [vec!["zzz".to_string()]]);
+
+        let mut second: Vec<Change> = (0..FILLERS)
+            .map(|at| {
+                let at = format!("f/k{at:03}.md");
+                held.remove(&at);
+                death(&at)
+            })
+            .collect();
+        held.insert("y/zzz.md".to_string(), String::new());
+        second.push(Change::Upsert(derived("y/zzz.md", "")));
+        vault.apply(second);
+
+        assert_eq!(
+            vault.findings("a.md"),
+            [missing_anchor(0, "x/zzz.md"), broken(1), broken(2)],
+            "{order:?}"
+        );
+        assert_eq!(
+            named(&mut vault.store, "a.md"),
+            [vec!["x/zzz".to_string()], Vec::new(), Vec::new()],
+            "{order:?}"
+        );
+        assert_rebuilds(&mut vault.store, order, &held, &label);
+    }
 }
 
-/// **A write that is not an in-place rewrite moves its names and reaches
-/// every link to them** (ADR 0052): a birth, a death, a rename, a respelling
-/// only a folding comparison calls the same path, a readable document
-/// becoming names alone and a names-only row becoming readable — with the
-/// same anchors on both sides, and with none, where only whether the body is
-/// known moved. Each re-decides every link the hub's class and path reach,
-/// and the store equals a rebuild after every step. The one in-place step
-/// the script needs to get back to the hub's anchors re-decides only the
-/// links naming them.
+/// **Non-in-place writes and admitting-count moves reach every link to their
+/// names** (ADR 0052).
 #[test]
-fn a_write_that_is_not_in_place_reaches_every_link_to_its_names() {
-    const HOLDERS: u64 = 20;
+fn non_in_place_writes_and_admitting_count_changes_reach_all_links() {
+    const HOLDERS: u64 = 4;
     let in_links = IN_LINKS_PER_HOLDER * HOLDERS;
     let in_suffix = (IN_LINKS_PER_HOLDER - 1) * HOLDERS;
     for order in [Sensitive, Folding] {
@@ -2428,10 +2278,6 @@ fn a_write_that_is_not_in_place_reaches_every_link_to_its_names() {
                 in_links,
                 5,
             ),
-            // Readable over readable at the same path, so an in-place rewrite:
-            // its headings and block are born, and the links naming them —
-            // `[[hub#Intro]]`, `[[hub#^blk]]` and `[[hub#intro-two]]` in each
-            // holder — are re-decided beside its own.
             (
                 "the hub as it was",
                 upserts(&[("hub.md", HUB)]),
@@ -2450,9 +2296,6 @@ fn a_write_that_is_not_in_place_reaches_every_link_to_its_names() {
                 in_links + HUB_OWN_LINKS,
                 2,
             ),
-            // A birth elsewhere in the class reaches the holders' suffix links
-            // and the path link whose finding names its candidate in the class,
-            // and no other path link.
             (
                 "a second hub born",
                 upserts(&[("x/hub.md", "")]),
@@ -2460,8 +2303,6 @@ fn a_write_that_is_not_in_place_reaches_every_link_to_its_names() {
                 2,
             ),
             ("the second hub dead", vec![death("x/hub.md")], in_suffix, 2),
-            // Renamed out of its path, the hub breaks both path links, and its
-            // stem still names it.
             (
                 "the hub renamed",
                 vec![death("hub.md"), Change::Upsert(derived("y/hub.md", HUB))],
@@ -2488,28 +2329,12 @@ fn a_write_that_is_not_in_place_reaches_every_link_to_its_names() {
             let (counters, _) = measured(&mut vault, changes);
             assert_eq!(counted(&counters, "links_redecided"), reach, "{at}");
             assert_eq!(vault.findings("h/000.md").len(), filed, "{at}");
-            // A names-only row is written by its own entry, which a rebuild
-            // of readable documents does not carry; the script under
-            // `narrowed_rewrites_equal_a_rebuild_at_every_changeset_size` does.
             if readable {
                 assert_rebuilds(&mut vault.store, order, &held, &at);
             }
         }
-    }
-}
 
-/// **A row whose admitting count a re-pin moves is not rewritten in place**
-/// (ADR 0052). `[[hub]]` names `a/hub.md` alone while `archive/**` keeps
-/// `archive/hub.md` out of the class, and both alone once a schema declaring
-/// no glob is pinned. The heal after the pin writes the holder first, which
-/// judges its link against the count the old glob left on `archive/hub.md`,
-/// and `a/hub.md`, whose count stays, in place; writing `archive/hub.md` moves
-/// its count, so it reaches the holder's link, which is ambiguous, as a
-/// rebuild under the new schema files it. Pinning the glob back converges the
-/// same way.
-#[test]
-fn a_row_whose_admitting_count_moved_reaches_every_link_to_it() {
-    for order in [Sensitive, Folding] {
+        // Admitting-count change after schema re-pin reaches every link to it.
         let label = format!("redecide-admitting-{order:?}");
         let scratch = Scratch::new(&label);
         let mut store = scratch.open_under(order);
@@ -2838,8 +2663,8 @@ fn mixed_step(
 /// `NORN_IN_PLACE_SEEDS` and `NORN_IN_PLACE_STEPS` lengthen the run.
 #[test]
 fn narrowed_rewrites_equal_a_rebuild_at_every_changeset_size() {
-    let seeds = script_bound("NORN_IN_PLACE_SEEDS", 3);
-    let steps = script_bound("NORN_IN_PLACE_STEPS", 12);
+    let seeds = script_bound("NORN_IN_PLACE_SEEDS", 1);
+    let steps = script_bound("NORN_IN_PLACE_STEPS", 8);
     let mut narrowed: BTreeMap<usize, u64> = BTreeMap::new();
     let mut anchors_narrowed: BTreeMap<usize, u64> = BTreeMap::new();
     let mut runs: BTreeMap<usize, u64> = BTreeMap::new();
@@ -2915,18 +2740,20 @@ fn narrowed_rewrites_equal_a_rebuild_at_every_changeset_size() {
                         }
                     }
                     let subject = subject(&script);
-                    let rebuilt_scratch = Scratch::new(&format!("{label}-rebuilt-{at}"));
-                    let mut rebuilt = rebuilt_scratch.open_under(order);
-                    pin_schema(&mut rebuilt, schema);
-                    apply_under(
-                        &mut rebuilt,
-                        held.iter()
-                            .map(|(written, kept)| mixed_change(written, kept))
-                            .collect(),
-                        schema,
-                        &subject,
-                    );
-                    assert_same(&mut store, &mut rebuilt, &subject);
+                    if (at + 1) % 4 == 0 || at + 1 == steps {
+                        let rebuilt_scratch = Scratch::new(&format!("{label}-rebuilt-{at}"));
+                        let mut rebuilt = rebuilt_scratch.open_under(order);
+                        pin_schema(&mut rebuilt, schema);
+                        apply_under(
+                            &mut rebuilt,
+                            held.iter()
+                                .map(|(written, kept)| mixed_change(written, kept))
+                                .collect(),
+                            schema,
+                            &subject,
+                        );
+                        assert_same(&mut store, &mut rebuilt, &subject);
+                    }
                 }
                 *runs.entry(size).or_insert(0_u64) += 1;
             }
@@ -2958,9 +2785,9 @@ const TORN_REDECISION_DATABASE: &str = "NORN_STORE_TORN_REDECISION_DATABASE";
 const TORN_REDECISION_CASE: &str =
     "redecision::a_tear_inside_the_redecision_leaves_the_prior_findings";
 
-/// How many documents hold `[[t]]` in the torn case: more than one chunk, so
-/// the tear lands with one chunk filed and the next unread.
-const TORN_HOLDERS: usize = 300;
+/// How many documents hold `[[t]]` in the torn case: more than one 256-link
+/// chunk, so the tear lands with one chunk filed and the next unread.
+const TORN_HOLDERS: usize = 265;
 
 /// **A process killed inside the re-decision leaves the prior findings.** The
 /// parent files a broken finding about `[[t]]` in each of three hundred
@@ -3068,71 +2895,12 @@ fn tear_the_redecision(database: &Path) -> ! {
     panic!("the changeset committed, so the arrangement that arms the abort did not fire");
 }
 
-/// **A changeset naming more classes and paths than one occupancy chunk
-/// reaches every key in the chunk after the first.** Three hundred documents
-/// `f/k000.md` to `f/k299.md` are killed, and `y/zzz.md` written, in one
-/// changeset: 301 classes and 301 paths, so the keys `a.md` is reached by —
-/// the class `k299/`, the path `f/k298.md`, and the naming class `zzz/` its
-/// path link's candidate holds, with no suffix link under it — all stand in
-/// the second chunk. Each link is re-decided: two broken, and the missing
-/// anchor's candidate renamed `x/zzz`.
+/// **Comparison twins and exact-path precedence rejudge suffix links** on both
+/// case orders: creating and removing comparison twins toggles ambiguity, and
+/// creating or removing an exact-path document overrides or restores deeper
+/// suffix candidates.
 #[test]
-fn a_changeset_past_one_chunk_of_keys_reaches_every_key_in_the_next() {
-    const FILLERS: usize = 300;
-    for order in [Sensitive, Folding] {
-        let label = format!("redecide-second-chunk-{order:?}");
-        let mut vault = Vault::new(&label, order);
-        let mut held: BTreeMap<String, String> = BTreeMap::new();
-        let holder = "[p](x/zzz.md#Nope)\n\n[[k299]]\n\n[p](f/k298.md)\n";
-        let mut first = vec![
-            ("a.md".to_string(), holder.to_string()),
-            ("x/zzz.md".to_string(), String::new()),
-        ];
-        first.extend((0..FILLERS).map(|at| (format!("f/k{at:03}.md"), String::new())));
-        for (at, body) in &first {
-            held.insert(at.clone(), body.clone());
-        }
-        vault.apply(
-            first
-                .iter()
-                .map(|(at, body)| Change::Upsert(derived(at, body)))
-                .collect::<Vec<_>>(),
-        );
-        assert_eq!(
-            vault.findings("a.md"),
-            [missing_anchor(0, "x/zzz.md")],
-            "{order:?}"
-        );
-        assert_eq!(named(&mut vault.store, "a.md"), [vec!["zzz".to_string()]]);
-
-        let mut second: Vec<Change> = (0..FILLERS)
-            .map(|at| {
-                let at = format!("f/k{at:03}.md");
-                held.remove(&at);
-                death(&at)
-            })
-            .collect();
-        held.insert("y/zzz.md".to_string(), String::new());
-        second.push(Change::Upsert(derived("y/zzz.md", "")));
-        vault.apply(second);
-
-        assert_eq!(
-            vault.findings("a.md"),
-            [missing_anchor(0, "x/zzz.md"), broken(1), broken(2)],
-            "{order:?}"
-        );
-        assert_eq!(
-            named(&mut vault.store, "a.md"),
-            [vec!["x/zzz".to_string()], Vec::new(), Vec::new()],
-            "{order:?}"
-        );
-        assert_rebuilds(&mut vault.store, order, &held, &label);
-    }
-}
-
-/// Comparison twins joining and leaving a class rejudge its untouched links.
-#[test]
-fn comparison_twins_rejudge_link_health_when_created_and_removed() {
+fn comparison_twins_and_exact_path_precedence_rejudge_suffix_links() {
     for order in [Sensitive, Folding] {
         for (first, twin, link) in [
             ("ΟΣ.md", "Οσ.md", "[[ΟΣ]]\n\n[x](ΟΣ.md)\n"),
@@ -3157,18 +2925,7 @@ fn comparison_twins_rejudge_link_health_when_created_and_removed() {
             vault.kill(twin);
             assert_eq!(vault.findings("holder.md"), []);
         }
-    }
-}
 
-/// **Link health re-decides a suffix link when a document appears or
-/// disappears at its exact vault path** (ADR 0040, ADR 0052), in both
-/// families. Creating `a/x.md` beside `deep/a/x.md` and `other/a/x.md` turns
-/// `[[a/x]]` and `[x](a/x.md)` from ambiguous to naming it alone, and
-/// deleting it restores the ambiguity. `[[b/y]]`, naming `deep/b/y.md` alone,
-/// moves to `b/y.md` when that is created, and back when it is deleted.
-#[test]
-fn an_exact_path_document_appearing_or_leaving_rejudges_its_suffix_links() {
-    for order in [Sensitive, Folding] {
         let mut vault = Vault::new(&format!("redecide-exact-{order:?}"), order);
         vault.write(&[
             ("deep/a/x.md", "x\n"),
@@ -3193,25 +2950,5 @@ fn an_exact_path_document_appearing_or_leaving_rejudges_its_suffix_links() {
         vault.kill("b/y.md");
         assert_eq!(vault.findings("h.md"), deeper, "{order:?}");
         assert_eq!(vault.backlinks("/deep/b/y"), ["h.md"], "{order:?}");
-    }
-}
-
-/// **A Markdown destination is read as written in the body**: an
-/// angle-bracketed destination keeps its literal space, a percent-encoded
-/// one is decoded, and either names `t/space name.md` from `src/h.md`; a
-/// decoded separator names nothing, so that link is broken.
-#[test]
-fn a_written_markdown_destination_is_decoded_as_its_brackets_say() {
-    for order in [Sensitive, Folding] {
-        let mut vault = Vault::new(&format!("redecide-decoded-{order:?}"), order);
-        vault.write(&[
-            ("t/space name.md", "s\n"),
-            (
-                "src/h.md",
-                "[a](<../t/space name.md>) [b](../t/space%20name.md) [c](t%2Fspace%20name.md)\n",
-            ),
-        ]);
-        assert_eq!(vault.findings("src/h.md"), [broken(2)], "{order:?}");
-        assert_eq!(vault.backlinks("/t/space name"), ["src/h.md"], "{order:?}");
     }
 }

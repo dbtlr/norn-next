@@ -206,22 +206,28 @@ fn stated_bound() -> Predicate {
     Predicate::after("due", "2026-03-05Z")
 }
 
-/// **A date order over both spellings is advised, whatever the page holds.**
-/// The order places every row among every date the key holds, so a first page
-/// holding one stated date alone is advised as the whole order is, both ways
-/// and on a continuation. The advisory is not an unsatisfied part: the order
-/// was applied as asked. The same order over a vault writing one spelling is
-/// not advised.
+/// **Date orders and predicates comparing across spellings are advised, once
+/// per key and place (sort before predicates), whatever the page holds; uniform
+/// comparisons are not advised.**
 #[test]
-fn a_date_order_over_both_spellings_is_advised() {
-    let vault = Vault::mixed("advisory-order", &declared());
+fn find_sort_and_predicate_advisories_cover_mixed_uniform_and_deduplicated_places() {
+    let mixed = Vault::mixed("advisory-find-mixed", &declared());
+    let stated = Vault::stated("advisory-find-stated");
+    let unstated = Vault::unstated("advisory-find-unstated");
+
+    // Date order over both spellings, both directions, paged and continued.
     for direction in [Direction::Ascending, Direction::Descending] {
-        let found = vault.find(&by_due(direction));
+        let found = mixed.find(&by_due(direction));
         assert_eq!(found.advisories, sort_advised(), "{direction:?}");
         assert!(found.unsatisfied.is_empty(), "{:?}", found.unsatisfied);
+        assert_eq!(
+            stated.find(&by_due(direction)).advisories,
+            [],
+            "one spelling was advised {direction:?}"
+        );
     }
 
-    let first = vault.find(&by_due(Direction::Descending).with_limit(1));
+    let first = mixed.find(&by_due(Direction::Descending).with_limit(1));
     assert_eq!(
         paths(&first),
         ["notes/c.md"],
@@ -229,33 +235,11 @@ fn a_date_order_over_both_spellings_is_advised() {
     );
     assert_eq!(first.advisories, sort_advised());
     let next = first.next.expect("a next page");
-    let continued = vault.find(&by_due(Direction::Descending).with_limit(1).with_after(next));
+    let continued = mixed.find(&by_due(Direction::Descending).with_limit(1).with_after(next));
     assert_eq!(continued.advisories, sort_advised());
 
-    let uniform = Vault::stated("advisory-order-uniform");
-    for direction in [Direction::Ascending, Direction::Descending] {
-        assert_eq!(
-            uniform.find(&by_due(direction)).advisories,
-            [],
-            "one spelling was advised {direction:?}"
-        );
-    }
-}
-
-/// **A predicate comparing its value across spellings is advised, whether or
-/// not a row it compared reaches the page.** An `after` bound stating an
-/// offset keeps only stated dates here, yet it decided that the unstated
-/// `2026-03-05` falls outside it by reading that date at offset zero, so the
-/// answer is advised. A bound, an equality, an inequality and a membership
-/// each compare their value against every date the key holds. Where the
-/// value's spelling is the only one the key holds, nothing is advised; where
-/// it is not, the part is advised though the key's own dates agree: an
-/// unstated value against stated dates, and a stated value against unstated
-/// ones.
-#[test]
-fn a_date_predicate_comparing_across_spellings_is_advised() {
-    let vault = Vault::mixed("advisory-predicate", &declared());
-    let after = vault.find(&request().with_predicates([Predicate::after("due", "2026-03-05Z")]));
+    // Predicates comparing across spellings on mixed, stated, and unstated vaults.
+    let after = mixed.find(&request().with_predicates([Predicate::after("due", "2026-03-05Z")]));
     assert_eq!(paths(&after), ["notes/c.md"]);
     assert_eq!(after.advisories, predicate_advised());
     for part in [
@@ -266,7 +250,7 @@ fn a_date_predicate_comparing_across_spellings_is_advised() {
         Predicate::in_any("due", ["2026-03-04Z".to_string()]),
     ] {
         assert_eq!(
-            vault
+            mixed
                 .find(&request().with_predicates([part.clone()]))
                 .advisories,
             predicate_advised(),
@@ -274,7 +258,6 @@ fn a_date_predicate_comparing_across_spellings_is_advised() {
         );
     }
 
-    let uniform = Vault::stated("advisory-predicate-uniform");
     for part in [
         Predicate::after("due", "2026-03-04Z"),
         Predicate::equal_to("due", "2026-03-05Z"),
@@ -284,7 +267,7 @@ fn a_date_predicate_comparing_across_spellings_is_advised() {
         ),
     ] {
         assert_eq!(
-            uniform
+            stated
                 .find(&request().with_predicates([part.clone()]))
                 .advisories,
             [],
@@ -296,7 +279,7 @@ fn a_date_predicate_comparing_across_spellings_is_advised() {
         Predicate::in_any("due", ["2026-03-04Z".to_string(), "2026-03-06".to_string()]),
     ] {
         assert_eq!(
-            uniform
+            stated
                 .find(&request().with_predicates([part.clone()]))
                 .advisories,
             predicate_advised(),
@@ -304,7 +287,6 @@ fn a_date_predicate_comparing_across_spellings_is_advised() {
         );
     }
 
-    let unstated = Vault::unstated("advisory-predicate-unstated");
     for part in [
         Predicate::after("due", "2026-03-04"),
         Predicate::equal_to("due", "2026-03-05"),
@@ -331,20 +313,14 @@ fn a_date_predicate_comparing_across_spellings_is_advised() {
             "{part:?} compared a stated value against unstated dates"
         );
     }
-}
 
-/// **An answer is advised once per key and place, the order before the
-/// predicates.** Two predicates over the key are one comparison of its dates
-/// to advise about, and a sort over it is another.
-#[test]
-fn an_answer_is_advised_once_per_key_and_place() {
-    let vault = Vault::mixed("advisory-places", &declared());
-    let found = vault.find(&by_due(Direction::Ascending).with_predicates([
+    // Once per key and place, the order before the predicates.
+    let combined = mixed.find(&by_due(Direction::Ascending).with_predicates([
         Predicate::after("due", "2026-03-01Z"),
         Predicate::before("due", "2026-03-09Z"),
     ]));
     assert_eq!(
-        found.advisories,
+        combined.advisories,
         [
             AnswerAdvisory::mixed_offset("due", ComparedBy::Sort),
             AnswerAdvisory::mixed_offset("due", ComparedBy::Predicate),
@@ -352,14 +328,11 @@ fn an_answer_is_advised_once_per_key_and_place() {
     );
 }
 
-/// **A key without a dated order is never advised.** An integer order and a
-/// key declared as text compare no date, whatever the text says — `note`
-/// writes a stated date everywhere and is compared against an unstated one —
-/// and the same bytes under a declaration giving `due` no dated order are not
-/// advised either.
+/// **A key without a dated order is never advised, and the advisory costs one
+/// probe per dated key a request actually compares.**
 #[test]
-fn a_key_without_a_dated_order_is_never_advised() {
-    let vault = Vault::mixed("advisory-undated", &declared());
+fn undated_keys_are_never_advised_and_cost_no_offset_probe() {
+    let vault = Vault::mixed("advisory-undated-and-cost", &declared());
     for params in [
         request().with_sort(Sort::new(SortKey::field("count"), Direction::Ascending)),
         request().with_predicates([Predicate::after("count", "1")]),
@@ -369,26 +342,6 @@ fn a_key_without_a_dated_order_is_never_advised() {
         assert_eq!(vault.find(&params).advisories, [], "{params:?}");
     }
 
-    let as_text = Vault::mixed("advisory-as-text", &declared_as_text());
-    for params in [
-        by_due(Direction::Ascending),
-        request().with_predicates([Predicate::after("due", "2026-03-05Z")]),
-    ] {
-        assert_eq!(
-            as_text.find_under(&params, &declared_as_text()).advisories,
-            [],
-            "{params:?}"
-        );
-    }
-}
-
-/// **The advisory costs one probe per dated key a request compares.** A sort
-/// and two predicates over `due` ask the snapshot once; a request comparing no
-/// dated key asks nothing; and a request with a part that matches nothing
-/// compared no date, so it asks nothing and is advised of nothing.
-#[test]
-fn the_advisory_costs_one_probe_per_dated_key() {
-    let vault = Vault::mixed("advisory-cost", &declared());
     let probes = |params: &FindParams| {
         vault
             .plans(params)
@@ -412,6 +365,18 @@ fn the_advisory_costs_one_probe_per_dated_key() {
     let found = vault.find(&nothing);
     assert!(found.rows.is_empty() && !found.unsatisfied.is_empty());
     assert_eq!(found.advisories, []);
+
+    let as_text = Vault::mixed("advisory-as-text", &declared_as_text());
+    for params in [
+        by_due(Direction::Ascending),
+        request().with_predicates([Predicate::after("due", "2026-03-05Z")]),
+    ] {
+        assert_eq!(
+            as_text.find_under(&params, &declared_as_text()).advisories,
+            [],
+            "{params:?}"
+        );
+    }
 }
 
 /// **Whether a date key holds each spelling is two seeks of the offset
@@ -443,24 +408,23 @@ fn a_date_keys_offset_spellings_are_two_seeks_of_the_offset_index() {
     failure_of("document_fields_offset dropped", || judge(&plans));
 }
 
-/// **A count grouping by a dated key over both spellings is advised, as a
-/// grouping.** A grouping makes one tally of the dates reading as one instant
-/// and orders the tallies, so it compares the key's dates as an order does;
-/// its conjunction's parts are advised as a find's are, after the grouping. A
-/// grouping by an undated key, and a count over one spelling, are not
-/// advised.
+/// **Count, validate and search raise the advisory over a mixed vault and not
+/// over a uniform one.**
 #[test]
-fn a_count_grouping_or_comparing_dates_across_spellings_is_advised() {
-    let vault = Vault::mixed("advisory-count", &declared());
+fn count_validate_and_search_raise_the_advisory_on_mixed_vaults_and_not_uniform_ones() {
+    let mixed = Vault::mixed("advisory-other-verbs-mixed", &declared());
+    let uniform = Vault::stated("advisory-other-verbs-uniform");
+
+    // Count: grouping, predicate, both (group before predicate), undated group, uniform.
     let by_due = CountParams::new(address()).with_by([GroupKey::field("due")]);
-    assert_eq!(vault.count(&by_due).advisories, group_advised());
+    assert_eq!(mixed.count(&by_due).advisories, group_advised());
     assert_eq!(
-        vault
+        mixed
             .count(&CountParams::new(address()).with_predicates([stated_bound()]))
             .advisories,
         predicate_advised()
     );
-    let both = vault.count(&by_due.clone().with_predicates([stated_bound()]));
+    let both = mixed.count(&by_due.clone().with_predicates([stated_bound()]));
     assert_eq!(
         both.advisories,
         [
@@ -470,55 +434,37 @@ fn a_count_grouping_or_comparing_dates_across_spellings_is_advised() {
     );
     assert!(both.unsatisfied.is_empty(), "{:?}", both.unsatisfied);
     assert_eq!(
-        vault
+        mixed
             .count(&CountParams::new(address()).with_by([GroupKey::field("count")]))
             .advisories,
         []
     );
-
-    let uniform = Vault::stated("advisory-count-uniform");
     assert_eq!(
         uniform
             .count(&by_due.with_predicates([stated_bound()]))
             .advisories,
         []
     );
-}
 
-/// **A validate whose conjunction compares dates across spellings is
-/// advised**, whatever findings stand: the part decided which documents'
-/// findings it admits. The same part over one spelling is not advised.
-#[test]
-fn a_validate_comparing_dates_across_spellings_is_advised() {
-    let params = ValidateParams::new(address()).with_predicates([stated_bound()]);
-    let vault = Vault::mixed("advisory-validate", &declared());
-    assert_eq!(vault.validate(&params).advisories, predicate_advised());
+    // Validate: page, summarized, and uniform.
+    let validate = ValidateParams::new(address()).with_predicates([stated_bound()]);
+    assert_eq!(mixed.validate(&validate).advisories, predicate_advised());
     assert_eq!(
-        vault.validate(&params.clone().summarized()).advisories,
+        mixed.validate(&validate.clone().summarized()).advisories,
         predicate_advised()
     );
+    assert_eq!(uniform.validate(&validate).advisories, []);
 
-    let uniform = Vault::stated("advisory-validate-uniform");
-    assert_eq!(uniform.validate(&params).advisories, []);
-}
-
-/// **A search whose conjunction compares dates across spellings is
-/// advised.** The same part over one spelling is not, and a query holding no
-/// word runs no page, so its conjunction compared no date.
-#[test]
-fn a_search_comparing_dates_across_spellings_is_advised() {
+    // Search: matching query, wordless query, and uniform.
     let query = LexicalQuery::new("body").with_predicates([stated_bound()]);
-    let vault = Vault::mixed("advisory-search", &declared());
-    let searched = vault.search(&query);
+    let searched = mixed.search(&query);
     assert_eq!(searched.advisories, predicate_advised());
     assert!(!searched.hits.is_empty(), "the query matches every body");
     assert_eq!(
-        vault
+        mixed
             .search(&LexicalQuery::new("  ").with_predicates([stated_bound()]))
             .advisories,
         []
     );
-
-    let uniform = Vault::stated("advisory-search-uniform");
     assert_eq!(uniform.search(&query).advisories, []);
 }

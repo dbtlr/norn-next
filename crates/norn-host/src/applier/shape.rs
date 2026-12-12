@@ -118,53 +118,31 @@ mod tests {
         )])
     }
 
-    /// An anchor rewrite accounts for its document's transition.
+    /// Anchor rewrites, tag rewrites, and cascade holders account for their
+    /// transitions, while a cascade holder missing its transition disagrees.
     #[test]
-    fn a_rewrite_anchor_accepts_its_planned_transition() {
-        let vault = MemoryVault::with(&[]);
-        let plan = plan(
-            vec![Operation::new(OperationKind::rewrite_anchor(
-                path("h.md"),
-                norn_wire::LinkFamily::Wikilink,
-                "a",
-                "Old",
-                "New",
-            ))],
-            vec![Transition::new(
-                path("h.md"),
-                FileState::absent(),
-                FileState::absent(),
-            )],
-        );
-        assert!(shape_disagrees(&plan, VaultView::normalizer(&vault)).is_empty());
-    }
-
-    /// A tag rewrite accounts for its document's transition.
-    #[test]
-    fn a_rewrite_tag_accepts_its_planned_transition() {
-        let vault = MemoryVault::with(&[]);
-        let plan = plan(
-            vec![Operation::new(OperationKind::rewrite_tag(
-                path("h.md"),
-                "work",
-                "Place",
-            ))],
-            vec![Transition::new(
-                path("h.md"),
-                FileState::absent(),
-                FileState::absent(),
-            )],
-        );
-        assert!(shape_disagrees(&plan, VaultView::normalizer(&vault)).is_empty());
-    }
-
-    /// **A cascade's holder is a file its operation touches**, so a plan
-    /// carrying a transition at it is shaped as its operations are.
-    #[test]
-    fn a_cascade_holder_is_a_touched_file() {
+    fn rewrites_and_cascade_holders_account_for_transitions() {
         let vault = MemoryVault::with(&[]);
         let state = || FileState::absent();
-        let plan = plan(
+        let anchor_and_tag = plan(
+            vec![
+                Operation::new(OperationKind::rewrite_anchor(
+                    path("h.md"),
+                    norn_wire::LinkFamily::Wikilink,
+                    "a",
+                    "Old",
+                    "New",
+                )),
+                Operation::new(OperationKind::rewrite_tag(path("t.md"), "work", "Place")),
+            ],
+            vec![
+                Transition::new(path("h.md"), state(), state()),
+                Transition::new(path("t.md"), state(), state()),
+            ],
+        );
+        assert!(shape_disagrees(&anchor_and_tag, VaultView::normalizer(&vault)).is_empty());
+
+        let with_holder = plan(
             vec![cascading("a.md", "b.md", "h.md")],
             vec![
                 Transition::new(path("a.md"), state(), state()),
@@ -172,17 +150,9 @@ mod tests {
                 Transition::new(path("h.md"), state(), state()),
             ],
         );
-        assert!(shape_disagrees(&plan, VaultView::normalizer(&vault)).is_empty());
-    }
+        assert!(shape_disagrees(&with_holder, VaultView::normalizer(&vault)).is_empty());
 
-    /// **A cascade's holder with no transition disagrees**, named by the
-    /// spelling the cascade gives it: the rewrite would be composed and never
-    /// published.
-    #[test]
-    fn a_cascade_holder_without_a_transition_is_plan_invalid() {
-        let vault = MemoryVault::with(&[]);
-        let state = || FileState::absent();
-        let plan = plan(
+        let missing_holder = plan(
             vec![cascading("a.md", "b.md", "h.md")],
             vec![
                 Transition::new(path("a.md"), state(), state()),
@@ -190,31 +160,26 @@ mod tests {
             ],
         );
         assert_eq!(
-            shape_disagrees(&plan, VaultView::normalizer(&vault)),
+            shape_disagrees(&missing_holder, VaultView::normalizer(&vault)),
             vec![path("h.md")]
         );
     }
 
-    /// A case-only rename on a folding root is one file at two spellings,
-    /// and carries a transition at each.
+    /// A case-only rename on a folding root carries both spellings of one file
+    /// and never a third.
     #[test]
-    fn a_case_only_rename_carries_both_spellings_of_one_file() {
+    fn a_case_only_rename_carries_both_spellings_and_rejects_a_third() {
         let vault = MemoryVault::with(&[]).folding_case();
-        let plan = plan(
+        let two = plan(
             vec![moving("Note.md", "note.md")],
             vec![
                 Transition::new(path("Note.md"), FileState::absent(), FileState::absent()),
                 Transition::new(path("note.md"), FileState::absent(), FileState::absent()),
             ],
         );
-        assert!(shape_disagrees(&plan, VaultView::normalizer(&vault)).is_empty());
-    }
+        assert!(shape_disagrees(&two, VaultView::normalizer(&vault)).is_empty());
 
-    /// A case-only rename carries its file at two spellings, never three.
-    #[test]
-    fn a_third_spelling_of_a_renamed_file_disagrees() {
-        let vault = MemoryVault::with(&[]).folding_case();
-        let plan = plan(
+        let three = plan(
             vec![moving("Note.md", "note.md")],
             vec![
                 Transition::new(path("Note.md"), FileState::absent(), FileState::absent()),
@@ -223,7 +188,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            shape_disagrees(&plan, VaultView::normalizer(&vault)),
+            shape_disagrees(&three, VaultView::normalizer(&vault)),
             vec![path("NOTE.md"), path("Note.md"), path("note.md")]
         );
     }

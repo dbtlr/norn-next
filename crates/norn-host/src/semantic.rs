@@ -2187,10 +2187,10 @@ mod composition_tests {
         }
     }
 
-    /// Every refusal composes to one envelope, carrying the rung it is about
-    /// and the detail pinned beside it.
+    /// Every refusal composes to its expected envelope and message, and only a
+    /// vault that asked for no engine receives `engine/not-enabled`.
     #[test]
-    fn every_refusal_composes_to_one_envelope() {
+    fn every_refusal_composes_to_expected_envelope_and_not_enabled_gate() {
         for refusal in every_refusal() {
             let envelope = compose_vector_refusal(refusal.clone());
             let detail = expected(&refusal);
@@ -2204,16 +2204,7 @@ mod composition_tests {
                 !envelope.message().is_empty(),
                 "{refusal:?} refuses without saying so in words"
             );
-        }
-    }
-
-    /// A vault that never asked for an engine is told what to turn on; every
-    /// other refusal is told what is wrong with the engine it asked for.
-    #[test]
-    fn only_a_vault_that_asked_for_no_engine_is_told_to_enable_one() {
-        for refusal in every_refusal() {
-            let not_enabled =
-                compose_vector_refusal(refusal.clone()).code() == &ReasonCode::EngineNotEnabled;
+            let not_enabled = envelope.code() == &ReasonCode::EngineNotEnabled;
             let asked_for_none = matches!(
                 refusal,
                 SemanticRefusal::NoEngine {
@@ -2252,71 +2243,66 @@ mod freshness_tests {
         }
     }
 
-    /// The answer is as stale as its stalest feed, whichever feed that is.
+    /// Freshness reflects the stalest feed, clamps watermarks ahead of the
+    /// store reading to zero lag, and reports rescanning when either feed is
+    /// missing or from another store epoch.
     #[test]
-    fn freshness_is_the_worse_of_the_two_feeds() {
+    fn freshness_takes_the_worse_feed_clamps_ahead_watermarks_and_rescans_mismatched_or_missing_feeds()
+     {
         let store = StoreReading::of("store", 10);
-        assert_eq!(
-            freshness(
-                &marks(at("store", 7), at("store", 9)),
-                &ReadThroughs::default(),
-                &store
+        for (label, watermarks, expected) in [
+            (
+                "document feed stalest",
+                marks(at("store", 7), at("store", 9)),
+                Freshness::trailing(3),
             ),
-            Freshness::trailing(3),
-            "the document feed is the stalest"
-        );
-        assert_eq!(
-            freshness(
-                &marks(at("store", 9), at("store", 6)),
-                &ReadThroughs::default(),
-                &store
+            (
+                "tombstone feed stalest",
+                marks(at("store", 9), at("store", 6)),
+                Freshness::trailing(4),
             ),
-            Freshness::trailing(4),
-            "the tombstone feed is the stalest"
-        );
-        assert_eq!(
-            freshness(
-                &marks(at("store", 10), at("store", 10)),
-                &ReadThroughs::default(),
-                &store
+            (
+                "caught up",
+                marks(at("store", 10), at("store", 10)),
+                Freshness::trailing(0),
             ),
-            Freshness::trailing(0)
-        );
-    }
-
-    /// A feed whose watermark names another store lifetime, or none, is
-    /// rescanning, and rescanning outranks any count on the other feed.
-    #[test]
-    fn a_feed_in_another_lifetime_or_none_reads_rescanning() {
-        let store = StoreReading::of("store", 10);
-        for watermarks in [
-            marks(at("old", 10), at("store", 10)),
-            marks(at("store", 10), at("old", 10)),
-            marks(None, at("store", 10)),
-            marks(at("store", 10), None),
-            Watermarks::default(),
+            (
+                "ahead watermarks clamp to zero",
+                marks(at("store", 12), at("store", 11)),
+                Freshness::trailing(0),
+            ),
+            (
+                "document feed old epoch",
+                marks(at("old", 10), at("store", 10)),
+                Freshness::rescanning(),
+            ),
+            (
+                "tombstone feed old epoch",
+                marks(at("store", 10), at("old", 10)),
+                Freshness::rescanning(),
+            ),
+            (
+                "document feed missing",
+                marks(None, at("store", 10)),
+                Freshness::rescanning(),
+            ),
+            (
+                "tombstone feed missing",
+                marks(at("store", 10), None),
+                Freshness::rescanning(),
+            ),
+            (
+                "both feeds missing",
+                Watermarks::default(),
+                Freshness::rescanning(),
+            ),
         ] {
             assert_eq!(
                 freshness(&watermarks, &ReadThroughs::default(), &store),
-                Freshness::rescanning(),
-                "{watermarks:?}"
+                expected,
+                "{label}: {watermarks:?}"
             );
         }
-    }
-
-    /// A watermark a later drain recorded past the reading trails it by
-    /// nothing, rather than by a count that wrapped.
-    #[test]
-    fn a_watermark_past_the_reading_trails_by_nothing() {
-        let store = StoreReading::of("store", 10);
-        assert_eq!(
-            freshness(
-                &marks(at("store", 12), at("store", 11)),
-                &ReadThroughs::default(),
-                &store
-            ),
-            Freshness::trailing(0)
-        );
     }
 
     /// Both readers' read-through generations at `generation` in `store_epoch`.
@@ -2417,12 +2403,11 @@ mod freshness_tests {
         )
     }
 
-    /// **A standing engine is reported with how far it trails the store
-    /// reading its entry recorded**: the worse feed's lag, and rescanning
-    /// where a watermark names another store lifetime or a feed has none —
-    /// the judgment a search's vector rung reports against its own reading.
+    /// **Engine status reports standing freshness matching `freshness()`,
+    /// omits freshness when no watermark or store reading is present, and
+    /// maps non-standing states directly.**
     #[test]
-    fn a_standing_engine_reports_its_lag_behind_the_recorded_store_reading() {
+    fn engine_status_reports_standing_freshness_missing_readings_and_non_standing_states() {
         let store = StoreReading::of("store", 10);
         for (watermarks, freshness) in [
             (
@@ -2447,30 +2432,16 @@ mod freshness_tests {
                 "a status reports what a search reports"
             );
         }
-    }
 
-    /// **An engine that has recorded no watermark, or beside no store
-    /// reading, reports no freshness**: there is nothing yet to judge.
-    #[test]
-    fn an_engine_with_no_watermark_or_no_store_reading_reports_no_freshness() {
         assert_eq!(
-            engine_status(
-                on(Watermarks::default()),
-                Some(&StoreReading::of("store", 10))
-            ),
+            engine_status(on(Watermarks::default()), Some(&store)),
             reported(None)
         );
         assert_eq!(
             engine_status(on(marks(at("store", 10), at("store", 10))), None),
             reported(None)
         );
-    }
 
-    /// No engine standing, an engine still preparing and an engine out of
-    /// service are reported as themselves.
-    #[test]
-    fn an_engine_off_or_self_disabled_is_reported_as_itself() {
-        let store = StoreReading::of("store", 10);
         assert_eq!(
             engine_status(SemanticStatus::Off, Some(&store)),
             EngineStatus::off()

@@ -35,9 +35,20 @@ impl Fixture {
     pub fn new(label: &str) -> Fixture {
         let sandbox = Sandbox::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label)
             .expect("making the sandbox");
-        let binary = sandbox
-            .install_binary(Path::new(env!("CARGO_BIN_EXE_norn")))
-            .expect("installing the binary");
+        let source = Path::new(env!("CARGO_BIN_EXE_norn"));
+        let dest = sandbox.root().join("bin").join(
+            source
+                .file_name()
+                .expect("CARGO_BIN_EXE_norn has a file name"),
+        );
+        // Hard-link avoids spawning `cp` and duplicating the ~50+ MB debug
+        // binary on every test while never opening a write fd (no ETXTBSY).
+        let binary = match std::fs::hard_link(source, &dest) {
+            Ok(()) => dest,
+            Err(_) => sandbox
+                .install_binary(source)
+                .expect("installing the binary"),
+        };
         Fixture { sandbox, binary }
     }
 

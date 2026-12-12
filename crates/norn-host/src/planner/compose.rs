@@ -1161,11 +1161,12 @@ mod tests {
         (0..operations.len()).collect()
     }
 
-    /// The anchor rewrite edits the document where the plan leaves it.
+    /// Anchor rewrites edit at the moved destination, reject unmatched anchors,
+    /// and halve refused batches without chaining surviving edits.
     #[test]
-    fn a_rewrite_anchor_composes_into_the_expected_after_state() {
-        let vault = MemoryVault::with(&[("a.md", "[[a#Old|Shown]]")]);
-        let operations = [
+    fn rewrite_anchor_composes_rejects_unmatched_and_halves_refused_batches() {
+        let moved = MemoryVault::with(&[("a.md", "[[a#Old|Shown]]")]);
+        let ops = [
             Operation::new(OperationKind::rewrite_anchor(
                 path("h.md"),
                 norn_wire::LinkFamily::Wikilink,
@@ -1175,40 +1176,28 @@ mod tests {
             )),
             Operation::new(OperationKind::move_document(path("a.md"), path("h.md"))),
         ];
-        let composition = compose(&operations, &in_order(&operations), &vault).expect("a view");
-        assert!(
-            composition.unresolvable.is_empty(),
-            "{:?}",
-            composition.unresolvable
-        );
+        let comp = compose(&ops, &in_order(&ops), &moved).expect("a view");
+        assert!(comp.unresolvable.is_empty(), "{:?}", comp.unresolvable);
         assert_eq!(
-            after_text(&composition, "h.md").as_deref(),
+            after_text(&comp, "h.md").as_deref(),
             Some("[[a#New|Shown]]")
         );
-    }
 
-    /// An anchor rewrite with no occurrence cannot resolve into a change.
-    #[test]
-    fn a_rewrite_anchor_matching_nothing_is_left_unresolved() {
-        let vault = MemoryVault::with(&[("h.md", "plain")]);
-        let operations = [Operation::new(OperationKind::rewrite_anchor(
+        let plain = MemoryVault::with(&[("h.md", "plain")]);
+        let unmatched_ops = [Operation::new(OperationKind::rewrite_anchor(
             path("h.md"),
             norn_wire::LinkFamily::Wikilink,
             "a",
             "Old",
             "New",
         ))];
-        let composition = compose(&operations, &in_order(&operations), &vault).expect("a view");
-        assert_eq!(composition.unresolvable.len(), 1);
-        assert_eq!(composition.unresolvable[0].position, 0);
-        assert_eq!(after_text(&composition, "h.md").as_deref(), Some("plain"));
-    }
+        let unmatched = compose(&unmatched_ops, &in_order(&unmatched_ops), &plain).expect("a view");
+        assert_eq!(unmatched.unresolvable.len(), 1);
+        assert_eq!(unmatched.unresolvable[0].position, 0);
+        assert_eq!(after_text(&unmatched, "h.md").as_deref(), Some("plain"));
 
-    /// Isolating a refused name operation keeps every survivor on the original bytes.
-    #[test]
-    fn halving_a_refused_anchor_batch_does_not_chain_its_survivors() {
-        let vault = MemoryVault::with(&[("h.md", "[[t#old]] [[t#new]] [[t#bad]]")]);
-        let operations: Vec<_> = [("old", "new"), ("new", "done"), ("bad", "new|alias")]
+        let batch_vault = MemoryVault::with(&[("h.md", "[[t#old]] [[t#new]] [[t#bad]]")]);
+        let batch_ops: Vec<_> = [("old", "new"), ("new", "done"), ("bad", "new|alias")]
             .into_iter()
             .map(|(from, to)| {
                 Operation::new(OperationKind::rewrite_anchor(
@@ -1220,13 +1209,13 @@ mod tests {
                 ))
             })
             .collect();
-        let composition = compose(&operations, &in_order(&operations), &vault).expect("a view");
+        let batch = compose(&batch_ops, &in_order(&batch_ops), &batch_vault).expect("a view");
         assert_eq!(
-            after_text(&composition, "h.md").as_deref(),
+            after_text(&batch, "h.md").as_deref(),
             Some("[[t#new]] [[t#done]] [[t#bad]]")
         );
         assert_eq!(
-            composition
+            batch
                 .unresolvable
                 .iter()
                 .map(|refused| refused.position)
@@ -1235,71 +1224,38 @@ mod tests {
         );
     }
 
-    /// The tag rewrite edits the document where the plan leaves it.
+    /// Tag rewrites edit at the moved destination and reject unmatched tags.
     #[test]
-    fn a_rewrite_tag_composes_into_the_expected_after_state() {
-        let vault = MemoryVault::with(&[("a.md", "#ΟΔΟΣ #οδοσ #οδος")]);
-        let operations = [
+    fn rewrite_tag_composes_on_moved_destination_and_rejects_unmatched() {
+        let moved = MemoryVault::with(&[("a.md", "#ΟΔΟΣ #οδοσ #οδος")]);
+        let ops = [
             Operation::new(OperationKind::rewrite_tag(path("h.md"), "οδοσ", "Place")),
             Operation::new(OperationKind::move_document(path("a.md"), path("h.md"))),
         ];
-        let composition = compose(&operations, &in_order(&operations), &vault).expect("a view");
-        assert!(
-            composition.unresolvable.is_empty(),
-            "{:?}",
-            composition.unresolvable
-        );
+        let comp = compose(&ops, &in_order(&ops), &moved).expect("a view");
+        assert!(comp.unresolvable.is_empty(), "{:?}", comp.unresolvable);
         assert_eq!(
-            after_text(&composition, "h.md").as_deref(),
+            after_text(&comp, "h.md").as_deref(),
             Some("#Place #Place #οδος")
         );
-    }
 
-    /// A tag rewrite with no occurrence cannot resolve into a change.
-    #[test]
-    fn a_rewrite_tag_matching_nothing_is_left_unresolved() {
-        let vault = MemoryVault::with(&[("h.md", "plain")]);
-        let operations = [Operation::new(OperationKind::rewrite_tag(
+        let plain = MemoryVault::with(&[("h.md", "plain")]);
+        let unmatched_ops = [Operation::new(OperationKind::rewrite_tag(
             path("h.md"),
             "work",
             "Place",
         ))];
-        let composition = compose(&operations, &in_order(&operations), &vault).expect("a view");
-        assert_eq!(composition.unresolvable.len(), 1);
-        assert_eq!(composition.unresolvable[0].position, 0);
-        assert_eq!(after_text(&composition, "h.md").as_deref(), Some("plain"));
-    }
-
-    #[test]
-    fn a_create_composes_its_content_over_an_absent_file() {
-        let vault = MemoryVault::default();
-        let operations = [Operation::new(OperationKind::create_document(
-            path("notes/new.md"),
-            "hello",
-        ))];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert!(composition.unresolvable.is_empty());
-        assert_eq!(
-            composition.targets[&path("notes/new.md")].before,
-            FileState::absent()
-        );
-        assert_eq!(
-            after_text(&composition, "notes/new.md").as_deref(),
-            Some("hello")
-        );
+        let unmatched = compose(&unmatched_ops, &in_order(&unmatched_ops), &plain).expect("a view");
+        assert_eq!(unmatched.unresolvable.len(), 1);
+        assert_eq!(unmatched.unresolvable[0].position, 0);
+        assert_eq!(after_text(&unmatched, "h.md").as_deref(), Some("plain"));
     }
 
     fn rewrite(at: &str, from: &str, to: &str) -> norn_wire::LinkRewrite {
         norn_wire::LinkRewrite::new(path(at), norn_wire::LinkFamily::Wikilink, from, to)
     }
 
-    /// **A holder's batch derives its links once.** A moved document naming
-    /// itself is rewritten at its destination by its own cascade: the bytes
-    /// it holds go through the derivation's parse once, for the links its
-    /// batch keeps at an address it writes and for the respelling alike. The
-    /// text layer's verification of the respelling scans the before and the
-    /// rewritten bytes besides, which this count does not see.
+    /// **A holder's batch derives its links once.**
     #[test]
     fn a_holders_batch_parses_its_bytes_once() {
         let vault = MemoryVault::with(&[("a.md", "[me](a.md), [[a]] and [[z]]\n")]);
@@ -1359,8 +1315,7 @@ mod tests {
     }
 
     /// **A hub's batch reads each of its rewrites once**, however many links
-    /// the hub holds: which links it keeps at an address it writes is a
-    /// lookup per link, never a pass over the batch.
+    /// the hub holds.
     #[test]
     fn a_hubs_batch_reads_each_of_its_rewrites_once() {
         for documents in [100, 200] {
@@ -1383,11 +1338,7 @@ mod tests {
     }
 
     /// **A holder whose batch the text layer cannot prove within its reads
-    /// leaves every operation writing into it unresolvable**, the detail
-    /// telling its author to send fewer at once, and is written nowhere: a
-    /// hub of one paragraph whose links each move into a folder named with
-    /// a backtick, every respelled link after the first pairing its backtick
-    /// with one before it.
+    /// leaves every operation writing into it unresolvable.**
     #[test]
     fn a_holder_unproven_within_its_reads_leaves_its_writers_unresolvable_and_says_to_send_fewer() {
         let documents = 2 * norn_text::REWRITE_PROOF_READS;
@@ -1414,40 +1365,34 @@ mod tests {
         );
     }
 
-    /// **A cascade composes after every operation of the plan**, each
-    /// rewrite on its holder's final bytes: an edit of a holder another
-    /// operation also writes composes first, and a link the moved document
-    /// holds is respelled at its destination.
+    /// **Cascades compose after every operation as one order-independent batch per holder.**
     #[test]
-    fn a_cascade_respells_its_holders_after_every_operation() {
-        let vault = MemoryVault::with(&[("a.md", "self [[a]]\n"), ("h.md", "[[a]] and old\n")]);
-        let operations = [
+    fn cascades_compose_after_operations_as_one_order_independent_batch() {
+        let after_edits_vault =
+            MemoryVault::with(&[("a.md", "self [[a]]\n"), ("h.md", "[[a]] and old\n")]);
+        let after_edits_ops = [
             Operation::new(OperationKind::move_document(path("a.md"), path("x/b.md")))
                 .with_cascade(vec![rewrite("h.md", "a", "b"), rewrite("x/b.md", "a", "b")]),
             Operation::new(OperationKind::str_replace(path("h.md"), "old", "new")),
         ];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert!(composition.unresolvable.is_empty());
-        assert!(composition.skipped.is_empty());
+        let after_edits = compose(
+            &after_edits_ops,
+            &in_order(&after_edits_ops),
+            &after_edits_vault,
+        )
+        .expect("an infallible view");
+        assert!(after_edits.unresolvable.is_empty());
+        assert!(after_edits.skipped.is_empty());
         assert_eq!(
-            after_text(&composition, "h.md").as_deref(),
+            after_text(&after_edits, "h.md").as_deref(),
             Some("[[b]] and new\n")
         );
         assert_eq!(
-            after_text(&composition, "x/b.md").as_deref(),
+            after_text(&after_edits, "x/b.md").as_deref(),
             Some("self [[b]]\n")
         );
-        assert_eq!(after_text(&composition, "a.md"), None);
-    }
+        assert_eq!(after_text(&after_edits, "a.md"), None);
 
-    /// **A holder's rewrites compose as one batch, whatever operation carries
-    /// each**: `[[a]]` respelled `b` is not respelled again by the rewrite
-    /// meant for the `[[b]]` the holder already held, in either order of the
-    /// two moves, and a moved document's own relative links — one's new
-    /// spelling another's old one — each reach the file they named.
-    #[test]
-    fn a_holders_rewrites_compose_as_one_batch_whatever_the_order() {
         let vault = MemoryVault::with(&[
             ("a.md", "A\n"),
             ("p/b.md", "B\n"),
@@ -1494,46 +1439,35 @@ mod tests {
         }
     }
 
-    /// **A rewrite matching nothing composes its holder unchanged** and is no
-    /// failure: the holder is a target whose after-state is its
-    /// before-state.
+    /// **Cascade no-ops leave holders unchanged, unrepresentable rewrites report
+    /// skips, and cascades targeting absent holders are unresolvable.**
     #[test]
-    fn a_rewrite_matching_nothing_composes_its_holder_unchanged() {
-        let vault = MemoryVault::with(&[("a.md", "A\n"), ("h.md", "[[other]]\n")]);
-        let operations = [
+    fn cascade_no_ops_skipped_links_and_missing_holders_report_expected_outcomes() {
+        let noop_vault = MemoryVault::with(&[("a.md", "A\n"), ("h.md", "[[other]]\n")]);
+        let noop_ops = [
             Operation::new(OperationKind::move_document(path("a.md"), path("b.md")))
                 .with_cascade(vec![rewrite("h.md", "a", "b")]),
         ];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert!(composition.unresolvable.is_empty());
-        let holder = &composition.targets[&path("h.md")];
+        let noop =
+            compose(&noop_ops, &in_order(&noop_ops), &noop_vault).expect("an infallible view");
+        assert!(noop.unresolvable.is_empty());
         assert_eq!(
-            holder.before,
+            noop.targets[&path("h.md")].before,
             FileState::present(content_hash(b"[[other]]\n"))
         );
-        assert_eq!(
-            after_text(&composition, "h.md").as_deref(),
-            Some("[[other]]\n")
-        );
-    }
+        assert_eq!(after_text(&noop, "h.md").as_deref(), Some("[[other]]\n"));
 
-    /// **A link the rewriter leaves as written is reported with its reason**,
-    /// keyed by the holder at the spelling the plan writes it, the syntax and
-    /// the address it is still written with; its holder composes unchanged.
-    #[test]
-    fn a_skipped_link_reports_its_reason() {
-        let vault = MemoryVault::with(&[("a.md", "A\n"), ("h.md", "[[a]]\n")]);
-        let operations = [
+        let skip_vault = MemoryVault::with(&[("a.md", "A\n"), ("h.md", "[[a]]\n")]);
+        let skip_ops = [
             Operation::new(OperationKind::move_document(path("a.md"), path("b.md")))
                 .with_cascade(vec![rewrite("h.md", "a", "b]]c")]),
         ];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert!(composition.unresolvable.is_empty());
-        assert_eq!(after_text(&composition, "h.md").as_deref(), Some("[[a]]\n"));
+        let skip =
+            compose(&skip_ops, &in_order(&skip_ops), &skip_vault).expect("an infallible view");
+        assert!(skip.unresolvable.is_empty());
+        assert_eq!(after_text(&skip, "h.md").as_deref(), Some("[[a]]\n"));
         assert_eq!(
-            composition.skipped,
+            skip.skipped,
             vec![Skipped {
                 holder: path("h.md"),
                 syntax: norn_wire::LinkFamily::Wikilink,
@@ -1541,32 +1475,24 @@ mod tests {
                 reason: norn_text::RewriteSkip::Unrepresentable,
             }]
         );
-    }
 
-    /// **A cascade whose holder holds no document does not act**, and its
-    /// operation is unresolvable whole: planning names only holders that
-    /// stand, so such a cascade was not planned.
-    #[test]
-    fn a_cascade_naming_no_document_leaves_its_operation_unresolvable() {
-        let vault = MemoryVault::with(&[("a.md", "A\n")]);
+        let missing_vault = MemoryVault::with(&[("a.md", "A\n")]);
         let detail = unresolvable_detail(
-            &vault,
+            &missing_vault,
             Operation::new(OperationKind::move_document(path("a.md"), path("b.md")))
                 .with_cascade(vec![rewrite("gone.md", "a", "b")]),
         );
         assert!(detail.contains("gone.md"), "{detail}");
     }
 
-    /// **A document operation never writes a control file**: an edit, a
-    /// body replaced, a create and a move naming the vault config or the
-    /// vault schema's path do not resolve, saying the file is a control file,
-    /// however the vault holds it — only a `write_control_file` writes one.
+    /// **Document operations never write at or beneath a control file's path.**
     #[test]
-    fn a_document_operation_naming_a_control_file_does_not_resolve() {
+    fn document_operations_on_or_beneath_control_files_do_not_resolve() {
         let vault = MemoryVault::with(&[
             (".norn/config.toml", "[engine.sample]\n"),
             (".norn/schema.yaml", "version: 1\n"),
             ("a.md", "A\n"),
+            (".norn/schema.yaml/h.md", "see [[a]]\n"),
         ]);
         for at in [".norn/config.toml", ".norn/schema.yaml"] {
             for kind in [
@@ -1582,16 +1508,6 @@ mod tests {
                 assert!(detail.contains("control file"), "{name} at {at}: {detail}");
             }
         }
-    }
-
-    /// **No document operation reaches beneath a control file's path**
-    /// either: a create there, a move's destination there and a cascade's
-    /// holder there do not resolve, saying the place is a control file's,
-    /// so no document operation turns a control file's path into a folder.
-    #[test]
-    fn a_document_operation_beneath_a_control_file_s_path_does_not_resolve() {
-        let vault =
-            MemoryVault::with(&[("a.md", "A\n"), (".norn/schema.yaml/h.md", "see [[a]]\n")]);
         for kind in [
             OperationKind::create_document(path(".norn/config.toml/x.md"), "X\n"),
             OperationKind::create_document(path(".norn/schema.yaml/x.md"), "X\n"),
@@ -1601,36 +1517,12 @@ mod tests {
             let detail = unresolvable_detail(&vault, Operation::new(kind));
             assert!(detail.contains("control file"), "{name}: {detail}");
         }
-        let detail = unresolvable_detail(
+        let cascade_detail = unresolvable_detail(
             &vault,
             Operation::new(OperationKind::move_document(path("a.md"), path("b.md")))
                 .with_cascade(vec![rewrite(".norn/schema.yaml/h.md", "a", "b")]),
         );
-        assert!(
-            detail.contains("control file"),
-            "a cascade holder: {detail}"
-        );
-    }
-
-    #[test]
-    fn a_str_replace_replaces_the_one_occurrence_of_its_text() {
-        let vault = MemoryVault::with(&[("a.md", "status: draft\nbody\n")]);
-        let operations = [Operation::new(OperationKind::str_replace(
-            path("a.md"),
-            "draft",
-            "final",
-        ))];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert!(composition.unresolvable.is_empty());
-        assert_eq!(
-            composition.targets[&path("a.md")].before,
-            FileState::present(content_hash(b"status: draft\nbody\n"))
-        );
-        assert_eq!(
-            after_text(&composition, "a.md").as_deref(),
-            Some("status: final\nbody\n")
-        );
+        assert!(cascade_detail.contains("control file"), "{cascade_detail}");
     }
 
     fn unresolvable_detail(vault: &MemoryVault, operation: Operation) -> String {
@@ -1649,109 +1541,106 @@ mod tests {
         detail.clone()
     }
 
+    /// `str_replace` replaces a unique match and rejects missing, duplicate,
+    /// overlapping, empty, and absent-document targets.
     #[test]
-    fn a_str_replace_whose_text_is_gone_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a.md", "status: final\n")]);
-        let detail = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::str_replace(path("a.md"), "draft", "final")),
+    fn str_replace_replaces_unique_occurrences_and_rejects_invalid_matches() {
+        let vault = MemoryVault::with(&[("a.md", "status: draft\nbody\n")]);
+        let ops = [Operation::new(OperationKind::str_replace(
+            path("a.md"),
+            "draft",
+            "final",
+        ))];
+        let comp = compose(&ops, &in_order(&ops), &vault).expect("an infallible view");
+        assert!(comp.unresolvable.is_empty());
+        assert_eq!(
+            comp.targets[&path("a.md")].before,
+            FileState::present(content_hash(b"status: draft\nbody\n"))
         );
-        assert!(detail.contains("no longer occurs"), "{detail}");
+        assert_eq!(
+            after_text(&comp, "a.md").as_deref(),
+            Some("status: final\nbody\n")
+        );
+
+        for (content, old, new, expected) in [
+            (
+                Some("status: final\n"),
+                "draft",
+                "final",
+                "no longer occurs",
+            ),
+            (
+                Some("draft and draft\n"),
+                "draft",
+                "final",
+                "more than once",
+            ),
+            (Some("aaa"), "aa", "b", "more than once"),
+            (Some(""), "", "text", "empty"),
+            (None, "x", "y", "no document"),
+        ] {
+            let v = match content {
+                Some(text) => MemoryVault::with(&[("a.md", text)]),
+                None => MemoryVault::default(),
+            };
+            let detail = unresolvable_detail(
+                &v,
+                Operation::new(OperationKind::str_replace(path("a.md"), old, new)),
+            );
+            assert!(
+                detail.contains(expected),
+                "{old:?} in {content:?}: {detail}"
+            );
+        }
     }
 
+    /// Create and delete compose presence transitions and reject occupied/absent targets.
     #[test]
-    fn a_str_replace_whose_text_occurs_twice_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a.md", "draft and draft\n")]);
-        let detail = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::str_replace(path("a.md"), "draft", "final")),
+    fn create_and_delete_compose_presence_transitions_and_reject_mismatched_presence() {
+        let create_ops = [Operation::new(OperationKind::create_document(
+            path("notes/new.md"),
+            "hello",
+        ))];
+        let created = compose(&create_ops, &in_order(&create_ops), &MemoryVault::default())
+            .expect("an infallible view");
+        assert!(created.unresolvable.is_empty());
+        assert_eq!(
+            created.targets[&path("notes/new.md")].before,
+            FileState::absent()
         );
-        assert!(detail.contains("more than once"), "{detail}");
-    }
-
-    #[test]
-    fn overlapping_occurrences_are_more_than_one() {
-        let vault = MemoryVault::with(&[("a.md", "aaa")]);
-        let detail = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::str_replace(path("a.md"), "aa", "b")),
+        assert_eq!(
+            after_text(&created, "notes/new.md").as_deref(),
+            Some("hello")
         );
-        assert!(detail.contains("more than once"), "{detail}");
-    }
 
-    #[test]
-    fn an_empty_text_names_no_place_even_in_an_empty_document() {
-        let vault = MemoryVault::with(&[("a.md", "")]);
-        let detail = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::str_replace(path("a.md"), "", "text")),
-        );
-        assert!(detail.contains("empty"), "{detail}");
-    }
-
-    #[test]
-    fn a_str_replace_on_an_absent_document_does_not_resolve() {
-        let vault = MemoryVault::default();
-        let detail = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::str_replace(path("a.md"), "x", "y")),
-        );
-        assert!(detail.contains("no document"), "{detail}");
-    }
-
-    #[test]
-    fn a_create_over_a_standing_document_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a.md", "here")]);
-        let detail = unresolvable_detail(
-            &vault,
+        let standing_detail = unresolvable_detail(
+            &MemoryVault::with(&[("a.md", "here")]),
             Operation::new(OperationKind::create_document(path("a.md"), "new")),
         );
-        assert!(detail.contains("a document stands"), "{detail}");
-    }
+        assert!(
+            standing_detail.contains("a document stands"),
+            "{standing_detail}"
+        );
 
-    #[test]
-    fn a_delete_leaves_its_document_absent() {
-        let vault = MemoryVault::with(&[("a.md", "gone")]);
-        let operations = [Operation::new(OperationKind::delete_document(path("a.md")))];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert!(composition.unresolvable.is_empty());
+        let del_ops = [Operation::new(OperationKind::delete_document(path("a.md")))];
+        let deleted = compose(
+            &del_ops,
+            &in_order(&del_ops),
+            &MemoryVault::with(&[("a.md", "gone")]),
+        )
+        .expect("an infallible view");
+        assert!(deleted.unresolvable.is_empty());
         assert_eq!(
-            composition.targets[&path("a.md")].before,
+            deleted.targets[&path("a.md")].before,
             FileState::present(content_hash(b"gone"))
         );
-        assert_eq!(after_text(&composition, "a.md"), None);
-    }
+        assert_eq!(after_text(&deleted, "a.md"), None);
 
-    #[test]
-    fn a_delete_of_an_absent_document_does_not_resolve() {
-        let detail = unresolvable_detail(
+        let absent_detail = unresolvable_detail(
             &MemoryVault::default(),
             Operation::new(OperationKind::delete_document(path("a.md"))),
         );
-        assert!(detail.contains("no document"), "{detail}");
-    }
-
-    #[test]
-    fn a_move_creates_its_destination_from_its_source_and_removes_the_source() {
-        let vault = MemoryVault::with(&[("a.md", "moved")]);
-        let operations = [Operation::new(OperationKind::move_document(
-            path("a.md"),
-            path("archive/a.md"),
-        ))];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert!(composition.unresolvable.is_empty());
-        assert_eq!(after_text(&composition, "a.md"), None);
-        assert_eq!(
-            composition.targets[&path("archive/a.md")].before,
-            FileState::absent()
-        );
-        assert!(matches!(
-            &composition.targets[&path("archive/a.md")].after,
-            After::Carried { state, from }
-                if *state == FileState::present(content_hash(b"moved")) && *from == path("a.md")
-        ));
+        assert!(absent_detail.contains("no document"), "{absent_detail}");
     }
 
     /// The whole reads and the streamed reads `vault` took of `at`.
@@ -1761,91 +1650,74 @@ mod tests {
         (all - streamed, streamed)
     }
 
-    /// **A move carries its document unread.** Over a vault that streams,
-    /// a byte-identical move reads its source once, streamed, and nothing
-    /// whole: its destination is carried at the source's before-state, named
-    /// by where it stood, and no target of the composition holds bytes.
+    /// Moves carry documents unread via streamed reads until edited (when read
+    /// whole once), and reject occupied, self, or absent endpoints.
     #[test]
-    fn a_byte_identical_move_carries_its_document_without_holding_it() {
+    fn moves_carry_documents_unread_until_edited_and_reject_invalid_endpoints() {
         let vault = MemoryVault::with(&[("a.md", "moved [[b]]\n")]).streaming();
-        let operations = [Operation::new(OperationKind::move_document(
+        let ops = [Operation::new(OperationKind::move_document(
             path("a.md"),
             path("archive/a.md"),
         ))];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert!(composition.unresolvable.is_empty());
+        let carried = compose(&ops, &in_order(&ops), &vault).expect("an infallible view");
+        assert!(carried.unresolvable.is_empty());
+        assert_eq!(after_text(&carried, "a.md"), None);
+        assert_eq!(
+            carried.targets[&path("archive/a.md")].before,
+            FileState::absent()
+        );
         let before = FileState::present(content_hash(b"moved [[b]]\n"));
         assert!(matches!(
-            &composition.targets[&path("archive/a.md")].after,
+            &carried.targets[&path("archive/a.md")].after,
             After::Carried { state, from } if *state == before && *from == path("a.md")
         ));
         assert!(
-            composition
+            carried
                 .targets
                 .values()
-                .all(|target| !matches!(target.after, After::Bytes(_))),
-            "no target holds bytes"
+                .all(|target| !matches!(target.after, After::Bytes(_)))
         );
         assert_eq!(reads_of(&vault, "a.md"), (0, 1));
-    }
 
-    /// **A moved document an edit lands on is read whole, once, and never
-    /// streamed.** The plan's one rule carries no document an edit composes
-    /// from, so its source is read whole the first time the plan touches it;
-    /// the edit composes at its destination, and a cascade rewrite of the
-    /// same document after it reads nothing more.
-    #[test]
-    fn a_moved_document_an_edit_lands_on_is_read_whole_once() {
-        let vault = MemoryVault::with(&[("a.md", "draft [[a]]\n")]).streaming();
-        let operations = [
+        let edited_vault = MemoryVault::with(&[("a.md", "draft [[a]]\n")]).streaming();
+        let edited_ops = [
             Operation::new(OperationKind::move_document(path("a.md"), path("b.md")))
                 .with_cascade(vec![rewrite("b.md", "a", "b")]),
             Operation::new(OperationKind::str_replace(path("b.md"), "draft", "final")),
         ];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert!(composition.unresolvable.is_empty());
+        let edited = compose(&edited_ops, &in_order(&edited_ops), &edited_vault)
+            .expect("an infallible view");
+        assert!(edited.unresolvable.is_empty());
         assert_eq!(
-            after_text(&composition, "b.md").as_deref(),
+            after_text(&edited, "b.md").as_deref(),
             Some("final [[b]]\n")
         );
-        assert_eq!(reads_of(&vault, "a.md"), (1, 0));
+        assert_eq!(reads_of(&edited_vault, "a.md"), (1, 0));
+
+        for (files, from, to, expected) in [
+            (
+                &[("a.md", "a"), ("b.md", "b")][..],
+                "a.md",
+                "b.md",
+                "a document stands",
+            ),
+            (&[("a.md", "a")][..], "a.md", "a.md", "onto itself"),
+            (&[][..], "a.md", "b.md", "no document"),
+        ] {
+            let detail = unresolvable_detail(
+                &MemoryVault::with(files),
+                Operation::new(OperationKind::move_document(path(from), path(to))),
+            );
+            assert!(detail.contains(expected), "{from} -> {to}: {detail}");
+        }
     }
 
+    /// Operations compose in order across edits/moves/creates, and unresolvable
+    /// steps leave the state they met untouched for later steps.
     #[test]
-    fn a_move_onto_a_standing_document_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a.md", "a"), ("b.md", "b")]);
-        let detail = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::move_document(path("a.md"), path("b.md"))),
-        );
-        assert!(detail.contains("a document stands"), "{detail}");
-    }
-
-    #[test]
-    fn a_move_onto_itself_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a.md", "a")]);
-        let detail = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::move_document(path("a.md"), path("a.md"))),
-        );
-        assert!(detail.contains("onto itself"), "{detail}");
-    }
-
-    #[test]
-    fn a_move_from_an_absent_document_does_not_resolve() {
-        let detail = unresolvable_detail(
-            &MemoryVault::default(),
-            Operation::new(OperationKind::move_document(path("a.md"), path("b.md"))),
-        );
-        assert!(detail.contains("no document"), "{detail}");
-    }
-
-    #[test]
-    fn operations_on_one_file_compose_in_order() {
+    fn operations_compose_in_order_and_unresolvable_steps_leave_prior_state() {
         let vault = MemoryVault::with(&[("a.md", "one two")]);
-        let operations = [
+        let ops = [
             Operation::new(OperationKind::str_replace(path("a.md"), "one", "three")),
             Operation::new(OperationKind::move_document(path("a.md"), path("b.md"))),
             Operation::new(OperationKind::str_replace(
@@ -1854,48 +1726,87 @@ mod tests {
                 "four",
             )),
         ];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert!(composition.unresolvable.is_empty());
-        // Three operations over two files compose into one target per file,
-        // which the plan writes as one transition each.
+        let comp = compose(&ops, &in_order(&ops), &vault).expect("an infallible view");
+        assert!(comp.unresolvable.is_empty());
         assert_eq!(
-            composition.targets.keys().collect::<Vec<_>>(),
+            comp.targets.keys().collect::<Vec<_>>(),
             vec![&path("a.md"), &path("b.md")]
         );
-        assert_eq!(after_text(&composition, "a.md"), None);
-        assert_eq!(after_text(&composition, "b.md").as_deref(), Some("four"));
-    }
+        assert_eq!(after_text(&comp, "a.md"), None);
+        assert_eq!(after_text(&comp, "b.md").as_deref(), Some("four"));
 
-    #[test]
-    fn an_operation_that_does_not_resolve_leaves_the_state_it_met() {
-        let vault = MemoryVault::with(&[("a.md", "one")]);
-        let operations = [
+        let partial_ops = [
             Operation::new(OperationKind::str_replace(path("a.md"), "absent", "x")),
             Operation::new(OperationKind::str_replace(path("a.md"), "one", "two")),
         ];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert_eq!(composition.unresolvable.len(), 1);
-        assert_eq!(after_text(&composition, "a.md").as_deref(), Some("two"));
+        let partial = compose(
+            &partial_ops,
+            &in_order(&partial_ops),
+            &MemoryVault::with(&[("a.md", "one")]),
+        )
+        .expect("an infallible view");
+        assert_eq!(partial.unresolvable.len(), 1);
+        assert_eq!(after_text(&partial, "a.md").as_deref(), Some("two"));
+
+        let created_ops = [
+            Operation::new(OperationKind::create_document(path("a.md"), "## Log\n")),
+            Operation::new(OperationKind::push_frontmatter(
+                at("a.md"),
+                "tags",
+                AuthoredValue::string("new"),
+            )),
+            Operation::new(OperationKind::append_to_section(
+                path("a.md"),
+                "Log",
+                "entry",
+            )),
+        ];
+        let created = compose(
+            &created_ops,
+            &in_order(&created_ops),
+            &MemoryVault::default(),
+        )
+        .expect("an infallible view");
+        assert!(
+            created.unresolvable.is_empty(),
+            "{:?}",
+            created.unresolvable
+        );
+        let text = after_text(&created, "a.md").expect("a document");
+        assert!(
+            text.contains("new") && text.ends_with("## Log\nentry\n"),
+            "{text}"
+        );
     }
 
+    /// On a case-folding root, alternate spellings map to the listed file and
+    /// compose into one target.
     #[test]
-    fn a_path_in_a_second_spelling_is_the_file_its_one_spelling_names() {
+    fn folding_case_equates_path_spellings_into_one_target() {
         let vault = MemoryVault::with(&[("a/b.md", "b")]).folding_case();
         for spelling in ["A/b.md", "a/B.md", "A/B.MD"] {
-            let operations = [Operation::new(OperationKind::delete_document(path(
+            let ops = [Operation::new(OperationKind::delete_document(path(
                 spelling,
             )))];
-            let composition =
-                compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-            assert!(composition.unresolvable.is_empty(), "{spelling}");
+            let comp = compose(&ops, &in_order(&ops), &vault).expect("an infallible view");
+            assert!(comp.unresolvable.is_empty(), "{spelling}");
             assert_eq!(
-                composition.targets.keys().collect::<Vec<_>>(),
+                comp.targets.keys().collect::<Vec<_>>(),
                 vec![&path("a/b.md")],
                 "{spelling}"
             );
         }
+
+        let edit_vault = MemoryVault::with(&[("a/b.md", "one two")]).folding_case();
+        let edit_ops = [
+            Operation::new(OperationKind::str_replace(path("a/b.md"), "one", "1")),
+            Operation::new(OperationKind::str_replace(path("A/b.md"), "two", "2")),
+        ];
+        let edited =
+            compose(&edit_ops, &in_order(&edit_ops), &edit_vault).expect("an infallible view");
+        assert!(edited.unresolvable.is_empty());
+        assert_eq!(edited.targets.len(), 1);
+        assert_eq!(after_text(&edited, "a/b.md").as_deref(), Some("1 2"));
     }
 
     fn composed_text(vault: &MemoryVault, operation: Operation, at: &str) -> Option<String> {
@@ -1914,46 +1825,38 @@ mod tests {
         WriteTarget::path(path(text))
     }
 
-    /// **A `set_frontmatter` writes exactly the value sent into the one
-    /// field**, leaving every other byte of the document as it was.
+    /// Frontmatter `set`, `remove`, `push` (existing, absent, null), `pop`, and
+    /// nested map/list values compose as specified.
     #[test]
-    fn a_set_frontmatter_writes_its_value_into_the_field() {
-        let vault = MemoryVault::with(&[("a.md", "---\nstatus: draft\ntitle: A\n---\nbody\n")]);
-        let composed = composed_text(
-            &vault,
-            Operation::new(OperationKind::set_frontmatter(
-                at("a.md"),
-                "status",
-                AuthoredValue::string("done"),
-            )),
-            "a.md",
-        );
+    fn frontmatter_set_remove_push_pop_and_nested_values_compose() {
+        let base = MemoryVault::with(&[("a.md", "---\nstatus: draft\ntitle: A\n---\nbody\n")]);
         assert_eq!(
-            composed.as_deref(),
+            composed_text(
+                &base,
+                Operation::new(OperationKind::set_frontmatter(
+                    at("a.md"),
+                    "status",
+                    AuthoredValue::string("done"),
+                )),
+                "a.md",
+            )
+            .as_deref(),
             Some("---\nstatus: done\ntitle: A\n---\nbody\n")
         );
-    }
-
-    /// **A `remove_frontmatter` takes the field's whole entry away.**
-    #[test]
-    fn a_remove_frontmatter_takes_the_field_away() {
-        let vault = MemoryVault::with(&[("a.md", "---\nstatus: draft\ntitle: A\n---\nbody\n")]);
-        let composed = composed_text(
-            &vault,
-            Operation::new(OperationKind::remove_frontmatter(at("a.md"), "status")),
-            "a.md",
+        assert_eq!(
+            composed_text(
+                &base,
+                Operation::new(OperationKind::remove_frontmatter(at("a.md"), "status")),
+                "a.md",
+            )
+            .as_deref(),
+            Some("---\ntitle: A\n---\nbody\n")
         );
-        assert_eq!(composed.as_deref(), Some("---\ntitle: A\n---\nbody\n"));
-    }
 
-    /// **A `push_frontmatter` appends to the list, a value it already holds
-    /// included, and makes an absent field, or one written with no value, a
-    /// list of the one value.**
-    #[test]
-    fn a_push_frontmatter_appends_and_makes_an_absent_field_a_list() {
-        let vault = MemoryVault::with(&[
+        let push_vault = MemoryVault::with(&[
             ("a.md", "---\ntags:\n  - x\n---\n"),
             ("b.md", "---\ntitle: B\n---\n"),
+            ("c.md", "---\ntags:\n---\n"),
         ]);
         let push = |at_path: &str| {
             Operation::new(OperationKind::push_frontmatter(
@@ -1963,231 +1866,40 @@ mod tests {
             ))
         };
         assert_eq!(
-            composed_text(&vault, push("a.md"), "a.md").as_deref(),
+            composed_text(&push_vault, push("a.md"), "a.md").as_deref(),
             Some("---\ntags:\n  - x\n  - x\n---\n")
         );
-        let made = composed_text(&vault, push("b.md"), "b.md").expect("a document");
-        let document = norn_text::Document::parse(&made);
-        let tags = document
-            .frontmatter()
-            .and_then(norn_text::Value::as_map)
-            .and_then(|map| map.get("tags"))
-            .cloned();
-        assert_eq!(
-            tags,
-            Some(norn_text::Value::Sequence(vec![norn_text::Value::from(
-                "x"
-            )]))
-        );
-        let stub = MemoryVault::with(&[("c.md", "---\ntags:\n---\n")]);
-        let made = composed_text(&stub, push("c.md"), "c.md").expect("a document");
-        let document = norn_text::Document::parse(&made);
-        assert_eq!(
-            document
-                .frontmatter()
-                .and_then(norn_text::Value::as_map)
-                .and_then(|map| map.get("tags"))
-                .cloned(),
-            Some(norn_text::Value::Sequence(vec![norn_text::Value::from(
-                "x"
-            )])),
-            "a field written with no value takes one element"
-        );
-    }
-
-    /// **A `pop_frontmatter` removes every element equal to its value.**
-    #[test]
-    fn a_pop_frontmatter_removes_every_equal_element() {
-        let vault = MemoryVault::with(&[("a.md", "---\ntags:\n  - x\n  - y\n  - x\n---\n")]);
-        let composed = composed_text(
-            &vault,
-            Operation::new(OperationKind::pop_frontmatter(
-                at("a.md"),
-                "tags",
-                AuthoredValue::string("x"),
-            )),
-            "a.md",
-        );
-        assert_eq!(composed.as_deref(), Some("---\ntags:\n  - y\n---\n"));
-    }
-
-    /// **A `replace_body` replaces everything after the frontmatter block and
-    /// leaves the block byte-identical.**
-    #[test]
-    fn a_replace_body_keeps_the_block_byte_identical() {
-        let vault = MemoryVault::with(&[("a.md", "---\ntitle:   'A'  # kept\n---\nold body\n")]);
-        let composed = composed_text(
-            &vault,
-            Operation::new(OperationKind::replace_body(path("a.md"), "new body\n")),
-            "a.md",
-        );
-        assert_eq!(
-            composed.as_deref(),
-            Some("---\ntitle:   'A'  # kept\n---\nnew body\n")
-        );
-    }
-
-    /// **The section kinds address a section by its heading through the one
-    /// shared resolver**: a replace keeps the heading line, a delete removes
-    /// heading and body, an append lands at the section's end, and an insert
-    /// goes directly before or after the heading line, adding no blank line.
-    #[test]
-    fn the_section_kinds_edit_the_section_their_heading_names() {
-        let source = "# Top\n\n## Tasks\n\none\n\n## Notes\n\ntwo\n";
-        let vault = MemoryVault::with(&[("a.md", source)]);
-        let cases = [
-            (
-                OperationKind::replace_section(path("a.md"), "tasks", "fresh\n"),
-                "# Top\n\n## Tasks\n\nfresh\n\n## Notes\n\ntwo\n",
-            ),
-            (
-                OperationKind::delete_section(path("a.md"), "Tasks"),
-                "# Top\n\n## Notes\n\ntwo\n",
-            ),
-            (
-                OperationKind::append_to_section(path("a.md"), "Tasks", "added"),
-                "# Top\n\n## Tasks\n\none\nadded\n\n## Notes\n\ntwo\n",
-            ),
-            (
-                OperationKind::insert_before_heading(path("a.md"), "Notes", "above"),
-                "# Top\n\n## Tasks\n\none\n\nabove\n## Notes\n\ntwo\n",
-            ),
-            (
-                OperationKind::insert_after_heading(path("a.md"), "Notes", "below"),
-                "# Top\n\n## Tasks\n\none\n\n## Notes\nbelow\n\ntwo\n",
-            ),
-        ];
-        for (kind, expected) in cases {
-            let name = kind.name();
+        for at_path in ["b.md", "c.md"] {
+            let made = composed_text(&push_vault, push(at_path), at_path).expect("a document");
+            let doc = norn_text::Document::parse(&made);
             assert_eq!(
-                composed_text(&vault, Operation::new(kind), "a.md").as_deref(),
-                Some(expected),
-                "{name}"
+                doc.frontmatter()
+                    .and_then(norn_text::Value::as_map)
+                    .and_then(|map| map.get("tags"))
+                    .cloned(),
+                Some(norn_text::Value::Sequence(vec![norn_text::Value::from(
+                    "x"
+                )])),
+                "{at_path}"
             );
         }
-    }
 
-    /// **A push onto a field holding a scalar or a map does not resolve**:
-    /// turning it into a list is a set.
-    #[test]
-    fn a_push_onto_a_scalar_or_a_map_does_not_resolve() {
-        let vault = MemoryVault::with(&[
-            ("a.md", "---\ntags: one\n---\n"),
-            ("b.md", "---\ntags:\n  k: v\n---\n"),
-        ]);
-        for at_path in ["a.md", "b.md"] {
-            let detail = unresolvable_detail(
-                &vault,
-                Operation::new(OperationKind::push_frontmatter(
-                    at(at_path),
+        let pop_vault = MemoryVault::with(&[("a.md", "---\ntags:\n  - x\n  - y\n  - x\n---\n")]);
+        assert_eq!(
+            composed_text(
+                &pop_vault,
+                Operation::new(OperationKind::pop_frontmatter(
+                    at("a.md"),
                     "tags",
                     AuthoredValue::string("x"),
                 )),
-            );
-            assert!(detail.contains("not a list"), "{at_path}: {detail}");
-        }
-    }
-
-    /// **A pop of a value the list does not hold, or of an absent field, does
-    /// not resolve**, rather than landing as a silent no-op.
-    #[test]
-    fn a_pop_of_a_value_not_held_or_an_absent_field_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a.md", "---\ntags:\n  - y\nempty:\n---\n")]);
-        let pop = |field: &str| {
-            Operation::new(OperationKind::pop_frontmatter(
-                at("a.md"),
-                field,
-                AuthoredValue::string("x"),
-            ))
-        };
-        let not_held = unresolvable_detail(&vault, pop("tags"));
-        assert!(not_held.contains("holds no element"), "{not_held}");
-        let written_empty = unresolvable_detail(&vault, pop("empty"));
-        assert!(
-            written_empty.contains("holds no element"),
-            "{written_empty}"
-        );
-        let absent = unresolvable_detail(&vault, pop("missing"));
-        assert!(absent.contains("not present"), "{absent}");
-    }
-
-    /// **A remove of a field the document does not carry does not resolve.**
-    #[test]
-    fn a_remove_of_an_absent_field_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a.md", "---\ntitle: A\n---\n"), ("b.md", "no block\n")]);
-        for at_path in ["a.md", "b.md"] {
-            let detail = unresolvable_detail(
-                &vault,
-                Operation::new(OperationKind::remove_frontmatter(at(at_path), "status")),
-            );
-            assert!(detail.contains("not present"), "{at_path}: {detail}");
-        }
-    }
-
-    /// **A heading the folding cannot tell apart from another is ambiguous,
-    /// and a heading no line reads as is not found**: neither resolves, and
-    /// neither advises addressing an occurrence the wire cannot name.
-    #[test]
-    fn an_ambiguous_or_missing_heading_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a.md", "## Tasks\n\none\n\n### tasks\n\ntwo\n")]);
-        let ambiguous = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::delete_section(path("a.md"), "Tasks")),
-        );
-        assert!(ambiguous.contains("2 headings"), "{ambiguous}");
-        assert!(!ambiguous.contains("occurrence"), "{ambiguous}");
-        let missing = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::replace_section(path("a.md"), "Notes", "x")),
-        );
-        assert!(missing.contains("no heading"), "{missing}");
-    }
-
-    /// **A heading inside a blockquote or a list item never matches as a
-    /// section to edit.**
-    #[test]
-    fn a_heading_in_a_container_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a.md", "> ## Quoted\n> body\n")]);
-        let detail = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::replace_section(path("a.md"), "Quoted", "x")),
-        );
-        assert!(detail.contains("blockquote or list item"), "{detail}");
-    }
-
-    /// **An append or insert with empty content does not resolve**, so it
-    /// never lands as a change of nothing; a replace with empty content
-    /// empties the section and resolves.
-    #[test]
-    fn an_append_or_insert_with_empty_content_does_not_resolve() {
-        let vault = MemoryVault::with(&[("a.md", "## Tasks\n\none\n")]);
-        for kind in [
-            OperationKind::append_to_section(path("a.md"), "Tasks", ""),
-            OperationKind::insert_before_heading(path("a.md"), "Tasks", ""),
-            OperationKind::insert_after_heading(path("a.md"), "Tasks", ""),
-        ] {
-            let name = kind.name();
-            let detail = unresolvable_detail(&vault, Operation::new(kind));
-            assert!(detail.contains("empty content"), "{name}: {detail}");
-        }
-        assert_eq!(
-            composed_text(
-                &vault,
-                Operation::new(OperationKind::replace_section(path("a.md"), "Tasks", "")),
-                "a.md"
+                "a.md",
             )
             .as_deref(),
-            Some("## Tasks\n\n")
+            Some("---\ntags:\n  - y\n---\n")
         );
-    }
 
-    /// **A nested value composes like any other**: a map and a list of lists
-    /// set in block style, a map pushed onto a list as one element and popped
-    /// from it again.
-    #[test]
-    fn a_nested_value_composes_like_any_other() {
-        let source = "---\ntags: []\nrows:\n  - k: 1\n---\n";
-        let vault = MemoryVault::with(&[("a.md", source)]);
+        let nested_vault = MemoryVault::with(&[("a.md", "---\ntags: []\nrows:\n  - k: 1\n---\n")]);
         let map = |value| {
             AuthoredValue::map([("k".to_string(), AuthoredValue::Integer(value))]).expect("a map")
         };
@@ -2212,56 +1924,197 @@ mod tests {
         ] {
             let name = kind.name();
             assert_eq!(
-                composed_text(&vault, Operation::new(kind), "a.md").as_deref(),
+                composed_text(&nested_vault, Operation::new(kind), "a.md").as_deref(),
                 Some(written),
                 "{name}"
             );
         }
     }
 
-    /// **A refusal `norn-text` makes leaves the operation unresolved with its
-    /// message**: a list rewrite that would drop a comment, and a
-    /// frontmatter block that cannot be read.
+    /// Frontmatter push onto non-lists, pop of absent values/fields, and remove
+    /// of absent fields do not resolve.
     #[test]
-    fn an_edit_norn_text_refuses_does_not_resolve_with_its_message() {
+    fn frontmatter_edits_reject_wrong_types_missing_fields_and_absent_pop_values() {
         let vault = MemoryVault::with(&[
-            ("a.md", "---\ntags: [a]  # keep\n---\n"),
-            ("b.md", "---\ntitle: [unclosed\n---\n"),
+            ("scalar.md", "---\ntags: one\n---\n"),
+            ("map.md", "---\ntags:\n  k: v\n---\n"),
+            ("list.md", "---\ntags:\n  - y\nempty:\n---\n"),
+            ("noblock.md", "no block\n"),
         ]);
-        let commented = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::push_frontmatter(
-                at("a.md"),
-                "tags",
-                AuthoredValue::string("b"),
-            )),
-        );
-        assert!(commented.contains("comment"), "{commented}");
-        let unreadable = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::set_frontmatter(
-                at("b.md"),
-                "status",
-                AuthoredValue::Bool(true),
-            )),
-        );
-        assert!(unreadable.contains("cannot be read"), "{unreadable}");
+        let cases = [
+            (
+                OperationKind::push_frontmatter(
+                    at("scalar.md"),
+                    "tags",
+                    AuthoredValue::string("x"),
+                ),
+                "not a list",
+            ),
+            (
+                OperationKind::push_frontmatter(at("map.md"), "tags", AuthoredValue::string("x")),
+                "not a list",
+            ),
+            (
+                OperationKind::pop_frontmatter(at("list.md"), "tags", AuthoredValue::string("x")),
+                "holds no element",
+            ),
+            (
+                OperationKind::pop_frontmatter(at("list.md"), "empty", AuthoredValue::string("x")),
+                "holds no element",
+            ),
+            (
+                OperationKind::pop_frontmatter(
+                    at("list.md"),
+                    "missing",
+                    AuthoredValue::string("x"),
+                ),
+                "not present",
+            ),
+            (
+                OperationKind::remove_frontmatter(at("list.md"), "status"),
+                "not present",
+            ),
+            (
+                OperationKind::remove_frontmatter(at("noblock.md"), "status"),
+                "not present",
+            ),
+        ];
+        for (kind, expected) in cases {
+            let name = kind.name();
+            let detail = unresolvable_detail(&vault, Operation::new(kind));
+            assert!(detail.contains(expected), "{name}: {detail}");
+        }
     }
 
-    /// **A document that is not UTF-8 text takes no document-local edit.**
+    /// `replace_body` preserves frontmatter bytes and all five section operations
+    /// edit their addressed ranges.
     #[test]
-    fn a_document_that_is_not_text_does_not_resolve() {
-        let vault = MemoryVault::with_bytes(&[("a.md", b"\xff\xfe body\n")]);
-        let detail = unresolvable_detail(
-            &vault,
-            Operation::new(OperationKind::replace_body(path("a.md"), "x")),
+    fn replace_body_and_section_operations_edit_expected_ranges() {
+        let body_vault =
+            MemoryVault::with(&[("a.md", "---\ntitle:   'A'  # kept\n---\nold body\n")]);
+        assert_eq!(
+            composed_text(
+                &body_vault,
+                Operation::new(OperationKind::replace_body(path("a.md"), "new body\n")),
+                "a.md",
+            )
+            .as_deref(),
+            Some("---\ntitle:   'A'  # kept\n---\nnew body\n")
         );
-        assert!(detail.contains("not UTF-8"), "{detail}");
+
+        let vault = MemoryVault::with(&[("a.md", "# Top\n\n## Tasks\n\none\n\n## Notes\n\ntwo\n")]);
+        for (kind, expected) in [
+            (
+                OperationKind::replace_section(path("a.md"), "tasks", "fresh\n"),
+                "# Top\n\n## Tasks\n\nfresh\n\n## Notes\n\ntwo\n",
+            ),
+            (
+                OperationKind::delete_section(path("a.md"), "Tasks"),
+                "# Top\n\n## Notes\n\ntwo\n",
+            ),
+            (
+                OperationKind::append_to_section(path("a.md"), "Tasks", "added"),
+                "# Top\n\n## Tasks\n\none\nadded\n\n## Notes\n\ntwo\n",
+            ),
+            (
+                OperationKind::insert_before_heading(path("a.md"), "Notes", "above"),
+                "# Top\n\n## Tasks\n\none\n\nabove\n## Notes\n\ntwo\n",
+            ),
+            (
+                OperationKind::insert_after_heading(path("a.md"), "Notes", "below"),
+                "# Top\n\n## Tasks\n\none\n\n## Notes\nbelow\n\ntwo\n",
+            ),
+        ] {
+            let name = kind.name();
+            assert_eq!(
+                composed_text(&vault, Operation::new(kind), "a.md").as_deref(),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    /// Section edits reject ambiguous, missing, and container headings as well
+    /// as empty appends/inserts, while empty replace clears the section.
+    #[test]
+    fn section_edits_reject_ambiguous_missing_container_headings_and_empty_inserts() {
+        let dup_vault = MemoryVault::with(&[("a.md", "## Tasks\n\none\n\n### tasks\n\ntwo\n")]);
+        let ambiguous = unresolvable_detail(
+            &dup_vault,
+            Operation::new(OperationKind::delete_section(path("a.md"), "Tasks")),
+        );
+        assert!(
+            ambiguous.contains("2 headings") && !ambiguous.contains("occurrence"),
+            "{ambiguous}"
+        );
+        let missing = unresolvable_detail(
+            &dup_vault,
+            Operation::new(OperationKind::replace_section(path("a.md"), "Notes", "x")),
+        );
+        assert!(missing.contains("no heading"), "{missing}");
+
+        let quoted = unresolvable_detail(
+            &MemoryVault::with(&[("a.md", "> ## Quoted\n> body\n")]),
+            Operation::new(OperationKind::replace_section(path("a.md"), "Quoted", "x")),
+        );
+        assert!(quoted.contains("blockquote or list item"), "{quoted}");
+
+        let simple = MemoryVault::with(&[("a.md", "## Tasks\n\none\n")]);
+        for kind in [
+            OperationKind::append_to_section(path("a.md"), "Tasks", ""),
+            OperationKind::insert_before_heading(path("a.md"), "Tasks", ""),
+            OperationKind::insert_after_heading(path("a.md"), "Tasks", ""),
+        ] {
+            let name = kind.name();
+            let detail = unresolvable_detail(&simple, Operation::new(kind));
+            assert!(detail.contains("empty content"), "{name}: {detail}");
+        }
+        assert_eq!(
+            composed_text(
+                &simple,
+                Operation::new(OperationKind::replace_section(path("a.md"), "Tasks", "")),
+                "a.md",
+            )
+            .as_deref(),
+            Some("## Tasks\n\n")
+        );
+    }
+
+    /// `norn-text` refusals (comments, unreadable frontmatter), non-UTF-8 files,
+    /// and absent documents fail document-local edits with their reasons.
+    #[test]
+    fn norn_text_refusals_non_utf8_and_absent_documents_fail_document_local_edits() {
+        let vault = MemoryVault::with_bytes(&[
+            ("a.md", b"---\ntags: [a]  # keep\n---\n"),
+            ("b.md", b"---\ntitle: [unclosed\n---\n"),
+            ("bin.md", b"\xff\xfe body\n"),
+        ]);
+        for (kind, expected) in [
+            (
+                OperationKind::push_frontmatter(at("a.md"), "tags", AuthoredValue::string("b")),
+                "comment",
+            ),
+            (
+                OperationKind::set_frontmatter(at("b.md"), "status", AuthoredValue::Bool(true)),
+                "cannot be read",
+            ),
+            (
+                OperationKind::replace_body(path("bin.md"), "x"),
+                "not UTF-8",
+            ),
+            (
+                OperationKind::replace_body(path("missing.md"), "x"),
+                "no document",
+            ),
+        ] {
+            let name = kind.name();
+            let detail = unresolvable_detail(&vault, Operation::new(kind));
+            assert!(detail.contains(expected), "{name}: {detail}");
+        }
     }
 
     /// **A `where` target reaching composition does not resolve, and an empty
-    /// one says why it names nothing**: a resolved plan carries only path
-    /// targets, and a conjunction of no predicates matches every document.
+    /// one says why it names nothing.**
     #[test]
     fn a_where_target_does_not_resolve_and_an_empty_one_is_refused() {
         let vault = MemoryVault::with(&[("a.md", "---\nstatus: draft\n---\n")]);
@@ -2285,59 +2138,5 @@ mod tests {
             )),
         );
         assert!(empty.contains("at least one predicate"), "{empty}");
-    }
-
-    /// **A document-local edit of a document that is not there does not
-    /// resolve.**
-    #[test]
-    fn a_document_local_edit_of_an_absent_document_does_not_resolve() {
-        let detail = unresolvable_detail(
-            &MemoryVault::default(),
-            Operation::new(OperationKind::replace_body(path("a.md"), "x")),
-        );
-        assert!(detail.contains("no document"), "{detail}");
-    }
-
-    /// **Document-local edits compose in order over what the document holds
-    /// so far**, a create in the same plan included.
-    #[test]
-    fn document_local_edits_compose_over_what_the_plan_left() {
-        let operations = [
-            Operation::new(OperationKind::create_document(path("a.md"), "## Log\n")),
-            Operation::new(OperationKind::push_frontmatter(
-                at("a.md"),
-                "tags",
-                AuthoredValue::string("new"),
-            )),
-            Operation::new(OperationKind::append_to_section(
-                path("a.md"),
-                "Log",
-                "entry",
-            )),
-        ];
-        let composition = compose(&operations, &in_order(&operations), &MemoryVault::default())
-            .expect("an infallible view");
-        assert!(
-            composition.unresolvable.is_empty(),
-            "{:?}",
-            composition.unresolvable
-        );
-        let text = after_text(&composition, "a.md").expect("a document");
-        assert!(text.contains("new"), "{text}");
-        assert!(text.ends_with("## Log\nentry\n"), "{text}");
-    }
-
-    #[test]
-    fn two_spellings_of_one_file_compose_as_one_target() {
-        let vault = MemoryVault::with(&[("a/b.md", "one two")]).folding_case();
-        let operations = [
-            Operation::new(OperationKind::str_replace(path("a/b.md"), "one", "1")),
-            Operation::new(OperationKind::str_replace(path("A/b.md"), "two", "2")),
-        ];
-        let composition =
-            compose(&operations, &in_order(&operations), &vault).expect("an infallible view");
-        assert!(composition.unresolvable.is_empty());
-        assert_eq!(composition.targets.len(), 1);
-        assert_eq!(after_text(&composition, "a/b.md").as_deref(), Some("1 2"));
     }
 }

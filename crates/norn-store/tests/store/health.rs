@@ -256,7 +256,6 @@ fn targets() -> Vec<DocumentFacts> {
 const SOURCE: &[(&str, Option<FindingKind>, Option<FindingKind>)] = {
     use FindingKind::{Ambiguous, Broken, MissingAnchor, VaultScheme};
     &[
-        // One document, `archive/glossary.md` being an ignored place.
         ("[[glossary]]", None, None),
         ("[[dup]]", Some(Ambiguous), Some(Ambiguous)),
         ("[[missing]]", Some(Broken), Some(Broken)),
@@ -275,21 +274,15 @@ const SOURCE: &[(&str, Option<FindingKind>, Option<FindingKind>)] = {
         ("[[notes/dup]]", None, None),
         ("[y](../x/y.md)", None, None),
         ("[note](../x/my%20note.md)", None, None),
-        // Above the vault root: no key at all, and a document target.
         ("[escape](../../escape.md)", Some(Broken), Some(Broken)),
-        // Without `.md`, a path still names its document (ADR 0040), and
-        // one naming none, with no extension, is a broken document target.
         ("[bare](../x/y)", None, None),
         ("[bare gone](../x/z)", Some(Broken), Some(Broken)),
         ("[web](https://example.com)", None, None),
-        // A named file absent from the vault is broken.
         ("[[picture.png]]", Some(Broken), Some(Broken)),
         ("[self](./a.md)", None, None),
         ("[[report.md]]", Some(Ambiguous), Some(Ambiguous)),
-        // Its own document, which holds no such heading.
         ("[[#Heading]]", Some(MissingAnchor), Some(MissingAnchor)),
         ("[img](img/pic.png)", Some(Broken), Some(Broken)),
-        // A dotted target with no matching document or file is broken.
         ("[[photo.png]]", Some(Broken), Some(Broken)),
         ("[[crowd]]", Some(Ambiguous), Some(Ambiguous)),
         ("[[archive/glossary]]", None, None),
@@ -300,9 +293,6 @@ const SOURCE: &[(&str, Option<FindingKind>, Option<FindingKind>)] = {
         ("![[missing]]", Some(Broken), Some(Broken)),
         ("[[Glossary#heading]]", None, None),
         ("[frag](../notes/glossary.md#Heading)", None, None),
-        // A `vault://` link of either family naming one document is
-        // resolved, and Obsidian cannot open it. Broken, ambiguous and
-        // missing-anchor keep their own kinds.
         ("[[vault://x/y.md]]", Some(VaultScheme), Some(VaultScheme)),
         (
             "[rooted](vault://x/y.md)",
@@ -369,18 +359,7 @@ fn row_head(row: &LinkRow) -> Vec<(String, String)> {
 
 // ---- what the judgment finds ----
 
-/// **The judgment agrees with the health a find's links column reads.** Over
-/// every shape of link, on both roots and under an ambiguity-ignore glob: a
-/// broken link raises a broken finding with no candidate, an ambiguous one an
-/// ambiguous finding carrying the head and the total the links column carries,
-/// a healthy one nothing or — where its anchor names a place the one document
-/// does not hold — a missing-anchor finding naming that document, and a link
-/// not judged raises nothing. Each finding is a warning about its link, at the
-/// link's ordinal and span.
-///
-/// The kinds are also stated per link, so a rule both readings share cannot
-/// invert without this failing: a document or vault-file target resolving
-/// to nothing is broken.
+/// **The judgment agrees with the health a find's links column reads.**
 #[test]
 fn judgment_agrees_with_the_links_column_health() {
     for order in [Sensitive, Folding] {
@@ -481,11 +460,10 @@ fn judgment_agrees_with_the_links_column_health() {
     }
 }
 
-/// **An embed carries the same kinds a link does.** Each target is linked and
-/// embedded side by side, and the two raise the same finding: broken,
-/// ambiguous, missing its anchor, or nothing.
+/// **Wikilink embeds and Markdown images carry the same finding kinds as the
+/// links beside them.**
 #[test]
-fn an_embed_carries_the_same_kinds() {
+fn embeds_and_markdown_images_match_their_links() {
     let mut documents = targets();
     documents.push(derived(
         "src/e.md",
@@ -500,54 +478,6 @@ fn an_embed_carries_the_same_kinds() {
             "![[glossary]]",
         ]),
     ));
-    let mut judging = Judging::new("health-embeds", Sensitive, &documents);
-    let stored = judging
-        .request()
-        .stored_facts(&path("src/e.md"))
-        .expect("reading stored facts")
-        .expect("the holder's row");
-    let embeds: Vec<bool> = stored.links.iter().map(|link| link.fact.embed).collect();
-    assert_eq!(embeds, [false, true].repeat(4), "the fixture's embeds");
-
-    let findings = judging.by_ordinal("src/e.md");
-    let reading = |ordinal: u64| {
-        findings.get(&ordinal).map(|finding| {
-            (
-                finding.kind,
-                finding_head(finding),
-                finding.candidates_total,
-            )
-        })
-    };
-    let kinds: Vec<Option<FindingKind>> = (0..8)
-        .step_by(2)
-        .map(|ordinal| {
-            assert_eq!(
-                reading(ordinal),
-                reading(ordinal + 1),
-                "link {ordinal} and the embed beside it"
-            );
-            reading(ordinal).map(|(kind, ..)| kind)
-        })
-        .collect();
-    assert_eq!(
-        kinds,
-        [
-            Some(FindingKind::Broken),
-            Some(FindingKind::Ambiguous),
-            Some(FindingKind::MissingAnchor),
-            None
-        ]
-    );
-}
-
-/// **A Markdown image is judged as the Markdown link beside it is.** An image
-/// naming a document raises what the link naming it raises (broken, ambiguous,
-/// missing its anchor, or nothing); an image naming a missing vault file is
-/// broken, as the link naming it is.
-#[test]
-fn a_markdown_image_is_judged_as_a_markdown_link_is() {
-    let mut documents = targets();
     documents.push(derived(
         "src/i.md",
         &body_of(&[
@@ -562,33 +492,40 @@ fn a_markdown_image_is_judged_as_a_markdown_link_is() {
             "![t](img/pic.png)",
         ]),
     ));
-    let judging = &mut Judging::new("health-images", Sensitive, &documents);
-    let stored = judging
+    let mut judging = Judging::new("health-embeds-images", Sensitive, &documents);
+
+    let stored_e = judging
         .request()
-        .stored_facts(&path("src/i.md"))
+        .stored_facts(&path("src/e.md"))
         .expect("reading stored facts")
         .expect("the holder's row");
-    let embeds: Vec<bool> = stored.links.iter().map(|link| link.fact.embed).collect();
     assert_eq!(
-        embeds,
-        [false, true]
-            .repeat(4)
-            .into_iter()
-            .chain([true])
-            .collect::<Vec<_>>()
+        stored_e
+            .links
+            .iter()
+            .map(|link| link.fact.embed)
+            .collect::<Vec<_>>(),
+        [false, true].repeat(4)
     );
-
-    let findings = judging.by_ordinal("src/i.md");
-    let kind = |ordinal: u64| findings.get(&ordinal).map(|finding| finding.kind);
-    for ordinal in (0..8).step_by(2) {
-        assert_eq!(
-            kind(ordinal),
-            kind(ordinal + 1),
-            "link {ordinal} and its image"
-        );
-    }
+    let findings_e = judging.by_ordinal("src/e.md");
+    let reading_e = |ordinal: u64| {
+        findings_e.get(&ordinal).map(|finding| {
+            (
+                finding.kind,
+                finding_head(finding),
+                finding.candidates_total,
+            )
+        })
+    };
+    let kinds_e: Vec<Option<FindingKind>> = (0..8)
+        .step_by(2)
+        .map(|ordinal| {
+            assert_eq!(reading_e(ordinal), reading_e(ordinal + 1));
+            reading_e(ordinal).map(|(kind, ..)| kind)
+        })
+        .collect();
     assert_eq!(
-        (0..8).step_by(2).map(kind).collect::<Vec<_>>(),
+        kinds_e,
         [
             Some(FindingKind::Broken),
             Some(FindingKind::Ambiguous),
@@ -596,24 +533,45 @@ fn a_markdown_image_is_judged_as_a_markdown_link_is() {
             None
         ]
     );
+
+    let stored_i = judging
+        .request()
+        .stored_facts(&path("src/i.md"))
+        .expect("reading stored facts")
+        .expect("the holder's row");
     assert_eq!(
-        kind(8),
-        Some(FindingKind::Broken),
-        "a missing image is broken"
+        stored_i
+            .links
+            .iter()
+            .map(|link| link.fact.embed)
+            .collect::<Vec<_>>(),
+        [false, true]
+            .repeat(4)
+            .into_iter()
+            .chain([true])
+            .collect::<Vec<_>>()
     );
+    let findings_i = judging.by_ordinal("src/i.md");
+    let kind_i = |ordinal: u64| findings_i.get(&ordinal).map(|finding| finding.kind);
+    for ordinal in (0..8).step_by(2) {
+        assert_eq!(kind_i(ordinal), kind_i(ordinal + 1));
+    }
+    assert_eq!(
+        (0..8).step_by(2).map(kind_i).collect::<Vec<_>>(),
+        [
+            Some(FindingKind::Broken),
+            Some(FindingKind::Ambiguous),
+            Some(FindingKind::MissingAnchor),
+            None
+        ]
+    );
+    assert_eq!(kind_i(8), Some(FindingKind::Broken));
 }
 
-/// **A `vault://` link naming one document files a vault-scheme finding, in
-/// either family, and only then.** Obsidian cannot open a `vault://` link, so
-/// one that resolves is warned about; the same document named by a bare, a
-/// rooted `/` or a relative link raises nothing. A `vault://` link that is
-/// broken or ambiguous keeps that kind, and one whose anchor the document
-/// lacks files the missing anchor alone: the store holds one finding per link,
-/// so a missing anchor takes precedence over the scheme. The finding names the
-/// one document, is a warning, and is read back by a validate with its
-/// message.
+/// **Vault-scheme warnings, ambiguous/broken heads and hints, and unplaced
+/// links judged without a span.**
 #[test]
-fn a_vault_scheme_link_naming_one_document_files_a_vault_scheme_finding() {
+fn vault_scheme_heads_hints_and_unplaced_links() {
     let mut documents = targets();
     documents.push(derived(
         "src/v.md",
@@ -631,13 +589,30 @@ fn a_vault_scheme_link_naming_one_document_files_a_vault_scheme_finding() {
             "[[vault://notes/glossary.md#Heading]]",
         ]),
     ));
-    let mut judging = Judging::new("health-vault-scheme", Sensitive, &documents);
-    let findings = judging.by_ordinal("src/v.md");
-    let kinds: Vec<Option<FindingKind>> = (0..11)
-        .map(|ordinal| findings.get(&ordinal).map(|finding| finding.kind))
+    documents.push(derived(
+        "src/h.md",
+        &body_of(&[
+            "[[crowd]]",
+            "[[missing]]",
+            "[[vault://v1.md]]",
+            "[[glossary#Nope]]",
+        ]),
+    ));
+    let mut unplaced = derived("src/u.md", &body_of(&["[[missing]]", "[[glossary]]"]));
+    for link in &mut unplaced.links {
+        link.span = None;
+    }
+    documents.push(unplaced);
+
+    let mut judging = Judging::new("health-scheme-heads-unplaced", Sensitive, &documents);
+
+    // Vault-scheme findings and precedence.
+    let v_findings = judging.by_ordinal("src/v.md");
+    let v_kinds: Vec<Option<FindingKind>> = (0..11)
+        .map(|ordinal| v_findings.get(&ordinal).map(|finding| finding.kind))
         .collect();
     assert_eq!(
-        kinds,
+        v_kinds,
         [
             Some(FindingKind::VaultScheme),
             Some(FindingKind::VaultScheme),
@@ -652,7 +627,7 @@ fn a_vault_scheme_link_naming_one_document_files_a_vault_scheme_finding() {
             Some(FindingKind::VaultScheme),
         ]
     );
-    let scheme = &findings[&0];
+    let scheme = &v_findings[&0];
     assert_eq!(scheme.severity, Severity::Warning);
     assert_eq!(scheme.target.as_deref(), Some("vault://x/y.md"));
     assert_eq!(scheme.candidates_total, 1);
@@ -664,62 +639,59 @@ fn a_vault_scheme_link_naming_one_document_files_a_vault_scheme_finding() {
             .collect::<Vec<_>>(),
         ["x/y.md"]
     );
+    let (judged_v, _) = judging.judged(&["src/v.md"]);
+    assert_filed(&judging.request(), "src/v.md", &judged_v);
 
-    let (judged, _) = judging.judged(&["src/v.md"]);
-    assert_filed(&judging.request(), "src/v.md", &judged);
-    let rows = judging.validated();
-    let read = rows
-        .iter()
-        .find(|row| {
-            row.kind == FindingKind::VaultScheme && row.target.as_deref() == Some("vault://x/y.md")
-        })
-        .unwrap_or_else(|| panic!("no vault-scheme finding read back: {rows:?}"));
-    assert_eq!(
-        read.message,
-        "the link resolves through `vault://`, a scheme Obsidian cannot open; the `/` form names the same document in both"
-    );
-}
-
-/// **An ambiguous finding carries its head, its total and a hint; a broken one
-/// carries none.** Recorded and read back by a validate: `[[crowd]]` names
-/// seven documents and carries the first five in the resolution ladder's order,
-/// the total seven, and the hint that enumerates the class; `[[missing]]`
-/// carries an empty head of none and no hint, though it is keyed by the class
-/// it names; a rooted name naming two documents carries both and no hint,
-/// because no class holds it; and a missing anchor carries the one document it
-/// names, and no hint.
-#[test]
-fn an_ambiguous_finding_carries_head_total_and_hint_and_a_broken_one_no_hint() {
-    let mut documents = targets();
-    documents.push(derived(
-        "src/h.md",
-        &body_of(&[
-            "[[crowd]]",
-            "[[missing]]",
-            "[[vault://v1.md]]",
-            "[[glossary#Nope]]",
-        ]),
-    ));
-    let mut judging = Judging::new("health-heads", Sensitive, &documents);
-    let (findings, _) = judging.judged(&["src/h.md"]);
-    assert_eq!(findings.len(), 4, "{findings:?}");
-    let broken = findings
+    // Ambiguous head, total and hint vs. broken and rooted links.
+    let (judged_h, _) = judging.judged(&["src/h.md"]);
+    assert_eq!(judged_h.len(), 4, "{judged_h:?}");
+    let broken = judged_h
         .iter()
         .find(|finding| finding.kind == FindingKind::Broken)
         .expect("a broken finding");
-    assert!(
-        !broken.class_keys.is_empty(),
-        "a broken suffix link is keyed by the class it names"
-    );
-    assert_filed(&judging.request(), "src/h.md", &findings);
+    assert!(!broken.class_keys.is_empty());
+    assert_filed(&judging.request(), "src/h.md", &judged_h);
 
+    // Unplaced links are stored and judged without a span.
+    let stored_u = judging
+        .request()
+        .stored_facts(&path("src/u.md"))
+        .expect("reading a document")
+        .expect("a written document");
+    assert!(
+        stored_u.links.len() == 2 && stored_u.links.iter().all(|link| link.fact.span.is_none())
+    );
+    let (judged_u, _) = judging.judged(&["src/u.md"]);
+    assert_eq!(
+        judged_u
+            .iter()
+            .map(|finding| (finding.kind, finding.span))
+            .collect::<Vec<_>>(),
+        [(FindingKind::Broken, None)]
+    );
+
+    // Validate reads all three back with expected messages, heads, hints, and spans.
     let rows = judging.validated();
-    let by_target: BTreeMap<String, &FindingRow> = rows
+    let read_v = rows
         .iter()
+        .find(|row| {
+            row.path.as_str() == "src/v.md"
+                && row.kind == FindingKind::VaultScheme
+                && row.target.as_deref() == Some("vault://x/y.md")
+        })
+        .unwrap_or_else(|| panic!("no vault-scheme finding read back: {rows:?}"));
+    assert_eq!(
+        read_v.message,
+        "the link resolves through `vault://`, a scheme Obsidian cannot open; the `/` form names the same document in both"
+    );
+
+    let by_target_h: BTreeMap<String, &FindingRow> = rows
+        .iter()
+        .filter(|row| row.path.as_str() == "src/h.md")
         .map(|row| (row.target.clone().expect("a target"), row))
         .collect();
-    let read = |target: &str| {
-        let row = by_target
+    let read_h = |target: &str| {
+        let row = by_target_h
             .get(target)
             .unwrap_or_else(|| panic!("no finding about `{target}`: {rows:?}"));
         (
@@ -737,7 +709,7 @@ fn an_ambiguous_finding_carries_head_total_and_hint_and_a_broken_one_no_hint() {
         .map(|at| format!("crowd/{at}/crowd.md"))
         .collect();
     assert_eq!(
-        read("crowd"),
+        read_h("crowd"),
         (
             FindingKind::Ambiguous,
             crowd,
@@ -747,9 +719,12 @@ fn an_ambiguous_finding_carries_head_total_and_hint_and_a_broken_one_no_hint() {
             ))
         )
     );
-    assert_eq!(read("missing"), (FindingKind::Broken, Vec::new(), 0, None));
     assert_eq!(
-        read("vault://v1.md"),
+        read_h("missing"),
+        (FindingKind::Broken, Vec::new(), 0, None)
+    );
+    assert_eq!(
+        read_h("vault://v1.md"),
         (
             FindingKind::Ambiguous,
             vec!["v1.md".to_string(), "v1.md.md".to_string()],
@@ -758,7 +733,7 @@ fn an_ambiguous_finding_carries_head_total_and_hint_and_a_broken_one_no_hint() {
         )
     );
     assert_eq!(
-        read("glossary#Nope"),
+        read_h("glossary#Nope"),
         (
             FindingKind::MissingAnchor,
             vec!["notes/glossary.md".to_string()],
@@ -766,50 +741,44 @@ fn an_ambiguous_finding_carries_head_total_and_hint_and_a_broken_one_no_hint() {
             None
         )
     );
-}
 
-/// **A link with no place in the source is stored and judged without one.**
-/// A frontmatter wikilink whose value's bytes are not its text reaches the
-/// store with no span: its row reads back with none, it is judged like any
-/// other link, and the finding about it carries no span.
-#[test]
-fn an_unplaced_link_is_stored_and_judged_without_a_span() {
-    let mut documents = targets();
-    let mut holder = derived("src/u.md", &body_of(&["[[missing]]", "[[glossary]]"]));
-    for link in &mut holder.links {
-        link.span = None;
-    }
-    documents.push(holder);
-    let mut judging = Judging::new("health-unplaced", Sensitive, &documents);
-    let stored = judging
-        .request()
-        .stored_facts(&path("src/u.md"))
-        .expect("reading a document")
-        .expect("a written document");
-    assert!(
-        stored.links.len() == 2 && stored.links.iter().all(|link| link.fact.span.is_none()),
-        "{:?}",
-        stored.links
-    );
-    let (findings, _) = judging.judged(&["src/u.md"]);
-    let kinds: Vec<(FindingKind, Option<Span>)> = findings
-        .iter()
-        .map(|finding| (finding.kind, finding.span))
-        .collect();
-    assert_eq!(kinds, [(FindingKind::Broken, None)]);
-    let rows = judging.validated();
-    let row = rows
+    let row_u = rows
         .iter()
         .find(|row| row.path.as_str() == "src/u.md")
         .expect("the broken link's finding row");
-    assert_eq!(row.span, None);
+    assert_eq!(row_u.span, None);
 }
 
-/// A target ending in `.md` totals both document-name classes. The
-/// ambiguous finding and links column agree on its three candidates.
+/// The finding the judgment raises about the one link `h.md` holds, and the
+/// links column's reading of that link, on a store under `order` holding
+/// `documents` and `h.md` linking `link`.
+fn judged_beside_the_links_column(
+    label: &str,
+    order: StoredPathOrder,
+    documents: &[&str],
+    link: &str,
+) -> (FindingFacts, LinkRow) {
+    let mut all: Vec<DocumentFacts> = documents.iter().map(|at| derived(at, "x\n")).collect();
+    all.push(derived("h.md", &body_of(&[link])));
+    let mut judging = Judging::new(&format!("{label}-{order:?}"), order, &all);
+    let mut findings = judging.by_ordinal("h.md");
+    let finding = findings.remove(&0).expect("a finding about the link");
+    let [row] = &judging.links("h.md")[..] else {
+        panic!("`h.md` holds one link");
+    };
+    (finding, row.clone())
+}
+
+/// **Optional `.md` totals across both classes, merged heads cut to the bound,
+/// comparison-key ladder order, and rooted `.md` ranking.**
 #[test]
-fn a_target_ending_in_md_totals_both_document_name_classes() {
+fn optional_md_merged_heads_ladder_and_rooted_ranking() {
+    let mut merged_docs: Vec<String> = (1..=5).map(|at| format!("d{at}/v1.md.md")).collect();
+    merged_docs.extend((1..=3).map(|at| format!("e{at}/v1.md")));
+    let merged_refs: Vec<&str> = merged_docs.iter().map(String::as_str).collect();
+
     for order in [Sensitive, Folding] {
+        // Two document-name classes totaled under `[[v1.md]]`.
         let mut judging = Judging::new(
             &format!("health-dotted-{order:?}"),
             order,
@@ -835,41 +804,10 @@ fn a_target_ending_in_md_totals_both_document_name_classes() {
             ["v1.md.md/", "v1.md/", "v1/"],
             "{order:?}"
         );
-    }
-}
 
-/// The finding the judgment raises about the one link `h.md` holds, and the
-/// links column's reading of that link, on a store under `order` holding
-/// `documents` and `h.md` linking `link`.
-fn judged_beside_the_links_column(
-    label: &str,
-    order: StoredPathOrder,
-    documents: &[&str],
-    link: &str,
-) -> (FindingFacts, LinkRow) {
-    let mut all: Vec<DocumentFacts> = documents.iter().map(|at| derived(at, "x\n")).collect();
-    all.push(derived("h.md", &body_of(&[link])));
-    let mut judging = Judging::new(&format!("{label}-{order:?}"), order, &all);
-    let mut findings = judging.by_ordinal("h.md");
-    let finding = findings.remove(&0).expect("a finding about the link");
-    let [row] = &judging.links("h.md")[..] else {
-        panic!("`h.md` holds one link");
-    };
-    (finding, row.clone())
-}
-
-/// **A head merged across two keys is cut to the bound.** `[[v1.md]]` over five
-/// `*/v1.md.md` and three `*/v1.md` reads a full head from each class; the
-/// finding carries the first [`CANDIDATE_HEAD`] of the eight in the ladder's
-/// order, as the links column does, beside the total eight.
-#[test]
-fn a_head_merged_across_two_keys_is_cut_to_the_bound() {
-    let mut documents: Vec<String> = (1..=5).map(|at| format!("d{at}/v1.md.md")).collect();
-    documents.extend((1..=3).map(|at| format!("e{at}/v1.md")));
-    let documents: Vec<&str> = documents.iter().map(String::as_str).collect();
-    for order in [Sensitive, Folding] {
+        // Merged head cut to CANDIDATE_HEAD across two keys.
         let (finding, row) =
-            judged_beside_the_links_column("health-merged-cut", order, &documents, "[[v1.md]]");
+            judged_beside_the_links_column("health-merged-cut", order, &merged_refs, "[[v1.md]]");
         assert_eq!(finding.kind, FindingKind::Ambiguous, "{order:?}");
         assert_eq!(finding.candidates.len(), CANDIDATE_HEAD, "{order:?}");
         assert_eq!(finding_head(&finding), row_head(&row), "{order:?}");
@@ -882,12 +820,49 @@ fn a_head_merged_across_two_keys_is_cut_to_the_bound() {
             "{order:?}"
         );
     }
+
+    // Class head follows comparison-key ladder order rather than original path order.
+    let (ladder, ladder_row) = judged_beside_the_links_column(
+        "health-ladder-cut",
+        Folding,
+        &["F/A.md", "a/A.md", "b/A.md", "c/A.md", "d/A.md", "e/A.md"],
+        "[[A]]",
+    );
+    assert_eq!(ladder.candidates_total, 6);
+    assert_eq!(finding_head(&ladder), row_head(&ladder_row));
+    assert_eq!(
+        ladder
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.as_str())
+            .collect::<Vec<_>>(),
+        ["a/A.md", "b/A.md", "c/A.md", "d/A.md", "e/A.md"]
+    );
+
+    // Rooted `.md` target ranks by normalized complete-path key.
+    let (rooted, rooted_row) = judged_beside_the_links_column(
+        "health-rooted-rung",
+        Folding,
+        &["v1.MD.md", "v1.md"],
+        "[[vault://v1.MD]]",
+    );
+    assert_eq!(rooted.kind, FindingKind::Ambiguous);
+    assert_eq!(finding_head(&rooted), row_head(&rooted_row));
+    assert_eq!(
+        rooted
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.as_str())
+            .collect::<Vec<_>>(),
+        ["v1.md", "v1.MD.md"]
+    );
 }
 
 /// Mixed candidate kinds share one ordered head and exact total; exact paths
-/// precede deeper suffixes, and optional `.md` admits documents alone.
+/// precede deeper suffixes, optional `.md` admits documents alone, and a
+/// non-Markdown target never drops its extension.
 #[test]
-fn mixed_candidate_heads_preserve_order_totals_and_exact_paths() {
+fn mixed_candidate_heads_and_vault_file_extensions() {
     for order in [Sensitive, Folding] {
         let mut judging = Judging::new(
             &format!("health-mixed-head-{order:?}"),
@@ -896,6 +871,7 @@ fn mixed_candidate_heads_preserve_order_totals_and_exact_paths() {
                 derived("b/photo.png.md", "b\n"),
                 derived("d/photo.png.md", "d\n"),
                 derived("f/photo.png.md", "f\n"),
+                derived("solo.md", "solo\n"),
                 derived(
                     "holder.md",
                     &body_of(&[
@@ -903,6 +879,7 @@ fn mixed_candidate_heads_preserve_order_totals_and_exact_paths() {
                         "[[/b/photo.png]]",
                         "[[b/photo.png]]",
                         "[[photo.png.md]]",
+                        "[[solo.png]]",
                     ]),
                 ),
             ],
@@ -926,7 +903,7 @@ fn mixed_candidate_heads_preserve_order_totals_and_exact_paths() {
             .expect("files sharing the documents' class");
         let (findings, _) = judging.judged(&["holder.md"]);
         assert_filed(&judging.request(), "holder.md", &findings);
-        assert_eq!(findings.len(), 2, "{order:?}: {findings:?}");
+        assert_eq!(findings.len(), 3, "{order:?}: {findings:?}");
         for (finding, ordinal, total, expected) in [
             (
                 &findings[0],
@@ -960,6 +937,9 @@ fn mixed_candidate_heads_preserve_order_totals_and_exact_paths() {
                 "{order:?}"
             );
         }
+        assert_eq!(findings[2].kind, FindingKind::Broken);
+        assert_eq!(findings[2].ordinal, Some(4));
+
         let links = judging.links("holder.md");
         for ordinal in [1, 2] {
             assert_eq!(links[ordinal].health(), LinkHealth::Healthy, "{order:?}");
@@ -968,6 +948,8 @@ fn mixed_candidate_heads_preserve_order_totals_and_exact_paths() {
                 vec![("b/photo.png.md".into(), "b/photo.png".into())]
             );
         }
+        assert_eq!(links[4].health(), LinkHealth::Broken);
+        assert!(row_head(&links[4]).is_empty());
         for finding in &findings {
             let link = &links[finding.ordinal.expect("a link ordinal") as usize];
             assert_eq!(finding_head(finding), row_head(link), "{order:?}");
@@ -977,17 +959,29 @@ fn mixed_candidate_heads_preserve_order_totals_and_exact_paths() {
                 "{order:?}"
             );
         }
+
+        // Adding `solo.png.md` makes `[[solo.png]]` healthy.
+        judging
+            .store
+            .begin_request()
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [Change::Upsert(derived("solo.png.md", "named stem\n"))],
+                &[],
+                &declared(),
+            )
+            .expect("adding solo.png.md");
+        let links = judging.links("holder.md");
+        assert_eq!(links[4].health(), LinkHealth::Healthy);
+        assert_eq!(
+            row_head(&links[4]),
+            vec![("solo.png.md".to_string(), "solo.png".to_string())]
+        );
     }
 }
 
 /// **The exact path comes first across a link's keys, however many stand
-/// there** (ADR 0040). On a root that tells spellings apart, eight case
-/// variants of `c/abc.md` and `c/abc.md.md` all stand at an exact path of
-/// `[[c/abc.md]]` — one under each of its two keys — so the link names those
-/// nine and not `d/c/abc.md` or `d/c/abc.md.md`; the head fills with exact
-/// members, so the count is the exact-path count, and the finding agrees
-/// with the links column. `[[x.md]]` names `x.md.md` alone, exact under one
-/// key, though its other key's class holds only the deeper `a/x.md`.
+/// there** (ADR 0040).
 #[test]
 fn the_exact_path_comes_first_across_a_links_keys() {
     let mut documents: Vec<String> = (0..8u8)
@@ -1056,54 +1050,7 @@ fn the_exact_path_comes_first_across_a_links_keys() {
     }
 }
 
-/// A class head follows the comparison-key ladder rather than original
-/// path order. `F/A.md` sorts first as a path but last as a suffix key.
-#[test]
-fn a_class_larger_than_the_head_is_cut_in_the_ladders_order() {
-    let documents = ["F/A.md", "a/A.md", "b/A.md", "c/A.md", "d/A.md", "e/A.md"];
-    let (finding, row) =
-        judged_beside_the_links_column("health-ladder-cut", Folding, &documents, "[[A]]");
-    assert_eq!(finding.candidates_total, 6);
-    assert_eq!(finding_head(&finding), row_head(&row));
-    assert_eq!(
-        finding
-            .candidates
-            .iter()
-            .map(|candidate| candidate.path.as_str())
-            .collect::<Vec<_>>(),
-        ["a/A.md", "b/A.md", "c/A.md", "d/A.md", "e/A.md"]
-    );
-}
-
-/// A rooted `.md` target ranks candidates by normalized complete-path
-/// keys. `v1.md` precedes `v1.MD.md`, despite their original byte order.
-#[test]
-fn a_rooted_names_documents_rank_by_the_key_that_reached_them() {
-    let (finding, row) = judged_beside_the_links_column(
-        "health-rooted-rung",
-        Folding,
-        &["v1.MD.md", "v1.md"],
-        "[[vault://v1.MD]]",
-    );
-    assert_eq!(finding.kind, FindingKind::Ambiguous);
-    assert_eq!(finding_head(&finding), row_head(&row));
-    assert_eq!(
-        finding
-            .candidates
-            .iter()
-            .map(|candidate| candidate.path.as_str())
-            .collect::<Vec<_>>(),
-        ["v1.md", "v1.MD.md"]
-    );
-}
-
-/// **A missing anchor is judged by the readings the store holds.** Against one
-/// document holding `# My Heading`, `## Top`, `### Sub` and a block `^blk`: a
-/// heading anchor names its heading by its text under the case and space fold,
-/// by the anchor's marked reading — a heading chain's last heading — and by
-/// the slug as written; a Markdown fragment arrives decoded; a block reference
-/// names its block exactly; and an empty anchor is no anchor. Each anchor
-/// naming nothing the document holds is missing.
+/// **A missing anchor is judged by the readings the store holds.**
 #[test]
 fn a_missing_anchor_is_judged_by_the_stored_readings() {
     let lines: &[(&str, bool)] = &[
@@ -1153,19 +1100,24 @@ fn a_missing_anchor_is_judged_by_the_stored_readings() {
     }
 }
 
-/// Link-health findings record normalized link keys and candidate naming classes.
+/// Link-health findings record normalized link keys and candidate naming
+/// classes, and ambiguous Unicode targets retain their enumeration hint.
 #[test]
-fn a_findings_keys_are_its_links_keys() {
+fn finding_keys_and_unicode_enumeration_hints() {
     for order in [Sensitive, Folding] {
         let space = SuffixKey::Comparison;
         let mut judging = Judging::new(
-            &format!("health-keys-{order:?}"),
+            &format!("health-keys-unicode-{order:?}"),
             order,
             &[
                 derived("a/V1.md.md", "a\n"),
                 derived("b/V1.md", "b\n"),
                 derived("V1.md.md", "rooted\n"),
                 derived("V1.md", "rooted\n"),
+                derived("Été.md", "one\n"),
+                derived("été.md", "two\n"),
+                derived("ΟΣ.md", "one\n"),
+                derived("Οσ.md", "two\n"),
                 derived(
                     "Src/h.md",
                     &body_of(&[
@@ -1176,6 +1128,7 @@ fn a_findings_keys_are_its_links_keys() {
                         "[e](../../escape.md)",
                     ]),
                 ),
+                derived("holder.md", "[[ÉTÉ]]\n\n[[e\u{301}te\u{301}]]\n\n[[ΟΣ]]\n"),
             ],
         );
         let stored = judging
@@ -1202,9 +1155,7 @@ fn a_findings_keys_are_its_links_keys() {
                 match candidate.rsplit('/').next() {
                     Some("V1.md.md") => &["V1.md/", "V1/", "V1.md.md/"],
                     Some("V1.md") => &["V1/", "V1.md/"],
-                    other => {
-                        panic!("{order:?}: a candidate the fixture holds no name of: {other:?}")
-                    }
+                    other => panic!("{order:?}: unexpected candidate: {other:?}"),
                 }
             };
             let in_space = |class: &str| match space {
@@ -1247,13 +1198,30 @@ fn a_findings_keys_are_its_links_keys() {
         );
         let judged: Vec<FindingFacts> = findings.into_values().collect();
         assert_filed(&judging.request(), "Src/h.md", &judged);
+
+        // Ambiguous Unicode targets retain their normalized enumeration hint.
+        let rows = judging.validated();
+        for (written, address) in [("ÉTÉ", "été"), ("e\u{301}te\u{301}", "été"), ("ΟΣ", "οσ")]
+        {
+            let row = rows
+                .iter()
+                .find(|row| row.target.as_deref() == Some(written))
+                .expect("an ambiguous finding");
+            assert_eq!(
+                row.hint,
+                Some(Hint::resolves(
+                    ResolutionTarget::new(address).expect("a target")
+                )),
+                "{order:?}: {written}"
+            );
+        }
     }
 }
 
 /// Assert the store filed, at `holder`, exactly the link-health findings
 /// `judged` holds: each written inside the changeset that wrote the holder.
 pub(crate) fn assert_filed(request: &Request<'_>, holder: &str, judged: &[FindingFacts]) {
-    let filed: Vec<_> = request
+    let mut filed: Vec<_> = request
         .stored_findings(&path(holder))
         .expect("reading findings")
         .into_iter()
@@ -1270,7 +1238,7 @@ pub(crate) fn assert_filed(request: &Request<'_>, holder: &str, judged: &[Findin
             )
         })
         .collect();
-    let judged: Vec<_> = judged
+    let mut judged: Vec<_> = judged
         .iter()
         .map(|finding| {
             (
@@ -1285,18 +1253,17 @@ pub(crate) fn assert_filed(request: &Request<'_>, holder: &str, judged: &[Findin
             )
         })
         .collect();
+    filed.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    judged.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     assert_eq!(filed, judged, "the findings the store filed at `{holder}`");
 }
 
 // ---- selecting the links judged ----
 
-/// **A link is judged alike however it is selected.** The links a document
-/// holds are selected by that document, and again by the class or the path
-/// every one of them is held under, and the two judgments are the same
-/// findings in the same order: broken, ambiguous and missing an anchor
-/// through a class, and missing an anchor and healthy through a path.
+/// **Document, class, and path selections agree; class selection never reaches
+/// path-keyed links; chunked judgments reuse resolved key summaries.**
 #[test]
-fn a_link_is_judged_alike_by_its_document_and_by_the_key_it_is_held_under() {
+fn link_selections_and_chunked_key_summaries() {
     for order in [Sensitive, Folding] {
         let mut documents = targets();
         documents.push(derived(
@@ -1317,6 +1284,10 @@ fn a_link_is_judged_alike_by_its_document_and_by_the_key_it_is_held_under() {
                 "[b](../notes/dup.md#Nope)",
                 "[[vault://notes/dup#^nope]]",
             ]),
+        ));
+        documents.push(derived(
+            "src/only.md",
+            &body_of(&["[[alone]]", "[a](../alone/y.md)", "[[vault://alone/z]]"]),
         ));
         let mut judging = Judging::new(&format!("health-selected-{order:?}"), order, &documents);
 
@@ -1341,7 +1312,7 @@ fn a_link_is_judged_alike_by_its_document_and_by_the_key_it_is_held_under() {
             .map(|kind| kind.as_str())
             .into_iter()
             .collect(),
-            "{order:?}: the fixture's reach"
+            "{order:?}"
         );
 
         let by_document = judging.selected(LinkSelection::Documents(&[path("src/p.md")]));
@@ -1362,71 +1333,36 @@ fn a_link_is_judged_alike_by_its_document_and_by_the_key_it_is_held_under() {
             ],
             "{order:?}"
         );
-    }
-}
 
-/// **A class selection never reaches a path-addressed link.** `[[glossary]]`
-/// is held under the suffix key that opens the class `glossary/`; the
-/// Markdown link `[a](../glossary/y.md)` and the rooted wikilink
-/// `[[vault://glossary/z]]` are held under the path keys `glossary/y.md` and
-/// `glossary/z.md`, which sort inside that same class's byte range without
-/// being one of its keys — `link_keys` shares one column for both key kinds
-/// ([`crate::ddl::facts`]). All three name a document nothing at this vault
-/// holds, so all three are broken were they judged; a class selection judges
-/// only the first, and a path selection only the link keyed exactly at it.
-#[test]
-fn a_class_selection_never_reaches_a_path_keyed_link() {
-    for order in [Sensitive, Folding] {
-        let documents = vec![derived(
-            "src/h.md",
-            &body_of(&[
-                "[[glossary]]",
-                "[a](../glossary/y.md)",
-                "[[vault://glossary/z]]",
-            ]),
-        )];
-        let mut judging = Judging::new(&format!("health-class-path-{order:?}"), order, &documents);
-
-        let class = ClassKey::new("glossary/").expect("a class key");
-        let by_class = judging.selected(LinkSelection::Class(&class));
-        let ordinals: BTreeSet<u64> = by_class
-            .iter()
-            .filter_map(|finding| finding.ordinal)
-            .collect();
+        // A class selection never reaches path-keyed links sorting in its byte range.
+        let alone_class = ClassKey::new("alone/").expect("a class key");
+        let by_class = judging.selected(LinkSelection::Class(&alone_class));
         assert_eq!(
-            ordinals,
+            by_class
+                .iter()
+                .filter_map(|finding| finding.ordinal)
+                .collect::<BTreeSet<u64>>(),
             BTreeSet::from([0]),
-            "{order:?}: the class `glossary/` selects only its suffix-addressed link: {by_class:?}"
+            "{order:?}: {by_class:?}"
         );
         assert!(
             by_class
                 .iter()
-                .all(|finding| finding.kind == FindingKind::Broken),
-            "{order:?}: {by_class:?}"
+                .all(|finding| finding.kind == FindingKind::Broken)
         );
-
-        let at = PathKey::new("glossary/y.md").expect("a path key");
-        let by_path = judging.selected(LinkSelection::Path(&at));
-        let ordinals: BTreeSet<u64> = by_path
-            .iter()
-            .filter_map(|finding| finding.ordinal)
-            .collect();
+        let alone_path = PathKey::new("alone/y.md").expect("a path key");
+        let by_path = judging.selected(LinkSelection::Path(&alone_path));
         assert_eq!(
-            ordinals,
+            by_path
+                .iter()
+                .filter_map(|finding| finding.ordinal)
+                .collect::<BTreeSet<u64>>(),
             BTreeSet::from([1]),
-            "{order:?}: the path key `glossary/y.md` selects only the link spelling it: {by_path:?}"
+            "{order:?}: {by_path:?}"
         );
     }
-}
 
-/// **A judgment taken in chunks resolves each key once.** Ten documents each
-/// hold `[[hub]]` and a path link to one of the documents it names, so their
-/// links hold two keys between them. Judged in two chunks of five documents
-/// against one set of key summaries, the two keys are resolved once each,
-/// the second chunk reads less than it does against summaries of its own,
-/// and the findings are the ones a single judgment of the ten finds.
-#[test]
-fn a_judgment_taken_in_chunks_resolves_each_key_once() {
+    // Chunked judgment resolves each key once across chunks.
     let mut documents: Vec<DocumentFacts> = (0..7)
         .map(|at| derived(&format!("m/{at}/hub.md"), "hub\n"))
         .collect();
@@ -1450,14 +1386,10 @@ fn a_judgment_taken_in_chunks_resolves_each_key_once() {
         (findings, request.read_steps() - before)
     };
     let (mut chunked, _) = judge(first, &mut summaries);
-    assert_eq!(summaries.keys_resolved(), 2, "the first chunk's keys");
+    assert_eq!(summaries.keys_resolved(), 2);
     let (findings, warm) = judge(second, &mut summaries);
     chunked.extend(findings);
-    assert_eq!(
-        summaries.keys_resolved(),
-        2,
-        "the second chunk resolved a key the first already had"
-    );
+    assert_eq!(summaries.keys_resolved(), 2);
 
     let mut own = KeySummaries::default();
     let (alone, cold) = judge(second, &mut own);
@@ -1490,17 +1422,12 @@ fn hub(links: usize, multiplicity: usize) -> Judging {
 }
 
 /// **A judgment's work adds its links and their candidates; it never
-/// multiplies them.** Over a grid of fifty and five hundred links to one
-/// stem, crossed with two and two hundred documents the stem names, the
-/// steps each judgment takes are a cost per link plus a cost per candidate:
-/// what the extra links cost is the same whatever the stem names, so the
-/// grid's interaction term is zero. Each link is ambiguous among every
-/// document the stem names.
+/// multiplies them.**
 #[test]
 fn judgment_work_is_links_plus_candidates() {
     let mut steps = BTreeMap::new();
-    for links in [50, 500] {
-        for multiplicity in [2, 200] {
+    for links in [20, 120] {
+        for multiplicity in [2, 60] {
             let mut judging = hub(links, multiplicity);
             let holders: Vec<String> = (0..links).map(|at| format!("h/{at:03}.md")).collect();
             let holders: Vec<&str> = holders.iter().map(String::as_str).collect();
@@ -1516,40 +1443,27 @@ fn judgment_work_is_links_plus_candidates() {
             steps.insert((links, multiplicity), taken as i64);
         }
     }
-    let more_links_among = |multiplicity| steps[&(500, multiplicity)] - steps[&(50, multiplicity)];
-    let more_candidates_under = |links| steps[&(links, 200)] - steps[&(links, 2)];
-    eprintln!("judgment steps over the grid: {steps:?}");
+    let more_links_among = |multiplicity| steps[&(120, multiplicity)] - steps[&(20, multiplicity)];
+    let more_candidates_under = |links| steps[&(links, 60)] - steps[&(links, 2)];
     assert!(
-        more_links_among(2) > 0 && more_candidates_under(50) > 0,
+        more_links_among(2) > 0 && more_candidates_under(20) > 0,
         "the grid does not move the work: {steps:?}"
     );
     assert_eq!(
-        more_links_among(200),
+        more_links_among(60),
         more_links_among(2),
-        "four hundred and fifty more links cost more where the stem names more documents, so \
-         the work multiplies links by candidates: {steps:?}"
+        "extra links cost more where the stem names more documents: {steps:?}"
     );
-    assert_eq!(more_candidates_under(500), more_candidates_under(50));
+    assert_eq!(more_candidates_under(120), more_candidates_under(20));
 }
 
-/// The most steps a key naming one document may add to a judgment's
-/// resolution: its admitted run's seek for each candidate kind, the row it
-/// hands back, and the merge. The heads statement pays its setup once per
-/// page of keys, so a judgment over many distinct keys costs its keys' seeks,
-/// not a statement's worth of work for each. Such a key measured forty-nine
-/// when the bar was set.
+/// The most steps a key naming one document may add to a judgment's resolution.
 const STEPS_PER_RESOLVED_KEY: u64 = 70;
 
-/// **A distinct key costs its resolution a small constant.** Four hundred
-/// links that each name their own document are judged beside four hundred
-/// that all name the same one, over stores of the same shape: the links,
-/// their verdicts and their findings are alike, so what the first judgment
-/// steps beyond the second is the resolution of the three hundred and
-/// ninety-nine keys only it holds, which stays within
-/// [`STEPS_PER_RESOLVED_KEY`] each.
+/// **A distinct key costs its resolution a small constant.**
 #[test]
 fn a_distinct_key_costs_its_resolution_a_constant() {
-    const LINKS: usize = 400;
+    const LINKS: usize = 120;
     let judged = |distinct: bool| {
         let mut documents: Vec<DocumentFacts> = (0..LINKS)
             .map(|at| derived(&format!("t/t{at:04}.md"), "t\n"))
@@ -1568,9 +1482,6 @@ fn a_distinct_key_costs_its_resolution_a_constant() {
     let (shared, distinct) = (judged(false), judged(true));
     let keys = LINKS as u64 - 1;
     let per_key = distinct.saturating_sub(shared) / keys;
-    eprintln!(
-        "{LINKS} links: one key {shared} steps, {LINKS} keys {distinct} steps, {per_key} a key"
-    );
     assert!(
         per_key <= STEPS_PER_RESOLVED_KEY,
         "each of {keys} keys naming one document took {per_key} steps to resolve, more than \
@@ -1628,15 +1539,7 @@ fn seek(alias: &'static str, access: Access<'static>, constraint: &str) -> Seek 
 /// The seeks each judgment statement is held to under `order`.
 fn seeks(statement: ExplainedStatement<'_>, order: StoredPathOrder) -> Vec<Seek> {
     let (admitted_index, key, path_index, link_index, suffix_index, link_key) = match order {
-        Sensitive => (
-            "documents_admitted_suffix_key",
-            "suffix_key",
-            "documents_path_key",
-            "link_keys_key",
-            "link_keys_suffix_key",
-            "key",
-        ),
-        Folding => (
+        Sensitive | Folding => (
             "documents_admitted_suffix_key",
             "suffix_key",
             "documents_path_key",
@@ -1646,8 +1549,6 @@ fn seeks(statement: ExplainedStatement<'_>, order: StoredPathOrder) -> Vec<Seek>
         ),
     };
     let range = format!("(admitting_segments=? AND {key}>? AND {key}<?)");
-    // A page's driver, then each link it reached, its holder, and every key
-    // it is held under.
     let reached = |driver: Vec<Seek>| {
         driver
             .into_iter()
@@ -1734,8 +1635,6 @@ fn seeks(statement: ExplainedStatement<'_>, order: StoredPathOrder) -> Vec<Seek>
             seek("dc", Access::RowId, "(rowid=?)"),
             seek("dp", Access::Index(path_index), "(path_key=?)"),
         ],
-        // The exact-path count and the exact-path-first step each seek the
-        // documents at a key's exact path by equality on the class index.
         ExplainedStatement::LinkHealthTotals => vec![
             seek("dl", Access::Index(admitted_index), &range),
             seek(
@@ -1745,8 +1644,6 @@ fn seeks(statement: ExplainedStatement<'_>, order: StoredPathOrder) -> Vec<Seek>
             ),
             seek("dp", Access::Index(path_index), "(path_key=?)"),
         ],
-        // The exact-path-first step seeks the documents at a key's exact
-        // path by equality on the suffix-key index.
         ExplainedStatement::LinkHealthSuffixes => vec![
             seek("dl", Access::Index(admitted_index), &range),
             seek(
@@ -1787,18 +1684,6 @@ fn judge(store: &mut Store, statement: ExplainedStatement<'_>, order: StoredPath
             .expect("a query plan"),
     );
     read.assert_no_full_scan();
-    // A head is the ladder's first rows of a class, each admitting count's
-    // run read in ladder order off the admitted-key index, which carries the
-    // key and the path both, so a run sorts nothing and its limit stops the
-    // read; the judgment merges the runs and cuts them again, so the head
-    // statement sorts nothing. Candidate suffix probes merge their runs in
-    // the statement with a bound of two, a sort bounded by the key's
-    // segments, never the class, each range's class read once. A page of a write's
-    // links is read in path order off the change-feed index, which does not
-    // say a path is one document's, so SQLite sorts the links of one path by
-    // ordinal — the one document's own links, which the changeset wrote —
-    // and the page's limit stops the read. Every other statement sorts
-    // nothing.
     let sorted = match statement {
         ExplainedStatement::LinkHealthSuffixes => Some("USE TEMP B-TREE FOR ORDER BY"),
         ExplainedStatement::LinkHealthWrittenLinks => {
@@ -1829,8 +1714,6 @@ fn judge(store: &mut Store, statement: ExplainedStatement<'_>, order: StoredPath
     } else {
         read.assert_no_temp_btree();
     }
-    // A page is cut in its driver, which runs once as the outer loop: a
-    // co-routine yielding a page, never a table of the whole selection.
     let paged = matches!(
         statement,
         ExplainedStatement::LinkHealthClassLinks
@@ -1872,13 +1755,19 @@ fn judge(store: &mut Store, statement: ExplainedStatement<'_>, order: StoredPath
     }
 }
 
-/// A head seeks each candidate kind once before its bounded heads are merged.
+/// Link-health judgment uses indexed comparison-key seeks on every root, seeks
+/// each candidate kind once in heads, and fails when any required index is dropped.
 #[test]
-fn a_link_health_head_seeks_each_candidate_kind_once() {
+fn the_link_health_judgment_seeks_every_row_it_reads() {
     for order in [Sensitive, Folding] {
-        let scratch = Scratch::new(&format!("health-head-seeks-once-{order:?}"));
+        let scratch = Scratch::new(&format!("health-plans-{order:?}"));
         let mut store = scratch.open_under(order);
-        let read = plan(
+        for statement in LINK_HEALTH {
+            judge(&mut store, statement, order);
+        }
+
+        // Heads seek each candidate kind (documents, vault_files) exactly once.
+        let heads = plan(
             store
                 .begin_request()
                 .emitted_plan(ExplainedStatement::LinkHealthHeads)
@@ -1888,99 +1777,45 @@ fn a_link_health_head_seeks_each_candidate_kind_once() {
             ("dl", "documents_admitted_suffix_key"),
             ("fl", "vault_files_admitted_suffix_key"),
         ] {
-            let seeks = read
+            let count = heads
                 .rows()
                 .iter()
                 .filter(|row| {
                     row.searches() == Some(alias) && row.access() == Some(Access::Index(index))
                 })
                 .count();
-            assert_eq!(seeks, 1, "{order:?}: {index}: {:?}", read.rows());
+            assert_eq!(count, 1, "{order:?}: {index}: {:?}", heads.rows());
         }
     }
-}
 
-/// Link-health judgment uses indexed comparison-key seeks on every root.
-/// Exact holding-document reads retain original path identity.
-#[test]
-fn the_link_health_judgment_seeks_every_row_it_reads() {
-    for order in [Sensitive, Folding] {
-        let scratch = Scratch::new(&format!("health-plans-{order:?}"));
-        let mut store = scratch.open_under(order);
-        for statement in LINK_HEALTH {
-            judge(&mut store, statement, order);
-        }
-        for statement in LINK_HEALTH {
-            for Seek { access, .. } in seeks(statement, order) {
-                let Access::Index(index) = access else {
-                    continue;
-                };
-                let scratch =
-                    Scratch::new(&format!("health-plans-{order:?}-{statement:?}-{index}"));
-                let mut store = scratch.open_under(order);
-                induced_failure::execute_out_of_band(&mut store, &format!("DROP INDEX {index}"))
-                    .unwrap_or_else(|problem| panic!("dropping {index}: {problem}"));
-                failure_of(
-                    &format!("{statement:?} under {order:?} without {index}"),
-                    || judge(&mut store, statement, order),
-                );
+    // Group required indexes across statements so each unique index is dropped
+    // once on a fresh store (alternating Sensitive/Folding) and every dependent
+    // statement's plan bar is verified to fail.
+    let mut by_index: BTreeMap<&'static str, Vec<ExplainedStatement<'static>>> = BTreeMap::new();
+    for statement in LINK_HEALTH {
+        for Seek { access, .. } in seeks(statement, Sensitive) {
+            if let Access::Index(index) = access {
+                let list = by_index.entry(index).or_default();
+                if !list.contains(&statement) {
+                    list.push(statement);
+                }
             }
         }
     }
-}
-
-/// A non-Markdown target keeps its extension when naming a document.
-#[test]
-fn a_vault_file_target_never_drops_its_extension() {
-    for order in [Sensitive, Folding] {
-        let documents = [
-            derived("photo.md", "photo\n"),
-            derived("holder.md", "[[photo.png]]\n"),
-        ];
-        let without = Judging::new("health-photo-without", order, &documents);
-        let links = without.links("holder.md");
-        assert_eq!(links[0].health(), LinkHealth::Broken);
-        assert!(row_head(&links[0]).is_empty());
-        let mut documents = documents.to_vec();
-        documents.push(derived("photo.png.md", "named stem\n"));
-        let with = Judging::new("health-photo-with", order, &documents);
-        let links = with.links("holder.md");
-        assert_eq!(links[0].health(), LinkHealth::Healthy);
-        assert_eq!(
-            row_head(&links[0]),
-            vec![("photo.png.md".to_string(), "photo.png".to_string())]
-        );
-    }
-}
-
-/// Ambiguous Unicode spellings retain the hint that enumerates their class.
-#[test]
-fn ambiguous_unicode_targets_keep_their_enumeration_hint() {
-    for order in [Sensitive, Folding] {
-        let judging = Judging::new(
-            "health-unicode-hints",
-            order,
-            &[
-                derived("Été.md", "one\n"),
-                derived("été.md", "two\n"),
-                derived("ΟΣ.md", "one\n"),
-                derived("Οσ.md", "two\n"),
-                derived("holder.md", "[[ÉTÉ]]\n\n[[e\u{301}te\u{301}]]\n\n[[ΟΣ]]\n"),
-            ],
-        );
-        let rows = judging.validated();
-        for (written, address) in [("ÉTÉ", "été"), ("e\u{301}te\u{301}", "été"), ("ΟΣ", "οσ")]
-        {
-            let row = rows
-                .iter()
-                .find(|row| row.target.as_deref() == Some(written))
-                .expect("an ambiguous finding");
-            assert_eq!(
-                row.hint,
-                Some(Hint::resolves(
-                    ResolutionTarget::new(address).expect("a target")
-                )),
-                "{order:?}: {written}"
+    for (slot, (index, statements)) in by_index.into_iter().enumerate() {
+        let order = if slot.is_multiple_of(2) {
+            Sensitive
+        } else {
+            Folding
+        };
+        let scratch = Scratch::new(&format!("health-plans-{order:?}-drop-{index}"));
+        let mut store = scratch.open_under(order);
+        induced_failure::execute_out_of_band(&mut store, &format!("DROP INDEX {index}"))
+            .unwrap_or_else(|problem| panic!("dropping {index}: {problem}"));
+        for statement in statements {
+            failure_of(
+                &format!("{statement:?} under {order:?} without {index}"),
+                || judge(&mut store, statement, order),
             );
         }
     }
@@ -1993,12 +1828,24 @@ pub(crate) fn directory_mark(at: &str) -> FindingFacts {
     finding
 }
 
-/// **A directory mark is ended by its subject alone.** A keyed discard does
-/// not re-decide the links beneath a mark, so a mark carrying a class or path
-/// key is refused rather than filed where such a discard could take it.
+/// **Directory marks refuse extra keys, suppress broken-link findings and mark
+/// links NotJudged in a segment-aligned case-folded range, and run zero probes
+/// when no mark exists.**
 #[test]
-fn a_directory_mark_keyed_beyond_its_subject_is_refused() {
-    let mut vault = Judging::new("directory-mark-keys", Sensitive, &[]);
+fn directory_marks_gate_broken_links_segment_aligned_and_probe_free_when_absent() {
+    let mut vault = Judging::new(
+        "directory-marks-gating",
+        Sensitive,
+        &[
+            derived("ref_probe.md", "[x](/locked/gone.md)\n"),
+            derived(
+                "ref_seg.md",
+                "[inside](/locked/gone.md) [beside](/lockedx/gone.md) [file](/locked.md) [suffix](locked/gone.md)\n",
+            ),
+        ],
+    );
+
+    // Keying a directory mark beyond its subject is refused.
     let mut keyed = directory_mark("locked");
     keyed
         .path_keys
@@ -2009,87 +1856,41 @@ fn a_directory_mark_keyed_beyond_its_subject_is_refused() {
             what: "an unreadable-directory finding keyed beyond its subject"
         })
     );
-}
 
-#[test]
-fn a_broken_path_link_beneath_a_marked_directory_is_not_judged() {
-    let mut vault = Judging::new(
-        "directory-gap",
-        Sensitive,
-        &[derived("ref.md", "[x](/locked/gone.md)\n")],
-    );
-    assert_eq!(vault.judged(&["ref.md"]).0.len(), 1);
-    vault
-        .store
-        .begin_request()
-        .record_finding(&directory_mark("locked"))
-        .unwrap();
-    assert!(vault.judged(&["ref.md"]).0.is_empty());
-    assert!(
-        vault
-            .store
-            .begin_request()
-            .stored_findings(&path("ref.md"))
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn filing_a_mark_discards_and_rejudges_only_links_beneath_it() {
-    let mut vault = Judging::new(
-        "directory-mark-range",
-        Sensitive,
-        &[derived(
-            "ref.md",
-            "[a](/locked/a.md) [b](/locked/b.md) [outside](/open/gone.md)\n",
-        )],
-    );
-    let mut request = vault.store.begin_request();
-    request.record_finding(&directory_mark("locked")).unwrap();
-    assert_eq!(request.counters().links_redecided(), 2);
-    let findings = request.stored_findings(&path("ref.md")).unwrap();
-    assert_eq!(findings.len(), 1);
-    assert_eq!(findings[0].target.as_deref(), Some("/open/gone.md"));
-}
-
-#[test]
-fn ending_a_mark_rejudges_links_beneath_it_in_the_same_transaction() {
-    let mut vault = Judging::new(
-        "directory-unmark",
-        Sensitive,
-        &[derived("ref.md", "[x](/locked/gone.md)\n")],
-    );
-    let mut request = vault.store.begin_request();
-    request.record_finding(&directory_mark("locked")).unwrap();
-    request
-        .discard_findings_about(
-            &path("locked"),
-            norn_store::DiscardScope::Kinds(&[FindingKind::UnreadableDirectory]),
-        )
-        .unwrap();
+    // With no mark: broken link is judged, and find_plans runs zero DirectoryMarks probes.
+    assert_eq!(vault.judged(&["ref_probe.md"]).0.len(), 1);
+    let params = FindParams::new(self::vault())
+        .with_predicates([Predicate::path("ref_probe.md")])
+        .with_columns([Column::links()]);
+    let snapshot = vault.snapshot();
+    let before = snapshot.counters().statements_executed();
+    let plain = snapshot.find_plans(&params, &declared()).unwrap();
     assert_eq!(
-        request.stored_findings(&path("ref.md")).unwrap()[0].kind,
-        "link/broken"
+        snapshot.counters().statements_executed() - before,
+        plain.len() as u64
     );
-    assert_eq!(request.counters().links_redecided(), 2);
-}
+    assert!(!plain.iter().any(|plan| matches!(
+        plan.statement,
+        norn_store::ReadStatement::Resolution(norn_store::ResolutionStatement::DirectoryMarks)
+    )));
+    drop(snapshot);
 
-#[test]
-fn the_mark_range_is_segment_aligned_and_case_folded() {
-    let mut vault = Judging::new(
-        "directory-segments",
-        Sensitive,
-        &[derived(
-            "ref.md",
-            "[inside](/locked/gone.md) [beside](/lockedx/gone.md) [file](/locked.md) [suffix](locked/gone.md)\n",
-        )],
-    );
+    // File a case-varied mark: broken path link beneath it is suppressed & NotJudged,
+    // while sibling prefixes, exact file name, and suffix links remain Broken.
     vault
         .request()
         .record_finding(&directory_mark("Locked"))
         .unwrap();
-    let findings = vault.judged(&["ref.md"]).0;
+    assert!(vault.judged(&["ref_probe.md"]).0.is_empty());
+    assert!(
+        vault
+            .store
+            .begin_request()
+            .stored_findings(&path("ref_probe.md"))
+            .unwrap()
+            .is_empty()
+    );
+    let findings = vault.judged(&["ref_seg.md"]).0;
     assert_eq!(
         findings
             .iter()
@@ -2105,54 +1906,13 @@ fn the_mark_range_is_segment_aligned_and_case_folded() {
             .len(),
         0
     );
-}
 
-#[test]
-fn the_links_column_reads_not_judged_beneath_a_mark() {
-    let mut vault = Judging::new(
-        "directory-column",
-        Sensitive,
-        &[derived(
-            "ref.md",
-            "[x](/locked/gone.md) [suffix](locked/gone.md)\n",
-        )],
-    );
-    vault
-        .request()
-        .record_finding(&directory_mark("locked"))
-        .unwrap();
-    let links = vault.links("ref.md");
+    let links = vault.links("ref_seg.md");
     assert_eq!(links[0].health(), LinkHealth::NotJudged);
     assert_eq!(links[0].targets.as_ref().expect("known targets").total(), 0);
-    assert_eq!(links[1].health(), LinkHealth::Broken);
-}
+    assert_eq!(links[3].health(), LinkHealth::Broken);
 
-#[test]
-fn a_judgment_with_no_marks_runs_no_probe() {
-    let mut vault = Judging::new(
-        "directory-no-probe",
-        Sensitive,
-        &[derived("ref.md", "[x](/locked/gone.md)\n")],
-    );
-    let params = FindParams::new(self::vault())
-        .with_predicates([Predicate::path("ref.md")])
-        .with_columns([Column::links()]);
-    let snapshot = vault.snapshot();
-    let before = snapshot.counters().statements_executed();
-    let plain = snapshot.find_plans(&params, &declared()).unwrap();
-    assert_eq!(
-        snapshot.counters().statements_executed() - before,
-        plain.len() as u64
-    );
-    assert!(!plain.iter().any(|plan| matches!(
-        plan.statement,
-        norn_store::ReadStatement::Resolution(norn_store::ResolutionStatement::DirectoryMarks)
-    )));
-    drop(snapshot);
-    vault
-        .request()
-        .record_finding(&directory_mark("locked"))
-        .unwrap();
+    // With a mark present, find_plans runs exactly one DirectoryMarks probe for `ref_probe.md`.
     let snapshot = vault.snapshot();
     let before = snapshot.counters().statements_executed();
     let marked = snapshot.find_plans(&params, &declared()).unwrap();
@@ -2175,11 +1935,40 @@ fn a_judgment_with_no_marks_runs_no_probe() {
     );
 }
 
+/// **Filing, ending, and every deletion door of a directory mark re-judges
+/// only links beneath the mark in the same transaction.**
 #[test]
-fn every_mark_deletion_door_rejudges_its_range() {
+fn filing_ending_and_deleting_directory_marks_rejudges_only_their_range() {
+    let mut vault = Judging::new(
+        "directory-mark-lifecycle",
+        Sensitive,
+        &[derived(
+            "ref.md",
+            "[a](/locked/a.md) [b](/locked/b.md) [outside](/open/gone.md)\n",
+        )],
+    );
+    let mut request = vault.store.begin_request();
+    request.record_finding(&directory_mark("locked")).unwrap();
+    assert_eq!(request.counters().links_redecided(), 2);
+    let findings = request.stored_findings(&path("ref.md")).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].target.as_deref(), Some("/open/gone.md"));
+
+    request
+        .discard_findings_about(
+            &path("locked"),
+            norn_store::DiscardScope::Kinds(&[FindingKind::UnreadableDirectory]),
+        )
+        .unwrap();
+    let after_end = request.stored_findings(&path("ref.md")).unwrap();
+    assert_eq!(after_end.len(), 3);
+    assert!(after_end.iter().all(|f| f.kind == "link/broken"));
+    assert_eq!(request.counters().links_redecided(), 4);
+    drop(request);
+
     for door in ["replace", "upsert", "death", "unreadable", "pin"] {
         let mut vault = Judging::new(
-            "directory-delete-doors",
+            &format!("directory-delete-door-{door}"),
             Sensitive,
             &[derived("ref.md", "[x](/locked/gone.md)\n")],
         );

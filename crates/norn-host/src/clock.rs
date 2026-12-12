@@ -126,71 +126,78 @@ mod tests {
             .expect("the template fills")
     }
 
-    /// **One instant reads as its zone's day, time and offset**, whatever
-    /// zone the machine running the case is in: the zone is named, and it
-    /// moves its offset across a daylight-saving change.
+    /// **One instant reads as its zone's day, time and offset**: DST shifts,
+    /// negative and UTC offsets, non-hour minute offsets, sub-minute offsets
+    /// truncated to minutes alongside the reading's time, and offsets of a day
+    /// or more falling back to UTC.
     #[test]
-    fn an_instant_reads_as_its_zones_day_time_and_offset() {
+    fn local_timestamp_formats_zone_offsets_subminute_truncation_and_day_fallback() {
         let berlin = TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").expect("a POSIX zone");
-        assert_eq!(
-            now_in("2026-10-01T17:00:00Z", &berlin),
-            "2026-10-01T19:00:00+02:00"
-        );
-        assert_eq!(
-            now_in("2026-12-31T23:30:45Z", &berlin),
-            "2027-01-01T00:30:45+01:00"
-        );
         let brasilia = TimeZone::fixed(jiff::tz::offset(-3));
-        assert_eq!(
-            now_in("2026-10-01T02:15:09Z", &brasilia),
-            "2026-09-30T23:15:09-03:00"
-        );
-        assert_eq!(
-            now_in("2026-10-01T17:00:00Z", &TimeZone::UTC),
-            "2026-10-01T17:00:00+00:00"
-        );
-    }
-
-    /// A zone whose offset is not whole hours keeps its minutes.
-    #[test]
-    fn an_offset_keeps_its_minutes() {
         let india = TimeZone::posix("IST-5:30").expect("a POSIX zone");
-        assert_eq!(
-            now_in("2026-10-01T17:00:00Z", &india),
-            "2026-10-01T22:30:00+05:30"
-        );
-    }
+        let subminute_east = TimeZone::posix("XXX-5:30:45").expect("a POSIX zone");
+        let subminute_west = TimeZone::posix("XXX23:59:59").expect("a POSIX zone");
+        let day_east = TimeZone::posix("<+24>-24").expect("a POSIX zone");
+        let day_west = TimeZone::posix("<-2430>24:30").expect("a POSIX zone");
 
-    /// **An offset with seconds in it is read at its minutes, and so is the
-    /// time**: the reading names the instant it was taken at, whatever
-    /// precision the zone states its offset in.
-    #[test]
-    fn an_offset_with_seconds_reads_the_time_at_its_minutes() {
-        let zone = TimeZone::posix("XXX-5:30:45").expect("a POSIX zone");
-        assert_eq!(
-            now_in("2026-10-01T17:00:00Z", &zone),
-            "2026-10-01T22:30:00+05:30"
-        );
-        let west = TimeZone::posix("XXX23:59:59").expect("a POSIX zone");
-        assert_eq!(
-            now_in("2026-10-01T17:00:00Z", &west),
-            "2026-09-30T17:01:00-23:59"
-        );
-    }
-
-    /// **A zone whose offset is a day or more reads as UTC.** POSIX allows
-    /// such an offset and a reading cannot write one, since RFC 3339 writes an
-    /// offset's hours as 00 to 23; the reading falls back to UTC, as a zone
-    /// that cannot be resolved does, rather than refusing the clock.
-    #[test]
-    fn a_zone_a_day_or_more_from_utc_reads_as_utc() {
-        for posix in ["<+24>-24", "<-2430>24:30"] {
-            let zone = TimeZone::posix(posix).expect("a POSIX zone");
-            assert_eq!(
-                now_in("2026-10-01T17:00:00Z", &zone),
+        let cases = [
+            (
+                "berlin summer",
+                "2026-10-01T17:00:00Z",
+                &berlin,
+                "2026-10-01T19:00:00+02:00",
+            ),
+            (
+                "berlin winter",
+                "2026-12-31T23:30:45Z",
+                &berlin,
+                "2027-01-01T00:30:45+01:00",
+            ),
+            (
+                "brasilia",
+                "2026-10-01T02:15:09Z",
+                &brasilia,
+                "2026-09-30T23:15:09-03:00",
+            ),
+            (
+                "utc",
+                "2026-10-01T17:00:00Z",
+                &TimeZone::UTC,
                 "2026-10-01T17:00:00+00:00",
-                "{posix}"
-            );
+            ),
+            (
+                "india half-hour",
+                "2026-10-01T17:00:00Z",
+                &india,
+                "2026-10-01T22:30:00+05:30",
+            ),
+            (
+                "subminute east",
+                "2026-10-01T17:00:00Z",
+                &subminute_east,
+                "2026-10-01T22:30:00+05:30",
+            ),
+            (
+                "subminute west",
+                "2026-10-01T17:00:00Z",
+                &subminute_west,
+                "2026-09-30T17:01:00-23:59",
+            ),
+            (
+                "day east fallback",
+                "2026-10-01T17:00:00Z",
+                &day_east,
+                "2026-10-01T17:00:00+00:00",
+            ),
+            (
+                "day west fallback",
+                "2026-10-01T17:00:00Z",
+                &day_west,
+                "2026-10-01T17:00:00+00:00",
+            ),
+        ];
+        for (label, instant, zone, expected) in cases {
+            assert_eq!(now_in(instant, zone), expected, "{label}");
         }
     }
 

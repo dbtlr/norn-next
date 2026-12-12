@@ -151,12 +151,8 @@ fn an_established_early_hold_survives_host_destruction_without_retaining_coverag
 }
 
 #[test]
-fn watcher_withdrawal_moves_the_host_signal_without_a_dispatcher_or_gate_retake() {
+fn watcher_withdrawal_moves_the_host_signal_while_recorded_facts_do_not() {
     watcher_signal(false);
-}
-
-#[test]
-fn a_recorded_fact_wakes_nothing_and_withdrawal_does() {
     watcher_signal(true);
 }
 
@@ -254,24 +250,6 @@ fn reporter(
     }
 }
 
-#[test]
-fn a_stale_reporter_cannot_close_a_successor() {
-    let entry = entry_at(3);
-    let stale = reporter(&entry, 3);
-    {
-        let mut state = entry.gate.lock().unwrap();
-        let successor = state.claim.supersede();
-        state.construction = Some(Construction::Provisional { claim: successor });
-    }
-    assert!(stale.begin_construction(None).is_none());
-    assert!(matches!(
-        entry.gate.lock().unwrap().construction,
-        Some(Construction::Provisional { claim: 4 })
-    ));
-    assert!(reporter(&entry, 4).begin_construction(None).is_none());
-    assert!(entry.gate.lock().unwrap().construction.is_none());
-}
-
 /// A real build's begin: a fresh authority over live coverage, and the zero-I/O
 /// pool of a store in the fixture.
 #[allow(clippy::disallowed_methods)] // This unit owns its filesystem fixture.
@@ -324,14 +302,61 @@ fn published(entry: &Entry<crate::production::ProductionAttachment>) -> Option<S
 }
 
 #[test]
-fn stale_publication_is_refused() {
-    let scratch = Scratch::new("construction-stale-publication");
+fn stale_reporters_publication_guards_and_counter_wakes() {
+    // A stale reporter cannot close a successor construction.
+    {
+        let entry = entry_at(3);
+        let stale = reporter(&entry, 3);
+        {
+            let mut state = entry.gate.lock().unwrap();
+            let successor = state.claim.supersede();
+            state.construction = Some(Construction::Provisional { claim: successor });
+        }
+        assert!(stale.begin_construction(None).is_none());
+        assert!(matches!(
+            entry.gate.lock().unwrap().construction,
+            Some(Construction::Provisional { claim: 4 })
+        ));
+        assert!(reporter(&entry, 4).begin_construction(None).is_none());
+        assert!(entry.gate.lock().unwrap().construction.is_none());
+    }
+
+    let scratch = Scratch::new("construction-publication-guards");
     let _watcher = isolation::Lease::hold(
         isolation::REAL_WATCHER,
         isolation::acquisition_budget(BUDGET),
     );
     let (subscription, store, budget) = begun(&scratch);
     let epoch = store.epoch().to_owned();
+
+    // Counters never wake a waiter, while publication does.
+    {
+        let entry = entry_at(3);
+        entry.gate.lock().unwrap().trust = TrustState::warming(WarmingPhase::Healing, 0, None);
+        let progress = reporter(&entry, 3);
+        let token = begin(&progress, &subscription, &store, &budget);
+        let seen = entry.gate.stance_generation();
+        progress.healing().report(5, Some(10));
+        assert_eq!(
+            entry.gate.lock().unwrap().trust,
+            TrustState::warming(WarmingPhase::Healing, 5, Some(10))
+        );
+        assert_eq!(
+            entry.gate.stance_generation(),
+            seen,
+            "counters move no waiter"
+        );
+        assert!(progress.publish_step(token, &epoch, Step::Names));
+        assert_ne!(
+            entry.gate.stance_generation(),
+            seen,
+            "publication wakes waiters"
+        );
+        entry.gate.lock().unwrap().close_construction();
+    }
+
+    // Stale publication, store mismatch, standing guards, successor retirement,
+    // withdrawn authority, and claim change each refuse publication.
     let entry = entry_at(3);
     let progress = reporter(&entry, 3);
     let token = begin(&progress, &subscription, &store, &budget);
@@ -352,8 +377,6 @@ fn stale_publication_is_refused() {
         !progress.publish_step(token, "another store", Step::Content),
         "a publication names the store its build began over"
     );
-    // A park, a release, an out-of-service entry and known damage each
-    // refuse publication while they stand.
     type Standing = fn(&mut EntryState<crate::production::ProductionAttachment>, bool);
     let guards: [Standing; 4] = [
         |state, on| state.identity_refused = on.then(|| "parked".into()),
@@ -385,14 +408,11 @@ fn stale_publication_is_refused() {
         );
         guard(&mut entry.gate.lock().unwrap(), false);
     }
-    // A successor build under the same claim retires the earlier token.
     let successor = begin(&progress, &subscription, &store, &budget);
     assert!(!progress.publish_step(token, &epoch, Step::Content));
     assert!(progress.publish_step(successor, &epoch, Step::Names));
-    // A withdrawn authority publishes nothing more.
     subscription.capture_build_authority(&[]).unwrap();
     assert!(!progress.publish_step(successor, &epoch, Step::Content));
-    // A changed claim publishes nothing.
     let successor = begin(&progress, &subscription, &store, &budget);
     entry.gate.lock().unwrap().claim.supersede();
     assert!(!progress.publish_step(successor, &epoch, Step::Names));
@@ -405,170 +425,135 @@ fn stale_publication_is_refused() {
 }
 
 #[test]
-fn counters_never_wake_a_waiter_and_publication_does() {
-    let scratch = Scratch::new("construction-counter-wake");
-    let _watcher = isolation::Lease::hold(
-        isolation::REAL_WATCHER,
-        isolation::acquisition_budget(BUDGET),
-    );
-    let (subscription, store, budget) = begun(&scratch);
-    let epoch = store.epoch().to_owned();
-    let entry = entry_at(3);
-    entry.gate.lock().unwrap().trust = TrustState::warming(WarmingPhase::Healing, 0, None);
-    let progress = reporter(&entry, 3);
-    let token = begin(&progress, &subscription, &store, &budget);
-    let seen = entry.gate.stance_generation();
-    progress.healing().report(5, Some(10));
-    assert_eq!(
-        entry.gate.lock().unwrap().trust,
-        TrustState::warming(WarmingPhase::Healing, 5, Some(10))
-    );
-    assert_eq!(
-        entry.gate.stance_generation(),
-        seen,
-        "counters move no waiter"
-    );
-    assert!(progress.publish_step(token, &epoch, Step::Names));
-    assert_ne!(
-        entry.gate.stance_generation(),
-        seen,
-        "publication wakes waiters"
-    );
-    entry.gate.lock().unwrap().close_construction();
-}
-
-#[test]
 #[allow(clippy::disallowed_methods)] // This test owns its vault fixture.
-fn a_replacement_construction_takes_a_fresh_meeting() {
-    let scratch = Scratch::new("replacement-construction-meeting");
-    let _watcher = isolation::Lease::hold(
-        isolation::REAL_WATCHER,
-        isolation::acquisition_budget(BUDGET),
-    );
-    let (subscription, store, budget) = begun(&scratch);
-    subscription.begin_heal();
-    let entry = entry_at(3);
-    let progress = reporter(&entry, 3);
-    begin(&progress, &subscription, &store, &budget);
-    std::fs::write(scratch.join("vault/changed.md"), "# Changed\n").unwrap();
-    wait_until("construction records fact", BUDGET, || {
-        let state = entry.gate.lock().unwrap();
-        match &state.construction {
-            Some(Construction::Building(building)) if building.authority.sequence() > 0 => {
-                Observed::Met(())
-            }
-            _ => Observed::pending("no fact yet"),
-        }
-    })
-    .unwrap();
-    let params = norn_wire::FindParams::new(norn_wire::VaultAddress::name(
-        VaultName::new("notes").unwrap(),
-    ));
-    let mut meeting = None;
+fn early_meeting_tracks_replacement_and_facts_at_admission() {
+    // A replacement construction takes a fresh meeting.
     {
-        let state = entry.gate.lock().unwrap();
-        assert!(matches!(
-            state.early(Request::Find(&params), &mut meeting),
-            Early::Waits
-        ));
-        assert!(meeting.as_ref().unwrap().sequence > 0);
-    }
-    let first = meeting.as_ref().unwrap().token;
-    let replacement = begin(&progress, &subscription, &store, &budget);
-    {
-        let state = entry.gate.lock().unwrap();
-        let Some(Construction::Building(building)) = &state.construction else {
-            panic!("the replacement construction stands");
-        };
-        // Late reports of the earlier write may reach the new authority at any
-        // moment: the watcher records them under the authority's own lock, not
-        // this gate. The fresh meeting is therefore judged against what that
-        // authority had accepted around the meeting, never against zero and
-        // never against a later reading.
-        let before = building.authority.sequence();
-        assert!(matches!(
-            state.early(Request::Find(&params), &mut meeting),
-            Early::Waits
-        ));
-        let after = building.authority.sequence();
-        let meeting = meeting.as_ref().unwrap();
-        assert_ne!(meeting.token, first);
-        assert_eq!(meeting.token, replacement);
-        assert!(
-            (before..=after).contains(&meeting.sequence),
-            "the meeting took sequence {} outside the replacement authority's {before}..={after}",
-            meeting.sequence
+        let scratch = Scratch::new("replacement-construction-meeting");
+        let _watcher = isolation::Lease::hold(
+            isolation::REAL_WATCHER,
+            isolation::acquisition_budget(BUDGET),
         );
-    }
-    subscription.finish_heal().unwrap();
-}
-
-#[test]
-#[allow(clippy::disallowed_methods)] // This test owns its vault fixture.
-fn a_get_meeting_before_a_fact_admits_with_relations_loading() {
-    let scratch = Scratch::new("relations-at-admission");
-    let _watcher = isolation::Lease::hold(
-        isolation::REAL_WATCHER,
-        isolation::acquisition_budget(BUDGET),
-    );
-    let (subscription, store, budget) = begun(&scratch);
-    subscription.begin_heal();
-    let entry = entry_at(3);
-    let progress = reporter(&entry, 3);
-    let token = begin(&progress, &subscription, &store, &budget);
-    let params = norn_wire::GetParams::new(
-        norn_wire::VaultAddress::name(VaultName::new("notes").unwrap()),
-        norn_wire::ResolutionTarget::new("/subject").unwrap(),
-    );
-    let mut meeting = None;
-    assert!(matches!(
-        entry
-            .gate
-            .lock()
-            .unwrap()
-            .early(Request::Get(&params), &mut meeting),
-        Early::Waits
-    ));
-    std::fs::write(scratch.join("vault/elsewhere.md"), "# Elsewhere\n").unwrap();
-    wait_until("construction records fact", BUDGET, || {
-        let state = entry.gate.lock().unwrap();
-        match &state.construction {
-            Some(Construction::Building(building)) if building.authority.sequence() > 0 => {
-                Observed::Met(())
+        let (subscription, store, budget) = begun(&scratch);
+        subscription.begin_heal();
+        let entry = entry_at(3);
+        let progress = reporter(&entry, 3);
+        begin(&progress, &subscription, &store, &budget);
+        std::fs::write(scratch.join("vault/changed.md"), "# Changed\n").unwrap();
+        wait_until("construction records fact", BUDGET, || {
+            let state = entry.gate.lock().unwrap();
+            match &state.construction {
+                Some(Construction::Building(building)) if building.authority.sequence() > 0 => {
+                    Observed::Met(())
+                }
+                _ => Observed::pending("no fact yet"),
             }
-            _ => Observed::pending("no fact yet"),
+        })
+        .unwrap();
+        let params = norn_wire::FindParams::new(norn_wire::VaultAddress::name(
+            VaultName::new("notes").unwrap(),
+        ));
+        let mut meeting = None;
+        {
+            let state = entry.gate.lock().unwrap();
+            assert!(matches!(
+                state.early(Request::Find(&params), &mut meeting),
+                Early::Waits
+            ));
+            assert!(meeting.as_ref().unwrap().sequence > 0);
         }
-    })
-    .unwrap();
-    assert!(progress.publish_step(token, store.epoch(), Step::Relations));
-    let state = entry.gate.lock().unwrap();
-    let Early::Admitted(admitted) = state.early(Request::Get(&params), &mut meeting) else {
-        panic!("an unrelated fact does not refuse this rooted Get");
-    };
-    assert!(admitted.relations_loading);
-    let params = norn_wire::FindParams::new(norn_wire::VaultAddress::name(
-        VaultName::new("notes").unwrap(),
-    ));
-    let mut stale_meeting = Some(Meeting {
-        token,
-        sequence: 0,
-        touch: None,
-        held_by_fact: false,
-    });
-    assert!(matches!(
-        state.early(Request::Find(&params), &mut stale_meeting),
-        Early::Withdrawn
-    ));
-    let Some(Construction::Building(building)) = &state.construction else {
-        panic!("building");
-    };
-    assert_eq!(
-        building.evidence.read().early_final_checks_refused_by_fact,
-        1
-    );
+        let first = meeting.as_ref().unwrap().token;
+        let replacement = begin(&progress, &subscription, &store, &budget);
+        {
+            let state = entry.gate.lock().unwrap();
+            let Some(Construction::Building(building)) = &state.construction else {
+                panic!("the replacement construction stands");
+            };
+            let before = building.authority.sequence();
+            assert!(matches!(
+                state.early(Request::Find(&params), &mut meeting),
+                Early::Waits
+            ));
+            let after = building.authority.sequence();
+            let meeting = meeting.as_ref().unwrap();
+            assert_ne!(meeting.token, first);
+            assert_eq!(meeting.token, replacement);
+            assert!(
+                (before..=after).contains(&meeting.sequence),
+                "the meeting took sequence {} outside the replacement authority's {before}..={after}",
+                meeting.sequence
+            );
+        }
+        subscription.finish_heal().unwrap();
+    }
 
-    drop(state);
-    subscription.finish_heal().unwrap();
+    // A rooted Get meeting before an unrelated fact admits with relations_loading,
+    // while a stale Find meeting is withdrawn and counted.
+    {
+        let scratch = Scratch::new("relations-at-admission");
+        let _watcher = isolation::Lease::hold(
+            isolation::REAL_WATCHER,
+            isolation::acquisition_budget(BUDGET),
+        );
+        let (subscription, store, budget) = begun(&scratch);
+        subscription.begin_heal();
+        let entry = entry_at(3);
+        let progress = reporter(&entry, 3);
+        let token = begin(&progress, &subscription, &store, &budget);
+        let params = norn_wire::GetParams::new(
+            norn_wire::VaultAddress::name(VaultName::new("notes").unwrap()),
+            norn_wire::ResolutionTarget::new("/subject").unwrap(),
+        );
+        let mut meeting = None;
+        assert!(matches!(
+            entry
+                .gate
+                .lock()
+                .unwrap()
+                .early(Request::Get(&params), &mut meeting),
+            Early::Waits
+        ));
+        std::fs::write(scratch.join("vault/elsewhere.md"), "# Elsewhere\n").unwrap();
+        wait_until("construction records fact", BUDGET, || {
+            let state = entry.gate.lock().unwrap();
+            match &state.construction {
+                Some(Construction::Building(building)) if building.authority.sequence() > 0 => {
+                    Observed::Met(())
+                }
+                _ => Observed::pending("no fact yet"),
+            }
+        })
+        .unwrap();
+        assert!(progress.publish_step(token, store.epoch(), Step::Relations));
+        let state = entry.gate.lock().unwrap();
+        let Early::Admitted(admitted) = state.early(Request::Get(&params), &mut meeting) else {
+            panic!("an unrelated fact does not refuse this rooted Get");
+        };
+        assert!(admitted.relations_loading);
+        let params = norn_wire::FindParams::new(norn_wire::VaultAddress::name(
+            VaultName::new("notes").unwrap(),
+        ));
+        let mut stale_meeting = Some(Meeting {
+            token,
+            sequence: 0,
+            touch: None,
+            held_by_fact: false,
+        });
+        assert!(matches!(
+            state.early(Request::Find(&params), &mut stale_meeting),
+            Early::Withdrawn
+        ));
+        let Some(Construction::Building(building)) = &state.construction else {
+            panic!("building");
+        };
+        assert_eq!(
+            building.evidence.read().early_final_checks_refused_by_fact,
+            1
+        );
+
+        drop(state);
+        subscription.finish_heal().unwrap();
+    }
 }
 
 #[test]

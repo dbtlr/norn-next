@@ -184,7 +184,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_post_state_carries_the_identity_pair() {
+    fn post_state_carries_identity_and_display_names_both_halves() {
         let state = PostState {
             content_hash: ContentHash::of(b"bytes"),
             len: 5,
@@ -193,45 +193,29 @@ mod tests {
             dev: 11,
         };
         assert_eq!(state.identity(), Identity { dev: 11, ino: 7 });
-    }
-
-    /// An identity reads as both of its halves. One number alone names no file:
-    /// inode 7 exists on every device.
-    #[test]
-    fn an_identity_names_both_halves() {
-        let rendered = Identity { dev: 11, ino: 7 }.to_string();
+        let rendered = state.identity().to_string();
         assert!(
             rendered.contains("11") && rendered.contains('7'),
             "{rendered}"
         );
     }
 
-    /// A directory, and a link to it, answer with the one directory's
-    /// identity.
     #[cfg(unix)]
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the tree this case reads.
-    fn a_readable_directory_answers_with_its_identity_through_a_link() {
+    #[allow(clippy::disallowed_methods)]
+    fn readable_directory_follows_links_and_refuses_missing_file_or_sealed() {
+        use std::os::unix::fs::PermissionsExt;
+
         let tree = norn_testkit::scratch::Scratch::new("norn-fs-readable-directory");
         let directory = tree.join("vault");
         std::fs::create_dir_all(&directory).unwrap();
         let link = tree.join("link");
         std::os::unix::fs::symlink(&directory, &link).unwrap();
 
-        let identity = readable_directory(&directory).expect("a readable directory");
+        let identity = readable_directory(&directory).unwrap();
         assert_eq!(Some(identity), path_identity(&directory).unwrap());
         assert_eq!(readable_directory(&link), Ok(identity));
-    }
 
-    /// Nothing at the path, a file, and a directory this process may not list
-    /// each refuse as the environment, naming the path.
-    #[cfg(unix)]
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the tree this case reads.
-    fn what_is_not_a_readable_directory_refuses_as_the_environment() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tree = norn_testkit::scratch::Scratch::new("norn-fs-unreadable-directory");
         let missing = tree.join("missing");
         let file = tree.join("file");
         std::fs::write(&file, b"not a directory").unwrap();

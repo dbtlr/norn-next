@@ -894,35 +894,30 @@ mod tests {
     use super::*;
     use norn_testkit::scratch::Scratch;
 
-    /// The lock guards the file without ever being the file: a writer renames
-    /// over the target, and a lock on the target would move out from under the
-    /// next waiter with it.
     #[test]
-    fn the_lock_sits_beside_the_file_it_guards() {
-        let path = Path::new("/config/norn/registry.toml");
+    fn lock_path_temporary_prefix_and_sensitivity_contracts() {
+        let reg = Path::new("/config/norn/registry.toml");
         assert_eq!(
-            lock_path(path).expect("a lock path"),
+            lock_path(reg).unwrap(),
             PathBuf::from("/config/norn/.registry.toml.lock")
         );
-    }
 
-    /// Every temporary a writer takes for one file starts with the prefix a
-    /// sweep looks for, so no residue of an interrupted write is invisible to
-    /// the next writer.
-    #[test]
-    fn a_temporary_is_named_with_the_prefix_a_sweep_recognizes() {
-        let path = Path::new("/config/norn/tokens.toml");
-        let prefix = temporary_prefix(path).expect("a prefix");
+        let tok = Path::new("/config/norn/tokens.toml");
+        let prefix = temporary_prefix(tok).unwrap();
         assert_eq!(prefix, ".tokens.toml.tmp-");
         assert!(
-            !lock_path(path)
-                .expect("a lock path")
+            !lock_path(tok)
+                .unwrap()
                 .file_name()
-                .expect("a name")
+                .unwrap()
                 .to_string_lossy()
-                .starts_with(&prefix),
-            "a sweep would remove the lock file"
+                .starts_with(&prefix)
         );
+
+        assert_eq!(Sensitivity::Private.mode(), 0o600);
+        assert!(Sensitivity::Private.demands_privacy());
+        assert_eq!(Sensitivity::Shared.mode(), 0o644);
+        assert!(!Sensitivity::Shared.demands_privacy());
     }
 
     /// The temporary name a write refuses to take is a name it also refuses to
@@ -1181,16 +1176,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// The mode is a property of what the file holds, and the reader's demand
-    /// is the same property read the other way.
-    #[test]
-    fn sensitivity_carries_the_mode_and_the_demand_together() {
-        assert_eq!(Sensitivity::Private.mode(), 0o600);
-        assert!(Sensitivity::Private.demands_privacy());
-        assert_eq!(Sensitivity::Shared.mode(), 0o644);
-        assert!(!Sensitivity::Shared.demands_privacy());
     }
 
     /// The open does not follow a link either. A link swapped in after the

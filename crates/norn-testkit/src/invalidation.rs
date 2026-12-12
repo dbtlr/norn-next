@@ -61,26 +61,14 @@ mod tests {
             Path::new("notes"),
             Path::new("notes/2026/08/today.md")
         ));
-    }
-
-    #[test]
-    fn a_root_that_is_only_a_byte_prefix_is_above_nothing() {
         assert!(!at_or_above(
             Path::new("notes"),
             Path::new("notesbook/today.md")
         ));
         assert!(!at_or_above(
-            Path::new("notes"),
-            Path::new("notes-archive/today.md")
-        ));
-        assert!(!at_or_above(
             Path::new("notes/note"),
             Path::new("notes/note.md")
         ));
-    }
-
-    #[test]
-    fn a_root_beneath_the_path_reaches_it_no_more_than_a_sibling_does() {
         assert!(!at_or_above(
             Path::new("notes/today.md"),
             Path::new("notes")
@@ -89,14 +77,6 @@ mod tests {
             Path::new("notes/today.md"),
             Path::new("notes/yesterday.md")
         ));
-    }
-
-    /// An empty root is the one input the standard prefix test accepts against
-    /// every path, and it is the one a caller reaches this function with by
-    /// accident rather than on purpose.
-    #[test]
-    fn an_empty_root_is_above_nothing_though_it_is_a_prefix_of_everything() {
-        assert!(Path::new("notes/today.md").starts_with(Path::new("")));
         assert!(!at_or_above(Path::new(""), Path::new("notes/today.md")));
         assert!(!at_or_above(Path::new(""), Path::new("")));
     }

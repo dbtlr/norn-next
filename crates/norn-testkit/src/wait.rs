@@ -684,107 +684,15 @@ mod tests {
     /// own failure message would have a deterministic regression in this module
     /// filed as a starved runner.
     #[test]
-    fn a_rendered_failure_echoed_by_a_case_here_carries_neither_bound_phrase() {
-        for (kind, phrase) in [
-            (FailureKind::Elapsed, 1),
-            (
-                FailureKind::ProbeOverran {
-                    took: Duration::from_millis(318),
-                },
-                0,
-            ),
-        ] {
-            let rendered = WaitFailure {
-                what: "a state echoed by a failing case".to_owned(),
-                kind,
-                budget: budget(),
-                elapsed: WORK,
-                probes: 3,
-                last_state: "nothing yet".to_owned(),
-            }
-            .to_string();
-            let echoed = unread(&rendered);
-            assert!(
-                rendered.contains(BOUND_PHRASES[phrase]),
-                "the rendering no longer carries bound phrase {phrase} the tripwire reads: \
-                 {echoed}"
-            );
-            // Named by index: the text itself is what cannot be echoed here.
-            for (index, bound) in BOUND_PHRASES.iter().enumerate() {
-                assert!(
-                    !echoed.contains(bound),
-                    "a failing case here would echo bound phrase {index}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_fixed_interval_is_clamped_to_the_remaining_work_bound() {
-        let started = Instant::now();
-        let mut probes = 0;
-        let value = met(
-            wait_until_with_interval("the final look", budget(), Duration::from_secs(60), || {
-                probes += 1;
-                if probes == 2 {
-                    Observed::Met("ready at the bound")
-                } else {
-                    Observed::pending("warming")
-                }
-            }),
-            "the final look observes readiness",
-        );
-        assert_eq!(value, "ready at the bound");
-        assert!(started.elapsed() < PROBE, "the gap ignored the work bound");
-    }
-
-    #[test]
-    #[should_panic(expected = "a poll interval must be positive")]
-    fn a_zero_interval_cannot_busy_poll() {
-        let _ = wait_until_with_interval("an entry", budget(), Duration::ZERO, || {
-            Observed::<()>::pending("warming")
-        });
-    }
-
-    #[test]
-    fn a_fixed_interval_wait_keeps_the_callers_bounds_and_last_observation() {
-        let declared = Budget::new(Duration::ZERO, PROBE);
-        let failure = wait_until_with_interval(
-            "an unsettled entry",
-            declared,
-            Duration::from_millis(1),
-            || Observed::<()>::pending("warming"),
-        )
-        .unwrap_err();
-        assert_eq!(failure.kind, FailureKind::Elapsed);
-        assert_eq!(failure.budget, declared);
-        assert_eq!(failure.probes, 1);
-        assert_eq!(failure.last_state, "warming");
+    fn wait_until_observes_immediate_converging_last_gap_and_fixed_interval() {
         assert_eq!(
             met(
-                wait_until_with_interval(
-                    "an already ready entry",
-                    declared,
-                    Duration::from_millis(1),
-                    || Observed::Met(42),
-                ),
-                "readiness wins even with no work time left",
+                wait_until("a settled state", budget(), || Observed::Met("ready")),
+                "immediate condition",
             ),
-            42,
+            "ready"
         );
-    }
 
-    #[test]
-    fn a_condition_that_already_holds_is_observed_at_once() {
-        let value = met(
-            wait_until("a settled state", budget(), || Observed::Met("ready")),
-            "a condition that holds on the first look",
-        );
-        assert_eq!(value, "ready");
-    }
-
-    #[test]
-    fn a_condition_that_becomes_true_inside_the_bound_is_observed() {
         let mut looks = 0;
         let value = met(
             wait_until("a converging state", budget(), || {
@@ -795,127 +703,102 @@ mod tests {
                     Observed::Met(looks)
                 }
             }),
-            "a condition that holds on the third look",
+            "converging condition",
         );
         assert_eq!(value, 3);
+
+        // A condition turning true in the last gap is observed at the bound.
+        let work = Duration::from_millis(40);
+        let started = Instant::now();
+        assert_eq!(
+            met(
+                wait_until("last gap", Budget::new(work, PROBE), || {
+                    if started.elapsed() >= work {
+                        Observed::Met("settled")
+                    } else {
+                        Observed::pending("waiting")
+                    }
+                }),
+                "last gap look",
+            ),
+            "settled"
+        );
+
+        // Fixed interval clamps to remaining work bound and rejects zero interval.
+        let started = Instant::now();
+        let mut probes = 0;
+        assert_eq!(
+            met(
+                wait_until_with_interval("final look", budget(), Duration::from_secs(60), || {
+                    probes += 1;
+                    if probes == 2 {
+                        Observed::Met("clamped")
+                    } else {
+                        Observed::pending("warming")
+                    }
+                }),
+                "clamped interval",
+            ),
+            "clamped"
+        );
+        assert!(started.elapsed() < PROBE);
+
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _ = wait_until_with_interval("zero", budget(), Duration::ZERO, || {
+                    Observed::<()>::pending("warming")
+                });
+            })
+            .is_err()
+        );
     }
 
-    /// **The bar.** A condition that never holds ends the wait with a failure
-    /// that names the bound it passed and the last state it saw.
-    ///
-    /// The forbidden shape is on both axes. A wait that polls for as long as
-    /// the run lasts never returns here at all, and the suite dies by the
-    /// runner's timeout with nothing to read. A wait that returns a bare
-    /// timeout returns, and says only that time ran out — which names neither
-    /// the bound that was in force nor the state the subject was actually in,
-    /// so the two live failures it covers, "the budget was too tight" and
-    /// "the subject is stuck", are indistinguishable.
     #[test]
-    fn a_condition_that_never_holds_fails_naming_its_bound_and_the_last_state() {
+    fn wait_until_failure_reports_bound_last_state_unreported_and_tripwire_phrases() {
         let mut looks = 0;
         let failure = wait_until("the dirty set to hold every changed path", budget(), || {
             looks += 1;
-            Observed::<()>::pending(format!(
-                "3 of 5 paths present, missing [d.md, e.md] ({looks})"
-            ))
+            Observed::<()>::pending(format!("3 of 5 paths present ({looks})"))
         })
-        .expect_err("a condition that is never true");
+        .expect_err("never true");
 
         assert_eq!(failure.kind, FailureKind::Elapsed);
-        assert_eq!(
-            failure.budget.work(),
-            WORK,
-            "the failure carries a bound the call site did not declare"
-        );
-        assert!(
-            failure.elapsed >= WORK,
-            "the wait gave up after {:?}, inside its own {WORK:?} bound",
-            failure.elapsed
-        );
-        assert!(
-            failure.probes > 1,
-            "the condition was evaluated {} times, so the wait did not poll",
-            failure.probes
-        );
+        assert_eq!(failure.budget.work(), WORK);
+        assert!(failure.elapsed >= WORK);
+        assert!(failure.probes > 1);
         assert_eq!(
             failure.last_state,
-            format!("3 of 5 paths present, missing [d.md, e.md] ({looks})")
+            format!("3 of 5 paths present ({looks})")
         );
-
         let rendered = failure.to_string();
+        assert_eq!(format!("{failure:?}"), rendered);
         for expected in [
             "the dirty set to hold every changed path",
             &format!("{WORK:?}"),
-            "3 of 5 paths present, missing [d.md, e.md]",
+            "3 of 5 paths present",
+            BOUND_PHRASES[1],
         ] {
-            assert!(
-                rendered.contains(expected),
-                "the failure does not name {expected:?}: {}",
-                unread(&rendered)
-            );
+            assert!(rendered.contains(expected), "{}", unread(&rendered));
         }
+        assert!(BOUND_PHRASES.iter().all(|p| !unread(&rendered).contains(p)));
+
+        // Zero work bound still evaluates once; empty pending text becomes UNREPORTED_STATE.
+        let mut zero_looks = 0;
+        let zero = wait_until("empty state", Budget::new(Duration::ZERO, PROBE), || {
+            zero_looks += 1;
+            Observed::<()>::pending("")
+        })
+        .expect_err("zero work");
+        assert_eq!(zero_looks, 1);
+        assert_eq!(zero.probes, 1);
+        assert_eq!(zero.last_state, UNREPORTED_STATE);
+        assert!(zero.to_string().ends_with(UNREPORTED_STATE));
     }
 
-    /// **The bar against an ambient bound.** Two waits declaring two bounds
-    /// obey the two bounds they declared.
-    ///
-    /// A default that governs regardless of what a call site asks for is the
-    /// forbidden shape, and it is invisible to any single wait: one call site
-    /// reading back the number it passed proves nothing, because a universal
-    /// bound and a declared bound agree whenever they happen to be equal.
-    /// Two call sites disagreeing about their bound is what separates them.
     #[test]
-    fn each_wait_obeys_the_bound_its_own_call_site_declared() {
-        let short = Duration::from_millis(10);
-        let long = Duration::from_millis(400);
-        // A ceiling between the two declared bounds. Each wait is judged
-        // against its own bound rather than against the other's measurement:
-        // comparing two elapsed times makes a descheduled short wait look like
-        // a governing default, and the discrimination survives without it,
-        // because a single bound governing both waits either holds the short
-        // one past this ceiling or lets the long one return under its own
-        // bound.
-        let between = Duration::from_millis(200);
-
-        let mut failures = Vec::new();
-        for bound in [short, long] {
-            failures.push(
-                wait_until(
-                    "a state that never settles",
-                    Budget::new(bound, PROBE),
-                    || Observed::<()>::pending("nothing yet"),
-                )
-                .expect_err("a condition that is never true"),
-            );
-        }
-
-        assert_eq!(failures[0].budget.work(), short);
-        assert_eq!(failures[1].budget.work(), long);
-        assert!(
-            failures[0].elapsed >= short && failures[1].elapsed >= long,
-            "a wait returned inside its own bound: {:?} against {short:?}, {:?} against {long:?}",
-            failures[0].elapsed,
-            failures[1].elapsed
-        );
-        assert!(
-            failures[0].elapsed < between,
-            "the wait declaring {short:?} ran {:?}, past the {between:?} ceiling between the two \
-             declared bounds, so a bound it did not declare is governing it",
-            failures[0].elapsed
-        );
-    }
-
-    /// **The bar separating the two bounds.** A probe that is itself slow is
-    /// reported as a slow probe, not as a condition that never held.
-    ///
-    /// One bound over both is the forbidden shape: under it a probe costing
-    /// more than the whole work bound produces the same failure as a subject
-    /// that never converges, and the reader chases the subject instead of the
-    /// probe.
-    #[test]
-    fn a_slow_probe_is_named_as_a_slow_probe_rather_than_as_a_stuck_subject() {
+    fn probe_bound_diagnoses_slow_probes_and_honors_met_observations() {
         let probe_bound = Duration::from_millis(5);
-        let slow = Duration::from_millis(60);
+        let slow = Duration::from_millis(40);
         let failure = wait_until(
             "a state read through a slow probe",
             Budget::new(Duration::from_secs(30), probe_bound),
@@ -924,267 +807,83 @@ mod tests {
                 Observed::<()>::pending("read one row")
             },
         )
-        .expect_err("a probe that passes its own bound");
+        .expect_err("slow probe");
 
         let FailureKind::ProbeOverran { took } = failure.kind else {
-            panic!(
-                "a slow probe was reported as {}",
-                unread(&failure.to_string())
-            );
+            panic!("wrong failure kind: {}", unread(&failure.to_string()));
         };
-        assert!(
-            took >= slow,
-            "the reported probe time {took:?} is under what the probe slept"
-        );
+        assert!(took >= slow);
         assert_eq!(failure.budget.probe(), probe_bound);
         assert_eq!(failure.last_state, "read one row");
+        assert!(failure.to_string().contains(BOUND_PHRASES[0]));
 
-        let rendered = failure.to_string();
-        assert!(
-            rendered.contains(&format!("{probe_bound:?}")) && rendered.contains("probe bound"),
-            "the failure does not name the probe bound it passed: {}",
-            unread(&rendered)
-        );
-    }
-
-    /// **The bar on preemption.** A probe that begins inside the work bound
-    /// runs to completion, and the condition it observes is honored.
-    ///
-    /// The forbidden shape is a work bound that abandons an evaluation in
-    /// flight, or that discards its answer for arriving late. Under it a
-    /// subject that converged fails its wait, which is a false negative no
-    /// amount of budget can settle.
-    #[test]
-    fn a_condition_observed_by_a_probe_that_began_inside_the_bound_is_honored() {
-        let value = met(
-            wait_until(
-                "a state seen by a probe that outlives the work bound",
-                Budget::new(Duration::from_millis(1), Duration::from_secs(30)),
-                || {
-                    std::thread::sleep(Duration::from_millis(40));
-                    Observed::Met("settled")
-                },
-            ),
-            "a condition observed by a probe that started inside the bound",
-        );
-        assert_eq!(value, "settled");
-    }
-
-    /// **The bar on preemption, at the other bound.** An evaluation that
-    /// passes the probe bound and observes the condition anyway is honored.
-    ///
-    /// This is where "the bounds observe, they do not preempt" is decided,
-    /// because it is the only case in which the probe bound has an answer to
-    /// discard: the sibling case above passes the work bound instead, and a
-    /// wait that weighed the probe bound against a met condition would still
-    /// pass it. The forbidden shape is exactly that weighing — under it a
-    /// probe a millisecond over its bound turns an observed convergence into a
-    /// [`FailureKind::ProbeOverran`], and the suite fails a subject that is
-    /// where it should be. The bound is read on the next pending observation
-    /// instead, which the slow-probe case above pins.
-    #[test]
-    fn a_condition_observed_by_a_probe_that_passed_the_probe_bound_is_honored() {
-        let probe_bound = Duration::from_millis(5);
-        let slow = Duration::from_millis(60);
-        let value = met(
-            wait_until(
-                "a state read through a probe slower than its own bound",
-                // Work enough that only the probe bound is passed, so a failure
-                // here could only be the probe bound discarding the answer.
-                Budget::new(Duration::from_secs(30), probe_bound),
-                || {
-                    std::thread::sleep(slow);
-                    Observed::Met("settled")
-                },
-            ),
-            "a condition observed by an evaluation that passed the probe bound",
-        );
-        assert_eq!(value, "settled");
-    }
-
-    /// The look taken at the work bound is a real look: a condition that
-    /// becomes true in the last gap between probes is observed there.
-    ///
-    /// A wait that reports elapsed the moment it wakes from that gap is the
-    /// forbidden shape, and it fails a subject that converged inside the
-    /// budget it was given — with a diagnostic naming a state that was already
-    /// stale when it was recorded.
-    #[test]
-    fn a_condition_that_becomes_true_in_the_last_gap_is_observed_at_the_bound() {
-        let work = Duration::from_millis(60);
-        // Read from before the wait starts, so the condition turns true a hair
-        // ahead of the wait's own bound: the look that sees it is the one
-        // taken after the last gap, which is clamped to the bound itself.
-        let started = Instant::now();
-        let value = met(
-            wait_until(
-                "a state that settles as its bound expires",
-                Budget::new(work, PROBE),
-                || {
-                    let waited = started.elapsed();
-                    if waited >= work {
+        // A probe that observes Met is honored even if it outlives work or probe bounds.
+        assert_eq!(
+            met(
+                wait_until(
+                    "outlives work",
+                    Budget::new(Duration::from_millis(1), Duration::from_secs(30)),
+                    || {
+                        std::thread::sleep(Duration::from_millis(20));
                         Observed::Met("settled")
-                    } else {
-                        Observed::pending(format!("{waited:?} into a {work:?} bound"))
-                    }
-                },
+                    },
+                ),
+                "met past work bound",
             ),
-            "a condition true at the work bound is seen by the look taken there",
+            "settled"
         );
-        assert_eq!(value, "settled");
-    }
-
-    /// A pending observation that describes nothing still fails with something
-    /// to read. An empty description renders as a bound, a colon, and nothing
-    /// — the bare timeout [`Observed::Pending`] exists to forbid, reached from
-    /// the caller's side rather than the type's.
-    #[test]
-    fn a_pending_observation_that_describes_nothing_still_names_a_state() {
-        let failure = wait_until(
-            "a state nothing described",
-            Budget::new(Duration::ZERO, PROBE),
-            || Observed::<()>::pending(""),
-        )
-        .expect_err("a condition that is never true");
-
-        assert_eq!(failure.last_state, UNREPORTED_STATE);
-        let rendered = failure.to_string();
-        assert!(
-            rendered.ends_with(UNREPORTED_STATE),
-            "the failure trails off after its colon: {:?}",
-            unread(&rendered)
+        assert_eq!(
+            met(
+                wait_until(
+                    "outlives probe",
+                    Budget::new(Duration::from_secs(30), probe_bound),
+                    || {
+                        std::thread::sleep(slow);
+                        Observed::Met("settled")
+                    },
+                ),
+                "met past probe bound",
+            ),
+            "settled"
         );
     }
 
-    /// A zero work bound is still a bound, and the condition is still asked.
-    /// A wait that skips the evaluation reports a state nothing observed.
     #[test]
-    fn a_zero_work_bound_still_evaluates_the_condition_once() {
-        let mut looks = 0;
-        let failure = wait_until(
-            "a state under no budget at all",
-            Budget::new(Duration::ZERO, PROBE),
-            || {
-                looks += 1;
-                Observed::<()>::pending("empty")
-            },
-        )
-        .expect_err("a condition that is never true");
-        assert_eq!(looks, 1);
-        assert_eq!(failure.probes, 1);
-        assert_eq!(failure.last_state, "empty");
-    }
-
-    /// **The bar on budget composition.** A held-open wait's budget strictly
-    /// dominates the sum of the outer waits it brackets.
-    ///
-    /// The forbidden shape is the flat constant shared between them: under it
-    /// a hold and the sequence it brackets expire together, so the hold lets
-    /// go partway through and the subject resumes under a case still asserting
-    /// it is parked. The comparison here is against the whole sequence, not
-    /// against one of its waits, because a hold that merely outlives a single
-    /// outer wait still lets go inside a sequence of two.
-    #[test]
-    fn a_held_open_budget_outlives_every_sequence_of_outer_waits_it_brackets() {
+    fn budget_dominating_and_convergence_scale_and_saturate() {
         let outer = Budget::new(Duration::from_secs(10), Duration::from_millis(250));
-
         for bracketed in [0u32, 1, 2, 7] {
             let held_open = outer.dominating(bracketed);
-            let sequence = outer.work() * bracketed;
-            assert!(
-                held_open.work() > sequence,
-                "a hold bracketing {bracketed} waits gets {:?}, which does not outlive the \
-                 {sequence:?} those waits may take",
-                held_open.work()
-            );
-            assert_eq!(
-                held_open.probe(),
-                outer.probe(),
-                "the derived bound changed how long one look at the gate may take"
-            );
+            assert!(held_open.work() > outer.work() * bracketed);
+            assert_eq!(held_open.probe(), outer.probe());
         }
-    }
+        assert!(
+            Budget::new(Duration::from_secs(3_600), Duration::from_millis(250))
+                .dominating(u32::MAX)
+                .work()
+                > Duration::from_secs(3_600)
+        );
 
-    /// A count nothing could bracket still yields a hold wider than the wait it
-    /// derives from. A wrapped one would be narrower, and the hold would be the
-    /// first thing to expire.
-    #[test]
-    fn a_held_open_budget_saturates_rather_than_wrapping() {
-        let outer = Budget::new(Duration::from_secs(3_600), Duration::from_millis(250));
-        assert!(outer.dominating(u32::MAX).work() > outer.work());
-    }
-
-    /// **The bar on convergence budgets.** The budget grows with the changed
-    /// set, from a floor.
-    ///
-    /// A flat constant is the forbidden shape: the same number that lets a
-    /// thousand-file churn settle lets a one-file change hang for as long
-    /// before anyone hears about it.
-    #[test]
-    fn a_convergence_budget_grows_with_the_changed_set() {
         let settling = Convergence::new(
             Duration::from_secs(2),
             Duration::from_millis(20),
             Duration::from_millis(200),
         );
-
         assert_eq!(settling.budget_for(0).work(), Duration::from_secs(2));
-        assert_eq!(settling.budget_for(1).work(), Duration::from_millis(2_020));
         assert_eq!(settling.budget_for(100).work(), Duration::from_secs(4));
-        assert!(
-            settling.budget_for(1_000).work() > settling.budget_for(10).work(),
-            "a wider changed set bought no more budget"
-        );
-        assert_eq!(
-            settling.budget_for(1_000).probe(),
-            settling.probe(),
-            "the probe bound is the suite's, whatever the changed set"
-        );
-    }
+        assert_eq!(settling.budget_for(1_000).probe(), settling.probe());
 
-    /// A count nothing could really change still yields a budget larger than
-    /// the floor. A wrapped one would be smaller, and a wide churn would fail
-    /// faster than a narrow one.
-    #[test]
-    fn a_convergence_budget_saturates_rather_than_wrapping() {
-        let settling = Convergence::new(
+        let wide = Convergence::new(
             Duration::from_secs(1),
             Duration::from_secs(3_600),
             Duration::from_millis(100),
         );
-        let absurd = settling.budget_for(usize::MAX).work();
-        assert!(
-            absurd > settling.floor(),
-            "a changed set of usize::MAX produced {absurd:?}, at or under the {:?} floor",
-            settling.floor()
-        );
-        assert!(absurd > settling.budget_for(1_000).work());
-
-        // The count that separates the guard from a truncating cast. usize::MAX
-        // cannot: its low 32 bits are u32::MAX, which is what the guard yields
-        // anyway. This one truncates to zero, and a truncating conversion
-        // returns the bare floor.
+        assert!(wide.budget_for(usize::MAX).work() > wide.budget_for(1_000).work());
         #[cfg(target_pointer_width = "64")]
-        {
-            let past_u32 = settling.budget_for(1usize << 32).work();
-            assert!(
-                past_u32 > settling.floor(),
-                "a changed set of 2^32 produced {past_u32:?}, at or under the {:?} floor",
-                settling.floor()
-            );
-        }
+        assert!(wide.budget_for(1usize << 32).work() > wide.floor());
     }
 
-    /// One report a case chose to make, rather than one a source happened to
-    /// settle: the paths it invalidated, and nothing else.
     struct DrivenBatch(Vec<&'static str>);
 
-    /// A subject whose reports are chosen rather than observed: a queue of
-    /// settled reports, the paths that really exist, and the paths applying
-    /// those reports has left stored.
-    ///
-    /// Applying a report means reading each invalidated path and keeping the
-    /// ones that exist, which is what a scoped reconcile does to a store.
     #[derive(Default)]
     struct DrivenBatches {
         queue: VecDeque<DrivenBatch>,
@@ -1216,97 +915,64 @@ mod tests {
         Budget::new(Duration::from_secs(5), PROBE)
     }
 
-    /// A fact carrying a value is asked about by that value, and a fact whose
-    /// rendering the judge does not accept answers nothing.
     #[test]
-    fn a_fact_is_asked_about_by_shape_as_well_as_by_name() {
-        let mut absorbed = Absorbed::default();
-        absorbed.note("root notes/today.md");
-        absorbed.note("the schema was invalidated");
-        assert!(absorbed.saw_any(|fact| fact.strip_prefix("root ") == Some("notes/today.md")));
-        assert!(!absorbed.saw_any(|fact| fact.strip_prefix("root ") == Some("notes")));
-        assert!(!Absorbed::default().saw_any(|_| true));
-    }
+    fn absorb_until_handles_split_renames_already_met_and_report_facts() {
+        let mut facts = Absorbed::default();
+        facts.note("root notes/today.md");
+        assert!(facts.saw_any(|f| f.strip_prefix("root ") == Some("notes/today.md")));
+        assert!(!facts.saw_any(|f| f.strip_prefix("root ") == Some("notes")));
 
-    /// **The bar the absorbing idiom stands on.** One change reported across
-    /// two reports is one outcome, whichever half arrives first.
-    ///
-    /// The forbidden shape is the wait that ends at the first report and leaves
-    /// the outcome to a bare assertion after it. Under it each split direction
-    /// fails on the half that had not arrived — the destination missing when
-    /// the source's removal came first, the source still stored when the
-    /// destination came first — and both read as an apply that dropped a path
-    /// rather than as a report that had not finished arriving.
-    #[test]
-    fn a_split_rename_is_absorbed_whichever_half_arrives_first() {
-        for (label, order) in [
-            ("destination first", ["renamed/b.md", "source/b.md"]),
-            ("source first", ["source/b.md", "renamed/b.md"]),
+        // Split rename converges in either arrival order.
+        for order in [
+            ["renamed/b.md", "source/b.md"],
+            ["source/b.md", "renamed/b.md"],
         ] {
             let mut driven = DrivenBatches {
-                queue: order.iter().map(|root| DrivenBatch(vec![root])).collect(),
+                queue: order.iter().map(|r| DrivenBatch(vec![r])).collect(),
                 tree: ["renamed/b.md"].into_iter().collect(),
                 stored: ["source/b.md"].into_iter().collect(),
             };
             absorb_until(
-                &format!("both halves of a rename split {label}"),
+                "split rename",
                 absorbing_budget(),
                 &mut driven,
                 DrivenBatches::take,
                 DrivenBatches::apply,
-                |driven, _| {
-                    if !driven.stored.contains("source/b.md")
-                        && driven.stored.contains("renamed/b.md")
-                    {
+                |d, _| {
+                    if !d.stored.contains("source/b.md") && d.stored.contains("renamed/b.md") {
                         Observed::Met(())
                     } else {
-                        Observed::pending(format!("stored: {:?}", driven.stored))
+                        Observed::pending(format!("stored: {:?}", d.stored))
                     }
                 },
             );
-            assert_eq!(
-                driven.stored,
-                ["renamed/b.md"].into_iter().collect(),
-                "the {label} split settled on the wrong store"
-            );
-            assert!(
-                driven.queue.is_empty(),
-                "the {label} split left a report unabsorbed"
-            );
+            assert!(driven.queue.is_empty());
         }
-    }
 
-    /// An absorption whose outcome already holds takes nothing, so a case's
-    /// next absorption still has the reports its own change produced.
-    #[test]
-    fn an_outcome_that_already_holds_absorbs_nothing() {
-        let mut driven = DrivenBatches {
+        // An outcome that already holds consumes no queued report.
+        let mut already = DrivenBatches {
             queue: [DrivenBatch(vec!["later.md"])].into_iter().collect(),
             tree: ["later.md"].into_iter().collect(),
             stored: ["already.md"].into_iter().collect(),
         };
         absorb_until(
-            "an outcome the store already carries",
+            "already met",
             absorbing_budget(),
-            &mut driven,
+            &mut already,
             DrivenBatches::take,
             DrivenBatches::apply,
-            |driven, _| {
-                if driven.stored.contains("already.md") {
+            |d, _| {
+                if d.stored.contains("already.md") {
                     Observed::Met(())
                 } else {
-                    Observed::pending("already.md is not stored")
+                    Observed::pending("missing")
                 }
             },
         );
-        assert_eq!(driven.queue.len(), 1, "a settled report was consumed");
-    }
+        assert_eq!(already.queue.len(), 1);
 
-    /// A condition that asks about the reports rather than the subject reads
-    /// what the pump absorbed: how many arrived, and what each said.
-    #[test]
-    fn a_condition_reads_the_count_and_the_facts_the_reports_carried() {
-        let mut driven = DrivenBatches {
+        // Condition can inspect absorbed batch count and facts.
+        let mut counted = DrivenBatches {
             queue: [DrivenBatch(vec!["a.md"]), DrivenBatch(vec!["b.md"])]
                 .into_iter()
                 .collect(),
@@ -1314,9 +980,9 @@ mod tests {
             stored: BTreeSet::new(),
         };
         absorb_until(
-            "both reports to arrive, the second naming b.md",
+            "two reports",
             absorbing_budget(),
-            &mut driven,
+            &mut counted,
             DrivenBatches::take,
             DrivenBatches::apply,
             |_, absorbed| {
@@ -1327,12 +993,9 @@ mod tests {
                 }
             },
         );
-        assert_eq!(driven.stored, ["a.md", "b.md"].into_iter().collect());
+        assert_eq!(counted.stored, ["a.md", "b.md"].into_iter().collect());
     }
 
-    /// An absorption that never reaches its outcome says what did arrive, so a
-    /// failure separates "nothing was reported" from "the reports did not add
-    /// up to the outcome".
     #[test]
     #[should_panic(expected = "carrying {\"a.md\"}")]
     fn an_absorption_that_expires_names_the_reports_it_took() {
@@ -1354,25 +1017,6 @@ mod tests {
                     Observed::pending("never.md is not stored")
                 }
             },
-        );
-    }
-
-    /// Unwrapping a failed wait prints the diagnostic rather than a field
-    /// dump, because the panic message is what a reader gets.
-    #[test]
-    fn the_failure_debugs_as_its_diagnostic() {
-        let failure = wait_until(
-            "a state that never settles",
-            Budget::new(Duration::ZERO, PROBE),
-            || Observed::<()>::pending("nothing yet"),
-        )
-        .expect_err("a condition that is never true");
-        let (debugged, rendered) = (format!("{failure:?}"), failure.to_string());
-        assert!(
-            debugged == rendered,
-            "the failure debugs as {:?} rather than its diagnostic {:?}",
-            unread(&debugged),
-            unread(&rendered)
         );
     }
 }

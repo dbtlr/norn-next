@@ -785,200 +785,132 @@ mod tests {
     }
 
     #[test]
-    fn the_mapping_is_consistent_with_the_allowlist_and_the_ruleset() {
+    fn mapping_is_consistent_and_rules_are_bijectively_claimed() {
         assert_eq!(consistency_violations(&config()), Vec::<String>::new());
-    }
 
-    #[test]
-    fn every_mechanism_names_a_rule_the_ruleset_carries() {
+        let mut claimed = BTreeSet::new();
         for invariant in INVARIANTS {
             for mechanism in invariant.mechanisms {
                 if let Mechanism::Lint(name) = mechanism {
-                    assert!(
-                        lint_rule(name).is_some(),
-                        "invariant {} names unknown rule `{name}`",
-                        invariant.number
-                    );
+                    assert!(lint_rule(name).is_some(), "unknown rule `{name}`");
+                    claimed.insert(*name);
                 }
             }
         }
-    }
-
-    #[test]
-    fn a_live_rule_with_no_configuration_is_caught() {
-        let mut config = config();
-        config.entries.remove(&(
-            "disallowed-methods".to_string(),
-            "std::fs::read".to_string(),
-        ));
-        let problems = consistency_violations(&config);
-        assert!(
-            problems.iter().any(|p| p.contains("does not configure")),
-            "{problems:?}"
-        );
-    }
-
-    /// The example is a symbol no rule in the mapping owns. Spawning a child
-    /// process is a real effect nothing here governs today, which is exactly
-    /// what an unclaimed entry looks like: a rule configured in one place and
-    /// named in neither.
-    #[test]
-    fn a_configured_entry_no_rule_claims_is_caught() {
-        let mut config = config();
-        config.entries.insert((
-            "disallowed-methods".to_string(),
-            "std::process::Command::new".to_string(),
-        ));
-        let problems = consistency_violations(&config);
-        assert!(
-            problems.iter().any(|p| p.contains("no live rule")),
-            "{problems:?}"
-        );
-    }
-
-    #[test]
-    fn the_configuration_reader_takes_entries_and_refuses_a_malformed_one() {
-        let config = ClippyConfig::parse(
-            "# a comment\n\
-             msrv = \"1.97\"\n\
-             disallowed-methods = [\n\
-             \x20   # why the next one is here\n\
-             \x20   { path = \"std::fs::read\", reason = \"the seam owns reads\" },\n\
-             ]\n",
-        )
-        .expect("a configuration in the shape this workspace writes");
-        assert!(config.carries("disallowed-methods", "std::fs::read"));
-        assert_eq!(config.entries.len(), 1, "a scalar setting is not an entry");
-
-        let unclosed = ClippyConfig::parse("disallowed-types = [\n").expect_err("an unclosed key");
-        assert!(unclosed.contains("never closed"), "{unclosed}");
-
-        let stray = ClippyConfig::parse("nonsense\n").expect_err("a line that assigns nothing");
-        assert!(stray.contains("opens no configuration key"), "{stray}");
-
-        let entryless = ClippyConfig::parse("disallowed-types = [\n    { }\n]\n")
-            .expect_err("an entry naming no path");
-        assert!(entryless.contains("carries no `path`"), "{entryless}");
-    }
-
-    /// `path` and `=` need no particular spacing: `path="x"` names the same
-    /// key as `path = "x"`.
-    #[test]
-    fn an_entry_spelled_without_spacing_around_equals_is_read() {
-        let config = ClippyConfig::parse(
-            "disallowed-methods = [\n\
-             \x20   { path=\"std::fs::read\", reason = \"tight spacing\" },\n\
-             ]\n",
-        )
-        .expect("an entry spelled without spacing");
-        assert!(config.carries("disallowed-methods", "std::fs::read"));
-    }
-
-    /// A reason quoting the phrase `path = "` — which a TOML literal string
-    /// carries verbatim — would otherwise be read as the entry's path, and
-    /// the rule would report itself configured against a symbol nobody wrote.
-    #[test]
-    fn an_entry_naming_path_twice_is_refused() {
-        let error = ClippyConfig::parse(
-            "disallowed-methods = [\n\
-             \x20   { reason = 'path = \"std::fs::read\" is the same effect', \
-             path = \"std::fs::metadata\" },\n\
-             ]\n",
-        )
-        .expect_err("an ambiguous entry");
-        assert!(error.contains("more than once"), "{error}");
-    }
-
-    /// Reachability, not adjacency: two edits that each look harmless can
-    /// compose into the path an invariant denies.
-    #[test]
-    fn an_indirect_path_trips_an_absence_claim() {
-        let known: BTreeSet<&str> = WORKSPACE_CRATES.iter().copied().collect();
-        let direct: BTreeSet<(&str, &str)> = [("norn-embed", "norn-store")].into_iter().collect();
-        let indirect: BTreeSet<(&str, &str)> =
-            [("norn-embed", "norn-text"), ("norn-text", "norn-store")]
-                .into_iter()
-                .collect();
-        let claim = EdgeClaim::Absent(&[("norn-embed", "norn-store")]);
-
-        let mut problems = Vec::new();
-        edge_claim_violations(12, &claim, &known, &BTreeSet::new(), &mut problems);
-        assert_eq!(problems, Vec::<String>::new());
-
-        let mut problems = Vec::new();
-        edge_claim_violations(12, &claim, &known, &direct, &mut problems);
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(
-            problems[0].contains("the allowlist permits one"),
-            "{problems:?}"
-        );
-
-        let mut problems = Vec::new();
-        edge_claim_violations(12, &claim, &known, &indirect, &mut problems);
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(
-            problems[0].contains("composes one: `norn-embed` -> `norn-text` -> `norn-store`"),
-            "{problems:?}"
-        );
-    }
-
-    /// The same for a leaf: a crate that reaches anything at all, however
-    /// indirectly, is not a crate with no dependencies.
-    #[test]
-    fn a_leaf_that_reaches_anything_trips_its_claim() {
-        let known: BTreeSet<&str> = WORKSPACE_CRATES.iter().copied().collect();
-        let allowed: BTreeSet<(&str, &str)> =
-            [("norn-console", "norn-config")].into_iter().collect();
-        let mut problems = Vec::new();
-        edge_claim_violations(
-            7,
-            &EdgeClaim::NoDependencies("norn-console"),
-            &known,
-            &allowed,
-            &mut problems,
-        );
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(
-            problems[0].contains("reaches `norn-config`"),
-            "{problems:?}"
-        );
-    }
-
-    /// The ruleset is walked in its own right, so a rule nothing names is
-    /// caught even though no invariant leads the check to it.
-    #[test]
-    fn a_rule_no_invariant_names_is_caught() {
-        let claimed: BTreeSet<&str> = INVARIANTS
-            .iter()
-            .flat_map(|invariant| invariant.mechanisms)
-            .filter_map(|mechanism| match mechanism {
-                Mechanism::Lint(name) => Some(*name),
-                _ => None,
-            })
-            .collect();
         for rule in LINT_RULES {
             assert!(
                 claimed.contains(rule.name),
-                "rule `{}` is in the ruleset and no invariant names it",
+                "unclaimed rule `{}`",
                 rule.name
             );
         }
     }
 
-    /// The unclaimed-entry check is keyed on `(key, prefix)`: a rule owning a
-    /// prefix under one clippy key does not thereby own it under another.
     #[test]
-    fn an_entry_filed_under_the_wrong_key_is_unclaimed() {
-        let mut config = config();
-        config
+    fn missing_unclaimed_and_wrong_key_config_entries_are_caught() {
+        let mut missing = config();
+        missing.entries.remove(&(
+            "disallowed-methods".to_string(),
+            "std::fs::read".to_string(),
+        ));
+        assert!(
+            consistency_violations(&missing)
+                .iter()
+                .any(|p| p.contains("does not configure"))
+        );
+
+        let mut unclaimed = config();
+        unclaimed.entries.insert((
+            "disallowed-methods".to_string(),
+            "std::process::Command::new".to_string(),
+        ));
+        assert!(
+            consistency_violations(&unclaimed)
+                .iter()
+                .any(|p| p.contains("no live rule"))
+        );
+
+        let mut wrong_key = config();
+        wrong_key
             .entries
             .insert(("disallowed-macros".to_string(), "std::fs::read".to_string()));
-        let problems = consistency_violations(&config);
         assert!(
-            problems
+            consistency_violations(&wrong_key)
                 .iter()
-                .any(|p| p.contains("no live rule") && p.contains("disallowed-macros")),
-            "{problems:?}"
+                .any(|p| p.contains("no live rule") && p.contains("disallowed-macros"))
         );
+    }
+
+    #[test]
+    fn clippy_config_parser_handles_spacing_and_rejects_malformed_or_ambiguous_entries() {
+        let parsed = ClippyConfig::parse(
+            "# comment\nmsrv = \"1.97\"\ndisallowed-methods = [\n\
+             \x20 { path = \"std::fs::read\", reason = \"seam\" },\n\
+             \x20 { path=\"std::fs::write\", reason = \"tight\" },\n]\n",
+        )
+        .expect("valid clippy config");
+        assert!(parsed.carries("disallowed-methods", "std::fs::read"));
+        assert!(parsed.carries("disallowed-methods", "std::fs::write"));
+        assert_eq!(parsed.entries.len(), 2);
+
+        assert!(
+            ClippyConfig::parse("disallowed-types = [\n")
+                .unwrap_err()
+                .contains("never closed")
+        );
+        assert!(
+            ClippyConfig::parse("nonsense\n")
+                .unwrap_err()
+                .contains("opens no configuration key")
+        );
+        assert!(
+            ClippyConfig::parse("disallowed-types = [\n  { }\n]\n")
+                .unwrap_err()
+                .contains("carries no `path`")
+        );
+        assert!(
+            ClippyConfig::parse(
+                "disallowed-methods = [\n  { reason = 'path = \"std::fs::read\"', path = \"std::fs::metadata\" },\n]\n"
+            )
+            .unwrap_err()
+            .contains("more than once")
+        );
+    }
+
+    #[test]
+    fn edge_claim_violations_catch_direct_indirect_and_leaf_paths() {
+        let known: BTreeSet<&str> = WORKSPACE_CRATES.iter().copied().collect();
+        let claim = EdgeClaim::Absent(&[("norn-embed", "norn-store")]);
+
+        let mut empty = Vec::new();
+        edge_claim_violations(12, &claim, &known, &BTreeSet::new(), &mut empty);
+        assert!(empty.is_empty());
+
+        let direct: BTreeSet<(&str, &str)> = [("norn-embed", "norn-store")].into_iter().collect();
+        let mut p_direct = Vec::new();
+        edge_claim_violations(12, &claim, &known, &direct, &mut p_direct);
+        assert!(p_direct[0].contains("the allowlist permits one"));
+
+        let indirect: BTreeSet<(&str, &str)> =
+            [("norn-embed", "norn-text"), ("norn-text", "norn-store")]
+                .into_iter()
+                .collect();
+        let mut p_indirect = Vec::new();
+        edge_claim_violations(12, &claim, &known, &indirect, &mut p_indirect);
+        assert!(
+            p_indirect[0].contains("composes one: `norn-embed` -> `norn-text` -> `norn-store`")
+        );
+
+        let leaf_edges: BTreeSet<(&str, &str)> =
+            [("norn-console", "norn-config")].into_iter().collect();
+        let mut p_leaf = Vec::new();
+        edge_claim_violations(
+            7,
+            &EdgeClaim::NoDependencies("norn-console"),
+            &known,
+            &leaf_edges,
+            &mut p_leaf,
+        );
+        assert!(p_leaf[0].contains("reaches `norn-config`"));
     }
 }

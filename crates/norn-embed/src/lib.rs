@@ -13,7 +13,7 @@
 //! never become one is structural rather than intentional — the code that
 //! would have to be written does not compile. The architecture gate holds the
 //! absent edges (boundary invariant 12 in `docs/architecture.md`), and
-//! `tests/isolation.rs` holds the other half: **no third-party dependency
+//! `tests/determinism.rs` holds the other half: **no third-party dependency
 //! either**, so a model runtime cannot enter a default build.
 //!
 //! The one effect this crate is ever permitted is acquiring model weights — an

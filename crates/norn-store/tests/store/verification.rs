@@ -190,11 +190,11 @@ fn a_source_reports_exactly_what_the_whole_verification_reports() {
     }
 }
 
-/// What a store's full-text config holds as written: the one `version` row,
-/// at the format version the check holds the config to.
+/// The full-text config starts at format version 4, and any damaged config is
+/// reported as damage through both the whole verification and a source.
 #[test]
 #[allow(clippy::disallowed_methods)] // Harness scaffolding: reading the config table as written.
-fn a_new_stores_full_text_config_is_the_one_version_row() {
+fn full_text_config_version_is_pinned_and_damage_caught() {
     let scratch = Scratch::new("fts-config-as-written");
     let _store = a_store_with_a_row_for_every_check(&scratch);
     let connection = norn_db::rusqlite::Connection::open(scratch.database()).unwrap();
@@ -206,17 +206,8 @@ fn a_new_stores_full_text_config_is_the_one_version_row() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(rows, vec![("version".to_string(), 4)]);
-}
+    drop(connection);
 
-/// **A damaged full-text config is damage, through both verifications.** The
-/// index's config table holds the format version FTS5 reads the index under;
-/// a version it does not accept, or no version at all, fails every full-text
-/// read as "invalid fts5 file format", which the driver reports as an
-/// ordinary error rather than as a damaged file. The verification has to
-/// read the table itself to call it damage, so the store is rebuilt rather
-/// than refusing the check every interval.
-#[test]
-fn a_damaged_full_text_config_is_damage_through_both_verifications() {
     for (index, damage) in [
         "UPDATE documents_fts_config SET v = 3 WHERE k = 'version'",
         "UPDATE documents_fts_config SET v = 'four' WHERE k = 'version'",
@@ -244,24 +235,6 @@ fn a_damaged_full_text_config_is_damage_through_both_verifications() {
     }
 }
 
-/// **A source outlives nothing it was minted from.** Minted from one store
-/// lifetime, it reaches no verdict about the store a rebuild put at the same
-/// path, and the refusal is not damage: a verdict of damage would discard the
-/// rebuilt store for the state of the one before it.
-#[test]
-fn a_source_over_a_store_that_was_replaced_is_refused_and_not_damage() {
-    let scratch = Scratch::new("source-replaced");
-    let store = a_store_with_a_row_for_every_check(&scratch);
-    let source = store.verification_source();
-    let _rebuilt = store
-        .discard_and_reopen(StoredPathOrder::Sensitive)
-        .expect("a rebuild of the store");
-    let Verification::Failed(error) = source.verify(|_| {}) else {
-        panic!("a source over a replaced store reached a verdict");
-    };
-    assert_eq!(error.damage(), None, "{error:?}");
-}
-
 /// A store replaced at `scratch`'s path by a rebuild, holding one document,
 /// then damaged behind the store's back by `damage`.
 fn replaced_and_damaged(store: Store, damage: &str) -> Store {
@@ -276,54 +249,62 @@ fn replaced_and_damaged(store: Store, damage: &str) -> Store {
     rebuilt
 }
 
-/// **Each connection a verification opens is held to the source's
-/// lifetime.** A store replaced before the verification opens, and damaged
-/// where the read-only checks look, is refused at the read-only checks'
-/// connection: their verdict would otherwise be damage about a store the
-/// source was never minted from.
+/// A source is bound to the store lifetime it was minted from: replacement
+/// before verification, before read-only checks (even with a damaged rebuild),
+/// or between checks and the copy is refused and never reported as damage.
 #[test]
-fn a_store_replaced_before_the_read_only_checks_is_refused_there() {
-    let scratch = Scratch::new("source-replaced-before-checks");
-    let store = a_store_with_a_row_for_every_check(&scratch);
-    let source = store.verification_source();
-    let _rebuilt = replaced_and_damaged(store, "UPDATE documents SET body_hash = 'not a hash'");
-    let Verification::Failed(error) = source.verify(|_| {}) else {
-        panic!("a source over a replaced store reached a verdict");
-    };
-    assert_eq!(error.damage(), None, "{error:?}");
-}
+fn a_source_over_a_replaced_store_is_refused_at_every_stage() {
+    {
+        let scratch = Scratch::new("source-replaced");
+        let store = a_store_with_a_row_for_every_check(&scratch);
+        let source = store.verification_source();
+        let _rebuilt = store
+            .discard_and_reopen(StoredPathOrder::Sensitive)
+            .expect("a rebuild of the store");
+        let Verification::Failed(error) = source.verify(|_| {}) else {
+            panic!("a source over a replaced store reached a verdict");
+        };
+        assert_eq!(error.damage(), None, "{error:?}");
+    }
 
-/// **The copy is held to the source's lifetime too.** A store replaced
-/// between the read-only checks and the copy, and damaged where only the
-/// copy's full-text check looks, is refused at the copy connection: a copy
-/// of the replacement would be judged damaged for the source's lifetime.
-#[test]
-fn a_store_replaced_between_the_checks_and_the_copy_is_refused_there() {
-    let scratch = Scratch::new("source-replaced-at-copy");
-    let store = a_store_with_a_row_for_every_check(&scratch);
-    let source = store.verification_source();
-    let (entered, entry) = mpsc::channel();
-    let (resume, resumed) = mpsc::channel::<()>();
-    let verifying = thread::spawn(move || {
-        source.verify(move |at| {
-            if at == VerificationPoint::Copy {
-                entered.send(()).unwrap();
-                resumed.recv_timeout(Duration::from_secs(30)).unwrap();
-            }
-        })
-    });
-    entry
-        .recv_timeout(Duration::from_secs(15))
-        .expect("the verification to reach its copy");
-    let _rebuilt = replaced_and_damaged(
-        store,
-        "INSERT INTO documents_fts (rowid, body) VALUES (99999, 'a body no document holds')",
-    );
-    resume.send(()).unwrap();
-    let Verification::Failed(error) = verifying.join().unwrap() else {
-        panic!("a source over a replaced store reached a verdict");
-    };
-    assert_eq!(error.damage(), None, "{error:?}");
+    {
+        let scratch = Scratch::new("source-replaced-before-checks");
+        let store = a_store_with_a_row_for_every_check(&scratch);
+        let source = store.verification_source();
+        let _rebuilt = replaced_and_damaged(store, "UPDATE documents SET body_hash = 'not a hash'");
+        let Verification::Failed(error) = source.verify(|_| {}) else {
+            panic!("a source over a replaced store reached a verdict");
+        };
+        assert_eq!(error.damage(), None, "{error:?}");
+    }
+
+    {
+        let scratch = Scratch::new("source-replaced-at-copy");
+        let store = a_store_with_a_row_for_every_check(&scratch);
+        let source = store.verification_source();
+        let (entered, entry) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel::<()>();
+        let verifying = thread::spawn(move || {
+            source.verify(move |at| {
+                if at == VerificationPoint::Copy {
+                    entered.send(()).unwrap();
+                    resumed.recv_timeout(Duration::from_secs(30)).unwrap();
+                }
+            })
+        });
+        entry
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the verification to reach its copy");
+        let _rebuilt = replaced_and_damaged(
+            store,
+            "INSERT INTO documents_fts (rowid, body) VALUES (99999, 'a body no document holds')",
+        );
+        resume.send(()).unwrap();
+        let Verification::Failed(error) = verifying.join().unwrap() else {
+            panic!("a source over a replaced store reached a verdict");
+        };
+        assert_eq!(error.damage(), None, "{error:?}");
+    }
 }
 
 /// **A write commits wherever the verification is.** Held with its snapshot
@@ -450,6 +431,18 @@ fn a_stopped_verification_reaches_no_verdict_wherever_it_stops() {
             "a stop at {stop_at} left the copy"
         );
     }
+
+    // An unwind with the copy written also removes the copy.
+    let source = store.verification_source();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        source.verify(|at| {
+            if at == VerificationPoint::CopyCheck {
+                panic!("an unwind with the copy written");
+            }
+        })
+    }));
+    assert!(unwound.is_err());
+    assert!(!copy_left(&copy_of(&scratch)), "the unwind left the copy");
 }
 
 /// A store large enough that each step of its verification takes a while,
@@ -460,34 +453,47 @@ fn a_store_with_long_steps(
     scratch: &Scratch,
 ) -> (Store, [(VerificationPoint, usize, Duration); 3]) {
     let mut store = scratch.open();
-    let body = "a body long enough to fill pages of the database\n".repeat(64);
-    let mut request = store.begin_request();
-    // Large enough that each stopped statement runs for tens of milliseconds
-    // in a test build, so the stop, the join and the copy's removal fit well
-    // inside the bound below even on a loaded runner.
-    for at in 0..6_000 {
-        write_document(
-            &mut request,
-            &document(&format!("{at}.md"), "hash-1", &body),
-        );
+    let body = "a body long enough to fill pages of the database\n".repeat(128);
+    let mut written = 0usize;
+    let mut steps = [(VerificationPoint::Check, 1, Duration::ZERO); 3];
+    // Grow in batched chunks until every timed verification step runs long
+    // enough (>= 30ms) to be interrupted mid-flight, whether SQLite is built
+    // at opt-level 0 or opt-level 3.
+    for _ in 0..4 {
+        let mut request = store.begin_request();
+        let docs: Vec<_> = (written..written + 1_500)
+            .map(|at| document(&format!("{at}.md"), "hash-1", &body))
+            .collect();
+        for chunk in docs.chunks(500) {
+            crate::common::write_documents(&mut request, chunk);
+        }
+        written += 1_500;
+        request.finish();
+        let mut marks = Vec::new();
+        assert!(matches!(
+            store
+                .verification_source()
+                .verify(|at| marks.push((at, Instant::now()))),
+            Verification::Sound
+        ));
+        let ended = Instant::now();
+        let at =
+            |kind: VerificationPoint| marks.iter().position(|(seen, _)| *seen == kind).unwrap();
+        let page_check = marks[1].1 - marks[0].1;
+        let copy = marks[at(VerificationPoint::CopyCheck)].1 - marks[at(VerificationPoint::Copy)].1;
+        let copy_check = ended - marks[at(VerificationPoint::CopyCheck)].1;
+        steps = [
+            (VerificationPoint::Check, 1, page_check),
+            (VerificationPoint::Copy, 1, copy),
+            (VerificationPoint::CopyCheck, 1, copy_check),
+        ];
+        if steps
+            .iter()
+            .all(|&(_, _, took)| took >= Duration::from_millis(30))
+        {
+            return (store, steps);
+        }
     }
-    let mut marks = Vec::new();
-    assert!(matches!(
-        store
-            .verification_source()
-            .verify(|at| marks.push((at, Instant::now()))),
-        Verification::Sound
-    ));
-    let ended = Instant::now();
-    let at = |kind: VerificationPoint| marks.iter().position(|(seen, _)| *seen == kind).unwrap();
-    let page_check = marks[1].1 - marks[0].1;
-    let copy = marks[at(VerificationPoint::CopyCheck)].1 - marks[at(VerificationPoint::Copy)].1;
-    let copy_check = ended - marks[at(VerificationPoint::CopyCheck)].1;
-    let steps = [
-        (VerificationPoint::Check, 1, page_check),
-        (VerificationPoint::Copy, 1, copy),
-        (VerificationPoint::CopyCheck, 1, copy_check),
-    ];
     for (kind, _, took) in steps {
         assert!(
             took >= Duration::from_millis(30),
@@ -544,168 +550,108 @@ fn a_stop_from_another_thread_interrupts_the_statement_in_flight() {
     }
 }
 
-/// **The copy goes with an unwind too.** A verification that unwinds with its
-/// copy written leaves no copy behind it.
-#[test]
-fn an_unwind_out_of_a_verification_leaves_no_copy() {
-    let scratch = Scratch::new("source-unwind");
-    let store = a_store_with_a_row_for_every_check(&scratch);
-    let source = store.verification_source();
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        source.verify(|at| {
-            if at == VerificationPoint::CopyCheck {
-                panic!("an unwind with the copy written");
-            }
-        })
-    }));
-    assert!(unwound.is_err());
-    assert!(!copy_left(&copy_of(&scratch)), "the unwind left the copy");
-}
-
-/// **A copy a crash left is not this verification's copy.** Whatever stands
-/// at the copy's place — a file that is no database, a journal beside it —
-/// is cleared before the copy is written, so it is never what the full-text
-/// check reads; and the clearing an attach runs removes it outright.
+/// Verification copy lifecycle: leftover files cleared before copy/discard,
+/// obstructed copy refused (not damage) without blocking discard/rebuild,
+/// discards remove copies, and non-UTF-8 directories verify cleanly.
 #[test]
 #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging and finding the verification's copy.
-fn a_copy_a_crash_left_is_cleared_before_the_next_copy() {
-    let scratch = Scratch::new("source-leftover");
-    let store = a_store_with_a_row_for_every_check(&scratch);
-    let copy = copy_of(&scratch);
-    let mut journal = copy.as_os_str().to_os_string();
-    journal.push("-journal");
-    std::fs::write(&copy, b"not a database").unwrap();
-    std::fs::write(&journal, b"not a journal").unwrap();
-    verified_through_a_source(&store).expect("a sound store with a leftover copy beside it");
-    assert!(!copy_left(&copy));
+fn copy_lifecycle_leftover_obstruction_discard_and_non_utf8_dir() {
+    {
+        let scratch = Scratch::new("source-leftover");
+        let store = a_store_with_a_row_for_every_check(&scratch);
+        let copy = copy_of(&scratch);
+        let mut journal = copy.as_os_str().to_os_string();
+        journal.push("-journal");
+        std::fs::write(&copy, b"not a database").unwrap();
+        std::fs::write(&journal, b"not a journal").unwrap();
+        verified_through_a_source(&store).expect("a sound store with a leftover copy beside it");
+        assert!(!copy_left(&copy));
 
-    std::fs::write(&copy, b"not a database").unwrap();
-    store
-        .verification_source()
-        .discard_copy()
-        .expect("clearing a leftover copy");
-    assert!(!copy_left(&copy));
+        std::fs::write(&copy, b"not a database").unwrap();
+        store
+            .verification_source()
+            .discard_copy()
+            .expect("clearing a leftover copy");
+        assert!(!copy_left(&copy));
 
-    std::fs::write(&copy, b"not a database").unwrap();
-    let path = store.path().to_path_buf();
-    store.close().unwrap();
-    Store::discard_at(&path).expect("discarding the derived state");
-    assert!(
-        !copy_left(&copy),
-        "discarding the store left its verification's copy"
-    );
-}
+        std::fs::write(&copy, b"not a database").unwrap();
+        let path = store.path().to_path_buf();
+        store.close().unwrap();
+        Store::discard_at(&path).expect("discarding the derived state");
+        assert!(!copy_left(&copy));
+    }
 
-/// **A copy the environment refuses is a refusal, never damage.** Where the
-/// copy's place cannot be cleared — something that is not a file stands
-/// there — the verification is refused, and the store it never finished
-/// checking is not called damaged.
-#[test]
-#[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging and finding the verification's copy.
-fn a_copy_its_place_refuses_is_refused_rather_than_called_damage() {
-    let scratch = Scratch::new("source-copy-refused");
-    let store = a_store_with_a_row_for_every_check(&scratch);
-    std::fs::create_dir_all(copy_of(&scratch).join("occupied")).unwrap();
-    let Verification::Failed(error) = store.verification_source().verify(|_| {}) else {
-        panic!("a verification whose copy was refused reached a verdict");
-    };
-    assert_eq!(error.damage(), None, "{error:?}");
-}
+    {
+        let scratch = Scratch::new("source-copy-obstructed");
+        let store = a_store_with_a_row_for_every_check(&scratch);
+        std::fs::create_dir_all(copy_of(&scratch).join("occupied")).unwrap();
+        let Verification::Failed(error) = store.verification_source().verify(|_| {}) else {
+            panic!("a verification whose copy was refused reached a verdict");
+        };
+        assert_eq!(error.damage(), None, "{error:?}");
 
-/// **A copy whose place cannot be cleared never fails a discard or a
-/// rebuild.** The copy is derived state the next copy or attach clears
-/// again, and a verification over an occupied place is refused, so a discard
-/// that stopped at it would trade a leftover file for a vault with no store:
-/// the store goes, the rebuild reopens it, and the obstruction stays.
-#[test]
-#[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging the verification's copy.
-fn a_copy_whose_place_cannot_be_cleared_never_fails_a_discard_or_a_rebuild() {
-    let scratch = Scratch::new("source-discard-obstructed");
-    let store = a_store_with_a_row_for_every_check(&scratch);
-    std::fs::create_dir_all(copy_of(&scratch).join("occupied")).unwrap();
-    let rebuilt = store
-        .discard_and_reopen(StoredPathOrder::Sensitive)
-        .expect("a rebuild over an obstructed copy");
-    drop(rebuilt);
+        let rebuilt = store
+            .discard_and_reopen(StoredPathOrder::Sensitive)
+            .expect("a rebuild over an obstructed copy");
+        drop(rebuilt);
 
-    let store = scratch.open();
-    store.discard().expect("a discard over an obstructed copy");
-    assert!(
-        !scratch.database().exists(),
-        "the discard left the store itself"
-    );
-}
+        let store = scratch.open();
+        store.discard().expect("a discard over an obstructed copy");
+        assert!(!scratch.database().exists());
+    }
 
-/// **A store whose directory's name is not UTF-8 is verified like any
-/// other.** The data directory is read from the environment as raw bytes,
-/// and the copy is written beside the store at exactly those bytes: a copy
-/// spelled lossily would be refused every time, and damage would never be
-/// found. Gated to the platforms whose filesystems take such a name.
-#[test]
-#[cfg(all(unix, not(target_os = "macos")))]
-fn a_store_whose_directory_is_not_utf8_is_verified() {
-    use std::os::unix::ffi::OsStrExt;
+    {
+        let scratch = Scratch::new("source-discard");
+        let copy = copy_of(&scratch);
 
-    let scratch = norn_testkit::scratch::Scratch::new("norn-store-source-not-utf8");
-    let database = scratch
-        .join(std::ffi::OsStr::from_bytes(b"derived-\xff"))
-        .join("store.sqlite3");
-    let mut store = Store::open(
-        &database,
-        StoredPathOrder::Sensitive,
-        crate::common::DERIVATION,
-    )
-    .expect("opening a store");
-    write_document(
-        &mut store.begin_request(),
-        &document("a.md", "hash-1", "a body\n"),
-    );
-    verified_through_a_source(&store).expect("a sound store");
-    induced_failure::execute_out_of_band(
-        &mut store,
-        "INSERT INTO documents_fts (rowid, body) VALUES (99999, 'a body no document holds')",
-    )
-    .expect("damaging the full-text index");
-    let error = verified_through_a_source(&store).expect_err("a damaged store");
-    assert!(error.damage().is_some(), "{error:?}");
-}
+        let store = a_store_with_a_row_for_every_check(&scratch);
+        std::fs::write(&copy, b"not a database").unwrap();
+        store.discard().expect("discarding the store");
+        assert!(!copy_left(&copy));
 
-/// **Every discard takes the verification's copy with the store.** A copy a
-/// crash left beside the store is derived state of the store discarded, so
-/// a rebuild's discard removes it as the discard of a vault no longer
-/// served does, and nothing is left to clear after it.
-#[test]
-#[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging and finding the verification's copy.
-fn a_discard_removes_the_verifications_copy() {
-    let scratch = Scratch::new("source-discard");
-    let copy = copy_of(&scratch);
+        let store = scratch.open();
+        std::fs::write(&copy, b"not a database").unwrap();
+        let rebuilt = store
+            .discard_and_reopen(StoredPathOrder::Sensitive)
+            .expect("a rebuild of the store");
+        assert!(!copy_left(&copy));
+        drop(rebuilt);
 
-    let store = a_store_with_a_row_for_every_check(&scratch);
-    std::fs::write(&copy, b"not a database").unwrap();
-    store.discard().expect("discarding the store");
-    assert!(!copy_left(&copy), "a discard left the verification's copy");
-
-    let store = scratch.open();
-    std::fs::write(&copy, b"not a database").unwrap();
-    let rebuilt = store
-        .discard_and_reopen(StoredPathOrder::Sensitive)
-        .expect("a rebuild of the store");
-    assert!(!copy_left(&copy), "a rebuild left the verification's copy");
-    drop(rebuilt);
-
-    std::fs::write(scratch.database(), b"not a database").unwrap();
-    std::fs::write(&copy, b"not a database").unwrap();
-    let reopened = scratch.open();
-    assert!(
-        matches!(
+        std::fs::write(scratch.database(), b"not a database").unwrap();
+        std::fs::write(&copy, b"not a database").unwrap();
+        let reopened = scratch.open();
+        assert!(matches!(
             reopened.open_outcome(),
             norn_store::OpenOutcome::RebuiltFromZero(_)
-        ),
-        "{:?}",
-        reopened.open_outcome()
-    );
-    assert!(
-        !copy_left(&copy),
-        "an open's rebuild left the verification's copy"
-    );
+        ));
+        assert!(!copy_left(&copy));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let scratch = norn_testkit::scratch::Scratch::new("norn-store-source-not-utf8");
+        let database = scratch
+            .join(std::ffi::OsStr::from_bytes(b"derived-\xff"))
+            .join("store.sqlite3");
+        let mut store = Store::open(
+            &database,
+            StoredPathOrder::Sensitive,
+            crate::common::DERIVATION,
+        )
+        .expect("opening a store");
+        write_document(
+            &mut store.begin_request(),
+            &document("a.md", "hash-1", "a body\n"),
+        );
+        verified_through_a_source(&store).expect("a sound store");
+        induced_failure::execute_out_of_band(
+            &mut store,
+            "INSERT INTO documents_fts (rowid, body) VALUES (99999, 'a body no document holds')",
+        )
+        .expect("damaging the full-text index");
+        let error = verified_through_a_source(&store).expect_err("a damaged store");
+        assert!(error.damage().is_some(), "{error:?}");
+    }
 }

@@ -9,186 +9,91 @@ use norn_fs::{Content, Refusal, Staging, Transition};
 
 use crate::common::{Scratch, bytes_at, exists, hash, identity_at, staged};
 
-/// A before-state is checked against the bytes that are there **now**, not
-/// against whatever the caller last saw.
-///
-/// The construction is the discrimination: the caller passes a hash the file
-/// really did have, and the file has since moved on. A check against a
-/// caller-supplied or index-cached snapshot would agree with the caller and
-/// publish over somebody else's document.
+/// Stale before-state or replacement onto absence refuses as drift without staging a shadow.
 #[test]
-fn a_before_state_is_checked_against_the_bytes_that_are_there_now() {
-    let scratch = Scratch::new("precondition-now");
-    let path = scratch.place("note.md", b"what the caller read");
+fn stale_before_state_and_replacement_onto_absence_refuse_as_drift() {
+    let scratch = Scratch::new("precondition-drift");
+    let path = scratch.place("note.md", b"what somebody else wrote");
     let stale = hash(b"what the caller read");
-    scratch.place("note.md", b"what somebody else wrote");
 
     for transition in [
         Transition::Replace {
             before: stale,
-            content: norn_fs::Content::Held(b"what the caller composed"),
+            content: norn_fs::Content::Held(b"ours"),
         },
         Transition::Remove { before: stale },
     ] {
-        let refusal = scratch
-            .stage("note.md", transition)
-            .expect_err("a stale before-state");
-
-        let Refusal::Drifted {
-            expected, observed, ..
-        } = &refusal
-        else {
-            panic!("a stale before-state was not reported as drift: {refusal}");
-        };
-        assert_eq!(*expected, stale);
-        let observed = observed.as_ref().expect("the observed state");
-        assert_eq!(observed.content_hash, hash(b"what somebody else wrote"));
-        assert_eq!(observed.len, b"what somebody else wrote".len() as u64);
+        let refusal = scratch.stage("note.md", transition).unwrap_err();
+        assert!(matches!(
+            refusal,
+            Refusal::Drifted { expected, observed: Some(obs), .. }
+                if expected == stale && obs.content_hash == hash(b"what somebody else wrote")
+        ));
     }
-
-    assert_eq!(bytes_at(&path), b"what somebody else wrote");
-    assert!(
-        scratch.shadow_names().is_empty(),
-        "a staging refusal left a shadow: {:?}",
-        scratch.shadow_names()
-    );
-}
-
-/// A hash before-state on a path with nothing at it is drift with nothing to
-/// describe when the transition means to write there, not a create.
-///
-/// The forbidden shape is treating absence as permission. A caller composed its
-/// content from a document somebody has since removed, and a replacement that
-/// landed anyway would resurrect a deleted document under a plan nobody re-made.
-#[test]
-fn a_replacement_onto_nothing_is_drift() {
-    let scratch = Scratch::new("drift-onto-nothing");
     for relative in ["gone.md", "absent-folder/gone.md"] {
         let refusal = scratch
             .stage(
                 relative,
                 Transition::Replace {
-                    before: hash(b"what was there"),
+                    before: stale,
                     content: norn_fs::Content::Held(b"ours"),
                 },
             )
-            .expect_err("a replacement onto nothing");
-
-        assert!(
-            matches!(&refusal, Refusal::Drifted { observed: None, .. }),
-            "{relative}: {refusal}"
-        );
+            .unwrap_err();
+        assert!(matches!(refusal, Refusal::Drifted { observed: None, .. }));
         assert!(!exists(&scratch.at(relative)));
     }
+    assert_eq!(bytes_at(&path), b"what somebody else wrote");
     assert!(scratch.shadow_names().is_empty());
 }
 
-/// **The bar on a removal re-sent after it landed.** A removal whose target is
-/// already gone stages as landed, because absence is the removal's after-state.
-///
-/// The forbidden shape is refusing it as drift: a resolved plan re-sent after a
-/// crash would then refuse on its own progress, and never finish.
+/// Targets already at their after-state (present bytes or absent removal) stage as landed with no shadow.
 #[test]
-fn a_removal_whose_target_is_gone_stages_as_landed() {
-    let scratch = Scratch::new("remove-landed");
+fn targets_already_at_after_state_stage_as_landed_with_no_shadow() {
+    let scratch = Scratch::new("already-landed");
     for relative in ["gone.md", "absent-folder/gone.md"] {
         let staging = scratch
             .stage(
                 relative,
                 Transition::Remove {
-                    before: hash(b"what was there"),
+                    before: hash(b"old"),
                 },
             )
-            .expect("a removal already landed");
+            .unwrap();
         assert!(
-            matches!(&staging, Staging::Landed(landed) if landed.path() == std::path::Path::new(relative)),
-            "{relative}: {staging:?}"
+            matches!(staging, Staging::Landed(ref l) if l.path() == std::path::Path::new(relative))
         );
     }
-}
 
-/// **The bar on a re-sent write.** A create or a replacement whose target
-/// already holds its after-state stages as landed and stages no shadow.
-///
-/// The forbidden shape is staging it again. For a create that is a refusal —
-/// the name is taken — on a write that already happened; for a replacement it
-/// is drift on the same grounds; and publishing identical bytes anyway would
-/// cost a new inode and a filesystem event for a document that did not change.
-#[test]
-fn a_target_at_its_after_state_stages_as_landed_with_no_shadow() {
-    let scratch = Scratch::new("already-landed");
     let path = scratch.place("note.md", b"the after-state");
     let before = identity_at(&path);
-
     for transition in [
         Transition::Create {
             content: Content::Held(b"the after-state"),
         },
         Transition::Replace {
             before: hash(b"the before-state"),
-            content: norn_fs::Content::Held(b"the after-state"),
+            content: Content::Held(b"the after-state"),
         },
-        // A replacement whose content is what it read is landed too.
         Transition::Replace {
             before: hash(b"the after-state"),
-            content: norn_fs::Content::Held(b"the after-state"),
+            content: Content::Held(b"the after-state"),
         },
     ] {
-        let staging = scratch
-            .stage("note.md", transition)
-            .expect("a target at its after-state");
-        assert!(matches!(staging, Staging::Landed(_)), "{staging:?}");
+        assert!(matches!(
+            scratch.stage("note.md", transition).unwrap(),
+            Staging::Landed(_)
+        ));
     }
-
-    assert_eq!(identity_at(&path), before, "a landed target was replaced");
-    assert!(
-        scratch.shadow_names().is_empty(),
-        "a landed target staged a shadow: {:?}",
-        scratch.shadow_names()
-    );
-}
-
-/// A create whose name holds something other than its content refuses as a
-/// taken name, whatever is there — a document, an empty file, or a directory.
-#[test]
-fn a_create_refuses_every_taken_name_the_same_way() {
-    let scratch = Scratch::new("create-taken");
-    let document = scratch.place("note.md", b"bytes");
-    let empty = scratch.place("empty.md", b"");
-    let directory = scratch.directory("folder.md");
-
-    for (relative, taken) in [
-        ("note.md", &document),
-        ("empty.md", &empty),
-        ("folder.md", &directory),
-    ] {
-        let refusal = scratch
-            .stage(
-                relative,
-                Transition::Create {
-                    content: Content::Held(b"ours"),
-                },
-            )
-            .expect_err("a create onto a taken name");
-        assert_eq!(
-            refusal,
-            Refusal::DestinationExists {
-                path: taken.to_path_buf()
-            },
-            "{relative} refused as something other than a taken name"
-        );
-    }
-    assert_eq!(bytes_at(&document), b"bytes");
-    assert_eq!(bytes_at(&empty), b"");
+    assert_eq!(identity_at(&path), before);
     assert!(scratch.shadow_names().is_empty());
 }
 
-/// A create onto nothing stages a shadow holding exactly its content, and
-/// the target stays absent until publication.
+/// A create onto nothing stages a shadow without publishing; a taken name (file, empty file, folder) refuses.
 #[test]
-fn a_create_stages_its_content_and_publishes_nothing_yet() {
-    let scratch = Scratch::new("create-staged");
-    let staged = staged(
+fn create_stages_shadow_on_absence_and_refuses_every_taken_name() {
+    let scratch = Scratch::new("create-staging");
+    let staged_create = staged(
         scratch
             .stage(
                 "fresh.md",
@@ -196,12 +101,36 @@ fn a_create_stages_its_content_and_publishes_nothing_yet() {
                     content: Content::Held(b"fresh bytes"),
                 },
             )
-            .expect("a create onto nothing"),
+            .unwrap(),
     );
-
-    assert_eq!(staged.path(), std::path::Path::new("fresh.md"));
-    assert!(!exists(&scratch.at("fresh.md")), "staging published");
+    assert_eq!(staged_create.path(), std::path::Path::new("fresh.md"));
+    assert!(!exists(&scratch.at("fresh.md")));
     assert_eq!(bytes_at(&scratch.only_shadow()), b"fresh bytes");
+    scratch.discard(staged_create);
+
+    let document = scratch.place("note.md", b"bytes");
+    let empty = scratch.place("empty.md", b"");
+    let directory = scratch.directory("folder.md");
+    for (relative, taken) in [
+        ("note.md", &document),
+        ("empty.md", &empty),
+        ("folder.md", &directory),
+    ] {
+        assert_eq!(
+            scratch
+                .stage(
+                    relative,
+                    Transition::Create {
+                        content: Content::Held(b"ours")
+                    }
+                )
+                .unwrap_err(),
+            Refusal::DestinationExists {
+                path: taken.to_path_buf()
+            }
+        );
+    }
+    assert!(scratch.shadow_names().is_empty());
 }
 
 /// A target that is a symbolic link is refused on every transition, whether

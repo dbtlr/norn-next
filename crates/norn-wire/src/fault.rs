@@ -293,20 +293,16 @@ mod tests {
         ]
     }
 
-    /// Every code whose class is its own reaches that class, through the
-    /// envelope a caller is handed.
+    /// Every code, untrusted reason, read failure, and wrapped apply-not-run
+    /// cause resolves to its contracted fault class.
     #[test]
-    fn every_code_reaches_the_class_the_table_states() {
+    fn fault_class_mapping_across_codes_untrusted_reads_and_apply_not_run() {
         for code in ReasonCode::ALL {
             let Some(class) = stated(&code) else {
                 continue;
             };
             assert_eq!(envelope(a_detail(&code)).fault_class(), class, "{code:?}");
         }
-    }
-
-    #[test]
-    fn an_untrusted_entry_takes_its_reasons_class() {
         for (reason, class) in untrusted_reasons() {
             assert_eq!(
                 envelope(ErrorDetail::entry_untrusted(reason.clone())).fault_class(),
@@ -314,10 +310,6 @@ mod tests {
                 "{reason:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_failed_read_takes_its_failures_class() {
         for (failure, class) in read_failures() {
             assert_eq!(
                 envelope(ErrorDetail::read_failed(failure.clone(), "refused")).fault_class(),
@@ -325,13 +317,6 @@ mod tests {
                 "{failure:?}"
             );
         }
-    }
-
-    /// An apply that did not run is worth resending exactly when its cause
-    /// is worth asking about again: a park passes, an unreadable schema does
-    /// not, and a cause that is itself detail-dependent is read through.
-    #[test]
-    fn an_apply_not_run_takes_its_causes_class() {
         let causes = [
             (ErrorDetail::entry_held(a_name()), FaultClass::Unavailable),
             (

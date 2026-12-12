@@ -101,7 +101,7 @@ impl Vault {
 }
 
 #[test]
-fn an_equality_on_a_link_key_matches_every_alias_of_the_link() {
+fn equality_on_link_keys_matches_by_key_and_distinguishes_anchors_and_case() {
     let vault = Vault::new("find-link-eq");
     let both = ["notes/a.md", "notes/b.md"];
     assert_eq!(
@@ -112,11 +112,6 @@ fn an_equality_on_a_link_key_matches_every_alias_of_the_link() {
         vault.paths(Predicate::equal_to("project", "[[alpha|Other]]")),
         both
     );
-}
-
-#[test]
-fn an_equality_on_a_link_key_tells_an_anchor_and_a_case_apart() {
-    let vault = Vault::new("find-link-distinct");
     assert_eq!(
         vault.paths(Predicate::equal_to("project", "[[alpha#Plan]]")),
         ["notes/c.md"]
@@ -125,32 +120,6 @@ fn an_equality_on_a_link_key_tells_an_anchor_and_a_case_apart() {
         vault.paths(Predicate::equal_to("project", "[[Alpha]]")),
         ["notes/d.md"]
     );
-}
-
-#[test]
-fn an_inequality_on_a_link_key_excludes_every_alias_of_the_link() {
-    let vault = Vault::new("find-link-ne");
-    assert_eq!(
-        vault.paths(Predicate::not_equal_to("project", "[[alpha|x]]")),
-        ["notes/c.md", "notes/d.md", "notes/e.md"]
-    );
-}
-
-#[test]
-fn a_membership_on_a_link_key_matches_by_key() {
-    let vault = Vault::new("find-link-in");
-    assert_eq!(
-        vault.paths(Predicate::in_any(
-            "project",
-            ["[[alpha|x]]".to_string(), "[[Alpha]]".to_string()]
-        )),
-        ["notes/a.md", "notes/b.md", "notes/d.md"]
-    );
-}
-
-#[test]
-fn an_equality_on_a_link_list_matches_any_element_by_key() {
-    let vault = Vault::new("find-link-list");
     assert_eq!(
         vault.paths(Predicate::equal_to("related", "[[beta|B]]")),
         ["notes/e.md"]
@@ -158,6 +127,22 @@ fn an_equality_on_a_link_list_matches_any_element_by_key() {
     assert_eq!(
         vault.paths(Predicate::equal_to("related", "[[alpha]]")),
         ["notes/e.md"]
+    );
+}
+
+#[test]
+fn inequality_and_membership_on_a_link_key_compare_by_key() {
+    let vault = Vault::new("find-link-ne-in");
+    assert_eq!(
+        vault.paths(Predicate::not_equal_to("project", "[[alpha|x]]")),
+        ["notes/c.md", "notes/d.md", "notes/e.md"]
+    );
+    assert_eq!(
+        vault.paths(Predicate::in_any(
+            "project",
+            ["[[alpha|x]]".to_string(), "[[Alpha]]".to_string()]
+        )),
+        ["notes/a.md", "notes/b.md", "notes/d.md"]
     );
 }
 

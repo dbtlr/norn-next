@@ -70,7 +70,7 @@ class Cleanup(unittest.TestCase):
     def test_a_timed_out_recorder_takes_its_group_and_its_subject_down(self):
         with self.assertRaises(subprocess.TimeoutExpired):
             # Long enough for the recorder to note its subject; the hang is far longer.
-            run(self.script, self.output, HERE, "hang", subjects=self.output, timeout=5)
+            run(self.script, self.output, HERE, "hang", subjects=self.output, timeout=1.5, grace=0.2)
         pids = self.made()
         self.assertTrue(gone_within(pids["helper"]), "the recorder's process group outlived its timeout")
         self.assertTrue(gone_within(pids["subject"]), "the serving subject outlived its recorder's timeout")
@@ -79,7 +79,7 @@ class Cleanup(unittest.TestCase):
     def test_a_recorder_that_exits_on_sigterm_still_loses_a_helper_that_ignores_it(self):
         # The leader exiting on SIGTERM says nothing about the rest of its group.
         with self.assertRaises(subprocess.TimeoutExpired):
-            run(self.script, self.output, HERE, "exit-on-term", subjects=self.output, timeout=5)
+            run(self.script, self.output, HERE, "exit-on-term", subjects=self.output, timeout=1.5, grace=0.2)
         pids = self.made()
         self.assertTrue(gone_within(pids["helper"]), "a helper that ignored SIGTERM outlived its recorder")
         self.assertTrue(gone_within(pids["subject"]), "the serving subject outlived its recorder's timeout")
@@ -102,7 +102,7 @@ class Cleanup(unittest.TestCase):
         self.assertEqual([path.name for path in self.output.iterdir()], [SUBJECT_NOTE])
 
     def test_a_subject_left_by_a_recorder_that_exited_is_stopped(self):
-        run(self.script, self.output, HERE, "exit", subjects=self.output)
+        run(self.script, self.output, HERE, "exit", subjects=self.output, grace=0.2)
         pids = self.made()
         self.assertTrue(gone_within(pids["subject"]), "the serving subject outlived its recorder")
         self.assertEqual(list(self.output.rglob(SUBJECT_NOTE)), [])

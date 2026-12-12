@@ -806,17 +806,13 @@ pub(crate) fn fold_ascii_case(text: &str) -> String {
 mod tests {
     use super::*;
 
-    /// A class key's bounds open exactly the class it names.
+    /// Class keys and path keys bound their class and are admitted only in
+    /// NFC under Unicode default lowercasing.
     #[test]
-    fn a_class_key_bounds_the_class_it_names() {
+    fn class_and_path_keys_admit_only_nfc_lowercased_comparison_form() {
         let class = ClassKey::new("foo/").expect("a class key");
         assert_eq!(class.bounds(), ("foo/".to_string(), "foo0".to_string()));
-    }
 
-    /// Class keys are admitted only in NFC under Unicode default lowercasing.
-    /// Uppercase and decomposed spellings are outside the comparison form.
-    #[test]
-    fn class_keys_are_admitted_only_in_normalized_comparison_form() {
         for (key, folded) in [
             ("foo/", true),
             ("Foo/", false),
@@ -827,12 +823,7 @@ mod tests {
             let class = ClassKey::new(key).expect("a class key");
             assert_eq!(SuffixKey::Comparison.holds(&class), folded, "`{key}`");
         }
-    }
 
-    /// Path keys are admitted only in NFC under Unicode default lowercasing.
-    /// A document records the same comparison key for path maintenance.
-    #[test]
-    fn path_keys_are_admitted_only_in_normalized_comparison_form() {
         for (key, folded) in [
             ("dir/t.md", true),
             ("Dir/t.md", false),
@@ -881,19 +872,15 @@ mod tests {
         );
     }
 
-    /// A separator steps to the character after it, which is what bounds a
-    /// segment-aligned prefix: `a/` opens up to `a0`.
+    /// Prefix successors and segment-aligned descendant bounds handle normal
+    /// separators, surrogate gaps, empty prefixes, and U+10FFFF carry.
     #[test]
-    fn a_separator_terminated_prefix_steps_its_separator() {
+    fn prefix_successor_and_descendant_bounds() {
         assert_eq!(prefix_successor("a/"), Some("a0".to_string()));
         assert_eq!(
             descendant_bounds("notes"),
             ("notes/".to_string(), "notes0".to_string())
         );
-    }
-
-    #[test]
-    fn a_prefix_ending_in_the_last_character_steps_the_one_before_it() {
         assert_eq!(prefix_successor("a\u{10FFFF}"), Some("b".to_string()));
         assert_eq!(prefix_successor("\u{10FFFF}"), None);
         assert_eq!(prefix_successor(""), None);

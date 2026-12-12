@@ -363,11 +363,10 @@ mod tests {
         !kept(&[(1, kind, "h.md", wikilink("a"))], &[], &conditions).is_empty()
     }
 
-    /// **A link the plan does not change keeps its finding**, whatever the
-    /// kind: the resolution change set is exact, so no entry says the link
-    /// resolves as it did.
+    /// Resolution transitions keep or drop each link finding kind, and links
+    /// absent from the change set always keep their finding.
     #[test]
-    fn a_link_with_no_entry_in_the_change_set_keeps_its_finding() {
+    fn resolution_transitions_keep_or_drop_each_link_finding_kind() {
         for kind in [
             FindingKind::Broken,
             FindingKind::Ambiguous,
@@ -387,176 +386,159 @@ mod tests {
                 "{kind:?}"
             );
         }
+
+        let cases = [
+            (
+                FindingKind::VaultScheme,
+                one("a.md"),
+                Resolves::none(),
+                false,
+            ),
+            (
+                FindingKind::VaultScheme,
+                one("a.md"),
+                Resolves::several(),
+                false,
+            ),
+            (FindingKind::VaultScheme, one("a.md"), one("b.md"), true),
+            (FindingKind::VaultScheme, one("a.md"), one("a.md"), true),
+            (
+                FindingKind::Broken,
+                Resolves::none(),
+                Resolves::none(),
+                true,
+            ),
+            (FindingKind::Broken, Resolves::none(), one("a.md"), false),
+            (
+                FindingKind::Broken,
+                Resolves::none(),
+                Resolves::several(),
+                false,
+            ),
+            (
+                FindingKind::Ambiguous,
+                Resolves::several(),
+                Resolves::several(),
+                true,
+            ),
+            (
+                FindingKind::Ambiguous,
+                Resolves::several(),
+                one("a.md"),
+                false,
+            ),
+            (
+                FindingKind::Ambiguous,
+                Resolves::several(),
+                Resolves::none(),
+                false,
+            ),
+            (
+                FindingKind::MissingAnchor,
+                one("a.md"),
+                Resolves::none(),
+                false,
+            ),
+            (
+                FindingKind::MissingAnchor,
+                one("a.md"),
+                Resolves::several(),
+                false,
+            ),
+            (FindingKind::MissingAnchor, one("a.md"), one("a.md"), true),
+        ];
+        for (kind, before, after, expected) in cases {
+            assert_eq!(
+                kept_after(kind, before.clone(), after.clone()),
+                expected,
+                "{kind:?}: {before:?} -> {after:?}"
+            );
+        }
     }
 
-    /// **A `vault://` link's warning stands only where the link still resolves
-    /// to one document**, whichever document that is: left naming none or
-    /// several, the link raises another finding instead, and the warning is
-    /// dropped.
+    /// A missing-anchor link stands whether it resolves to its routed target or
+    /// to any other single document.
     #[test]
-    fn a_vault_scheme_warning_stands_only_where_the_link_still_names_one_document() {
-        assert!(!kept_after(
-            FindingKind::VaultScheme,
-            one("a.md"),
-            Resolves::none()
-        ));
-        assert!(!kept_after(
-            FindingKind::VaultScheme,
-            one("a.md"),
-            Resolves::several()
-        ));
-        assert!(kept_after(
-            FindingKind::VaultScheme,
-            one("a.md"),
-            one("b.md")
-        ));
-        assert!(kept_after(
-            FindingKind::VaultScheme,
-            one("a.md"),
-            one("a.md")
-        ));
-    }
-
-    /// **A broken link stands only where it still resolves to none.**
-    #[test]
-    fn a_broken_link_is_dropped_where_it_resolves_to_one_or_several_documents() {
-        assert!(kept_after(
-            FindingKind::Broken,
-            Resolves::none(),
-            Resolves::none()
-        ));
-        assert!(!kept_after(
-            FindingKind::Broken,
-            Resolves::none(),
-            one("a.md")
-        ));
-        assert!(!kept_after(
-            FindingKind::Broken,
-            Resolves::none(),
-            Resolves::several()
-        ));
-    }
-
-    /// **An ambiguous link stands only where it still resolves to several
-    /// documents.**
-    #[test]
-    fn an_ambiguous_link_is_dropped_where_it_resolves_to_one_document_or_none() {
-        assert!(kept_after(
-            FindingKind::Ambiguous,
-            Resolves::several(),
-            Resolves::several()
-        ));
-        assert!(!kept_after(
-            FindingKind::Ambiguous,
-            Resolves::several(),
-            one("a.md")
-        ));
-        assert!(!kept_after(
-            FindingKind::Ambiguous,
-            Resolves::several(),
-            Resolves::none()
-        ));
-    }
-
-    /// **A missing-anchor link is dropped where it resolves to none or to
-    /// several documents, and stands where it resolves to the one document it
-    /// named.**
-    #[test]
-    fn a_missing_anchor_link_is_dropped_where_it_no_longer_names_one_document() {
-        assert!(!kept_after(
-            FindingKind::MissingAnchor,
-            one("a.md"),
-            Resolves::none()
-        ));
-        assert!(!kept_after(
-            FindingKind::MissingAnchor,
-            one("a.md"),
-            Resolves::several()
-        ));
-        assert!(kept_after(
-            FindingKind::MissingAnchor,
-            one("a.md"),
-            one("a.md")
-        ));
-    }
-
-    /// **The same document at its route's destination is the same document**,
-    /// and repair never edits a heading, so the finding stands.
-    #[test]
-    fn a_missing_anchor_link_naming_a_routed_document_where_it_lands_stands() {
-        let conditions = [changed(
+    fn missing_anchor_links_stand_when_resolving_to_any_single_document() {
+        let routed_conditions = [changed(
             "h.md",
             LinkFamily::Wikilink,
             "a",
             one("loose/a.md"),
             one("tasks/a.md"),
         )];
-        let operations = [route("loose/a.md", "tasks/a.md")];
+        let routed_ops = [route("loose/a.md", "tasks/a.md")];
         assert_eq!(
             kept(
                 &[(1, FindingKind::MissingAnchor, "h.md", wikilink("a"))],
-                &operations,
-                &conditions
+                &routed_ops,
+                &routed_conditions
             ),
             vec![1]
         );
-    }
 
-    /// **Declared limit: a missing-anchor link that now names another single
-    /// document stands**, since whether that document holds the anchor is the
-    /// store's predicate and not judged here.
-    #[test]
-    fn a_missing_anchor_link_naming_a_different_single_document_stands() {
         assert!(kept_after(
             FindingKind::MissingAnchor,
             one("a.md"),
             one("b.md")
         ));
-        // Not even a route elsewhere makes the destination the document it
-        // named: only that document's own route does.
-        let conditions = [changed(
+        let other_conditions = [changed(
             "h.md",
             LinkFamily::Wikilink,
             "a",
             one("a.md"),
             one("tasks/b.md"),
         )];
-        let operations = [route("b.md", "tasks/b.md")];
+        let other_ops = [route("b.md", "tasks/b.md")];
         assert_eq!(
             kept(
                 &[(1, FindingKind::MissingAnchor, "h.md", wikilink("a"))],
-                &operations,
-                &conditions
+                &other_ops,
+                &other_conditions
             ),
             vec![1]
         );
     }
 
-    /// **A routed holder's links are keyed at its destination.**
+    /// Holder destination, cascade respelling, and link syntax all form the
+    /// lookup key in the resolution change set.
     #[test]
-    fn a_routed_holders_link_is_judged_at_the_holder_s_destination() {
-        let conditions = [changed(
+    fn holder_destination_cascade_respelling_and_syntax_form_the_lookup_key() {
+        // Routed holder is keyed at its destination.
+        let dest_conditions = [changed(
             "tasks/h.md",
             LinkFamily::Wikilink,
             "a",
             Resolves::none(),
             one("a.md"),
         )];
-        let operations = [route("loose/h.md", "tasks/h.md")];
-        let finding = [(1, FindingKind::Broken, "loose/h.md", wikilink("a"))];
+        let dest_ops = [route("loose/h.md", "tasks/h.md")];
+        assert!(
+            kept(
+                &[(1, FindingKind::Broken, "loose/h.md", wikilink("a"))],
+                &dest_ops,
+                &dest_conditions
+            )
+            .is_empty()
+        );
+        assert!(
+            kept(
+                &[(1, FindingKind::Broken, "tasks/h.md", wikilink("a"))],
+                &[],
+                &dest_conditions
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            kept(
+                &[(1, FindingKind::Broken, "loose/h.md", wikilink("a"))],
+                &[],
+                &dest_conditions
+            ),
+            vec![1]
+        );
 
-        assert!(kept(&finding, &operations, &conditions).is_empty());
-        // The entry is the destination's: a holder that stays is not it.
-        let staying = [(1, FindingKind::Broken, "tasks/h.md", wikilink("a"))];
-        assert!(kept(&staying, &[], &conditions).is_empty());
-        let unrouted = [(1, FindingKind::Broken, "loose/h.md", wikilink("a"))];
-        assert_eq!(kept(&unrouted, &[], &conditions), vec![1]);
-    }
-
-    /// **A link a cascade respells is keyed by its new address**, in the
-    /// holder where the plan leaves it.
-    #[test]
-    fn a_respelled_link_is_judged_at_the_address_the_cascade_gives_it() {
+        // Respelled link is keyed at its new address.
         let mut moving = route("loose/a.md", "tasks/a.md");
         moving.cascade = vec![LinkRewrite::new(
             path("h.md"),
@@ -564,43 +546,37 @@ mod tests {
             "loose/a",
             "tasks/a",
         )];
-        let conditions = [changed(
+        let respelled_conditions = [changed(
             "h.md",
             LinkFamily::Wikilink,
             "tasks/a",
             one("loose/a.md"),
             Resolves::several(),
         )];
-        let finding = [(1, FindingKind::MissingAnchor, "h.md", wikilink("loose/a"))];
-
+        let respelled_finding = [(1, FindingKind::MissingAnchor, "h.md", wikilink("loose/a"))];
         assert!(
-            kept(&finding, &[moving], &conditions).is_empty(),
+            kept(&respelled_finding, &[moving], &respelled_conditions).is_empty(),
             "the respelled address is the entry's key"
         );
         assert_eq!(
-            kept(&finding, &[], &conditions),
+            kept(&respelled_finding, &[], &respelled_conditions),
             vec![1],
             "the old address has no entry"
         );
-    }
 
-    /// **The syntax is part of the key**: a wikilink and a Markdown link of
-    /// one address in one holder are judged apart, and each by its own entry.
-    #[test]
-    fn two_syntaxes_of_one_address_in_one_holder_are_judged_apart() {
-        let conditions = [changed(
+        // Wikilink and Markdown links of the same address are judged apart.
+        let syntax_conditions = [changed(
             "h.md",
             LinkFamily::Wikilink,
             "tasks/a.md",
             Resolves::none(),
             one("tasks/a.md"),
         )];
-        let findings = [
+        let syntax_findings = [
             (1, FindingKind::Broken, "h.md", wikilink("tasks/a.md")),
             (2, FindingKind::Broken, "h.md", markdown("tasks/a.md")),
         ];
-
-        assert_eq!(kept(&findings, &[], &conditions), vec![2]);
+        assert_eq!(kept(&syntax_findings, &[], &syntax_conditions), vec![2]);
     }
 
     /// **Only link findings are judged**: a skipped finding of any other kind, and
@@ -705,10 +681,11 @@ mod tests {
         .is_empty()
     }
 
-    /// **A link no cascade respells is read under its own key**, whatever the
-    /// forecast advises on and whatever is recorded under another address.
+    /// Advisories on unrewritable links govern whether both the respelled and
+    /// as-written readings must drop a finding; unrespelled links read their own key.
     #[test]
-    fn a_link_no_cascade_respells_is_read_under_its_own_key() {
+    fn advisories_govern_whether_respelled_and_as_written_readings_must_both_drop() {
+        // Unrespelled link is read under its own key regardless of advisories.
         let conditions = [
             changed(
                 "h.md",
@@ -730,16 +707,17 @@ mod tests {
             LinkFamily::Wikilink,
             "a",
         ))];
-        let finding = [(1, FindingKind::Broken, "h.md", wikilink("a"))];
+        assert!(
+            kept_advised(
+                &[(1, FindingKind::Broken, "h.md", wikilink("a"))],
+                &[],
+                &conditions,
+                &advisories
+            )
+            .is_empty()
+        );
 
-        assert!(kept_advised(&finding, &[], &conditions, &advisories).is_empty());
-    }
-
-    /// **Where the forecast advises on no link of the old key, every link of
-    /// it was respelled**, so the finding is read under the new address alone.
-    #[test]
-    fn a_respelled_link_the_forecast_does_not_advise_on_is_read_under_its_new_address() {
-        // The old key's entry would keep the finding; it is not read.
+        // Without an advisory, only the respelled key is read.
         assert!(!kept_beside(
             false,
             Some(one("a.md")),
@@ -750,23 +728,12 @@ mod tests {
             Some(Resolves::none()),
             Some(one("a.md"))
         ));
-    }
 
-    /// **Where the forecast advises on a link of the old key, some links of
-    /// it were left as written and which this is is not known**, so the
-    /// finding is dropped only where the respelled and the as-written reading
-    /// both drop it, and no entry under the old key is a link that stands.
-    #[test]
-    fn a_respelled_link_beside_one_left_as_written_is_dropped_only_where_both_readings_drop_it() {
-        // Both readings drop it.
+        // With an advisory, both the respelled and as-written readings must drop it.
         assert!(!kept_beside(true, Some(one("a.md")), Some(one("b.md"))));
-        // The respelled reading drops it, the as-written one keeps it.
         assert!(kept_beside(true, Some(one("a.md")), Some(Resolves::none())));
-        // The as-written reading has no entry: that link resolves as it did.
         assert!(kept_beside(true, Some(one("a.md")), None));
-        // The as-written reading drops it, the respelled one keeps it.
         assert!(kept_beside(true, Some(Resolves::none()), Some(one("a.md"))));
-        // The respelled reading has no entry.
         assert!(kept_beside(true, None, Some(one("a.md"))));
     }
 }

@@ -635,13 +635,10 @@ mod tests {
         FrontmatterValue::String(text.to_string())
     }
 
-    /// **What the projection writes, the typed reader reads back as the value
-    /// it was written from**, save a map's key order: a string holding digits
-    /// stays a string, an integral float a float, an integer an integer, and
-    /// the containers and nulls as they were — so projecting it again writes
-    /// the same text.
+    /// **Projections round-trip both typed frontmatter values and wire field
+    /// trees**, preserving scalar types, escapes, and non-BMP characters.
     #[test]
-    fn a_projection_reads_back_typed_as_the_value_it_was_written_from() {
+    fn projections_round_trip_typed_and_wire_fields() {
         let value = FrontmatterValue::Map(vec![
             ("count".to_string(), FrontmatterValue::Int(-3)),
             ("digits".to_string(), string("1")),
@@ -675,15 +672,8 @@ mod tests {
                 FrontmatterValue::Int(2)
             ])
         );
-    }
 
-    /// **What the projection writes, the reader reads back as the wire's
-    /// tree**: every scalar as the text the field pillar's raw column holds
-    /// for it, a null as a null, and the containers as containers, escapes and
-    /// characters outside the Basic Multilingual Plane included.
-    #[test]
-    fn a_projection_reads_back_as_the_fields_it_was_written_from() {
-        let value = FrontmatterValue::Map(vec![
+        let wire_value = FrontmatterValue::Map(vec![
             ("title".to_string(), string("a \"quoted\"\\ line\n\u{1}é𝄞")),
             ("count".to_string(), FrontmatterValue::Int(-3)),
             ("ratio".to_string(), FrontmatterValue::Float(1.0)),
@@ -701,7 +691,7 @@ mod tests {
                 FrontmatterValue::Map(vec![("inner".to_string(), FrontmatterValue::Bool(true))]),
             ),
         ]);
-        let text = canonical_json(&value).expect("a projection");
+        let wire_text = canonical_json(&wire_value).expect("a projection");
         let expected: BTreeMap<String, FieldValue> = [
             (
                 "title".to_string(),
@@ -722,17 +712,17 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        assert_eq!(projected_fields(&text).expect("a read"), expected);
+        assert_eq!(projected_fields(&wire_text).expect("a read"), expected);
         assert_eq!(
             projected_fields(r#"{"pair":"\ud834\udd1e"}"#).expect("a read")["pair"],
             FieldValue::scalar("𝄞")
         );
     }
 
-    /// A projection whose top level is no map carries no fields, and text that
-    /// is not one is damage.
+    /// **Non-map top levels yield no fields; malformed JSON, excess depth, and
+    /// non-canonical number spellings are rejected as damage.**
     #[test]
-    fn only_a_map_carries_fields_and_what_is_not_json_is_damage() {
+    fn non_map_malformed_depth_and_number_spellings() {
         assert!(projected_fields("[1,2]").expect("a read").is_empty());
         assert!(projected_fields("\"text\"").expect("a read").is_empty());
         for broken in [
@@ -763,15 +753,7 @@ mod tests {
             "]".repeat(MAX_FRONTMATTER_DEPTH)
         );
         assert!(projected_fields(&bounded).is_ok());
-    }
 
-    /// **A number reads only in the spelling the projection writes**: an
-    /// optional minus, an integer part with no leading zero, and an optional
-    /// fraction of at least one digit. Any other spelling JSON admits, or does
-    /// not, is damage, because its text would cross as a raw text the field
-    /// pillar never holds for the same value.
-    #[test]
-    fn a_number_reads_only_in_the_projections_spelling() {
         for written in [
             FrontmatterValue::Int(0),
             FrontmatterValue::Int(-12),

@@ -402,115 +402,96 @@ mod tests {
     }
 
     #[test]
-    fn an_identifier_carried_twice_is_a_fault_naming_every_carrier() {
-        let operations = [
+    fn shape_faults_report_duplicate_ids_and_unknown_requirements() {
+        let dup = [
             delete("a.md").with_id(id("x")),
             delete("b.md"),
             delete("c.md").with_id(id("x")),
         ];
-        assert_eq!(
-            fault(&operations),
-            PlanFault::duplicate_id(id("x"), vec![0, 2])
-        );
-    }
+        assert_eq!(fault(&dup), PlanFault::duplicate_id(id("x"), vec![0, 2]));
 
-    #[test]
-    fn a_requirement_no_operation_carries_is_a_fault() {
-        let operations = [
+        let unknown = [
             delete("a.md").with_id(id("x")),
             delete("b.md").with_requires(vec![id("x"), id("nobody")]),
         ];
         assert_eq!(
-            fault(&operations),
+            fault(&unknown),
             PlanFault::unknown_requirement(1, id("nobody"))
         );
     }
 
     #[test]
-    fn operations_requiring_each_other_are_a_cycle_in_requirement_order() {
-        let operations = [
+    fn requires_cycles_report_self_and_multi_operation_cycles() {
+        let chain = [
             delete("a.md").with_id(id("a")).with_requires(vec![id("c")]),
             delete("b.md").with_id(id("b")).with_requires(vec![id("a")]),
             delete("c.md").with_id(id("c")).with_requires(vec![id("b")]),
         ];
-        assert_eq!(fault(&operations), PlanFault::requires_cycle(vec![0, 2, 1]));
+        assert_eq!(fault(&chain), PlanFault::requires_cycle(vec![0, 2, 1]));
+
+        let self_cycle = [delete("a.md").with_id(id("a")).with_requires(vec![id("a")])];
+        assert_eq!(fault(&self_cycle), PlanFault::requires_cycle(vec![0]));
     }
 
     #[test]
-    fn an_operation_requiring_itself_is_a_cycle() {
-        let operations = [delete("a.md").with_id(id("a")).with_requires(vec![id("a")])];
-        assert_eq!(fault(&operations), PlanFault::requires_cycle(vec![0]));
-    }
+    fn content_cycles_report_swaps_and_longer_move_chains() {
+        let swap = [moving("a.md", "b.md"), moving("b.md", "a.md")];
+        assert_eq!(fault(&swap), PlanFault::content_cycle(vec![0, 1]));
 
-    #[test]
-    fn two_documents_exchanging_places_are_a_content_cycle() {
-        let operations = [moving("a.md", "b.md"), moving("b.md", "a.md")];
-        assert_eq!(fault(&operations), PlanFault::content_cycle(vec![0, 1]));
-    }
-
-    #[test]
-    fn a_longer_chain_of_moves_back_to_its_start_is_a_content_cycle() {
-        let operations = [
+        let chain = [
             moving("a.md", "b.md"),
             moving("b.md", "c.md"),
             moving("c.md", "a.md"),
         ];
-        assert_eq!(fault(&operations), PlanFault::content_cycle(vec![0, 1, 2]));
+        assert_eq!(fault(&chain), PlanFault::content_cycle(vec![0, 1, 2]));
     }
 
     #[test]
-    fn a_move_runs_after_the_operation_vacating_its_destination() {
-        let operations = [moving("a.md", "b.md"), moving("b.md", "c.md")];
-        assert_eq!(order(&operations), vec![1, 0]);
-        let operations = [moving("a.md", "b.md"), delete("b.md")];
-        assert_eq!(order(&operations), vec![1, 0]);
+    fn moves_and_creates_wait_only_when_the_destination_is_occupied() {
+        assert_eq!(
+            order(&[moving("a.md", "b.md"), moving("b.md", "c.md")]),
+            vec![1, 0]
+        );
+        assert_eq!(order(&[moving("a.md", "b.md"), delete("b.md")]), vec![1, 0]);
+        assert_eq!(
+            order(&[
+                Operation::new(OperationKind::create_document(path("a.md"), "new")),
+                moving("a.md", "e.md"),
+            ]),
+            vec![1, 0]
+        );
+        assert_eq!(
+            order(&[moving("a.md", "e.md"), moving("e.md", "f.md")]),
+            vec![0, 1]
+        );
+        assert_eq!(
+            order(&[moving("a.md", "e.md"), moving("e.md", "a.md")]),
+            vec![0, 1]
+        );
     }
 
     #[test]
-    fn a_create_runs_after_the_operation_vacating_its_name() {
-        let operations = [
-            Operation::new(OperationKind::create_document(path("a.md"), "new")),
-            moving("a.md", "e.md"),
-        ];
-        assert_eq!(order(&operations), vec![1, 0]);
-    }
-
-    #[test]
-    fn a_name_nothing_stands_at_waits_for_nothing_that_vacates_it() {
-        let operations = [moving("a.md", "e.md"), moving("e.md", "f.md")];
-        assert_eq!(order(&operations), vec![0, 1]);
-        let operations = [moving("a.md", "e.md"), moving("e.md", "a.md")];
-        assert_eq!(order(&operations), vec![0, 1]);
-    }
-
-    #[test]
-    fn a_requirement_already_met_orders_nothing() {
-        let operations = [delete("a.md").with_requires(vec![id("landed")])];
+    fn requirements_met_ids_and_subset_filtering_govern_execution_order() {
+        let met_ops = [delete("a.md").with_requires(vec![id("landed")])];
         let met = BTreeSet::from([id("landed")]);
-        let dependencies = dependencies(&operations, &met, &vault()).expect("a sound shape");
-        assert_eq!(dependencies.order(|_| true), vec![0]);
-    }
+        let met_deps = dependencies(&met_ops, &met, &vault()).expect("a sound shape");
+        assert_eq!(met_deps.order(|_| true), vec![0]);
 
-    #[test]
-    fn an_operation_runs_after_what_it_requires_and_otherwise_in_plan_order() {
-        let operations = [
+        let ordered = [
             delete("a.md").with_requires(vec![id("c")]),
             delete("b.md"),
             delete("c.md").with_id(id("c")),
             delete("d.md"),
         ];
-        assert_eq!(order(&operations), vec![1, 2, 0, 3]);
-    }
+        assert_eq!(order(&ordered), vec![1, 2, 0, 3]);
 
-    #[test]
-    fn an_order_keeps_only_the_included_operations() {
-        let operations = [
+        let filtered = [
             moving("a.md", "b.md"),
             moving("b.md", "c.md"),
             delete("d.md"),
         ];
-        let dependencies =
-            dependencies(&operations, &BTreeSet::new(), &vault()).expect("a sound shape");
-        assert_eq!(dependencies.order(|position| position != 1), vec![0, 2]);
+        let filtered_deps =
+            dependencies(&filtered, &BTreeSet::new(), &vault()).expect("a sound shape");
+        assert_eq!(filtered_deps.order(|position| position != 1), vec![0, 2]);
     }
 }

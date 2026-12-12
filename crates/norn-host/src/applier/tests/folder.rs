@@ -51,82 +51,20 @@ impl Fixture {
     }
 }
 
-/// **A folder move names every file it leaves behind**: an attachment, a
-/// file the vault does not read, and a link the vault's walk does not
-/// follow, each at the spelling the tree lists, in path order.
+/// **A folder move keeps co-moved relative links, removes emptied folders,
+/// and reports every file it leaves behind** (attachments, non-documents,
+/// and symlinks) while leaving non-empty folders standing.
 #[test]
-fn names_every_file_left_behind() {
-    let fixture = Fixture::new(&[
-        ("notes/a.md", "A\n"),
-        ("notes/img.png", "png"),
-        ("notes/deep/data.csv", "1,2\n"),
-    ]);
-    std::os::unix::fs::symlink("a.md", fixture.vault.join("notes/link.md")).expect("a link");
-    let resolution = fixture.expanded(vec![moving_folder("notes", "archive")]);
-    assert_eq!(
-        resolution.forecast.left_behind,
-        vec![
-            file("notes/deep/data.csv"),
-            file("notes/img.png"),
-            file("notes/link.md"),
-        ]
-    );
-    assert_eq!(resolution.plan.operations.len(), 1);
-}
-
-/// **Relative links between documents one folder move carries together
-/// stay as written**: each still names the same document from where both
-/// land, so the move generates no cascade, while a path link from outside
-/// the folder follows, and a suffix link the move leaves naming the same
-/// document stays (ADR 0040).
-#[test]
-fn relative_links_between_co_moved_documents_stay() {
+fn a_folder_move_keeps_co_moved_links_removes_emptied_folders_and_lists_left_behind() {
     let mut fixture = Fixture::new(&[
         ("notes/a.md", "[b](./sub/b.md) [[b]]\n"),
         ("notes/sub/b.md", "[a](../a.md) [[a]]\n"),
         ("h.md", "[a](./notes/a.md) [s](notes/a.md)\n"),
-    ]);
-    let resolution = fixture.expanded(vec![moving_folder("notes", "archive/notes")]);
-    let cascades: Vec<_> = resolution
-        .plan
-        .operations
-        .iter()
-        .map(|operation| operation.cascade.clone())
-        .collect();
-    assert_eq!(
-        cascades,
-        [
-            vec![norn_wire::LinkRewrite::new(
-                path("h.md"),
-                norn_wire::LinkFamily::Markdown,
-                "./notes/a.md",
-                "./archive/notes/a.md",
-            )],
-            vec![],
-        ]
-    );
-    applied(fixture.apply(resolution.plan));
-    assert_eq!(
-        fixture.read("archive/notes/a.md").as_deref(),
-        Some("[b](./sub/b.md) [[b]]\n")
-    );
-    assert_eq!(
-        fixture.read("archive/notes/sub/b.md").as_deref(),
-        Some("[a](../a.md) [[a]]\n")
-    );
-    fixture.assert_store_is_a_build_from_zero();
-}
-
-/// **A folder move removes the folders it empties**, and a folder still
-/// holding a file it left behind stays, holding it.
-#[test]
-fn a_folder_move_removes_what_it_empties() {
-    let mut fixture = Fixture::new(&[
-        ("notes/a.md", "A\n"),
-        ("notes/sub/b.md", "B\n"),
         ("keep/c.md", "C\n"),
         ("keep/img.png", "png"),
+        ("keep/deep/data.csv", "1,2\n"),
     ]);
+    std::os::unix::fs::symlink("c.md", fixture.vault.join("keep/link.md")).expect("a link");
     let resolution = fixture.expanded(vec![
         moving_folder("notes", "archive/notes"),
         moving_folder("keep", "archive/keep"),
@@ -138,13 +76,43 @@ fn a_folder_move_removes_what_it_empties() {
             FolderPath::new("notes/sub").expect("a folder path"),
         ]
     );
-    assert_eq!(resolution.forecast.left_behind, vec![file("keep/img.png")]);
+    assert_eq!(
+        resolution.forecast.left_behind,
+        vec![
+            file("keep/deep/data.csv"),
+            file("keep/img.png"),
+            file("keep/link.md"),
+        ]
+    );
+    let cascades: Vec<_> = resolution
+        .plan
+        .operations
+        .iter()
+        .map(|operation| operation.cascade.clone())
+        .collect();
+    assert_eq!(
+        cascades,
+        [
+            vec![LinkRewrite::new(
+                path("h.md"),
+                LinkFamily::Markdown,
+                "./notes/a.md",
+                "./archive/notes/a.md",
+            )],
+            vec![],
+            vec![],
+        ]
+    );
     applied(fixture.apply(resolution.plan));
     assert!(!fixture.vault.join("notes").exists());
     assert_eq!(fixture.read("keep/img.png").as_deref(), Some("png"));
     assert_eq!(
+        fixture.read("archive/notes/a.md").as_deref(),
+        Some("[b](./sub/b.md) [[b]]\n")
+    );
+    assert_eq!(
         fixture.read("archive/notes/sub/b.md").as_deref(),
-        Some("B\n")
+        Some("[a](../a.md) [[a]]\n")
     );
     assert_eq!(fixture.read("archive/keep/c.md").as_deref(), Some("C\n"));
     fixture.assert_store_is_a_build_from_zero();

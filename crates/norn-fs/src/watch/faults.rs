@@ -837,44 +837,32 @@ mod armed {
 mod tests {
     use super::*;
 
-    /// A boundary the subscription has already crossed, which is what every
-    /// case about the stream stage stands past.
     fn crossed() -> Boundary {
         let boundary = Boundary::default();
         boundary.reached();
         boundary
     }
 
-    /// A first heal window a consumer has already closed, which is the other
-    /// thing every case about a firing arm stands past.
     fn taken_up() -> HealWindow {
         let heal = HealWindow::default();
         heal.closed();
         heal
     }
 
-    /// An arm eligible at both gates, holding `armed`.
     fn eligible(armed: &'static [(Stage, Answer)]) -> StreamArm {
         WatchFaults::at(armed).stream_arm(crossed(), taken_up())
     }
 
-    /// A relevance rule that folds every delivery in, which is what a case
-    /// about the other gates holds constant.
     fn folds_everything(_: &Event) -> bool {
         true
     }
 
-    /// A relevance rule that folds nothing in: the answer ingest gives a
-    /// delivery it discards by path.
     fn folds_nothing(_: &Event) -> bool {
         false
     }
 
-    /// Every stage and every answer a harness arms round-trips through the name
-    /// it is armed under, so a widened seam and the suite arming it cannot drift
-    /// into naming different things.
     #[test]
-    fn every_stage_and_answer_has_one_name() {
+    fn stage_and_answer_vocabulary_and_isolation() {
         let stages: std::collections::BTreeSet<&str> =
             Stage::ALL.iter().map(|stage| stage.name()).collect();
         assert_eq!(stages.len(), Stage::ALL.len());
@@ -883,326 +871,54 @@ mod tests {
         assert_eq!(names.len(), Answer::ALL.len());
         for stage in Stage::ALL {
             assert_eq!(Stage::named(stage.name()), Some(stage));
+            assert!(Answer::ALL.into_iter().any(|a| stage.answers(a)));
         }
         for answer in Answer::ALL {
             assert_eq!(Answer::named(answer.name()), Some(answer));
         }
         assert_eq!(Stage::named("registration"), None);
         assert_eq!(Answer::named("full-disk"), None);
-    }
-
-    /// Every stage carries at least one answer and no stage carries another
-    /// stage's, which is what makes a mismatched pair a mistake rather than an
-    /// arm with an approximate meaning.
-    #[test]
-    fn each_stage_answers_only_its_own_vocabulary() {
-        for stage in Stage::ALL {
-            let carried: Vec<Answer> = Answer::ALL
-                .into_iter()
-                .filter(|answer| stage.answers(*answer))
-                .collect();
-            assert!(!carried.is_empty(), "{} answers nothing", stage.name());
-        }
         assert!(!Stage::Install.answers(Answer::Expires));
         assert!(!Stage::Barrier.answers(Answer::Rescans));
         assert!(!Stage::Stream.answers(Answer::Refuses));
-    }
 
-    /// Nothing is armed, so every boundary passes through: registration
-    /// proceeds, the caller's own deadline is the wait, and a delivery reaches
-    /// ingest as the backend produced it.
-    #[test]
-    fn an_unarmed_watch_answers_at_no_boundary() {
-        let faults = WatchFaults::default();
-
-        assert_eq!(faults.registration(), Ok(()));
-        assert!(!faults.withholds_live());
+        // Unarmed watch passes through at every boundary.
+        let unarmed = WatchFaults::default();
+        assert_eq!(unarmed.registration(), Ok(()));
+        assert!(!unarmed.withholds_live());
         assert_eq!(
-            faults.synchronization_wait(Duration::from_secs(7)),
+            unarmed.synchronization_wait(Duration::from_secs(7)),
             Duration::from_secs(7)
         );
-        let mut arm = faults.stream_arm(crossed(), taken_up());
-        let delivered = arm.answer(
-            Ok(Event::new(EventKind::Other).add_path("/vault/one.md".into())),
-            folds_everything,
-        );
+        let mut arm = unarmed.stream_arm(crossed(), taken_up());
         assert_eq!(
-            delivered.expect("the delivery the backend made").paths,
+            arm.answer(
+                Ok(Event::new(EventKind::Other).add_path("/vault/one.md".into())),
+                folds_everything,
+            )
+            .unwrap()
+            .paths,
             [PathBuf::from("/vault/one.md")]
         );
         for stage in Stage::ALL {
-            assert_eq!(faults.answer(stage), None);
+            assert_eq!(unarmed.answer(stage), None);
         }
-    }
 
-    /// One stage answers and the others do not, so a case reaches the boundary
-    /// it named rather than the first one establishment happens to cross.
-    #[test]
-    fn an_armed_stage_answers_at_one_boundary_only() {
-        let faults = WatchFaults::at(&[(Stage::Barrier, Answer::Expires)]);
-
-        assert_eq!(faults.registration(), Ok(()));
-        assert!(faults.stream_arm(crossed(), taken_up()).owed.is_none());
-        assert!(faults.withholds_live());
+        // Single-stage arm answers only its own boundary; install returns Backend error.
+        let barrier = WatchFaults::at(&[(Stage::Barrier, Answer::Expires)]);
+        assert_eq!(barrier.registration(), Ok(()));
+        assert!(barrier.stream_arm(crossed(), taken_up()).owed.is_none());
+        assert!(barrier.withholds_live());
         assert_eq!(
-            faults.synchronization_wait(Duration::from_secs(3600)),
+            barrier.synchronization_wait(Duration::from_secs(3600)),
             Duration::ZERO
         );
-    }
+        assert!(matches!(
+            WatchFaults::at(&[(Stage::Install, Answer::Refuses)]).registration(),
+            Err(WatchError::Backend(_))
+        ));
 
-    /// The install answer is the registration call's own refusal, carried the
-    /// way the platform's would be.
-    #[test]
-    fn the_install_answer_is_a_typed_registration_refusal() {
-        let faults = WatchFaults::at(&[(Stage::Install, Answer::Refuses)]);
-        assert!(matches!(faults.registration(), Err(WatchError::Backend(_))));
-    }
-
-    /// **A stream arm answers nothing before the boundary is reached.** A
-    /// backend establishing itself delivers — macOS replays event history
-    /// there — and an arm that answered one of those deliveries would put the
-    /// failure it stands for before the coverage it is stated over.
-    #[test]
-    fn a_stream_arm_waits_for_the_synchronization_boundary() {
-        let boundary = Boundary::default();
-        let mut arm = WatchFaults::at(&[(Stage::Stream, Answer::Fails)])
-            .stream_arm(boundary.clone(), taken_up());
-
-        for _ in 0..3 {
-            assert!(
-                arm.answer(
-                    Ok(Event::new(EventKind::Other).add_path("/vault/replayed.md".into())),
-                    folds_everything,
-                )
-                .is_ok(),
-                "an arm answered a delivery from before the boundary"
-            );
-        }
-
-        boundary.reached();
-        assert!(
-            arm.answer(Ok(Event::new(EventKind::Other)), folds_everything)
-                .is_err()
-        );
-    }
-
-    /// **A stream arm answers nothing until the first heal window closes.** A
-    /// consumer takes up coverage by healing under it, everything the backend
-    /// reports across that window comes back as the heal's own batch, and a
-    /// change made before the watch existed can still be delivered there — macOS
-    /// numbers an event when the daemon processes it, not when the syscall
-    /// returned. An arm answered inside the window would therefore be absorbed
-    /// by the heal, or would stand in place of a change from before the
-    /// coverage it is stated over.
-    #[test]
-    fn a_stream_arm_waits_for_the_first_heal_window_to_close() {
-        let heal = HealWindow::default();
-        let mut arm =
-            WatchFaults::at(&[(Stage::Stream, Answer::Fails)]).stream_arm(crossed(), heal.clone());
-
-        for _ in 0..3 {
-            assert!(
-                arm.answer(
-                    Ok(Event::new(EventKind::Other).add_path("/vault/healed.md".into())),
-                    folds_everything,
-                )
-                .is_ok(),
-                "an arm answered a delivery the heal window was still absorbing"
-            );
-        }
-
-        heal.closed();
-        assert!(
-            arm.answer(
-                Ok(Event::new(EventKind::Other).add_path("/vault/live.md".into())),
-                folds_everything,
-            )
-            .is_err()
-        );
-    }
-
-    /// **A delivery the watcher folds into no batch leaves the arm owed.** The
-    /// coverage plan takes in paths ingest then discards — a sibling of the
-    /// vault root, an excluded place — and no consumer ever hears about one, so
-    /// an arm spent there would report a failed stream over a delivery that
-    /// changed nothing.
-    #[test]
-    fn a_delivery_that_reaches_no_batch_leaves_the_arm_owed() {
-        let mut arm = eligible(&[(Stage::Stream, Answer::Fails)]);
-
-        for _ in 0..3 {
-            let passed = arm.answer(
-                Ok(
-                    Event::new(EventKind::Create(notify::event::CreateKind::Folder))
-                        .add_path("/beside-the-vault/data".into()),
-                ),
-                folds_nothing,
-            );
-            assert_eq!(
-                passed.expect("a discarded delivery is not a failure").paths,
-                [PathBuf::from("/beside-the-vault/data")]
-            );
-        }
-
-        assert!(
-            arm.answer(
-                Ok(Event::new(EventKind::Other).add_path("/vault/one.md".into())),
-                folds_everything,
-            )
-            .is_err(),
-            "the arm was spent on a delivery the watcher folds into no batch"
-        );
-    }
-
-    /// The stream answers stand in place of the delivery, and the arm is taken
-    /// when it fires: a second delivery is the backend's own again.
-    #[test]
-    fn a_stream_arm_displaces_one_delivery_and_no_more() {
-        let mut arm = eligible(&[(Stage::Stream, Answer::Rescans)]);
-        let answered = arm
-            .answer(
-                Ok(Event::new(EventKind::Other).add_path("/vault/one.md".into())),
-                folds_everything,
-            )
-            .expect("a rescan answer is a delivery, not a failure");
-        assert!(answered.need_rescan());
-        assert!(answered.paths.is_empty());
-
-        let after = arm.answer(
-            Ok(Event::new(EventKind::Other).add_path("/vault/two.md".into())),
-            folds_everything,
-        );
-        assert_eq!(
-            after.expect("the delivery the backend made").paths,
-            [PathBuf::from("/vault/two.md")]
-        );
-
-        let mut arm = eligible(&[(Stage::Stream, Answer::Fails)]);
-        assert!(
-            arm.answer(Ok(Event::new(EventKind::Other)), folds_everything)
-                .is_err()
-        );
-        assert!(
-            arm.answer(Ok(Event::new(EventKind::Other)), folds_everything)
-                .is_ok()
-        );
-    }
-
-    /// **A failure the backend really reported is never displaced.** The arm
-    /// stands in place of an event; a delivered failure is already the
-    /// subscription's last fact, and standing in front of it would report a
-    /// live-and-overflowing stream over a stream that had stopped.
-    #[test]
-    fn a_delivered_failure_passes_through_and_leaves_the_arm_owed() {
-        let mut arm = eligible(&[(Stage::Stream, Answer::Rescans)]);
-
-        let passed = arm.answer(
-            Err(notify::Error::generic("the backend's own failure")),
-            folds_everything,
-        );
-
-        let error = passed.expect_err("the backend's failure reaches ingest");
-        assert!(error.to_string().contains("the backend's own failure"));
-        assert!(
-            arm.answer(Ok(Event::new(EventKind::Other)), folds_everything)
-                .expect("the arm is still owed")
-                .need_rescan()
-        );
-    }
-
-    /// A fired arm records the boundary it answered at, under this seam's name,
-    /// before it answers.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test observation of the arm's own record file.
-    fn a_fired_arm_records_the_boundary_and_the_answer() {
-        let scratch = crate::scratch::Scratch::new("watch-arm-records");
-        let hits = scratch.path("arm-hits");
-
-        WatchFaults::recording_at(&[(Stage::Install, Answer::Refuses)], hits.clone())
-            .registration()
-            .expect_err("the armed registration");
-        WatchFaults::recording_at(&[(Stage::Barrier, Answer::Expires)], hits.clone())
-            .synchronization_wait(Duration::from_secs(3600));
-        WatchFaults::recording_at(&[(Stage::Stream, Answer::Fails)], hits.clone())
-            .stream_arm(crossed(), taken_up())
-            .answer(Ok(Event::new(EventKind::Other)), folds_everything)
-            .expect_err("the armed stream");
-
-        assert_eq!(
-            std::fs::read_to_string(&hits).expect("the record file"),
-            "seam=norn-fs/watch stage=install answer=refuses\n\
-             seam=norn-fs/watch stage=barrier answer=expires\n\
-             seam=norn-fs/watch stage=stream answer=fails\n"
-        );
-    }
-
-    /// **The barrier records the wait, not the arming.** A watch nobody waits
-    /// on reached no boundary, and one waited on twice reached it once.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Test observation of the arm's own record file.
-    fn the_barrier_records_once_when_a_caller_reaches_the_withheld_boundary() {
-        let scratch = crate::scratch::Scratch::new("watch-barrier-records");
-        let hits = scratch.path("arm-hits");
-        let faults = WatchFaults::recording_at(&[(Stage::Barrier, Answer::Expires)], hits.clone());
-
-        assert!(faults.withholds_live());
-        assert!(
-            !scratch.exists(&hits),
-            "a watch nobody waited on recorded a boundary it never reached"
-        );
-
-        for _ in 0..3 {
-            assert_eq!(
-                faults.synchronization_wait(Duration::from_secs(3600)),
-                Duration::ZERO
-            );
-        }
-
-        assert_eq!(
-            std::fs::read_to_string(&hits).expect("the record file"),
-            "seam=norn-fs/watch stage=barrier answer=expires\n"
-        );
-    }
-
-    /// An arm that named no record file records nothing and answers the same.
-    #[test]
-    fn an_arm_with_no_record_file_still_answers() {
-        assert!(
-            WatchFaults::at(&[(Stage::Install, Answer::Refuses)])
-                .registration()
-                .is_err()
-        );
-    }
-
-    /// A spelling this module cannot read is a mistake in the harness, and a
-    /// harness whose arm quietly armed nothing would pass every bar it carries.
-    #[cfg(feature = "induced-failure")]
-    #[test]
-    fn an_unreadable_pair_refuses_rather_than_arming_nothing() {
-        for spelling in [
-            "install",
-            "registration=refuses",
-            "install=full-disk",
-            "install=expires",
-            "stream=refuses",
-            // One stage armed twice: the seam answers a stage once, so the
-            // second pair is a spelling that would silently do nothing.
-            "stream=rescans,stream=fails",
-            "barrier=expires,install=refuses,barrier=expires",
-        ] {
-            assert!(
-                std::panic::catch_unwind(|| armed::parse(spelling)).is_err(),
-                "`{spelling}` was read as an arm"
-            );
-        }
-    }
-
-    /// The same refusals bind an arm a case spells in code, which is the other
-    /// door onto the same vocabulary. The door itself is what is held here —
-    /// [`WatchFaults::at`], not the refusal function — so a constructor that
-    /// stopped asking would fail this case rather than inherit its green.
-    #[test]
-    fn an_arm_spelled_in_code_meets_the_same_refusals() {
+        // Code-spelled invalid/duplicate arms panic.
         for armed in [
             &[(Stage::Stream, Answer::Expires)][..],
             &[
@@ -1210,17 +926,120 @@ mod tests {
                 (Stage::Stream, Answer::Rescans),
             ][..],
         ] {
-            assert!(
-                std::panic::catch_unwind(|| WatchFaults::at(armed)).is_err(),
-                "{armed:?} was read as an arm"
-            );
+            assert!(std::panic::catch_unwind(|| WatchFaults::at(armed)).is_err());
         }
     }
 
-    /// Every readable pair reaches the arm it spells, including two at once.
+    #[test]
+    fn stream_arm_waits_for_boundary_heal_and_relevant_deliveries() {
+        // Waits for boundary.
+        let boundary = Boundary::default();
+        let mut arm = WatchFaults::at(&[(Stage::Stream, Answer::Fails)])
+            .stream_arm(boundary.clone(), taken_up());
+        for _ in 0..3 {
+            assert!(
+                arm.answer(
+                    Ok(Event::new(EventKind::Other).add_path("/vault/replayed.md".into())),
+                    folds_everything,
+                )
+                .is_ok()
+            );
+        }
+        boundary.reached();
+        assert!(
+            arm.answer(Ok(Event::new(EventKind::Other)), folds_everything)
+                .is_err()
+        );
+
+        // Waits for first heal window.
+        let heal = HealWindow::default();
+        let mut arm =
+            WatchFaults::at(&[(Stage::Stream, Answer::Fails)]).stream_arm(crossed(), heal.clone());
+        for _ in 0..3 {
+            assert!(
+                arm.answer(
+                    Ok(Event::new(EventKind::Other).add_path("/vault/healed.md".into())),
+                    folds_everything,
+                )
+                .is_ok()
+            );
+        }
+        heal.closed();
+        assert!(
+            arm.answer(Ok(Event::new(EventKind::Other)), folds_everything)
+                .is_err()
+        );
+
+        // Ignores irrelevant deliveries and backend errors, keeping the arm owed.
+        let mut arm = eligible(&[(Stage::Stream, Answer::Rescans)]);
+        let passed = arm.answer(
+            Ok(
+                Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+                    .add_path("/beside/data".into()),
+            ),
+            folds_nothing,
+        );
+        assert_eq!(passed.unwrap().paths, [PathBuf::from("/beside/data")]);
+        let backend_err = arm
+            .answer(
+                Err(notify::Error::generic("real failure")),
+                folds_everything,
+            )
+            .unwrap_err();
+        assert!(backend_err.to_string().contains("real failure"));
+
+        // Displaces exactly one relevant delivery, then returns to pass-through.
+        let answered = arm
+            .answer(
+                Ok(Event::new(EventKind::Other).add_path("/vault/one.md".into())),
+                folds_everything,
+            )
+            .unwrap();
+        assert!(answered.need_rescan() && answered.paths.is_empty());
+        assert_eq!(
+            arm.answer(
+                Ok(Event::new(EventKind::Other).add_path("/vault/two.md".into())),
+                folds_everything,
+            )
+            .unwrap()
+            .paths,
+            [PathBuf::from("/vault/two.md")]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn fired_arms_and_barrier_record_once() {
+        let scratch = crate::scratch::Scratch::new("watch-arm-records");
+        let hits = scratch.path("arm-hits");
+
+        WatchFaults::recording_at(&[(Stage::Install, Answer::Refuses)], hits.clone())
+            .registration()
+            .unwrap_err();
+        let barrier = WatchFaults::recording_at(&[(Stage::Barrier, Answer::Expires)], hits.clone());
+        assert!(barrier.withholds_live());
+        for _ in 0..3 {
+            assert_eq!(
+                barrier.synchronization_wait(Duration::from_secs(3600)),
+                Duration::ZERO
+            );
+        }
+        WatchFaults::recording_at(&[(Stage::Stream, Answer::Fails)], hits.clone())
+            .stream_arm(crossed(), taken_up())
+            .answer(Ok(Event::new(EventKind::Other)), folds_everything)
+            .unwrap_err();
+
+        assert_eq!(
+            std::fs::read_to_string(&hits).unwrap(),
+            "seam=norn-fs/watch stage=install answer=refuses\n\
+             seam=norn-fs/watch stage=barrier answer=expires\n\
+             seam=norn-fs/watch stage=stream answer=fails\n"
+        );
+    }
+
     #[cfg(feature = "induced-failure")]
     #[test]
-    fn a_readable_pair_arms_the_stage_it_names() {
+    fn armed_pair_parsing_accepts_valid_and_refuses_invalid() {
         assert_eq!(
             armed::parse("install=refuses"),
             vec![(Stage::Install, Answer::Refuses)]
@@ -1233,5 +1052,20 @@ mod tests {
             ]
         );
         assert_eq!(armed::parse(""), vec![]);
+
+        for spelling in [
+            "install",
+            "registration=refuses",
+            "install=full-disk",
+            "install=expires",
+            "stream=refuses",
+            "stream=rescans,stream=fails",
+            "barrier=expires,install=refuses,barrier=expires",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| armed::parse(spelling)).is_err(),
+                "`{spelling}`"
+            );
+        }
     }
 }

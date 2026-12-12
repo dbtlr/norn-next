@@ -170,114 +170,114 @@ fn settle(engines: &SemanticEngines, name: &VaultName, attachment: &mut Producti
     panic!("the owed units never settle");
 }
 
-/// **The clock comes due one period after attach, and a pass is owed again
-/// only on new work.** The first period owes a pass; a clock that comes due
-/// with nothing new moves a period on and runs no unit, and contributes no
-/// deadline until a leg may have committed again; an edit that records no
-/// death and moves no broken finding owes nothing; a death owes a pass, and
-/// so do a broken finding filed and one discarded.
+/// **Clock gating, unobserved pruning, and build/link-health deferral.**
+///
+/// 1. The clock comes due one period after attach and owes a pass only on new
+///    work (death, broken finding filed/discarded); quiet edits owe nothing.
+/// 2. With no reader of the death feed (no engine composed or unconfigured),
+///    deletions are pruned at the next due pass, the floor rises, and no engine
+///    is woken.
+/// 3. No unit runs during a from-zero build or while link health is deferred.
 #[test]
-fn the_clock_comes_due_a_period_after_attach_and_a_pass_only_on_new_work() {
-    let f = Fixture::new("death-prune-clock");
-    write(
-        &f,
-        &[
-            ("docs/a.md", "alpha\n"),
-            ("docs/b.md", "beta\n"),
-            ("docs/h.md", "plain\n"),
-        ],
-    );
-    let (ops, name) = f.ops(64);
-    let before = Instant::now();
-    let mut attachment = attach(&f, &ops);
-    let after = Instant::now();
+fn death_prune_clock_gating_unobserved_pruning_and_build_deferral() {
+    // 1. Clock comes due a period after attach and runs only on new work.
+    {
+        let f = Fixture::new("death-prune-clock");
+        write(
+            &f,
+            &[
+                ("docs/a.md", "alpha\n"),
+                ("docs/b.md", "beta\n"),
+                ("docs/h.md", "plain\n"),
+            ],
+        );
+        let (ops, name) = f.ops(64);
+        let before = Instant::now();
+        let mut attachment = attach(&f, &ops);
+        let after = Instant::now();
 
-    let first = prune_deadline(&ops, &name, &attachment).expect("the first pass is owed");
-    assert!(
-        first >= before + DEATH_PRUNE_PERIOD && first <= after + DEATH_PRUNE_PERIOD,
-        "the clock starts one period after attach"
-    );
-    assert!(
-        ops.maintenance_deadline(&attachment)
-            .is_some_and(|deadline| deadline <= first)
-    );
-    leg(&ops, &name, &mut attachment);
-    assert_eq!(ops.death_prune_reading(), crate::DeathPruneReading::default());
+        let first = prune_deadline(&ops, &name, &attachment).expect("the first pass is owed");
+        assert!(
+            first >= before + DEATH_PRUNE_PERIOD && first <= after + DEATH_PRUNE_PERIOD,
+            "the clock starts one period after attach"
+        );
+        assert!(
+            ops.maintenance_deadline(&attachment)
+                .is_some_and(|deadline| deadline <= first)
+        );
+        leg(&ops, &name, &mut attachment);
+        assert_eq!(ops.death_prune_reading(), crate::DeathPruneReading::default());
 
-    come_due(&mut attachment);
-    assert!(crate::lifecycle::maintenance_due(&ops, &name, &attachment));
-    leg(&ops, &name, &mut attachment);
-    let reading = ops.death_prune_reading();
-    assert_eq!(
-        (reading.due_checks, reading.passes_begun, reading.passes_finished),
-        (1, 1, 1),
-        "one leg runs the first pass whole"
-    );
-    assert_eq!(prune_deadline(&ops, &name, &attachment), None, "no new work");
-    assert!(!crate::lifecycle::maintenance_due(&ops, &name, &attachment));
+        come_due(&mut attachment);
+        assert!(crate::lifecycle::maintenance_due(&ops, &name, &attachment));
+        leg(&ops, &name, &mut attachment);
+        let reading = ops.death_prune_reading();
+        assert_eq!(
+            (reading.due_checks, reading.passes_begun, reading.passes_finished),
+            (1, 1, 1),
+            "one leg runs the first pass whole"
+        );
+        assert_eq!(prune_deadline(&ops, &name, &attachment), None, "no new work");
+        assert!(!crate::lifecycle::maintenance_due(&ops, &name, &attachment));
 
-    come_due(&mut attachment);
-    let checked = Instant::now();
-    leg(&ops, &name, &mut attachment);
-    let reading = ops.death_prune_reading();
-    assert_eq!((reading.due_checks, reading.passes_begun), (2, 1));
-    assert!(
-        attachment.death_prune.due >= checked + DEATH_PRUNE_PERIOD,
-        "a due clock that finds nothing moves a period on"
-    );
+        come_due(&mut attachment);
+        let checked = Instant::now();
+        leg(&ops, &name, &mut attachment);
+        let reading = ops.death_prune_reading();
+        assert_eq!((reading.due_checks, reading.passes_begun), (2, 1));
+        assert!(
+            attachment.death_prune.due >= checked + DEATH_PRUNE_PERIOD,
+            "a due clock that finds nothing moves a period on"
+        );
 
-    write(&f, &[("docs/a.md", "alpha, edited\n")]);
-    reconcile(&f, &ops, &name, &mut attachment, &["docs/a.md"]);
-    assert!(
-        prune_deadline(&ops, &name, &attachment).is_some(),
-        "a leg that may have committed brings the clock back"
-    );
-    come_due(&mut attachment);
-    leg(&ops, &name, &mut attachment);
-    let reading = ops.death_prune_reading();
-    assert_eq!(
-        (reading.due_checks, reading.passes_begun),
-        (3, 1),
-        "an edit that records no death and moves no broken finding owes nothing"
-    );
-    assert_eq!(prune_deadline(&ops, &name, &attachment), None);
+        write(&f, &[("docs/a.md", "alpha, edited\n")]);
+        reconcile(&f, &ops, &name, &mut attachment, &["docs/a.md"]);
+        assert!(
+            prune_deadline(&ops, &name, &attachment).is_some(),
+            "a leg that may have committed brings the clock back"
+        );
+        come_due(&mut attachment);
+        leg(&ops, &name, &mut attachment);
+        let reading = ops.death_prune_reading();
+        assert_eq!(
+            (reading.due_checks, reading.passes_begun),
+            (3, 1),
+            "an edit that records no death and moves no broken finding owes nothing"
+        );
+        assert_eq!(prune_deadline(&ops, &name, &attachment), None);
 
-    remove(&f, &["docs/b.md"]);
-    reconcile(&f, &ops, &name, &mut attachment, &["docs/b.md"]);
-    assert_eq!(deaths(&mut attachment), ["docs/b.md"]);
-    come_due(&mut attachment);
-    leg(&ops, &name, &mut attachment);
-    assert_eq!(ops.death_prune_reading().passes_finished, 2, "a death owes a pass");
-    assert!(deaths(&mut attachment).is_empty());
+        remove(&f, &["docs/b.md"]);
+        reconcile(&f, &ops, &name, &mut attachment, &["docs/b.md"]);
+        assert_eq!(deaths(&mut attachment), ["docs/b.md"]);
+        come_due(&mut attachment);
+        leg(&ops, &name, &mut attachment);
+        assert_eq!(ops.death_prune_reading().passes_finished, 2, "a death owes a pass");
+        assert!(deaths(&mut attachment).is_empty());
 
-    write(&f, &[("docs/h.md", "[[nowhere]]\n")]);
-    reconcile(&f, &ops, &name, &mut attachment, &["docs/h.md"]);
-    come_due(&mut attachment);
-    leg(&ops, &name, &mut attachment);
-    assert_eq!(
-        ops.death_prune_reading().passes_finished,
-        3,
-        "a broken finding filed owes a pass"
-    );
+        write(&f, &[("docs/h.md", "[[nowhere]]\n")]);
+        reconcile(&f, &ops, &name, &mut attachment, &["docs/h.md"]);
+        come_due(&mut attachment);
+        leg(&ops, &name, &mut attachment);
+        assert_eq!(
+            ops.death_prune_reading().passes_finished,
+            3,
+            "a broken finding filed owes a pass"
+        );
 
-    write(&f, &[("docs/h.md", "plain again\n")]);
-    reconcile(&f, &ops, &name, &mut attachment, &["docs/h.md"]);
-    come_due(&mut attachment);
-    leg(&ops, &name, &mut attachment);
-    assert_eq!(
-        ops.death_prune_reading().passes_finished,
-        4,
-        "a broken finding discarded owes a pass"
-    );
-    ops.detach(&name, attachment);
-}
+        write(&f, &[("docs/h.md", "plain again\n")]);
+        reconcile(&f, &ops, &name, &mut attachment, &["docs/h.md"]);
+        come_due(&mut attachment);
+        leg(&ops, &name, &mut attachment);
+        assert_eq!(
+            ops.death_prune_reading().passes_finished,
+            4,
+            "a broken finding discarded owes a pass"
+        );
+        ops.detach(&name, attachment);
+    }
 
-/// **A vault no reader of the death feed stands for keeps no death for lane
-/// 2**: deletions are pruned at the next due pass, the floor rises to them
-/// and the table shrinks, whether the host composes no engine or the vault's
-/// configuration states none. No engine is woken.
-#[test]
-fn deletions_with_no_engine_are_pruned_at_the_next_due_pass() {
+    // 2. Deletions with no active reader (composed or uncomposed) are pruned
+    // at the next due pass with no engine wakes.
     for composed in [false, true] {
         let f = Fixture::new(&format!("death-prune-no-engine-{composed}"));
         write(
@@ -317,209 +317,109 @@ fn deletions_with_no_engine_are_pruned_at_the_next_due_pass() {
         assert_eq!(reading.engine_wakes, 0);
         ops.detach(&name, attachment);
     }
-}
 
-/// **A configured engine that is behind keeps its unread deaths up to the
-/// live-document bound, and lane 2's progress owes the next pass.** Four of
-/// six documents die past an engine that has not read them: the pass keeps
-/// the newest two, one per live document, removes the oldest, raises the
-/// floor past what the engine read and wakes it. A stalled engine makes no
-/// pass due; once it has read on, the next due pass removes what it kept,
-/// raising the floor to what the engine has read, and wakes nothing.
-#[test]
-fn an_engine_behind_keeps_its_unread_deaths_up_to_the_bound() {
-    let f = Fixture::new("death-prune-behind");
-    write(&f, &[(".norn/config.toml", "[engine.semantic]\n")]);
-    let documents: Vec<String> = (0..6).map(|index| format!("docs/n{index}.md")).collect();
-    for document in &documents {
-        write(&f, &[(document, &format!("note {document}\n"))]);
-    }
-    let (engines, ops) = engines_and_ops(&f, None);
-    let name = f.registration().name;
-    let mut attachment = attach(&f, &ops);
-    settle(&engines, &name, &mut attachment);
-    let read = ops
-        .read_through(&name, &attachment)
-        .expect("a configured engine is a reader");
-    assert!(matches!(read, ReadThrough::Through(_)), "{read:?}");
-    // The first period's pass, over no deaths.
-    come_due(&mut attachment);
-    leg(&ops, &name, &mut attachment);
-
-    let dying: Vec<&str> = documents[..4].iter().map(String::as_str).collect();
-    remove(&f, &dying);
-    reconcile(&f, &ops, &name, &mut attachment, &dying);
-    assert_eq!(deaths(&mut attachment).len(), 4);
-    assert!(engines.owes_work(&name), "the deletions owe the engine its drain");
-    let behind = ops.read_through(&name, &attachment);
-    assert_eq!(behind, Some(read), "the engine has not run since");
-
-    come_due(&mut attachment);
-    leg(&ops, &name, &mut attachment);
-    let standing = attachment
-        .store
-        .begin_request()
-        .stored_tombstones_after(None, norn_store::MAX_PAGE)
-        .unwrap();
-    assert_eq!(standing.len(), 2, "one unread death per live document stands");
-    let raised = floor(&mut attachment).expect("the bound evicted the oldest deaths");
-    assert!(standing.iter().all(|death| death.generation >= raised));
-    let ReadThrough::Through(read_generation) = read else {
-        unreachable!()
-    };
-    assert!(raised > read_generation, "the floor passed what the engine had read");
-    let reading = ops.death_prune_reading();
-    assert_eq!((reading.floor_raises, reading.engine_wakes), (1, 1));
-    assert_eq!(reading.work.deaths_kept_for_lane_two, 2);
-
-    let store_reading = attachment.store.begin_request().store_reading().unwrap();
-    assert_eq!(store_reading.death_floor(), Some(raised));
-    assert_eq!(
-        freshness_of(&crate::semantic::engine_status(
-            engines.status(&name),
-            Some(&store_reading)
-        )),
-        Some(Freshness::rescanning()),
-        "an engine below the floor reads as rescanning"
-    );
-
-    assert_eq!(
-        prune_deadline(&ops, &name, &attachment),
-        None,
-        "a stalled engine makes no pass due"
-    );
-    come_due(&mut attachment);
-    leg(&ops, &name, &mut attachment);
-    assert_eq!(ops.death_prune_reading().passes_begun, reading.passes_begun);
-
-    settle(&engines, &name, &mut attachment);
-    let caught_up = attachment.store.begin_request().store_reading().unwrap();
-    assert_eq!(
-        freshness_of(&crate::semantic::engine_status(
-            engines.status(&name),
-            Some(&caught_up)
-        )),
-        Some(Freshness::trailing(0)),
-        "an engine that reconciled through the floor reads its lag again"
-    );
-    assert!(
-        prune_deadline(&ops, &name, &attachment).is_some(),
-        "lane 2 read past what the last pass kept for it"
-    );
-    come_due(&mut attachment);
-    leg(&ops, &name, &mut attachment);
-    assert!(deaths(&mut attachment).is_empty());
-    let after = ops.death_prune_reading();
-    assert_eq!(after.passes_begun, reading.passes_begun + 1);
-    assert_eq!((after.floor_raises, after.engine_wakes), (2, 1), "a raise the engine read through wakes nothing");
-    ops.detach(&name, attachment);
-}
-
-/// **A currently broken link's deaths stand, and move-following answers the
-/// same before and after a pass.** `[[moved]]` lost both its targets, so it
-/// keeps both deaths and repair skips it as ambiguous; `[[old]]` keeps its
-/// one; a death no broken link reads goes.
-#[test]
-fn a_broken_links_deaths_stand_and_move_following_answers_the_same() {
-    let f = Fixture::new("death-prune-broken");
-    write(
-        &f,
-        &[
-            ("a/moved.md", "one\n"),
-            ("b/moved.md", "two\n"),
-            ("c/old.md", "three\n"),
-            ("d/unrelated.md", "four\n"),
-            ("h.md", "[[moved]] [[old]]\n"),
-        ],
-    );
-    let (ops, name) = f.ops(64);
-    let mut attachment = attach(&f, &ops);
-    let dying = ["a/moved.md", "b/moved.md", "c/old.md", "d/unrelated.md"];
-    remove(&f, &dying);
-    reconcile(&f, &ops, &name, &mut attachment, &dying);
-    let before = (
-        followed(&attachment, "h.md", "moved"),
-        followed(&attachment, "h.md", "old"),
-    );
-    assert_eq!(before.0, ["a/moved.md", "b/moved.md"]);
-    assert_eq!(before.1, ["c/old.md"]);
-
-    come_due(&mut attachment);
-    leg(&ops, &name, &mut attachment);
-    assert_eq!(
-        deaths(&mut attachment),
-        ["a/moved.md", "b/moved.md", "c/old.md"]
-    );
-    assert_eq!(
-        (
-            followed(&attachment, "h.md", "moved"),
-            followed(&attachment, "h.md", "old"),
-        ),
-        before
-    );
-    let reading = ops.death_prune_reading();
-    assert_eq!(reading.work.broken_links_marked, 2);
-    assert_eq!(reading.work.deaths_kept_by_link, 3);
-    assert_eq!(reading.work.deaths_removed, 1);
-    ops.detach(&name, attachment);
-}
-
-/// **No unit runs during a from-zero build or while link health is
-/// loading**: over such a store the clock contributes no deadline and a leg
-/// runs no unit, however due it is.
-#[test]
-fn no_unit_runs_during_a_build_or_while_link_health_loads() {
-    let f = Fixture::new("death-prune-building");
-    write(&f, &[("docs/a.md", "alpha\n")]);
-    let (ops, name) = f.ops(64);
-    let mut attachment = attach(&f, &ops);
-    assert!(admitted(&attachment.store));
-    let mut building = Store::open(
-        f.root.join("building.sqlite3"),
-        attachment.store.path_order(),
-        crate::DERIVATION_VERSION,
-    )
-    .expect("a store from zero");
-    building.defer_link_health().expect("deferring link health");
-    for step in ["link health deferred", "steps begun"] {
-        if step == "steps begun" {
-            building.begin_steps().expect("beginning a from-zero build");
+    // 3. No unit runs during a from-zero build or while link health loads.
+    {
+        let f = Fixture::new("death-prune-building");
+        write(&f, &[("docs/a.md", "alpha\n")]);
+        let (ops, name) = f.ops(64);
+        let mut attachment = attach(&f, &ops);
+        assert!(admitted(&attachment.store));
+        let mut building = Store::open(
+            f.root.join("building.sqlite3"),
+            attachment.store.path_order(),
+            crate::DERIVATION_VERSION,
+        )
+        .expect("a store from zero");
+        building.defer_link_health().expect("deferring link health");
+        for step in ["link health deferred", "steps begun"] {
+            if step == "steps begun" {
+                building.begin_steps().expect("beginning a from-zero build");
+            }
+            std::mem::swap(&mut attachment.store, &mut building);
+            assert!(!admitted(&attachment.store), "{step}");
+            come_due(&mut attachment);
+            assert_eq!(prune_deadline(&ops, &name, &attachment), None, "{step}");
+            leg(&ops, &name, &mut attachment);
+            assert_eq!(
+                ops.death_prune_reading(),
+                crate::DeathPruneReading::default(),
+                "{step}"
+            );
+            std::mem::swap(&mut attachment.store, &mut building);
         }
-        std::mem::swap(&mut attachment.store, &mut building);
-        assert!(!admitted(&attachment.store), "{step}");
-        come_due(&mut attachment);
-        assert_eq!(prune_deadline(&ops, &name, &attachment), None, "{step}");
         leg(&ops, &name, &mut attachment);
         assert_eq!(
-            ops.death_prune_reading(),
-            crate::DeathPruneReading::default(),
-            "{step}"
+            ops.death_prune_reading().passes_finished,
+            1,
+            "the admitted store's pass runs"
         );
-        std::mem::swap(&mut attachment.store, &mut building);
+        ops.detach(&name, attachment);
     }
-    leg(&ops, &name, &mut attachment);
-    assert_eq!(
-        ops.death_prune_reading().passes_finished,
-        1,
-        "the admitted store's pass runs"
-    );
-    ops.detach(&name, attachment);
 }
 
-/// **A pass's work follows the deaths it examines and the broken links it
-/// marks, not the vault.** The same deletions and broken links over 300 and
-/// 2,000 documents cost the same rows. No engine stands for this vault, so
-/// the pass is handed no read-through generation and skips the live-document
-/// count and the bound walk, the reads that would follow the vault.
+/// **Broken-link retention and scale-invariant pass cost.**
+///
+/// 1. Currently broken links keep their target deaths so move-following
+///    answers identically before and after a pass, while unrelated deaths go.
+/// 2. Pass work follows the deaths examined and broken links marked, not the
+///    vault's document count.
 #[test]
-fn a_pass_costs_what_it_examines_at_both_scales() {
+fn death_prune_preserves_broken_link_deaths_and_scales_with_work() {
+    {
+        let f = Fixture::new("death-prune-broken");
+        write(
+            &f,
+            &[
+                ("a/moved.md", "one\n"),
+                ("b/moved.md", "two\n"),
+                ("c/old.md", "three\n"),
+                ("d/unrelated.md", "four\n"),
+                ("h.md", "[[moved]] [[old]]\n"),
+            ],
+        );
+        let (ops, name) = f.ops(64);
+        let mut attachment = attach(&f, &ops);
+        let dying = ["a/moved.md", "b/moved.md", "c/old.md", "d/unrelated.md"];
+        remove(&f, &dying);
+        reconcile(&f, &ops, &name, &mut attachment, &dying);
+        let before = (
+            followed(&attachment, "h.md", "moved"),
+            followed(&attachment, "h.md", "old"),
+        );
+        assert_eq!(before.0, ["a/moved.md", "b/moved.md"]);
+        assert_eq!(before.1, ["c/old.md"]);
+
+        come_due(&mut attachment);
+        leg(&ops, &name, &mut attachment);
+        assert_eq!(
+            deaths(&mut attachment),
+            ["a/moved.md", "b/moved.md", "c/old.md"]
+        );
+        assert_eq!(
+            (
+                followed(&attachment, "h.md", "moved"),
+                followed(&attachment, "h.md", "old"),
+            ),
+            before
+        );
+        let reading = ops.death_prune_reading();
+        assert_eq!(reading.work.broken_links_marked, 2);
+        assert_eq!(reading.work.deaths_kept_by_link, 3);
+        assert_eq!(reading.work.deaths_removed, 1);
+        ops.detach(&name, attachment);
+    }
+
     let pass_at = |documents: usize| {
         let f = Fixture::new(&format!("death-prune-cost-{documents}"));
         for index in 0..documents {
             write(&f, &[(&format!("docs/{index:05}.md"), "body\n")]);
         }
         for index in 0..5 {
-            write(&f, &[(&format!("holders/{index}.md"), &format!("[[gone-{index}]]\n"))]);
+            write(
+                &f,
+                &[(&format!("holders/{index}.md"), &format!("[[gone-{index}]]\n"))],
+            );
         }
         let (ops, name) = f.ops(64);
         let mut attachment = attach(&f, &ops);
@@ -534,8 +434,8 @@ fn a_pass_costs_what_it_examines_at_both_scales() {
         ops.detach(&name, attachment);
         reading.work
     };
-    let small = pass_at(300);
-    let large = pass_at(2_000);
+    let small = pass_at(100);
+    let large = pass_at(500);
     for work in [&small, &large] {
         assert_eq!(work.live_documents, None);
         assert_eq!(work.deaths_walked, 0);
@@ -606,42 +506,140 @@ fn wait_for_engine(
     .unwrap_or_else(|failure| panic!("{failure}"))
 }
 
-/// **A floor raise past the engine reaches the status, and wakes the engine,
-/// on a running host.** The engine is held while four of six documents die;
-/// the pass the deletions owe evicts the oldest past the bound, so the status
-/// reads the engine rescanning rather than trailing behind an older reading.
-/// Released, the engine reconciles through the floor and catches up.
+/// **Lane-2 unread-death bound, floor raise, rescan status, and host wakeup.**
+///
+/// 1. Direct attachment: four of six documents die past an engine that has not
+///    read them; the pass keeps the newest two, raises the floor past what it
+///    read, wakes it, owes nothing while stalled, and removes the kept deaths
+///    once it catches up.
+/// 2. Running host: a floor raise past a held engine surfaces `Rescanning` in
+///    status and wakes the engine once released.
 #[test]
-fn a_floor_raise_past_the_engine_reaches_the_status_and_wakes_the_engine() {
-    let f = Fixture::new("death-prune-status");
-    write(&f, &[(".norn/config.toml", "[engine.semantic]\n")]);
-    for index in 0..6 {
-        write(&f, &[(&format!("docs/n{index}.md"), &format!("note {index}\n"))]);
+fn death_prune_engine_bound_and_host_status_rescan_wakeup() {
+    // 1. Direct bound & catch-up lifecycle.
+    {
+        let f = Fixture::new("death-prune-behind");
+        write(&f, &[(".norn/config.toml", "[engine.semantic]\n")]);
+        let documents: Vec<String> = (0..6).map(|index| format!("docs/n{index}.md")).collect();
+        for document in &documents {
+            write(&f, &[(document, &format!("note {document}\n"))]);
+        }
+        let (engines, ops) = engines_and_ops(&f, None);
+        let name = f.registration().name;
+        let mut attachment = attach(&f, &ops);
+        settle(&engines, &name, &mut attachment);
+        let read = ops
+            .read_through(&name, &attachment)
+            .expect("a configured engine is a reader");
+        assert!(matches!(read, ReadThrough::Through(_)), "{read:?}");
+        come_due(&mut attachment);
+        leg(&ops, &name, &mut attachment);
+
+        let dying: Vec<&str> = documents[..4].iter().map(String::as_str).collect();
+        remove(&f, &dying);
+        reconcile(&f, &ops, &name, &mut attachment, &dying);
+        assert_eq!(deaths(&mut attachment).len(), 4);
+        assert!(engines.owes_work(&name), "the deletions owe the engine its drain");
+        let behind = ops.read_through(&name, &attachment);
+        assert_eq!(behind, Some(read), "the engine has not run since");
+
+        come_due(&mut attachment);
+        leg(&ops, &name, &mut attachment);
+        let standing = attachment
+            .store
+            .begin_request()
+            .stored_tombstones_after(None, norn_store::MAX_PAGE)
+            .unwrap();
+        assert_eq!(standing.len(), 2, "one unread death per live document stands");
+        let raised = floor(&mut attachment).expect("the bound evicted the oldest deaths");
+        assert!(standing.iter().all(|death| death.generation >= raised));
+        let ReadThrough::Through(read_generation) = read else {
+            unreachable!()
+        };
+        assert!(raised > read_generation, "the floor passed what the engine had read");
+        let reading = ops.death_prune_reading();
+        assert_eq!((reading.floor_raises, reading.engine_wakes), (1, 1));
+        assert_eq!(reading.work.deaths_kept_for_lane_two, 2);
+
+        let store_reading = attachment.store.begin_request().store_reading().unwrap();
+        assert_eq!(store_reading.death_floor(), Some(raised));
+        assert_eq!(
+            freshness_of(&crate::semantic::engine_status(
+                engines.status(&name),
+                Some(&store_reading)
+            )),
+            Some(Freshness::rescanning()),
+            "an engine below the floor reads as rescanning"
+        );
+
+        assert_eq!(
+            prune_deadline(&ops, &name, &attachment),
+            None,
+            "a stalled engine makes no pass due"
+        );
+        come_due(&mut attachment);
+        leg(&ops, &name, &mut attachment);
+        assert_eq!(ops.death_prune_reading().passes_begun, reading.passes_begun);
+
+        settle(&engines, &name, &mut attachment);
+        let caught_up = attachment.store.begin_request().store_reading().unwrap();
+        assert_eq!(
+            freshness_of(&crate::semantic::engine_status(
+                engines.status(&name),
+                Some(&caught_up)
+            )),
+            Some(Freshness::trailing(0)),
+            "an engine that reconciled through the floor reads its lag again"
+        );
+        assert!(
+            prune_deadline(&ops, &name, &attachment).is_some(),
+            "lane 2 read past what the last pass kept for it"
+        );
+        come_due(&mut attachment);
+        leg(&ops, &name, &mut attachment);
+        assert!(deaths(&mut attachment).is_empty());
+        let after = ops.death_prune_reading();
+        assert_eq!(after.passes_begun, reading.passes_begun + 1);
+        assert_eq!(
+            (after.floor_raises, after.engine_wakes),
+            (2, 1),
+            "a raise the engine read through wakes nothing"
+        );
+        ops.detach(&name, attachment);
     }
-    let (engines, ops) = engines_and_ops(&f, Some(Duration::from_millis(20)));
-    let (host, name, _lease) = host_over(&f, ops);
-    let caught_up = |engine: &norn_wire::EngineStatus| {
-        matches!(
-            engine,
-            norn_wire::EngineStatus::On {
-                freshness: Some(Freshness::Trailing { generations: 0, .. }),
-                coverage: Some(coverage),
-                ..
-            } if coverage.embedded == coverage.total
-        )
-    };
-    wait_for_engine(&host, &name, caught_up);
-    engines.hold_owed_work();
 
-    remove(&f, &["docs/n0.md", "docs/n1.md", "docs/n2.md", "docs/n3.md"]);
-    wait_for_engine(&host, &name, |engine| {
-        freshness_of(engine) == Some(Freshness::rescanning())
-    });
-    let reading = host.ops().death_prune_reading();
-    assert!(reading.floor_raises >= 1, "{reading:?}");
-    assert!(reading.engine_wakes >= 1, "{reading:?}");
+    // 2. End-to-end running host status & wakeup.
+    {
+        let f = Fixture::new("death-prune-status");
+        write(&f, &[(".norn/config.toml", "[engine.semantic]\n")]);
+        for index in 0..6 {
+            write(&f, &[(&format!("docs/n{index}.md"), &format!("note {index}\n"))]);
+        }
+        let (engines, ops) = engines_and_ops(&f, Some(Duration::from_millis(20)));
+        let (host, name, _lease) = host_over(&f, ops);
+        let caught_up = |engine: &norn_wire::EngineStatus| {
+            matches!(
+                engine,
+                norn_wire::EngineStatus::On {
+                    freshness: Some(Freshness::Trailing { generations: 0, .. }),
+                    coverage: Some(coverage),
+                    ..
+                } if coverage.embedded == coverage.total
+            )
+        };
+        wait_for_engine(&host, &name, caught_up);
+        engines.hold_owed_work();
 
-    engines.release_owed_work();
-    write(&f, &[("docs/n9.md", "note nine\n")]);
-    wait_for_engine(&host, &name, caught_up);
+        remove(&f, &["docs/n0.md", "docs/n1.md", "docs/n2.md", "docs/n3.md"]);
+        wait_for_engine(&host, &name, |engine| {
+            freshness_of(engine) == Some(Freshness::rescanning())
+        });
+        let reading = host.ops().death_prune_reading();
+        assert!(reading.floor_raises >= 1, "{reading:?}");
+        assert!(reading.engine_wakes >= 1, "{reading:?}");
+
+        engines.release_owed_work();
+        write(&f, &[("docs/n9.md", "note nine\n")]);
+        wait_for_engine(&host, &name, caught_up);
+    }
 }

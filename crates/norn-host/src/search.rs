@@ -924,52 +924,6 @@ fn ranked_answer(
 
 #[cfg(test)]
 mod tests {
-
-    /// **A page resumes by the comparison that ordered it**: a ranking holding
-    /// both zeros, ordered by `total_cmp`, drains a page at a time to the
-    /// ranking whole, and the vector rung reads a negative zero as zero.
-    #[test]
-    fn a_page_resumes_by_the_order_that_ranked_it() {
-        let mut ranked = vec![
-            Ranked {
-                path: "a".to_string(),
-                score: -0.0,
-            },
-            Ranked {
-                path: "b".to_string(),
-                score: 0.0,
-            },
-            Ranked {
-                path: "c".to_string(),
-                score: -1.0,
-            },
-        ];
-        order(&mut ranked);
-        let whole: Vec<String> = ranked.iter().map(|hit| hit.path.clone()).collect();
-        let mut drained = Vec::new();
-        let mut resume: Option<(f64, String)> = None;
-        loop {
-            let (page, more) = page_of(
-                ranked.clone(),
-                None,
-                resume.as_ref().map(|(score, path)| (*score, path.as_str())),
-                1,
-            );
-            let last = page.last().expect("a page before the end");
-            resume = Some((last.score, last.path.clone()));
-            drained.extend(page.iter().map(|hit| hit.path.clone()));
-            if !more {
-                break;
-            }
-        }
-        assert_eq!(drained, whole);
-
-        let scaled = vector_scale(&[Neighbor {
-            path: "z".to_string(),
-            score: -0.0,
-        }]);
-        assert!(scaled[0].score.is_sign_positive());
-    }
     use norn_wire::{EngineSection, ReasonCode, RungSkipReason};
 
     use super::*;
@@ -1058,13 +1012,12 @@ mod tests {
         }
     }
 
-    /// **The margin is the drain lag in feed rows, never in write
-    /// generations.** Forty documents derived in one write and thirty of them
-    /// recorded dead in another trail watermarks taken before both by the ten
-    /// documents that stand and the thirty deaths — two generations, forty
-    /// rows. Watermarks taken after both trail by nothing.
+    /// **The margin is the drain lag in feed rows, capped at `VECTOR_MARGIN_CAP`,
+    /// and any unreadable lag (missing watermark, other epoch, or watermark past
+    /// the snapshot on either feed) takes the cap.**
     #[test]
-    fn the_margin_is_the_drain_lag_in_feed_rows() {
+    fn margin_counts_feed_rows_and_caps_overflow_missing_epoch_or_ahead_watermarks() {
+        let cap = VECTOR_MARGIN_CAP as usize;
         let lagging = Lagging::new("search-margin-rows", 40, 30);
         let snapshot = lagging.snapshot();
         let now = snapshot.reading().write_generation();
@@ -1081,70 +1034,40 @@ mod tests {
             margin(&snapshot, &lagging.marks(now), &ReadThroughs::default()),
             Ok(0)
         );
-    }
 
-    /// **The margin is capped, and a lag nothing can read is the cap.** More
-    /// feed rows past the watermarks than the cap make a margin of the cap; a
-    /// feed that has completed no drain, or whose watermark was taken in
-    /// another store lifetime, trails by a count nothing reads, and the margin
-    /// is the cap.
-    #[test]
-    fn the_margin_is_capped_and_an_unreadable_lag_is_the_cap() {
-        let cap = VECTOR_MARGIN_CAP as usize;
-        let lagging = Lagging::new("search-margin-cap", cap + 8, 0);
-        let snapshot = lagging.snapshot();
-        assert_eq!(
-            margin(
-                &snapshot,
-                &lagging.marks(lagging.before),
-                &ReadThroughs::default()
-            ),
-            Ok(cap)
-        );
-
-        let now = snapshot.reading().write_generation();
         let mut undrained = lagging.marks(now);
         undrained.tombstones = None;
-        assert_eq!(
-            margin(&snapshot, &undrained, &ReadThroughs::default()),
-            Ok(cap)
-        );
         let mut elsewhere = lagging.marks(now);
         elsewhere.documents = Some(Watermark {
             store_epoch: "another lifetime".to_string(),
             generation: now,
         });
-        assert_eq!(
-            margin(&snapshot, &elsewhere, &ReadThroughs::default()),
-            Ok(cap)
-        );
-    }
-
-    /// **A watermark past the snapshot is a lag nothing can read.** A drain
-    /// that finished after the hold's snapshot was taken leaves a watermark
-    /// past that snapshot's write generation; the rows it drained past the
-    /// snapshot are not counted on it, so the margin is the cap, for either
-    /// feed.
-    #[test]
-    fn a_watermark_past_the_snapshot_is_the_cap() {
-        let cap = VECTOR_MARGIN_CAP as usize;
-        let lagging = Lagging::new("search-margin-ahead", 40, 30);
-        let snapshot = lagging.snapshot();
-        let now = snapshot.reading().write_generation();
-        assert_eq!(
-            margin(&snapshot, &lagging.marks(now + 1), &ReadThroughs::default()),
-            Ok(cap)
-        );
         let mut documents_ahead = lagging.marks(now);
         documents_ahead.documents = lagging.marks(now + 1).documents;
-        assert_eq!(
-            margin(&snapshot, &documents_ahead, &ReadThroughs::default()),
-            Ok(cap)
-        );
         let mut tombstones_ahead = lagging.marks(now);
         tombstones_ahead.tombstones = lagging.marks(now + 1).tombstones;
+        for (label, marks) in [
+            ("undrained", undrained),
+            ("another epoch", elsewhere),
+            ("both ahead", lagging.marks(now + 1)),
+            ("documents ahead", documents_ahead),
+            ("tombstones ahead", tombstones_ahead),
+        ] {
+            assert_eq!(
+                margin(&snapshot, &marks, &ReadThroughs::default()),
+                Ok(cap),
+                "{label}"
+            );
+        }
+
+        let overflowing = Lagging::new("search-margin-cap", cap + 8, 0);
+        let overflow_snapshot = overflowing.snapshot();
         assert_eq!(
-            margin(&snapshot, &tombstones_ahead, &ReadThroughs::default()),
+            margin(
+                &overflow_snapshot,
+                &overflowing.marks(overflowing.before),
+                &ReadThroughs::default()
+            ),
             Ok(cap)
         );
     }
@@ -1197,25 +1120,20 @@ mod tests {
         paths.iter().map(|path| path.to_string()).collect()
     }
 
-    /// **Reciprocal rank, summed over the rungs that ranked a document, with
-    /// the path breaking a tie.** A document both rungs ranked outranks one
-    /// either ranked alone; two documents each ranked first by one rung score
-    /// alike and stand in path order.
+    /// **Reciprocal rank fusion, `total_cmp` ordering (including signed zeros),
+    /// cursor-based draining, score floors, and vector scaling.**
     #[test]
-    fn a_fused_score_is_the_reciprocal_rank_summed_over_the_rungs() {
-        let ranked = fused(&[named(&["b.md", "both.md"]), named(&["a.md", "both.md"])]);
-        assert_eq!(paths(&ranked), ["both.md", "a.md", "b.md"]);
+    fn fusion_ordering_paging_floor_and_signed_zero_handling() {
+        // Reciprocal rank sum with path tiebreak.
+        let tied = fused(&[named(&["b.md", "both.md"]), named(&["a.md", "both.md"])]);
+        assert_eq!(paths(&tied), ["both.md", "a.md", "b.md"]);
         let k = f64::from(RRF_K);
-        assert_eq!(ranked[0].score, 1.0 / (k + 2.0) + 1.0 / (k + 2.0));
-        assert_eq!(ranked[1].score, 1.0 / (k + 1.0));
-        assert_eq!(ranked[1].score, ranked[2].score);
-    }
+        assert_eq!(tied[0].score, 1.0 / (k + 2.0) + 1.0 / (k + 2.0));
+        assert_eq!(tied[1].score, 1.0 / (k + 1.0));
+        assert_eq!(tied[1].score, tied[2].score);
 
-    /// **A page of a ranking is cut after its cursor's position and under its
-    /// floor**, and drained a page at a time it is the ranking whole, each
-    /// document once.
-    #[test]
-    fn a_ranking_drained_a_page_at_a_time_is_the_ranking_whole() {
+        // Draining a fused ranking a page at a time reproduces the whole ranking,
+        // and a score floor cuts below it.
         let ranked = fused(&[
             named(&["a.md", "b.md", "c.md", "d.md"]),
             named(&["d.md", "e.md", "a.md"]),
@@ -1242,6 +1160,50 @@ mod tests {
         let (floored, more) = page_of(ranked.clone(), Some(floor), None, 10);
         assert_eq!(floored, ranked[..2]);
         assert!(!more);
+
+        // A ranking holding both signed zeros drains completely under `total_cmp`,
+        // and vector scaling normalizes `-0.0` to `+0.0`.
+        let mut zeros = vec![
+            Ranked {
+                path: "a".to_string(),
+                score: -0.0,
+            },
+            Ranked {
+                path: "b".to_string(),
+                score: 0.0,
+            },
+            Ranked {
+                path: "c".to_string(),
+                score: -1.0,
+            },
+        ];
+        order(&mut zeros);
+        let whole: Vec<String> = zeros.iter().map(|hit| hit.path.clone()).collect();
+        let mut drained_zeros = Vec::new();
+        let mut resume_zero: Option<(f64, String)> = None;
+        loop {
+            let (page, more) = page_of(
+                zeros.clone(),
+                None,
+                resume_zero
+                    .as_ref()
+                    .map(|(score, path)| (*score, path.as_str())),
+                1,
+            );
+            let last = page.last().expect("a page before the end");
+            resume_zero = Some((last.score, last.path.clone()));
+            drained_zeros.extend(page.iter().map(|hit| hit.path.clone()));
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(drained_zeros, whole);
+
+        let scaled = vector_scale(&[Neighbor {
+            path: "z".to_string(),
+            score: -0.0,
+        }]);
+        assert!(scaled[0].score.is_sign_positive());
     }
 
     fn unavailable() -> VectorRefusal {
@@ -1325,12 +1287,11 @@ mod tests {
         );
     }
 
-    /// **A resolution left holding no retrieval rung is refused with the
-    /// vector rung's own code**, never answered empty: the lexical floor
-    /// subtracted and the vector rung not enabled refuses `engine/not-enabled`,
-    /// and not available refuses `engine/unavailable`.
+    /// **A resolution left holding no retrieval rung, or an exact set naming a
+    /// rung that cannot answer or has no shipped runtime, refuses with that
+    /// rung's own code.**
     #[test]
-    fn a_resolution_holding_no_retrieval_rung_is_refused_with_that_rungs_code() {
+    fn empty_retrieval_and_exact_rung_selections_refuse_with_the_rungs_code() {
         for (sample, code) in [
             (not_enabled(), ReasonCode::EngineNotEnabled),
             (unavailable(), ReasonCode::EngineUnavailable),
@@ -1345,14 +1306,6 @@ mod tests {
                 Err(code)
             );
         }
-    }
-
-    /// **An exact set is refused by any rung it names that cannot answer**:
-    /// the vector rung by its sample's composition, and a rung no runtime
-    /// answers as not enabled before any engine is sampled, so no selection
-    /// naming one reaches resolution.
-    #[test]
-    fn an_exact_set_is_refused_by_a_rung_that_cannot_answer() {
         for (sample, code) in [
             (not_enabled(), ReasonCode::EngineNotEnabled),
             (unavailable(), ReasonCode::EngineUnavailable),

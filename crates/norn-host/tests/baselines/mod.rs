@@ -248,7 +248,7 @@
 //!   runs. They cancel code and fixed cost by construction, but not the noise
 //!   between their two children. A cost the same at both scales passes them.
 //! - **The ratios**, [`ATTACH_PAIR_PEAK_RSS_PER_MILLE`] and
-//!   [`READ_OVER_ATTACH_PEAK_RSS_PER_MILLE`], catch the same growth as a share
+//!   `READ_OVER_ATTACH_PEAK_RSS_PER_MILLE`, catch the same growth as a share
 //!   of the whole-process peak. They divide whole-process peaks, so the code
 //!   and fixed addend *dilutes* them rather than cancelling: the larger the
 //!   addend, the closer to 1 the same growth reads. They are kept as a
@@ -298,7 +298,7 @@ use std::time::Duration;
 /// readings of this lane's attaches at this profile across five runs: 23.78
 /// to 24.73 from this case, 24.17 to 24.71 from the pair's `realistic` child,
 /// and 23.79 to 24.87 from the attach-only child of
-/// [`READ_OVER_ATTACH_PEAK_RSS_PER_MILLE`]. On 2026-09-23 the same host read
+/// `READ_OVER_ATTACH_PEAK_RSS_PER_MILLE`. On 2026-09-23 the same host read
 /// **22.40–23.39 MiB** over eight runs. An indicative band, not a fixed
 /// measurement, so a rerun lands near an edge rather than the middle. On
 /// `ubuntu-latest` x86_64-glibc the earlier hosted readings of this lane's attaches at
@@ -306,7 +306,7 @@ use std::time::Duration;
 /// 18.26 at the first hosted run, 16.73 and 17.00 in the Layer 1 acceptance
 /// pass, 17.73/18.30, 17.96/18.18, 18.82/18.37 and 17.95/17.91 across four
 /// consecutive `memory invariant` runs, then 21.40 from this case and 21.53
-/// from the attach-only child of [`READ_OVER_ATTACH_PEAK_RSS_PER_MILLE`] in
+/// from the attach-only child of `READ_OVER_ATTACH_PEAK_RSS_PER_MILLE` in
 /// `memory invariant` run 35858094556, 23.95 from this case, 24.13 from the
 /// pair's `realistic` child and 24.24 from that attach-only child in run
 /// 36215052561, and 24.22 from this case and 24.19 from that attach-only child
@@ -567,60 +567,6 @@ pub const ATTACH_PAIR_PEAK_RSS_GROWTH_CEILING_BYTES: u64 = 5 * 1024 * 1024;
 /// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates.
 pub const READ_PEAK_RSS_OVER_NULL_CEILING_BYTES: u64 = 16 * 1024 * 1024;
 
-/// How much of the attach-only peak at the `realistic` profile the peak of
-/// attaching it and running the read mix may reach, per mille.
-///
-/// **What a read adds, as a ratio.** Both children attach the same tree under
-/// the same schema the same way, and the reading one then runs the read mix
-/// [`READ_PEAK_RSS_OVER_NULL_CEILING_BYTES`] names. So the ratio divides out
-/// the attach and is left with the live host and the highest any shape
-/// reached. It does not cancel the fixed addend both readings carry; it
-/// dilutes it, so the larger the addend, the closer to 1 the same read reads. A ceiling passes a read that grew the
-/// process by anything that fits under it; this fails a shape that grows the
-/// resident set by a large fraction of the attach.
-///
-/// Observed ratios on macos-arm64 on 2026-09-26: **1.11–1.18** over five
-/// runs, 1.11 (24.75 against 27.56 MiB), 1.13 (24.87 against 28.21), 1.17
-/// (24.35 against 28.70), 1.18 (23.79 against 28.23) and 1.15 (24.51 against
-/// 28.31). On `ubuntu-latest` x86_64-glibc the `memory invariant` run
-/// 36218303281 read the mix at **1.10** (24.19 against 26.67 MiB), and run
-/// 36215052561 read the subject with an unfiltered find and a validate over
-/// the whole vault at 1.07 (24.24 against 26.12 MiB). Trend:
-/// that unfiltered subject read 1.15–1.18 locally over four runs on
-/// 2026-09-25, and a find-only read read 1.07–1.13 locally through 2026-09-23
-/// and 1.00 hosted in run 35858094556.
-///
-/// On `ubuntu-latest` x86_64-glibc, `full memory invariant` runs
-/// 41323116407, 41324737076 and 41329840687 read **1.08, 1.06 and 1.08**:
-/// 39.41 against 42.82 MiB, 39.60 against 42.10, and 39.44 against 42.66.
-///
-/// With every child prefaulting its executable (2026-11-08), `full memory
-/// invariant` runs 42520083097, 42521526249 and 42523022587 read **1.06, 1.06
-/// and 1.05**: 47.30 against 50.43 MiB, 47.23 against 50.15, and 47.25 against
-/// 49.71.
-///
-/// The bar is 1.5, by the rule [`ATTACH_PAIR_PEAK_RSS_PER_MILLE`] is authored
-/// under: a quarter of headroom over the highest reading, local or hosted,
-/// rounded up to the next twentieth. The highest is the 1.18 above, 1.187
-/// before the display truncates it, and a quarter over it is 1.48. A read
-/// that doubled the process reads 2.0 and fails it.
-///
-/// **It refuses a read that holds the vault's rows with their bodies, and not
-/// one that holds them without.** Its negative control is the read mix with a
-/// find inserted before the backlinks shape that hydrates every document of
-/// the vault with its fields, its tags and its body, 25 rows a page, and keeps
-/// every page alive: on 2026-09-26 on macos-arm64 it read **1.60, 1.62 and
-/// 1.63** over three runs, ratio children at 39.07–39.25 MiB, which fails this
-/// bar, while its ceiling children peaked at 39.07–39.32 MiB, under
-/// [`READ_PEAK_RSS_OVER_NULL_CEILING_BYTES`]. The same find without the bodies read
-/// 1.24, 1.31 and 1.31 here, which passes; the whole-process peak absorbs
-/// 2000 rows of fields and tags, and [`READ_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`] is the
-/// bar that refuses them.
-///
-/// **Platform scope: the Linux measurement lane**, the same one
-/// [`READ_PEAK_RSS_OVER_NULL_CEILING_BYTES`] gates in.
-pub const READ_OVER_ATTACH_PEAK_RSS_PER_MILLE: u64 = 1_500;
-
 /// How many more bytes of heap the read mix may hold over the `realistic`
 /// profile than over the `ambiguous` profile.
 ///
@@ -689,7 +635,7 @@ pub const READ_OVER_ATTACH_PEAK_RSS_PER_MILLE: u64 = 1_500;
 ///   with its fields and its tags, 25 rows a page, and keeps every page alive
 ///   reads 1,193,975 bytes at `ambiguous` and 2,734,799 at `realistic` in both
 ///   runs, a difference of **1,540,824 bytes**, which fails. The whole-process
-///   bars absorb the same find, as [`READ_OVER_ATTACH_PEAK_RSS_PER_MILLE`]
+///   bars absorb the same find, as `READ_OVER_ATTACH_PEAK_RSS_PER_MILLE`
 ///   records.
 /// - A `Vec<u64>` holding one id for every document, allocated at the vault's
 ///   exact count right after the mark and kept to the end, reads 1,196,375
@@ -809,9 +755,9 @@ pub const HUB_WRITE_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 4 * 1024;
 /// over four with the threshold fixed. Every stretch it measures is barred in
 /// heap bytes instead, by
 /// [`PLAN_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`],
-/// [`PLAN_MOVE_APPLY_OVER_DERIVATION_HEAP_ALLOWANCE_BYTES`],
-/// [`DERIVATION_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`] and
-/// [`PLAN_RELINKING_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`], which
+/// `PLAN_MOVE_APPLY_OVER_DERIVATION_HEAP_ALLOWANCE_BYTES`,
+/// `DERIVATION_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES` and
+/// `PLAN_RELINKING_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`, which
 /// count what the code holds and not what the allocator keeps.
 ///
 /// **Re-read under the current workload, on 2026-10-12**, with the repair
@@ -853,103 +799,19 @@ pub const HUB_WRITE_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 4 * 1024;
 /// rounded up to a whole MiB. It replaces the 53 MiB whole-process ceiling.
 ///
 /// It is the coarse backstop: what refuses a plan whose memory is the vault is
-/// [`PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`] and
+/// `PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES` and
 /// [`PLAN_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`].
 ///
 /// **Platform scope: the Linux measurement lane.** The full-regression `memory
 /// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates.
 pub const PLAN_PEAK_RSS_OVER_NULL_CEILING_BYTES: u64 = 16 * 1024 * 1024;
 
-/// How many more bytes of heap the plan previews may hold above the attach
-/// over the `realistic` profile than over the `ambiguous` profile.
-///
-/// **The bar that planning holds its operations and a fixed record per
-/// target, never the vault, at the read pair's resolution.** A planning child
-/// attaches its profile with the plan subjects planted beside it, the same
-/// subjects at both profiles, marks the heap once the attachment is ready and
-/// the heap has settled, and previews three writes through the host: a `set --where` matching ten
-/// planted documents, a move of a planted hub whose twenty in-links its
-/// cascade rewrites, and a delete of a document no link names. It holds the
-/// three resolved plans and reads the most the previews raised the live heap
-/// above the mark before it applies any of them. No apply has run, so no
-/// watcher echo or commit stands in the window, and planning that held
-/// something for every document of the vault holds 1,700 more of it at
-/// `realistic`. It is a difference in bytes rather than a ratio for the
-/// reason [`READ_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`] gives: the reading is
-/// exact.
-///
-/// Observed on x86_64-linux-glibc locally on 2026-10-04, over five runs of
-/// the pair: 164,780 bytes at both profiles in four runs, and 164,780 at
-/// `ambiguous` with 164,788 at `realistic` in the fifth, a difference of **0
-/// bytes in four runs and 8 in one**. Across the five runs of the lane every
-/// planning child read its previews at 164,750 to 164,788 bytes, ten readings
-/// at `ambiguous` and fifteen at `realistic`; a reading moves by a few bytes
-/// with the sandbox's name, and the pair's two children carry names of one
-/// length. **Re-read after NORN-345's planning changes landed and with the
-/// mark set on a settled heap**, over six runs of the lane on 2026-10-04:
-/// 171,323 bytes at both profiles in all six, a difference of **0 bytes**, and
-/// every planning child read its previews at 171,293 to 171,323 bytes, twelve
-/// readings at `ambiguous` and eighteen at `realistic`. On `ubuntu-latest`
-/// x86_64-glibc the `memory invariant` job 111331931343, before those changes,
-/// read 164,752 bytes at both profiles, and job 111384985926, after them and
-/// before the settle, read 171,287 at both, a difference of **0 bytes** in
-/// each: the rise of about 6.5 KB is those changes', on both platforms.
-///
-/// **Re-read under the current workload, on 2026-10-12.** The planning child
-/// now attaches under a schema that reads the repair workload's documents
-/// alone and plants that workload beside the three subjects above: five
-/// documents each breaching a synonym rule and a default rule, and one
-/// misplaced document a route moves with twenty in-links its cascade
-/// rewrites. This allowance holds two subjects of the child, each in its own
-/// pair: the three previews above, and `Host::repair` previewed over the
-/// repair workload under its own mark, before any apply. One run of the lane
-/// read the previews between 166,908 and 166,950 bytes and the repair
-/// previews between 265,129 and 265,213, the larger profile holding no more
-/// than the smaller in either pair: a growth of **0 bytes**, the pair's
-/// saturating difference. The readings above predate the repair subjects and
-/// the schema, so they are the earlier workload's; the 4 KiB allowance was
-/// not changed. The repair request has a path predicate, so its advisory slot
-/// is omitted and the allowance covers its bounded selection; the unnarrowed
-/// advisory pass separately declares memory proportional to distinct keys.
-///
-/// The allowance is **4 KiB**, the figure
-/// [`READ_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`] is authored at, by the same rule:
-/// a retention of eight bytes a document, the size of one id, fails it. That
-/// retention adds 13,600 bytes over the 1,700 documents between the profiles,
-/// so it fails any allowance under 13,592 bytes at the highest difference
-/// read. A retention of some bytes for every document, held at the previews'
-/// peak, fails it from **2.4 bytes a document** ((4,096 + 0) / 1,700).
-///
-/// **What it does not see is memory planning builds and frees under the
-/// previews' own high-water**, about 171 KB above its mark at both
-/// profiles: a working set proportional to the vault that never climbs past
-/// it, up to about 84 bytes for each of `realistic`'s 2,032 documents, reads
-/// as nothing. Work proportional to the vault while planning is the counter
-/// lane's to refuse, where `a_where_apply_costs_the_same_at_both_scales`
-/// holds a `set --where`'s steps flat across the same two scales. The
-/// high-water's limit is watched under NORN-131, as the read pair's is.
-///
-/// **Its negative control**, read in two runs locally on 2026-10-04, before
-/// NORN-345's planning changes landed: a `Vec<u64>` holding one id for every
-/// document of the vault, sized by the snapshot's own count, allocated as the
-/// `set --where` begins matching and leaked so it outlives the plan, reads
-/// 167,434 bytes at `ambiguous` and 181,034 at `realistic` in both runs, a
-/// difference of **13,600 bytes**, which fails. The mix pair beside it read
-/// the same mutant at a difference of 13,600 bytes and passed, as its
-/// allowance says it does.
-///
-/// **Platform scope: the Linux measurement lane.** The full-regression `memory
-/// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates, and
-/// its readings above stand beside the local ones; no negative control has
-/// been read there.
-pub const PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 4 * 1024;
-
 /// How many more bytes of heap the plan mix may hold above the attach over
 /// the `realistic` profile than over the `ambiguous` profile.
 ///
 /// **The bar that a plan applied through a live host holds its operations and
 /// a fixed record per target, never the vault.** The planning child of
-/// [`PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`] goes on to apply each of
+/// `PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES` goes on to apply each of
 /// its three plans exactly as previewed, and reports the most the six
 /// requests raised the live heap above the same mark. A plan that holds its
 /// operations and a record for each target it writes holds the same bytes at
@@ -989,7 +851,7 @@ pub const PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 4 * 1024;
 /// **Re-read under the current workload, on 2026-10-12.** The planning child
 /// now attaches under a schema that reads the repair workload's documents
 /// alone and plants that workload beside the three subjects above (see
-/// [`PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`]). This allowance holds
+/// `PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`). This allowance holds
 /// two subjects of the child, each in its own pair: the plan mix above, and
 /// the repair workload applied through `Host::repair` after every other write
 /// has landed and the heap has settled, the watcher's echo of its
@@ -1013,7 +875,7 @@ pub const PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 4 * 1024;
 /// **42.7 bytes a document** ((40,960 + 31,550) / 1,700) where the excursion
 /// lands on `ambiguous` alone; where it lands on `realistic` alone the
 /// unmutated pair sits about 9.5 KB under the allowance. That is coarser than
-/// the 4 KiB [`PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`] is authored at,
+/// the 4 KiB `PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES` is authored at,
 /// and it is the price of a plan applied through a live host: **an id kept
 /// for every document passes it**, and is refused by the previews' pair where
 /// planning keeps it. A path kept for every document fails it in either
@@ -1030,7 +892,7 @@ pub const PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 4 * 1024;
 /// NORN-131, as the read pair's is. **A move's size-independence, holding no
 /// copy of the document it moves, is barred by
 /// [`PLAN_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`] and
-/// [`PLAN_MOVE_APPLY_OVER_DERIVATION_HEAP_ALLOWANCE_BYTES`], not here.**
+/// `PLAN_MOVE_APPLY_OVER_DERIVATION_HEAP_ALLOWANCE_BYTES`, not here.**
 ///
 /// **Its negative controls**, each read locally on 2026-10-04, before
 /// NORN-345's planning changes landed:
@@ -1106,314 +968,16 @@ pub const PLAN_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 40 * 1024;
 /// for the moved document, which planning reads whole once at the hash it
 /// streamed, the declared limit the module docs of `norn_host::planner`
 /// state; a move that rewrites the moved document's own links, which
-/// [`PLAN_RELINKING_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`] bars at
+/// `PLAN_RELINKING_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES` bars at
 /// its floor; and anything planning builds and frees under the preview's own
 /// high-water. The apply's cost is
-/// [`PLAN_MOVE_APPLY_OVER_DERIVATION_HEAP_ALLOWANCE_BYTES`]'s.
+/// `PLAN_MOVE_APPLY_OVER_DERIVATION_HEAP_ALLOWANCE_BYTES`'s.
 ///
 /// **Platform scope: the Linux measurement lane.** The full-regression `memory
 /// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates; its
 /// readings above are of the shared child, and no negative control has been
 /// read there.
 pub const PLAN_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 64 * 1024;
-
-/// How many more bytes of heap previewing the carried move of a document
-/// whose frontmatter block holds 12 KiB may raise above the move of one whose
-/// block holds 64 bytes, their bodies alike, judged again where each lands.
-///
-/// **The bar that a carried move's re-judgment holds its document's
-/// frontmatter projection and no more.** The size child attaches under a
-/// schema whose one rule reads every document's path, so a move carrying a
-/// document byte for byte is judged again at its destination (ADR 0037),
-/// from the store's projection of the moved document's frontmatter, which
-/// the index vouches for. The pair's two documents share their body; one
-/// carries a block of about 560 one-character fields filling 12 KiB, the
-/// other a block of 64 bytes. What the preview holds for the large one above
-/// the small is the projection's text, its value tree, the written-value map
-/// the rule judge reads and the judge's elements, at once: a cost of the
-/// block, never of the body or of the vault.
-///
-/// Observed on x86_64-linux-glibc locally on 2026-10-07, over six size
-/// children across two runs of the lane: the small preview read 71,903 to
-/// 72,139 bytes and the large one 361,152 to 361,166, differences of
-/// **289,027 to 289,249 bytes**, about 24 times the block's bytes, or 515
-/// bytes for each of its fields. A block of the same 12 KiB written as one
-/// long field read 72,139 against 71,463, **676 bytes**: its projection
-/// stands under the preview's own high-water, the 64 KiB chunk the streamed
-/// hash reads, so the pair is planted with the many-field block, whose value
-/// tree is the largest a block of that size makes.
-///
-/// The allowance is **384 KiB**, 32 times the large block's bytes, a third
-/// above the reading: the judgment holding one more copy of the value tree
-/// for the large document fits it, and a preview holding any copy of a
-/// document body the pair's 4 MiB documents carry fails it ten times over,
-/// which [`PLAN_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`] bars on its
-/// own under the same schema.
-///
-/// **What it does not bar.** A carried move the index does not vouch for,
-/// which reads the file whole once at the plan's hash for its links and its
-/// frontmatter alike, the declared limit; and a folder move, whose
-/// re-judgment holds one moved document's projection at a time and costs the
-/// moved documents times the projection's size in rule work, which the
-/// logical rule counters count. No negative control has been read.
-///
-/// **Platform scope: the Linux measurement lane.** The full-regression `memory
-/// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates; no
-/// hosted reading stands beside the local ones yet.
-pub const PLAN_MOVE_FRONTMATTER_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 384 * 1024;
-
-/// How many more bytes of heap applying the move of a 4 MiB document may
-/// raise above the move of a 4 KiB one than the live host's derivation of the
-/// same 4 MiB document raises above its derivation of the 4 KiB one.
-///
-/// **The bar that a move's apply holds no more than the commit's derivation
-/// of the document it lands.** The size child at `realistic`, once its
-/// previews have run, applies the two moves
-/// [`PLAN_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`] previewed, each under
-/// its own mark set on a settled heap and read as the apply answers. The
-/// apply stages each move as a streamed copy, so it holds no copy of the
-/// moved document while it writes; then its commit reads the landed document
-/// back and derives it through the one derivation every heal runs, which
-/// holds about four times the body at once
-/// ([`DERIVATION_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`]). **That cost is the
-/// derivation's, not the plan's**, so the bar is held against it rather than
-/// against zero: `apply_large - apply_small <= derive_large - derive_small +
-/// allowance`. Both sides are differences between the two sizes, so what each
-/// stretch holds whatever the document's size, a plan's records on one side
-/// and the watcher's event handling on the other, cancels, and what is
-/// compared is what each holds for the body alone.
-///
-/// **The control is a write from outside the vault, and the live host's own
-/// derivation of it.** Once the applies have landed and the heap has
-/// settled, the child writes a document of each size beside the vault, the
-/// same bytes the moves landed, makes its folder inside the vault, settles,
-/// marks, and renames it in whole; the watcher delivers it, the host derives
-/// it on the entry's worker through that same derivation, and the mark is
-/// read once the store holds the document at its length and the heap has
-/// settled again. That is the cleanest single derivation of one document the
-/// production host runs: the attach heal derives the planted documents too,
-/// but beside the whole vault under one peak, so no mark isolates one of
-/// them, and a create through the host would hold the bytes it authors. The
-/// case refuses a control whose difference is under one body, which is a
-/// control that did not derive the document it stands for.
-///
-/// Observed on x86_64-linux-glibc locally on 2026-10-04, over twenty-four
-/// size children across six runs of the lane, six of them this bar's own: the
-/// applies read 85,553 to 85,651 bytes small and 16,797,889 to 16,798,107
-/// large, a difference of 16,712,246 to 16,712,464; the derivations read
-/// 122,062 to 122,182 small and 16,835,891 to 16,836,203 large, a difference
-/// of 16,713,717 to 16,714,037. **The apply stood 1,463 to 1,775 bytes under
-/// the derivation**, and -1,775, -1,463, -1,701, -1,767, -1,775 and -1,679
-/// in this bar's own six.
-/// On `ubuntu-latest` x86_64-glibc the `memory invariant` run 37201706982
-/// read the apply 689 to 1,016 bytes over the derivation over eight
-/// children, while the size subjects still shared the planning child and
-/// their applies ran after its mix; locally that arrangement read 590 to
-/// 1,027 over across the PR's own runs and a replication of them, and the
-/// small apply reads about 2.5 KB more run straight after the previews. Each reading moves by up to a few hundred bytes from run to
-/// run and with the length of the sandbox's path, so another checkout's
-/// readings land near these ranges rather than inside them.
-///
-/// The allowance is **64 KiB**, the one chunk `norn-fs`'s streamed hash reads
-/// at a time: the watcher's confirmation of the apply's own publication
-/// streams the landed file through one such chunk on its own thread, and may
-/// stand at it while the commit derives. Any whole copy of the 4 MiB document
-/// the apply held past the derivation's own fails it sixty-four times over.
-///
-/// **Its negative controls**, each read once locally on 2026-10-04 while the
-/// size subjects shared the planning child:
-///
-/// - The plan's one carried rule answering that no file is carried, so
-///   planning and staging read the moved document whole, reads the applies at
-///   83,566 and 16,797,889 bytes against derivations of 122,174 and
-///   16,835,891, **606 bytes** over the derivation, which passes. **The
-///   derivation dominates**: staging's whole read is freed before the commit
-///   reads the document back, so the apply's high-water is the commit's either
-///   way, and a preview that reads it whole is
-///   [`PLAN_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`]'s to refuse.
-/// - A copy of each landed document the commit reads, kept until its
-///   changeset flushes, reads the applies at 87,251 and 20,992,193 bytes
-///   against derivations of 122,174 and 16,836,195, **4,190,921 bytes** over
-///   the derivation, which fails.
-///
-/// **What it does not bar.** The derivation's own cost: a derivation that
-/// held more for each byte raises the control and the apply alike, which
-/// [`DERIVATION_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`] bars instead. **Anything
-/// the apply builds and frees under the commit's own high-water**, which is
-/// about four bodies: the first negative control above, an apply that reads
-/// the moved document whole while staging, passes it. What holds the applier
-/// to no copy of a carried document is its seam tests in
-/// `norn-host`'s `applier/tests/carried.rs`: their counting view asserts a
-/// fresh apply reads such a document whole zero times (a re-send that finds
-/// the change already landed reads the landed document whole once)
-/// (`a_chain_of_moves_carries_each_document_where_it_lands`,
-/// `a_carried_name_refilled_by_a_composed_document_is_read_streamed`,
-/// `a_carried_name_a_respell_refills_is_read_streamed`), and
-/// `the_applier_observes_a_carried_move_without_holding_its_document` that it
-/// observes one streamed, holding no bytes. The write kernel's streamed copy
-/// (`norn_fs::Content::CopyOf`) holds one chunk by the construction of its one
-/// streaming loop; `norn-fs`'s copy tests hold the bytes it writes across
-/// chunk boundaries and the files it reads, and no test bounds its buffer. The
-/// apply's reading is taken as it answers, so the watcher's echo of the landed
-/// document, which reads about its body on the host's own threads after the
-/// apply answers, is not charged to it, and the next mark is set only once it
-/// has been handled; an echo that came to overlap the commit would raise the
-/// apply by about a body and fail the bar.
-///
-/// **Platform scope: the Linux measurement lane.** The full-regression `memory
-/// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates; its
-/// readings above are of the shared child, and no negative control has been
-/// read there.
-pub const PLAN_MOVE_APPLY_OVER_DERIVATION_HEAP_ALLOWANCE_BYTES: u64 = 64 * 1024;
-
-/// How many more bytes of heap the live host's derivation of a 4 MiB document
-/// written into the vault from outside it may raise above its mark than its
-/// derivation of a 4 KiB one.
-///
-/// **A regression bar at a declared floor, not a target.** These are the
-/// derivation controls [`PLAN_MOVE_APPLY_OVER_DERIVATION_HEAP_ALLOWANCE_BYTES`]
-/// holds a move's apply against, which that bar cancels by design: a
-/// derivation that held one more copy of each body raises the control and the
-/// apply alike, and passes it. This bar holds the controls themselves to what
-/// the derivation holds today, so a change that adds a copy of the body to
-/// the one derivation every heal and every commit runs fails here; it does
-/// not say that floor is what a derivation should hold. The size child at
-/// `realistic`, once its moves have landed, writes a 4 KiB and a 4 MiB
-/// document of plain lines naming no link beside the vault, renames each in
-/// under its own mark set on a settled heap, and reads the mark once the store
-/// holds the document at its length and the heap has settled again.
-///
-/// **The floor is about four bodies, two allocations live together** while
-/// the derivation scans the body (`norn_host::derivation::map_document`),
-/// traced locally on 2026-10-04 by logging each allocation of a mebibyte or
-/// more:
-///
-/// - the file's bytes, read whole and hashed
-///   (`norn_fs::read::read_optional_and_hash` through `scoped_increment`),
-///   one body;
-/// - the first-pass tree pulldown-cmark builds over the body (`BodyScan::new`,
-///   through `Document::scan_body`), which reserves a 48-byte node for every
-///   32 bytes of body and doubles once on body text of short lines, about
-///   three bodies.
-///
-/// The tree is dropped inside the scan, before the facts take their own copy
-/// of the body, so that copy stands beside the bytes alone, two bodies, under
-/// the floor. Both figures are this fixture's: the tree grows with how densely
-/// a document packs Markdown nodes, so a document of shorter lines or of lists
-/// holds more than four bodies.
-///
-/// Observed on x86_64-linux-glibc locally on 2026-10-04, over twenty-four
-/// size children across six runs of the lane, six of them this bar's own: the
-/// small derivation read 122,062 to 122,182 bytes and the large 16,835,891 to
-/// 16,836,203, differences of **16,713,717 to 16,714,037 bytes**, about 3.98
-/// bodies, and 16,714,021 in four of this bar's own six, 16,713,717 and
-/// 16,713,925 in the other two. On
-/// `ubuntu-latest` x86_64-glibc the `memory invariant` run 37201706982 read
-/// differences of 16,713,717 to 16,714,021 bytes over eight children, while
-/// the size subjects still shared the planning child. Each reading moves by
-/// up to a few hundred bytes from run to run and with the length of the
-/// sandbox's path, so another checkout's readings land near these ranges
-/// rather than inside them.
-///
-/// The allowance is **four bodies and 64 KiB**, 16,842,752 bytes: the two
-/// allocations' four bodies of the 4 MiB document, and the one chunk
-/// `norn-fs`'s streamed hash reads at a time as headroom, 128,715 bytes over
-/// the highest reading. A derivation that held one more copy of the body
-/// beside the tree, 4 MiB, fails it.
-///
-/// **Its negative control**, read once locally on 2026-10-04: `map_document`
-/// keeping a copy of the bytes it derives from until it returns, reads
-/// 126,270 bytes for the small derivation and 21,030,403 for the large, a
-/// difference of **20,904,133 bytes**, about five bodies, which fails by
-/// 4,061,381. The apply bar read the same mutant at 1,767 bytes under the
-/// derivation and passed, as it is built to.
-///
-/// **What it does not bar.** Anything the derivation builds and frees under
-/// the tree's high-water, such as the facts' copy of the body, since the
-/// reading is a high-water; and a derivation inside the attach heal, which
-/// derives beside the whole vault under one peak.
-///
-/// **Platform scope: the Linux measurement lane.** The full-regression `memory
-/// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates; its
-/// readings above are of the shared child, and no negative control has been
-/// read there.
-pub const DERIVATION_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 4 * 4 * 1024 * 1024 + 64 * 1024;
-
-/// How many more bytes of heap previewing the move of a 4 MiB document that
-/// rewrites its own links may raise above its mark than previewing the same
-/// move of a 4 KiB one.
-///
-/// **A regression bar at a declared floor, not a target.** It holds a move
-/// that rewrites the moved document's own links to the heap that move holds
-/// today, so a change that adds a copy of the body fails it; it does not say
-/// that floor is what such a move should hold. The size child at
-/// `realistic` previews, before any apply and each under its own mark set on a
-/// settled heap, the moves of a 4 KiB and a 4 MiB document whose bodies open
-/// with a relative link to a document beside them, which the move into
-/// another folder breaks, so each plan rewrites its own document's link. Each
-/// path of the large document is the length of the small one's.
-///
-/// **The floor is about five bodies, three allocations live together** while
-/// the rewrite verifies that the rewritten bytes read as the document did with
-/// only its links respelled (the read-back proof of `Document::rewrite_links`):
-///
-/// - the before-body planning read whole and holds (`TreeView::entry`), one
-///   body;
-/// - the rewritten bytes, which `splice_all` allocates once at their exact
-///   length, one body;
-/// - the first-pass tree pulldown-cmark builds over the rewritten bytes
-///   (`BodyScan::new`, through `rewrite::Reading::of`), which reserves a
-///   48-byte node for every 32 bytes of body and doubles once on body text of
-///   short lines, about three bodies.
-///
-/// Both figures are this fixture's: the tree grows with how densely a
-/// document packs Markdown nodes, so a document of shorter lines or of lists
-/// holds more than five bodies.
-///
-/// **Why the floor stands.** The verification needs a full re-scan of the
-/// rewritten bytes: a backtick, an HTML block, a reference definition or the
-/// frontmatter can change how content far from the edit reads, so no window
-/// around the edit is proof. pulldown-cmark materialises its first-pass tree
-/// for the whole input before it yields an event, so that scan holds the tree
-/// at once, beside the bytes it scans and the body they replace.
-///
-/// Observed on x86_64-linux-glibc locally on 2026-10-04, over twenty-four
-/// size children across six runs of the lane, six of them this bar's own: the
-/// small preview read 106,981 to 106,989 bytes and the large 21,007,273 to
-/// 21,007,289, differences of **20,900,292 to 20,900,300 bytes**, about 4.98
-/// bodies, and 20,900,292 in four of this bar's own six and 20,900,300 in
-/// two.
-/// On `ubuntu-latest` x86_64-glibc the `memory invariant` run 37201706982
-/// read differences of 20,900,292 to 20,900,300 bytes over eight children,
-/// while the size subjects still shared the planning child and ran ahead of
-/// its mix as they run here. Each reading moves by a few bytes from run to
-/// run and with the length of the sandbox's path, so another checkout's
-/// readings land near these ranges rather than inside them.
-///
-/// The allowance is **five bodies and 64 KiB**, 21,037,056 bytes: the three
-/// allocations' five bodies of the 4 MiB document, and the one chunk
-/// `norn-fs`'s streamed hash reads at a time as headroom, 136,756 bytes over
-/// the highest reading. A preview that held one more copy of the body, 4 MiB,
-/// fails it.
-///
-/// **Its negative control**, read once locally on 2026-10-04 while the size
-/// subjects shared the planning child: `splice_all` allocating the rewritten bytes at the source's length, as it did before it
-/// allocated their exact length, so a rewrite a few bytes longer doubles that
-/// allocation to about two bodies, reads 111,057 bytes for the small preview
-/// and 25,201,557 for the large, a difference of **25,090,500 bytes**, about
-/// six bodies, which fails by 4,053,444.
-///
-/// **What it does not bar.** Anything the rewrite builds and frees under the
-/// three allocations' high-water, such as the scans for the links to rewrite
-/// before the splice, since the reading is a high-water; and the apply of
-/// such a move.
-///
-/// **Platform scope: the Linux measurement lane.** The full-regression `memory
-/// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates; its
-/// readings above are of the shared child, and no negative control has been
-/// read there.
-pub const PLAN_RELINKING_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES: u64 =
-    5 * 4 * 1024 * 1024 + 64 * 1024;
 
 /// How many descriptors a long mixed load may add to the count taken once the
 /// attachment is ready.
@@ -2207,24 +1771,3 @@ pub fn assert_the_profile_the_bars_were_authored_on() {
 /// What is authored per crate is the numbers above, which is what a reviewer
 /// reads as one diff.
 pub use norn_testkit::readings::{mebibytes, milliseconds, multiple, per_mille, record};
-
-/// Allow the final distinct-key seek's eleven steps with five steps of headroom.
-pub const REPAIR_ADVISORY_VM_BASE: u64 = 16;
-
-/// Bound the indexed reads by the pass's declared input units.
-/// The units are K + V + N*K + R + S*(V + N + 1) + R*(R - 1)/2,
-/// plus P*ceil(log2(3*G)) for each reported spelling group of G keys whose
-/// merge reads P presence rows.
-/// S counts selector values, glob characters and closed-set member/synonym checks.
-/// Find's driving seek and document tests may revisit value rows for different
-/// members or filters; rule pairs read the schema alone. The largest measured
-/// share is below 38 steps per unit; 48 leaves headroom over that share.
-/// Measured on Linux x86_64, 2026-10-15, with one presence statement per
-/// spelling merged on the host, at sizes 2, 4 and 8: rules [53, 95, 179],
-/// documents holding two fixed scalar keys [286, 416, 676], selector complexity
-/// [118, 196, 352], keys [160, 310, 610], values [100, 110, 130] and documents
-/// per spelling at width two [356, 500, 788]. Spelling widths 2, 4, 8 and 16,
-/// each holding two documents per spelling, read [356, 704, 1400, 2792]: each
-/// spelling runs a fixed three-container merge. The lane pins each reading and
-/// the affine slopes of the parameters other than the spelling width.
-pub const REPAIR_ADVISORY_VM_PER_INPUT: u64 = 48;

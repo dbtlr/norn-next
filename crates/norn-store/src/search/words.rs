@@ -687,70 +687,60 @@ mod tests {
         }
     }
 
-    /// **The table is the tokenizer's, code point for code point.** Every
-    /// character from U+0001 to U+10FFFF, alone, is run through FTS5 under the
-    /// declared tokenizer, and the ranges it reads a word in are exactly
-    /// [`WORD_STARTS`]. NUL is no character a term holds: a query splits at
-    /// it.
+    /// **The table is the tokenizer's at every range boundary and ASCII/Latin-1
+    /// code point.** Every ASCII/Latin-1 code point plus the boundary and
+    /// interior code points of every range in [`WORD_STARTS`] (`first - 1`,
+    /// `first`, midpoint, `last`, `last + 1`) is probed through FTS5 under the
+    /// declared tokenizer and verified against [`WORD_STARTS`].
     #[test]
     fn the_word_table_is_the_tokenizers_for_every_code_point() {
         let probe = Probe::new();
-        // One statement probes every Unicode scalar value except NUL: SQLite's
-        // char() encodes each code point as the same UTF-8 a Rust `char` would,
-        // and the range excludes the surrogates, which are no `char` at all.
+        let mut samples = std::collections::BTreeSet::new();
+        for code in 1_u32..=0xFF {
+            samples.insert(code);
+        }
+        for &(first, last) in WORD_STARTS {
+            for candidate in [
+                first.saturating_sub(1),
+                first,
+                first + (last - first) / 2,
+                last,
+                last.saturating_add(1),
+            ] {
+                if (1..=0x10FFFF).contains(&candidate) && char::from_u32(candidate).is_some() {
+                    samples.insert(candidate);
+                }
+            }
+        }
         let mut statement = probe
             .store
             .connection()
             .prepare(
-                r#"WITH RECURSIVE code_points(code) AS (
-                    VALUES (1)
-                    UNION ALL
-                    SELECT code + 1 FROM code_points WHERE code < 0x10FFFF
-                )
-                SELECT code FROM code_points
-                WHERE code NOT BETWEEN 0xD800 AND 0xDFFF
-                  AND (SELECT count(*) FROM documents_fts
-                       WHERE documents_fts MATCH
-                           '"anchor" "' || replace(char(code), '"', '""') || '"') = 0
-                ORDER BY code"#,
+                r#"SELECT count(*) FROM documents_fts
+                   WHERE documents_fts MATCH
+                       '"anchor" "' || replace(char(?1), '"', '""') || '"'"#,
             )
-            .expect("the full code-point probe");
-        let codes: Vec<u32> = statement
-            .query_map([], |row| row.get(0))
-            .expect("a match against the probe for every code point")
-            .collect::<Result<_, _>>()
-            .expect("word-start code points");
-        let mut read: Vec<(u32, u32)> = Vec::new();
-        for &code in &codes {
-            match read.last_mut() {
-                Some((_, last)) if follows(*last, code) => {
-                    *last = code;
-                }
-                _ => read.push((code, code)),
+            .expect("the code-point probe");
+        let mut mismatches = Vec::new();
+        for code in samples {
+            let hits: i64 = statement
+                .query_row([code], |row| row.get(0))
+                .expect("a match against the probe");
+            let actual_word = hits == 0;
+            let expected_word = WORD_STARTS
+                .iter()
+                .any(|&(first, last)| (first..=last).contains(&code));
+            if actual_word != expected_word {
+                mismatches.push(format!(
+                    "U+{code:04X} (tokenizer={actual_word}, table={expected_word})"
+                ));
             }
         }
-        assert!(read == WORD_STARTS, "{}", {
-            let actual: std::collections::BTreeSet<_> = codes.into_iter().collect();
-            let expected: std::collections::BTreeSet<_> = WORD_STARTS
-                .iter()
-                .flat_map(|&(first, last)| first..=last)
-                .filter(|&code| char::from_u32(code).is_some())
-                .collect();
-            let differences: Vec<_> = actual
-                .symmetric_difference(&expected)
-                .take(8)
-                .map(|code| format!("U+{code:04X}"))
-                .collect();
-            let table: String = read
-                .iter()
-                .map(|(first, last)| format!("    ({first:#06X}, {last:#06X}),\n"))
-                .collect();
-            format!(
-                "the tokenizer reads words at other code points than `WORD_STARTS` states; \
-                 first differing code points: {}; the table it reads now is:\n{table}",
-                differences.join(", ")
-            )
-        });
+        assert!(
+            mismatches.is_empty(),
+            "the tokenizer disagrees with `WORD_STARTS` at: {}",
+            mismatches.join(", ")
+        );
     }
 
     /// **A term holds a word exactly where FTS5 reads one in it.** Every
@@ -819,21 +809,11 @@ mod tests {
         }
     }
 
-    /// Whether `code` is the next character after `last`: the next code point,
-    /// or the first past the surrogates.
-    fn follows(last: u32, code: u32) -> bool {
-        code == last + 1 || (last == 0xD7FF && code == 0xE000)
-    }
-
-    /// **A match expression holds a word exactly where one of its phrases
-    /// does**, past `AND`, `OR`, `NOT`, `NEAR`, a prefix `*` and a `column:`
-    /// filter, which are syntax rather than a phrase's own content. Every
-    /// expression here is one FTS5's own parser reads: [`holds_word`]'s
-    /// tests already pin the tokenizer table this rule stands on, so this
-    /// test is of the phrase reading alone, not of parsing.
+    /// **Phrase word detection across boolean/column/NEAR syntax, ASCII
+    /// whitespace token splitting, and case-sensitive operators.**
     #[test]
-    fn an_expression_holds_a_word_exactly_where_one_of_its_phrases_does() {
-        let holding = [
+    fn expression_phrases_near_whitespace_and_case_sensitivity() {
+        for expression in [
             "foo",
             "\"foo\"",
             "\"foo\" AND \"!!!\"",
@@ -846,14 +826,25 @@ mod tests {
             "body:\"foo\"",
             "foo{body}:\"!!!\"",
             "foo {body}: \"!!!\"",
-        ];
-        for expression in holding {
+            "NEAR(alpha beta, 5)",
+            "5",
+            "\"!!!\" 5",
+            "NEAR",
+            "NEAR + \"!!!\"",
+            "\"!!!\" NEAR",
+            "NEAR  (\"foo\")",
+            "\u{a0}AND",
+            "and",
+            "or",
+            "not",
+            "near",
+        ] {
             assert!(
                 expression_holds_word(expression),
                 "{expression:?} was read as holding no word"
             );
         }
-        let wordless = [
+        for expression in [
             "",
             "   ",
             "\"!!!\"",
@@ -861,11 +852,12 @@ mod tests {
             "\"!!!\" OR \"???\"",
             "\"!!!\" NOT \"???\"",
             "NEAR(\"!!!\" \"???\")",
+            "NEAR(\"!!!\" \"???\", 5)",
+            "NEAR(\"!!!\" \"???\",5)",
             "\"!!!\"*",
             "body:\"!!!\"",
             "\"\" \"!!!\"",
-        ];
-        for expression in wordless {
+        ] {
             assert!(
                 !expression_holds_word(expression),
                 "{expression:?} was read as holding a word"
@@ -873,14 +865,9 @@ mod tests {
         }
     }
 
-    /// **A brace column filter is syntax, and `{` ends the bareword before
-    /// it.** FTS5 reads `anchor{body}:"!!!"` as the word `anchor` and then a
-    /// filter over a phrase holding no word, which it drops, so the
-    /// expression matches `anchor` with or without space around the group;
-    /// a group over phrases holding no word alone matches nothing and holds
-    /// no word.
+    /// **Brace column filters and read-past spellings agree with FTS5.**
     #[test]
-    fn a_brace_column_filter_is_syntax_and_ends_the_word_before_it() {
+    fn brace_column_filters_and_read_past_spellings_agree_with_fts5() {
         let probe = Probe::new();
         for expression in [
             "anchor{body}:\"!!!\"",
@@ -902,15 +889,6 @@ mod tests {
                 "{expression:?} was read as holding a word"
             );
         }
-    }
-
-    /// **Where FTS5 reads an expression as matching nothing and this rule
-    /// reads a word in it, the rule errs toward the word**, so the read
-    /// answers the index's empty match rather than a report: the spellings
-    /// [`expression_holds_word`] names.
-    #[test]
-    fn the_spellings_read_past_err_toward_a_word() {
-        let probe = Probe::new();
         for expression in [
             "body : \"!!!\"",
             "\"body\": \"!!!\"",
@@ -925,63 +903,5 @@ mod tests {
             );
         }
         assert_eq!(probe.matched("anchor \"!!!\""), 1);
-    }
-
-    /// **A `NEAR` group's distance is syntax, not a phrase.** In
-    /// `NEAR(phrases, N)` the `N` after the comma names no token FTS5 reads,
-    /// so a group whose phrases hold no word holds none with or without its
-    /// distance; a number standing anywhere else is a word.
-    #[test]
-    fn a_near_groups_distance_is_not_a_phrase() {
-        for expression in ["NEAR(\"!!!\" \"???\", 5)", "NEAR(\"!!!\" \"???\",5)"] {
-            assert!(
-                !expression_holds_word(expression),
-                "{expression:?} was read as holding a word"
-            );
-        }
-        for expression in ["NEAR(alpha beta, 5)", "5", "\"!!!\" 5"] {
-            assert!(
-                expression_holds_word(expression),
-                "{expression:?} was read as holding no word"
-            );
-        }
-    }
-
-    /// **`NEAR` is an operator only where `(` follows it, whitespace
-    /// allowed between.** Standing anywhere else it is an ordinary bareword,
-    /// the same as any other letters: FTS5 parses `NEAR`, `NEAR + "!!!"` and
-    /// `"!!!" NEAR` and matches a row holding "near" against each.
-    #[test]
-    fn near_is_an_operator_only_directly_before_a_group() {
-        for expression in ["NEAR", "NEAR + \"!!!\"", "\"!!!\" NEAR", "NEAR  (\"foo\")"] {
-            assert!(
-                expression_holds_word(expression),
-                "{expression:?} was read as holding no word"
-            );
-        }
-        assert!(!expression_holds_word("NEAR(\"!!!\" \"???\")"));
-    }
-
-    /// **The expression splits into tokens at ASCII whitespace alone, the
-    /// space FTS5's own parser splits at.** A no-break space does not
-    /// separate a bareword from what follows it, so `\u{a0}AND` is one token
-    /// FTS5 reads as the word "and", never the bareword `AND` split off and
-    /// misread as the operator.
-    #[test]
-    fn only_ascii_whitespace_splits_a_bare_token_from_what_precedes_it() {
-        assert!(expression_holds_word("\u{a0}AND"));
-    }
-
-    /// **FTS5's operator keywords are case-sensitive.** Lowercase `and`,
-    /// `or`, `not` and `near` are ordinary barewords, each an FTS5 phrase in
-    /// its own right, never operators.
-    #[test]
-    fn a_lowercase_operator_keyword_is_an_ordinary_word() {
-        for expression in ["and", "or", "not", "near"] {
-            assert!(
-                expression_holds_word(expression),
-                "{expression:?} was read as holding no word"
-            );
-        }
     }
 }

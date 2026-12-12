@@ -616,7 +616,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_target_names_a_nonempty_range_and_a_reason() {
+    fn calibration_table_and_stats_are_complete_unique_and_well_formed() {
+        let reported: Vec<&str> = Stat::all().iter().map(|s| s.name()).collect();
+        let mut unique_names = reported.clone();
+        unique_names.sort_unstable();
+        unique_names.dedup();
+        assert_eq!(
+            reported.len(),
+            unique_names.len(),
+            "two statistics share a name"
+        );
+
+        let mut constrained: Vec<&str> = CALIBRATION.iter().map(|t| t.stat.name()).collect();
         for target in CALIBRATION {
             assert!(
                 target.min <= target.max,
@@ -628,106 +639,69 @@ mod tests {
                 "{} states no reason",
                 target.stat.name()
             );
-        }
-    }
-
-    /// Every statistic the probe reports carries an envelope entry.
-    ///
-    /// Without this, adding a statistic and forgetting its target leaves a
-    /// number that is printed and never judged — which is how a knob comes to
-    /// manifest in trees while nothing fails when it stops.
-    #[test]
-    fn every_statistic_carries_a_target() {
-        let constrained: Vec<&str> = CALIBRATION.iter().map(|t| t.stat.name()).collect();
-        let unconstrained: Vec<&str> = Stat::all()
-            .iter()
-            .map(|s| s.name())
-            .filter(|name| !constrained.contains(name))
-            .collect();
-        assert!(
-            unconstrained.is_empty(),
-            "these statistics are reported and never judged: {unconstrained:?}"
-        );
-    }
-
-    /// And the other direction: a target naming a statistic the probe does not
-    /// report would be a range nothing is ever measured against.
-    #[test]
-    fn every_target_names_a_reported_statistic() {
-        let reported: Vec<&str> = Stat::all().iter().map(|s| s.name()).collect();
-        for target in CALIBRATION {
             assert!(
                 reported.contains(&target.stat.name()),
                 "{} is constrained but not reported",
                 target.stat.name()
             );
         }
+        let unconstrained: Vec<&str> = reported
+            .iter()
+            .copied()
+            .filter(|name| !constrained.contains(name))
+            .collect();
+        assert!(
+            unconstrained.is_empty(),
+            "reported statistics without a target: {unconstrained:?}"
+        );
+        constrained.sort_unstable();
+        let total = constrained.len();
+        constrained.dedup();
+        assert_eq!(total, constrained.len(), "a statistic is constrained twice");
     }
 
     #[test]
-    fn no_statistic_is_constrained_twice() {
-        let mut seen: Vec<&str> = CALIBRATION.iter().map(|t| t.stat.name()).collect();
-        seen.sort_unstable();
-        let total = seen.len();
-        seen.dedup();
-        assert_eq!(total, seen.len(), "a statistic is constrained twice");
-    }
+    fn scan_counts_headings_links_spellings_and_unclosed_links() {
+        assert_eq!(
+            scan(b"# One\n## Two\n###### Six\n####### Seven\n#NoSpace\ntext\n").headings,
+            3
+        );
+        assert_eq!(
+            scan(b"see [[a]] and [[b|c]]\nno link here\n[[d]]\n").links,
+            3
+        );
 
-    #[test]
-    fn statistic_names_are_unique() {
-        let mut names: Vec<&str> = Stat::all().iter().map(|s| s.name()).collect();
-        names.sort_unstable();
-        let total = names.len();
-        names.dedup();
-        assert_eq!(total, names.len(), "two statistics share a name");
-    }
-
-    #[test]
-    fn headings_are_counted_by_their_leading_bytes() {
-        let scanned = scan(b"# One\n## Two\n###### Six\n####### Seven\n#NoSpace\ntext\n");
-        assert_eq!(scanned.headings, 3);
-    }
-
-    #[test]
-    fn links_are_counted_by_occurrence() {
-        let scanned = scan(b"see [[a]] and [[b|c]]\nno link here\n[[d]]\n");
-        assert_eq!(scanned.links, 3);
-    }
-
-    #[test]
-    fn link_spellings_are_counted_inside_their_own_span() {
-        let scanned =
+        let spellings =
             scan(b"[[bare]] [[dir/sub/qualified]] [[aliased|shown]] [[dir/both|shown]]\n");
-        assert_eq!(scanned.links, 4);
-        assert_eq!(scanned.path_qualified_links, 2);
-        assert_eq!(scanned.aliased_links, 2);
+        assert_eq!(
+            (
+                spellings.links,
+                spellings.path_qualified_links,
+                spellings.aliased_links
+            ),
+            (4, 2, 2)
+        );
+
+        // A slash or a bar outside a link belongs to prose, not to a target.
+        let around = scan(b"a/b | c [[bare]] d/e | f\n");
+        assert_eq!(
+            (
+                around.links,
+                around.path_qualified_links,
+                around.aliased_links
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(scan(b"[[open and [[closed]]\n").links, 2);
     }
 
-    /// A slash or a bar outside a link belongs to the prose, not to a target.
     #[test]
-    fn text_around_a_link_does_not_count_as_a_spelling() {
-        let scanned = scan(b"a/b | c [[bare]] d/e | f\n");
-        assert_eq!(scanned.links, 1);
-        assert_eq!(scanned.path_qualified_links, 0);
-        assert_eq!(scanned.aliased_links, 0);
-    }
-
-    #[test]
-    fn an_unclosed_link_does_not_swallow_the_next_one() {
-        let scanned = scan(b"[[open and [[closed]]\n");
-        assert_eq!(scanned.links, 2);
-    }
-
-    #[test]
-    fn percentiles_bracket_a_known_series() {
+    fn percentiles_and_check_report_deviations() {
         let series: Vec<u64> = (1..=101).collect();
         assert_eq!(percentile(&series, 0), 1);
         assert_eq!(percentile(&series, 50), 51);
         assert_eq!(percentile(&series, 100), 101);
-    }
 
-    #[test]
-    fn check_reports_only_what_falls_outside() {
         let stats = VaultStats {
             document_bytes_mean: 10,
             ..VaultStats::default()

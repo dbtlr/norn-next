@@ -154,81 +154,58 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_reports_the_counters_that_moved() {
-        let snapshot = snapshot(&[("documents_parsed", 3), ("rows_upserted", 0)]);
-        assert_eq!(snapshot.nonzero(), vec![("documents_parsed", 3)]);
-        assert_eq!(snapshot.get("documents_parsed"), 3);
-        assert_eq!(snapshot.get("never_recorded"), 0);
-    }
+    fn snapshot_nonzero_warm_assertion_and_delta_validation() {
+        let snap = snapshot(&[("documents_parsed", 3), ("rows_upserted", 0)]);
+        assert_eq!(snap.nonzero(), vec![("documents_parsed", 3)]);
+        assert_eq!(snap.get("documents_parsed"), 3);
+        assert_eq!(snap.get("never_recorded"), 0);
 
-    #[test]
-    fn an_all_zero_snapshot_passes_the_warm_assertion() {
         snapshot(&[("documents_parsed", 0)]).assert_all_zero("a warm read");
-    }
+        assert!(
+            std::panic::catch_unwind(|| {
+                snapshot(&[("documents_parsed", 1)]).assert_all_zero("a warm read")
+            })
+            .is_err()
+        );
 
-    #[test]
-    #[should_panic(expected = "moved counters that a warm path leaves at zero")]
-    fn a_counter_that_moved_fails_the_warm_assertion() {
-        snapshot(&[("documents_parsed", 1)]).assert_all_zero("a warm read");
-    }
-
-    #[test]
-    fn a_delta_subtracts_counter_by_counter() {
-        let before = snapshot(&[("a", 1), ("b", 10)]);
-        let after = snapshot(&[("a", 4), ("b", 10)]);
         assert_eq!(
-            before.delta(&after).unwrap(),
+            snapshot(&[("a", 1), ("b", 10)])
+                .delta(&snapshot(&[("a", 4), ("b", 10)]))
+                .unwrap(),
             snapshot(&[("a", 3), ("b", 0)])
+        );
+        assert!(
+            snapshot(&[("a", 1)])
+                .delta(&snapshot(&[("a", 1), ("b", 1)]))
+                .unwrap_err()
+                .contains("different counters")
+        );
+        assert!(
+            snapshot(&[("a", 4)])
+                .delta(&snapshot(&[("a", 1)]))
+                .unwrap_err()
+                .contains("does not run backwards")
         );
     }
 
     #[test]
-    fn a_delta_across_different_counter_sets_is_refused() {
-        let before = snapshot(&[("a", 1)]);
-        let after = snapshot(&[("a", 1), ("b", 1)]);
-        let error = before
-            .delta(&after)
-            .expect_err("two readings of different things");
-        assert!(error.contains("different counters"), "{error}");
-    }
-
-    #[test]
-    fn a_counter_running_backwards_is_refused() {
-        let error = snapshot(&[("a", 4)])
-            .delta(&snapshot(&[("a", 1)]))
-            .expect_err("a counter that fell");
-        assert!(error.contains("does not run backwards"), "{error}");
-    }
-
-    #[test]
-    fn equal_counts_compare_name_by_name() {
+    fn equal_counts_and_counter_set_differences() {
         let one = snapshot(&[("a", 2), ("b", 0)]);
         one.assert_equal_counts(&snapshot(&[("a", 2), ("b", 0)]), "a read");
         assert_eq!(
             one.differences(&snapshot(&[("a", 3), ("b", 0)])),
             vec!["`a`: 2 against 3".to_string()]
         );
-    }
-
-    /// A counter one reading carries and the other does not is a difference,
-    /// never a zero. Reading it as zero is how a renamed or dropped counter
-    /// compares equal to the one it replaced.
-    #[test]
-    fn a_counter_present_in_one_run_only_is_a_difference() {
-        let differences = snapshot(&[("a", 1)]).differences(&snapshot(&[("a", 1), ("b", 0)]));
-        assert_eq!(
-            differences,
-            vec![
-                "the two readings carry different counters: [] on one side only, [\"b\"] on the \
-                 other"
-                    .to_string()
-            ]
+        assert!(
+            snapshot(&[("a", 1)]).differences(&snapshot(&[("a", 1), ("b", 0)]))[0]
+                .contains("different counters")
         );
-    }
-
-    #[test]
-    #[should_panic(expected = "counted differently across two runs")]
-    fn a_run_that_dropped_a_counter_fails_the_comparison() {
-        snapshot(&[("a", 1)]).assert_equal_counts(&snapshot(&[("a", 1), ("b", 1)]), "a read");
+        assert!(
+            std::panic::catch_unwind(|| {
+                snapshot(&[("a", 1)])
+                    .assert_equal_counts(&snapshot(&[("a", 1), ("b", 1)]), "a read")
+            })
+            .is_err()
+        );
     }
 }

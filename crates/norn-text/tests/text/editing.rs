@@ -1,0 +1,1243 @@
+//! Editing a field, body, or list: byte-preserving splices, comment safety,
+//! whole-document span guards, split refusal diagnostics, flow blocks, and
+//! list push/pop fidelity.
+
+use norn_text::{
+    DiagnosticCode, Document, EditError, LineEnding, Mapping, RewriteSkip, SourceSpan,
+    SplitRefusal, Tag, TagRewrite, Value, render_document,
+};
+
+fn set(source: &str, field: &str, value: Value) -> Result<String, EditError> {
+    Document::parse(source).set_field(field, &value)
+}
+
+fn remove(source: &str, field: &str) -> Result<String, EditError> {
+    Document::parse(source).remove_field(field)
+}
+
+fn string(text: &str) -> Value {
+    Value::String(text.into())
+}
+
+fn refusal_and_detail(source: &str) -> (SplitRefusal, String) {
+    let document = Document::parse(source);
+    let cause = match document.remove_field("any") {
+        Err(EditError::FrontmatterNotEditable { cause }) => cause,
+        other => panic!("{source:?}: expected a refused split, got {other:?}"),
+    };
+    assert_eq!(document.split_refusal(), Some(&cause));
+    let detail = document
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code == DiagnosticCode::FrontmatterNotEditable)
+        .unwrap_or_else(|| panic!("{source:?}: a note about the refusal"))
+        .detail
+        .clone()
+        .unwrap_or_else(|| panic!("{source:?}: the note carries the cause"));
+    (cause, detail)
+}
+
+#[test]
+fn removing_fields_preserves_comments_blank_lines_and_block_scalar_chomping() {
+    let standing = "---\ntitle: hello\n\n# a standing comment\nstatus: draft\n---\nbody\n";
+    assert_eq!(
+        remove(standing, "title"),
+        Ok("---\n\n# a standing comment\nstatus: draft\n---\nbody\n".to_string())
+    );
+    assert_eq!(
+        remove(standing, "status"),
+        Ok("---\ntitle: hello\n\n# a standing comment\n---\nbody\n".to_string())
+    );
+    assert_eq!(
+        remove("---\ntitle: hello\n# a trailing note\n---\nbody\n", "title"),
+        Ok("---\n# a trailing note\n---\nbody\n".to_string())
+    );
+
+    // Folded scalar owns interior blank line; keep-chomping owns trailing blank lines only.
+    let folded = "---\ndescription: >\n  line one\n\n  line two\nother: x\n---\n";
+    assert_eq!(
+        Document::parse(folded)
+            .frontmatter()
+            .and_then(Value::as_map)
+            .and_then(|m| m.get("description"))
+            .cloned(),
+        Some(string("line one\nline two\n"))
+    );
+    assert_eq!(
+        remove(folded, "description"),
+        Ok("---\nother: x\n---\n".to_string())
+    );
+    assert_eq!(
+        remove("---\ntext: |+\n  a\n\nother: x\n---\n", "text"),
+        Ok("---\nother: x\n---\n".to_string())
+    );
+    assert_eq!(
+        remove("---\ntext: |+\n  a\n\n\nother: x\n---\n", "text"),
+        Ok("---\nother: x\n---\n".to_string())
+    );
+
+    // Every chomping indicator owns only what its value carries, never a comment or `+` in comment.
+    for (header, expected) in [
+        ("|", "---\n\n# note\nother: x\n---\n"),
+        ("| # trailing +", "---\n\n# note\nother: x\n---\n"),
+        ("|-", "---\n\n# note\nother: x\n---\n"),
+        ("|- # trailing +", "---\n\n# note\nother: x\n---\n"),
+        ("|+", "---\n# note\nother: x\n---\n"),
+        ("|+ # trailing +", "---\n# note\nother: x\n---\n"),
+        ("|2+", "---\n# note\nother: x\n---\n"),
+        ("|+2 # trailing +", "---\n# note\nother: x\n---\n"),
+    ] {
+        let source = format!("---\ntext: {header}\n  a\n\n# note\nother: x\n---\n");
+        assert_eq!(
+            remove(&source, "text").as_deref(),
+            Ok(expected),
+            "for header {header:?}"
+        );
+    }
+
+    // Column-0 sequence of mappings and multiline quoted key-like lines remove whole.
+    assert_eq!(
+        remove(
+            "---\nitems:\n- name: one\n- name: two\ntitle: t\n---\n",
+            "items"
+        ),
+        Ok("---\ntitle: t\n---\n".to_string())
+    );
+    assert_eq!(
+        remove(
+            "---\nnote: \"first\nkey: not a key\"\ntitle: t\n---\n",
+            "note"
+        ),
+        Ok("---\ntitle: t\n---\n".to_string())
+    );
+}
+
+#[test]
+fn loose_fences_crlf_synthesis_and_bom_preservation_across_edits() {
+    let loose = "---   \na: 1\n---\nbody\n";
+    let edited_loose = set(loose, "k", string("v")).unwrap();
+    assert_eq!(edited_loose, "---   \na: 1\nk: v\n---\nbody\n");
+    let reread = Document::parse(&edited_loose);
+    assert_eq!(
+        reread.frontmatter(),
+        Some(&Value::Map(
+            [("a", Value::Int(1)), ("k", string("v"))]
+                .into_iter()
+                .collect()
+        ))
+    );
+    assert_eq!(reread.body(), "body\n");
+
+    // Every synthesis path over a CRLF document stays 100% CRLF.
+    let existing = "---\r\ntitle: hello\r\n---\r\nbody\r\n";
+    let stub = "---\r\ntags:\r\n---\r\nbody\r\n";
+    let bodiless = "# heading\r\ntext\r\n";
+    let sections = "---\r\ntitle: t\r\n---\r\n## Alpha\r\n\r\nold\r\n\r\n## Beta\r\n";
+    assert_eq!(
+        set(existing, "status", string("draft")),
+        Ok("---\r\ntitle: hello\r\nstatus: draft\r\n---\r\nbody\r\n".to_string())
+    );
+    assert_eq!(
+        set(
+            existing,
+            "tags",
+            Value::Sequence(vec!["a".into(), "b".into()])
+        ),
+        Ok("---\r\ntitle: hello\r\ntags:\r\n  - a\r\n  - b\r\n---\r\nbody\r\n".to_string())
+    );
+    assert_eq!(
+        set(stub, "tags", Value::Sequence(vec!["a".into()])),
+        Ok("---\r\ntags:\r\n  - a\r\n---\r\nbody\r\n".to_string())
+    );
+    assert_eq!(
+        set(bodiless, "title", string("t")),
+        Ok("---\r\ntitle: t\r\n---\r\n# heading\r\ntext\r\n".to_string())
+    );
+    assert_eq!(
+        Document::parse(sections).replace_section("Alpha", "one\ntwo\n\nthree"),
+        Ok(
+            "---\r\ntitle: t\r\n---\r\n## Alpha\r\n\r\none\r\ntwo\r\n\r\nthree\r\n\r\n## Beta\r\n"
+                .to_string()
+        )
+    );
+    let fields: Mapping = [("title", "t")].into_iter().collect();
+    assert_eq!(
+        render_document(&fields, "body\r\n", LineEnding::Crlf),
+        Ok("---\r\ntitle: t\r\n---\r\nbody\r\n".to_string())
+    );
+    for out in [
+        set(existing, "status", string("draft")),
+        set(stub, "tags", Value::Sequence(vec!["a".into()])),
+        set(bodiless, "title", string("t")),
+        Document::parse(sections).replace_section("Alpha", "one\ntwo"),
+        remove(existing, "title"),
+    ] {
+        let out = out.unwrap();
+        assert_eq!(out.matches('\n').count(), out.matches("\r\n").count());
+    }
+
+    // BOM always stays the document's first bytes across synthesis, set, remove, and replace.
+    let synthesized = set("\u{feff}# just a heading\n", "title", string("t")).unwrap();
+    assert_eq!(
+        synthesized,
+        "\u{feff}---\ntitle: t\n---\n# just a heading\n"
+    );
+    assert!(Document::parse(&synthesized).has_byte_order_mark());
+    assert_eq!(synthesized.matches("---").count(), 2);
+
+    let marked = Document::parse("\u{feff}---\ntitle: old\nother: x\n---\n## Alpha\n\nbody\n");
+    for edited in [
+        marked.set_field("title", &string("new")),
+        marked.remove_field("title"),
+        marked.replace_section("Alpha", "rewritten"),
+    ] {
+        let edited = edited.unwrap();
+        assert!(edited.starts_with('\u{feff}') && edited.matches('\u{feff}').count() == 1);
+        let parsed = Document::parse(&edited);
+        assert!(parsed.has_byte_order_mark() && parsed.frontmatter().is_some());
+    }
+}
+
+#[test]
+fn stubbed_empty_and_null_blocks_promote_and_stay_mutable() {
+    assert_eq!(
+        set("---\nstatus:\n---\n", "status", string("draft")),
+        Ok("---\nstatus: draft\n---\n".to_string())
+    );
+    assert_eq!(
+        set("---\nstatus:   \n---\n", "status", string("draft")),
+        Ok("---\nstatus: draft\n---\n".to_string())
+    );
+    assert_eq!(
+        set(
+            "---\ntags:\n---\n",
+            "tags",
+            Value::Sequence(vec!["a".into()])
+        ),
+        Ok("---\ntags:\n  - a\n---\n".to_string())
+    );
+
+    for (source, promoted) in [
+        ("---\n---\nbody\n", "---\ntitle: t\n---\nbody\n"),
+        ("---\n~\n---\nbody\n", "---\ntitle: t\n---\nbody\n"),
+        ("---\nnull\n---\nbody\n", "---\ntitle: t\n---\nbody\n"),
+        ("---\nNull\n---\nbody\n", "---\ntitle: t\n---\nbody\n"),
+        ("---\nNULL\n---\nbody\n", "---\ntitle: t\n---\nbody\n"),
+        (
+            "---\r\n~\r\n---\r\nbody\r\n",
+            "---\r\ntitle: t\r\n---\r\nbody\r\n",
+        ),
+        (
+            "---\n# kept\n~\n\n---\nbody\n",
+            "---\n# kept\ntitle: t\n\n---\nbody\n",
+        ),
+    ] {
+        assert_eq!(
+            set(source, "title", string("t")),
+            Ok(promoted.to_string()),
+            "{source:?}"
+        );
+        assert_eq!(
+            Document::parse(promoted).frontmatter(),
+            Some(&Value::Map([("title", "t")].into_iter().collect()))
+        );
+    }
+
+    assert_eq!(
+        Document::parse("---\n~\n---\n").push_to_list("tags", &string("a")),
+        Ok("---\ntags:\n  - a\n---\n".to_string())
+    );
+    assert_eq!(
+        set("---\n~ # empty for now\n---\n", "title", string("t")),
+        Err(EditError::CommentWouldBeLost {
+            field: "title".to_string()
+        })
+    );
+
+    let emptied = remove("---\ntitle: t\n---\nbody\n", "title").unwrap();
+    assert_eq!(emptied, "---\n---\nbody\n");
+    assert_eq!(
+        Document::parse(&emptied).set_field("title", &string("again")),
+        Ok("---\ntitle: again\n---\nbody\n".to_string())
+    );
+}
+
+#[test]
+fn whole_document_span_guard_refuses_ambiguous_or_unclean_blocks() {
+    let source = "---\n\"\\x61\": 1\nx61: 2\ntitle: fine\n---\n";
+    let document = Document::parse(source);
+    let map = document.frontmatter().and_then(Value::as_map).unwrap();
+    assert_eq!(map.keys().collect::<Vec<_>>(), ["a", "x61", "title"]);
+    assert!(document.fields().is_empty());
+    assert!(document.field("title").is_none());
+    assert!(
+        document
+            .diagnostics()
+            .iter()
+            .any(|d| d.code == DiagnosticCode::FrontmatterNotEditable)
+    );
+
+    let unlocated = SplitRefusal::KeyNotLocated {
+        key: "a".to_string(),
+        candidates: 0,
+    };
+    for field in ["a", "x61", "title", "brand new"] {
+        assert_eq!(
+            document.set_field(field, &Value::Int(9)),
+            Err(EditError::FrontmatterNotEditable {
+                cause: unlocated.clone()
+            })
+        );
+        assert_eq!(
+            document.remove_field(field),
+            Err(EditError::FrontmatterNotEditable {
+                cause: unlocated.clone()
+            })
+        );
+    }
+
+    // Empty flow mapping vs unclean strip vs empty null block refuse/succeed distinctly.
+    assert_eq!(
+        set("---\n{}\n---\nbody\n", "title", string("t")),
+        Err(EditError::PostImageMismatch {
+            field: "title".to_string()
+        })
+    );
+    assert_eq!(
+        set("---\n1: x\n---\nbody\n", "title", string("t")),
+        Err(EditError::FrontmatterNotEditable {
+            cause: SplitRefusal::UncleanStrip { dropped_entries: 1 }
+        })
+    );
+    assert_eq!(
+        set("---\n---\nbody\n", "title", string("t")),
+        Ok("---\ntitle: t\n---\nbody\n".to_string())
+    );
+}
+
+#[test]
+fn no_accepted_edit_over_hostile_documents_loses_a_field() {
+    let corpus = [
+        "---\n\"\\x61\": 1\nx61: 2\n---\n",
+        "---\nitems:\n- name: one\n- name: two\ntitle: t\n---\n",
+        "---\nnote: \"first\nkey: not a key\"\ntitle: t\n---\n",
+        "---\nflow: [\"a,b\", \"c]d\"]\ntitle: t\n---\n",
+        "---\nflow: [\n  \"a: b\",\n  \"c\"\n]\ntitle: t\n---\n",
+        "---\nanchored: &base\n  k: 1\ntitle: t\n---\n",
+        "---\naliased: *missing\n---\n",
+        "---\nfolded: >-\n  one\n\n  two\ntitle: t\n---\n",
+        "---\nliteral: |\n  key: not a key\ntitle: t\n---\n",
+        "---\n<<: {a: 1}\ntitle: t\n---\n",
+        "---\n? title\n: My Note\nk: 1\n---\n",
+        "---\nbase: &b {title: x}\n? <<\n: *b\ntitle: t\n---\n",
+        "---\nempty:\ntitle: t\n---\n",
+        "---\ntime: 12:30\ntitle: t\n---\n",
+        "---\ntrailing: hello   # note\ntitle: t\n---\n",
+    ];
+    for source in corpus {
+        let document = Document::parse(source);
+        let Some(map) = document.frontmatter().and_then(Value::as_map) else {
+            continue;
+        };
+        for name in map.keys() {
+            let before = map.clone();
+            if let Ok(edited) = document.set_field(name, &string("sentinel")) {
+                let reread = Document::parse(&edited);
+                let after = reread
+                    .frontmatter()
+                    .and_then(Value::as_map)
+                    .unwrap_or_else(|| panic!("{source:?}: setting {name:?} broke the block"));
+                let mut expected = before.clone();
+                expected.insert(name, string("sentinel"));
+                assert_eq!(after, &expected, "{source:?}: setting {name:?}");
+            }
+            if let Ok(edited) = document.remove_field(name) {
+                let mut expected = before.clone();
+                expected.remove(name);
+                let after = match Document::parse(&edited).frontmatter() {
+                    Some(Value::Map(map)) => map.clone(),
+                    Some(Value::Null) => Mapping::new(),
+                    other => panic!("{source:?}: removing {name:?} produced {other:?}"),
+                };
+                assert_eq!(after, expected, "{source:?}: removing {name:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn split_refusal_causes_details_and_gate_priority() {
+    let (c1, d1) = refusal_and_detail("---\n1: x\ntitle: t\n---\nbody\n");
+    assert_eq!(c1, SplitRefusal::UncleanStrip { dropped_entries: 1 });
+    assert_eq!(d1, "the value model dropped an entry the parser read");
+
+    let (c2, d2) = refusal_and_detail("---\n1: x\n2: y\ntitle: t\n---\nbody\n");
+    assert_eq!(c2, SplitRefusal::UncleanStrip { dropped_entries: 2 });
+    assert_eq!(d2, "the value model dropped 2 entries the parser read");
+
+    let nested_drop = "---\ntitle: t\nlist:\n  - 1: x\n---\nbody\n";
+    let (cn, dn) = refusal_and_detail(nested_drop);
+    assert_eq!(cn, SplitRefusal::UncleanStrip { dropped_entries: 1 });
+    assert_eq!(dn, "the value model dropped an entry the parser read");
+    let placed = Document::parse(nested_drop)
+        .diagnostics()
+        .iter()
+        .find(|d| d.code == DiagnosticCode::FrontmatterNonStringKey)
+        .and_then(|d| d.detail.clone());
+    assert_eq!(placed.as_deref(), Some("at `list[0]`"));
+
+    let (k0, dk0) = refusal_and_detail("---\n\"\\x61\": 1\nx61: 2\n---\nbody\n");
+    assert_eq!(
+        k0,
+        SplitRefusal::KeyNotLocated {
+            key: "a".into(),
+            candidates: 0
+        }
+    );
+    assert_eq!(dk0, "the parsed key \"a\" is on no candidate key line");
+
+    let (k2, dk2) =
+        refusal_and_detail("---\nq: 'a\nb'' c\nother: inside\nz'\nother: 2\n---\nbody\n");
+    assert_eq!(
+        k2,
+        SplitRefusal::KeyNotLocated {
+            key: "other".into(),
+            candidates: 2
+        }
+    );
+    assert_eq!(
+        dk2,
+        "the parsed key \"other\" is on 2 candidate key lines and belongs to one"
+    );
+
+    let explicit_src = "---\nk: 1\n? title\n: My Note\n---\nbody\n";
+    let (ex, dex) = refusal_and_detail(explicit_src);
+    assert_eq!(
+        ex,
+        SplitRefusal::ExplicitKeyIndicator {
+            at: SourceSpan {
+                line: 3,
+                column: 1,
+                byte_offset: explicit_src.find("? title").unwrap(),
+            }
+        }
+    );
+    assert_eq!(
+        dex,
+        "the scan reads line 3 as a top-level explicit-key `?` indicator"
+    );
+
+    let two_ex = "---\n? one\n: 1\n? two\n: 2\n---\nbody\n";
+    assert_eq!(
+        refusal_and_detail(two_ex).0,
+        SplitRefusal::ExplicitKeyIndicator {
+            at: SourceSpan {
+                line: 2,
+                column: 1,
+                byte_offset: two_ex.find("? one").unwrap(),
+            }
+        }
+    );
+
+    // Three causes have three distinct problem messages; UncleanStrip takes priority over ExplicitKeyIndicator.
+    let problems: std::collections::HashSet<_> =
+        [c1, k0, ex].iter().map(SplitRefusal::problem).collect();
+    assert_eq!(problems.len(), 3);
+
+    let (both_cause, both_detail) = refusal_and_detail("---\n1: x\n? k\n: 1\n---\nbody\n");
+    assert_eq!(
+        both_cause,
+        SplitRefusal::UncleanStrip { dropped_entries: 1 }
+    );
+    assert_eq!(
+        both_detail,
+        "the value model dropped an entry the parser read"
+    );
+    assert_eq!(
+        refusal_and_detail("---\n? k\n: 1\n---\nbody\n").0,
+        SplitRefusal::ExplicitKeyIndicator {
+            at: SourceSpan {
+                line: 2,
+                column: 1,
+                byte_offset: 4,
+            }
+        }
+    );
+}
+
+#[test]
+fn non_span_values_and_merge_editability_boundaries() {
+    for source in [
+        "---\nk: |\n  literal\nother: x\n---\n",
+        "---\nk: >\n  folded\nother: x\n---\n",
+        "---\nk: &anchor value\nother: x\n---\n",
+        "---\nk: !tagged value\nother: x\n---\n",
+        "---\nk: ---\nother: x\n---\n",
+    ] {
+        assert_eq!(
+            set(source, "k", string("new")),
+            Err(EditError::FieldNotEditable { field: "k".into() }),
+            "{source:?}"
+        );
+        assert_eq!(
+            remove(source, "k"),
+            Ok("---\nother: x\n---\n".to_string()),
+            "{source:?}"
+        );
+    }
+
+    // Merge introducing a new key refuses edits while keeping value model; merge with no new key edits normally.
+    let introducing = Document::parse("---\n<<: {a: 1}\ntitle: t\n---\nbody\n");
+    assert!(introducing.fields().is_empty());
+    for field in ["a", "title", "<<"] {
+        assert!(introducing.set_field(field, &string("x")).is_err());
+        assert!(introducing.remove_field(field).is_err());
+    }
+    assert_eq!(
+        introducing.frontmatter(),
+        Some(&Value::Map(
+            [("title", string("t")), ("a", Value::Int(1))]
+                .into_iter()
+                .collect()
+        ))
+    );
+
+    let no_new_key = "---\nbase: &b {title: x}\ntitle: t\n<<: *b\n---\nbody\n";
+    assert_eq!(
+        set(no_new_key, "title", string("new")),
+        Ok("---\nbase: &b {title: x}\ntitle: new\n<<: *b\n---\nbody\n".to_string())
+    );
+    assert!(
+        !Document::parse(no_new_key)
+            .fields()
+            .iter()
+            .any(|f| f.name == "<<")
+    );
+
+    let append_merge = "---\nb: &m {x: 1}\n<<: *m\nx: 2\np: 3\nq: 4\nr: 5\n---\nbody\n";
+    assert_eq!(
+        set(append_merge, "zz", Value::Int(7)),
+        Ok("---\nb: &m {x: 1}\n<<: *m\nx: 2\np: 3\nq: 4\nr: 5\nzz: 7\n---\nbody\n".to_string())
+    );
+}
+
+#[test]
+fn explicit_keys_and_explicit_merge_directives_refuse_edits_while_preserving_reads() {
+    for (source, keys) in [
+        (
+            "---\n? title\n: My Note\nk: 1\n---\nbody\n",
+            &["title", "k"],
+        ),
+        (
+            "---\nk: 1\n? title\n: My Note\n---\nbody\n",
+            &["k", "title"],
+        ),
+        (
+            "---\n? title\n: |\n  one\n  two\nk: 1\n---\nbody\n",
+            &["title", "k"],
+        ),
+        (
+            "---\n? title\n: My Note\n? other\n: o\nk: 1\n---\nbody\n",
+            &["title", "other"],
+        ),
+        ("---\n? title\nk: 1\n---\nbody\n", &["title", "k"]),
+    ] {
+        let doc = Document::parse(source);
+        assert!(doc.fields().is_empty(), "{source:?}");
+        for field in ["title", "k", "other", "absent"] {
+            assert!(matches!(
+                doc.set_field(field, &string("x")),
+                Err(EditError::FrontmatterNotEditable {
+                    cause: SplitRefusal::ExplicitKeyIndicator { .. }
+                })
+            ));
+            assert!(matches!(
+                doc.remove_field(field),
+                Err(EditError::FrontmatterNotEditable {
+                    cause: SplitRefusal::ExplicitKeyIndicator { .. }
+                })
+            ));
+        }
+        let map = doc.frontmatter().and_then(Value::as_map).unwrap();
+        assert!(keys.iter().all(|k| map.contains_key(k)));
+    }
+
+    // Whole-block render from the value model still works.
+    let doc = Document::parse("---\n? title\n: My Note\nk: 1\n---\nbody\n");
+    assert_eq!(
+        render_document(
+            doc.frontmatter().and_then(Value::as_map).unwrap(),
+            doc.body(),
+            doc.line_ending()
+        ),
+        Ok("---\ntitle: My Note\nk: 1\n---\nbody\n".to_string())
+    );
+
+    // Explicit merge directive refuses edits at the indicator line.
+    let exp_merge = "---\nbase: &b {title: x}\n? <<\n: *b\ntitle: t\n---\nbody\n";
+    let em_doc = Document::parse(exp_merge);
+    let indicator = EditError::FrontmatterNotEditable {
+        cause: SplitRefusal::ExplicitKeyIndicator {
+            at: SourceSpan::at(exp_merge, exp_merge.find("? <<").unwrap()),
+        },
+    };
+    assert_eq!(em_doc.remove_field("base"), Err(indicator.clone()));
+    assert_eq!(em_doc.set_field("title", &string("new")), Err(indicator));
+
+    // Non-indicator `?` forms keep the block editable.
+    for (source, edited) in [
+        (
+            "---\n?title: v\nk: 1\n---\nbody\n",
+            "---\n?title: v\n---\nbody\n",
+        ),
+        (
+            "---\n\"? title\": v\nk: 1\n---\nbody\n",
+            "---\n\"? title\": v\n---\nbody\n",
+        ),
+        (
+            "---\nq: \"one\n? two\n: three\"\nk: 1\n---\nbody\n",
+            "---\nq: \"one\n? two\n: three\"\n---\nbody\n",
+        ),
+        (
+            "---\nmeta:\n  ? a\n  : 1\nk: 1\n---\nbody\n",
+            "---\nmeta:\n  ? a\n  : 1\n---\nbody\n",
+        ),
+        (
+            "---\nnotes: |\n  ? a\n  : 1\nk: 1\n---\nbody\n",
+            "---\nnotes: |\n  ? a\n  : 1\n---\nbody\n",
+        ),
+    ] {
+        assert_eq!(remove(source, "k"), Ok(edited.to_string()), "{source:?}");
+    }
+}
+
+#[test]
+fn refused_block_reads_unplaced_tags_and_wikilinks_and_refuses_tag_rewrites_on_held_tags() {
+    let source = "---\nbase: &b {title: x}\n? <<\n: *b\ntitle: t\ntags: [alpha]\n\
+                  link: \"[[Note]]\"\n---\n#alpha #omega\n";
+    let document = Document::parse(source);
+    assert!(document.field_texts().is_empty());
+    assert_eq!(
+        document.frontmatter_tags(),
+        [Tag {
+            name: "alpha".into(),
+            span: None
+        }]
+    );
+    let links = document.frontmatter_wikilinks();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].target, "Note");
+    assert!(links[0].span.is_none());
+
+    // Tag rewrite on held frontmatter tag refuses; unrelated body tag rewrites cleanly.
+    assert_eq!(
+        document.rewrite_tags(&[TagRewrite::new("alpha", "beta")], str::to_lowercase),
+        Err(RewriteSkip::WouldCorruptFrontmatter)
+    );
+    let ok = document
+        .rewrite_tags(&[TagRewrite::new("omega", "sigma")], str::to_lowercase)
+        .unwrap();
+    assert_eq!(ok.rewritten, [Ok(1)]);
+    assert_eq!(ok.text, source.replace("#omega", "#sigma"));
+
+    // Refused block's tags follow the exact tags-field grammar, unplaced.
+    let names = |tags: &str| {
+        let src =
+            format!("---\nbase: &b {{title: x}}\n? <<\n: *b\nother: [zeta]\n{tags}\n---\nbody\n");
+        let doc = Document::parse(&src);
+        assert!(doc.split_refusal().is_some());
+        doc.frontmatter_tags()
+            .into_iter()
+            .map(|t| (t.name, t.span))
+            .collect::<Vec<_>>()
+    };
+    let unplaced = |xs: &[&str]| -> Vec<(String, Option<SourceSpan>)> {
+        xs.iter().map(|s| ((*s).to_string(), None)).collect()
+    };
+    assert_eq!(names("tags: alpha"), unplaced(&["alpha"]));
+    assert_eq!(names("tags: '#alpha'"), unplaced(&["alpha"]));
+    assert_eq!(
+        names("tags:\n  - alpha\n  - '#beta'\n  - area/gamma"),
+        unplaced(&["alpha", "beta", "area/gamma"])
+    );
+    assert_eq!(names("tags: [alpha, beta]"), unplaced(&["alpha", "beta"]));
+    assert_eq!(names("tags: [alpha, 'not a tag']"), unplaced(&["alpha"]));
+    assert_eq!(
+        names("tags: [alpha, {k: beta}, [gamma], 3]"),
+        unplaced(&["alpha"])
+    );
+    assert!(names("tags: {k: beta}").is_empty());
+    assert!(names("tags: 3").is_empty());
+    assert!(names("topics: [alpha]").is_empty());
+}
+
+#[test]
+fn interior_quotes_reexposing_indicators_or_keys_are_caught_safely() {
+    for source in [
+        "---\nq: 'a\nb'' c\n? d\ne'\nk: 1\n---\nbody\n",
+        "---\nq: \"a\n\\\"x\n? d\ne\"\nk: 1\n---\nbody\n",
+    ] {
+        let doc = Document::parse(source);
+        assert!(doc.fields().is_empty());
+        assert_eq!(
+            doc.remove_field("k"),
+            Err(EditError::FrontmatterNotEditable {
+                cause: SplitRefusal::ExplicitKeyIndicator {
+                    at: SourceSpan {
+                        line: 4,
+                        column: 1,
+                        byte_offset: source.find("? d").unwrap(),
+                    }
+                }
+            })
+        );
+        assert_eq!(
+            doc.split_refusal().map(SplitRefusal::problem).as_deref(),
+            Some("the scan reads line 4 as a top-level explicit-key `?` indicator")
+        );
+    }
+
+    // Re-exposed colliding key refuses at split; re-exposed merge-supplied key refuses at post-image.
+    let colliding = Document::parse("---\nq: 'a\nb'' c\nother: inside\nz'\nother: 2\n---\nbody\n");
+    assert_eq!(
+        colliding.remove_field("other"),
+        Err(EditError::FrontmatterNotEditable {
+            cause: SplitRefusal::KeyNotLocated {
+                key: "other".into(),
+                candidates: 2
+            }
+        })
+    );
+
+    let merged = Document::parse(
+        "---\nbase: &b {title: real}\n<<: *b\nq: 'a\nb'' c\ntitle: inside\nz'\n---\nbody\n",
+    );
+    for field in ["base", "q", "title"] {
+        assert_eq!(
+            merged.remove_field(field),
+            Err(EditError::PostImageMismatch {
+                field: field.into()
+            })
+        );
+        let expected = if field == "base" {
+            EditError::PostImageMismatch {
+                field: field.into(),
+            }
+        } else {
+            EditError::FieldNotEditable {
+                field: field.into(),
+            }
+        };
+        assert_eq!(merged.set_field(field, &Value::Int(1)), Err(expected));
+    }
+}
+
+#[test]
+fn flow_written_blocks_refuse_unsafe_edits_and_multiline_braced_flows_edit_safely() {
+    for source in [
+        "---\n{k: 1, title: t}\n---\nbody\n",
+        "---\n{k: 1,\n title: t}\n---\nbody\n",
+        "---\n{k: 1}\n---\nbody\n",
+        "---\n{\nk: 1}\n---\nbody\n",
+        "---\n{}\n---\nbody\n",
+    ] {
+        let doc = Document::parse(source);
+        for field in ["k", "title", "appended"] {
+            assert!(doc.set_field(field, &Value::Int(2)).is_err(), "{source:?}");
+            assert!(doc.remove_field(field).is_err(), "{source:?}");
+        }
+        assert!(doc.frontmatter().and_then(Value::as_map).is_some());
+    }
+    assert_eq!(
+        remove("---\n{k: 1}\ntitle: t\n---\nbody\n", "k"),
+        Err(EditError::FrontmatterUnreadable)
+    );
+
+    // Braces on their own lines allow safe removes and quoted single-line sets while refusing corruption.
+    assert_eq!(
+        remove("---\n{\nk: 1,\ntitle: t}\n---\nbody\n", "k"),
+        Ok("---\n{\ntitle: t}\n---\nbody\n".to_string())
+    );
+    assert_eq!(
+        remove("---\n{\na: 1,\nb: 2,\nc: 3}\n---\n", "b"),
+        Ok("---\n{\na: 1,\nc: 3}\n---\n".to_string())
+    );
+    assert_eq!(
+        remove("---\n{\na: {\nb: 1},\nc: 2}\n---\n", "a"),
+        Ok("---\n{\nc: 2}\n---\n".to_string())
+    );
+    assert_eq!(
+        remove("---\n{\nk: 1,\ntitle: t}\n---\nbody\n", "title"),
+        Err(EditError::PostImageMismatch {
+            field: "title".into()
+        })
+    );
+    assert_eq!(
+        set("---\n{\nk: 1,\ntitle: t}\n---\nbody\n", "k", Value::Int(2)),
+        Err(EditError::FieldNotEditable { field: "k".into() })
+    );
+    assert_eq!(
+        set(
+            "---\n{\nk: 1,\ntitle: t}\n---\nbody\n",
+            "appended",
+            Value::Int(2)
+        ),
+        Err(EditError::PostImageMismatch {
+            field: "appended".into()
+        })
+    );
+    assert_eq!(
+        set("---\n{\na: \"x}y\",\nb: 2}\n---\n", "a", string("NEW")),
+        Ok("---\n{\na: \"NEW\",\nb: 2}\n---\n".to_string())
+    );
+    assert_eq!(
+        remove("---\n{\na: \"x}y\",\nb: 2}\n---\n", "a"),
+        Ok("---\n{\nb: 2}\n---\n".to_string())
+    );
+}
+
+#[test]
+fn unreadable_non_mapping_oversized_and_bound_crossing_edit_refusals() {
+    for source in [
+        "---\ntitle: : :\n---\nbody\n",
+        "---\ntitle: hello\nno closing fence\n",
+        "---\na: 1\na: 2\n---\n",
+        "---\ntags:\n\t- a\n\t- b\ntitle: t\n---\nbody\n",
+    ] {
+        assert_eq!(
+            set(source, "title", string("x")),
+            Err(EditError::FrontmatterUnreadable),
+            "{source:?}"
+        );
+        assert_eq!(
+            remove(source, "title"),
+            Err(EditError::FrontmatterUnreadable),
+            "{source:?}"
+        );
+    }
+
+    assert_eq!(
+        set("---\n- one\n- two\n---\n", "title", string("x")),
+        Err(EditError::FrontmatterNotAMapping { kind: "sequence" })
+    );
+    assert_eq!(
+        remove("---\ntitle: t\n---\n", "missing"),
+        Err(EditError::FieldAbsent {
+            field: "missing".into()
+        })
+    );
+
+    // Oversized block refuses edits rather than synthesizing a second block.
+    let bound = norn_text::FRONTMATTER_MAX_BYTES;
+    let over_src = format!("---\na: {}\n---\nbody\n", "x".repeat(bound));
+    assert_eq!(
+        set(&over_src, "title", string("x")),
+        Err(EditError::FrontmatterUnreadable)
+    );
+    assert_eq!(
+        remove(&over_src, "a"),
+        Err(EditError::FrontmatterUnreadable)
+    );
+
+    // Growing past the bound names the bound; same-size edit and shrinking remove still succeed.
+    let mut block = String::new();
+    let mut index = 0;
+    while block.len() + 17 <= bound {
+        block.push_str(&format!("k{index:012}: 1\n"));
+        index += 1;
+    }
+    let padding = bound - block.len();
+    block.push('#');
+    block.push_str(&"p".repeat(padding - 2));
+    block.push('\n');
+    let at_bound = format!("---\n{block}---\nbody\n");
+    assert_eq!(block.len(), bound);
+    let entry = "newfield: v\n";
+    let err = set(&at_bound, "newfield", string("v")).unwrap_err();
+    assert_eq!(
+        err,
+        EditError::FrontmatterPastBound {
+            bytes: bound + entry.len(),
+            bound,
+        }
+    );
+    assert!(err.to_string().contains(&bound.to_string()));
+    assert!(set(&at_bound, "k000000000000", Value::Int(2)).is_ok());
+    let shortened = remove(&at_bound, "k000000000000").unwrap();
+    assert!(Document::parse(&shortened).frontmatter().is_some());
+}
+
+#[test]
+fn type_changing_sets_comment_guards_anchor_removal_and_sequence_spelling() {
+    // Stub with comment accepts scalar splice, refuses sequence rewrite.
+    let commented_stub = "---\ntags: # what goes here\nother: x\n---\n";
+    assert_eq!(
+        set(commented_stub, "tags", string("draft")),
+        Ok("---\ntags: draft # what goes here\nother: x\n---\n".to_string())
+    );
+    assert_eq!(
+        set(commented_stub, "tags", Value::Sequence(vec!["a".into()])),
+        Err(EditError::CommentWouldBeLost {
+            field: "tags".into()
+        })
+    );
+
+    // Removing anchor definition referenced by alias refuses; removing alias succeeds.
+    let anchored = "---\na: &x 1\nb: *x\n---\nbody\n";
+    assert_eq!(
+        remove(anchored, "a"),
+        Err(EditError::PostImageMismatch { field: "a".into() })
+    );
+    assert_eq!(
+        remove(anchored, "b"),
+        Ok("---\na: &x 1\n---\nbody\n".to_string())
+    );
+
+    // Type-changing sets between scalar and list.
+    assert_eq!(
+        set(
+            "---\ntitle: 'hello'\nafter: x # kept\n---\n",
+            "title",
+            Value::Sequence(vec!["a".into()])
+        ),
+        Ok("---\ntitle:\n  - a\nafter: x # kept\n---\n".to_string())
+    );
+    assert_eq!(
+        set(
+            "---\ntitle: hello\n---\n",
+            "title",
+            Value::Sequence(vec![Value::Sequence(vec!["a".into()])])
+        ),
+        Ok("---\ntitle:\n  - - a\n---\n".to_string())
+    );
+    assert_eq!(
+        set("---\ntags: [a, b]\nafter: x\n---\n", "tags", string("one")),
+        Ok("---\ntags: one\nafter: x\n---\n".to_string())
+    );
+    assert_eq!(
+        set("---\ntags:\n  - a\nafter: x\n---\n", "tags", Value::Int(3)),
+        Ok("---\ntags: 3\nafter: x\n---\n".to_string())
+    );
+
+    // Commented entries refuse type-changing sets.
+    for (source, field, value) in [
+        (
+            "---\ntitle: hello # note\n---\n",
+            "title",
+            Value::Sequence(vec!["a".into()]),
+        ),
+        ("---\ntags: [a] # note\n---\n", "tags", string("one")),
+        ("---\ntags:\n  # why\n  - a\n---\n", "tags", string("one")),
+        (
+            "---\nx: # c\n---\n",
+            "x",
+            Value::Sequence(vec![string("v")]),
+        ),
+        (
+            "---\nx: null # c\n---\n",
+            "x",
+            Value::Sequence(vec![string("v")]),
+        ),
+        (
+            "---\nx: ~ # c\n---\n",
+            "x",
+            Value::Sequence(vec![string("v")]),
+        ),
+    ] {
+        assert_eq!(
+            set(source, field, value),
+            Err(EditError::CommentWouldBeLost {
+                field: field.into()
+            }),
+            "{source:?}"
+        );
+    }
+
+    // Order, sequence spelling, empty sequence, and comment boundary rules.
+    assert_eq!(
+        set("---\nzebra: 1\nalpha: 2\n---\n", "middle", Value::Int(3)),
+        Ok("---\nzebra: 1\nalpha: 2\nmiddle: 3\n---\n".to_string())
+    );
+    assert_eq!(
+        set(
+            "---\ntags: [a, b]\n---\n",
+            "tags",
+            Value::Sequence(vec!["x".into(), "y".into()])
+        ),
+        Ok("---\ntags: [x, y]\n---\n".to_string())
+    );
+    assert_eq!(
+        set(
+            "---\ntags:\n  - a\n  - b\n---\n",
+            "tags",
+            Value::Sequence(vec!["x".into()])
+        ),
+        Ok("---\ntags:\n  - x\n---\n".to_string())
+    );
+    let empty_seq = set("---\ntags:\n  - a\n---\n", "tags", Value::Sequence(vec![])).unwrap();
+    assert_eq!(empty_seq, "---\ntags: []\n---\n");
+    assert_eq!(
+        Document::parse(&empty_seq)
+            .frontmatter()
+            .and_then(Value::as_map)
+            .and_then(|m| m.get("tags")),
+        Some(&Value::Sequence(vec![]))
+    );
+    assert_eq!(
+        set("---\ntitle: hello # note\n---\n", "title", string("new")),
+        Ok("---\ntitle: new # note\n---\n".to_string())
+    );
+    assert_eq!(
+        set(
+            "---\ntags: [a] # note\nother: x\n---\n",
+            "tags",
+            Value::Sequence(vec!["z".into()])
+        ),
+        Ok("---\ntags: [z]\nother: x\n---\n".to_string())
+    );
+    assert_eq!(
+        set(
+            "---\ntags: [a]\n# a standing note\nother: x\n---\n",
+            "tags",
+            Value::Sequence(vec!["z".into()])
+        ),
+        Ok("---\ntags: [z]\n# a standing note\nother: x\n---\n".to_string())
+    );
+}
+
+#[test]
+fn byte_fidelity_invariant_across_lf_crlf_cr_bom_and_comments() {
+    let corpus = [
+        "---\ntitle: hello\nstatus: draft\n\n# note\ncount: 3\n---\nbody\n",
+        "---\nquoted: \"a b\"\nsingle: 'c d'\n---\n",
+        "---\ntitle: hello   # note\nother: x\n---\n",
+        "\u{feff}---\ntitle: hello\nother: x\n---\nbody\n",
+        "---\r\ntitle: hello\r\nother: x\r\n---\r\nbody\r\n",
+        "---\rtitle: hello\rother: x\r---\rbody\r",
+    ];
+    for source in corpus {
+        let document = Document::parse(source);
+        assert!(!document.fields().is_empty(), "{source:?}");
+        for field in document.fields() {
+            if let Some(range) = &field.value_range {
+                let edited = document
+                    .set_field(&field.name, &string("sentinel"))
+                    .unwrap();
+                assert_eq!(&edited[..range.start], &source[..range.start]);
+                assert_eq!(
+                    &edited[edited.len() - (source.len() - range.end)..],
+                    &source[range.end..]
+                );
+            }
+            let line = field.line_range.clone();
+            let removed = document.remove_field(&field.name).unwrap();
+            assert_eq!(
+                removed,
+                format!("{}{}", &source[..line.start], &source[line.end..])
+            );
+        }
+    }
+}
+
+#[test]
+fn body_replace_preserves_frontmatter_bom_terminators_and_refuses_block_forging() {
+    let block = "---\r\n# kept\r\ntitle: 'Quoted'\r\n\r\ntags: [a, b]\r\n---\r\n";
+    let source = format!("{block}## Old\r\n\r\nold body\r\n");
+    assert_eq!(
+        Document::parse(&source).replace_body("# New\n\nnew body"),
+        Ok(format!("{block}# New\r\n\r\nnew body\r\n"))
+    );
+    assert_eq!(
+        Document::parse("old\n\nlines\n").replace_body("new"),
+        Ok("new\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("\u{feff}old\n").replace_body("new"),
+        Ok("\u{feff}new\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntitle: t\n---\nold\n").replace_body(""),
+        Ok("---\ntitle: t\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\nt: 1\n---").replace_body("new"),
+        Ok("---\nt: 1\n---\nnew\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\r\nt: 1\r\n---").replace_body("new"),
+        Ok("---\r\nt: 1\r\n---\r\nnew\r\n".to_string())
+    );
+
+    assert_eq!(
+        Document::parse("---\ntitle: t\nno close\n").replace_body("new"),
+        Err(EditError::FrontmatterUnreadable)
+    );
+    for forged in [
+        "---\ntitle: forged\n---\nbody",
+        "---\n\nx",
+        "---\nt: 2\n\n# H",
+        "---",
+    ] {
+        assert_eq!(
+            Document::parse("old\n").replace_body(forged),
+            Err(EditError::BodyPostImageMismatch),
+            "{forged:?}"
+        );
+    }
+}
+
+#[test]
+fn list_push_splices_block_and_flow_lists_preserving_comments_indent_and_terminators() {
+    assert_eq!(
+        Document::parse("---\ntags:\n  - a\n  - b\n---\nbody\n").push_to_list("tags", &string("a")),
+        Ok("---\ntags:\n  - a\n  - b\n  - a\n---\nbody\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags: [a, b]\n---\n").push_to_list("tags", &string("c")),
+        Ok("---\ntags: [a, b, c]\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags:\n  - a # c1\n  # standalone\n  - b\n# after\n---\n")
+            .push_to_list("tags", &string("c")),
+        Ok("---\ntags:\n  - a # c1\n  # standalone\n  - b\n  - c\n# after\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\n\"yes\": # the list\n  - 'a'\n  - \"b\"\n---\n")
+            .push_to_list("yes", &string("c")),
+        Ok("---\n\"yes\": # the list\n  - 'a'\n  - \"b\"\n  - c\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags:\n  # why\n  - a\n  - \"two\n    lines\"\n---\n")
+            .push_to_list("tags", &string("c")),
+        Ok("---\ntags:\n  # why\n  - a\n  - \"two\n    lines\"\n  - c\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags:\n- a\n---\n").push_to_list("tags", &string("b")),
+        Ok("---\ntags:\n- a\n- b\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\r\ntags:\r\n    - a\r\n---\r\n").push_to_list("tags", &string("b")),
+        Ok("---\r\ntags:\r\n    - a\r\n    - b\r\n---\r\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags: ['a #b']\n---\n").push_to_list("tags", &string("c")),
+        Ok("---\ntags: ['a #b', c]\n---\n".to_string())
+    );
+}
+
+#[test]
+fn list_push_on_absent_null_aliased_and_refused_fields() {
+    assert_eq!(
+        Document::parse("---\ntitle: t\n---\n").push_to_list("tags", &string("a")),
+        Ok("---\ntitle: t\ntags:\n  - a\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags:\ntitle: t\n---\n").push_to_list("tags", &string("a")),
+        Ok("---\ntags:\n  - a\ntitle: t\n---\n".to_string())
+    );
+    for null in ["null", "~", "Null", "NULL"] {
+        assert_eq!(
+            Document::parse(&format!("---\ntags: {null}\ntitle: t\n---\n"))
+                .push_to_list("tags", &string("a")),
+            Ok("---\ntags:\n  - a\ntitle: t\n---\n".to_string()),
+            "{null:?}"
+        );
+    }
+
+    // Aliased block list falls back to whole rewrite only when uncommented.
+    assert_eq!(
+        Document::parse("---\ntags:\n  - &x a\n  - *x\n---\n").push_to_list("tags", &string("c")),
+        Ok("---\ntags:\n  - a\n  - a\n  - c\n---\n".to_string())
+    );
+    for commented in [
+        "---\ntags: [a] # keep\n---\n",
+        "---\ntags: [a,\n  # inside\n  b]\n---\n",
+        "---\ntags: null # later\n---\n",
+        "---\ntags: # later\n---\n",
+        "---\ntags:\n  # why\n  - &x a\n  - *x\n---\n",
+    ] {
+        assert_eq!(
+            Document::parse(commented).push_to_list("tags", &string("c")),
+            Err(EditError::CommentWouldBeLost {
+                field: "tags".into()
+            }),
+            "{commented:?}"
+        );
+    }
+
+    let typed = "---\ntitle: t\nmeta:\n  k: v\n---\n";
+    for (field, kind) in [("title", "string"), ("meta", "map")] {
+        assert_eq!(
+            Document::parse(typed).push_to_list(field, &string("a")),
+            Err(EditError::FieldNotAList {
+                field: field.into(),
+                kind
+            })
+        );
+    }
+}
+
+#[test]
+fn list_pop_removes_matches_preserves_comments_empties_to_flow_and_refuses_invalid() {
+    assert_eq!(
+        Document::parse("---\ntags:\n  - a\n  - b\n  - a\n---\n")
+            .pop_from_list("tags", &string("a")),
+        Ok("---\ntags:\n  - b\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags: [a]\n---\n").pop_from_list("tags", &string("a")),
+        Ok("---\ntags: []\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\n\"yes\":\n- a\n# one\n- 'b'\n  # two\n- a\n- \"c\" # c\n---\n")
+            .pop_from_list("yes", &string("a")),
+        Ok("---\n\"yes\":\n# one\n- 'b'\n  # two\n- \"c\" # c\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags: # my tags\n  - a\n  # kept\n  - a\ntitle: t\n---\n")
+            .pop_from_list("tags", &string("a")),
+        Ok("---\ntags: [] # my tags\n  # kept\ntitle: t\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags:\n  - a\n---\n").pop_from_list("tags", &string("a")),
+        Ok("---\ntags: []\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags:\n  - a # why\n  # standalone\n  - b # keep\n---\n")
+            .pop_from_list("tags", &string("a")),
+        Ok("---\ntags:\n  # standalone\n  - b # keep\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags:\n  - a\n  - b # why\n---\n")
+            .pop_from_list("tags", &string("a")),
+        Ok("---\ntags:\n  - b # why\n---\n".to_string())
+    );
+    assert_eq!(
+        Document::parse("---\ntags: [a, b] # keep\n---\n").pop_from_list("tags", &string("a")),
+        Err(EditError::CommentWouldBeLost {
+            field: "tags".into()
+        })
+    );
+
+    let source = "---\ntags: [a]\ntitle: t\n---\n";
+    assert_eq!(
+        Document::parse(source).pop_from_list("tags", &string("z")),
+        Err(EditError::ListValueAbsent {
+            field: "tags".into(),
+            value: string("z")
+        })
+    );
+    assert_eq!(
+        Document::parse(source).pop_from_list("aliases", &string("a")),
+        Err(EditError::FieldAbsent {
+            field: "aliases".into()
+        })
+    );
+    assert_eq!(
+        Document::parse(source).pop_from_list("title", &string("t")),
+        Err(EditError::FieldNotAList {
+            field: "title".into(),
+            kind: "string"
+        })
+    );
+}

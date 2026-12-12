@@ -2328,11 +2328,14 @@ mod tests {
         DocumentPath::new(text).expect("a legal document path")
     }
 
-    /// Every link reads only its own authored rewrite key as the number of
-    /// holders and unrelated authored rewrites doubles.
+    /// Authored rewrite, retarget, and broken-link retarget selection work scales
+    /// linearly with links, rewrites, and shared candidate lists.
     #[test]
-    fn authored_rewrite_selection_work_grows_with_links() {
-        fn run(size: usize) -> u64 {
+    fn rewrite_and_retarget_selection_work_scales_linearly() {
+        use norn_store::{PathOverlay, ProbedLink, TargetNaming};
+        use norn_wire::ResolutionTarget;
+
+        fn authored_steps(size: usize) -> u64 {
             let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
             let operations: Vec<_> = (0..size)
                 .map(|at| {
@@ -2367,21 +2370,13 @@ mod tests {
             }
             account.read().rewrite_selection_steps
         }
-        let (small, large) = (run(16), run(32));
-        assert!(small > 0, "selection must move the instrument");
+        let (small, large) = (authored_steps(16), authored_steps(32));
         assert!(
-            large <= 2 * small,
-            "doubling links and rewrites: {small} -> {large}"
+            small > 0 && large <= 2 * small,
+            "authored: {small} -> {large}"
         );
-    }
 
-    /// A link resolving to one document reads only rewrites of that
-    /// document, including the cost of checking their destinations once.
-    #[test]
-    fn retarget_selection_work_grows_with_links() {
-        fn run(size: usize) -> u64 {
-            use norn_store::TargetNaming;
-            use norn_wire::ResolutionTarget;
+        fn retarget_steps(size: usize) -> u64 {
             let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
             let target = |text: String| ResolutionTarget::new(text).expect("a target");
             let operations: Vec<_> = (0..size)
@@ -2436,21 +2431,13 @@ mod tests {
             }
             account.read().rewrite_selection_steps
         }
-        let (small, large) = (run(16), run(32));
-        assert!(small > 0);
+        let (small, large) = (retarget_steps(16), retarget_steps(32));
         assert!(
-            large <= 2 * small,
-            "doubling links and retargets: {small} -> {large}"
+            small > 0 && large <= 2 * small,
+            "retarget: {small} -> {large}"
         );
-    }
 
-    /// Broken links read their reached places once per shared key, rather
-    /// than testing every rewrite against every possible place.
-    #[test]
-    fn broken_retarget_selection_work_grows_with_rewrites_and_reached_places() {
-        fn run(size: usize) -> u64 {
-            use norn_store::{PathOverlay, ProbedLink, TargetNaming};
-            use norn_wire::ResolutionTarget;
+        fn broken_steps(size: usize) -> u64 {
             let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
             let operations: Vec<_> = (0..size)
                 .map(|at| {
@@ -2526,21 +2513,13 @@ mod tests {
             }
             account.read().rewrite_selection_steps
         }
-        let (small, large) = (run(16), run(32));
-        assert!(small > 0);
+        let (small, large) = (broken_steps(16), broken_steps(32));
         assert!(
-            large <= 2 * small,
-            "doubling broken rewrite keys and places: {small} -> {large}"
+            small > 0 && large <= 2 * small,
+            "broken: {small} -> {large}"
         );
-    }
 
-    /// Many broken links under one key reuse the key's candidate places,
-    /// including places that match no rewrite.
-    #[test]
-    fn broken_links_share_candidate_selection_work_when_most_places_match_no_rewrite() {
-        fn run(size: usize) -> u64 {
-            use norn_store::{PathOverlay, ProbedLink, TargetNaming};
-            use norn_wire::ResolutionTarget;
+        fn shared_broken_steps(size: usize) -> u64 {
             let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
             let operations = [Operation::new(OperationKind::rewrite_wikilink(
                 ResolutionTarget::new("area/0/lost").unwrap(),
@@ -2613,22 +2592,25 @@ mod tests {
             }
             account.read().rewrite_selection_steps
         }
-        let (small, large) = (run(16), run(32));
-        assert!(small > 0);
+        let (small, large) = (shared_broken_steps(16), shared_broken_steps(32));
         assert!(
-            large <= 2 * small,
-            "doubling broken links and shared candidate places: {small} -> {large}"
+            small > 0 && large <= 2 * small,
+            "shared broken: {small} -> {large}"
         );
     }
 
-    /// Dependencies can reverse composition order without changing which
-    /// retarget owns a link: the earliest operation position wins.
+    /// Precedence for retargets (operation position, valid destinations only) and
+    /// authored rewrites (composition order), plus addressable destination rules.
     #[test]
-    fn retarget_precedence_follows_position_when_composition_order_is_reversed() {
+    fn rewrite_and_retarget_precedence_and_destination_rules() {
         use norn_store::TargetNaming;
         use norn_wire::ResolutionTarget;
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
-        let operations: Vec<_> = ["a", "x/a"]
+
+        let sensitive = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
+        let link = crate::derivation::document_links(b"[[a]]").remove(0);
+
+        // Retarget precedence follows operation position even when composition order is reversed.
+        let reversed_ops: Vec<_> = ["a", "x/a"]
             .into_iter()
             .map(|old| {
                 Operation::new(OperationKind::rewrite_wikilink(
@@ -2637,8 +2619,8 @@ mod tests {
                 ))
             })
             .collect();
-        let lineage = Lineage::of(&operations, &[1, 0], &normalizer);
-        let namings = (0..2)
+        let reversed_lineage = Lineage::of(&reversed_ops, &[1, 0], &sensitive);
+        let reversed_namings = (0..2)
             .map(|at| {
                 (
                     at,
@@ -2657,41 +2639,32 @@ mod tests {
                 )
             })
             .collect();
-        let indexed = super::Retargets::of(&lineage, &namings, &normalizer);
-        let link = crate::derivation::document_links(b"[[a]]").remove(0);
-        let selected = super::selecting(
-            &link,
-            super::Named::One(&path("x/a.md")),
-            &indexed,
-            &normalizer,
-        );
+        let indexed = super::Retargets::of(&reversed_lineage, &reversed_namings, &sensitive);
         assert_eq!(
-            selected
-                .iter()
-                .map(|rewrite| rewrite.position)
-                .collect::<Vec<_>>(),
+            super::selecting(
+                &link,
+                super::Named::One(&path("x/a.md")),
+                &indexed,
+                &sensitive
+            )
+            .iter()
+            .map(|r| r.position)
+            .collect::<Vec<_>>(),
             [0, 1]
         );
         let by = super::decider(
             &super::stored_path(&path("h.md")),
             &link,
             super::Named::One(&path("x/a.md")),
-            &lineage,
+            &reversed_lineage,
             &indexed,
-            &normalizer,
+            &sensitive,
         )
         .expect("a retarget decides the link");
         assert_eq!(by.owner(), 0);
-    }
 
-    /// An earlier rewrite without a destination cannot take ownership from
-    /// a later rewrite that can retarget the link.
-    #[test]
-    fn an_invalid_destination_does_not_precede_a_valid_retarget_of_the_same_link() {
-        use norn_store::TargetNaming;
-        use norn_wire::ResolutionTarget;
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
-        let operations: Vec<_> = ["gone", "new"]
+        // An earlier rewrite without a destination cannot preempt a later valid retarget.
+        let invalid_first_ops: Vec<_> = ["gone", "new"]
             .into_iter()
             .map(|new| {
                 Operation::new(OperationKind::rewrite_wikilink(
@@ -2700,8 +2673,8 @@ mod tests {
                 ))
             })
             .collect();
-        let lineage = Lineage::of(&operations, &[0, 1], &normalizer);
-        let namings = [
+        let invalid_lineage = Lineage::of(&invalid_first_ops, &[0, 1], &sensitive);
+        let invalid_namings = [
             (
                 0,
                 super::RetargetNaming {
@@ -2719,37 +2692,33 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let indexed = super::Retargets::of(&lineage, &namings, &normalizer);
-        let link = crate::derivation::document_links(b"[[a]]").remove(0);
-        let selected = super::selecting(
-            &link,
-            super::Named::One(&path("a.md")),
-            &indexed,
-            &normalizer,
-        );
+        let invalid_indexed = super::Retargets::of(&invalid_lineage, &invalid_namings, &sensitive);
         assert_eq!(
-            selected
-                .iter()
-                .map(|rewrite| rewrite.position)
-                .collect::<Vec<_>>(),
+            super::selecting(
+                &link,
+                super::Named::One(&path("a.md")),
+                &invalid_indexed,
+                &sensitive
+            )
+            .iter()
+            .map(|r| r.position)
+            .collect::<Vec<_>>(),
             [1]
         );
         let by = super::decider(
             &super::stored_path(&path("h.md")),
             &link,
             super::Named::One(&path("a.md")),
-            &lineage,
-            &indexed,
-            &normalizer,
+            &invalid_lineage,
+            &invalid_indexed,
+            &sensitive,
         )
         .expect("the valid retarget decides the link");
         assert_eq!(by.owner(), 1);
-    }
 
-    #[test]
-    fn authored_rewrite_precedence_follows_composition_order() {
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
-        let operations = [
+        // Authored rewrite precedence follows composition order (case-insensitive holder).
+        let folding = PathNormalizer::for_sensitivity(CaseSensitivity::Insensitive);
+        let authored_ops = [
             Operation::new(OperationKind::rewrite_link(
                 path("H.md"),
                 LinkFamily::Wikilink,
@@ -2763,29 +2732,69 @@ mod tests {
                 "two",
             )),
         ];
-        let lineage = Lineage::of(&operations, &[1, 0], &normalizer);
-        let holder = super::stored_path(&path("h.md"));
-        let link = crate::derivation::document_links(b"[[old]]").remove(0);
+        let authored_lineage = Lineage::of(&authored_ops, &[1, 0], &folding);
+        let old_link = crate::derivation::document_links(b"[[old]]").remove(0);
         let by = super::decider(
-            &holder,
-            &link,
+            &super::stored_path(&path("h.md")),
+            &old_link,
             super::Named::One(&path("old.md")),
-            &lineage,
+            &authored_lineage,
             &Default::default(),
-            &normalizer,
+            &folding,
         )
         .expect("an authored rewrite");
         assert!(matches!(by, super::Decider::Authored(_)));
         assert_eq!(by.owner(), 1);
+
+        // Wikilink rewrite destination resolves only to an addressable other document.
+        let one = |at: &str| Resolves::one(path(at));
+        let ends = |old: Resolves, new: Resolves| super::RetargetNaming {
+            old: TargetNaming::new(old, Resolves::none(), None),
+            new: TargetNaming::new(Resolves::none(), new, None),
+        };
+        let still = Lineage::default();
+        let resolves = |named: &super::RetargetNaming, lineage: &Lineage| {
+            named
+                .destination(lineage, &sensitive)
+                .map(|(_, at)| at.as_str().to_string())
+        };
+        assert_eq!(
+            resolves(&ends(one("a.md"), one("x/c.md")), &still).as_deref(),
+            Some("x/c.md")
+        );
+        assert_eq!(
+            resolves(&ends(Resolves::none(), one("x/c.md")), &still).as_deref(),
+            Some("x/c.md")
+        );
+        assert_eq!(
+            resolves(&ends(Resolves::several(), one("c.md")), &still),
+            None
+        );
+        assert_eq!(resolves(&ends(one("a.md"), Resolves::none()), &still), None);
+        assert_eq!(resolves(&ends(one("a.md"), one("a.md")), &still), None);
+        let moved = Lineage::of(
+            &[Operation::new(OperationKind::move_document(
+                path("a.md"),
+                path("b.md"),
+            ))],
+            &[0],
+            &sensitive,
+        );
+        assert_eq!(resolves(&ends(one("a.md"), one("b.md")), &moved), None);
+        assert_eq!(
+            resolves(&ends(one("a.md"), one("a.md")), &moved).as_deref(),
+            Some("a.md")
+        );
     }
 
-    /// Rewriting deletes share a judgment over the overlay, so doubling
-    /// deletes and overlay targets doubles the construction work.
+    /// Rewriting deletes index the overlay once and retarget ends index it twice
+    /// with candidate heads kept on their respective sides.
     #[test]
-    fn rewriting_delete_namings_index_the_overlay_once() {
-        fn run(size: usize) -> u64 {
-            use norn_store::PathOverlay;
-            use norn_wire::ResolutionTarget;
+    fn overlay_namings_index_once_for_deletes_and_twice_for_retargets() {
+        use norn_store::PathOverlay;
+        use norn_wire::ResolutionTarget;
+
+        fn delete_work(size: usize) -> u64 {
             let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
             let operations: Vec<_> = (0..size)
                 .map(|at| {
@@ -2817,21 +2826,13 @@ mod tests {
             }
             index.link_judgment_cost().overlay_targets_indexed
         }
-        let (small, large) = (run(16), run(32));
-        assert!(small > 0);
+        let (small, large) = (delete_work(16), delete_work(32));
         assert!(
-            large <= 2 * small,
-            "doubling deletes and overlay targets: {small} -> {large}"
+            small > 0 && large <= 2 * small,
+            "deletes: {small} -> {large}"
         );
-    }
 
-    /// Retarget ends share two judgments. The old end's head belongs to
-    /// Before and the new end's to After even when the other side is ambiguous.
-    #[test]
-    fn retarget_namings_index_the_overlay_twice_with_heads_on_the_correct_sides() {
-        fn run(size: usize) -> u64 {
-            use norn_store::PathOverlay;
-            use norn_wire::ResolutionTarget;
+        fn retarget_work(size: usize) -> u64 {
             let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
             let operations: Vec<_> = (0..size)
                 .map(|at| {
@@ -2876,17 +2877,16 @@ mod tests {
             }
             index.link_judgment_cost().overlay_targets_indexed
         }
-        let (small, large) = (run(16), run(32));
-        assert!(small > 0);
+        let (small, large) = (retarget_work(16), retarget_work(32));
         assert!(
-            large <= 2 * small,
-            "doubling retargets and overlay targets: {small} -> {large}"
+            small > 0 && large <= 2 * small,
+            "retargets: {small} -> {large}"
         );
     }
 
-    /// An encoded Markdown rewrite is recognized by the anchor the store derives.
+    /// Percent-decoded Markdown anchor matching and per-key caching in `AmongFollowed`.
     #[test]
-    fn a_written_markdown_anchor_is_held_by_its_percent_decoded_replacement() {
+    fn written_markdown_anchors_and_interleaved_followed_key_caching() {
         let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
         let holder = normalizer
             .normalize(std::path::Path::new("h.md"))
@@ -2908,14 +2908,7 @@ mod tests {
             Some(norn_store::LinkAnchor::Heading { written, .. }) if written == "c d"
         ));
         assert!(written.holds_anchor(&holder, link));
-    }
 
-    /// **Whether a cascade follows a place an ambiguous link could name is
-    /// read once per key's list of places**, however the links of two keys
-    /// interleave: links alternating between a stem's list and another's,
-    /// and one link holding both, read each list's places once.
-    #[test]
-    fn a_keys_places_are_read_once_however_links_of_two_keys_interleave() {
         let list = |stem: &str| -> std::sync::Arc<[norn_store::DocumentPath]> {
             (0..10)
                 .map(|at| {
@@ -2931,14 +2924,12 @@ mod tests {
             place.as_str() == "a/09/u.md"
         };
         let mut among = AmongFollowed::default();
-
         let mut answers = Vec::new();
         for _ in 0..50 {
             answers.push(among.any(std::slice::from_ref(&t), &followed));
             answers.push(among.any(std::slice::from_ref(&u), &followed));
         }
         answers.push(among.any(&[t.clone(), u.clone()], &followed));
-
         assert_eq!(read.get(), 20, "each list's places, read once");
         assert!(answers.iter().step_by(2).take(50).all(|among| !among));
         assert!(answers.iter().skip(1).step_by(2).all(|among| *among));
@@ -2977,12 +2968,10 @@ mod tests {
         .unwrap_or_else(|failure| panic!("the plan resolves: {failure:?}"))
     }
 
-    /// **A plan that changes no document's presence and writes no link
-    /// records nothing and reads no index.** An edit to a document holding a
-    /// link, and a frontmatter set, plan against an index that fails the case
-    /// if it is read.
+    /// Fast path reads the link index only when document presence changes or a
+    /// delete occurs; edit-only plans and quarantine-only transitions skip it.
     #[test]
-    fn an_edit_only_plan_records_nothing_and_reads_no_index() {
+    fn fast_path_reads_index_only_on_document_presence_changes_or_deletes() {
         let files = MemoryVault::with(&[("a.md", "---\ns: 1\n---\n[[b]]\n"), ("b.md", "b\n")]);
         let resolution = resolve(
             AuthoredPlan::new(
@@ -3009,32 +2998,35 @@ mod tests {
         );
         assert_eq!(entries(&resolution.plan.conditions), []);
         assert!(resolution.forecast.links.is_empty());
-    }
 
-    /// **A plan holding a delete reads the link index, though every
-    /// presence stays as it was.** Deleting `a.md` and creating another
-    /// document there replaces the document a link naming the path follows,
-    /// so the job takes a read handle for it as the change set reads one; an
-    /// edit in place reads none.
-    #[test]
-    fn a_delete_whose_path_the_plan_refills_reads_the_link_index() {
-        // A document stands at `a.md` before the plan and after it.
         let refilled = [(true, true)];
         let deleted = Operation::new(OperationKind::delete_document(path("a.md")));
         let created = Operation::new(OperationKind::create_document(path("a.md"), "New\n"));
         assert!(super::reads_links_over(refilled, &[deleted, created]));
         let edited = Operation::new(OperationKind::str_replace(path("a.md"), "Old", "New"));
         assert!(!super::reads_links_over(refilled, &[edited]));
+
+        let quarantined = FileState::quarantined(content_hash(UNDECODABLE));
+        let document = FileState::present(content_hash(b"text\n"));
+        let reads = |before: &FileState, after: &FileState| {
+            super::reads_links_over([(before.is_document(), after.is_document())], &[])
+        };
+        assert!(reads(&quarantined, &document));
+        assert!(reads(&document, &quarantined));
+        assert!(!reads(&quarantined, &FileState::absent()));
+        assert!(!reads(&FileState::absent(), &quarantined));
+        assert!(!reads(
+            &quarantined,
+            &FileState::quarantined(content_hash(b"\xff"))
+        ));
     }
 
-    /// **A link a created document holds is keyed where it stands after the
-    /// plan, and read before it from the same place**: `[[b]]` in a created
-    /// `a.md` named nothing before the plan, which also creates `b.md`, and
-    /// names it after. Written twice, it is one entry.
+    /// Created documents, explicit link rewrites, and cascade rewrites record
+    /// deduplicated after-state entries in the link change set.
     #[test]
-    fn a_link_a_created_document_holds_is_one_entry_however_often_written() {
+    fn created_rewritten_and_cascaded_links_record_after_state_entries() {
         let links = EmptyStore::new();
-        let resolution = planned(
+        let created = planned(
             &MemoryVault::default(),
             vec![
                 Operation::new(OperationKind::create_document(
@@ -3046,45 +3038,36 @@ mod tests {
             &links,
         );
         assert_eq!(
-            entries(&resolution.plan.conditions),
+            entries(&created.plan.conditions),
             [PlanCondition::link_resolution(
                 key("a.md", "b"),
                 Resolves::none(),
                 Resolves::one(path("b.md")),
             )]
         );
-        assert!(resolution.forecast.links.is_empty());
-    }
+        assert!(created.forecast.links.is_empty());
 
-    /// **A link a `rewrite_link` writes is an entry whatever it resolves
-    /// to**, even where the plan moves no document's presence: what the
-    /// rewrite wrote is checked where it lands. The set is computed here from
-    /// the bytes the rewrite leaves, alone.
-    #[test]
-    fn a_link_a_rewrite_writes_is_an_entry_whatever_it_resolves_to() {
         let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
-        let rewrite = Operation::new(OperationKind::rewrite_link(
+        let rewrite_ops = [Operation::new(OperationKind::rewrite_link(
             path("b.md"),
             LinkFamily::Wikilink,
             "old",
             "a",
-        ));
-        let operations = [rewrite];
-        let lineage = Lineage::of(&operations, &[0], &normalizer);
+        ))];
+        let rewrite_lineage = Lineage::of(&rewrite_ops, &[0], &normalizer);
         let holder = path("b.md");
         let (before, after): (&[u8], &[u8]) =
             (b"[[old]] and [[other]]\n", b"[[a]] and [[other]]\n");
-        let links = EmptyStore::new();
         let set = change_set(
             &[Target::new(
                 &holder,
-                &FileState::present(crate::planner::compose::content_hash(before)),
-                &FileState::present(crate::planner::compose::content_hash(after)),
+                &FileState::present(content_hash(before)),
+                &FileState::present(content_hash(after)),
                 Some(crate::planner::links::Holding::Bytes(after)),
             )],
-            &lineage,
+            &rewrite_lineage,
             &normalizer,
-            &operations,
+            &rewrite_ops,
             &[],
             &[],
             &links.index(),
@@ -3102,17 +3085,8 @@ mod tests {
                 unkept: Vec::new(),
             }
         );
-    }
 
-    /// **A link a cascade rewrites is a written entry keyed at the
-    /// after-state**: the holder is named where it stands after the plan —
-    /// here where another move of the plan carries it — and the link as the
-    /// rewrite leaves it, with what it resolves to from where the holder's
-    /// content stood before and from where it stands after.
-    #[test]
-    fn a_cascade_rewrite_is_a_written_entry_keyed_at_the_after_state() {
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
-        let operations = [
+        let cascade_ops = [
             Operation::new(OperationKind::move_document(path("a.md"), path("x/b.md")))
                 .with_cascade(vec![norn_wire::LinkRewrite::new(
                     path("y/h.md"),
@@ -3122,10 +3096,9 @@ mod tests {
                 )]),
             Operation::new(OperationKind::move_document(path("h.md"), path("y/h.md"))),
         ];
-        let lineage = Lineage::of(&operations, &[0, 1], &normalizer);
+        let cascade_lineage = Lineage::of(&cascade_ops, &[0, 1], &normalizer);
         let (a, b, h, moved_h) = (path("a.md"), path("x/b.md"), path("h.md"), path("y/h.md"));
-        let links = EmptyStore::new();
-        let set = change_set(
+        let cascade_set = change_set(
             &[
                 Target::new(&a, &present(b"A\n"), &FileState::absent(), None),
                 Target::new(
@@ -3142,16 +3115,16 @@ mod tests {
                     Some(crate::planner::links::Holding::Bytes(b"[[b]]\n")),
                 ),
             ],
-            &lineage,
+            &cascade_lineage,
             &normalizer,
-            &operations,
+            &cascade_ops,
             &[],
             &[],
             &links.index(),
         )
         .expect("an empty store's index answers");
         assert_eq!(
-            set,
+            cascade_set,
             ChangeSet {
                 entries: vec![PlanCondition::link_resolution(
                     key("y/h.md", "b"),
@@ -3162,7 +3135,7 @@ mod tests {
                 unkept: Vec::new(),
             }
         );
-        assert!(super::reads_links_over([(true, true)], &operations));
+        assert!(super::reads_links_over([(true, true)], &cascade_ops));
     }
 
     /// Bytes that do not decode as a vault document: a quarantined file.
@@ -3241,31 +3214,22 @@ mod tests {
             .unwrap_or_else(|| panic!("the plan writes {at}"))
     }
 
-    /// **A quarantined file is no link's candidate, so deleting one changes
-    /// no link's resolution.** `[[q]]` names nothing before the plan, since
-    /// the bytes at `q.md` do not decode, and nothing after it: the plan
-    /// records the file it removes as quarantined, and no entry and no
-    /// advisory.
+    /// Quarantined files record no link changes when deleted or moved, mend links
+    /// when replaced by valid documents, and break links when replacing valid documents.
     #[test]
-    fn deleting_a_quarantined_document_records_no_link_change() {
-        let resolution = planned_with_the_linker(
+    fn quarantined_files_change_links_only_when_crossing_the_document_boundary() {
+        let deleted = planned_with_the_linker(
             &[("q.md", UNDECODABLE)],
             vec![Operation::new(OperationKind::delete_document(path("q.md")))],
         );
         assert_eq!(
-            transition_at(&resolution, "q.md").before,
+            transition_at(&deleted, "q.md").before,
             FileState::quarantined(content_hash(UNDECODABLE))
         );
-        assert_eq!(entries(&resolution.plan.conditions), []);
-        assert!(resolution.forecast.links.is_empty());
-    }
+        assert_eq!(entries(&deleted.plan.conditions), []);
+        assert!(deleted.forecast.links.is_empty());
 
-    /// **Moving a quarantined file retargets no link**: it is a document on
-    /// neither side, at its source or at its destination, which the plan
-    /// records as quarantined too.
-    #[test]
-    fn moving_a_quarantined_document_records_no_link_change() {
-        let resolution = planned_with_the_linker(
+        let moved = planned_with_the_linker(
             &[("q.md", UNDECODABLE)],
             vec![Operation::new(OperationKind::move_document(
                 path("q.md"),
@@ -3273,55 +3237,42 @@ mod tests {
             ))],
         );
         assert_eq!(
-            transition_at(&resolution, "elsewhere/q.md").after,
+            transition_at(&moved, "elsewhere/q.md").after,
             FileState::quarantined(content_hash(UNDECODABLE))
         );
-        assert_eq!(entries(&resolution.plan.conditions), []);
-        assert!(resolution.forecast.links.is_empty());
-    }
+        assert_eq!(entries(&moved.plan.conditions), []);
+        assert!(moved.forecast.links.is_empty());
 
-    /// **Bytes that come to decode put a document where none stood**, though
-    /// a file stood there throughout: replacing the quarantined `q.md` with a
-    /// document mends `[[q]]`, from none to `q.md`.
-    #[test]
-    fn a_quarantined_file_replaced_by_a_document_mends_the_links_naming_it() {
-        let resolution = planned_with_the_linker(
+        let mended = planned_with_the_linker(
             &[("q.md", UNDECODABLE), ("n.md", b"now a document\n")],
             vec![
                 Operation::new(OperationKind::delete_document(path("q.md"))),
                 Operation::new(OperationKind::move_document(path("n.md"), path("q.md"))),
             ],
         );
-        let replaced = transition_at(&resolution, "q.md");
+        let replaced = transition_at(&mended, "q.md");
         assert!(!replaced.before.is_document() && replaced.after.is_document());
         assert_eq!(
-            entries(&resolution.plan.conditions),
+            entries(&mended.plan.conditions),
             [PlanCondition::link_resolution(
                 key("l.md", "q"),
                 Resolves::none(),
                 Resolves::one(path("q.md")),
             )]
         );
-        assert!(resolution.forecast.links.is_empty());
-    }
+        assert!(mended.forecast.links.is_empty());
 
-    /// **Bytes that stop decoding take a document away**, though a file
-    /// stands there throughout: replacing the document `d.md` with
-    /// quarantined bytes, by a delete leaving the links naming it broken,
-    /// leaves `[[d]]` broken.
-    #[test]
-    fn a_document_replaced_by_quarantined_bytes_leaves_the_links_naming_it_broken() {
-        let resolution = planned_with_the_linker(
+        let broken = planned_with_the_linker(
             &[("d.md", b"a document\n"), ("q.md", UNDECODABLE)],
             vec![
                 Operation::new(OperationKind::delete_document_breaking_links(path("d.md"))),
                 Operation::new(OperationKind::move_document(path("q.md"), path("d.md"))),
             ],
         );
-        let replaced = transition_at(&resolution, "d.md");
+        let replaced = transition_at(&broken, "d.md");
         assert!(replaced.before.is_document() && !replaced.after.is_document());
         assert_eq!(
-            entries(&resolution.plan.conditions),
+            entries(&broken.plan.conditions),
             [PlanCondition::link_resolution(
                 key("l.md", "d"),
                 Resolves::one(path("d.md")),
@@ -3329,134 +3280,33 @@ mod tests {
             )]
         );
         assert_eq!(
-            resolution.forecast.links,
+            broken.forecast.links,
             [LinkAdvisory::left_broken(key("l.md", "d"))]
         );
     }
 
-    /// **The fast path reads a change of whether a document stands, not of
-    /// whether a file does**: a transition between quarantined bytes and a
-    /// document reads the index, and one between two quarantined states, or
-    /// from quarantined bytes to nothing, does not.
+    /// Forecast advisories classify left-broken, made-ambiguous, retargeted,
+    /// dotted vault addresses, and marked unreadable directory gaps.
     #[test]
-    fn the_fast_path_reads_whether_a_document_stands() {
-        let quarantined = FileState::quarantined(content_hash(UNDECODABLE));
-        let document = FileState::present(content_hash(b"text\n"));
-        let reads = |before: &FileState, after: &FileState| {
-            super::reads_links_over([(before.is_document(), after.is_document())], &[])
-        };
-        assert!(reads(&quarantined, &document));
-        assert!(reads(&document, &quarantined));
-        assert!(!reads(&quarantined, &FileState::absent()));
-        assert!(!reads(&FileState::absent(), &quarantined));
-        assert!(!reads(
-            &quarantined,
-            &FileState::quarantined(content_hash(b"\xff"))
-        ));
-    }
-
-    /// A dotted address is left broken when its last candidate is removed,
-    /// and made ambiguous when several candidates replace an absence.
-    #[test]
-    fn a_vault_address_resolving_to_nothing_is_left_broken() {
-        let judged = |before: Resolves, after: Resolves| {
+    fn forecast_advisories_classify_broken_ambiguous_retargeted_and_marked_gaps() {
+        let judge = |link: LinkKey,
+                     before: Resolves,
+                     after: Resolves,
+                     gaps: (TargetGap, TargetGap),
+                     written: bool,
+                     members_moved: bool,
+                     named_removed: bool| {
             Judged {
-                key: key("b.md", "v1.2"),
-                address: LinkAddressKind::Vault,
-                before,
-                after,
-                before_gap: TargetGap::None,
-                after_gap: TargetGap::None,
-                written: false,
-                unwritten: true,
-                members_moved: true,
-                named_removed: false,
-                left_behind: false,
-                target_has_twin: false,
-                ambiguous_among_moved: false,
-                names_another: false,
-            }
-            .advisory(None)
-        };
-        assert_eq!(
-            judged(Resolves::one(path("v1.2.md")), Resolves::none()),
-            Some(LinkAdvisory::left_broken(key("b.md", "v1.2")))
-        );
-        assert_eq!(
-            judged(Resolves::several(), Resolves::none()),
-            Some(LinkAdvisory::left_broken(key("b.md", "v1.2")))
-        );
-        assert_eq!(
-            judged(Resolves::none(), Resolves::several()),
-            Some(LinkAdvisory::made_ambiguous(key("b.md", "v1.2")))
-        );
-    }
-
-    /// **A path target left without a document beneath a directory marked
-    /// unreadable is not judged, so the forecast never leaves it broken**,
-    /// as a read calls it `not_judged`; one a mark leaves unjudged before
-    /// the plan is no healthy link either, so its resolving after is made
-    /// ambiguous only where it names several.
-    #[test]
-    fn a_link_into_a_marked_directory_is_never_left_broken() {
-        let link = key("b.md", "/locked/gone.md");
-        let judged = |before: Resolves, after: Resolves, gaps: (TargetGap, TargetGap)| {
-            Judged {
-                key: link.clone(),
+                key: link,
                 address: LinkAddressKind::Vault,
                 before,
                 after,
                 before_gap: gaps.0,
                 after_gap: gaps.1,
-                written: false,
-                unwritten: true,
-                members_moved: true,
-                named_removed: true,
-                left_behind: false,
-                target_has_twin: false,
-                ambiguous_among_moved: false,
-                names_another: false,
-            }
-            .advisory(None)
-        };
-        let gone = || Resolves::one(path("locked/gone.md"));
-        let (marked, unmarked) = (TargetGap::Marked, TargetGap::None);
-        assert_eq!(judged(gone(), Resolves::none(), (unmarked, marked)), None);
-        assert_eq!(
-            judged(Resolves::several(), Resolves::none(), (unmarked, marked)),
-            None
-        );
-        assert_eq!(
-            judged(gone(), Resolves::none(), (unmarked, unmarked)),
-            Some(LinkAdvisory::left_broken(link.clone()))
-        );
-        assert_eq!(
-            judged(Resolves::none(), Resolves::several(), (marked, unmarked)),
-            Some(LinkAdvisory::made_ambiguous(link.clone()))
-        );
-        assert_eq!(judged(Resolves::none(), gone(), (marked, unmarked)), None);
-    }
-
-    /// **The forecast advises on what a caller should look at.** A link that
-    /// resolved and resolves to none is left broken; one that did not resolve
-    /// to several and does is made ambiguous; an ambiguous link the plan does
-    /// not write is retargeted where it resolves to one after, or to several
-    /// whose members moved. Nothing else is advised on.
-    #[test]
-    fn the_forecast_advises_on_broken_ambiguous_and_retargeted_links() {
-        let one = || Resolves::one(path("a.md"));
-        let judged = |before: Resolves, after: Resolves, written: bool, members_moved: bool| {
-            Judged {
-                key: key("b.md", "a"),
-                address: LinkAddressKind::Vault,
-                before,
-                after,
-                before_gap: TargetGap::None,
-                after_gap: TargetGap::None,
                 written,
                 unwritten: !written,
                 members_moved,
-                named_removed: false,
+                named_removed,
                 left_behind: false,
                 target_has_twin: false,
                 ambiguous_among_moved: false,
@@ -3464,6 +3314,110 @@ mod tests {
             }
             .advisory(None)
         };
+
+        let (marked, unmarked) = (TargetGap::Marked, TargetGap::None);
+        let dotted = key("b.md", "v1.2");
+        assert_eq!(
+            judge(
+                dotted.clone(),
+                Resolves::one(path("v1.2.md")),
+                Resolves::none(),
+                (unmarked, unmarked),
+                false,
+                true,
+                false
+            ),
+            Some(LinkAdvisory::left_broken(dotted.clone()))
+        );
+        assert_eq!(
+            judge(
+                dotted.clone(),
+                Resolves::several(),
+                Resolves::none(),
+                (unmarked, unmarked),
+                false,
+                true,
+                false
+            ),
+            Some(LinkAdvisory::left_broken(dotted.clone()))
+        );
+        assert_eq!(
+            judge(
+                dotted.clone(),
+                Resolves::none(),
+                Resolves::several(),
+                (unmarked, unmarked),
+                false,
+                true,
+                false
+            ),
+            Some(LinkAdvisory::made_ambiguous(dotted))
+        );
+
+        let locked = key("b.md", "/locked/gone.md");
+        let gone = || Resolves::one(path("locked/gone.md"));
+        assert_eq!(
+            judge(
+                locked.clone(),
+                gone(),
+                Resolves::none(),
+                (unmarked, marked),
+                false,
+                true,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            judge(
+                locked.clone(),
+                Resolves::several(),
+                Resolves::none(),
+                (unmarked, marked),
+                false,
+                true,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            judge(
+                locked.clone(),
+                gone(),
+                Resolves::none(),
+                (unmarked, unmarked),
+                false,
+                true,
+                true
+            ),
+            Some(LinkAdvisory::left_broken(locked.clone()))
+        );
+        assert_eq!(
+            judge(
+                locked.clone(),
+                Resolves::none(),
+                Resolves::several(),
+                (marked, unmarked),
+                false,
+                true,
+                true
+            ),
+            Some(LinkAdvisory::made_ambiguous(locked.clone()))
+        );
+        assert_eq!(
+            judge(
+                locked,
+                Resolves::none(),
+                gone(),
+                (marked, unmarked),
+                false,
+                true,
+                true
+            ),
+            None
+        );
+
+        let one = || Resolves::one(path("a.md"));
         let link = key("b.md", "a");
         for (before, after, written, moved, advised) in [
             (
@@ -3514,67 +3468,19 @@ mod tests {
             (one(), Resolves::one(path("c.md")), false, true, None),
         ] {
             assert_eq!(
-                judged(before.clone(), after.clone(), written, moved),
+                judge(
+                    link.clone(),
+                    before.clone(),
+                    after.clone(),
+                    (unmarked, unmarked),
+                    written,
+                    moved,
+                    false
+                ),
                 advised,
                 "{before:?} -> {after:?}, written {written}, moved {moved}"
             );
         }
-    }
-
-    /// **A wikilink rewrite resolves only where its ends name a document to
-    /// retarget to that is not the one `old` named, where the plan leaves
-    /// it.** An `old` naming one document or none and a `new` naming one
-    /// document resolve; an `old` naming several,
-    /// and the two naming one document — at one path, or across the move
-    /// carrying `old`'s document to where `new` names — do not. A `new`
-    /// naming the path `old`'s document leaves names whatever stands there
-    /// after, never that document.
-    #[test]
-    fn a_wikilink_rewrite_resolves_only_to_an_addressable_other_document() {
-        use norn_store::TargetNaming;
-
-        use super::RetargetNaming;
-
-        let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
-        let one = |at: &str| Resolves::one(path(at));
-        let ends = |old: Resolves, new: Resolves| RetargetNaming {
-            old: TargetNaming::new(old, Resolves::none(), None),
-            new: TargetNaming::new(Resolves::none(), new, None),
-        };
-        let still = Lineage::default();
-        let resolves = |named: &RetargetNaming, lineage: &Lineage| {
-            named
-                .destination(lineage, &normalizer)
-                .map(|(_, at)| at.as_str().to_string())
-        };
-        assert_eq!(
-            resolves(&ends(one("a.md"), one("x/c.md")), &still).as_deref(),
-            Some("x/c.md")
-        );
-        assert_eq!(
-            resolves(&ends(Resolves::none(), one("x/c.md")), &still).as_deref(),
-            Some("x/c.md")
-        );
-        assert_eq!(
-            resolves(&ends(Resolves::several(), one("c.md")), &still),
-            None
-        );
-        assert_eq!(resolves(&ends(one("a.md"), Resolves::none()), &still), None);
-        assert_eq!(resolves(&ends(one("a.md"), one("a.md")), &still), None);
-
-        let moved = Lineage::of(
-            &[Operation::new(OperationKind::move_document(
-                path("a.md"),
-                path("b.md"),
-            ))],
-            &[0],
-            &normalizer,
-        );
-        assert_eq!(resolves(&ends(one("a.md"), one("b.md")), &moved), None);
-        assert_eq!(
-            resolves(&ends(one("a.md"), one("a.md")), &moved).as_deref(),
-            Some("a.md")
-        );
     }
 
     /// **The index's links of a document are the links its bytes hold.** For

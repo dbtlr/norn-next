@@ -20,91 +20,66 @@ and doctests run on PRs in exactly one of the three jobs.
 `mio` and `smallvec`, which `norn-host`'s graph links.
 
 `norn-host` runs once on PRs, with `induced-failure` on. Every case its
-default-feature run executes also runs with the feature (2,197 cases in both runs,
-none only in the default run), and its `compile_fail` doctests do not depend on the
-feature. The feature-off build stays proven on every PR by compilation: the build job
-builds the shipped graph, and the workspace clippy compiles `norn-host`'s targets with
-the feature off. The nightly `regression.yml` still runs the default-feature suite for
-the whole workspace, `norn-host` included, so a break only the feature-off run shows is
+default-feature run executes also runs with the feature, and its `compile_fail`
+doctests do not depend on the feature. The feature-off build stays proven on
+every PR by compilation: the build job builds the shipped graph, and the
+workspace clippy compiles `norn-host`'s targets with the feature off. The
+nightly `regression.yml` still runs the default-feature suite for the whole
+workspace, `norn-host` included, so a break only the feature-off run shows is
 caught within a day.
 
 The two package shards, `build` and `build-host`, each build tests with the
-whole-workspace feature set. `norn-host`'s development dependencies switch on the fault
-features of `norn-fs`, `norn-store` and, through the store, `norn-db`, and the named shard
-no longer selects `norn-host`. `norn-serve` therefore names `norn-fs` (`test-support`,
-`induced-failure`) and `norn-store` (`induced-failure`) as development dependencies, so
-the shard builds those packages with the set the whole-workspace run gives them. The architecture job enforces both claims with
-`cargo test -p norn-testkit --test shards`: it reads each job's selection from `ci.yml`,
-resolves features with `cargo tree` (normal, development and build edges, host target)
-for the whole workspace and for each job, and fails naming the job and package when a
-package is selected in no PR job or in two, and naming the shard, package and feature
-when a package shard builds any package in its graph, selected root or dependency, with
-a different feature set. The host functional job joins the first check only: it
-sets `induced-failure` on purpose, and its command may carry only `--features` and the
-one SQLite `--config` value below. A step run through `test-suite.sh` is a focused
-step, not its job's package step, and the guard leaves it out of the partition: the
-host functional job's second step runs the `norn` drain cases that hold a real host's
-apply through `norn-fs`'s write seam, which only `norn`'s own `induced-failure` feature
-compiles into the binary.
+whole-workspace feature set. `norn-serve` names `norn-fs` (`test-support`,
+`induced-failure`) and `norn-store` (`induced-failure`) as development
+dependencies so the shard builds those packages with the same feature set as a
+whole-workspace run. The host functional job runs `norn-host` with
+`induced-failure` enabled, plus the focused `norn` drain-hold cases.
 
-The host functional job builds the bundled SQLite (`libsqlite3-sys`) at
-opt-level 3 by passing `--config profile.dev.package.libsqlite3-sys.opt-level=3`
-to its `cargo test` command. Cargo does not read a per-package profile override
-from the environment, so the flag is how a single run sets it. The job's
-`rust-cache` step has the extra key `sqlite-opt3`, which separates its cache from
-the ones saved before the flag, so the optimized SQLite object is saved.
+`build and test` and `host functional (induced-failure)` both build the bundled
+SQLite (`libsqlite3-sys`) at opt-level 3 by passing
+`--config profile.dev.package.libsqlite3-sys.opt-level=3` to their `cargo test`
+commands, using the `sqlite-opt3` `rust-cache` key so the optimized SQLite
+object is cached across runs.
 
-The other PR jobs do not pass the flag. Measured on hosted runners over three
-warm runs each, it shortened the host functional job by about a quarter and left
-the two package shards within 3% of `main`. The macOS job, which would also have
-to build the crates above SQLite a second time for the folding-root spelling
-bar, was 7% slower.
-
-Every nightly correctness lane runs without the flag, so its measurements stay at
-opt-level 0. The nightly performance script instead builds release subjects and
-verifies their optimized profiles in its build receipts. Lane steps cannot carry it, because `lane-suite.sh` builds its own
-`cargo test` command. The workflow reader accepts this one exact flag and value
-and refuses every other `--config`.
+Every nightly correctness and measurement lane in `regression.yml` runs without
+the flag so its measurements stay at opt-level 0. The nightly performance script
+instead builds release subjects and verifies their optimized profiles in its
+build receipts.
 
 | PR job | Evidence |
 |---|---|
-| Build and test | Workspace build, default tests and doctests except norn-host, norn-testkit and norn-serve, cheap registry structure and dormancy checks |
-| Build and test (norn-host and norn-testkit) | Default norn-testkit and norn-serve tests and doctests; cargo test builds its selected targets |
-| Lint and document | Format, all six clippy contexts, performance-harness and dogfood-sampler unit tests, token, wire and MCP counter bars and the counters route's unit test under `counters`, denied-warning rustdoc |
-| Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness and work counters |
-| macOS platform | Embedding determinism, filesystem contracts, Obsidian parity, exact case-rename and unreadable-document/subtree cases, folding-root spelling bar |
-| Architecture | Actionlint, the architecture gate and the shard certification |
+| Build and test | Workspace build, default tests and doctests except norn-host, norn-testkit and norn-serve (with SQLite opt-level 3) |
+| Build and test (norn-host and norn-testkit) | Default norn-testkit and norn-serve tests and doctests |
+| Lint and document | Format, clippy across default/shipped/induced-failure/counters contexts, performance-harness and dogfood-sampler unit tests, wire/MCP counter bars and counters-route unit tests, denied-warning rustdoc |
+| Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness and drain holds |
+| macOS platform | Embedding determinism, filesystem contracts, measuring launcher, early reads, provisional registration, Obsidian parity, exact case-rename and unreadable-document/subtree cases, BSD port probe, folding-root spelling bar |
+| Architecture | Actionlint and the workspace architecture boundary gate |
 
 `regression.yml` runs the complete nine-job matrix at 02:17 UTC daily and by
-manual dispatch. Its `full ` job names retain the build, induced-failure,
-platform, folding-counter, architecture, Linux counter, Linux memory and the two
-nightly performance jobs, current and serve.
-Compiled registry-carrier and inventory audits run only in its Linux build job.
+manual dispatch. Its `full ` job names retain the build (including `serve_counters`),
+induced-failure, full macOS platform, folding-counter, architecture, Linux counter,
+Linux memory (including `serve_memory`), and the two nightly performance jobs,
+current and serve.
 The complete lockdown and process-death recovery targets run in its Linux
 induced-failure and macOS platform jobs. Counter and memory lanes run in full
 regression; the focused PR macOS spelling bar also runs `folding_cost`.
 
-The PR lint job and the full regression build job both run `serve_counters`,
-`serve_wire` and `serve_mcp` with `counters`. This includes MCP's request, byte
-and cycle bars and its one-dispatch, constant-answer and derive-once cases.
-Both jobs run `python3 -m unittest discover -s scripts/dogfood -v` immediately
-after the performance-harness unit tests.
+The dormant pinned-candidate soak/certification campaign (`certify.yml`,
+`soak.yml`), legacy coverage corpus, and regression JSON ratchet have been
+retired; the workspace boundary architecture gate (`norn-testkit --test architecture`)
+remains required on every PR and nightly run.
 
 `serve-soak.yml` is a separate `workflow_dispatch`-only real-process evidence
-run. Its recognized lane-script step enables `counters,induced-failure` and
-runs the ignored `serve_soak` target for 3,600 seconds. The 90-minute job guard
-covers compilation and attachment as well as load. Local runs can override
+run. Its lane-script step enables `counters,induced-failure` and runs the
+ignored `serve_soak` target for 3,600 seconds. The 90-minute job guard covers
+compilation and attachment as well as load. Local runs can override
 `NORN_SOAK_DURATION_SECS`. The one-watch `stream=fails` dose and its seam record
-prove recovery occurred; the pinned-candidate certification campaign stays
-separate.
+prove recovery occurred.
 
-Fault and compiled-audit cases use `fault-lane case:` and `audit-lane case:`
-ignore reasons. Lane tables and the workflow reader require wholesale adoption
-through `lane-suite.sh`, with the features each target needs. The cheap registry
-check still validates structural and mandatory sets and stale dormancy without
-building a compiled index. The dormant certification runner includes ignored fault
-carriers; reconciliation still rejects other ignored certification cases. Exact macOS native cases use `test-suite.sh` with
-`--exact --include-ignored`, so moving a fault case cannot silently skip it.
+Fault, counter, and memory cases live in ignored lane targets adopted wholesale
+through `lane-suite.sh` with the features each target needs. Exact macOS native
+cases use `test-suite.sh` with `--exact --include-ignored`, so moving a fault
+case cannot silently skip it.
 
 Full jobs keep their profiles, features, authored assertions and runaway guards.
 macOS uses `macos-15` and asserts ARM64. Host fault and counter lane steps name
@@ -217,8 +192,7 @@ Verify all of the following before accepting release evidence:
   disposition. An unrelated older green commit does not clear them.
 
 The full matrix includes all build, lint, documentation and architecture checks;
-PR merge-ref results are not substituted for exact-candidate evidence. The dormant
-pinned-candidate soak/certification campaign remains a separate obligation.
+PR merge-ref results are not substituted for exact-candidate evidence.
 
 ## Failure response and adoption
 
@@ -301,16 +275,16 @@ The script holds no machine policy: it writes no absolute path and takes no
 lock. The caller supplies `CARGO_TARGET_DIR`, `TMPDIR`, `CARGO_BUILD_JOBS`, the
 toolchain on `PATH` and any lock that serializes heavy cargo runs, for example
 `flock <lockfile> scripts/gate.sh`. No step of the Linux gate runs the
-build-profile guard: only the ignored lanes of `regression.yml` and
-`certify.yml` and the macOS job reach it. A caller may therefore set
-`CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to `line-tables-only`
-for the gate. The guard itself refuses any `CARGO_PROFILE_*` variable, an
-optimization flag in `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`, a profile table
-in a cargo config or the workspace `Cargo.toml`, and a relative or unresolved
-`CARGO_HOME`; keep those out of any shell that runs the ignored lanes.
+build-profile guard: only the ignored lanes of `regression.yml` and the macOS
+job reach it. A caller may therefore set `CARGO_PROFILE_DEV_DEBUG` and
+`CARGO_PROFILE_TEST_DEBUG` to `line-tables-only` for the gate. The guard itself
+refuses any `CARGO_PROFILE_*` variable, an optimization flag in `RUSTFLAGS` or
+`CARGO_ENCODED_RUSTFLAGS`, a profile table in a cargo config or the workspace
+`Cargo.toml`, and a relative or unresolved `CARGO_HOME`; keep those out of any
+shell that runs the ignored lanes.
 
-The gate does not run the nightly lanes: `counter_gate`, the compiled registry
-and inventory audits, and the `lockdown` and `kill_recovery` fault lanes run in
+The gate does not run the nightly lanes: `counter_gate`, `serve_counters`,
+`serve_memory`, and the `lockdown` and `kill_recovery` fault lanes run in
 `regression.yml` only. A green gate is therefore the PR's Linux checks, not the
 full regression. When a change touches store-open or watcher semantics, or a
 statement or path a counter or memory bar measures, run the deep lanes on the
@@ -320,15 +294,13 @@ candidate:
 gh workflow run regression.yml --ref <branch> -f candidate=<full sha>
 ```
 
-A full local test run leaves a cargo target of roughly 40 GB in its checkout:
-about 100 debug test executables of 100 to 400 MB each, plus incremental state.
-Every checkout keeps its own target, so parallel full runs across checkouts can
-fill a disk. Run one full gate or build at a time on a host, check free space
-before starting, and delete a checkout's `target/` once its PR is pushed and
-verified. An ad-hoc run that executes no measurement suite can shrink its target
-with `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
+A full local test run still produces several gigabytes of debug test
+executables (~36 integration binaries plus library unit-test binaries). Check
+free space before starting, delete a checkout's `target/` once its PR is pushed
+and verified, and shrink ad-hoc non-measurement runs with `CARGO_INCREMENTAL=0`,
+`CARGO_PROFILE_DEV_DEBUG=line-tables-only`, and
 `CARGO_PROFILE_TEST_DEBUG=line-tables-only`. A measurement suite refuses any
-profile override, so a full gate runs without them.
+profile override, so measurement runs omit those variables.
 
 An ad-hoc run that executes no measurement suite can also pass
 `--config profile.dev.package.libsqlite3-sys.opt-level=3` to `cargo test` for

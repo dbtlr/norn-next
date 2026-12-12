@@ -35,7 +35,7 @@ def deadline(engine, sizes, processes):
     return processes * sum(fixed + per_thousand * size / 1000 for size in sizes)
 
 
-def run(*arguments, subjects=None, timeout=1800):
+def run(*arguments, subjects=None, timeout=1800, grace=10):
     """Run a script in a session of its own, and clean up after it however it ends.
 
     A script still running here, timed out or with the controller interrupted, is
@@ -51,11 +51,11 @@ def run(*arguments, subjects=None, timeout=1800):
         # on SIGTERM can leave members that ignore it. The group id is the
         # leader's pid, and stays taken while the leader is unreaped or any
         # member lives (stop_group states the one window left).
-        stop_group(process.pid, reap=process.poll)
+        stop_group(process.pid, grace=grace, reap=process.poll)
         process.wait()
-        stop_group(process.pid)
+        stop_group(process.pid, grace=grace)
         if subjects is not None:
-            stop_subjects(subjects)
+            stop_subjects(subjects, grace=grace)
     if status != 0:
         raise subprocess.CalledProcessError(status, process.args)
 

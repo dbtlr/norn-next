@@ -493,13 +493,10 @@ mod tests {
         }
     }
 
-    /// **A continuous hold reads one count; a retake reads a difference.**
-    /// The count is the gate's, moved by the take itself, so two readings
-    /// inside one hold agree, and a hold given back and taken again between
-    /// them differs by the retake. The control is the first half: a count
-    /// that moved on reading would differ inside one hold too.
+    /// **Retake counts, stance-only signal advances, and unwinding holds.**
     #[test]
-    fn a_retake_between_two_readings_is_a_difference_and_a_continuous_hold_is_none() {
+    fn hold_tracking_and_stance_signals_cover_retake_mutation_and_unwind() {
+        // A continuous hold reads one count; a retake reads a difference.
         let gate = EntryGate::new(Dial::default());
         let held = gate.lock().expect("a fresh gate");
         let opening = gate.times_taken();
@@ -515,34 +512,9 @@ mod tests {
             1,
             "a hold given back and taken again read no retake"
         );
-    }
+        drop(_retaken);
 
-    /// **A hold that unwinds still moves the signal.** The hold changes the
-    /// stance and then unwinds; its end runs on the unwinding thread as on
-    /// any other, so a waiter is woken by a change an unwind left behind.
-    #[test]
-    fn a_hold_that_unwinds_after_changing_the_stance_moves_the_signal() {
-        let gate = EntryGate::new(Dial::default());
-        let seen = gate.stance_generation();
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut held = gate.lock().expect("a fresh gate");
-            held.stance = 1;
-            panic!("the hold unwinds after changing the stance");
-        }));
-        assert!(unwound.is_err(), "the hold did not unwind");
-        assert_eq!(
-            gate.stance_generation(),
-            seen.wrapping_add(1),
-            "a hold that unwound after changing the stance did not move the signal"
-        );
-    }
-
-    /// **The signal moves with the stance and with nothing else.** A hold
-    /// that writes the state without changing its stance leaves the
-    /// generation where it was; a hold that ends at another stance moves it
-    /// once. Every hold ends through the state's own record of it.
-    #[test]
-    fn a_hold_moves_the_signal_only_where_it_changed_the_stance() {
+        // The signal moves with the stance and with nothing else.
         let gate = EntryGate::new(Dial::default());
         let seen = gate.stance_generation();
         gate.lock().expect("a fresh gate").stance = 0;
@@ -558,14 +530,27 @@ mod tests {
             "a hold that changed the stance did not move the signal once"
         );
         assert_eq!(gate.lock().expect("a fresh gate").holds_ended, 2);
+
+        // A hold that unwinds after changing the stance still moves the signal.
+        let gate = EntryGate::new(Dial::default());
+        let seen = gate.stance_generation();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut held = gate.lock().expect("a fresh gate");
+            held.stance = 1;
+            panic!("the hold unwinds after changing the stance");
+        }));
+        assert!(unwound.is_err(), "the hold did not unwind");
+        assert_eq!(
+            gate.stance_generation(),
+            seen.wrapping_add(1),
+            "a hold that unwound after changing the stance did not move the signal"
+        );
     }
 
-    /// **A bounded take ends at its deadline, and is woken by a hold's end
-    /// before it.** A take whose deadline passes while the gate is held
-    /// answers nothing; a take with a minute left is woken once the holder
-    /// gives the gate back, and takes it.
+    /// **Bounded takes and stance waiters respect deadlines and wake promptly on
+    /// release or stance change.**
     #[test]
-    fn a_bounded_take_ends_at_its_deadline_and_is_woken_by_a_holds_end() {
+    fn bounded_take_and_stance_waiter_respect_deadlines_and_wake_promptly() {
         let gate = EntryGate::new(Dial::default());
         let held = gate.lock().expect("a fresh gate");
         std::thread::scope(|scope| {
@@ -585,8 +570,6 @@ mod tests {
                     .is_some();
                 (taken, started.elapsed())
             });
-            // The taker is given time to be waiting before the hold ends, so
-            // the end is what wakes it.
             std::thread::sleep(Duration::from_millis(100));
             drop(held);
             let (taken, waited) = taker.join().expect("the bounded take");
@@ -594,6 +577,29 @@ mod tests {
             assert!(
                 waited < Duration::from_secs(30),
                 "the bounded take waited out its deadline rather than being woken"
+            );
+        });
+
+        let gate = EntryGate::new(Dial::default());
+        let seen = gate.stance_generation();
+        assert!(
+            !gate.wait_for_the_stance_to_move(seen, Instant::now() + Duration::from_millis(10)),
+            "a wait that met no change answered that the stance moved"
+        );
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                gate.wait_for_the_stance_to_move(seen, Instant::now() + Duration::from_secs(60))
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let started = Instant::now();
+            gate.lock().expect("a fresh gate").stance = 1;
+            assert!(
+                waiter.join().expect("the waiter"),
+                "the waiter answered without the move"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the waiter waited out its deadline rather than being woken"
             );
         });
     }
@@ -620,37 +626,5 @@ mod tests {
             reading.holds_ended, 3,
             "a write over a free gate ran under no hold of its own"
         );
-    }
-
-    /// **A waiter is woken by the change and not by the deadline.** The
-    /// deadline here is a minute out, so a wait that answers at all inside
-    /// the case was woken; the control is the wait that met no change, which
-    /// answers at its own deadline with nothing moved.
-    #[test]
-    fn a_waiter_outside_the_gate_is_woken_by_a_change_of_stance() {
-        let gate = EntryGate::new(Dial::default());
-        let seen = gate.stance_generation();
-        assert!(
-            !gate.wait_for_the_stance_to_move(seen, Instant::now() + Duration::from_millis(10)),
-            "a wait that met no change answered that the stance moved"
-        );
-        std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| {
-                gate.wait_for_the_stance_to_move(seen, Instant::now() + Duration::from_secs(60))
-            });
-            // The waiter is given time to be waiting before the change, so the
-            // change is what wakes it rather than a generation already moved.
-            std::thread::sleep(Duration::from_millis(100));
-            let started = Instant::now();
-            gate.lock().expect("a fresh gate").stance = 1;
-            assert!(
-                waiter.join().expect("the waiter"),
-                "the waiter answered without the move"
-            );
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "the waiter waited out its deadline rather than being woken"
-            );
-        });
     }
 }

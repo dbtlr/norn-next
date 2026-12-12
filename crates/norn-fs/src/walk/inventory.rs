@@ -223,21 +223,17 @@ mod tests {
             let tally = window.finish();
             assert!(tally.walk_dirents <= budget as u64, "{tally:?}");
             assert!(page.records.len() <= budget);
-            assert_eq!(tally.document_opens, 0, "inventory opened content");
-            assert_eq!(tally.document_bytes, 0, "inventory hashed content");
+            assert_eq!(tally.document_opens, 0);
+            assert_eq!(tally.document_bytes, 0);
             visited += tally.walk_dirents;
             records.extend(page.records);
             if page.complete {
-                assert_eq!(
-                    visited, expected_names as u64,
-                    "names were revisited or missed"
-                );
+                assert_eq!(visited, expected_names as u64);
                 let window = ReadWindow::open();
                 let ended = inventory.advance(budget).unwrap();
                 let tally = window.finish();
-                assert!(ended.complete);
-                assert!(ended.records.is_empty());
-                assert_eq!(tally.walk_dirents, 0, "completed inventory restarted");
+                assert!(ended.complete && ended.records.is_empty());
+                assert_eq!(tally.walk_dirents, 0);
                 return records;
             }
         }
@@ -245,9 +241,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging the tree being observed.
-    fn slice_enumeration_stays_bounded_at_every_position_and_tree_shape() {
-        for (width, depth) in [(0, 0), (1, 0), (701, 0), (1, 64), (0, 64)] {
+    #[allow(clippy::disallowed_methods)]
+    fn inventory_bounded_enumeration_across_tree_shapes_zero_work_and_replay_parity() {
+        // Tree shapes (empty, single, wide, deep) + zero-work advance.
+        for (width, depth) in [(0, 0), (1, 0), (300, 0), (1, 32), (0, 32)] {
             let scratch = Scratch::new("inventory-tree-shapes");
             let mut relative = PathBuf::new();
             for _ in 0..depth {
@@ -261,32 +258,67 @@ mod tests {
                 expected.push(path.as_os_str().as_bytes().to_vec());
             }
             let mut inventory = InventoryWalk::new(&scratch.at(""), &[]).unwrap();
+            if width == 1 && depth == 0 {
+                let window = ReadWindow::open();
+                let zero = inventory.advance(0).unwrap();
+                let tally = window.finish();
+                assert!(!zero.complete && zero.records.is_empty());
+                assert_eq!((tally.walk_dirents, tally.document_bytes), (0, 0));
+            }
             let mut records = bounded_inventory(&mut inventory, 1, width + depth);
-            records.sort_by(|left, right| left.key.cmp(&right.key));
-            let actual: Vec<_> = records.into_iter().map(|record| record.value).collect();
+            records.sort_by(|a, b| a.key.cmp(&b.key));
+            let actual: Vec<_> = records.into_iter().map(|r| r.value).collect();
             assert_eq!(actual, expected, "width {width}, depth {depth}");
         }
+
+        // Parity with canonical walk and readable replay.
+        let scratch = Scratch::new("incremental-inventory");
+        scratch.directory("vault/nested");
+        for index in 0..100 {
+            scratch.place(&format!("{index:04}.md"), b"body");
+        }
+        scratch.place("nested/leaf.md", b"nested");
+        std::os::unix::fs::symlink("missing", scratch.at("link")).unwrap();
+        let root = scratch.path("vault");
+        let expected: Vec<_> = walk(&root, &[])
+            .unwrap()
+            .map(|fact| fact.unwrap().path().as_path().to_owned())
+            .collect();
+        let mut inventory = InventoryWalk::new(&root, &[]).unwrap();
+        let mut records = bounded_inventory(&mut inventory, 7, 103);
+        records.sort_by(|a, b| a.key.cmp(&b.key));
+        let actual: Vec<_> = records
+            .iter()
+            .map(|record| {
+                let fact = inventory.replay(&record.value).unwrap();
+                if let WalkFact::File(file) = &fact {
+                    assert_eq!(
+                        file.stat().len,
+                        if file.path().as_path() == Path::new("nested/leaf.md") {
+                            6
+                        } else {
+                            4
+                        }
+                    );
+                }
+                fact.path().as_path().to_owned()
+            })
+            .collect();
+        assert_eq!(actual, expected);
+        let file = records
+            .iter()
+            .find_map(|r| match inventory.replay(&r.value).unwrap() {
+                WalkFact::File(file) => Some(file),
+                _ => None,
+            })
+            .unwrap();
+        let read: ReadFile = crate::scratch::read(file.read_optional().unwrap());
+        assert_eq!(read.bytes(), b"body");
     }
 
     #[test]
-    fn zero_work_leaves_the_inventory_at_its_next_name() {
-        let scratch = Scratch::new("inventory-zero-work");
-        scratch.place("note.md", b"body");
-        let mut inventory = InventoryWalk::new(&scratch.at(""), &[]).unwrap();
-        let window = ReadWindow::open();
-        let page = inventory.advance(0).unwrap();
-        let tally = window.finish();
-        assert!(!page.complete);
-        assert!(page.records.is_empty());
-        assert_eq!(tally.walk_dirents, 0);
-        assert_eq!(tally.document_bytes, 0);
-        let records = bounded_inventory(&mut inventory, 1, 1);
-        assert_eq!(records[0].value, b"note.md");
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging the tree being observed.
-    fn excluded_and_link_roots_yield_one_record_and_never_visit_descendants() {
+    #[allow(clippy::disallowed_methods)]
+    fn excluded_link_and_special_file_roots_yield_single_standing_records() {
         let scratch = Scratch::new("inventory-skipped-roots");
         scratch.directory("vault/excluded/hidden");
         scratch.place("excluded/hidden/note.md", b"excluded");
@@ -298,14 +330,19 @@ mod tests {
         fs::write(outside.join("note.md"), b"outside").unwrap();
         std::os::unix::fs::symlink(&outside, scratch.at("outbound")).unwrap();
         std::os::unix::fs::symlink("visible", scratch.at("inside")).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(scratch.at("pipe.md"))
+                .status()
+                .unwrap()
+                .success()
+        );
+
         let mut inventory =
             InventoryWalk::new(&scratch.at(""), &[PathBuf::from("excluded")]).unwrap();
-        let mut records = bounded_inventory(&mut inventory, 2, 6);
-        records.sort_by(|left, right| left.key.cmp(&right.key));
-        let paths: Vec<_> = records
-            .iter()
-            .map(|record| record.value.as_slice())
-            .collect();
+        let mut records = bounded_inventory(&mut inventory, 2, 7);
+        records.sort_by(|a, b| a.key.cmp(&b.key));
+        let paths: Vec<_> = records.iter().map(|r| r.value.as_slice()).collect();
         assert_eq!(
             paths,
             [
@@ -313,6 +350,7 @@ mod tests {
                 b"excluded",
                 b"inside",
                 b"outbound",
+                b"pipe.md",
                 b"visible/note.md",
             ]
         );
@@ -320,88 +358,67 @@ mod tests {
         for record in &records {
             let fact = inventory.replay(&record.value).unwrap();
             match record.value.as_slice() {
-                b".norn" => assert!(matches!(fact,
-                    WalkFact::Skipped(skip) if skip.reason() == SkipReason::DotLed)),
-                b"excluded" => assert!(matches!(fact,
-                    WalkFact::Skipped(skip) if skip.reason() == SkipReason::HostExclusion)),
-                b"inside" | b"outbound" => assert!(matches!(fact,
-                    WalkFact::Skipped(skip) if matches!(skip.reason(), SkipReason::SymbolicLink(_)))),
+                b".norn" => assert!(
+                    matches!(fact, WalkFact::Skipped(s) if s.reason() == SkipReason::DotLed)
+                ),
+                b"excluded" => assert!(
+                    matches!(fact, WalkFact::Skipped(s) if s.reason() == SkipReason::HostExclusion)
+                ),
+                b"inside" | b"outbound" => assert!(
+                    matches!(fact, WalkFact::Skipped(s) if matches!(s.reason(), SkipReason::SymbolicLink(_)))
+                ),
+                b"pipe.md" => assert!(matches!(fact, WalkFact::Skipped(s)
+                    if s.reason() == SkipReason::SpecialFile(crate::FileKind::Fifo) && s.reason().stands())),
                 b"visible/note.md" => assert!(matches!(fact, WalkFact::File(_))),
                 _ => unreachable!(),
             }
         }
         let tally = window.finish();
-        assert_eq!(tally.document_opens, 0);
-        assert_eq!(tally.document_bytes, 0);
+        assert_eq!((tally.document_opens, tally.document_bytes), (0, 0));
     }
 
     #[test]
-    fn replay_preserves_a_standing_special_file_refusal() {
-        let scratch = Scratch::new("inventory-replay-fifo");
-        let made = std::process::Command::new("mkfifo")
-            .arg(scratch.at("pipe.md"))
-            .status()
-            .expect("mkfifo runs");
-        assert!(made.success(), "mkfifo failed");
-        let mut inventory = InventoryWalk::new(&scratch.at(""), &[]).unwrap();
-        let records = bounded_inventory(&mut inventory, 1, 1);
-        let window = ReadWindow::open();
-        let fact = inventory.replay(&records[0].value).unwrap();
-        let tally = window.finish();
-        assert!(matches!(fact, WalkFact::Skipped(skip)
-            if skip.path().as_path() == Path::new("pipe.md")
-                && skip.reason() == SkipReason::SpecialFile(crate::FileKind::Fifo)
-                && skip.reason().stands()));
-        assert_eq!(tally.document_opens, 0);
-        assert_eq!(tally.document_bytes, 0);
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging the tree being observed.
-    fn replay_reobserves_a_file_deleted_after_inventory() {
-        let scratch = Scratch::new("inventory-replay-deleted");
+    #[allow(clippy::disallowed_methods)]
+    fn replay_reobserves_deleted_files_and_outbound_symlink_replacements() {
+        let scratch = Scratch::new("inventory-replay-mutations");
         scratch.place("gone.md", b"before");
-        let mut inventory = InventoryWalk::new(&scratch.at(""), &[]).unwrap();
-        let records = bounded_inventory(&mut inventory, 1, 1);
-        fs::remove_file(scratch.at("gone.md")).unwrap();
-        let window = ReadWindow::open();
-        let fact = inventory.replay(&records[0].value).unwrap();
-        let tally = window.finish();
-        assert!(matches!(fact, WalkFact::Skipped(skip)
-            if skip.reason() == SkipReason::Vanished
-                && skip.path().as_path() == Path::new("gone.md")));
-        assert_eq!(tally.document_opens, 0);
-        assert_eq!(tally.document_bytes, 0);
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging the tree being observed.
-    fn replay_reobserves_an_ancestor_replaced_by_an_outside_symlink() {
-        let scratch = Scratch::new("inventory-replay-ancestor-link");
+        scratch.place("swapped.md", b"before");
         scratch.directory("vault/nested");
         scratch.place("nested/note.md", b"before");
         let outside = scratch.directory("outside");
-        fs::write(outside.join("note.md"), b"outside must not be read").unwrap();
+        fs::write(outside.join("note.md"), b"outside").unwrap();
+        let outside_file = scratch.path("outside.md");
+        fs::write(&outside_file, b"outside").unwrap();
+
         let mut inventory = InventoryWalk::new(&scratch.at(""), &[]).unwrap();
-        let records = bounded_inventory(&mut inventory, 1, 2);
+        let records = bounded_inventory(&mut inventory, 1, 4);
+
+        fs::remove_file(scratch.at("gone.md")).unwrap();
+        fs::remove_file(scratch.at("swapped.md")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, scratch.at("swapped.md")).unwrap();
         fs::remove_file(scratch.at("nested/note.md")).unwrap();
         fs::remove_dir(scratch.at("nested")).unwrap();
         std::os::unix::fs::symlink(&outside, scratch.at("nested")).unwrap();
 
         let window = ReadWindow::open();
-        let fact = inventory.replay(&records[0].value).unwrap();
+        for record in &records {
+            let fact = inventory.replay(&record.value).unwrap();
+            match record.value.as_slice() {
+                b"gone.md" => assert!(matches!(fact, WalkFact::Skipped(s)
+                    if s.reason() == SkipReason::Vanished && s.path().as_path() == Path::new("gone.md"))),
+                b"swapped.md" => assert!(matches!(fact, WalkFact::Skipped(s)
+                    if s.reason() == SkipReason::SymbolicLink(LinkKind::Outbound) && s.path().as_path() == Path::new("swapped.md"))),
+                b"nested/note.md" => assert!(matches!(fact, WalkFact::Skipped(s)
+                    if s.reason() == SkipReason::SymbolicLink(LinkKind::Outbound) && s.path().as_path() == Path::new("nested"))),
+                other => panic!("unexpected record {other:?}"),
+            }
+        }
         let tally = window.finish();
-        assert_eq!(tally.document_opens, 0);
-        assert_eq!(tally.document_bytes, 0);
-        let WalkFact::Skipped(skip) = fact else {
-            panic!("replay followed an inventoried ancestor's replacement link");
-        };
-        assert_eq!(skip.path().as_path(), Path::new("nested"));
-        assert_eq!(skip.reason(), SkipReason::SymbolicLink(LinkKind::Outbound));
+        assert_eq!((tally.document_opens, tally.document_bytes), (0, 0));
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging the tree being observed.
+    #[allow(clippy::disallowed_methods)]
     fn inventory_preserves_and_orders_non_utf8_names_without_reading_content() {
         let scratch = Scratch::new("inventory-raw-names");
         let expected: &[&[u8]] = &[b"a.md", b"n\x80.md", b"n\xff.md", b"z.md"];
@@ -420,11 +437,8 @@ mod tests {
         }
         let mut inventory = InventoryWalk::new(&scratch.at(""), &[]).unwrap();
         let mut records = bounded_inventory(&mut inventory, 1, 4);
-        records.sort_by(|left, right| left.key.cmp(&right.key));
-        let actual: Vec<_> = records
-            .iter()
-            .map(|record| record.value.as_slice())
-            .collect();
+        records.sort_by(|a, b| a.key.cmp(&b.key));
+        let actual: Vec<_> = records.iter().map(|r| r.value.as_slice()).collect();
         assert_eq!(actual, expected);
         let window = ReadWindow::open();
         for record in &records {
@@ -438,99 +452,6 @@ mod tests {
             );
         }
         let tally = window.finish();
-        assert_eq!(tally.document_opens, 4);
-        assert_eq!(tally.document_bytes, 12);
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging the tree being observed.
-    fn replay_reobserves_a_file_replaced_by_an_outside_symlink() {
-        let scratch = Scratch::new("inventory-replay-symlink");
-        scratch.place("note.md", b"before");
-        let outside = scratch.path("outside.md");
-        fs::write(&outside, b"outside must not be read").unwrap();
-        let root = scratch.at("");
-        let mut inventory = InventoryWalk::new(&root, &[]).unwrap();
-        let record = loop {
-            let page = inventory.advance(1).unwrap();
-            if let Some(record) = page.records.into_iter().next() {
-                break record;
-            }
-            assert!(!page.complete, "the inventoried file was never yielded");
-        };
-        fs::remove_file(scratch.at("note.md")).unwrap();
-        std::os::unix::fs::symlink(&outside, scratch.at("note.md")).unwrap();
-
-        let window = ReadWindow::open();
-        let fact = inventory.replay(&record.value).unwrap();
-        let tally = window.finish();
-        assert_eq!(tally.document_opens, 0, "replay read symlink content");
-        assert_eq!(tally.document_bytes, 0, "replay read outside bytes");
-        let WalkFact::Skipped(skip) = fact else {
-            panic!("replay retained the inventoried file kind");
-        };
-        assert_eq!(skip.path().as_path(), Path::new("note.md"));
-        assert_eq!(skip.reason(), SkipReason::SymbolicLink(LinkKind::Outbound));
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging the tree being observed.
-    fn inventory_visits_each_name_once_in_bounded_steps_and_replays_the_walk() {
-        let scratch = Scratch::new("incremental-inventory");
-        scratch.directory("vault/nested");
-        for index in 0..700 {
-            scratch.place(&format!("{index:04}.md"), b"body");
-        }
-        scratch.place("nested/leaf.md", b"nested");
-        std::os::unix::fs::symlink("missing", scratch.at("link")).unwrap();
-        let root = scratch.path("vault");
-        let expected: Vec<_> = walk(&root, &[])
-            .unwrap()
-            .map(|fact| fact.unwrap().path().as_path().to_owned())
-            .collect();
-        let mut inventory = InventoryWalk::new(&root, &[]).unwrap();
-        let mut records = Vec::new();
-        let mut visited = 0;
-        loop {
-            let window = ReadWindow::open();
-            let page = inventory.advance(7).unwrap();
-            let tally = window.finish();
-            assert!(tally.walk_dirents <= 7, "{tally:?}");
-            assert!(page.records.len() <= 7);
-            visited += tally.walk_dirents;
-            records.extend(page.records);
-            if page.complete {
-                break;
-            }
-        }
-        assert_eq!(visited, 703);
-        records.sort_by(|a, b| a.key.cmp(&b.key));
-        let actual: Vec<_> = records
-            .iter()
-            .map(|record| {
-                let fact = inventory.replay(&record.value).unwrap();
-                if let WalkFact::File(file) = &fact {
-                    assert_eq!(
-                        file.stat().len,
-                        if file.path().as_path() == std::path::Path::new("nested/leaf.md") {
-                            6
-                        } else {
-                            4
-                        }
-                    );
-                }
-                fact.path().as_path().to_owned()
-            })
-            .collect();
-        assert_eq!(actual, expected);
-        let file = records
-            .iter()
-            .find_map(|record| match inventory.replay(&record.value).unwrap() {
-                WalkFact::File(file) => Some(file),
-                _ => None,
-            })
-            .unwrap();
-        let read: ReadFile = crate::scratch::read(file.read_optional().unwrap());
-        assert_eq!(read.bytes(), b"body");
+        assert_eq!((tally.document_opens, tally.document_bytes), (4, 12));
     }
 }

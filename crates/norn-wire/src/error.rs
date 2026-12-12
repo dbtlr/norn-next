@@ -1845,30 +1845,21 @@ pub(crate) mod tests {
         }
     }
 
-    /// The list a surface walks is the enum's own, in declaration order:
-    /// a code missing from it is a code no surface's table is held to.
+    /// `ReasonCode::ALL` matches every code in declaration order, every code
+    /// is one lowercase kebab-case `namespace/name`, serializes to that exact
+    /// string, and pairs with an `ErrorDetail` that names it back.
     #[test]
-    fn the_code_list_is_every_code_the_enum_holds() {
+    fn reason_code_registry_spelling_and_detail_pairing() {
         let codes: Vec<ReasonCode> = every_code().into_iter().map(|(_, code)| code).collect();
         assert_eq!(ReasonCode::ALL.to_vec(), codes);
-    }
 
-    #[test]
-    fn every_code_serializes_to_the_string_it_is_written_as() {
         for (string, code) in every_code() {
             assert_eq!(wire_string(&code), string);
             assert_eq!(
                 serde_json::to_string(&code).expect("serializing a code"),
                 format!("\"{string}\"")
             );
-        }
-    }
 
-    /// The shape of a code, not just its spelling: one namespace, one slash,
-    /// and lowercase kebab-case on both sides of it.
-    #[test]
-    fn every_code_is_one_namespace_and_one_kebab_case_name() {
-        for (string, _) in every_code() {
             let (namespace, name) = string
                 .split_once('/')
                 .unwrap_or_else(|| panic!("`{string}` carries no namespace"));
@@ -1889,13 +1880,7 @@ pub(crate) mod tests {
                     "`{string}` has a segment bounded by a hyphen"
                 );
             }
-        }
-    }
 
-    /// Each code has a detail, and that detail names the code back.
-    #[test]
-    fn every_code_pairs_with_a_detail_that_names_it_back() {
-        for (string, code) in every_code() {
             let detail = a_detail(&code);
             assert_eq!(detail.code(), code, "the detail of {string} names another");
             let json = serde_json::to_value(&detail).expect("a detail as JSON");

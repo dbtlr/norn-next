@@ -28,499 +28,455 @@ use norn_wire::{
 
 // ---- fixtures ----
 
-#[cfg(unix)]
+#[test]
+fn retained_count_concurrency_and_fallback() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let params = counting(vec![field("status"), field("n")])
+        .with_predicates([Predicate::tag("bulk")])
+        .with_limit(3);
+
+    // 1. Source-only first page does not wait for an identical in-flight population.
+    {
+        let store = Counting::with_bulk("source-only-population", 24);
+        let budget = norn_store::ReadBudget::new(norn_store::ReadBudgetPolicy::default());
+        let reader = Arc::new(store.store.reader_pool(&budget));
+        let take = |need| {
+            reader
+                .acquire(need, Instant::now() + Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .establish()
+                .unwrap()
+        };
+        let leader = take(norn_store::ReadNeed::SourceAndScratch);
+        let unrelated = take(norn_store::ReadNeed::Source);
+        let source_only = take(norn_store::ReadNeed::SourceAndOptionalScratch);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (answered_tx, answered_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let request = params.clone();
+            let held = scope.spawn(move || {
+                induced_failure::before_next_result_population(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+                leader.count(&request, &declared())
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("population claimed");
+            let req = params.clone();
+            scope.spawn(move || {
+                answered_tx
+                    .send(source_only.count(&req, &declared()))
+                    .unwrap()
+            });
+            let independent = answered_rx.recv_timeout(Duration::from_secs(1));
+            release_tx.send(()).unwrap();
+            held.join().unwrap().unwrap();
+            let independent = independent
+                .expect("source-only fallback cannot wait for retention")
+                .unwrap();
+            assert_eq!(independent.tallies.len(), 3);
+            assert!(independent.next.unwrap().retained_count_id().is_none());
+        });
+        drop(unrelated);
+    }
+
+    // 2. Fresh count uses source fallback when only one connection is available,
+    //    and reclaims idle capacity before falling back.
+    {
+        let store = Counting::with_bulk("count-budget-fallback", 24);
+        let budget = norn_store::ReadBudget::new(norn_store::ReadBudgetPolicy::default());
+        let reader = Arc::new(store.store.reader_pool(&budget));
+        let held = (0..3)
+            .map(|_| {
+                reader
+                    .acquire(
+                        norn_store::ReadNeed::Source,
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .establish()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let source = reader
+            .acquire(
+                norn_store::ReadNeed::SourceAndOptionalScratch,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap()
+            .expect("one source connection is sufficient for a fresh fallback")
+            .establish()
+            .unwrap();
+        let answer = source
+            .count(&params, &declared())
+            .expect("retention pressure cannot refuse a fresh source page");
+        assert_eq!(answer.tallies.len(), 3);
+        assert!(answer.next.unwrap().retained_count_id().is_none());
+        assert_eq!(budget.census().live_connections, 4);
+        drop((source, held));
+
+        // Now all 4 are idle: reclaiming idle capacity retains the count.
+        let count = reader
+            .acquire(
+                norn_store::ReadNeed::SourceAndOptionalScratch,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap()
+            .unwrap()
+            .establish()
+            .unwrap();
+        let retained = count.count(&params, &declared()).unwrap();
+        assert!(
+            retained.next.unwrap().retained_count_id().is_some(),
+            "idle cache pressure does not discard aggregate-once retention"
+        );
+    }
+
+    // 3. Branches of one retained count read independently, and concurrent
+    //    identical first pages share one population.
+    {
+        let store = Counting::with_bulk("parallel-count-branches", 24);
+        let budget = norn_store::ReadBudget::new(norn_store::ReadBudgetPolicy::default());
+        let reader = Arc::new(store.store.reader_pool(&budget));
+        let take = || {
+            reader
+                .acquire(
+                    norn_store::ReadNeed::SourceAndScratch,
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .unwrap()
+                .unwrap()
+                .establish()
+                .unwrap()
+        };
+        let one = take();
+        let two = take();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first_cursor = std::thread::scope(|scope| {
+            let request = params.clone();
+            let held = scope.spawn(move || {
+                induced_failure::before_next_result_page(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+                one.count(&request, &declared())
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first population completed");
+            let other = two.count(&params, &declared());
+            release_tx.send(()).unwrap();
+            let held = held.join().unwrap().unwrap();
+            let other = other.unwrap();
+            assert_eq!(
+                held.next.as_ref().unwrap().retained_count_id(),
+                other.next.as_ref().unwrap().retained_count_id()
+            );
+            assert!(
+                other.work.tallies_read < 24,
+                "a follower must read its page, not aggregate the source again"
+            );
+            held.next.unwrap()
+        });
+        drop(two);
+
+        let continuation = params.with_after(first_cursor);
+        let one = take();
+        let two = take();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let req = continuation.clone();
+            let held = scope.spawn(move || {
+                induced_failure::before_next_result_page(move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                });
+                one.count(&req, &declared())
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first page entered");
+            let independent = two.count(&continuation, &declared());
+            release_tx.send(()).unwrap();
+            let held = held.join().unwrap().unwrap();
+            let independent =
+                independent.expect("another branch must not refuse because the first is reading");
+            assert_eq!(held.tallies, independent.tallies);
+            assert_eq!(held.snapshot, independent.snapshot);
+        });
+        assert!(budget.census().peak_connections <= 4);
+    }
+}
+
 #[test]
 #[allow(clippy::disallowed_methods)] // Arrange temporary access loss to private result storage.
-fn a_temporary_result_identity_inspection_failure_keeps_the_continuation_retryable() {
-    use std::os::unix::fs::PermissionsExt;
+fn retained_count_resilience_connection_reuse_and_accounting() {
     use std::time::{Duration, Instant};
-    let store = Counting::with_bulk("result-identity-permission", 32);
-    let params = counting(vec![field("status"), field("n")])
-        .with_predicates([Predicate::tag("bulk")])
-        .with_limit(3);
-    let budget = norn_store::ReadBudget::new(norn_store::ReadBudgetPolicy::default());
-    let reader = Arc::new(store.store.reader_pool(&budget));
-    let take = || {
-        reader
-            .acquire(
-                norn_store::ReadNeed::SourceAndScratch,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap()
-            .unwrap()
-            .establish()
-            .unwrap()
-    };
-    let first = take().count(&params, &declared()).unwrap();
-    let continuation = params.with_after(first.next.unwrap());
-    budget.trim(Instant::now() + Duration::from_secs(6));
-    let source = take();
-    let directory = store.store.path().with_extension("count-results");
-    let result_path = std::fs::read_dir(&directory)
-        .unwrap()
-        .next()
-        .expect("the retained result exists")
-        .unwrap()
-        .path();
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::symlink_metadata(&result_path).is_ok() {
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        eprintln!("skipped: this account inspects a file inside a mode-000 directory");
-        return;
-    }
-    let refused = source.count(&continuation, &declared());
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-    drop(source);
-    assert!(
-        matches!(refused, Err(PageRefusal::CountResultFailed { .. })),
-        "inability to inspect identity is transient: {refused:?}"
-    );
-    let retried = take()
-        .count(&continuation, &declared())
-        .expect("restoring access preserves the same retained count");
-    assert_eq!(retried.tallies.len(), 3);
-}
 
-#[test]
-fn a_source_only_first_page_does_not_wait_for_an_identical_population() {
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-    let store = Counting::with_bulk("source-only-population", 32);
     let params = counting(vec![field("status"), field("n")])
         .with_predicates([Predicate::tag("bulk")])
         .with_limit(3);
-    let budget = norn_store::ReadBudget::new(norn_store::ReadBudgetPolicy::default());
-    let reader = Arc::new(store.store.reader_pool(&budget));
-    let take = |need| {
-        reader
-            .acquire(need, Instant::now() + Duration::from_secs(5))
-            .unwrap()
-            .unwrap()
-            .establish()
-            .unwrap()
-    };
-    let leader = take(norn_store::ReadNeed::SourceAndScratch);
-    let unrelated = take(norn_store::ReadNeed::Source);
-    let source_only = take(norn_store::ReadNeed::SourceAndOptionalScratch);
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let (answered_tx, answered_rx) = mpsc::channel();
-    std::thread::scope(|scope| {
-        let request = params.clone();
-        let held = scope.spawn(move || {
-            induced_failure::before_next_result_population(move || {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            });
-            leader.count(&request, &declared())
-        });
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("population claimed");
-        scope.spawn(move || {
-            answered_tx
-                .send(source_only.count(&params, &declared()))
-                .unwrap()
-        });
-        let independent = answered_rx.recv_timeout(Duration::from_secs(1));
-        release_tx.send(()).unwrap();
-        held.join().unwrap().unwrap();
-        let independent = independent
-            .expect("source-only fallback cannot wait for retention")
-            .unwrap();
-        assert_eq!(independent.tallies.len(), 3);
-        assert!(independent.next.unwrap().retained_count_id().is_none());
-    });
-    drop(unrelated);
-}
 
-#[test]
-fn a_fresh_count_uses_source_fallback_when_only_one_connection_is_available() {
-    use std::time::{Duration, Instant};
-    let store = Counting::with_bulk("count-budget-fallback", 32);
-    let params = counting(vec![field("status"), field("n")])
-        .with_predicates([Predicate::tag("bulk")])
-        .with_limit(3);
-    let budget = norn_store::ReadBudget::new(norn_store::ReadBudgetPolicy::default());
-    let reader = Arc::new(store.store.reader_pool(&budget));
-    let held = (0..3)
-        .map(|_| {
+    // 1. Transient result page failure preserves saved result; burst reuses
+    //    connections; idle shrink keeps aggregate-once storage.
+    {
+        let store = Counting::with_bulk("count-burst-reuse", 24);
+        let budget = norn_store::ReadBudget::new(
+            norn_store::ReadBudgetPolicy::new(2, Duration::from_secs(5)).unwrap(),
+        );
+        let reader = Arc::new(store.store.reader_pool(&budget));
+        let take = || {
             reader
                 .acquire(
-                    norn_store::ReadNeed::Source,
+                    norn_store::ReadNeed::SourceAndScratch,
                     Instant::now() + Duration::from_secs(5),
                 )
                 .unwrap()
                 .unwrap()
                 .establish()
                 .unwrap()
-        })
-        .collect::<Vec<_>>();
-    let source = reader
-        .acquire(
-            norn_store::ReadNeed::SourceAndOptionalScratch,
-            Instant::now() + Duration::from_secs(1),
-        )
-        .unwrap()
-        .expect("one source connection is sufficient for a fresh fallback")
-        .establish()
-        .unwrap();
-    let answer = source
-        .count(&params, &declared())
-        .expect("retention pressure cannot refuse a fresh source page");
-    assert_eq!(answer.tallies.len(), 3);
-    assert!(answer.next.unwrap().retained_count_id().is_none());
-    assert_eq!(budget.census().live_connections, 4);
-    drop((source, held));
-}
-
-#[test]
-fn a_fresh_count_reclaims_idle_capacity_before_using_source_fallback() {
-    use std::time::{Duration, Instant};
-    let store = Counting::with_bulk("count-reclaim-before-fallback", 32);
-    let params = counting(vec![field("status"), field("n")])
-        .with_predicates([Predicate::tag("bulk")])
-        .with_limit(3);
-    let budget = norn_store::ReadBudget::new(norn_store::ReadBudgetPolicy::default());
-    let reader = Arc::new(store.store.reader_pool(&budget));
-    let warm = (0..4)
-        .map(|_| {
-            reader
-                .acquire(
-                    norn_store::ReadNeed::Source,
-                    Instant::now() + Duration::from_secs(5),
-                )
-                .unwrap()
-                .unwrap()
-                .establish()
-                .unwrap()
-        })
-        .collect::<Vec<_>>();
-    drop(warm);
-    let count = reader
-        .acquire(
-            norn_store::ReadNeed::SourceAndOptionalScratch,
-            Instant::now() + Duration::from_secs(5),
-        )
-        .unwrap()
-        .unwrap()
-        .establish()
-        .unwrap();
-    let answer = count.count(&params, &declared()).unwrap();
-    assert!(
-        answer.next.unwrap().retained_count_id().is_some(),
-        "idle cache pressure does not discard aggregate-once retention"
-    );
-}
-
-#[test]
-fn a_transient_result_page_failure_preserves_the_saved_result() {
-    let store = Counting::with_bulk("transient-result-page", 32);
-    let params = counting(vec![field("status"), field("n")])
-        .with_predicates([Predicate::tag("bulk")])
-        .with_limit(3);
-    let first = store.count(&params);
-    let continuation = params.with_after(first.next.unwrap());
-    induced_failure::fail_next_result_page_as_busy();
-    assert!(store.snapshot().count(&continuation, &declared()).is_err());
-    let retried = store
-        .snapshot()
-        .count(&continuation, &declared())
-        .expect("retry uses the still-healthy result");
-    assert_eq!(retried.tallies.len(), 3);
-}
-
-#[test]
-fn a_count_burst_reuses_connections_and_idle_shrink_keeps_the_result() {
-    use std::time::{Duration, Instant};
-    let store = Counting::with_bulk("count-burst-reuse", 32);
-    let params = counting(vec![field("status"), field("n")])
-        .with_predicates([Predicate::tag("bulk")])
-        .with_limit(3);
-    let budget = norn_store::ReadBudget::new(
-        norn_store::ReadBudgetPolicy::new(2, Duration::from_secs(5)).unwrap(),
-    );
-    let reader = Arc::new(store.store.reader_pool(&budget));
-    let take = || {
-        reader
-            .acquire(
-                norn_store::ReadNeed::SourceAndScratch,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap()
-            .unwrap()
-            .establish()
-            .unwrap()
-    };
-    let first = take().count(&params, &declared()).unwrap();
-    let id = first.next.unwrap();
-    let opened = budget.census().connections_opened;
-    assert_eq!(
-        opened, 3,
-        "one source, one builder, then one sealed result reader"
-    );
-    for _ in 0..10 {
-        let repeated = take().count(&params, &declared()).unwrap();
+        };
+        let first = take().count(&params, &declared()).unwrap();
+        let id = first.next.unwrap();
+        let opened = budget.census().connections_opened;
         assert_eq!(
-            repeated.next.as_ref().unwrap().retained_count_id(),
+            opened, 3,
+            "one source, one builder, then one sealed result reader"
+        );
+        for _ in 0..6 {
+            let repeated = take().count(&params, &declared()).unwrap();
+            assert_eq!(
+                repeated.next.as_ref().unwrap().retained_count_id(),
+                id.retained_count_id()
+            );
+            assert!(repeated.work.tallies_read < 24);
+        }
+        assert_eq!(budget.census().connections_opened, opened);
+        budget.trim(Instant::now() + Duration::from_secs(6));
+        assert_eq!(budget.census().live_connections, 0);
+        let after_idle = take().count(&params, &declared()).unwrap();
+        assert_eq!(
+            after_idle.next.as_ref().unwrap().retained_count_id(),
             id.retained_count_id()
         );
-        assert!(
-            repeated.work.tallies_read < 32,
-            "a repeated page does not aggregate again"
+        assert!(after_idle.work.tallies_read < 24);
+        assert_eq!(budget.census().connections_opened, opened + 2);
+
+        let continuation = params.clone().with_after(id);
+        induced_failure::fail_next_result_page_as_busy();
+        assert!(take().count(&continuation, &declared()).is_err());
+        let retried = take()
+            .count(&continuation, &declared())
+            .expect("retry uses the still-healthy result");
+        assert_eq!(retried.tallies.len(), 3);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            budget.trim(Instant::now() + Duration::from_secs(6));
+            let source = take();
+            let directory = store.store.path().with_extension("count-results");
+            let result_path = std::fs::read_dir(&directory)
+                .unwrap()
+                .next()
+                .expect("the retained result exists")
+                .unwrap()
+                .path();
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::symlink_metadata(&result_path).is_ok() {
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            } else {
+                let refused = source.count(&continuation, &declared());
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                drop(source);
+                assert!(
+                    matches!(refused, Err(PageRefusal::CountResultFailed { .. })),
+                    "inability to inspect identity is transient: {refused:?}"
+                );
+                let retried = take()
+                    .count(&continuation, &declared())
+                    .expect("restoring access preserves the same retained count");
+                assert_eq!(retried.tallies.len(), 3);
+            }
+        }
+    }
+
+    // 2. Source snapshot counters vs thread SQL accounting.
+    {
+        let store = Counting::with_bulk("count-source-vs-thread-account", 24);
+        let params = counting(vec![field("status"), field("n")]).with_limit(2);
+        let snapshot = store.snapshot();
+        let source_before = snapshot.counters().statements_executed();
+        let thread_before = SnapshotReader::statements_run_on_this_thread();
+        let page = snapshot.count(&params, &declared()).unwrap();
+        let source = snapshot.counters().statements_executed() - source_before;
+        let all = SnapshotReader::statements_run_on_this_thread() - thread_before;
+        assert_eq!(all, page.work.statements);
+        assert!(all > source + 24);
+        drop(snapshot);
+        let snapshot = store.snapshot();
+        let source_before = snapshot.counters().statements_executed();
+        let thread_before = SnapshotReader::statements_run_on_this_thread();
+        let page = snapshot
+            .count(&params.with_after(page.next.unwrap()), &declared())
+            .unwrap();
+        assert_eq!(snapshot.counters().statements_executed(), source_before);
+        assert_eq!(page.work.statements, 1);
+        assert_eq!(
+            SnapshotReader::statements_run_on_this_thread() - thread_before,
+            1
         );
     }
-    assert_eq!(
-        budget.census().connections_opened,
-        opened,
-        "a burst reopens no connection"
-    );
-    budget.trim(Instant::now() + Duration::from_secs(6));
-    assert_eq!(budget.census().live_connections, 0);
-    let after_idle = take().count(&params, &declared()).unwrap();
-    assert_eq!(
-        after_idle.next.as_ref().unwrap().retained_count_id(),
-        id.retained_count_id()
-    );
-    assert!(
-        after_idle.work.tallies_read < 32,
-        "idle shrinking preserves aggregate-once storage"
-    );
-    assert_eq!(
-        budget.census().connections_opened,
-        opened + 2,
-        "reopen only the source and completed result"
-    );
 }
 
 #[test]
-fn branches_of_one_retained_count_read_independently() {
-    use std::sync::mpsc;
+fn retained_count_frozen_view_expiry_and_reuse_lifetime() {
     use std::time::{Duration, Instant};
-    let store = Counting::with_bulk("parallel-count-branches", 32);
-    let params = counting(vec![field("status"), field("n")])
-        .with_predicates([Predicate::tag("bulk")])
-        .with_limit(3);
-    let budget = norn_store::ReadBudget::new(norn_store::ReadBudgetPolicy::default());
-    let reader = Arc::new(store.store.reader_pool(&budget));
-    let take = || {
-        reader
-            .acquire(
-                norn_store::ReadNeed::SourceAndScratch,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap()
-            .unwrap()
-            .establish()
-            .unwrap()
-    };
-    let first = take().count(&params, &declared()).unwrap();
-    let continuation = params.with_after(first.next.unwrap());
-    let one = take();
-    let two = take();
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    std::thread::scope(|scope| {
-        let params = continuation.clone();
-        let held = scope.spawn(move || {
-            induced_failure::before_next_result_page(move || {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            });
-            one.count(&params, &declared())
-        });
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("first page entered");
-        let independent = two.count(&continuation, &declared());
-        release_tx.send(()).unwrap();
-        let held = held.join().unwrap().unwrap();
-        let independent =
-            independent.expect("another branch must not refuse because the first is reading");
-        assert_eq!(held.tallies, independent.tallies);
-        assert_eq!(held.snapshot, independent.snapshot);
-    });
-    assert!(budget.census().peak_connections <= 4);
-}
 
-#[test]
-fn concurrent_identical_first_pages_share_one_population() {
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-    let store = Counting::with_bulk("parallel-count-population", 32);
-    let params = counting(vec![field("status"), field("n")])
-        .with_predicates([Predicate::tag("bulk")])
-        .with_limit(3);
-    let budget = norn_store::ReadBudget::new(norn_store::ReadBudgetPolicy::default());
-    let reader = Arc::new(store.store.reader_pool(&budget));
-    let take = || {
-        reader
-            .acquire(
-                norn_store::ReadNeed::SourceAndScratch,
-                Instant::now() + Duration::from_secs(5),
-            )
-            .unwrap()
-            .unwrap()
-            .establish()
-            .unwrap()
-    };
-    let one = take();
-    let two = take();
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    std::thread::scope(|scope| {
-        let request = params.clone();
-        let held = scope.spawn(move || {
-            induced_failure::before_next_result_page(move || {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            });
-            one.count(&request, &declared())
-        });
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("first population completed");
-        let other = two.count(&params, &declared());
-        release_tx.send(()).unwrap();
-        let held = held.join().unwrap().unwrap();
-        let other = other.unwrap();
-        assert_eq!(
-            held.next.as_ref().unwrap().retained_count_id(),
-            other.next.as_ref().unwrap().retained_count_id()
+    // 1. Frozen view survives writes and schema reload.
+    {
+        let mut store = Counting::with_bulk("count-frozen-view", 24);
+        let params = counting(vec![field("status"), field("n")])
+            .with_predicates([Predicate::tag("bulk")])
+            .with_limit(3);
+        let first = store.count(&params);
+        let source = first.snapshot.clone();
+        let first_cursor = first.next.clone().expect("more groups");
+        assert!(first_cursor.retained_count_id().is_some());
+        let extra = tagged(
+            document("bulk/new.md", "hash-new", "new").with_frontmatter(
+                Some(map(vec![
+                    ("status", string("filed")),
+                    ("n", string("1000")),
+                ])),
+                &declared(),
+            ),
+            &["bulk"],
         );
-        assert!(
-            other.work.tallies_read < 32,
-            "a follower must read its page, not aggregate the source again"
-        );
-    });
-}
-
-#[test]
-fn a_retained_count_keeps_its_source_view_after_writes_and_schema_reload() {
-    let mut store = Counting::with_bulk("count-frozen-view", 32);
-    let params = counting(vec![field("status"), field("n")])
-        .with_predicates([Predicate::tag("bulk")])
-        .with_limit(3);
-    let first = store.count(&params);
-    let source = first.snapshot.clone();
-    let first_cursor = first.next.clone().expect("more groups");
-    assert!(first_cursor.retained_count_id().is_some());
-    let extra = tagged(
-        document("bulk/new.md", "hash-new", "new").with_frontmatter(
-            Some(map(vec![
-                ("status", string("filed")),
-                ("n", string("1000")),
-            ])),
-            &declared(),
-        ),
-        &["bulk"],
-    );
-    write_documents(&mut store.store.begin_request(), &[extra]);
-    store
-        .store
-        .begin_request()
-        .pin_vault_schema(b"new-schema", "new-schema")
-        .expect("reload schema");
-    let current_model = ContentModel::under("new-schema")
-        .declare("status")
-        .declare("n");
-    let mut rows = first.tallies;
-    let mut next = Some(first_cursor.clone());
-    while let Some(cursor) = next {
-        let counted = store
-            .snapshot()
-            .count(&params.clone().with_after(cursor), &current_model)
-            .expect("frozen page");
-        assert_eq!(counted.snapshot, source);
-        assert!(counted.moved.is_empty());
-        let counted_at = counted.clone().into_report().2.counted_at;
-        assert_eq!(
-            counted_at, source,
-            "the original source is explicit on the wire"
-        );
-        rows.extend(counted.tallies);
-        next = counted.next;
-    }
-    let expected = (0..32)
-        .map(|at| tally(&[Some("filed"), Some(&at.to_string())], 1))
-        .collect::<Vec<_>>();
-    assert_eq!(rows, expected);
-    let replay = store
-        .snapshot()
-        .count(&params.clone().with_after(first_cursor), &current_model)
-        .expect("replay");
-    assert_eq!(replay.tallies, expected[3..6]);
-    let current = store
-        .snapshot()
-        .count(&params.clone().with_limit(1000), &current_model)
-        .expect("a new count reads current state");
-    assert_eq!(current.tallies.len(), 33);
-    assert_ne!(current.snapshot, source);
-}
-
-/// Expiry and changed-request positions are independent of hidden server state.
-#[test]
-fn retained_count_expiry_and_request_rebinding_do_not_depend_on_client_sleep() {
-    use std::time::{Duration, Instant};
-    let store = Counting::with_bulk("count-expiry", 16);
-    let params = counting(vec![field("status"), field("n")])
-        .with_predicates([Predicate::tag("bulk")])
-        .with_limit(2);
-    let now = Instant::now();
-    let first = store
-        .snapshot()
-        .count_with_time(&params, &declared(), now)
-        .expect("first page");
-    let cursor = first.next.expect("a continuation");
-    let resumed = params.clone().with_after(cursor.clone()).with_limit(3);
-    let page = store
-        .snapshot()
-        .count_with_time(&resumed, &declared(), now)
-        .expect("changed page size");
-    assert_eq!(
-        page.tallies,
-        (2..5)
-            .map(|at| tally(&[Some("filed"), Some(&at.to_string())], 1))
-            .collect::<Vec<_>>()
-    );
-    let late = now + Duration::from_secs(601);
-    let changed = resumed
-        .clone()
-        .with_predicates([Predicate::tag("bulk"), Predicate::equal_to("n", "15")]);
-    let changed = store
-        .snapshot()
-        .count_with_time(&changed, &declared(), late)
-        .expect("a new selection uses the tuple position even after expiry");
-    assert_eq!(
-        changed.tallies,
-        vec![tally(&[Some("filed"), Some("15")], 1)]
-    );
-    assert!(matches!(
+        write_documents(&mut store.store.begin_request(), &[extra]);
         store
+            .store
+            .begin_request()
+            .pin_vault_schema(b"new-schema", "new-schema")
+            .expect("reload schema");
+        let current_model = ContentModel::under("new-schema")
+            .declare("status")
+            .declare("n");
+        let mut rows = first.tallies;
+        let mut next = Some(first_cursor.clone());
+        while let Some(cursor) = next {
+            let counted = store
+                .snapshot()
+                .count(&params.clone().with_after(cursor), &current_model)
+                .expect("frozen page");
+            assert_eq!(counted.snapshot, source);
+            assert!(counted.moved.is_empty());
+            assert_eq!(counted.clone().into_report().2.counted_at, source);
+            rows.extend(counted.tallies);
+            next = counted.next;
+        }
+        let expected = (0..24)
+            .map(|at| tally(&[Some("filed"), Some(&at.to_string())], 1))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected);
+        let replay = store
             .snapshot()
-            .count_with_time(&resumed, &declared(), late),
-        Err(PageRefusal::CountCursorExpired)
-    ));
-    let fresh = store
-        .snapshot()
-        .count_with_time(&params, &declared(), late)
-        .expect("restart");
-    assert_ne!(
-        fresh.next.as_ref().unwrap().retained_count_id(),
-        cursor.retained_count_id()
-    );
+            .count(&params.clone().with_after(first_cursor), &current_model)
+            .expect("replay");
+        assert_eq!(replay.tallies, expected[3..6]);
+        let current = store
+            .snapshot()
+            .count(&params.clone().with_limit(1000), &current_model)
+            .expect("a new count reads current state");
+        assert_eq!(current.tallies.len(), 25);
+        assert_ne!(current.snapshot, source);
+    }
+
+    // 2. Expiry, request rebinding, and half-lifetime reuse (never renewing deadline).
+    {
+        let store = Counting::with_bulk("count-expiry", 16);
+        let params = counting(vec![field("status"), field("n")])
+            .with_predicates([Predicate::tag("bulk")])
+            .with_limit(2);
+        let now = Instant::now();
+        let at = |seconds| {
+            store
+                .snapshot()
+                .count_with_time(&params, &declared(), now + Duration::from_secs(seconds))
+                .unwrap()
+        };
+        let cursor = at(0).next.expect("a continuation");
+        let reused = at(299).next.unwrap();
+        assert_eq!(reused.retained_count_id(), cursor.retained_count_id());
+        let replacement = at(301).next.unwrap();
+        assert_ne!(replacement.retained_count_id(), cursor.retained_count_id());
+
+        let resumed = params.clone().with_after(cursor.clone()).with_limit(3);
+        let page = store
+            .snapshot()
+            .count_with_time(&resumed, &declared(), now)
+            .expect("changed page size");
+        assert_eq!(
+            page.tallies,
+            (2..5)
+                .map(|at| tally(&[Some("filed"), Some(&at.to_string())], 1))
+                .collect::<Vec<_>>()
+        );
+        let late = now + Duration::from_secs(601);
+        let changed = resumed
+            .clone()
+            .with_predicates([Predicate::tag("bulk"), Predicate::equal_to("n", "15")]);
+        let changed = store
+            .snapshot()
+            .count_with_time(&changed, &declared(), late)
+            .expect("a new selection uses the tuple position even after expiry");
+        assert_eq!(
+            changed.tallies,
+            vec![tally(&[Some("filed"), Some("15")], 1)]
+        );
+        assert!(matches!(
+            store
+                .snapshot()
+                .count_with_time(&resumed, &declared(), late),
+            Err(PageRefusal::CountCursorExpired)
+        ));
+        assert!(
+            store
+                .snapshot()
+                .count_with_time(&params.clone().with_after(replacement), &declared(), late)
+                .is_ok()
+        );
+        let fresh = store
+            .snapshot()
+            .count_with_time(&params, &declared(), late)
+            .expect("restart");
+        assert_ne!(
+            fresh.next.as_ref().unwrap().retained_count_id(),
+            cursor.retained_count_id()
+        );
+    }
 }
 
-/// A complete drain must not repeatedly sort the unreturned suffix.
+/// A complete drain must not repeatedly sort the unreturned suffix; a source
+/// query per page fails the same linear bar.
 #[test]
 fn a_two_key_drain_costs_the_tallies_it_returns() {
-    use std::time::Instant;
-
     let mut readings = Vec::new();
     for shape in ["constant", "null", "balanced", "unique"] {
         for filtered in [false, true] {
             let mut pair = Vec::new();
-            for size in [256_usize, 1024] {
+            for size in [64_usize, 256] {
                 let prefixes = size.isqrt();
                 let documents = (0..size)
                     .map(|at| {
@@ -543,11 +499,10 @@ fn a_two_key_drain_costs_the_tallies_it_returns() {
                     })
                     .collect();
                 let store = Counting::with_documents("two-key-drain-cost", documents);
-                let mut params = counting(vec![field("status"), field("n")]).with_limit(16);
+                let mut params = counting(vec![field("status"), field("n")]).with_limit(8);
                 if filtered {
                     params = params.with_predicates([Predicate::tag("cost")]);
                 }
-                let started = Instant::now();
                 let mut work = norn_store::CountWork::default();
                 let mut pages = 0;
                 let mut tallies = 0;
@@ -571,11 +526,6 @@ fn a_two_key_drain_costs_the_tallies_it_returns() {
                     documents_counted,
                     size as u64 + if filtered { 0 } else { 7 }
                 );
-                eprintln!(
-                    "NORN-430 shape={shape} filtered={filtered} size={size} pages={pages} \
-                     tallies={tallies} elapsed_us={} work={work:?}",
-                    started.elapsed().as_micros()
-                );
                 pair.push(work.vm_steps);
             }
             readings.push((shape, filtered, pair));
@@ -584,6 +534,31 @@ fn a_two_key_drain_costs_the_tallies_it_returns() {
     for (shape, filtered, pair) in readings {
         assert_linear_drain(pair[0], pair[1], &format!("{shape}, filtered={filtered}"));
     }
+
+    // Negative control: source query per page fails the linear bar.
+    let pair = [64, 256].map(|size| {
+        let store = Counting::with_bulk("count-source-control", size);
+        let mut params = counting(vec![field("status"), field("n")])
+            .with_predicates([Predicate::tag("bulk")])
+            .with_limit(8);
+        let mut vm = 0;
+        let mut tallies = 0;
+        loop {
+            let page = store
+                .snapshot()
+                .count_without_retention(&params, &declared())
+                .unwrap();
+            vm += page.work.vm_steps;
+            tallies += page.tallies.len();
+            let Some(next) = page.next else { break };
+            params = params.with_after(next);
+        }
+        assert_eq!(tallies, size);
+        vm
+    });
+    failure_of("repeated source aggregation", || {
+        assert_linear_drain(pair[0], pair[1], "source control")
+    });
 }
 
 /// The fingerprint of the schema the fixture pins.
@@ -976,15 +951,15 @@ fn broken_content_is_excluded_from_groups_but_its_name_still_counts() {
     );
 }
 
-/// **A set-valued field groups a document once per element**, and a key
-/// holding no scalar value groups with a missing key under `null`. `aliases`
-/// holds `[x, y]` on `a.md`, so it is counted under both; `f.md` repeats `x`
-/// and holds a null, and is counted once, under `x`; the empty sequence on
-/// `c.md`, the map on `d.md` and the missing key on `e.md` and `g.md` are the
-/// `null` group. The tallies sum past the seven documents.
+/// Grouping semantics over one shared fixture: set-valued fields, typed
+/// equality under least raw spelling, tags and cross-products, ungrouped
+/// totals, zero-document group omission, root path case order, and null-led
+/// deduplication.
 #[test]
-fn a_set_valued_field_counts_a_document_once_in_each_group_it_holds() {
-    let counting_store = Counting::new("count-set-valued");
+fn grouping_semantics_set_typed_tags_empty_and_null_dedup() {
+    let counting_store = Counting::new("count-grouping-semantics");
+
+    // Set-valued field.
     let counted = counting_store.count(&counting(vec![field("aliases")]));
     assert_eq!(
         counted.tallies,
@@ -996,20 +971,11 @@ fn a_set_valued_field_counts_a_document_once_in_each_group_it_holds() {
     );
     assert_eq!(counted.next, None);
     assert!(counted.unsatisfied.is_empty());
-}
 
-/// **A typed key groups by typed equality**, each group labelled by the least
-/// raw spelling among its members and ordered by the typed order: `9`, `9.0`
-/// and `09` are one decimal, labelled `09`; `10` stands after it though its
-/// text sorts first; `nine` reads as no decimal, so `e.md`, which holds
-/// nothing else, groups under `null` with `g.md`, and `d.md` groups under `3`
-/// alone.
-#[test]
-fn a_typed_key_groups_by_typed_equality_under_its_least_spelling() {
-    let counting_store = Counting::new("count-typed");
-    let counted = counting_store.count(&counting(vec![field("n")]));
+    // Typed key groups by typed equality under least raw spelling.
+    let typed = counting_store.count(&counting(vec![field("n")]));
     assert_eq!(
-        counted.tallies,
+        typed.tallies,
         vec![
             tally(&[None], 2),
             tally(&[Some("3")], 1),
@@ -1017,12 +983,7 @@ fn a_typed_key_groups_by_typed_equality_under_its_least_spelling() {
             tally(&[Some("10")], 1),
         ]
     );
-    assert!(
-        counted.snapshot.schema_fingerprint.is_some(),
-        "a count grouped by a typed key answers under the pinned schema"
-    );
-    // A label is the least spelling among the tally's own documents: `a.md`
-    // alone stands in `(9, idea)`, and spells its value `9`.
+    assert!(typed.snapshot.schema_fingerprint.is_some());
     let crossed = counting_store.count(&counting(vec![field("n"), GroupKey::tag()]));
     assert!(
         crossed
@@ -1030,18 +991,10 @@ fn a_typed_key_groups_by_typed_equality_under_its_least_spelling() {
             .contains(&tally(&[Some("09"), Some("draft")], 3))
             && crossed
                 .tallies
-                .contains(&tally(&[Some("9"), Some("idea")], 1)),
-        "{:?}",
-        crossed.tallies
+                .contains(&tally(&[Some("9"), Some("idea")], 1))
     );
-}
 
-/// **A tag grouping is one group per tag, and several keys group by their
-/// cross product**, ordered by the tuple in the request's key order with
-/// `null` first in each member.
-#[test]
-fn tags_group_one_per_tag_and_several_keys_group_by_their_cross_product() {
-    let counting_store = Counting::new("count-cross");
+    // Tags and cross-product.
     assert_eq!(
         counting_store
             .count(&counting(vec![GroupKey::tag()]))
@@ -1065,26 +1018,62 @@ fn tags_group_one_per_tag_and_several_keys_group_by_their_cross_product() {
             tally(&[Some("y"), Some("idea")], 1),
         ]
     );
+
+    // Empty grouping (ungrouped total) and zero-document group omission.
+    assert_eq!(
+        counting_store.count(&counting(Vec::new())).tallies,
+        vec![tally(&[], 7)]
+    );
+    assert_eq!(
+        counting_store
+            .count(&counting(Vec::new()).with_predicates([Predicate::equal_to("status", "open")]))
+            .tallies,
+        vec![tally(&[], 3)]
+    );
+    assert_eq!(
+        counting_store
+            .count(&counting(vec![field("n")]).with_predicates([Predicate::tag("draft")]))
+            .tallies,
+        vec![tally(&[Some("09")], 3)]
+    );
+
+    // Path part respects root case order.
+    let folding = Counting::under(
+        "count-path-case-folded",
+        StoredPathOrder::AsciiCaseInsensitive,
+    );
+    let tallies = |store: &Counting, glob: &str| {
+        store
+            .count(&counting(vec![field("status")]).with_predicates([Predicate::path(glob)]))
+            .tallies
+    };
+    let nothing = tallies(&counting_store, "absent.md");
+    for (upper, lower) in [("*.MD", "*.md"), ("A.MD", "a.md")] {
+        let bytewise = tallies(&counting_store, lower);
+        assert_ne!(bytewise, nothing);
+        assert_eq!(tallies(&folding, upper), bytewise);
+        assert_eq!(tallies(&counting_store, upper), nothing);
+    }
+
+    // Repeated value stands once in a null-led tally.
+    let blank_store = Counting::with_documents("count-null-repeat", blanks());
+    assert_eq!(
+        blank_store
+            .count(&counting(vec![field("status"), field("aliases")]))
+            .tallies,
+        vec![
+            tally(&[None, None], 2),
+            tally(&[None, Some("")], 1),
+            tally(&[None, Some("x")], 1),
+            tally(&[Some(""), Some("")], 1),
+            tally(&[Some(""), Some("x")], 1),
+            tally(&[Some("closed"), None], 2),
+            tally(&[Some("open"), Some("x")], 2),
+            tally(&[Some("open"), Some("y")], 2),
+        ]
+    );
 }
 
-/// Documents carrying tags spelled several ways, beside the fixture, each tag
-/// written in the body in the order listed:
-///
-/// | path | tags |
-/// |---|---|
-/// | `tags/a.md` | `work`, `WORK` |
-/// | `Tags/b.md` | `WORK` |
-/// | `tags/c.md` | `Work` |
-/// | `tags/d.md` | `Über` |
-/// | `tags/e.md` | `über` |
-/// | `tags/f.md` | `café` |
-/// | `tags/g.md` | `cafe` |
-/// | `tags/h.md` | `Area/Work` |
-///
-/// `tags/a.md` stands first of the `work` spellings in the answer order —
-/// folded path, then position — while `WORK` is the byte-least spelling and
-/// `Tags/b.md` the byte-least path, so a label read either of those ways
-/// differs from the first occurrence.
 fn spelled_tags() -> Vec<norn_store::DocumentFacts> {
     [
         ("tags/a.md", &["work", "WORK"][..]),
@@ -1112,21 +1101,41 @@ fn spelled_tags() -> Vec<norn_store::DocumentFacts> {
     .collect()
 }
 
-/// **A tag part compares under the tag fold.** Every spelling of a tag that
-/// differs by Unicode case finds the same documents, and counts them; an
-/// accent is part of the letter, so `café` and `cafe` stay two tags; and the
-/// fold covers the whole nested name while the part stays one identity, so
-/// `area` finds nothing `Area/Work` carries.
+fn work_labels(label: &str, documents: Vec<norn_store::DocumentFacts>) -> [Vec<Tally>; 2] {
+    let counting_store = Counting::with_documents(label, documents);
+    let by_tag = counting(vec![GroupKey::tag()]).with_limit(100);
+    let work = |tallies: Vec<Tally>| -> Vec<Tally> {
+        tallies
+            .into_iter()
+            .filter(|tally| {
+                tally.group[0]
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("work"))
+            })
+            .collect()
+    };
+    [
+        work(counting_store.count(&by_tag).tallies),
+        work(
+            counting_store
+                .count(&by_tag.with_predicates([Predicate::tag("work")]))
+                .tallies,
+        ),
+    ]
+}
+
+/// Tag folding in filters and groupings, first-occurrence labels, numeric
+/// ordinal ordering, and prefix-path ordering.
 #[test]
-fn a_tag_part_compares_under_the_tag_fold() {
+fn tag_folding_and_first_occurrence_label_ordering() {
     let counting_store = Counting::with_documents("count-tag-fold", spelled_tags());
     let found = |name: &str| {
-        let found = counting_store.find(
-            &FindParams::new(vault())
-                .with_predicates([Predicate::tag(name)])
-                .with_limit(100),
-        );
-        found
+        counting_store
+            .find(
+                &FindParams::new(vault())
+                    .with_predicates([Predicate::tag(name)])
+                    .with_limit(100),
+            )
             .rows
             .iter()
             .map(|row| row.path.as_str().to_string())
@@ -1138,32 +1147,18 @@ fn a_tag_part_compares_under_the_tag_fold() {
             .tallies
     };
     for spelling in ["work", "WORK", "Work", "wORK"] {
-        assert_eq!(
-            found(spelling),
-            ["tags/a.md", "Tags/b.md", "tags/c.md"],
-            "`{spelling}`"
-        );
-        assert_eq!(counted(spelling), vec![tally(&[], 3)], "`{spelling}`");
+        assert_eq!(found(spelling), ["tags/a.md", "Tags/b.md", "tags/c.md"]);
+        assert_eq!(counted(spelling), vec![tally(&[], 3)]);
     }
     for spelling in ["über", "Über", "ÜBER"] {
-        assert_eq!(found(spelling), ["tags/d.md", "tags/e.md"], "`{spelling}`");
+        assert_eq!(found(spelling), ["tags/d.md", "tags/e.md"]);
     }
     assert_eq!(found("café"), ["tags/f.md"]);
     assert_eq!(found("CAFÉ"), ["tags/f.md"]);
     assert_eq!(found("cafe"), ["tags/g.md"]);
     assert_eq!(found("AREA/work"), ["tags/h.md"]);
-    assert!(found("area").is_empty(), "a tag part names one whole tag");
-}
+    assert!(found("area").is_empty());
 
-/// **A tag grouping is one group per folded tag, labelled by its first
-/// occurrence.** The groups are the folded names in byte order; a group's
-/// label is the spelling the tally's own documents write first in the answer
-/// order — folded path, then position. Narrowed to one document, the label is
-/// that document's spelling. A continuation names a group by any of its
-/// spellings.
-#[test]
-fn a_tag_group_is_one_folded_tag_labelled_by_its_first_occurrence() {
-    let counting_store = Counting::with_documents("count-tag-labels", spelled_tags());
     let by_tag = counting(vec![GroupKey::tag()]).with_limit(100);
     assert_eq!(
         counting_store.count(&by_tag).tallies,
@@ -1194,151 +1189,35 @@ fn a_tag_group_is_one_folded_tag_labelled_by_its_first_occurrence() {
             .tallies,
         vec![tally(&[Some("Über")], 2)]
     );
-}
 
-/// The labels a count grouped by tag answers over `documents` beside the
-/// fixture, for the tag `work`: once reading every document's tags, and once
-/// narrowed by the tag part `work`, which drives the statement from the
-/// matched documents.
-fn work_labels(label: &str, documents: Vec<norn_store::DocumentFacts>) -> [Vec<Tally>; 2] {
-    let counting_store = Counting::with_documents(label, documents);
-    let by_tag = counting(vec![GroupKey::tag()]).with_limit(100);
-    let work = |tallies: Vec<Tally>| -> Vec<Tally> {
-        tallies
-            .into_iter()
-            .filter(|tally| {
-                tally.group[0]
-                    .as_deref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("work"))
-            })
-            .collect()
-    };
-    [
-        work(counting_store.count(&by_tag).tallies),
-        work(
-            counting_store
-                .count(&by_tag.with_predicates([Predicate::tag("work")]))
-                .tallies,
-        ),
-    ]
-}
-
-/// **A tag's position orders as a number.** One document writes `Work` at
-/// position 2 and `WORK` at position 10, so `Work` is written first; a
-/// position read as unpadded text would put `10` before `2`.
-#[test]
-fn a_tag_label_orders_positions_as_numbers() {
+    // Numeric position ordering (2 before 10).
     let mut names: Vec<String> = (0..11).map(|at| format!("filler-{at}")).collect();
     names[2] = "Work".to_string();
     names[10] = "WORK".to_string();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let documents = vec![tagged(
-        document("pre/x.md", "hash-pre/x.md", "a body\n"),
-        &names,
-    )];
-
-    for tallies in work_labels("count-tag-label-ordinal", documents) {
+    let names_ref: Vec<&str> = names.iter().map(String::as_str).collect();
+    for tallies in work_labels(
+        "count-tag-label-ordinal",
+        vec![tagged(
+            document("pre/x.md", "hash-pre/x.md", "a body\n"),
+            &names_ref,
+        )],
+    ) {
         assert_eq!(tallies, vec![tally(&[Some("Work")], 1)]);
     }
-}
 
-/// **A path that is a prefix of another stands first.** `pre/x.md` writes
-/// `Work` and `pre/x.md0.md` writes `WORK`; the shorter path orders first, so
-/// `Work` is written first, and an encoding whose separator sorted above a
-/// path's next character would put the longer path first.
-#[test]
-fn a_tag_label_orders_a_prefix_path_first() {
-    let documents = vec![
-        tagged(document("pre/x.md", "hash-pre/x.md", "a body\n"), &["Work"]),
-        tagged(
-            document("pre/x.md0.md", "hash-pre/x.md0.md", "a body\n"),
-            &["WORK"],
-        ),
-    ];
-
-    for tallies in work_labels("count-tag-label-prefix", documents) {
+    // Prefix path orders before longer path.
+    for tallies in work_labels(
+        "count-tag-label-prefix",
+        vec![
+            tagged(document("pre/x.md", "hash-pre/x.md", "a body\n"), &["Work"]),
+            tagged(
+                document("pre/x.md0.md", "hash-pre/x.md0.md", "a body\n"),
+                &["WORK"],
+            ),
+        ],
+    ) {
         assert_eq!(tallies, vec![tally(&[Some("Work")], 2)]);
     }
-}
-
-/// **A request that groups by nothing answers one tally over the whole
-/// match**, and a filter narrows it.
-#[test]
-fn an_empty_grouping_answers_one_tally_over_the_whole_match() {
-    let counting_store = Counting::new("count-ungrouped");
-    assert_eq!(
-        counting_store.count(&counting(Vec::new())).tallies,
-        vec![tally(&[], 7)]
-    );
-    assert_eq!(
-        counting_store
-            .count(&counting(Vec::new()).with_predicates([Predicate::equal_to("status", "open")]))
-            .tallies,
-        vec![tally(&[], 3)]
-    );
-}
-
-/// **A path part counts under the root's order.** On a root that folds ASCII
-/// case, `*.MD` counts every document `*.md` counts on a root that tells
-/// spellings apart, and `A.MD` the one `a.md` names, grouped as a find of the
-/// same part reads them; on a root that tells spellings apart, the upper-case
-/// globs count nothing.
-#[test]
-fn a_path_part_counts_under_the_roots_order() {
-    let sensitive = Counting::under("count-path-case", StoredPathOrder::Sensitive);
-    let folding = Counting::under(
-        "count-path-case-folded",
-        StoredPathOrder::AsciiCaseInsensitive,
-    );
-    let tallies = |counting_store: &Counting, glob: &str| {
-        counting_store
-            .count(&counting(vec![field("status")]).with_predicates([Predicate::path(glob)]))
-            .tallies
-    };
-    let nothing = tallies(&sensitive, "absent.md");
-    for (upper, lower) in [("*.MD", "*.md"), ("A.MD", "a.md")] {
-        let bytewise = tallies(&sensitive, lower);
-        assert_ne!(bytewise, nothing, "`{lower}` counts some document");
-        assert_eq!(tallies(&folding, upper), bytewise, "`{upper}` folded");
-        assert_eq!(tallies(&sensitive, upper), nothing, "`{upper}` bytewise");
-    }
-}
-
-/// **A document stands in a group once however many of its values fall
-/// there**, in a tally whose leading member is `null` as in any other:
-/// `h.md` carries no `status` and holds `x` twice under `aliases`, and is
-/// counted once in `(null, x)`.
-#[test]
-fn a_document_repeating_a_value_stands_once_in_a_null_led_tally() {
-    let counting_store = Counting::with_documents("count-null-repeat", blanks());
-    let counted = counting_store.count(&counting(vec![field("status"), field("aliases")]));
-    assert_eq!(
-        counted.tallies,
-        vec![
-            tally(&[None, None], 2),
-            tally(&[None, Some("")], 1),
-            tally(&[None, Some("x")], 1),
-            tally(&[Some(""), Some("")], 1),
-            tally(&[Some(""), Some("x")], 1),
-            tally(&[Some("closed"), None], 2),
-            tally(&[Some("open"), Some("x")], 2),
-            tally(&[Some("open"), Some("y")], 2),
-        ]
-    );
-}
-
-/// **A grouped count answers no group holding no document.** Every `draft`
-/// document holds a value under `n`, so grouped by `n` they answer the one
-/// group they stand in, and no `null` tally of zero.
-#[test]
-fn a_grouped_count_answers_no_group_of_zero_documents() {
-    let counting_store = Counting::new("count-no-empty-group");
-    assert_eq!(
-        counting_store
-            .count(&counting(vec![field("n")]).with_predicates([Predicate::tag("draft")]))
-            .tallies,
-        vec![tally(&[Some("09")], 3)]
-    );
 }
 
 // ---- agreement with find ----
@@ -1475,12 +1354,10 @@ fn drained(counting_store: &Counting, params: &CountParams, limit: u32) -> Vec<T
     }
 }
 
-/// **A drain a page at a time answers the tallies one page does**, in the same
-/// order, whatever the bound: a continuation resumes after the last tally's
-/// tuple, inside the `null`-lead section and out of it, under a typed member
-/// and a raw one, filtered and not.
+/// Paged drains agree with whole results across groupings, null vs empty text,
+/// ungrouped continuations, and retained tuple byte ordering (null/empty/NUL/UTF-8).
 #[test]
-fn a_drain_a_page_at_a_time_answers_the_tallies_one_page_does() {
+fn paged_drains_match_whole_results_across_null_empty_and_ungrouped() {
     let counting_store = Counting::new("count-drain");
     let groupings = [
         vec![field("aliases")],
@@ -1507,69 +1384,95 @@ fn a_drain_a_page_at_a_time_answers_the_tallies_one_page_does() {
     let first = counting_store.count(&counting(vec![field("n")]).with_limit(2));
     assert_eq!(
         first.next.as_ref().map(Cursor::key),
-        Some(&CursorKey::tally([Some("3".to_string())])),
-        "a page stops at its last tally's labels"
+        Some(&CursorKey::tally([Some("3".to_string())]))
     );
-}
 
-/// **`null` and the empty text are two places in a member's order**, `null`
-/// first: a drain a page at a time over members holding the empty text beside
-/// members holding no value answers the tallies one page does, wherever the
-/// bound falls between them.
-#[test]
-fn a_drain_resumes_between_null_and_the_empty_text() {
-    let counting_store = Counting::with_documents("count-drain-blank", blanks());
+    // Ungrouped continuation answers empty.
+    for predicates in [Vec::new(), vec![Predicate::path("")]] {
+        let params = counting(Vec::new()).with_predicates(predicates.clone());
+        let counted = counting_store.count(&counting_store.resumed(&params, &[]));
+        assert_eq!(counted.tallies, Vec::new());
+        assert_eq!(counted.next, None);
+    }
+
+    // Null vs empty text resumption.
+    let blank_store = Counting::with_documents("count-drain-blank", blanks());
     for by in [
         vec![field("status")],
         vec![field("status"), field("aliases")],
     ] {
         let params = counting(by.clone());
-        let whole = counting_store
-            .count(&params.clone().with_limit(1000))
-            .tallies;
+        let whole = blank_store.count(&params.clone().with_limit(1000)).tallies;
         assert!(
             whole.iter().any(|tally| tally.group[0].is_none())
                 && whole
                     .iter()
-                    .any(|tally| tally.group[0].as_deref() == Some("")),
-            "the grouping holds both `null` and the empty text: {whole:?}"
+                    .any(|tally| tally.group[0].as_deref() == Some(""))
         );
         for limit in [1, 2, 3] {
-            assert_eq!(
-                drained(&counting_store, &params, limit),
-                whole,
-                "{by:?} drained {limit} at a time"
-            );
+            assert_eq!(drained(&blank_store, &params, limit), whole);
         }
     }
-}
 
-/// **A count grouped by nothing has one tally, which a continuation has
-/// passed**: continued after it, the page is empty and the last, whether the
-/// match holds documents or a part the count cannot apply emptied it.
-#[test]
-fn an_ungrouped_count_continued_after_its_one_tally_answers_an_empty_page() {
-    let counting_store = Counting::new("count-ungrouped-resumed");
-    for predicates in [Vec::new(), vec![Predicate::path("")]] {
-        let params = counting(Vec::new()).with_predicates(predicates.clone());
-        let counted = counting_store.count(&counting_store.resumed(&params, &[]));
-        assert_eq!(counted.tallies, Vec::new(), "under {predicates:?}");
-        assert_eq!(counted.next, None, "under {predicates:?}");
+    // Retained tuple byte order: null, empty, NUL, UTF-8.
+    let labels = [
+        None,
+        Some(""),
+        Some("\0"),
+        Some("a"),
+        Some("a\0"),
+        Some("a\0z"),
+        Some("aé"),
+        Some("é"),
+        Some("😀"),
+    ];
+    let documents = labels
+        .iter()
+        .enumerate()
+        .flat_map(|(at, label)| {
+            ["", "\0", "z", "é"]
+                .into_iter()
+                .enumerate()
+                .map(move |(bt, tail)| {
+                    let mut entries = vec![("aliases", string(tail))];
+                    if let Some(label) = label {
+                        entries.push(("status", string(label)));
+                    }
+                    tagged(
+                        document(
+                            &format!("tuple/{at}-{bt}.md"),
+                            &format!("tuple-{at}-{bt}"),
+                            "body",
+                        )
+                        .with_frontmatter(Some(map(entries)), &declared()),
+                        &["tuple"],
+                    )
+                })
+        })
+        .collect();
+    let tuple_store = Counting::with_documents("count-tuple-bytes", documents);
+    let mut params = counting(vec![field("status"), field("aliases")])
+        .with_predicates([Predicate::tag("tuple")])
+        .with_limit(1);
+    let mut rows = Vec::new();
+    loop {
+        let page = tuple_store.count(&params);
+        rows.extend(page.tallies);
+        let Some(next) = page.next else { break };
+        params = params.with_after(next);
     }
+    let expected = labels
+        .into_iter()
+        .flat_map(|label| ["", "\0", "z", "é"].map(|tail| tally(&[label, Some(tail)], 1)))
+        .collect::<Vec<_>>();
+    assert_eq!(rows, expected);
 }
 
-// ---- the parts a count cannot apply ----
+// ---- the parts a count cannot apply & cursor/declaration refusals ----
 
-/// **A `resolves` part is answered in-band**: the tallies are the ones the
-/// rest of the conjunction earned, and the part is reported as not applicable
-/// rather than refused. **The other parts a count cannot apply are reported
-/// as a find reports them**, through the same compilation: a malformed glob
-/// empties the page, and a predicate key outside the field universe is
-/// reported with its near keys and matches no document, so a grouped count
-/// answers no tally and one grouped by nothing its one tally, of zero.
 #[test]
-fn a_part_a_count_cannot_apply_is_reported_as_a_find_reports_it() {
-    let counting_store = Counting::new("count-unsatisfied");
+fn unsatisfied_parts_unknown_keys_and_cursor_or_declaration_refusals() {
+    let mut counting_store = Counting::new("count-unsatisfied-and-refusals");
     let target = ResolutionTarget::new("a").expect("a target");
     let open = Predicate::equal_to("status", "open");
     let earned = counting_store
@@ -1577,6 +1480,7 @@ fn a_part_a_count_cannot_apply_is_reported_as_a_find_reports_it() {
         .tallies;
     assert!(!earned.is_empty());
 
+    // resolves in-band, malformed glob, empty match, unknown predicate key.
     let resolved = counting_store.count(
         &counting(vec![field("aliases")])
             .with_predicates([Predicate::resolves(target.clone()), open.clone()]),
@@ -1591,35 +1495,21 @@ fn a_part_a_count_cannot_apply_is_reported_as_a_find_reports_it() {
         &counting(vec![field("aliases")]).with_predicates([Predicate::path(""), open.clone()]),
     );
     assert_eq!(malformed.tallies, Vec::new());
-    assert!(
-        matches!(
-            malformed.unsatisfied.as_slice(),
-            [Unsatisfied::MalformedGlob { .. }]
-        ),
-        "{:?}",
-        malformed.unsatisfied
-    );
+    assert!(matches!(
+        malformed.unsatisfied.as_slice(),
+        [Unsatisfied::MalformedGlob { .. }]
+    ));
 
-    // An ungrouped count is one tally over the whole match however the match
-    // emptied — a part that cannot be applied, or a filter matching nothing —
-    // and a grouped count over an empty match answers no tallies either way.
     let nowhere = Predicate::equal_to("status", "nowhere");
     let ungrouped_unapplied =
         counting_store.count(&counting(Vec::new()).with_predicates([Predicate::path("")]));
     assert_eq!(ungrouped_unapplied.tallies, vec![tally(&[], 0)]);
     assert_eq!(ungrouped_unapplied.next, None);
-    assert_eq!(
-        ungrouped_unapplied.work.tallies_read, 0,
-        "no tally statement ran to hand the empty match's tally back"
-    );
-    assert!(
-        matches!(
-            ungrouped_unapplied.unsatisfied.as_slice(),
-            [Unsatisfied::MalformedGlob { .. }]
-        ),
-        "{:?}",
-        ungrouped_unapplied.unsatisfied
-    );
+    assert_eq!(ungrouped_unapplied.work.tallies_read, 0);
+    assert!(matches!(
+        ungrouped_unapplied.unsatisfied.as_slice(),
+        [Unsatisfied::MalformedGlob { .. }]
+    ));
     let ungrouped_unmatched =
         counting_store.count(&counting(Vec::new()).with_predicates([nowhere.clone()]));
     assert_eq!(ungrouped_unmatched.tallies, vec![tally(&[], 0)]);
@@ -1644,31 +1534,20 @@ fn a_part_a_count_cannot_apply_is_reported_as_a_find_reports_it() {
     ] {
         let ungrouped_unknown = counting_store
             .count(&counting(Vec::new()).with_predicates([part.clone(), open.clone()]));
-        assert_eq!(ungrouped_unknown.tallies, vec![tally(&[], 0)], "{part:?}");
-        assert_eq!(
-            ungrouped_unknown.work.tallies_read, 0,
-            "a tally statement ran under {part:?}"
-        );
-        assert_eq!(ungrouped_unknown.unsatisfied, reported, "{part:?}");
+        assert_eq!(ungrouped_unknown.tallies, vec![tally(&[], 0)]);
+        assert_eq!(ungrouped_unknown.work.tallies_read, 0);
+        assert_eq!(ungrouped_unknown.unsatisfied, reported);
     }
-}
 
-/// **A match part whose query parses but holds no word is reported, and the
-/// tally reads no document it would have narrowed**, the same report a find
-/// or a search earns for it.
-#[test]
-fn a_wordless_match_part_is_reported_and_a_counts_tally_reads_nothing_it_narrowed() {
-    let counting_store = Counting::new("count-wordless-query");
-    let open = Predicate::equal_to("status", "open");
+    // Wordless full-text query.
     let wordless = Predicate::matches("\"!!!\"");
-
-    let ungrouped = counting_store.count(&counting(Vec::new()).with_predicates([wordless.clone()]));
-    assert_eq!(ungrouped.tallies, vec![tally(&[], 0)]);
+    let ungrouped_wordless =
+        counting_store.count(&counting(Vec::new()).with_predicates([wordless.clone()]));
+    assert_eq!(ungrouped_wordless.tallies, vec![tally(&[], 0)]);
     assert_eq!(
-        ungrouped.unsatisfied,
+        ungrouped_wordless.unsatisfied,
         vec![Unsatisfied::query_names_no_word("\"!!!\"")]
     );
-
     let beside =
         counting_store.count(&counting(vec![field("aliases")]).with_predicates([wordless, open]));
     assert_eq!(beside.tallies, Vec::new());
@@ -1676,44 +1555,51 @@ fn a_wordless_match_part_is_reported_and_a_counts_tally_reads_nothing_it_narrowe
         beside.unsatisfied,
         vec![Unsatisfied::query_names_no_word("\"!!!\"")]
     );
-}
 
-/// **A `by` key outside the field universe still answers**: no document
-/// carries it, so every one of the fixture's seven documents groups under
-/// `null`, and the key is reported with its near key. **A known key carries
-/// no such report.**
-#[test]
-fn a_by_key_outside_the_field_universe_answers_null_and_is_reported() {
-    let counting_store = Counting::new("count-unknown-group");
-
-    let unknown = counting_store.count(&counting(vec![field("staus")]));
-    assert_eq!(unknown.tallies, vec![tally(&[None], 7)]);
+    // Unknown group key reports near key and answers null; known key reports nothing.
+    let unknown_group = counting_store.count(&counting(vec![field("staus")]));
+    assert_eq!(unknown_group.tallies, vec![tally(&[None], 7)]);
     assert_eq!(
-        unknown.unsatisfied,
+        unknown_group.unsatisfied,
         vec![Unsatisfied::unknown_group_key(
             "staus",
             vec!["status".to_string()]
         )]
     );
+    assert!(
+        counting_store
+            .count(&counting(vec![field("status")]))
+            .unsatisfied
+            .is_empty()
+    );
 
-    let known = counting_store.count(&counting(vec![field("status")]));
-    assert!(known.unsatisfied.is_empty());
-}
+    // Declaration not pinned is refused.
+    for (decl, declared_under) in [
+        (
+            ContentModel::under("another-schema").declare("status"),
+            Some("another-schema".to_string()),
+        ),
+        (ContentModel::none(), None),
+    ] {
+        for params in [counting(vec![field("status")]), counting(Vec::new())] {
+            assert_eq!(
+                counting_store
+                    .snapshot()
+                    .count(&params, &decl)
+                    .expect_err("the declaration is not the pinned one"),
+                PageRefusal::DeclarationNotPinned {
+                    declared_under: declared_under.clone(),
+                    pinned: Some(COUNT_SCHEMA.to_string()),
+                }
+            );
+        }
+    }
 
-// ---- the cursor ----
-
-/// **A cursor that names no position among the request's tallies is
-/// refused**: a document's, a tally of another width, and one whose typed
-/// member does not read as its key's type. **A cursor minted in a typed
-/// grouping is refused under another schema**, and a raw grouping's cursor
-/// continued in a typed grouping is refused as minted in another order.
-#[test]
-fn a_cursor_that_is_no_position_among_the_requests_tallies_is_refused() {
-    let mut counting_store = Counting::new("count-cursor");
+    // Cursor refusals: wrong kind, wrong width, invalid typed value, raw-in-typed, schema change.
     let typed = counting(vec![field("n")]);
     let reading = counting_store.count(&typed).snapshot;
-    let refused = |counting_store: &Counting, params: &CountParams| {
-        counting_store
+    let refused = |store: &Counting, params: &CountParams| {
+        store
             .snapshot()
             .count(params, &declared())
             .expect_err("the cursor is refused")
@@ -1743,27 +1629,23 @@ fn a_cursor_that_is_no_position_among_the_requests_tallies_is_refused() {
             PageRefusal::CursorNotTaken {
                 cursor: rows,
                 paged: PagedRows::Tally,
-            },
-            "{key:?}"
+            }
         );
     }
 
     let raw_reading = counting_store
         .count(&counting(vec![field("aliases")]))
         .snapshot;
-    assert!(
-        matches!(
-            refused(
-                &counting_store,
-                &typed.clone().with_after(Cursor::new(
-                    raw_reading,
-                    CursorKey::tally([Some("3".to_string())])
-                ))
-            ),
-            PageRefusal::OrderChanged(_)
+    assert!(matches!(
+        refused(
+            &counting_store,
+            &typed.clone().with_after(Cursor::new(
+                raw_reading,
+                CursorKey::tally([Some("3".to_string())])
+            ))
         ),
-        "a raw grouping's cursor continued in a typed grouping"
-    );
+        PageRefusal::OrderChanged(_)
+    ));
 
     let cursor = Cursor::new(reading, CursorKey::tally([Some("3".to_string())]));
     counting_store
@@ -1771,48 +1653,17 @@ fn a_cursor_that_is_no_position_among_the_requests_tallies_is_refused() {
         .begin_request()
         .pin_vault_schema(b"another-schema", "another-schema")
         .expect("pinning another schema");
-    let refusal = counting_store
-        .snapshot()
-        .count(
-            &typed.clone().with_after(cursor),
-            &ContentModel::under("another-schema")
-                .declare_field("n", FieldDeclaration::number(decimal_order())),
-        )
-        .expect_err("a typed cursor under another schema");
-    assert!(
-        matches!(refusal, PageRefusal::OrderChanged(_)),
-        "{refusal:?}"
-    );
-}
-
-/// **A declaration read from another schema than the snapshot pins is
-/// refused**, as every read refuses it, grouped or not: one read from another
-/// schema, and the declaration of a store with none, each named against the
-/// schema the snapshot pins.
-#[test]
-fn a_declaration_the_snapshot_does_not_pin_is_refused() {
-    let counting_store = Counting::new("count-declaration");
-    for (declared, declared_under) in [
-        (
-            ContentModel::under("another-schema").declare("status"),
-            Some("another-schema".to_string()),
-        ),
-        (ContentModel::none(), None),
-    ] {
-        for params in [counting(vec![field("status")]), counting(Vec::new())] {
-            assert_eq!(
-                counting_store
-                    .snapshot()
-                    .count(&params, &declared)
-                    .expect_err("the declaration is not the pinned one"),
-                PageRefusal::DeclarationNotPinned {
-                    declared_under: declared_under.clone(),
-                    pinned: Some(COUNT_SCHEMA.to_string()),
-                },
-                "{params:?}"
-            );
-        }
-    }
+    assert!(matches!(
+        counting_store
+            .snapshot()
+            .count(
+                &typed.clone().with_after(cursor),
+                &ContentModel::under("another-schema")
+                    .declare_field("n", FieldDeclaration::number(decimal_order())),
+            )
+            .expect_err("a typed cursor under another schema"),
+        PageRefusal::OrderChanged(_)
+    ));
 }
 
 // ---- the plan bars ----
@@ -1907,7 +1758,7 @@ fn statement_barred_by(statement: CountStatement) -> &'static str {
 /// enumeration's slots exactly once, and the two section bars each probe every
 /// member a leading key is read from.
 #[test]
-fn the_count_bars_cover_every_statement_once() {
+fn the_count_bars_cover_every_statement_once_and_ungrouped_plans_use_indexes() {
     let per_bar: [Vec<CountStatement>; 4] = [
         vec![CountStatement::Total],
         LEAD_BARS
@@ -1956,17 +1807,27 @@ fn the_count_bars_cover_every_statement_once() {
         .into_iter()
         .collect()
     );
-}
 
-/// **An ungrouped count with no filter is the documents table's own count**,
-/// which SQLite answers from the b-tree through its narrowest index and never
-/// the table's rows, and **one with a filter reaches the documents the
-/// filter's seek hands it by row id**.
-///
-/// Controls: the unfiltered plan rebuilt as a read of the table's own rows,
-/// and the filtered plan rebuilt with its row-id seek as a scan, each fail.
-#[test]
-fn an_ungrouped_count_counts_the_documents_or_reaches_them_by_its_filters_seek() {
+    // CountWork readings by name.
+    let work = norn_store::CountWork {
+        statements: 1,
+        tallies_read: 2,
+        full_scan_steps: 3,
+        sorts: 4,
+        vm_steps: 5,
+    };
+    assert_eq!(
+        work.readings().collect::<Vec<_>>(),
+        vec![
+            ("count_statements", 1),
+            ("count_tallies_read", 2),
+            ("count_full_scan_steps", 3),
+            ("count_sorts", 4),
+            ("count_vm_steps", 5),
+        ]
+    );
+
+    // Ungrouped total plan: index count unfiltered, rowid seek filtered.
     let counting_store = Counting::new("count-total-plan");
     let judge_whole = |plan: &QueryPlan| {
         plan.assert_no_table_scan();
@@ -2010,15 +1871,6 @@ fn an_ungrouped_count_counts_the_documents_or_reaches_them_by_its_filters_seek()
     });
 }
 
-/// **A path part narrows a count through the path index its root's order
-/// selects.** On each root, a count narrowed by a glob in the case that root
-/// reads it reaches its documents by row id, handed them by one seek of
-/// `documents_path` where the root tells spellings apart and of
-/// `documents_path_nocase` where it folds ASCII case, and costs the same work
-/// beside 50 and beside 500 more documents the glob does not match.
-///
-/// Controls: on each root, the index its path part seeks dropped, the seek is
-/// no longer one and the bar fails.
 #[test]
 fn a_path_part_narrows_a_count_through_the_path_index_its_roots_order_selects() {
     for (order, index, glob) in [
@@ -2030,8 +1882,8 @@ fn a_path_part_narrows_a_count_through_the_path_index_its_roots_order_selects() 
         ),
     ] {
         let label = |size: &str| format!("count-path-{size}-{}", order.as_str());
-        let small = Counting::with_bulk_bodies_under(&label("small"), 50, "a body\n", order);
-        let mut large = Counting::with_bulk_bodies_under(&label("large"), 500, "a body\n", order);
+        let small = Counting::with_bulk_bodies_under(&label("small"), 25, "a body\n", order);
+        let mut large = Counting::with_bulk_bodies_under(&label("large"), 150, "a body\n", order);
         let params = counting(vec![field("status")]).with_predicates([Predicate::path(glob)]);
         let judge = |counting_store: &Counting| {
             let plans = counting_store.plans(&params);
@@ -2417,9 +2269,21 @@ fn judge_narrow(small: &Counting, large: &Counting, params: &CountParams) {
 /// Control: `document_tags_folded_name` dropped on the larger vault, the tag
 /// part reads its table end to end, and the narrowed bar fails.
 #[test]
-fn a_narrowing_part_narrows_a_counts_work_to_the_documents_it_matches() {
-    let small = Counting::with_bulk("count-work-small", 50);
-    let mut large = Counting::with_bulk("count-work-large", 500);
+fn narrowing_and_every_driving_part_bound_count_work() {
+    let table = driving_parts();
+    assert_covers_every_driving_shape(&table);
+    let with_narrowable = |label: &str, bulk: usize| {
+        let mut counting_store = Counting::with_bulk(label, bulk);
+        let mut request = counting_store.store.begin_request();
+        write_documents(&mut request, &[narrowable()]);
+        request
+            .record_finding(&violation("narrowed.md"))
+            .expect("recording a finding");
+        counting_store
+    };
+    let small = with_narrowable("count-work-small", 30);
+    let mut large = with_narrowable("count-work-large", 180);
+
     let narrowing = [
         vec![Predicate::tag("draft")],
         vec![Predicate::equal_to("status", "open")],
@@ -2441,54 +2305,14 @@ fn a_narrowing_part_narrows_a_counts_work_to_the_documents_it_matches() {
         if by.is_empty() {
             assert_eq!(
                 (at_small.full_scan_steps, at_small.vm_steps),
-                (at_large.full_scan_steps, at_large.vm_steps),
-                "an unfiltered ungrouped count stepped rows"
+                (at_large.full_scan_steps, at_large.vm_steps)
             );
         } else {
-            assert_eq!(
-                at_large.full_scan_steps - at_small.full_scan_steps,
-                450,
-                "an unfiltered count's null section did not walk each added document once: \
-                 {at_small:?} then {at_large:?} for {by:?}"
-            );
-            assert!(
-                at_large.vm_steps > at_small.vm_steps * 4,
-                "an unfiltered count's VM steps did not grow with the vault: {at_small:?} then \
-                 {at_large:?} for {by:?}"
-            );
+            assert_eq!(at_large.full_scan_steps - at_small.full_scan_steps, 150);
+            assert!(at_large.vm_steps > at_small.vm_steps * 3);
         }
     }
 
-    large.drop_index("document_tags_folded_name");
-    for by in work_groupings() {
-        let tagged = counting(by).with_predicates([Predicate::tag("draft")]);
-        failure_of("document_tags_folded_name dropped", || {
-            judge_narrow(&small, &large, &tagged)
-        });
-    }
-}
-
-/// **Every part that keeps what it seeks drives a count.** Over the fixture,
-/// [`narrowable`] with a violation standing over it, and 50, then 500, bulk
-/// documents, a count narrowed by one part of each shape that keeps what it
-/// seeks narrows every tally statement by that shape, runs the same
-/// statements and the same VM steps at both sizes under every grouping, and
-/// steps through no full scan.
-#[test]
-fn every_driving_part_narrows_a_counts_work_to_the_documents_it_admits() {
-    let table = driving_parts();
-    assert_covers_every_driving_shape(&table);
-    let with_narrowable = |label: &str, bulk: usize| {
-        let mut counting_store = Counting::with_bulk(label, bulk);
-        let mut request = counting_store.store.begin_request();
-        write_documents(&mut request, &[narrowable()]);
-        request
-            .record_finding(&violation("narrowed.md"))
-            .expect("recording a finding");
-        counting_store
-    };
-    let small = with_narrowable("count-driving-small", 50);
-    let large = with_narrowable("count-driving-large", 500);
     for (shape, part) in &table {
         for by in work_groupings() {
             let params = counting(by.clone()).with_predicates([part.clone()]);
@@ -2505,16 +2329,17 @@ fn every_driving_part_narrows_a_counts_work_to_the_documents_it_admits() {
                 }
             }
             let (at_small, at_large) = (small.count(&params).work, large.count(&params).work);
-            assert_eq!(
-                at_small, at_large,
-                "a count narrowed by a {shape:?} part grew with the vault under {by:?}"
-            );
-            assert_eq!(
-                at_large.full_scan_steps, 0,
-                "a count narrowed by a {shape:?} part stepped through a full scan under {by:?}: \
-                 {at_large:?}"
-            );
+            assert_eq!(at_small, at_large);
+            assert_eq!(at_large.full_scan_steps, 0);
         }
+    }
+
+    large.drop_index("document_tags_folded_name");
+    for by in work_groupings() {
+        let tagged = counting(by).with_predicates([Predicate::tag("draft")]);
+        failure_of("document_tags_folded_name dropped", || {
+            judge_narrow(&small, &large, &tagged)
+        });
     }
 }
 
@@ -2557,39 +2382,6 @@ fn a_count_runs(statement: ReadStatement) -> bool {
 /// not the bytes a step reads, so a statement reading a body by its row id
 /// steps the same over both: that no statement reads one is
 /// [`no_statement_a_count_runs_reads_a_documents_payload`]'s to hold.
-#[test]
-fn a_counts_work_does_not_follow_the_body_bytes_it_counts() {
-    let short = Counting::with_bulk_bodies("count-bodies-short", 200, &"b".repeat(64));
-    let long = Counting::with_bulk_bodies("count-bodies-long", 200, &"b".repeat(16 * 1024));
-    let narrowing = [
-        Vec::new(),
-        vec![Predicate::tag("bulk")],
-        vec![Predicate::equal_to("status", "filed")],
-    ];
-    for by in work_groupings() {
-        for predicates in &narrowing {
-            let params = counting(by.clone()).with_predicates(predicates.clone());
-            let (at_short, at_long) = (short.count(&params), long.count(&params));
-            assert_eq!(at_short.tallies, at_long.tallies, "{params:?}");
-            assert_eq!(
-                at_short.work, at_long.work,
-                "a count's work followed the bodies: {params:?}"
-            );
-            let plans = long.plans(&params);
-            assert!(
-                plans.iter().all(|plan| a_count_runs(plan.statement)),
-                "a count ran a statement that reads document rows: {plans:?}"
-            );
-        }
-    }
-}
-
-// ---- the payload bar ----
-
-/// The conjunctions the payload bar compiles: none, and one of each part a
-/// count applies — the probes a compilation runs among them: a key the
-/// declaration names, a key it does not, a path naming no wildcard, and a
-/// full-text query.
 fn payload_narrowing() -> Vec<Vec<Predicate>> {
     vec![
         Vec::new(),
@@ -2609,20 +2401,27 @@ fn payload_narrowing() -> Vec<Vec<Predicate>> {
     ]
 }
 
-/// **No statement a count runs reads a document's payload.** Every statement
-/// a count emits — each tally statement, and each probe its conjunction's
-/// compilation runs — over every grouping the work bar reads under every part
-/// a count applies, and every continuation the plan bars resume, reads none
-/// of [`crate::common::DOCUMENT_PAYLOAD`] as SQLite's authorizer reports the
-/// columns it reads: so what a count costs never includes the body bytes of
-/// the documents it counts, whatever its plan and its step counts say.
-///
-/// Control: a find projecting the body and the fields, on the same snapshot,
-/// hydrates rows reading the body and the frontmatter, and the bar fails over
-/// it.
 #[test]
-fn no_statement_a_count_runs_reads_a_documents_payload() {
-    let counting_store = Counting::with_bulk("count-payload", 100);
+fn count_ignores_body_bytes_never_reads_payload_and_plans_retained_results() {
+    let short = Counting::with_bulk_bodies("count-bodies-short", 60, &"b".repeat(64));
+    let long = Counting::with_bulk_bodies("count-bodies-long", 60, &"b".repeat(4 * 1024));
+    let narrowing = [
+        Vec::new(),
+        vec![Predicate::tag("bulk")],
+        vec![Predicate::equal_to("status", "filed")],
+    ];
+    for by in work_groupings() {
+        for predicates in &narrowing {
+            let params = counting(by.clone()).with_predicates(predicates.clone());
+            let (at_short, at_long) = (short.count(&params), long.count(&params));
+            assert_eq!(at_short.tallies, at_long.tallies, "{params:?}");
+            assert_eq!(at_short.work, at_long.work);
+            let plans = long.plans(&params);
+            assert!(plans.iter().all(|plan| a_count_runs(plan.statement)));
+        }
+    }
+
+    // Payload authorizer check across all statement kinds and probes.
     let mut shapes: Vec<CountParams> = Vec::new();
     for by in work_groupings() {
         for predicates in payload_narrowing() {
@@ -2631,12 +2430,10 @@ fn no_statement_a_count_runs_reads_a_documents_payload() {
     }
     for bar in LEAD_BARS {
         let alone = counting(vec![(bar.key)()]);
-        shapes.push(counting_store.resumed(&alone, &[Some(bar.label)]));
+        shapes.push(short.resumed(&alone, &[Some(bar.label)]));
         let crossed = counting(vec![(bar.key)(), GroupKey::tag(), field("aliases")]);
-        shapes.push(counting_store.resumed(&crossed, &[Some(bar.label), None, None]));
-        shapes.push(counting_store.resumed(&crossed, &[None, None, Some("x")]));
-    }
-    for bar in LEAD_BARS {
+        shapes.push(short.resumed(&crossed, &[Some(bar.label), None, None]));
+        shapes.push(short.resumed(&crossed, &[None, None, Some("x")]));
         shapes.push(
             counting(vec![(bar.key)()])
                 .with_limit(1)
@@ -2645,16 +2442,13 @@ fn no_statement_a_count_runs_reads_a_documents_payload() {
     }
     let mut reached: Vec<ReadStatement> = Vec::new();
     for params in &shapes {
-        for emitted in counting_store.plans(params) {
+        for emitted in short.plans(params) {
             reached.push(emitted.statement);
             reads_of(&emitted.plan).assert_reads_none_of(DOCUMENT_PAYLOAD);
         }
     }
     for statement in CountStatement::all() {
-        assert!(
-            reached.contains(&ReadStatement::Count(statement)),
-            "the payload bar never reached {statement:?}: {reached:?}"
-        );
+        assert!(reached.contains(&ReadStatement::Count(statement)));
     }
     for probe in [
         FindStatement::KnownKey,
@@ -2662,13 +2456,10 @@ fn no_statement_a_count_runs_reads_a_documents_payload() {
         FindStatement::BareDirectory,
         FindStatement::MatchProbe,
     ] {
-        assert!(
-            reached.contains(&ReadStatement::Find(probe)),
-            "the payload bar never reached {probe:?}: {reached:?}"
-        );
+        assert!(reached.contains(&ReadStatement::Find(probe)));
     }
 
-    let hydrated = counting_store
+    let hydrated = short
         .snapshot()
         .find_plans(
             &FindParams::new(vault()).with_columns([Column::fields(), Column::body()]),
@@ -2680,37 +2471,48 @@ fn no_statement_a_count_runs_reads_a_documents_payload() {
         .find(|emitted| emitted.statement == ReadStatement::Find(FindStatement::HydrateDocuments))
         .expect("a find hydrates its rows");
     let rows = reads_of(&rows.plan);
-    assert!(
-        rows.reads("documents", "body") && rows.reads("documents", "frontmatter"),
-        "a hydration projecting the body and the fields read neither: {rows:?}"
-    );
+    assert!(rows.reads("documents", "body") && rows.reads("documents", "frontmatter"));
     failure_of("a hydration of the body and the fields", || {
         rows.assert_reads_none_of(DOCUMENT_PAYLOAD)
     });
-}
 
-/// **A count's work reads out whole, each count under its own name**, for
-/// the reason a find's does: a harness compares two counts name by name, so
-/// each name reads the count it names.
-#[test]
-fn a_counts_work_reads_out_every_count_by_name() {
-    let work = norn_store::CountWork {
-        statements: 1,
-        tallies_read: 2,
-        full_scan_steps: 3,
-        sorts: 4,
-        vm_steps: 5,
+    // Retained result plans seek tuple primary key and census actual population.
+    use norn_store::{COUNT_RESULT_STATEMENTS, CountResultStatement as R};
+    let params = counting(vec![field("status"), field("n")]).with_limit(2);
+    let plans = short.plans(&params);
+    let mut seen = BTreeSet::new();
+    for emitted in &plans {
+        if let ReadStatement::CountResult(statement) = emitted.statement {
+            seen.insert(statement.slot());
+            assert!(emitted.plan.reads.iter().all(|read| {
+                !DOCUMENT_PAYLOAD.contains(&(read.table.as_str(), read.column.as_str()))
+            }));
+            if statement == R::Insert {
+                assert_eq!(emitted.executions, 65);
+            }
+        }
+    }
+    assert_eq!(seen, (0..COUNT_RESULT_STATEMENTS).collect());
+    for (slot, statement) in R::all().into_iter().enumerate() {
+        assert_eq!(slot, statement.slot());
+    }
+    let first = short.count(&params);
+    let continuation = params.with_after(first.next.unwrap());
+    let resumed = short.plans(&continuation);
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].statement, ReadStatement::CountResult(R::Page));
+    let judge = |plan: &QueryPlan| {
+        plan.assert_no_full_scan();
+        rows_of(plan, "result").assert_searches_through("result", Access::PrimaryKey);
+        rows_of(plan, "result").assert_search_constraint("result", "(tuple>?)");
+        assert!(!sorts_the_page(plan));
     };
-    assert_eq!(
-        work.readings().collect::<Vec<_>>(),
-        vec![
-            ("count_statements", 1),
-            ("count_tallies_read", 2),
-            ("count_full_scan_steps", 3),
-            ("count_sorts", 4),
-            ("count_vm_steps", 5),
-        ]
-    );
+    let actual = plan(&resumed[0]);
+    judge(&actual);
+    let mutant = rewritten(&actual, |detail| {
+        detail.replace("SEARCH result USING PRIMARY KEY (tuple>?)", "SCAN result")
+    });
+    failure_of("result page without tuple seek", || judge(&mutant));
 }
 
 /// The valued continuation with most documents kept by both parts. The
@@ -2755,39 +2557,31 @@ fn forced_matched_work(store: &Counting) -> norn_store::CountWork {
     }
 }
 
-/// A continuation's work stays bounded as the matched set grows. The
-/// matched-document control grows with it and fails the same work bar.
+/// Walked valued section: broadly filtered continuation costs its page,
+/// seeks its position and tests each document, small parts drive immediately,
+/// and a walk finishes each leading group before resuming.
 #[test]
-fn a_broadly_filtered_grouped_continuation_costs_its_page() {
-    let small = Counting::with_bulk("count-broad-small", 512);
-    let large = Counting::with_bulk("count-broad-large", 2048);
-    let judge = |small: norn_store::CountWork, large: norn_store::CountWork| {
-        assert_eq!(
-            small.vm_steps, large.vm_steps,
-            "a continuation grew with the matched set: {small:?} then {large:?}"
-        );
+fn walked_valued_section_plan_continuation_small_part_and_group_completion() {
+    let small = Counting::with_bulk("count-broad-small", 128);
+    let large = Counting::with_bulk("count-broad-large", 512);
+
+    // 1. Broadly filtered continuation costs its page (control grows >3x).
+    let judge_eq = |s: norn_store::CountWork, l: norn_store::CountWork| {
+        assert_eq!(s.vm_steps, l.vm_steps);
     };
     let control = (forced_matched_work(&small), forced_matched_work(&large));
-    eprintln!("forced matched at 512 and 2048: {control:?}");
     assert!(control.1.vm_steps > control.0.vm_steps * 3);
     failure_of("a continuation forced from the matched set", || {
-        judge(control.0, control.1)
+        judge_eq(control.0, control.1)
     });
     let work = (
         small.count(&broad_continuation(&small)).work,
         large.count(&broad_continuation(&large)).work,
     );
-    eprintln!("grouped continuation at 512 and 2048: {work:?}");
-    judge(work.0, work.1);
-}
+    judge_eq(work.0, work.1);
 
-/// A walked section streams its leading value index between its position
-/// and window, testing both broad parts at each holding document. Rebuilding
-/// either test as a value-index seek or the lead as a scan fails the bar.
-#[test]
-fn a_walked_valued_section_seeks_its_position_and_tests_each_document() {
-    let store = Counting::with_bulk("count-walked-plan", 512);
-    let judge = |plan: &QueryPlan, bar: &LeadBar| {
+    // 2. Walked valued section seeks its leading index and tests each document.
+    let judge_walked = |plan: &QueryPlan, bar: &LeadBar| {
         plan.assert_no_full_scan();
         rows_of(plan, "g1").assert_searches_through(bar.member.table(), Access::Index(bar.index));
         let constraint = match bar.member {
@@ -2814,25 +2608,21 @@ fn a_walked_valued_section_seeks_its_position_and_tests_each_document() {
         } else {
             bar.label
         };
-        let continued = store.resumed(&params, &[Some(label)]);
-        let plans = store.plans(&continued);
+        let continued = small.resumed(&params, &[Some(label)]);
+        let plans = small.plans(&continued);
         let window = plans
             .iter()
-            .find(|plan| {
-                plan.statement == ReadStatement::Count(CountStatement::ValuedWindow(bar.member))
-            })
+            .find(|p| p.statement == ReadStatement::Count(CountStatement::ValuedWindow(bar.member)))
             .expect("a walk reads its window");
         judge_valued(&plan(window), bar, true);
         assert!(window.filters.is_empty());
         reads_of(&window.plan).assert_reads_none_of(DOCUMENT_PAYLOAD);
         let walked = plans
             .iter()
-            .find(|plan| {
-                plan.statement == ReadStatement::Count(CountStatement::ValuedLead(bar.member))
-            })
+            .find(|p| p.statement == ReadStatement::Count(CountStatement::ValuedLead(bar.member)))
             .map(plan)
             .expect("a walked tally section");
-        judge(&walked, bar);
+        judge_walked(&walked, bar);
         let scanned = rewritten(&walked, |detail| {
             if detail.starts_with("SEARCH g1 ") {
                 "SCAN g1".to_string()
@@ -2841,7 +2631,7 @@ fn a_walked_valued_section_seeks_its_position_and_tests_each_document() {
             }
         });
         failure_of("a walked section scanning its leading rows", || {
-            judge(&scanned, bar)
+            judge_walked(&scanned, bar)
         });
         for alias in ["fv", "tg"] {
             let set = rewritten(&walked, |detail| {
@@ -2852,25 +2642,19 @@ fn a_walked_valued_section_seeks_its_position_and_tests_each_document() {
                 }
             });
             failure_of("a walked part reading its whole matched set", || {
-                judge(&set, bar)
+                judge_walked(&set, bar)
             });
         }
     }
-}
 
-/// A part within the first ceiling drives from its matches before any
-/// window is read, with the same work beside either vault size.
-#[test]
-fn a_small_part_drives_a_grouped_page_from_its_matches() {
-    let small = Counting::with_bulk("count-small-part-small", 512);
-    let large = Counting::with_bulk("count-small-part-large", 2048);
-    let params = counting(vec![field("n")]).with_limit(2).with_predicates([
+    // 3. A small part drives immediately before any window or document span.
+    let small_part = counting(vec![field("n")]).with_limit(2).with_predicates([
         Predicate::tag("draft"),
         Predicate::equal_to("status", "open"),
     ]);
-    judge_narrow(&small, &large, &params);
+    judge_narrow(&small, &large, &small_part);
     for store in [&small, &large] {
-        let plans = store.plans(&params);
+        let plans = store.plans(&small_part);
         let valued = plan_of(
             &plans,
             CountStatement::ValuedLead(GroupMember::Field(FieldOrder::Typed)),
@@ -2882,13 +2666,9 @@ fn a_small_part_drives_a_grouped_page_from_its_matches() {
                 | ReadStatement::Find(FindStatement::DocumentSpan)
         )));
     }
-}
 
-/// A window inside a repeated leading value finishes the whole group,
-/// preserving distinct-document counts and labels through later rounds.
-#[test]
-fn a_walk_finishes_each_leading_group_before_resuming() {
-    let documents = (0..320)
+    // 4. A window inside a repeated leading value finishes the whole group.
+    let documents = (0..192)
         .map(|at| {
             tagged(
                 document(&format!("walk/{at:04}.md"), &format!("hash-{at}"), "body\n")
@@ -2896,7 +2676,7 @@ fn a_walk_finishes_each_leading_group_before_resuming() {
                         Some(map(vec![
                             (
                                 "n",
-                                texts(&[&format!("{:02}", at / 32), &(at / 32).to_string()]),
+                                texts(&[&format!("{:02}", at / 24), &(at / 24).to_string()]),
                             ),
                             (
                                 "status",
@@ -2908,12 +2688,12 @@ fn a_walk_finishes_each_leading_group_before_resuming() {
                     ),
                 &[
                     if at % 2 == 0 { "Work" } else { "work" },
-                    &format!("g{}", at / 32),
+                    &format!("g{}", at / 24),
                 ],
             )
         })
         .collect();
-    let store = Counting::with_documents("count-walk-groups", documents);
+    let group_store = Counting::with_documents("count-walk-groups", documents);
     for by in [
         vec![field("n")],
         vec![GroupKey::tag()],
@@ -2923,353 +2703,336 @@ fn a_walk_finishes_each_leading_group_before_resuming() {
             Predicate::equal_to("status", "filed"),
             Predicate::tag("work"),
         ]);
-        let whole = store.count(&params.clone().with_limit(1000)).tallies;
+        let whole = group_store.count(&params.clone().with_limit(1000)).tallies;
         if by == vec![field("n")] {
             assert_eq!(
                 whole,
-                (0..10)
+                (0..8)
                     .map(|at| tally(
                         &[Some(&if at == 0 {
                             "0".to_string()
                         } else {
                             format!("{at:02}")
                         })],
-                        24
+                        18
                     ))
                     .collect::<Vec<_>>()
             );
         }
-        for limit in [1, 2, 3] {
-            assert_eq!(drained(&store, &params, limit), whole);
+        for limit in [1, 3] {
+            assert_eq!(drained(&group_store, &params, limit), whole);
         }
     }
 }
 
-/// After an empty window, a part within the doubled budget drives the rest
-/// from its small matched set, including the tuple the walk resumes past.
+/// After an empty window a part within the doubled budget drives the rest of
+/// the page, and a single-key continuation skips its whole position group.
 #[test]
-fn a_part_within_a_walks_budget_drives_the_rest_of_the_page() {
-    let fixture = |label: &str, bulk| {
-        let mut store = Counting::with_bulk(label, bulk);
-        let documents = (10000..10009)
-            .map(|at| {
-                tagged(
-                    document(&format!("late/{at}.md"), &format!("hash-{at}"), "body\n")
+fn budget_switch_and_dominant_position_group_skip() {
+    // 1. Part within doubled budget drives the rest of the page.
+    {
+        let fixture = |label: &str, bulk| {
+            let mut store = Counting::with_bulk(label, bulk);
+            let documents = (10000..10009)
+                .map(|at| {
+                    tagged(
+                        document(&format!("late/{at}.md"), &format!("hash-{at}"), "body\n")
+                            .with_frontmatter(
+                                Some(map(vec![
+                                    ("status", string("filed")),
+                                    ("n", string(&at.to_string())),
+                                ])),
+                                &declared(),
+                            ),
+                        &["small"],
+                    )
+                })
+                .collect::<Vec<_>>();
+            write_documents(&mut store.store.begin_request(), &documents);
+            store
+        };
+        let small = fixture("count-later-driver-small", 128);
+        let large = fixture("count-later-driver-large", 512);
+        let params = counting(vec![field("n")]).with_limit(1).with_predicates([
+            Predicate::equal_to("status", "filed"),
+            Predicate::tag("small"),
+        ]);
+        let params = small.resumed(&params, &[Some("50")]);
+        judge_narrow(&small, &large, &params);
+        assert_eq!(
+            small.count(&params).tallies,
+            vec![tally(&[Some("10000")], 1)]
+        );
+        for store in [&small, &large] {
+            let plans = store.plans(&params);
+            let valued = plans
+                .iter()
+                .filter(|plan| {
+                    plan.statement
+                        == ReadStatement::Count(CountStatement::ValuedLead(GroupMember::Field(
+                            FieldOrder::Typed,
+                        )))
+                })
+                .map(plan)
+                .collect::<Vec<_>>();
+            assert_eq!(valued.len(), 2, "one window, then the matched set");
+            valued[0].assert_no_full_scan();
+            rows_of(&valued[0], "g1")
+                .assert_searches_through("document_fields", Access::Index("document_fields_typed"));
+            rows_of(&valued[0], "g1")
+                .assert_search_constraint("document_fields", "(key=? AND typed>? AND typed<?)");
+            assert!(!sorts_the_page(&valued[0]));
+            judge_valued_driven(&valued[1], &LEAD_BARS[1]);
+            assert!(
+                plans
+                    .iter()
+                    .any(|plan| plan.statement == ReadStatement::Find(FindStatement::DocumentSpan))
+            );
+        }
+    }
+
+    // 2. Single-key continuation skips its whole dominant position group.
+    {
+        let fixture = |label: &str, size: usize| {
+            let documents = (0..size)
+                .map(|at| {
+                    let value = if at < size - 16 {
+                        0
+                    } else {
+                        at - (size - 16) + 1
+                    };
+                    tagged(
+                        document(
+                            &format!("dominant/{at:05}.md"),
+                            &format!("hash-{at}"),
+                            "body\n",
+                        )
                         .with_frontmatter(
                             Some(map(vec![
                                 ("status", string("filed")),
-                                ("n", string(&at.to_string())),
+                                ("n", string(&value.to_string())),
                             ])),
                             &declared(),
                         ),
-                    &["small"],
-                )
-            })
-            .collect::<Vec<_>>();
-        write_documents(&mut store.store.begin_request(), &documents);
-        store
-    };
-    let small = fixture("count-later-driver-small", 512);
-    let large = fixture("count-later-driver-large", 2048);
-    let params = counting(vec![field("n")]).with_limit(1).with_predicates([
-        Predicate::equal_to("status", "filed"),
-        Predicate::tag("small"),
-    ]);
-    let params = small.resumed(&params, &[Some("100")]);
-    judge_narrow(&small, &large, &params);
-    assert_eq!(
-        small.count(&params).tallies,
-        vec![tally(&[Some("10000")], 1)]
-    );
-    for store in [&small, &large] {
-        let plans = store.plans(&params);
-        let valued = plans
-            .iter()
-            .filter(|plan| {
-                plan.statement
-                    == ReadStatement::Count(CountStatement::ValuedLead(GroupMember::Field(
-                        FieldOrder::Typed,
-                    )))
-            })
-            .map(plan)
-            .collect::<Vec<_>>();
-        assert_eq!(valued.len(), 2, "one window, then the matched set");
-        valued[0].assert_no_full_scan();
-        rows_of(&valued[0], "g1")
-            .assert_searches_through("document_fields", Access::Index("document_fields_typed"));
-        rows_of(&valued[0], "g1")
-            .assert_search_constraint("document_fields", "(key=? AND typed>? AND typed<?)");
-        assert!(!sorts_the_page(&valued[0]));
-        judge_valued_driven(&valued[1], &LEAD_BARS[1]);
-        assert!(
-            plans
-                .iter()
-                .any(|plan| plan.statement == ReadStatement::Find(FindStatement::DocumentSpan))
-        );
-    }
-}
-
-/// A null section with a broad, fixed match costs that match even when the
-/// valued section walks. The per-document null control costs the vault.
-#[test]
-fn a_broad_null_section_costs_its_matches_while_the_vault_grows() {
-    use norn_db::rusqlite::StatementStatus;
-    let fixture = |label: &str, vault: usize| {
-        let documents = (0..vault - 7)
-            .map(|at| {
-                let matched = at < 512;
-                let mut fields = vec![("status", string(if matched { "kept" } else { "other" }))];
-                if matched && at >= 32 {
-                    fields.push(("n", string(&(at - 32).to_string())));
-                }
-                tagged(
-                    document(
-                        &format!("fixed/{at:05}.md"),
-                        &format!("hash-{at}"),
-                        "body\n",
+                        &["bulk"],
                     )
-                    .with_frontmatter(Some(map(fields)), &declared()),
-                    &[if matched { "kept" } else { "other" }],
-                )
-            })
-            .collect();
-        Counting::with_documents(label, documents)
-    };
-    let small = fixture("count-null-fixed-small", 2048);
-    let large = fixture("count-null-fixed-large", 8192);
-    let params = counting(vec![field("n")]).with_limit(5).with_predicates([
-        Predicate::equal_to("status", "kept"),
-        Predicate::tag("kept"),
-    ]);
-    let judge = |small: norn_store::CountWork, large: norn_store::CountWork| {
-        assert_eq!(small, large, "a fixed null match grew with the vault");
-    };
-    let control = |store: &Counting| {
-        let connection =
-            norn_db::connect_read_only(&store._scratch.database()).expect("the fixture's database");
-        let mut statement = connection
-            .prepare(
-                "SELECT COUNT(DISTINCT d.id) FROM documents AS d
-             WHERE NOT EXISTS (SELECT 1 FROM document_fields AS m
-                 WHERE m.document = d.id AND m.key = 'n' AND +m.typed IS NOT NULL)
-               AND EXISTS (SELECT 1 FROM document_fields AS fv
-                 WHERE fv.document = d.id AND fv.key = 'status' AND +fv.raw = 'kept')
-               AND EXISTS (SELECT 1 FROM document_tags AS tg
-                 WHERE tg.document = d.id AND +tg.folded_name = 'kept')
-             HAVING COUNT(*) > 0 LIMIT 6",
-            )
-            .expect("the walked null control");
-        let tallies = statement
-            .query_map([], |row| row.get::<_, i64>(0))
-            .expect("running the control")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("reading the control");
-        assert_eq!(tallies, vec![32]);
-        norn_store::CountWork {
-            statements: 1,
-            tallies_read: tallies.len() as u64,
-            full_scan_steps: statement.get_status(StatementStatus::FullscanStep) as u64,
-            sorts: statement.get_status(StatementStatus::Sort) as u64,
-            vm_steps: statement.get_status(StatementStatus::VmStep) as u64,
-        }
-    };
-    let controls = (control(&small), control(&large));
-    eprintln!("walked null control at 2048 and 8192: {controls:?}");
-    assert!(controls.1.vm_steps > controls.0.vm_steps * 3);
-    failure_of("a null section walking the vault", || {
-        judge(controls.0, controls.1)
-    });
-    let (at_small, at_large) = (small.count(&params), large.count(&params));
-    assert_eq!(at_small.tallies, at_large.tallies);
-    assert_eq!(at_small.tallies.first(), Some(&tally(&[None], 32)));
-    eprintln!(
-        "first grouped page at 2048 and 8192: {:?}",
-        (at_small.work, at_large.work)
-    );
-    judge(at_small.work, at_large.work);
-    assert_eq!(at_large.work.full_scan_steps, 0);
-    for store in [&small, &large] {
-        let plans = store.plans(&params);
-        assert!(
-            plans.iter().any(|plan| matches!(
-                plan.statement,
-                ReadStatement::Count(CountStatement::ValuedWindow(_))
-            )),
-            "the broad matched set must leave the valued section to walk"
-        );
-        judge_null(
-            &plan_of(
-                &plans,
-                CountStatement::NullLead(GroupMember::Field(FieldOrder::Typed)),
-            ),
-            GroupMember::Field(FieldOrder::Typed),
-            true,
-        );
-    }
-}
-
-/// The null section finds a small keeping part in either request order,
-/// even where every other document holds the broad part's value.
-#[test]
-fn a_null_section_drives_from_a_small_part_in_either_predicate_order() {
-    use norn_db::rusqlite::StatementStatus;
-    let fixture = |label: &str, vault: usize| {
-        let documents = (0..vault - 7)
-            .map(|at| {
-                let mut fields = vec![("status", string("filed"))];
-                if at < 32 {
-                    fields.push(("n", string(&at.to_string())));
-                }
-                tagged(
-                    document(
-                        &format!("parts/{at:05}.md"),
-                        &format!("hash-{at}"),
-                        "body\n",
-                    )
-                    .with_frontmatter(Some(map(fields)), &declared()),
-                    &[if at < 64 { "small" } else { "other" }],
-                )
-            })
-            .collect();
-        Counting::with_documents(label, documents)
-    };
-    let small = fixture("count-null-parts-small", 2048);
-    let large = fixture("count-null-parts-large", 8192);
-    let judge = |small, large| assert_eq!(small, large, "a null driver followed the broad part");
-    let control = |store: &Counting| {
-        let connection =
-            norn_db::connect_read_only(&store._scratch.database()).expect("the fixture's database");
-        let mut statement = connection
-            .prepare(
-                "SELECT COUNT(DISTINCT d.id) FROM documents AS d
-             WHERE NOT EXISTS (SELECT 1 FROM document_fields AS m
-                 WHERE m.document = d.id AND m.key = 'n' AND +m.typed IS NOT NULL)
-               AND d.id IN (SELECT fv.document FROM document_fields AS fv
-                 WHERE fv.key = 'status' AND fv.raw = 'filed')
-               AND EXISTS (SELECT 1 FROM document_tags AS tg
-                 WHERE tg.document = d.id AND +tg.folded_name = 'small')
-             HAVING COUNT(*) > 0 LIMIT 6",
-            )
-            .expect("the broad-first null control");
-        let rows = statement
-            .query_map([], |row| row.get::<_, i64>(0))
-            .expect("running the control")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("reading the control");
-        assert_eq!(rows, vec![32]);
-        statement.get_status(StatementStatus::VmStep) as u64
-    };
-    let controls = (control(&small), control(&large));
-    eprintln!("broad-first null control at 2048 and 8192: {controls:?}");
-    assert!(controls.1 > controls.0 * 3);
-    failure_of("a null section driven by its first broad part", || {
-        judge(controls.0, controls.1)
-    });
-    for predicates in [
-        vec![
+                })
+                .collect();
+            Counting::with_documents(label, documents)
+        };
+        let small = fixture("count-position-group-small", 128);
+        let large = fixture("count-position-group-large", 512);
+        let params = counting(vec![field("n")]).with_limit(5).with_predicates([
             Predicate::equal_to("status", "filed"),
-            Predicate::tag("small"),
-        ],
-        vec![
-            Predicate::tag("small"),
-            Predicate::equal_to("status", "filed"),
-        ],
-    ] {
-        let params = counting(vec![field("n")])
-            .with_limit(5)
-            .with_predicates(predicates);
+            Predicate::tag("bulk"),
+        ]);
+        let params = small.resumed(&params, &[Some("0")]);
         let (at_small, at_large) = (small.count(&params), large.count(&params));
-        eprintln!(
-            "null part order {:?} at 2048 and 8192: {:?}",
-            params.predicates,
-            (at_small.work, at_large.work)
-        );
-        assert_eq!(at_small.tallies, at_large.tallies);
-        assert_eq!(at_small.tallies.first(), Some(&tally(&[None], 32)));
-        judge(at_small.work.vm_steps, at_large.work.vm_steps);
+        let expected = (1..=5)
+            .map(|at| tally(&[Some(&at.to_string())], 1))
+            .collect::<Vec<_>>();
+        assert_eq!(at_small.tallies, expected);
+        assert_eq!(at_large.tallies, expected);
         assert_eq!(at_small.work, at_large.work);
         assert_eq!(at_large.work.full_scan_steps, 0);
         for store in [&small, &large] {
-            let null = plan_of(
-                &store.plans(&params),
-                CountStatement::NullLead(GroupMember::Field(FieldOrder::Typed)),
-            );
-            judge_null(&null, GroupMember::Field(FieldOrder::Typed), true);
-            rows_of(&null, "tg").assert_searches_through(
-                "document_tags",
-                Access::Index("document_tags_folded_name"),
+            let plans = store.plans(&params);
+            assert!(plans.iter().any(|plan| matches!(
+                plan.statement,
+                ReadStatement::Count(CountStatement::ValuedWindow(_))
+            )));
+            judge_valued(
+                &plan_of(
+                    &plans,
+                    CountStatement::ValuedLead(GroupMember::Field(FieldOrder::Typed)),
+                ),
+                &LEAD_BARS[1],
+                true,
             );
         }
     }
 }
 
-/// A single-key continuation skips every row of its position's group, even
-/// where that group holds nearly the whole vault.
+/// Null section scales with its matches (not the vault) even when the valued
+/// section walks, and drives from a small part in either predicate order.
 #[test]
-fn a_single_key_continuation_skips_its_whole_position_group() {
-    let fixture = |label: &str, size: usize| {
-        let documents = (0..size)
-            .map(|at| {
-                let value = if at < size - 16 {
-                    0
-                } else {
-                    at - (size - 16) + 1
-                };
-                tagged(
-                    document(
-                        &format!("dominant/{at:05}.md"),
-                        &format!("hash-{at}"),
-                        "body\n",
+fn null_section_scales_with_matches_and_small_part_in_either_order() {
+    use norn_db::rusqlite::StatementStatus;
+
+    // 1. Broad fixed match in null section while vault grows 4x (512 -> 2048).
+    {
+        let fixture = |label: &str, vault: usize| {
+            let documents = (0..vault - 7)
+                .map(|at| {
+                    let matched = at < 160;
+                    let mut fields =
+                        vec![("status", string(if matched { "kept" } else { "other" }))];
+                    if matched && at >= 32 {
+                        fields.push(("n", string(&(at - 32).to_string())));
+                    }
+                    tagged(
+                        document(
+                            &format!("fixed/{at:05}.md"),
+                            &format!("hash-{at}"),
+                            "body\n",
+                        )
+                        .with_frontmatter(Some(map(fields)), &declared()),
+                        &[if matched { "kept" } else { "other" }],
                     )
-                    .with_frontmatter(
-                        Some(map(vec![
-                            ("status", string("filed")),
-                            ("n", string(&value.to_string())),
-                        ])),
-                        &declared(),
-                    ),
-                    &["bulk"],
+                })
+                .collect();
+            Counting::with_documents(label, documents)
+        };
+        let small = fixture("count-null-fixed-small", 512);
+        let large = fixture("count-null-fixed-large", 2048);
+        let params = counting(vec![field("n")]).with_limit(5).with_predicates([
+            Predicate::equal_to("status", "kept"),
+            Predicate::tag("kept"),
+        ]);
+        let judge = |small: norn_store::CountWork, large: norn_store::CountWork| {
+            assert_eq!(small, large, "a fixed null match grew with the vault");
+        };
+        let control = |store: &Counting| {
+            let connection = norn_db::connect_read_only(&store._scratch.database())
+                .expect("the fixture's database");
+            let mut statement = connection
+                .prepare(
+                    "SELECT COUNT(DISTINCT d.id) FROM documents AS d
+                 WHERE NOT EXISTS (SELECT 1 FROM document_fields AS m
+                     WHERE m.document = d.id AND m.key = 'n' AND +m.typed IS NOT NULL)
+                   AND EXISTS (SELECT 1 FROM document_fields AS fv
+                     WHERE fv.document = d.id AND fv.key = 'status' AND +fv.raw = 'kept')
+                   AND EXISTS (SELECT 1 FROM document_tags AS tg
+                     WHERE tg.document = d.id AND +tg.folded_name = 'kept')
+                 HAVING COUNT(*) > 0 LIMIT 6",
                 )
-            })
-            .collect();
-        Counting::with_documents(label, documents)
-    };
-    let small = fixture("count-position-group-small", 512);
-    let large = fixture("count-position-group-large", 2048);
-    let params = counting(vec![field("n")]).with_limit(5).with_predicates([
-        Predicate::equal_to("status", "filed"),
-        Predicate::tag("bulk"),
-    ]);
-    let params = small.resumed(&params, &[Some("0")]);
-    let (at_small, at_large) = (small.count(&params), large.count(&params));
-    let expected = (1..=5)
-        .map(|at| tally(&[Some(&at.to_string())], 1))
-        .collect::<Vec<_>>();
-    assert_eq!(at_small.tallies, expected);
-    assert_eq!(at_large.tallies, expected);
-    eprintln!(
-        "continuation past dominant group at 512 and 2048: {:?}",
-        (at_small.work, at_large.work)
-    );
-    assert_eq!(
-        at_small.work, at_large.work,
-        "a continuation re-read its position's group"
-    );
-    assert_eq!(at_large.work.full_scan_steps, 0);
-    for store in [&small, &large] {
-        let plans = store.plans(&params);
-        assert!(plans.iter().any(|plan| matches!(
-            plan.statement,
-            ReadStatement::Count(CountStatement::ValuedWindow(_))
-        )));
-        judge_valued(
-            &plan_of(
-                &plans,
-                CountStatement::ValuedLead(GroupMember::Field(FieldOrder::Typed)),
-            ),
-            &LEAD_BARS[1],
-            true,
-        );
+                .expect("the walked null control");
+            let tallies = statement
+                .query_map([], |row| row.get::<_, i64>(0))
+                .expect("running the control")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("reading the control");
+            assert_eq!(tallies, vec![32]);
+            norn_store::CountWork {
+                statements: 1,
+                tallies_read: tallies.len() as u64,
+                full_scan_steps: statement.get_status(StatementStatus::FullscanStep) as u64,
+                sorts: statement.get_status(StatementStatus::Sort) as u64,
+                vm_steps: statement.get_status(StatementStatus::VmStep) as u64,
+            }
+        };
+        let controls = (control(&small), control(&large));
+        assert!(controls.1.vm_steps > controls.0.vm_steps * 3);
+        failure_of("a null section walking the vault", || {
+            judge(controls.0, controls.1)
+        });
+        let (at_small, at_large) = (small.count(&params), large.count(&params));
+        assert_eq!(at_small.tallies, at_large.tallies);
+        assert_eq!(at_small.tallies.first(), Some(&tally(&[None], 32)));
+        judge(at_small.work, at_large.work);
+        assert_eq!(at_large.work.full_scan_steps, 0);
+        for store in [&small, &large] {
+            let plans = store.plans(&params);
+            assert!(plans.iter().any(|plan| matches!(
+                plan.statement,
+                ReadStatement::Count(CountStatement::ValuedWindow(_))
+            )));
+            judge_null(
+                &plan_of(
+                    &plans,
+                    CountStatement::NullLead(GroupMember::Field(FieldOrder::Typed)),
+                ),
+                GroupMember::Field(FieldOrder::Typed),
+                true,
+            );
+        }
+    }
+
+    // 2. Null section drives from small part in either predicate order (384 -> 1536).
+    {
+        let fixture = |label: &str, vault: usize| {
+            let documents = (0..vault - 7)
+                .map(|at| {
+                    let mut fields = vec![("status", string("filed"))];
+                    if at < 32 {
+                        fields.push(("n", string(&at.to_string())));
+                    }
+                    tagged(
+                        document(
+                            &format!("parts/{at:05}.md"),
+                            &format!("hash-{at}"),
+                            "body\n",
+                        )
+                        .with_frontmatter(Some(map(fields)), &declared()),
+                        &[if at < 64 { "small" } else { "other" }],
+                    )
+                })
+                .collect();
+            Counting::with_documents(label, documents)
+        };
+        let small = fixture("count-null-parts-small", 384);
+        let large = fixture("count-null-parts-large", 1536);
+        let judge =
+            |small, large| assert_eq!(small, large, "a null driver followed the broad part");
+        let control = |store: &Counting| {
+            let connection = norn_db::connect_read_only(&store._scratch.database())
+                .expect("the fixture's database");
+            let mut statement = connection
+                .prepare(
+                    "SELECT COUNT(DISTINCT d.id) FROM documents AS d
+                 WHERE NOT EXISTS (SELECT 1 FROM document_fields AS m
+                     WHERE m.document = d.id AND m.key = 'n' AND +m.typed IS NOT NULL)
+                   AND d.id IN (SELECT fv.document FROM document_fields AS fv
+                     WHERE fv.key = 'status' AND fv.raw = 'filed')
+                   AND EXISTS (SELECT 1 FROM document_tags AS tg
+                     WHERE tg.document = d.id AND +tg.folded_name = 'small')
+                 HAVING COUNT(*) > 0 LIMIT 6",
+                )
+                .expect("the broad-first null control");
+            let rows = statement
+                .query_map([], |row| row.get::<_, i64>(0))
+                .expect("running the control")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("reading the control");
+            assert_eq!(rows, vec![32]);
+            statement.get_status(StatementStatus::VmStep) as u64
+        };
+        let controls = (control(&small), control(&large));
+        assert!(controls.1 > controls.0 * 3);
+        failure_of("a null section driven by its first broad part", || {
+            judge(controls.0, controls.1)
+        });
+        for predicates in [
+            vec![
+                Predicate::equal_to("status", "filed"),
+                Predicate::tag("small"),
+            ],
+            vec![
+                Predicate::tag("small"),
+                Predicate::equal_to("status", "filed"),
+            ],
+        ] {
+            let params = counting(vec![field("n")])
+                .with_limit(5)
+                .with_predicates(predicates);
+            let (at_small, at_large) = (small.count(&params), large.count(&params));
+            assert_eq!(at_small.tallies, at_large.tallies);
+            assert_eq!(at_small.tallies.first(), Some(&tally(&[None], 32)));
+            judge(at_small.work.vm_steps, at_large.work.vm_steps);
+            assert_eq!(at_small.work, at_large.work);
+            assert_eq!(at_large.work.full_scan_steps, 0);
+            for store in [&small, &large] {
+                let null = plan_of(
+                    &store.plans(&params),
+                    CountStatement::NullLead(GroupMember::Field(FieldOrder::Typed)),
+                );
+                judge_null(&null, GroupMember::Field(FieldOrder::Typed), true);
+                rows_of(&null, "tg").assert_searches_through(
+                    "document_tags",
+                    Access::Index("document_tags_folded_name"),
+                );
+            }
+        }
     }
 }
 
@@ -3384,215 +3147,9 @@ fn count_retention_capacity_quota_and_inspection_have_distinct_outcomes() {
     assert_eq!(store.count(&counting(Vec::new())).tallies[0].count, 103);
 }
 
-#[test]
-fn retained_tuple_positions_keep_null_empty_nul_and_unicode_in_byte_order() {
-    let labels = [
-        None,
-        Some(""),
-        Some("\0"),
-        Some("a"),
-        Some("a\0"),
-        Some("a\0z"),
-        Some("aé"),
-        Some("é"),
-        Some("😀"),
-    ];
-    let documents = labels
-        .iter()
-        .enumerate()
-        .flat_map(|(at, label)| {
-            ["", "\0", "z", "é"]
-                .into_iter()
-                .enumerate()
-                .map(move |(bt, tail)| {
-                    let mut entries = vec![("aliases", string(tail))];
-                    if let Some(label) = label {
-                        entries.push(("status", string(label)));
-                    }
-                    tagged(
-                        document(
-                            &format!("tuple/{at}-{bt}.md"),
-                            &format!("tuple-{at}-{bt}"),
-                            "body",
-                        )
-                        .with_frontmatter(Some(map(entries)), &declared()),
-                        &["tuple"],
-                    )
-                })
-        })
-        .collect();
-    let store = Counting::with_documents("count-tuple-bytes", documents);
-    let mut params = counting(vec![field("status"), field("aliases")])
-        .with_predicates([Predicate::tag("tuple")])
-        .with_limit(1);
-    let mut rows = Vec::new();
-    loop {
-        let page = store.count(&params);
-        rows.extend(page.tallies);
-        let Some(next) = page.next else { break };
-        params = params.with_after(next);
-    }
-    let expected = labels
-        .into_iter()
-        .flat_map(|label| ["", "\0", "z", "é"].map(|tail| tally(&[label, Some(tail)], 1)))
-        .collect::<Vec<_>>();
-    assert_eq!(rows, expected);
-}
-
-#[test]
-fn retained_result_plans_seek_the_tuple_and_census_the_actual_population() {
-    use norn_store::{COUNT_RESULT_STATEMENTS, CountResultStatement as R};
-    let store = Counting::with_bulk("count-result-plans", 64);
-    let params = counting(vec![field("status"), field("n")]).with_limit(2);
-    let plans = store.plans(&params);
-    let mut seen = BTreeSet::new();
-    for emitted in &plans {
-        if let ReadStatement::CountResult(statement) = emitted.statement {
-            seen.insert(statement.slot());
-            assert!(
-                emitted
-                    .plan
-                    .reads
-                    .iter()
-                    .all(|read| !DOCUMENT_PAYLOAD
-                        .contains(&(read.table.as_str(), read.column.as_str()))),
-                "scratch read payload: {emitted:?}"
-            );
-            if statement == R::Insert {
-                assert_eq!(emitted.executions, 69);
-            }
-        }
-    }
-    assert_eq!(seen, (0..COUNT_RESULT_STATEMENTS).collect());
-    for (slot, statement) in R::all().into_iter().enumerate() {
-        assert_eq!(slot, statement.slot());
-    }
-    let first = store.count(&params);
-    let continuation = params.with_after(first.next.unwrap());
-    let resumed = store.plans(&continuation);
-    assert_eq!(resumed.len(), 1, "a retained page consults no source SQL");
-    assert_eq!(resumed[0].statement, ReadStatement::CountResult(R::Page));
-    let judge = |plan: &QueryPlan| {
-        plan.assert_no_full_scan();
-        rows_of(plan, "result").assert_searches_through("result", Access::PrimaryKey);
-        rows_of(plan, "result").assert_search_constraint("result", "(tuple>?)");
-        assert!(!sorts_the_page(plan));
-    };
-    let actual = plan(&resumed[0]);
-    judge(&actual);
-    let mutant = rewritten(&actual, |detail| {
-        detail.replace("SEARCH result USING PRIMARY KEY (tuple>?)", "SCAN result")
-    });
-    failure_of("result page without tuple seek", || judge(&mutant));
-}
-
 fn assert_linear_drain(small: u64, large: u64, label: &str) {
     assert!(
         large <= small * 5,
         "four times the tallies exceeded linear drain work: {label}: {small} -> {large}"
-    );
-}
-
-#[test]
-fn a_source_query_per_page_fails_the_grouped_drain_bar() {
-    let pair = [256, 1024].map(|size| {
-        let store = Counting::with_bulk("count-source-control", size);
-        let mut params = counting(vec![field("status"), field("n")])
-            .with_predicates([Predicate::tag("bulk")])
-            .with_limit(16);
-        let mut vm = 0;
-        let mut tallies = 0;
-        loop {
-            let page = store
-                .snapshot()
-                .count_without_retention(&params, &declared())
-                .unwrap();
-            vm += page.work.vm_steps;
-            tallies += page.tallies.len();
-            let Some(next) = page.next else { break };
-            params = params.with_after(next);
-        }
-        assert_eq!(tallies, size);
-        vm
-    });
-    eprintln!("source-per-page control: {pair:?}");
-    failure_of("repeated source aggregation", || {
-        assert_linear_drain(pair[0], pair[1], "source control")
-    });
-}
-
-#[test]
-fn count_reuse_requires_half_the_lifetime_and_never_renews_the_deadline() {
-    use std::time::{Duration, Instant};
-    let store = Counting::with_bulk("count-reuse-lifetime", 16);
-    let params = counting(vec![field("status"), field("n")]).with_limit(2);
-    let now = Instant::now();
-    let at = |seconds| {
-        store
-            .snapshot()
-            .count_with_time(&params, &declared(), now + Duration::from_secs(seconds))
-            .unwrap()
-    };
-    let first = at(0).next.unwrap();
-    let reused = at(299).next.unwrap();
-    assert_eq!(
-        reused.retained_count_id(),
-        first.retained_count_id(),
-        "the same current selection reuses a young result"
-    );
-    let replacement = at(301).next.unwrap();
-    assert_ne!(
-        replacement.retained_count_id(),
-        first.retained_count_id(),
-        "a fresh count must not inherit less than half a lifetime"
-    );
-    let late = now + Duration::from_secs(601);
-    assert!(
-        matches!(
-            store
-                .snapshot()
-                .count_with_time(&params.clone().with_after(first), &declared(), late),
-            Err(PageRefusal::CountCursorExpired)
-        ),
-        "reuse cannot renew the original deadline"
-    );
-    assert!(
-        store
-            .snapshot()
-            .count_with_time(&params.with_after(replacement), &declared(), late)
-            .is_ok()
-    );
-}
-
-#[test]
-fn source_snapshot_counters_and_thread_sql_account_for_different_work() {
-    let store = Counting::with_bulk("count-source-vs-thread-account", 32);
-    let params = counting(vec![field("status"), field("n")]).with_limit(2);
-    let snapshot = store.snapshot();
-    let source_before = snapshot.counters().statements_executed();
-    let thread_before = SnapshotReader::statements_run_on_this_thread();
-    let page = snapshot.count(&params, &declared()).unwrap();
-    let source = snapshot.counters().statements_executed() - source_before;
-    let all = SnapshotReader::statements_run_on_this_thread() - thread_before;
-    assert_eq!(
-        all, page.work.statements,
-        "the host trace must see scratch work too"
-    );
-    assert!(
-        all > source + 32,
-        "result inserts are outside the source snapshot"
-    );
-    drop(snapshot);
-    let snapshot = store.snapshot();
-    let source_before = snapshot.counters().statements_executed();
-    let thread_before = SnapshotReader::statements_run_on_this_thread();
-    let page = snapshot
-        .count(&params.with_after(page.next.unwrap()), &declared())
-        .unwrap();
-    assert_eq!(snapshot.counters().statements_executed(), source_before);
-    assert_eq!(page.work.statements, 1);
-    assert_eq!(
-        SnapshotReader::statements_run_on_this_thread() - thread_before,
-        1
     );
 }

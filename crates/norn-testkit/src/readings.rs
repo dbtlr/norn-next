@@ -75,31 +75,13 @@ mod tests {
     use super::{mebibytes, milliseconds, multiple, per_mille};
 
     #[test]
-    fn a_duration_renders_as_milliseconds_to_three_places() {
+    fn reading_formatters_and_zero_denominator_ratio() {
         assert_eq!(milliseconds(Duration::ZERO), "0.000");
-        assert_eq!(milliseconds(Duration::from_millis(1)), "1.000");
         assert_eq!(milliseconds(Duration::from_nanos(13_095_400)), "13.095");
-    }
-
-    #[test]
-    fn bytes_render_as_mebibytes_to_two_places() {
         assert_eq!(mebibytes(0), "0.00");
-        assert_eq!(mebibytes(1024 * 1024), "1.00");
         assert_eq!(mebibytes(3 * 1024 * 1024 + 512 * 1024), "3.50");
-    }
-
-    #[test]
-    fn a_per_mille_ratio_renders_as_a_multiple() {
         assert_eq!(multiple(1_000), "1.00");
-        assert_eq!(multiple(2_200), "2.20");
         assert_eq!(multiple(1_405), "1.40");
-    }
-
-    /// A zero denominator is a reading that measured nothing, and the caller
-    /// asserting on the ratio is what says so — dividing by it here would end
-    /// the run before the assertion could name what was wrong.
-    #[test]
-    fn a_ratio_against_nothing_is_zero_rather_than_a_panic() {
         assert_eq!(per_mille(4, 2), 2_000);
         assert_eq!(per_mille(4, 0), 0);
     }

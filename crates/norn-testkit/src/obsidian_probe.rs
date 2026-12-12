@@ -271,12 +271,8 @@ mod tests {
             .any(|listed| OsStr::new(&listed).as_bytes() == name.as_bytes())
     }
 
-    /// **An installed probe names every case path at the table's own code
-    /// points**: each source and competitor is listed byte for byte as the
-    /// table spells it, so a decomposed name stands decomposed beside its
-    /// composed twin, whatever form git checked the tree out in.
     #[test]
-    fn an_installed_probe_lists_every_case_path_at_its_stated_code_points() {
+    fn an_installed_probe_lists_every_case_path_and_renames_composed_names() {
         let probe = Probe::workspace().expect("the workspace probe");
         let scratch = Scratch::new("obsidian-probe-install");
         probe.install(scratch.root()).expect("the install");
@@ -284,59 +280,38 @@ mod tests {
         let tree = probe.dir.join("vault");
         assert_eq!(
             files_under(&tree),
-            files_under(&tree.join(probe.probe_root())),
-            "the checked-in tree holds files outside the probe's root, which no install copies"
+            files_under(&tree.join(probe.probe_root()))
         );
         let named = named_paths(&probe);
-        let unlisted: Vec<&String> = named
-            .iter()
-            .filter(|path| !listed_exactly(scratch.root(), path))
-            .collect();
         assert!(
-            unlisted.is_empty(),
-            "installed under other bytes: {unlisted:?}"
+            named
+                .iter()
+                .all(|path| listed_exactly(scratch.root(), path))
         );
         assert!(
             named
                 .iter()
-                .any(|path| path.contains("pair-a/n422-re\u{301}sume\u{301}.md"))
+                .any(|p| p.contains("pair-a/n422-re\u{301}sume\u{301}.md"))
                 && named
                     .iter()
-                    .any(|path| path.contains("pair-b/n422-r\u{e9}sum\u{e9}.md")),
-            "the table keeps its decomposed and composed twins"
+                    .any(|p| p.contains("pair-b/n422-r\u{e9}sum\u{e9}.md"))
         );
-    }
 
-    /// **Every rename moves a composed checked-in name to a case path**, so
-    /// the list holds no stray entry and git is handed no decomposed name.
-    #[test]
-    fn each_rename_moves_a_composed_checked_in_name_to_a_named_path() {
-        let probe = Probe::workspace().expect("the workspace probe");
-        let named = named_paths(&probe);
         assert!(!probe.renamed_on_install().is_empty());
         for rename in probe.renamed_on_install() {
             assert_ne!(rename.checked_in, rename.installed);
-            assert!(
-                named.contains(&rename.installed),
-                "{rename:?} names no case path"
-            );
-            assert!(
-                !rename.checked_in.contains('\u{301}'),
-                "{rename:?} checks in a decomposed name"
-            );
+            assert!(named.contains(&rename.installed));
+            assert!(!rename.checked_in.contains('\u{301}'));
         }
     }
 
-    /// **A failed install leaves no probe behind**, so the same vault takes
-    /// the install again: a rename naming a file the tree does not hold fails
-    /// after the copy, and the probe's root is gone afterwards.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: a probe whose install list names a missing file.
-    fn a_failed_install_removes_its_partial_probe() {
+    #[allow(clippy::disallowed_methods)]
+    fn install_cleans_up_on_failure_and_refuses_existing_probe() {
         let scratch = Scratch::new("obsidian-probe-partial");
         let workspace = Probe::workspace().expect("the workspace probe");
         let broken = scratch.join("probe");
-        copy_tree(&workspace.dir, &broken).expect("a copy of the probe");
+        copy_tree(&workspace.dir, &broken).unwrap();
         fs::write(
             broken.join("install.json"),
             r#"{"schema_version": 1, "renamed_on_install": [
@@ -347,36 +322,16 @@ mod tests {
         let vault = scratch.join("vault");
         fs::create_dir(&vault).unwrap();
 
-        let failed = Probe::load(&broken)
-            .expect("the broken probe")
-            .install(&vault)
-            .expect_err("a rename of a missing file");
+        let failed = Probe::load(&broken).unwrap().install(&vault).unwrap_err();
         assert!(failed.contains("the partial probe was removed"), "{failed}");
         assert!(fs::symlink_metadata(vault.join(workspace.probe_root())).is_err());
-        workspace.install(&vault).expect("the install again");
-    }
 
-    /// **A probe lands fresh**: a vault already holding the probe's root is
-    /// refused, and nothing in it is touched.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging an earlier run's probe.
-    fn an_install_refuses_a_vault_that_already_holds_the_probe() {
-        let probe = Probe::workspace().expect("the workspace probe");
-        let scratch = Scratch::new("obsidian-probe-refusal");
-        let earlier = scratch.join(probe.probe_root()).join("n422-results.md");
-        fs::create_dir_all(earlier.parent().unwrap()).unwrap();
-        fs::write(&earlier, b"an earlier run").unwrap();
-
-        let refused = probe
-            .install(scratch.root())
-            .expect_err("an install over a probe");
+        // Succeeds on clean vault, then refuses a second install without touching existing files.
+        workspace.install(&vault).unwrap();
+        let marker = vault.join(workspace.probe_root()).join("n422-results.md");
+        fs::write(&marker, b"an earlier run").unwrap();
+        let refused = workspace.install(&vault).unwrap_err();
         assert!(refused.contains("already holds a probe"), "{refused}");
-        assert_eq!(fs::read(&earlier).unwrap(), b"an earlier run");
-        assert!(
-            !scratch
-                .join(probe.probe_root())
-                .join("n422-start.md")
-                .exists()
-        );
+        assert_eq!(fs::read(&marker).unwrap(), b"an earlier run");
     }
 }

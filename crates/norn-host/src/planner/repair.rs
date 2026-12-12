@@ -747,18 +747,12 @@ mod tests {
     use super::*;
     use crate::planner::compose::content_hash;
 
-    /// A path failure met by repair's tree read skips that document's fix,
-    /// while an independent document still contributes its fix.
+    /// A path failure (open or stat) met by repair's tree read skips only that
+    /// document's fix, while an independent document still contributes its fix.
     #[cfg(feature = "induced-failure")]
     #[test]
-    fn a_path_failure_during_a_repair_tree_read_skips_only_that_documents_fix() {
+    fn path_failures_during_a_repair_tree_read_skip_only_that_documents_fix() {
         skips_only_the_document_armed_by("repair-tree-unreadable", norn_fs::deny_document_opens);
-    }
-
-    /// The same skip where the failure is the stat of the document's own name.
-    #[cfg(feature = "induced-failure")]
-    #[test]
-    fn a_failing_stat_of_the_name_skips_only_that_documents_fix() {
         skips_only_the_document_armed_by(
             "repair-tree-unreadable-stat",
             norn_fs::fail_document_stats,
@@ -960,27 +954,21 @@ mod tests {
         CandidateHead::new(candidates, names.len() as u64).expect("a head")
     }
 
-    /// **A finding no rule declares a fix for is skipped as such, with the
-    /// value it judged.**
+    /// Unfixable, unreadable, rules-conflict, and ambiguous findings skip with
+    /// their declared reason, judged value, and candidates.
     #[test]
-    fn a_finding_no_rule_declares_a_fix_for_is_skipped_with_its_value() {
-        let rows = [row(7, FindingKind::UndeclaredTag, "a.md", Some("draft"))];
+    fn unfixable_unreadable_conflict_and_ambiguous_findings_skip_with_expected_reasons() {
+        let no_fix = plan(&[row(7, FindingKind::UndeclaredTag, "a.md", Some("draft"))]);
+        assert!(no_fix.operations.is_empty());
+        assert!(no_fix.citations.is_empty());
+        assert_eq!(
+            no_fix.skipped,
+            vec![
+                SkippedFinding::new(7, SkipReason::NoDeclaredFix)
+                    .with_value(ValueHead::of("draft", content_hash(b"draft")))
+            ]
+        );
 
-        let planned = plan(&rows);
-
-        assert!(planned.operations.is_empty());
-        assert!(planned.citations.is_empty());
-        let expected = SkippedFinding::new(7, SkipReason::NoDeclaredFix)
-            .with_value(ValueHead::of("draft", content_hash(b"draft")));
-        assert_eq!(planned.skipped, vec![expected]);
-    }
-
-    /// **A finding about a document nothing read is skipped as unreadable,
-    /// whether a quarantine, unread block or broken path files it.** A quarantined file (a path derived state cannot hold, or a
-    /// body that does not decode) stands under the first three; a
-    /// frontmatter block nothing read, under the rest.
-    #[test]
-    fn a_finding_about_a_document_nothing_read_is_skipped_as_unreadable() {
         let unreadable = [
             FindingKind::UnreadableDocument,
             FindingKind::UnreadableDirectory,
@@ -999,9 +987,6 @@ mod tests {
                 "{kind:?}"
             );
         }
-        // A missing required field, a value outside a closed set, a
-        // forbidden field, a shape mismatch may have a fix, which reads its
-        // document (`declared`), and a rules conflict is skipped as one.
         let readable: Vec<_> = FindingKind::ALL
             .into_iter()
             .filter(|kind| {
@@ -1027,6 +1012,31 @@ mod tests {
                 "{kind:?}"
             );
         }
+
+        let conflicts = plan(&[
+            row(3, FindingKind::FieldRulesConflict, "a.md", Some("x")),
+            row(4, FindingKind::DocumentRulesConflict, "a.md", None),
+        ]);
+        assert!(conflicts.operations.is_empty());
+        assert_eq!(
+            conflicts.skipped,
+            vec![
+                SkippedFinding::new(3, SkipReason::RulesConflict)
+                    .with_value(ValueHead::of("x", content_hash(b"x"))),
+                SkippedFinding::new(4, SkipReason::RulesConflict),
+            ]
+        );
+
+        let mut ambiguous_row = row(4, FindingKind::Ambiguous, "pointer.md", None);
+        ambiguous_row.head = twins(&["a", "b"]);
+        let ambiguous = plan(std::slice::from_ref(&ambiguous_row));
+        assert_eq!(
+            ambiguous.skipped,
+            vec![
+                SkippedFinding::new(4, SkipReason::AmbiguousLink)
+                    .with_candidates(SkippedCandidates::documents(ambiguous_row.head))
+            ]
+        );
     }
 
     /// **The skipped findings keep the batch's order.**
@@ -1045,43 +1055,6 @@ mod tests {
             .collect();
 
         assert_eq!(skipped, vec![9, 2, 5]);
-    }
-
-    /// **A finding the rules conflict over is skipped as a rules conflict,
-    /// with the value it judged where it names one**: the field's whole
-    /// value, and none for where the document stands.
-    #[test]
-    fn rules_conflict_findings_skip_as_rules_conflict() {
-        let rows = [
-            row(3, FindingKind::FieldRulesConflict, "a.md", Some("x")),
-            row(4, FindingKind::DocumentRulesConflict, "a.md", None),
-        ];
-
-        let planned = plan(&rows);
-
-        assert!(planned.operations.is_empty());
-        assert_eq!(
-            planned.skipped,
-            vec![
-                SkippedFinding::new(3, SkipReason::RulesConflict)
-                    .with_value(ValueHead::of("x", content_hash(b"x"))),
-                SkippedFinding::new(4, SkipReason::RulesConflict),
-            ]
-        );
-    }
-
-    /// **An ambiguous link is skipped as ambiguous, naming the candidates its
-    /// row carries.**
-    #[test]
-    fn an_ambiguous_link_is_skipped_with_its_rows_candidates() {
-        let mut row = row(4, FindingKind::Ambiguous, "pointer.md", None);
-        row.head = twins(&["a", "b"]);
-
-        let planned = plan(&[row.clone()]);
-
-        let expected = SkippedFinding::new(4, SkipReason::AmbiguousLink)
-            .with_candidates(SkippedCandidates::documents(row.head));
-        assert_eq!(planned.skipped, vec![expected]);
     }
     /// **A tombstone without a hash skips with its path and the judged value.**
     #[test]

@@ -118,12 +118,13 @@ fn below_floor(engine: &Engine, store: &mut Store) -> bool {
 fn recounted(store: &mut Store, engine: &Engine) -> Coverage {
     let readable = recompute(store, &norn_embed::StubEmbedder::new());
     let held = engine.projection().expect("a projection");
+    let held_set: std::collections::HashSet<(&str, &str)> = held
+        .iter()
+        .map(|kept| (kept.path.as_str(), kept.input_hash.as_str()))
+        .collect();
     let embedded = readable
         .iter()
-        .filter(|row| {
-            held.iter()
-                .any(|kept| kept.path == row.path && kept.input_hash == row.input_hash)
-        })
+        .filter(|row| held_set.contains(&(row.path.as_str(), row.input_hash.as_str())))
         .count();
     Coverage {
         embedded: embedded as u64,

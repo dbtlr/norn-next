@@ -1,20 +1,15 @@
-//! The machine-local state contract suite.
+//! The machine-local state and vault schema contract suite.
 //!
 //! Every case reaches the crate through its public API, over temporary
-//! directories injected at construction. Nothing here reads or writes an
-//! environment variable: that is one entry point, and it is exercised in
-//! `tests/environment.rs`, which is a separate binary so that a process-wide
-//! write cannot land beside a case that is not expecting one.
-//!
-//! The suites are modules of one binary rather than one binary each, so the
-//! scaffolding in [`common`] is used in full and nothing needs a `dead_code`
-//! allow to hide what no case reaches.
+//! directories injected at construction (or isolated child processes for
+//! `environment`).
 
 mod common;
 
 mod concurrency;
 mod creation;
 mod defaults;
+mod environment;
 mod filling;
 mod freshness;
 mod judgment;
@@ -25,6 +20,7 @@ mod names;
 mod registry;
 mod rules;
 mod schema;
+mod serving;
 mod tokens;
 mod tolerance;
 mod vault;

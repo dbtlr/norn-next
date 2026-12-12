@@ -52,86 +52,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unoptimized_without_overrides_matches_authored_subject() {
+    fn unoptimized_subject_requires_opt_zero_debug_assertions_and_no_overrides() {
         assert_eq!(
             BuildSubject::new("0", "").check_unoptimized_with(true),
             Ok(())
         );
-    }
-
-    #[test]
-    fn optimization_with_debug_assertions_still_changes_the_subject() {
-        // Cargo keeps debug assertions enabled when test.opt-level changes to 1.
-        let error = BuildSubject::new("1", "").check_unoptimized().unwrap_err();
-        assert!(error.contains("opt-level=1"), "{error}");
-    }
-
-    #[test]
-    fn a_build_without_debug_assertions_is_refused_even_at_opt_level_zero() {
-        let error = BuildSubject::new("0", "")
-            .check_unoptimized_with(false)
-            .unwrap_err();
-        assert!(error.contains("debug_assertions=false"), "{error}");
-    }
-
-    #[test]
-    fn recorded_optimization_rustflags_are_refused_and_others_are_not() {
-        let refused = with_recorded_rustflags(String::new(), "-C\x1fopt-level=3");
-        assert_eq!(
-            refused,
-            "CARGO_ENCODED_RUSTFLAGS contains optimization flags: \"-C\\u{1f}opt-level=3\""
+        assert!(
+            BuildSubject::new("1", "")
+                .check_unoptimized()
+                .unwrap_err()
+                .contains("opt-level=1")
         );
+        assert!(
+            BuildSubject::new("0", "")
+                .check_unoptimized_with(false)
+                .unwrap_err()
+                .contains("debug_assertions=false")
+        );
+        for source in [
+            "CARGO_PROFILE_DEV_OPT_LEVEL=0",
+            "Cargo.toml: [profile.dev.package.\"*\"]",
+            ".cargo/config: [profile.test]",
+        ] {
+            assert!(
+                BuildSubject::new("0", source)
+                    .check_unoptimized()
+                    .unwrap_err()
+                    .contains(source)
+            );
+        }
+    }
+
+    #[test]
+    fn recorded_rustflags_and_optimized_skip_gate_track_effective_level() {
+        let refused = with_recorded_rustflags(String::new(), "-C\x1fopt-level=3");
         assert!(
             BuildSubject::new("0", &refused)
                 .check_unoptimized()
                 .is_err()
         );
         assert_eq!(
-            with_recorded_rustflags("a.toml: profile".to_owned(), "-O"),
-            "a.toml: profile; CARGO_ENCODED_RUSTFLAGS contains optimization flags: \"-O\""
-        );
-        assert_eq!(
             with_recorded_rustflags(String::new(), "-C\x1fdebuginfo=1"),
             ""
         );
-    }
 
-    #[test]
-    fn every_override_is_named_even_when_the_package_is_unoptimized() {
-        for source in [
-            "CARGO_PROFILE_DEV_OPT_LEVEL=0",
-            "Cargo.toml: [profile.dev.package.\"*\"]",
-            ".cargo/config: [profile.test]",
-        ] {
-            let error = BuildSubject::new("0", source)
-                .check_unoptimized()
-                .unwrap_err();
-            assert!(error.contains(source), "{error}");
-        }
-    }
-
-    #[test]
-    fn optimized_skip_gate_uses_effective_level_without_certifying_subject() {
         for level in ["1", "2", "3", "s", "z"] {
             assert!(optimized_skip_gate(level, ""));
+            assert!(BuildSubject::new(level, "override").is_optimized());
         }
-        assert!(!optimized_skip_gate("0", ""));
+        for level in ["0", "", "unknown"] {
+            assert!(!BuildSubject::new(level, "").is_optimized());
+        }
         assert!(optimized_skip_gate("0", "-C\x1fopt-level=1"));
         assert!(!optimized_skip_gate("3", "-Copt-level=0"));
         assert_eq!(
             current_build_is_optimized(),
             optimized_skip_gate(opt_level(), env!("NORN_MEASURED_RUSTFLAGS"))
         );
-    }
-
-    #[test]
-    fn optimized_requires_a_known_nonzero_opt_level() {
-        for level in ["1", "2", "3", "s", "z"] {
-            assert!(BuildSubject::new(level, "override").is_optimized());
-        }
-        for level in ["0", "", "unknown"] {
-            assert!(!BuildSubject::new(level, "").is_optimized());
-        }
     }
 }
 

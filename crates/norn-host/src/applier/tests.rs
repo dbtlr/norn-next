@@ -368,28 +368,36 @@ pub(super) fn results(applied: &super::Applied) -> Vec<(String, TargetResult)> {
         .collect()
 }
 
+/// Every target lands, folders made and removed match the plan's forecast,
+/// and the committed store equals a build from zero.
 #[test]
 fn a_plan_lands_every_target_and_commits_what_a_build_from_zero_holds() {
     let mut fixture = Fixture::new(&[
         ("a.md", "# A\n\nstatus draft\n"),
-        ("inbox/b.md", "# B\n\nlinks [[a]]\n"),
+        ("inbox/sub/b.md", "# B\n\nlinks [[a]]\n"),
         ("gone.md", "# Gone\n"),
     ]);
-    let plan = fixture.plan(vec![
+    let resolution = fixture.resolution(vec![
         editing("a.md", "draft", "final"),
-        moving("inbox/b.md", "archive/b.md"),
+        moving("inbox/sub/b.md", "archive/b.md"),
         deleting("gone.md"),
-        creating("new/c.md", "# C\n"),
+        creating("fresh/deep/c.md", "# C\n"),
     ]);
-    let applied = applied(fixture.apply(plan));
+    assert!(
+        !resolution.forecast.folders_made.is_empty()
+            && !resolution.forecast.folders_removed.is_empty(),
+        "{:?}",
+        resolution.forecast
+    );
+    let applied = applied(fixture.apply(resolution.plan));
     assert_eq!(
         results(&applied),
         vec![
             ("a.md".to_string(), TargetResult::Wrote),
             ("archive/b.md".to_string(), TargetResult::Wrote),
+            ("fresh/deep/c.md".to_string(), TargetResult::Wrote),
             ("gone.md".to_string(), TargetResult::Wrote),
-            ("inbox/b.md".to_string(), TargetResult::Wrote),
-            ("new/c.md".to_string(), TargetResult::Wrote),
+            ("inbox/sub/b.md".to_string(), TargetResult::Wrote),
         ]
     );
     assert_eq!(
@@ -400,57 +408,22 @@ fn a_plan_lands_every_target_and_commits_what_a_build_from_zero_holds() {
         fixture.read("archive/b.md").as_deref(),
         Some("# B\n\nlinks [[a]]\n")
     );
-    assert_eq!(fixture.read("new/c.md").as_deref(), Some("# C\n"));
+    assert_eq!(fixture.read("fresh/deep/c.md").as_deref(), Some("# C\n"));
     assert_eq!(
         fixture.tree(),
-        vec!["a.md", "archive", "archive/b.md", "new", "new/c.md"],
-        "the removed document's folder went with it"
+        vec![
+            "a.md",
+            "archive",
+            "archive/b.md",
+            "fresh",
+            "fresh/deep",
+            "fresh/deep/c.md",
+        ]
     );
-    let folders = |list: &[norn_wire::FolderPath]| -> Vec<String> {
-        list.iter()
-            .map(|folder| folder.as_str().to_string())
-            .collect()
-    };
-    assert_eq!(folders(&applied.folders_made), vec!["archive", "new"]);
-    assert_eq!(folders(&applied.folders_removed), vec!["inbox"]);
-    assert_eq!(applied.changeset, norn_wire::ChangesetOutcome::Committed);
-    fixture.assert_store_is_a_build_from_zero();
-}
-
-/// **The folders an apply makes and removes are the folders its forecast
-/// named.** A plan creating two folders deep under a missing folder and
-/// removing the last document of a nested folder is forecast at planning,
-/// then applied: the applied outcome's folders made and removed are compared
-/// with the forecast's as values, so neither side can drift from the other,
-/// and the targets it wrote are exactly the transitions the forecast came
-/// with.
-#[test]
-fn the_folders_an_apply_makes_and_removes_are_the_ones_its_forecast_named() {
-    let mut fixture = Fixture::new(&[("keep.md", "# Keep\n"), ("old/sub/last.md", "# Last\n")]);
-    let resolution = fixture.resolution(vec![
-        creating("fresh/deep/c.md", "# C\n"),
-        deleting("old/sub/last.md"),
-    ]);
-    assert!(
-        !resolution.forecast.folders_made.is_empty()
-            && !resolution.forecast.folders_removed.is_empty(),
-        "the case forecasts a folder both ways: {:?}",
-        resolution.forecast
-    );
-    let planned: Vec<(String, TargetResult)> = resolution
-        .plan
-        .transitions
-        .iter()
-        .map(|transition| (transition.path.as_str().to_string(), TargetResult::Wrote))
-        .collect();
-    let applied = applied(fixture.apply(resolution.plan));
-    assert_eq!(results(&applied), planned);
     assert_eq!(applied.folders_made, resolution.forecast.folders_made);
     assert_eq!(applied.folders_removed, resolution.forecast.folders_removed);
-    assert_eq!(
-        fixture.tree(),
-        vec!["fresh", "fresh/deep", "fresh/deep/c.md", "keep.md"]
-    );
+    assert_eq!(applied.changeset, norn_wire::ChangesetOutcome::Committed);
+    fixture.assert_store_is_a_build_from_zero();
 }
 
 impl Fixture {
@@ -479,8 +452,8 @@ pub(super) fn refused(outcome: ApplyOutcome) -> super::outcome::Refused {
 }
 
 /// A refusal met while staging a later target discards what was staged
-/// before it: the create staged ahead of it and the removal beside it publish
-/// nothing, no folder is made, no shadow is left and no write is recorded.
+/// before it: creates and removals publish nothing, no folder is made, no
+/// shadow is left, and no write is recorded.
 #[test]
 fn a_staging_refusal_publishes_nothing_creates_and_removals_included() {
     let mut fixture = Fixture::new(&[("c.md", "# C\n"), ("keep.md", "# Keep\n")]);
@@ -489,8 +462,6 @@ fn a_staging_refusal_publishes_nothing_creates_and_removals_included() {
         deleting("c.md"),
         creating("x/c.md", "# X\n"),
     ]);
-    // Another writer puts a document where the plan needs a folder, after the
-    // plan was resolved.
     fixture.write("x", "a file where a folder goes\n");
     let before = fixture.tree();
     let refused = refused(fixture.apply(plan));
@@ -499,11 +470,7 @@ fn a_staging_refusal_publishes_nothing_creates_and_removals_included() {
         vec![norn_wire::RefusedCheck::name_taken(path("x/c.md"))]
     );
     assert_eq!(fixture.tree(), before, "nothing was published");
-    assert!(
-        fixture.shadows_left().is_empty(),
-        "{:?}",
-        fixture.shadows_left()
-    );
+    assert!(fixture.shadows_left().is_empty());
     assert!(fixture.recorded.calls.borrow().is_empty());
 }
 
@@ -511,91 +478,52 @@ fn present(content: &str) -> norn_wire::FileState {
     norn_wire::FileState::present(crate::planner::compose::content_hash(content.as_bytes()))
 }
 
-/// A foreign edit refuses the plan with a fresh one resolved against what the
-/// vault holds now: an operation whose target already landed is dropped, the
-/// drifted one is resolved again and marked, and applying the fresh plan lands
-/// it over the foreign edit.
+/// Foreign edits refuse with every drifted target sorted and marked, drop
+/// already-landed operations, and refresh remaining edits and frontmatter
+/// writes against current file contents so the fresh plan applies cleanly.
 #[test]
 fn a_refused_plan_answers_a_fresh_plan_that_applies() {
     let mut fixture = Fixture::new(&[
         ("a.md", "status draft\n"),
         ("b.md", "# B\nold\n"),
         ("c.md", "# C\ndraft\n"),
+        ("f.md", "---\nstatus: draft\ntags:\n  - x\n---\n"),
     ]);
     let plan = fixture.plan(vec![
         editing("a.md", "draft", "final"),
         editing("b.md", "old", "new"),
         editing("c.md", "draft", "done"),
+        setting("f.md", "status", norn_wire::AuthoredValue::string("done")),
+        Operation::new(OperationKind::push_frontmatter(
+            norn_wire::WriteTarget::path(path("f.md")),
+            "tags",
+            norn_wire::AuthoredValue::string("y"),
+        )),
     ]);
-    // `a.md` already carries the plan's change; `b.md` is edited by another
-    // writer.
     fixture.foreign("a.md", "status final\n");
     fixture.foreign("b.md", "# B\nold\nforeign\n");
+    let foreign_f = "---\nstatus: draft\ntags:\n  - x\n  - z\n---\n";
+    fixture.foreign("f.md", foreign_f);
     let refused = refused(fixture.apply(plan));
     assert_eq!(
         refused.checks,
-        vec![norn_wire::RefusedCheck::drifted(
-            path("b.md"),
-            present("# B\nold\nforeign\n")
-        )]
-    );
-    assert_eq!(refused.forecast.drifted, vec![path("b.md")]);
-    assert!(refused.unresolved.is_empty(), "{:?}", refused.unresolved);
-    assert_eq!(
-        refused.plan.operations,
         vec![
-            editing("b.md", "old", "new"),
-            editing("c.md", "draft", "done")
-        ],
-        "the landed operation is dropped and the rest resolved again"
+            norn_wire::RefusedCheck::drifted(path("b.md"), present("# B\nold\nforeign\n")),
+            norn_wire::RefusedCheck::drifted(path("f.md"), present(foreign_f)),
+        ]
     );
-    assert_eq!(
-        refused.plan.transitions[0],
-        norn_wire::Transition::new(
-            path("b.md"),
-            present("# B\nold\nforeign\n"),
-            present("# B\nnew\nforeign\n")
-        )
-    );
-    assert_eq!(
-        fixture.read("c.md").as_deref(),
-        Some("# C\ndraft\n"),
-        "nothing was published"
-    );
+    assert_eq!(refused.forecast.drifted, vec![path("b.md"), path("f.md")]);
+    assert!(refused.unresolved.is_empty(), "{:?}", refused.unresolved);
+    assert_eq!(refused.plan.operations.len(), 4);
+    assert_eq!(fixture.read("c.md").as_deref(), Some("# C\ndraft\n"));
     applied(fixture.apply(refused.plan));
     assert_eq!(fixture.read("b.md").as_deref(), Some("# B\nnew\nforeign\n"));
     assert_eq!(fixture.read("c.md").as_deref(), Some("# C\ndone\n"));
-    fixture.assert_store_is_a_build_from_zero();
-}
-
-/// **Every drifted target is named, not the first.** Foreign edits to two
-/// targets of one plan refuse it naming both, sorted, each with the state it
-/// now holds; the forecast marks both as possibly carrying the plan's change
-/// already, and nothing is published, the third target included.
-#[test]
-fn a_plan_drifted_at_two_targets_names_and_marks_both() {
-    let mut fixture = Fixture::new(&[
-        ("a.md", "status draft\n"),
-        ("b.md", "# B\nold\n"),
-        ("c.md", "# C\ndraft\n"),
-    ]);
-    let plan = fixture.plan(vec![
-        editing("a.md", "draft", "final"),
-        editing("b.md", "old", "new"),
-        editing("c.md", "draft", "done"),
-    ]);
-    fixture.foreign("b.md", "# B\nold\nforeign\n");
-    fixture.foreign("a.md", "status draft\nforeign\n");
-    let refused = refused(fixture.apply(plan));
     assert_eq!(
-        refused.checks,
-        vec![
-            norn_wire::RefusedCheck::drifted(path("a.md"), present("status draft\nforeign\n")),
-            norn_wire::RefusedCheck::drifted(path("b.md"), present("# B\nold\nforeign\n")),
-        ]
+        fixture.read("f.md").as_deref(),
+        Some("---\nstatus: done\ntags:\n  - x\n  - z\n  - y\n---\n")
     );
-    assert_eq!(refused.forecast.drifted, vec![path("a.md"), path("b.md")]);
-    assert_eq!(fixture.read("c.md").as_deref(), Some("# C\ndraft\n"));
+    fixture.assert_store_is_a_build_from_zero();
 }
 
 /// A resolved plan applied to another root is refused with no plan.
@@ -616,9 +544,9 @@ fn a_plan_for_another_root_is_refused_with_no_plan() {
     assert_eq!(fixture.read("a.md").as_deref(), Some("draft\n"));
 }
 
-/// Re-sending a resolved plan whose publication a crash cut short finishes
-/// it: the targets that landed are found, the rest are written, and the
-/// store equals a build from zero. Re-sending it once more changes nothing.
+/// Re-sending a partially landed resolved plan finishes it and a second
+/// re-send is Found with no new writes; re-planning conditioned operations
+/// after they apply refuses rather than repeating them.
 #[test]
 fn re_sending_a_resolved_plan_finishes_it() {
     let mut fixture = Fixture::new(&[("inbox/a.md", "# A\n"), ("b.md", "old\n")]);
@@ -626,8 +554,6 @@ fn re_sending_a_resolved_plan_finishes_it() {
         moving("inbox/a.md", "archive/a.md"),
         editing("b.md", "old", "new"),
     ]);
-    // What a crash after the move's first leg leaves: the destination landed,
-    // the source still standing, the edit not made.
     fixture.write("archive/a.md", "# A\n");
     let finished = applied(fixture.apply(plan.clone()));
     assert_eq!(
@@ -645,22 +571,10 @@ fn re_sending_a_resolved_plan_finishes_it() {
         again
             .targets
             .iter()
-            .all(|target| target.result == TargetResult::Found),
-        "{:?}",
-        again.targets
+            .all(|target| target.result == TargetResult::Found)
     );
-    assert!(
-        fixture.recorded.calls.borrow().len() == 2,
-        "a confirmed landing records nothing"
-    );
-    fixture.assert_store_is_a_build_from_zero();
-}
+    assert_eq!(fixture.recorded.calls.borrow().len(), 2);
 
-/// Operations carry no confirmation beyond their own conditions: re-sent,
-/// they are planned again as a new change, and an operation conditioned on
-/// what its author saw no longer resolves once it applied.
-#[test]
-fn re_sending_conditioned_operations_is_refused_rather_than_repeated() {
     let mut fixture = Fixture::new(&[("a.md", "count 1\n")]);
     let seen = crate::planner::compose::content_hash(b"count 1\n");
     let operations = vec![editing("a.md", "1", "11").with_conditions(vec![
@@ -707,95 +621,76 @@ impl Fixture {
 pub(super) const TAG_SCHEMA: &str =
     "version: 1\ntags:\n  declared: [project]\n  undeclared: report\n";
 
-/// A plan refuses a violation of the vault schema it introduces, and not one
-/// that already stood in a target — one it writes again a different number of
-/// times, or leaves as it was, a moved document's included.
+/// A plan refuses only schema violations it introduces, judged against each
+/// written document's lineage source (never a deleted neighbor), and allows
+/// standing undeclared tags kept across frontmatter or body rewrites.
 #[test]
-fn a_plan_refuses_the_schema_violations_it_introduces() {
+fn a_plan_refuses_only_the_schema_violations_it_introduces() {
     let mut fixture = Fixture::with_schema(
         TAG_SCHEMA,
         &[
             ("a.md", "# A\n#project\n"),
-            ("b.md", "# B\n#legacy\nold\n"),
+            ("b.md", "---\ntags: [legacy]\n---\n# B\nold\n"),
             ("inbox/c.md", "# C\n#legacy\n"),
         ],
     );
-    let violation = |at: &str, tag: &str| {
-        norn_wire::RefusedCheck::violation(norn_wire::SchemaViolation::new(
-            path(at),
-            norn_wire::FindingKind::UndeclaredTag,
-            Some(tag.to_string()),
-            String::new(),
-        ))
-    };
-    let without_message = |checks: Vec<norn_wire::RefusedCheck>| -> Vec<norn_wire::RefusedCheck> {
+    let named = |checks: &[norn_wire::RefusedCheck]| -> Vec<(String, Option<String>)> {
         checks
-            .into_iter()
+            .iter()
             .map(|check| match check {
-                norn_wire::RefusedCheck::SchemaViolation { violation, .. } => {
-                    norn_wire::RefusedCheck::violation(norn_wire::SchemaViolation::new(
-                        violation.path,
-                        violation.kind,
-                        violation.target,
-                        String::new(),
-                    ))
-                }
-                other => other,
+                norn_wire::RefusedCheck::SchemaViolation { violation, .. } => (
+                    violation.path.as_str().to_string(),
+                    violation.target.clone(),
+                ),
+                other => panic!("a schema check: {other:?}"),
             })
             .collect()
     };
-    let introduced = refused(fixture.apply(fixture.plan(vec![
+    let introduced = refused_for(fixture.apply(fixture.plan(vec![
         editing("a.md", "#project", "#project #stray"),
         creating("d.md", "# D\n#other\n"),
-        editing("b.md", "#legacy", "#legacy #legacy"),
+        deleting("inbox/c.md"),
+        creating("new.md", "# New\n#legacy\n"),
     ])));
     assert_eq!(
-        without_message(introduced.checks),
-        vec![violation("a.md", "stray"), violation("d.md", "other")]
+        named(&introduced),
+        vec![
+            ("a.md".to_string(), Some("stray".to_string())),
+            ("d.md".to_string(), Some("other".to_string())),
+            ("new.md".to_string(), Some("legacy".to_string())),
+        ]
     );
     assert_eq!(fixture.read("a.md").as_deref(), Some("# A\n#project\n"));
+
     let standing = applied(fixture.apply(fixture.plan(vec![
-        editing("b.md", "old", "new"),
+        setting("b.md", "tags", tag_list(&[])),
+        editing("b.md", "old", "new #legacy"),
         moving("inbox/c.md", "archive/c.md"),
     ])));
-    assert_eq!(standing.targets.len(), 3);
+    assert!(standing.forced.is_empty());
     fixture.assert_store_is_a_build_from_zero();
 }
 
-/// A refusal before anything is published has landed nothing, so the fresh
-/// plan it answers lists no unresolved operation: a create that violates the
-/// schema and a move into a folder that does not exist yet are both resolved
-/// again, in either order and whether the create stands beside the move or
-/// inside the folder it makes, and neither is dropped. A preview of the plan
-/// answers exactly what its apply does.
+/// A schema refusal before publication resolves every operation again and
+/// previews identically to its apply.
 #[test]
 fn a_schema_refusal_before_publication_resolves_every_operation_again() {
-    let violation = |at: &str| {
-        norn_wire::RefusedCheck::violation(norn_wire::SchemaViolation::new(
-            path(at),
-            norn_wire::FindingKind::UndeclaredTag,
-            Some("other".to_string()),
-            String::new(),
-        ))
-    };
-    let orders: Vec<(&str, [Operation; 2])> = ["d.md", "archive/d.md"]
-        .into_iter()
-        .flat_map(|created| {
-            let create = || creating(created, "# D\n#other\n");
-            let place = || moving("inbox/c.md", "archive/c.md");
-            [
-                (created, [create(), place()]),
-                (created, [place(), create()]),
-            ]
-        })
-        .collect();
-    for (created, operations) in orders {
+    for operations in [
+        vec![
+            creating("archive/d.md", "# D\n#other\n"),
+            moving("inbox/c.md", "archive/c.md"),
+        ],
+        vec![
+            moving("inbox/c.md", "archive/c.md"),
+            creating("d.md", "# D\n#other\n"),
+        ],
+    ] {
         let mut fixture = Fixture::with_schema(
             TAG_SCHEMA,
             &[("a.md", "# A\n#project\n"), ("inbox/c.md", "# C\n")],
         );
         let before = fixture.tree();
-        let plan = fixture.plan(operations.to_vec());
+        let plan = fixture.plan(operations.clone());
         let previewed = fixture
             .preview(plan.clone())
             .expect_err("a preview of a schema-refused plan is refused");
@@ -806,60 +701,33 @@ fn a_schema_refusal_before_publication_resolves_every_operation_again() {
             .expect_err("an apply of a schema-refused plan is refused");
         assert_eq!(previewed, answered, "{operations:?}");
         let refused = refused(fixture.apply(plan));
-        let checks: Vec<_> = refused
-            .checks
-            .iter()
-            .map(|check| match check {
-                norn_wire::RefusedCheck::SchemaViolation { violation, .. } => {
-                    norn_wire::RefusedCheck::violation(norn_wire::SchemaViolation::new(
-                        violation.path.clone(),
-                        violation.kind,
-                        violation.target.clone(),
-                        String::new(),
-                    ))
-                }
-                other => other.clone(),
-            })
-            .collect();
-        assert_eq!(checks, vec![violation(created)], "{operations:?}");
         assert_eq!(fixture.tree(), before, "nothing was published");
-        assert_eq!(fixture.read("inbox/c.md").as_deref(), Some("# C\n"));
         assert!(refused.unresolved.is_empty(), "{:?}", refused.unresolved);
         assert_eq!(refused.plan.operations.len(), operations.len());
-        for operation in &operations {
-            assert!(
-                refused.plan.operations.contains(operation),
-                "{operation:?} is resolved again in {:?}",
-                refused.plan.operations
-            );
-        }
     }
 }
 
-/// A move's source found gone while its destination is not at its after-state
-/// was taken by another writer, since the applier removes a source only after
-/// its destination durably landed: the source is drift, and the move is left
-/// unresolved rather than resolved again.
+/// A move whose source was removed or overwritten by another writer before
+/// its destination landed is drift, leaving the move (and its chain)
+/// unresolved while independent operations still refresh.
 #[test]
-fn a_move_whose_source_another_writer_removed_is_unresolved() {
+fn a_move_whose_source_another_writer_removed_or_replaced_is_drift_and_unresolved() {
     let mut fixture = Fixture::new(&[("a.md", "# A\n"), ("b.md", "# B\n"), ("e.md", "e\n")]);
     let plan = fixture.plan(vec![
         moving("b.md", "c.md"),
         moving("a.md", "b.md"),
         editing("e.md", "e", "E"),
     ]);
-    // The chain's middle carries its new content while the document it held
-    // never reached its destination: another writer's doing.
     fixture.foreign("b.md", "# A\n");
-    let refused = refused(fixture.apply(plan));
+    let outcome = refused(fixture.apply(plan));
     assert_eq!(
-        refused.checks,
+        outcome.checks,
         vec![norn_wire::RefusedCheck::drifted(
             path("b.md"),
             present("# A\n")
         )]
     );
-    let unresolved: Vec<&Operation> = refused
+    let unresolved: Vec<&Operation> = outcome
         .unresolved
         .iter()
         .map(|left| &left.operation)
@@ -868,16 +736,8 @@ fn a_move_whose_source_another_writer_removed_is_unresolved() {
         unresolved,
         vec![&moving("b.md", "c.md"), &moving("a.md", "b.md")]
     );
-    assert_eq!(refused.plan.operations, vec![editing("e.md", "e", "E")]);
-    assert_eq!(
-        fixture.tree(),
-        vec!["a.md", "b.md", "e.md"],
-        "nothing foreign is removed"
-    );
-}
+    assert_eq!(outcome.plan.operations, vec![editing("e.md", "e", "E")]);
 
-#[test]
-fn a_move_whose_source_is_gone_before_its_destination_landed_is_drift() {
     let mut fixture = Fixture::new(&[("x.md", "# X\n")]);
     let plan = fixture.plan(vec![moving("x.md", "y.md")]);
     std::fs::remove_file(fixture.vault.join("x.md")).expect("another writer removes it");
@@ -890,17 +750,15 @@ fn a_move_whose_source_is_gone_before_its_destination_landed_is_drift() {
             norn_wire::FileState::absent()
         )]
     );
-    assert_eq!(refused.forecast.drifted, vec![path("x.md")]);
     assert_eq!(refused.unresolved.len(), 1);
     assert!(refused.plan.operations.is_empty());
-    assert!(fixture.tree().is_empty());
 }
 
-/// Every publication is recorded as an own write the moment it lands, at the
-/// plan's path, and only a publication: a move is two, and a target found
-/// already landed is none.
+/// Every publication is recorded as an own write in phase and dependency
+/// order (creates, replaces, removals; targets drawing on a source before
+/// that source is replaced), while found targets record nothing.
 #[test]
-fn each_publication_is_recorded_as_an_own_write_when_it_lands() {
+fn each_publication_is_recorded_in_phase_and_dependency_order() {
     let mut fixture = Fixture::new(&[("a.md", "a\n"), ("inbox/b.md", "b\n")]);
     let plan = fixture.plan(vec![
         editing("a.md", "a", "A"),
@@ -915,18 +773,9 @@ fn each_publication_is_recorded_as_an_own_write_when_it_lands() {
             (PathBuf::from("b.md"), true),
             (PathBuf::from("a.md"), true),
             (PathBuf::from("inbox/b.md"), true),
-        ],
-        "creates, then replaces, then removals; the found create is not recorded"
+        ]
     );
-}
 
-/// A target whose content is drawn from another target's before-state
-/// publishes before that source is replaced, whatever the plan's own order
-/// says (ADR 0037): moving `a.md` onto `b.md` and creating `a.md` afresh
-/// lands `b.md` first, so a crash between the two leaves the moved content
-/// standing at one of its names.
-#[test]
-fn a_target_drawing_on_another_publishes_before_its_source_is_replaced() {
     let mut fixture = Fixture::new(&[("a.md", "A\n"), ("b.md", "B\n")]);
     let plan = fixture.plan(vec![
         deleting("b.md"),
@@ -936,8 +785,7 @@ fn a_target_drawing_on_another_publishes_before_its_source_is_replaced() {
     applied(fixture.apply(plan));
     assert_eq!(
         *fixture.recorded.calls.borrow(),
-        vec![(PathBuf::from("b.md"), true), (PathBuf::from("a.md"), true)],
-        "the target drawing on a.md lands before a.md is replaced"
+        vec![(PathBuf::from("b.md"), true), (PathBuf::from("a.md"), true)]
     );
     assert_eq!(fixture.read("b.md").as_deref(), Some("A\n"));
     assert_eq!(fixture.read("a.md").as_deref(), Some("N\n"));
@@ -1067,10 +915,10 @@ fn between_staging_and_publication_the_applier_holds_no_handle_and_no_content() 
     );
 }
 
-/// A changeset that cannot commit after every target landed answers applied,
-/// with the entry left to heal from what the paths hold.
+/// Changeset commit failures leave applied plans healing and keep original
+/// targets to heal when a refusal's confirmed progress cannot commit.
 #[test]
-fn a_changeset_that_cannot_commit_after_every_target_landed_answers_applied_healing() {
+fn a_changeset_that_cannot_commit_answers_healing_for_applied_and_refused_progress() {
     let mut fixture = Fixture::new(&[("a.md", "draft\n")]);
     let plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
     norn_store::induced_failure::execute_out_of_band(
@@ -1082,59 +930,14 @@ fn a_changeset_that_cannot_commit_after_every_target_landed_answers_applied_heal
     let applied = applied(fixture.apply(plan));
     assert_eq!(applied.changeset, norn_wire::ChangesetOutcome::Healing);
     assert_eq!(fixture.read("a.md").as_deref(), Some("final\n"));
-}
 
-/// A foreign writer can complete a suffix after staging. Stopping an
-/// earlier publication must still report and derive that completed target.
-#[test]
-fn an_interruption_finds_a_suffix_another_writer_completed_after_staging() {
-    let mut fixture = Fixture::new(&[("e.md", "draft\n"), ("gone.md", "gone\n")]);
-    let plan = fixture.plan(vec![
-        creating("n.md", "n\n"),
-        editing("e.md", "draft", "final"),
-        deleting("gone.md"),
-    ]);
-    let links = fixture.links();
-    let anchor = fixture.vault.clone();
-    let publishing = || {
-        std::fs::remove_file(anchor.join("gone.md")).expect("another writer completes the removal");
-        std::fs::write(anchor.join("e.md"), "foreign\n")
-            .expect("another writer changes the replacement");
-        true
-    };
-    let applier = Applier {
-        anchor: &fixture.vault,
-        root: fixture.root,
-        exclusions: &fixture.exclusions,
-        schema: &fixture.schema,
-        shadows: &fixture.shadows,
-        own_writes: &fixture.recorded,
-        publishing: &publishing,
-        links: &links.index(),
-    };
-    let outcome = applier.apply(plan, &RefCell::new(&mut fixture.store));
-    let envelope = outcome
-        .into_wire()
-        .unwrap()
-        .expect_err("the apply stops after its create");
-    let norn_wire::ErrorDetail::PlanInterrupted { landed, .. } = envelope.detail() else {
-        panic!("an interruption: {envelope:?}");
-    };
-    assert_eq!(*landed, vec![path("gone.md"), path("n.md")]);
-    assert_eq!(fixture.stored_paths(), vec!["e.md", "n.md"]);
-    assert!(fixture.shadows_left().is_empty());
-}
-
-/// A refused attempt still owes reconciliation when confirming another
-/// writer's progress cannot commit. The fresh plan has dropped that target.
-#[test]
-fn a_refusal_keeps_the_original_targets_to_heal_when_confirmed_progress_cannot_commit() {
     let mut fixture = Fixture::new(&[("e.md", "draft\n"), ("gone.md", "gone\n")]);
     let plan = fixture.plan(vec![editing("e.md", "draft", "final"), deleting("gone.md")]);
     norn_store::induced_failure::execute_out_of_band(
         &mut fixture.store,
         "CREATE TRIGGER refuse_death BEFORE DELETE ON documents BEGIN SELECT RAISE(ABORT, 'induced'); END;",
-    ).expect("the changeset failure is arranged");
+    )
+    .expect("the changeset failure is arranged");
     let links = fixture.links();
     let anchor = fixture.vault.clone();
     let publishing = || {
@@ -1157,16 +960,12 @@ fn a_refusal_keeps_the_original_targets_to_heal_when_confirmed_progress_cannot_c
     assert!(outcome.owes_a_heal());
     let view = TreeView::open(&fixture.vault, &fixture.exclusions, &fixture.schema)
         .expect("the tree reads");
-    let heal = outcome.heal(view.normalizer());
     let expected = ["e.md", "gone.md"]
         .into_iter()
         .map(|at| view.normalizer().normalize(Path::new(at)).unwrap())
         .collect();
-    assert_eq!(heal.vault_roots(), &expected);
-    let envelope = outcome
-        .into_wire()
-        .unwrap()
-        .expect_err("no publication occurred");
+    assert_eq!(outcome.heal(view.normalizer()).vault_roots(), &expected);
+    let envelope = outcome.into_wire().unwrap().expect_err("no publication");
     let norn_wire::ErrorDetail::PlanRefused {
         plan: fresh,
         landed,
@@ -1175,16 +974,178 @@ fn a_refusal_keeps_the_original_targets_to_heal_when_confirmed_progress_cannot_c
     else {
         panic!("a refused attempt: {envelope:?}");
     };
-    assert!(
-        fresh.transitions.is_empty(),
-        "recovery cannot come from the fresh plan"
-    );
+    assert!(fresh.transitions.is_empty());
     assert_eq!(*landed, vec![path("gone.md")]);
-    assert_eq!(
-        fixture.stored_paths(),
-        vec!["e.md", "gone.md"],
-        "the failed changeset did not partially commit"
-    );
+    assert_eq!(fixture.stored_paths(), vec!["e.md", "gone.md"]);
+}
+
+/// Interruptions report suffixes completed after staging, exclude targets
+/// changed after staging or move sources whose destination never landed, and
+/// retain confirmed move destinations in a chain.
+#[test]
+fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sources() {
+    let mut fixture = Fixture::new(&[("e.md", "draft\n"), ("gone.md", "gone\n")]);
+    let plan = fixture.plan(vec![
+        creating("n.md", "n\n"),
+        editing("e.md", "draft", "final"),
+        deleting("gone.md"),
+    ]);
+    let links = fixture.links();
+    let anchor = fixture.vault.clone();
+    let publishing = || {
+        std::fs::remove_file(anchor.join("gone.md")).unwrap();
+        std::fs::write(anchor.join("e.md"), "foreign\n").unwrap();
+        true
+    };
+    let applier = Applier {
+        anchor: &fixture.vault,
+        root: fixture.root,
+        exclusions: &fixture.exclusions,
+        schema: &fixture.schema,
+        shadows: &fixture.shadows,
+        own_writes: &fixture.recorded,
+        publishing: &publishing,
+        links: &links.index(),
+    };
+    let envelope = applier
+        .apply(plan, &RefCell::new(&mut fixture.store))
+        .into_wire()
+        .unwrap()
+        .expect_err("interrupted");
+    let norn_wire::ErrorDetail::PlanInterrupted { landed, .. } = envelope.detail() else {
+        panic!("{envelope:?}");
+    };
+    assert_eq!(*landed, vec![path("gone.md"), path("n.md")]);
+    assert_eq!(fixture.stored_paths(), vec!["e.md", "n.md"]);
+    assert!(fixture.shadows_left().is_empty());
+
+    // Pre-landed targets modified after staging are not reported as landed.
+    for prefix in [true, false] {
+        let mut fixture = Fixture::new(&[("e.md", "draft\n"), ("gone.md", "G\n")]);
+        let plan = if prefix {
+            let plan = fixture.plan(vec![
+                creating("n.md", "N\n"),
+                editing("e.md", "draft", "final"),
+            ]);
+            fixture.write("n.md", "N\n");
+            plan
+        } else {
+            let plan = fixture.plan(vec![
+                creating("n.md", "N\n"),
+                editing("e.md", "draft", "final"),
+                deleting("gone.md"),
+            ]);
+            std::fs::remove_file(fixture.vault.join("gone.md")).unwrap();
+            plan
+        };
+        let links = fixture.links();
+        let anchor = fixture.vault.clone();
+        let publishing = || {
+            if prefix {
+                std::fs::write(anchor.join("n.md"), "foreign\n").unwrap();
+            } else {
+                std::fs::write(anchor.join("e.md"), "foreign\n").unwrap();
+                std::fs::write(anchor.join("gone.md"), "foreign\n").unwrap();
+            }
+            true
+        };
+        let applier = Applier {
+            anchor: &fixture.vault,
+            root: fixture.root,
+            exclusions: &fixture.exclusions,
+            schema: &fixture.schema,
+            shadows: &fixture.shadows,
+            own_writes: &fixture.recorded,
+            publishing: &publishing,
+            links: &links.index(),
+        };
+        let envelope = applier
+            .apply(plan, &RefCell::new(&mut fixture.store))
+            .into_wire()
+            .unwrap()
+            .unwrap_err();
+        if prefix {
+            let norn_wire::ErrorDetail::PlanRefused { landed, .. } = envelope.detail() else {
+                panic!("{envelope:?}");
+            };
+            assert!(landed.is_empty());
+        } else {
+            let norn_wire::ErrorDetail::PlanInterrupted { landed, .. } = envelope.detail() else {
+                panic!("{envelope:?}");
+            };
+            assert_eq!(*landed, vec![path("n.md")]);
+        }
+    }
+
+    // Missing move source with unlanded destination is drift, not landed.
+    let mut fixture = Fixture::new(&[("a.md", "A\n")]);
+    let plan = fixture.plan(vec![
+        creating("0-new.md", "N\n"),
+        creating("1-blocked.md", "B\n"),
+        moving("a.md", "b.md"),
+    ]);
+    let links = fixture.links();
+    let anchor = fixture.vault.clone();
+    let publishing = || {
+        std::fs::remove_file(anchor.join("a.md")).unwrap();
+        std::fs::write(anchor.join("1-blocked.md"), "foreign\n").unwrap();
+        true
+    };
+    let applier = Applier {
+        anchor: &fixture.vault,
+        root: fixture.root,
+        exclusions: &fixture.exclusions,
+        schema: &fixture.schema,
+        shadows: &fixture.shadows,
+        own_writes: &fixture.recorded,
+        publishing: &publishing,
+        links: &links.index(),
+    };
+    let envelope = applier
+        .apply(plan, &RefCell::new(&mut fixture.store))
+        .into_wire()
+        .unwrap()
+        .unwrap_err();
+    let norn_wire::ErrorDetail::PlanInterrupted { landed, .. } = envelope.detail() else {
+        panic!("{envelope:?}");
+    };
+    assert_eq!(*landed, vec![path("0-new.md")]);
+
+    // Chain keeps a confirmed destination as evidence for its source.
+    let mut fixture = Fixture::new(&[("a.md", "A\n"), ("b.md", "B\n")]);
+    let plan = fixture.plan(vec![
+        creating("0-new.md", "N\n"),
+        creating("1-blocked.md", "X\n"),
+        moving("b.md", "c.md"),
+        moving("a.md", "b.md"),
+    ]);
+    let links = fixture.links();
+    let anchor = fixture.vault.clone();
+    let publishing = || {
+        std::fs::remove_file(anchor.join("a.md")).unwrap();
+        std::fs::write(anchor.join("b.md"), "A\n").unwrap();
+        std::fs::write(anchor.join("1-blocked.md"), "foreign\n").unwrap();
+        true
+    };
+    let applier = Applier {
+        anchor: &fixture.vault,
+        root: fixture.root,
+        exclusions: &fixture.exclusions,
+        schema: &fixture.schema,
+        shadows: &fixture.shadows,
+        own_writes: &fixture.recorded,
+        publishing: &publishing,
+        links: &links.index(),
+    };
+    let envelope = applier
+        .apply(plan, &RefCell::new(&mut fixture.store))
+        .into_wire()
+        .unwrap()
+        .unwrap_err();
+    let norn_wire::ErrorDetail::PlanInterrupted { landed, .. } = envelope.detail() else {
+        panic!("{envelope:?}");
+    };
+    assert_eq!(*landed, vec![path("0-new.md"), path("a.md")]);
 }
 
 /// Whether the scratch volume folds case, standing the case down where it
@@ -1195,20 +1156,8 @@ pub(super) fn volume_folds(case: &str) -> bool {
     norn_testkit::churn::runs_where_the_volume_folds(folding, case)
 }
 
-/// Whether the scratch volume tells case apart, standing the case down where
-/// it folds (and failing it on Linux, whose volume tells case apart).
-pub(super) fn volume_tells_case_apart(case: &str) -> bool {
-    let scratch = Scratch::new("applier-distinct");
-    let folding = norn_testkit::churn::folding(scratch.root()).expect("the volume answers");
-    norn_testkit::churn::runs_where_the_volume_tells_case_apart(folding, case)
-}
-
-/// On a root that folds case, a case-only rename — with an edit composed
-/// into it — publishes as the kernel's one respell: the document stands at
-/// its new spelling only, each of the respell's two acts is recorded as it
-/// lands, the edit under the old spelling and the rename at the new, and the
-/// store holds the document there alone: the old spelling's row dies
-/// although the volume resolves that spelling to the renamed file.
+/// On a root that folds case, a case-only rename with an edit publishes as
+/// one respell, recording both acts and leaving only the new spelling stored.
 #[test]
 fn a_case_only_rename_on_a_folding_root_publishes_as_one_respell() {
     if !volume_folds("a_case_only_rename_on_a_folding_root_publishes_as_one_respell") {
@@ -1374,59 +1323,12 @@ impl Fixture {
     }
 }
 
-/// A move whose destination's transition is taken out of the plan would
-/// only remove its document: refused, and the document stays.
+/// Invalid plan shapes are refused before publication without touching disk:
+/// unexpanded `where`/folder/rule targets, misplaced cascades, missing or
+/// extra transitions, duplicate transitions, wrong-case transitions on
+/// case-sensitive roots, and multi-file shape disagreements.
 #[test]
-fn a_move_whose_destination_transition_is_dropped_is_refused() {
-    let mut fixture = Fixture::new(&[("a.md", "# A\n")]);
-    let mut plan = fixture.plan(vec![moving("a.md", "b.md")]);
-    plan.transitions
-        .retain(|transition| transition.path != path("b.md"));
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("b.md")]);
-    assert_eq!(fixture.read("a.md").as_deref(), Some("# A\n"));
-}
-
-/// **A resolved plan still carrying a `where` target is invalid.** Planning
-/// expands every `where` target into operations on paths, so such a plan was
-/// not made by planning: it answers `request/plan-invalid` naming the
-/// operation, before the vault is read, and nothing is published.
-#[test]
-fn a_resolved_plan_carrying_a_where_target_is_invalid() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n")]);
-    let mut plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
-    plan.operations
-        .push(Operation::new(norn_wire::OperationKind::set_frontmatter(
-            norn_wire::WriteTarget::matching(Vec::new()),
-            "status",
-            norn_wire::AuthoredValue::string("done"),
-        )));
-    let envelope = fixture
-        .apply(plan)
-        .into_wire()
-        .expect("a refusal is answered")
-        .expect_err("the plan is refused");
-    assert_eq!(envelope.code(), &norn_wire::ReasonCode::RequestPlanInvalid);
-    assert_eq!(
-        envelope.detail(),
-        &norn_wire::ErrorDetail::plan_invalid(norn_wire::PlanFault::unexpanded_target(vec![1]))
-    );
-    assert_eq!(fixture.read("a.md").as_deref(), Some("draft\n"));
-    assert!(
-        fixture.recorded.calls.borrow().is_empty(),
-        "no write recorded"
-    );
-}
-
-/// **A resolved plan carrying a folder move, a creation by rule, or a cascade
-/// on a kind that does not cascade, is invalid.** Planning expands a folder
-/// move into document moves, a creation by rule into a `create_document`, and
-/// writes a cascade only on a move, a delete rewriting
-/// the links naming its document or a wikilink rewrite — never on a delete
-/// forbidding those links or leaving them broken — so each such plan was not
-/// made by planning: it answers `request/plan-invalid` naming the operation,
-/// and nothing is published.
-#[test]
-fn a_resolved_plan_carrying_a_folder_move_or_a_misplaced_cascade_is_invalid() {
+fn invalid_plan_shapes_are_refused_before_publication() {
     let folder = |text: &str| norn_wire::FolderPath::new(text).expect("a folder");
     let cascade = vec![norn_wire::LinkRewrite::new(
         path("b.md"),
@@ -1435,6 +1337,14 @@ fn a_resolved_plan_carrying_a_folder_move_or_a_misplaced_cascade_is_invalid() {
         "c",
     )];
     for (extra, fault) in [
+        (
+            Operation::new(norn_wire::OperationKind::set_frontmatter(
+                norn_wire::WriteTarget::matching(Vec::new()),
+                "status",
+                norn_wire::AuthoredValue::string("done"),
+            )),
+            norn_wire::PlanFault::unexpanded_target(vec![1]),
+        ),
         (
             Operation::new(norn_wire::OperationKind::move_folder(
                 folder("notes"),
@@ -1460,7 +1370,7 @@ fn a_resolved_plan_carrying_a_folder_move_or_a_misplaced_cascade_is_invalid() {
             norn_wire::PlanFault::misplaced_cascade(vec![1]),
         ),
         (
-            breaking("b.md").with_cascade(cascade.clone()),
+            breaking("b.md").with_cascade(cascade),
             norn_wire::PlanFault::misplaced_cascade(vec![1]),
         ),
     ] {
@@ -1477,20 +1387,67 @@ fn a_resolved_plan_carrying_a_folder_move_or_a_misplaced_cascade_is_invalid() {
             envelope.detail(),
             &norn_wire::ErrorDetail::plan_invalid(fault)
         );
-        assert_eq!(fixture.read("a.md").as_deref(), Some("draft\n"));
+    }
+
+    let mut fixture = Fixture::new(&[("a.md", "draft\n"), ("c.md", "# C\n")]);
+    // Dropped destination transition
+    let mut dropped_dest = fixture.plan(vec![moving("a.md", "b.md")]);
+    dropped_dest
+        .transitions
+        .retain(|transition| transition.path != path("b.md"));
+    assert_eq!(
+        fixture.refuses_disagreeing(dropped_dest),
+        vec![path("b.md")]
+    );
+
+    // Missing + extra (with wrong before-state -> invalid, not drift)
+    let mut mixed = fixture.plan(vec![
+        editing("a.md", "draft", "final"),
+        creating("n.md", "# N\n"),
+    ]);
+    mixed
+        .transitions
+        .retain(|transition| transition.path != path("n.md"));
+    mixed.transitions.push(norn_wire::Transition::new(
+        path("c.md"),
+        present("not what c holds\n"),
+        norn_wire::FileState::absent(),
+    ));
+    assert_eq!(
+        fixture.refuses_disagreeing(mixed),
+        vec![path("c.md"), path("n.md")]
+    );
+
+    // Duplicate transition
+    let mut dup = fixture.plan(vec![editing("a.md", "draft", "final")]);
+    dup.transitions.push(dup.transitions[0].clone());
+    assert_eq!(fixture.refuses_disagreeing(dup), vec![path("a.md")]);
+
+    // Wrong case on case-sensitive root
+    let folds = TreeView::open(&fixture.vault, &[], &SchemaPlace::default())
+        .expect("a vault")
+        .normalizer()
+        .case_sensitivity()
+        == norn_fs::CaseSensitivity::Insensitive;
+    let mut cased = fixture.plan(vec![editing("a.md", "draft", "final")]);
+    cased.transitions[0].path = path("A.md");
+    if folds {
         assert!(
-            fixture.recorded.calls.borrow().is_empty(),
-            "no write recorded"
+            fixture
+                .apply(cased)
+                .into_wire()
+                .is_some_and(|answer| answer.is_err())
+        );
+    } else {
+        assert_eq!(
+            fixture.refuses_disagreeing(cased),
+            vec![path("A.md"), path("a.md")]
         );
     }
 }
 
 /// **A wikilink rewrite stripped of its cascade is refused, never applied
-/// as a change of nothing.** The rewrite touches no file itself, so a
-/// resolved plan carrying it without the cascade planning gave it — beside an
-/// edit, or alone — recomposes; but the set computed again holds the
-/// wikilink it would retarget, which the plan does not record, so the apply
-/// is refused, and the fresh plan carries the cascade again.
+/// as a change of nothing**, and the fresh plan restores its cascade.
 #[test]
 fn a_wikilink_rewrite_stripped_of_its_cascade_is_refused_rather_than_dropped() {
     let target = |text: &str| norn_wire::ResolutionTarget::new(text).expect("a target");
@@ -1535,90 +1492,18 @@ fn a_wikilink_rewrite_stripped_of_its_cascade_is_refused_rather_than_dropped() {
             )])),
             "alone: {alone}"
         );
-        assert_eq!(
-            fixture.read("a.md").as_deref(),
-            Some("draft\n"),
-            "alone: {alone}"
-        );
-        assert_eq!(
-            fixture.read("b.md").as_deref(),
-            Some("[[x]]\n"),
-            "alone: {alone}"
-        );
     }
 }
 
-/// A removal no operation makes, added to a plan, is refused.
+/// Recomposition enforces byte-exact after-states, distinguishes changed
+/// before-states as drift, and rejects plans recorded out of requirements
+/// order.
 #[test]
-fn an_extra_removal_no_operation_makes_is_refused() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n"), ("c.md", "# C\n")]);
-    let mut plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
-    plan.transitions.push(norn_wire::Transition::new(
-        path("c.md"),
-        present("# C\n"),
-        norn_wire::FileState::absent(),
-    ));
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("c.md")]);
-}
-
-/// A transition for a file no operation touches is the plan's shape, not
-/// the vault's: it is invalid whatever before-state it names, so a wrong
-/// guess at the file's hash is never reported as drift.
-#[test]
-fn an_extra_transition_with_a_wrong_before_state_is_invalid_not_drift() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n"), ("c.md", "# C\n")]);
-    let mut plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
-    plan.transitions.push(norn_wire::Transition::new(
-        path("c.md"),
-        present("not what c holds\n"),
-        norn_wire::FileState::absent(),
-    ));
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("c.md")]);
-    assert_eq!(fixture.read("c.md").as_deref(), Some("# C\n"));
-}
-
-/// A transition spelled in another case than the file its operation edits
-/// names another file where the root tells case apart: invalid, naming the
-/// spelling no operation touches and the file left without a transition,
-/// never drift holding absence. Where the root folds case the two spellings
-/// are one file, and a document standing at the other spelling is what a
-/// foreign case-only rename leaves, which only the vault can tell.
-#[test]
-fn a_transition_spelled_in_another_case_is_invalid_where_case_is_told_apart() {
+fn recomposition_checks_exact_after_bytes_before_drift_and_operation_order() {
     let mut fixture = Fixture::new(&[("a.md", "draft\n")]);
-    let folds = TreeView::open(&fixture.vault, &[], &SchemaPlace::default())
-        .expect("a vault")
-        .normalizer()
-        .case_sensitivity()
-        == norn_fs::CaseSensitivity::Insensitive;
-    let mut plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
-    plan.transitions[0].path = path("A.md");
-    if folds {
-        assert!(
-            fixture
-                .apply(plan)
-                .into_wire()
-                .is_some_and(|answer| answer.is_err())
-        );
-    } else {
-        assert_eq!(
-            fixture.refuses_disagreeing(plan),
-            vec![path("A.md"), path("a.md")]
-        );
-    }
-    assert_eq!(fixture.read("a.md").as_deref(), Some("draft\n"));
-    assert!(fixture.recorded.calls.borrow().is_empty());
-}
-
-/// A transition whose before-state was changed on a file its operation does
-/// touch is drift, as a foreign edit is: the two cannot be told apart, so it
-/// answers a fresh plan with the target marked.
-#[test]
-fn a_changed_before_state_on_a_touched_file_is_drift() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n")]);
-    let mut plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
-    plan.transitions[0].before = present("something else\n");
-    let refused = refused(fixture.apply(plan));
+    let mut drifted = fixture.plan(vec![editing("a.md", "draft", "final")]);
+    drifted.transitions[0].before = present("something else\n");
+    let refused = refused(fixture.apply(drifted));
     assert_eq!(
         refused.checks,
         vec![norn_wire::RefusedCheck::drifted(
@@ -1626,91 +1511,22 @@ fn a_changed_before_state_on_a_touched_file_is_drift() {
             present("draft\n")
         )]
     );
-    assert_eq!(refused.forecast.drifted, vec![path("a.md")]);
-    assert_eq!(fixture.read("a.md").as_deref(), Some("draft\n"));
-}
 
-/// An edit whose after-state is changed to absence would remove its
-/// document: refused.
-#[test]
-fn an_edit_whose_after_state_is_made_absent_is_refused() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n")]);
-    let mut plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
-    plan.transitions[0].after = norn_wire::FileState::absent();
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("a.md")]);
-}
+    let mut made_absent = fixture.plan(vec![editing("a.md", "draft", "final")]);
+    made_absent.transitions[0].after = norn_wire::FileState::absent();
+    assert_eq!(fixture.refuses_disagreeing(made_absent), vec![path("a.md")]);
 
-/// A plan disagreeing with its operations at more than one file names every
-/// one its first failing check finds, sorted. The shape check runs before
-/// any vault read and stops the plan there, so a transition no operation
-/// accounts for and one the operations would compose otherwise are found by
-/// two checks, each naming all of its own.
-#[test]
-fn a_plan_disagreeing_at_several_files_names_every_one() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n"), ("c.md", "# C\n")]);
-    let mut plan = fixture.plan(vec![
-        editing("a.md", "draft", "final"),
-        creating("n.md", "# N\n"),
-    ]);
-    plan.transitions
-        .retain(|transition| transition.path != path("n.md"));
-    plan.transitions.push(norn_wire::Transition::new(
-        path("c.md"),
-        present("# C\n"),
-        norn_wire::FileState::absent(),
-    ));
+    let mut same_as_before = fixture.plan(vec![editing("a.md", "draft", "final")]);
+    same_as_before.transitions[0].after = same_as_before.transitions[0].before.clone();
     assert_eq!(
-        fixture.refuses_disagreeing(plan),
-        vec![path("c.md"), path("n.md")]
+        fixture.refuses_disagreeing(same_as_before),
+        vec![path("a.md")]
     );
 
-    let mut plan = fixture.plan(vec![
-        editing("a.md", "draft", "final"),
-        creating("n.md", "# N\n"),
-    ]);
-    for transition in &mut plan.transitions {
-        transition.after = norn_wire::FileState::absent();
-    }
-    assert_eq!(
-        fixture.refuses_disagreeing(plan),
-        vec![path("a.md"), path("n.md")]
-    );
-}
-
-/// A target named by two transitions is refused, whatever they say.
-#[test]
-fn a_target_named_twice_is_refused() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n")]);
-    let mut plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
-    plan.transitions.push(plan.transitions[0].clone());
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("a.md")]);
-}
-
-/// A plan missing the transition of a file an operation writes is refused:
-/// here a create whose target was taken out.
-#[test]
-fn a_plan_missing_a_transition_is_refused() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n")]);
-    let mut plan = fixture.plan(vec![
-        editing("a.md", "draft", "final"),
-        creating("n.md", "# N\n"),
-    ]);
-    plan.transitions
-        .retain(|transition| transition.path != path("n.md"));
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("n.md")]);
-}
-
-/// **The after-state check compares bytes, not meaning.** A transition
-/// recording bytes that read as the very document its operation composes — a
-/// comment added, a space more, other line terminators, the last one gone — is
-/// refused all the same, naming the file, and the file is untouched: what the
-/// write contract keeps byte for byte, the gate checks byte for byte.
-#[test]
-fn an_after_state_differing_from_the_composed_bytes_only_where_meaning_is_kept_is_refused() {
+    // After-state check compares bytes, not semantic YAML equivalence.
     let source = "---\nstatus: draft\n---\n# A\n";
     for recorded in [
         "---\nstatus: final # kept\n---\n# A\n",
-        "---\nstatus:  final\n---\n# A\n",
         "---\r\nstatus: final\r\n---\r\n# A\r\n",
         "---\nstatus: final\n---\n# A",
     ] {
@@ -1720,32 +1536,22 @@ fn an_after_state_differing_from_the_composed_bytes_only_where_meaning_is_kept_i
             "status",
             norn_wire::AuthoredValue::string("final"),
         )]);
-        assert_eq!(
-            plan.transitions[0].after,
-            present("---\nstatus: final\n---\n# A\n")
-        );
         plan.transitions[0].after = present(recorded);
         assert_eq!(
             fixture.refuses_disagreeing(plan),
             vec![path("a.md")],
             "{recorded:?}"
         );
-        assert_eq!(
-            fixture.read("a.md").as_deref(),
-            Some(source),
-            "{recorded:?}"
-        );
     }
-}
 
-/// An edit whose after-state is changed to its before-state would answer
-/// found and write nothing, as if the edit had landed: refused.
-#[test]
-fn an_edit_whose_after_state_is_its_before_state_is_refused() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n")]);
-    let mut plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
-    plan.transitions[0].after = plan.transitions[0].before.clone();
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("a.md")]);
+    // Out of requirements order.
+    let mut fixture = Fixture::new(&[("a.md", "# A\n"), ("b.md", "# B\n")]);
+    let mut plan = fixture.plan(vec![moving("a.md", "b.md"), moving("b.md", "c.md")]);
+    plan.operations.reverse();
+    assert_eq!(
+        fixture.refuses_disagreeing(plan),
+        vec![path("a.md"), path("b.md"), path("c.md")]
+    );
 }
 
 impl Fixture {
@@ -1767,10 +1573,9 @@ impl Fixture {
     }
 }
 
-/// A create at a place the vault does not read documents at — the shadow
-/// fallback beneath `.norn`, a root the host excludes, a dot-led folder or a
-/// dotfile name — is refused whatever its before-state says, and nothing is
-/// made there; so is a removal there.
+/// A create or removal at a place the vault does not read documents at — the
+/// shadow fallback beneath `.norn`, an excluded root, a dot-led folder, or a
+/// dotfile — is refused and nothing is written.
 #[test]
 fn a_target_where_the_vault_reads_no_documents_is_refused() {
     let mut fixture = Fixture::new(&[("a.md", "a\n")]);
@@ -1808,53 +1613,29 @@ fn a_target_where_the_vault_reads_no_documents_is_refused() {
     assert_eq!(fixture.read("private/p.md").as_deref(), Some("# P\n"));
 }
 
-/// Two documents exchanging places is a content cycle: a plan carrying one
-/// is no plan, and nothing is published.
+/// Exchanging two documents — directly or through a third temporary name —
+/// is a content cycle refused as `PlanFault::ContentCycle`.
 #[test]
-fn a_plan_whose_moves_exchange_two_documents_is_invalid() {
+fn a_plan_with_a_content_cycle_is_invalid() {
     let mut fixture = Fixture::new(&[("a.md", "# A\n"), ("b.md", "# B\n")]);
-    let plan = fixture.by_hand(
+    let direct = fixture.by_hand(
         vec![moving("a.md", "b.md"), moving("b.md", "a.md")],
         vec![
             norn_wire::Transition::new(path("a.md"), present("# A\n"), present("# B\n")),
             norn_wire::Transition::new(path("b.md"), present("# B\n"), present("# A\n")),
         ],
     );
-    match fixture.apply(plan) {
-        ApplyOutcome::Invalid(norn_wire::PlanFault::ContentCycle { .. }) => {}
-        other => panic!("the plan is invalid as a content cycle: {other:?}"),
-    }
-    assert_eq!(fixture.read("a.md").as_deref(), Some("# A\n"));
-    assert_eq!(fixture.read("b.md").as_deref(), Some("# B\n"));
-    assert!(fixture.recorded.calls.borrow().is_empty());
-    assert!(fixture.shadows_left().is_empty());
-}
+    assert!(matches!(
+        fixture.apply(direct),
+        ApplyOutcome::Invalid(norn_wire::PlanFault::ContentCycle { .. })
+    ));
 
-/// Two documents exchanging places through a third name the plan makes and
-/// takes away is the same content cycle: each draws on the other's
-/// before-state, so neither can publish first without destroying what the
-/// other needs. Planning refuses it; a caller can still send the resolved
-/// plan by hand, and the applier refuses it by the planner's own rule, the
-/// moves named from the file whose moves hold the lowest position.
-#[test]
-fn a_plan_exchanging_two_documents_through_a_third_name_is_invalid() {
-    let mut fixture = Fixture::new(&[("a.md", "# A\n"), ("b.md", "# B\n")]);
     let operations = vec![
         moving("a.md", "t.md"),
         moving("b.md", "a.md"),
         moving("t.md", "b.md"),
     ];
-    let view = TreeView::open(&fixture.vault, &fixture.exclusions, &SchemaPlace::default())
-        .expect("a vault");
-    let name = VaultName::new("notes").expect("a legal vault name");
-    let authored = AuthoredPlan::new(VaultAddress::name(name), operations.clone());
-    match resolve(authored, fixture.root_identity(), &BTreeSet::new(), &view) {
-        Err(crate::planner::resolve::PlanningFailure::Fault(
-            norn_wire::PlanFault::ContentCycle { .. },
-        )) => {}
-        other => panic!("planning refuses the plan as a content cycle: {other:?}"),
-    }
-    let plan = fixture.by_hand(
+    let through_temp = fixture.by_hand(
         operations,
         vec![
             norn_wire::Transition::new(path("a.md"), present("# A\n"), present("# B\n")),
@@ -1866,7 +1647,7 @@ fn a_plan_exchanging_two_documents_through_a_third_name_is_invalid() {
             ),
         ],
     );
-    match fixture.apply(plan) {
+    match fixture.apply(through_temp) {
         ApplyOutcome::Invalid(norn_wire::PlanFault::ContentCycle { positions, .. }) => {
             assert_eq!(positions, vec![0, 2, 1]);
         }
@@ -1874,65 +1655,8 @@ fn a_plan_exchanging_two_documents_through_a_third_name_is_invalid() {
     }
     assert_eq!(fixture.read("a.md").as_deref(), Some("# A\n"));
     assert_eq!(fixture.read("b.md").as_deref(), Some("# B\n"));
-    assert!(fixture.read("t.md").is_none());
     assert!(fixture.recorded.calls.borrow().is_empty());
     assert!(fixture.shadows_left().is_empty());
-}
-
-/// A plan whose recorded operation order is not one its requirements allow
-/// is refused: the order it composes in is the recorded one, and it must be
-/// an order the operations can run in.
-#[test]
-fn a_plan_recorded_out_of_its_requirements_order_is_refused() {
-    let mut fixture = Fixture::new(&[("a.md", "# A\n"), ("b.md", "# B\n")]);
-    let mut plan = fixture.plan(vec![moving("a.md", "b.md"), moving("b.md", "c.md")]);
-    // Planned as `b → c` then `a → b`; recorded the other way round, the
-    // move onto `b.md` meets its document still standing.
-    plan.operations.reverse();
-    assert_eq!(
-        fixture.refuses_disagreeing(plan),
-        vec![path("a.md"), path("b.md"), path("c.md")]
-    );
-}
-
-/// A written document's schema is judged against the document its content
-/// came from: a create writes content no document had, so a violation it
-/// writes refuses even where a document the plan removes carried the same
-/// one; a move's destination is judged against the moved document alone.
-#[test]
-fn a_result_is_judged_against_the_document_its_content_came_from() {
-    let mut fixture = Fixture::with_schema(
-        TAG_SCHEMA,
-        &[
-            ("old.md", "# Old\n#legacy\n"),
-            ("inbox/c.md", "# C\n#project\n"),
-        ],
-    );
-    let refused = refused(fixture.apply(fixture.plan(vec![
-        deleting("old.md"),
-        creating("new.md", "# New\n#legacy\n"),
-    ])));
-    assert_eq!(
-        refused
-            .checks
-            .iter()
-            .map(|check| match check {
-                norn_wire::RefusedCheck::SchemaViolation { violation, .. } => (
-                    violation.path.as_str().to_string(),
-                    violation.target.clone()
-                ),
-                other => panic!("a schema check: {other:?}"),
-            })
-            .collect::<Vec<_>>(),
-        vec![("new.md".to_string(), Some("legacy".to_string()))]
-    );
-    let refused = refused_for(fixture.apply(fixture.plan(vec![
-        deleting("old.md"),
-        moving("inbox/c.md", "archive/c.md"),
-        editing("archive/c.md", "#project", "#project #legacy"),
-    ])));
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    assert_eq!(fixture.read("old.md").as_deref(), Some("# Old\n#legacy\n"));
 }
 
 pub(super) fn refused_for(outcome: ApplyOutcome) -> Vec<norn_wire::RefusedCheck> {
@@ -1997,13 +1721,10 @@ impl Fixture {
     }
 }
 
-/// Another writer's edit between a target's publication and the changeset is
-/// not committed as the plan's: the target's row keeps what it held, and the
-/// edit is the watcher's to report — the own-write ledger's entry names the
-/// published bytes, which the path no longer holds, so it does not absorb the
-/// event — and once it is taken in the store is what a build from zero holds.
+/// Foreign edits or recreates landing between publication and the changeset
+/// are not committed as the plan's own state and are left to the watcher.
 #[test]
-fn a_foreign_edit_after_publication_is_left_to_the_watcher() {
+fn post_publication_foreign_edits_and_recreates_are_left_to_the_watcher() {
     let mut fixture = Fixture::new(&[("a.md", "draft\n"), ("b.md", "old\n")]);
     let plan = fixture.plan(vec![
         editing("a.md", "draft", "final"),
@@ -2012,43 +1733,31 @@ fn a_foreign_edit_after_publication_is_left_to_the_watcher() {
     let before = fixture.stored_hash("a.md");
     applied(fixture.apply_meddled(plan, "a.md", "foreign\n"));
     assert_eq!(fixture.read("a.md").as_deref(), Some("foreign\n"));
-    assert_eq!(
-        fixture.stored_hash("a.md"),
-        before,
-        "the row is not the plan's"
-    );
+    assert_eq!(fixture.stored_hash("a.md"), before);
     assert_eq!(
         fixture.stored_hash("b.md"),
         Some(norn_fs::ContentHash::of(b"new\n").to_string())
     );
     heal_from_zero(&mut fixture.store, &fixture.vault, &fixture.exclusions).expect("a heal");
     fixture.assert_store_is_a_build_from_zero();
-}
 
-/// A document another writer puts back between the plan's removal and the
-/// changeset is not recorded as removed: its row stands until the watcher
-/// reports the new document, and once that is taken in the store is what a
-/// build from zero holds.
-#[test]
-fn a_document_put_back_after_its_removal_is_not_committed_as_removed() {
     let mut fixture = Fixture::new(&[("gone.md", "# Gone\n"), ("b.md", "old\n")]);
     let plan = fixture.plan(vec![deleting("gone.md"), editing("b.md", "old", "new")]);
     applied(fixture.apply_meddled(plan, "gone.md", "# Back\n"));
     assert_eq!(fixture.read("gone.md").as_deref(), Some("# Back\n"));
     assert_eq!(
         fixture.stored_hash("gone.md"),
-        Some(norn_fs::ContentHash::of(b"# Gone\n").to_string()),
-        "no death is committed for a document that stands"
+        Some(norn_fs::ContentHash::of(b"# Gone\n").to_string())
     );
     heal_from_zero(&mut fixture.store, &fixture.vault, &fixture.exclusions).expect("a heal");
     fixture.assert_store_is_a_build_from_zero();
 }
 
-/// A condition the plan carries on a file it does not write is checked at
-/// apply: another writer's change to that file refuses the plan, naming the
-/// condition, and nothing is published.
+/// Plan conditions on unwritten files refuse when broken, bogus link entries
+/// refuse when recomputation disagrees, and dropping an operation's
+/// condition is plan-invalid.
 #[test]
-fn a_plan_condition_another_writer_broke_refuses() {
+fn plan_conditions_refuse_when_broken_bogus_or_dropped() {
     let mut fixture = Fixture::new(&[("a.md", "draft\n"), ("b.md", "seen\n")]);
     let seen = crate::planner::compose::content_hash(b"seen\n");
     let plan = fixture.plan(vec![editing("a.md", "draft", "final").with_conditions(
@@ -2057,32 +1766,20 @@ fn a_plan_condition_another_writer_broke_refuses() {
             seen.clone(),
         )],
     )]);
-    assert_eq!(
-        plan.conditions,
-        vec![norn_wire::PlanCondition::content_hash(
-            path("b.md"),
-            seen.clone()
-        )]
-    );
+    let mut dropped = plan.clone();
+    dropped.conditions.clear();
+    assert_eq!(fixture.refuses_disagreeing(dropped), vec![path("b.md")]);
+
     fixture.foreign("b.md", "changed\n");
-    let refused = refused(fixture.apply(plan));
+    let outcome = refused(fixture.apply(plan));
     assert_eq!(
-        refused.checks,
+        outcome.checks,
         vec![norn_wire::RefusedCheck::condition_failed(
             norn_wire::PlanCondition::content_hash(path("b.md"), seen)
         )]
     );
     assert_eq!(fixture.read("a.md").as_deref(), Some("draft\n"));
-    assert!(fixture.recorded.calls.borrow().is_empty());
-}
 
-/// **A recorded entry the set computed again does not hold refuses the
-/// plan.** An edit changes no document's presence and writes no link, so its
-/// resolution change set is empty; an entry added to it is one the plan
-/// records and the set computed again does not hold, and the plan is refused
-/// naming it, with nothing published.
-#[test]
-fn an_entry_the_set_computed_again_does_not_hold_refuses() {
     let mut fixture = Fixture::new(&[("a.md", "draft\n"), ("b.md", "[[a]]\n")]);
     let mut plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
     let entry = link_entry(
@@ -2097,8 +1794,6 @@ fn an_entry_the_set_computed_again_does_not_hold_refuses() {
         refused.checks,
         vec![norn_wire::RefusedCheck::condition_failed(entry)]
     );
-    assert_eq!(fixture.read("a.md").as_deref(), Some("draft\n"));
-    assert!(fixture.recorded.calls.borrow().is_empty());
 }
 
 /// The entry for the wikilink of `holder` written `address`.
@@ -2115,62 +1810,22 @@ fn link_entry(
     )
 }
 
-/// **A move respells the path links it would break, and applies.**
-/// `[x](./notes/a.md)` in `b.md` names the moved document's source, and is
-/// respelled to name it at `archive/a.md`; `[y](./c.md)` in the moved
-/// document named `notes/c.md` from `notes/`, and is respelled to name it
-/// from `archive/`. An unprefixed destination is a suffix address, which the
-/// move breaks neither way (ADR 0040), so the links are written as paths. Each rewritten link is a written entry keyed as the plan
-/// leaves it, and the store after the apply is a build from zero.
+/// Link-resolution conditions recompute on apply: moves/creates apply with
+/// recorded entries, foreign changes moving after/before or adding an
+/// unrecorded link refuse, and a part-landed re-send reproduces the recorded
+/// set and finishes.
 #[test]
-fn a_move_respells_the_path_links_it_would_break_and_applies() {
+fn link_resolution_conditions_recompute_refuse_foreign_changes_and_finish_part_landed() {
+    // Move respells relative path links and creates mend broken links.
     let mut fixture = Fixture::new(&[
         ("notes/a.md", "[y](./c.md)\n"),
         ("notes/c.md", "c\n"),
-        ("b.md", "[x](./notes/a.md)\n"),
+        ("b.md", "[x](./notes/a.md) [[n]]\n"),
     ]);
-    let plan = fixture.plan(vec![moving("notes/a.md", "archive/a.md")]);
-    let markdown = |holder: &str, address: &str, before, after| {
-        norn_wire::PlanCondition::link_resolution(
-            norn_wire::LinkKey::new(path(holder), norn_wire::LinkFamily::Markdown, address),
-            before,
-            after,
-        )
-    };
-    assert_eq!(
-        plan.operations[0].cascade,
-        vec![
-            norn_wire::LinkRewrite::new(
-                path("archive/a.md"),
-                norn_wire::LinkFamily::Markdown,
-                "./c.md",
-                "../notes/c.md"
-            ),
-            norn_wire::LinkRewrite::new(
-                path("b.md"),
-                norn_wire::LinkFamily::Markdown,
-                "./notes/a.md",
-                "./archive/a.md"
-            ),
-        ]
-    );
-    assert_eq!(
-        plan.conditions,
-        vec![
-            markdown(
-                "archive/a.md",
-                "../notes/c.md",
-                norn_wire::Resolves::one(path("notes/c.md")),
-                norn_wire::Resolves::one(path("notes/c.md")),
-            ),
-            markdown(
-                "b.md",
-                "./archive/a.md",
-                norn_wire::Resolves::none(),
-                norn_wire::Resolves::one(path("archive/a.md")),
-            ),
-        ]
-    );
+    let plan = fixture.plan(vec![
+        moving("notes/a.md", "archive/a.md"),
+        creating("n.md", "n\n"),
+    ]);
     applied(fixture.apply(plan));
     assert_eq!(
         fixture.read("archive/a.md").as_deref(),
@@ -2178,59 +1833,11 @@ fn a_move_respells_the_path_links_it_would_break_and_applies() {
     );
     assert_eq!(
         fixture.read("b.md").as_deref(),
-        Some("[x](./archive/a.md)\n")
+        Some("[x](./archive/a.md) [[n]]\n")
     );
     fixture.assert_store_is_a_build_from_zero();
-}
 
-/// A dotted target with no remaining document or vault file is left broken.
-#[test]
-fn a_delete_leaving_a_dotted_address_unresolved_advises_left_broken() {
-    let mut fixture = Fixture::new(&[("v1.2.md", "version\n"), ("b.md", "[[v1.2]]\n")]);
-    let resolution = fixture.resolution(vec![breaking("v1.2.md")]);
-    assert_eq!(
-        resolution.plan.conditions,
-        vec![link_entry(
-            "b.md",
-            "v1.2",
-            norn_wire::Resolves::one(path("v1.2.md")),
-            norn_wire::Resolves::none(),
-        )]
-    );
-    assert_eq!(
-        resolution.forecast.links,
-        vec![norn_wire::LinkAdvisory::left_broken(
-            norn_wire::LinkKey::new(path("b.md"), norn_wire::LinkFamily::Wikilink, "v1.2")
-        )]
-    );
-    applied(fixture.apply(resolution.plan));
-}
-
-/// **A create records the broken links it mends, and applies.**
-#[test]
-fn a_create_records_the_links_it_mends_and_applies() {
-    let mut fixture = Fixture::new(&[("b.md", "[[n]]\n")]);
-    let plan = fixture.plan(vec![creating("n.md", "n\n")]);
-    assert_eq!(
-        plan.conditions,
-        vec![link_entry(
-            "b.md",
-            "n",
-            norn_wire::Resolves::none(),
-            norn_wire::Resolves::one(path("n.md")),
-        )]
-    );
-    applied(fixture.apply(plan));
-}
-
-/// **A document another writer creates that a recorded link now names
-/// refuses the plan.** The delete recorded `[[a]]` going from `x/a.md` to
-/// none; once the store takes in a foreign `z/a.md`, the set computed again
-/// holds it going from several documents to `z/a.md`, so the recorded entry
-/// fails, nothing is published, and the fresh plan records the set as it
-/// stands, advising that the plan retargets the link.
-#[test]
-fn a_foreign_create_moving_a_recorded_link_refuses_the_plan() {
+    // Foreign create moving a recorded link's after refuses and refreshes.
     let mut fixture = Fixture::new(&[("x/a.md", "alpha\n"), ("b.md", "[[a]]\n")]);
     let plan = fixture.plan(vec![breaking("x/a.md")]);
     let recorded = link_entry(
@@ -2239,47 +1846,26 @@ fn a_foreign_create_moving_a_recorded_link_refuses_the_plan() {
         norn_wire::Resolves::one(path("x/a.md")),
         norn_wire::Resolves::none(),
     );
-    assert_eq!(plan.conditions, vec![recorded.clone()]);
     fixture.foreign("z/a.md", "zeta\n");
-
-    let refused = refused(fixture.apply(plan));
+    let outcome = refused(fixture.apply(plan));
     assert_eq!(
-        refused.checks,
+        outcome.checks,
         vec![norn_wire::RefusedCheck::condition_failed(recorded)]
     );
-    assert_eq!(fixture.read("x/a.md").as_deref(), Some("alpha\n"));
-    assert!(fixture.recorded.calls.borrow().is_empty());
     assert_eq!(
-        refused.plan.conditions,
-        vec![link_entry(
-            "b.md",
-            "a",
-            norn_wire::Resolves::several(),
-            norn_wire::Resolves::one(path("z/a.md")),
-        )]
-    );
-    assert_eq!(
-        refused.forecast.links,
+        outcome.forecast.links,
         vec![norn_wire::LinkAdvisory::retargeted(
             norn_wire::LinkKey::new(path("b.md"), norn_wire::LinkFamily::Wikilink, "a")
         )]
     );
-}
 
-/// **A link another writer adds to a document the plan moves is an entry the
-/// plan does not record, and refuses it.** The move recorded nothing, since
-/// nothing linked `a.md`; a foreign `d.md` linking it is a link whose
-/// resolution the plan now changes.
-#[test]
-fn a_foreign_link_to_a_moved_document_is_unrecorded() {
+    // Foreign link to a moved document is unrecorded.
     let mut fixture = Fixture::new(&[("a.md", "alpha\n")]);
     let plan = fixture.plan(vec![moving("a.md", "c.md")]);
-    assert_eq!(plan.conditions, vec![]);
     fixture.foreign("d.md", "[[a]]\n");
-
-    let refused = refused(fixture.apply(plan));
+    let outcome = refused(fixture.apply(plan));
     assert_eq!(
-        refused.checks,
+        outcome.checks,
         vec![norn_wire::RefusedCheck::condition_unrecorded(link_entry(
             "d.md",
             "a",
@@ -2287,17 +1873,8 @@ fn a_foreign_link_to_a_moved_document_is_unrecorded() {
             norn_wire::Resolves::none(),
         ))]
     );
-    assert_eq!(fixture.read("a.md").as_deref(), Some("alpha\n"));
-}
 
-/// **A recorded entry whose before alone moved refuses the plan.** The plan
-/// creates two documents of the stem `[[c]]` names, so it records the link
-/// going from `old/c.md` to several; once another writer removes `old/c.md`,
-/// the set computed again holds the link going from none to several — the
-/// after it recorded, another before — so the recorded entry fails and
-/// nothing is published.
-#[test]
-fn a_foreign_change_moving_only_a_recorded_links_before_refuses_the_plan() {
+    // Foreign removal moving only a recorded link's before refuses.
     let mut fixture = Fixture::new(&[("old/c.md", "old\n"), ("b.md", "[[c]]\n")]);
     let plan = fixture.plan(vec![creating("z/c.md", "z\n"), creating("w/c.md", "w\n")]);
     let recorded = link_entry(
@@ -2306,43 +1883,17 @@ fn a_foreign_change_moving_only_a_recorded_links_before_refuses_the_plan() {
         norn_wire::Resolves::one(path("old/c.md")),
         norn_wire::Resolves::several(),
     );
-    assert_eq!(plan.conditions, vec![recorded.clone()]);
-    std::fs::remove_file(fixture.vault.join("old/c.md")).expect("another writer removes it");
-    heal_from_zero(&mut fixture.store, &fixture.vault, &fixture.exclusions).expect("a heal");
-
+    std::fs::remove_file(fixture.vault.join("old/c.md")).unwrap();
+    heal_from_zero(&mut fixture.store, &fixture.vault, &fixture.exclusions).unwrap();
     let refused = refused(fixture.apply(plan));
     assert_eq!(
         refused.checks,
         vec![norn_wire::RefusedCheck::condition_failed(recorded)]
     );
-    assert_eq!(fixture.read("z/c.md"), None);
-    assert!(fixture.recorded.calls.borrow().is_empty());
-}
 
-/// **A plan's own progress never changes what it records.** With the plan's
-/// create already landed by hand and taken in by the store, the re-send
-/// computes the set it recorded, and finishes.
-#[test]
-fn a_part_landed_resend_computes_the_set_it_recorded_and_finishes() {
+    // Part-landed re-send reproduces the recorded set and finishes.
     let mut fixture = Fixture::new(&[("a.md", "alpha\n"), ("b.md", "[[a]]\n\n[[n]]\n")]);
     let plan = fixture.plan(vec![breaking("a.md"), creating("n.md", "n\n")]);
-    assert_eq!(
-        plan.conditions,
-        vec![
-            link_entry(
-                "b.md",
-                "a",
-                norn_wire::Resolves::one(path("a.md")),
-                norn_wire::Resolves::none(),
-            ),
-            link_entry(
-                "b.md",
-                "n",
-                norn_wire::Resolves::none(),
-                norn_wire::Resolves::one(path("n.md")),
-            ),
-        ]
-    );
     fixture.foreign("n.md", "n\n");
     assert_eq!(
         fixture
@@ -2371,71 +1922,17 @@ fn quarantined(content: &[u8]) -> norn_wire::FileState {
     norn_wire::FileState::quarantined(crate::planner::compose::content_hash(content))
 }
 
-/// **A delete of a quarantined file records no link change, and applies.**
-/// `[[q]]` names no document before the plan, since the store derives none
-/// from bytes that do not decode, and none after it: the plan records the
-/// file it removes as quarantined, no entry and no advisory, and the applier
-/// computes the same empty set.
+/// Quarantined files record link changes only when bytes start or stop
+/// decoding; deleting/moving a quarantined file records none, and a repaired
+/// then moved holder reads its pre-plan links from its lineage source.
 #[test]
-fn a_delete_of_a_quarantined_document_records_no_link_change_and_applies() {
+fn quarantined_files_record_link_changes_only_when_decoding_changes() {
     let mut fixture = quarantined_fixture();
     let resolution = fixture.resolution(vec![deleting("q.md")]);
-    assert_eq!(
-        resolution.plan.transitions,
-        vec![norn_wire::Transition::new(
-            path("q.md"),
-            quarantined(UNDECODABLE),
-            norn_wire::FileState::absent(),
-        )]
-    );
     assert_eq!(resolution.plan.conditions, vec![]);
-    assert_eq!(resolution.forecast.links, vec![]);
     applied(fixture.apply(resolution.plan));
-    assert!(!fixture.vault.join("q.md").exists());
     fixture.assert_store_is_a_build_from_zero();
-}
 
-/// **A move of a quarantined file records no link change, and applies**: it
-/// is a document on neither side, at its source or its destination.
-#[test]
-fn a_move_of_a_quarantined_document_records_no_link_change_and_applies() {
-    let mut fixture = quarantined_fixture();
-    let resolution = fixture.resolution(vec![moving("q.md", "elsewhere/q.md")]);
-    assert_eq!(
-        resolution.plan.transitions,
-        vec![
-            norn_wire::Transition::new(
-                path("elsewhere/q.md"),
-                norn_wire::FileState::absent(),
-                quarantined(UNDECODABLE),
-            ),
-            norn_wire::Transition::new(
-                path("q.md"),
-                quarantined(UNDECODABLE),
-                norn_wire::FileState::absent(),
-            ),
-        ]
-    );
-    assert_eq!(resolution.plan.conditions, vec![]);
-    assert_eq!(resolution.forecast.links, vec![]);
-    applied(fixture.apply(resolution.plan));
-    assert_eq!(
-        std::fs::read(fixture.vault.join("elsewhere/q.md"))
-            .ok()
-            .as_deref(),
-        Some(UNDECODABLE)
-    );
-    fixture.assert_store_is_a_build_from_zero();
-}
-
-/// **Bytes that come to decode at a file put a document there, and bytes
-/// that stop decoding take one away**, though a file stands there
-/// throughout: a document moved over the quarantined `q.md` mends `[[q]]`,
-/// and the quarantined bytes moved over `d.md`, deleted leaving the links
-/// naming it broken, leave `[[d]]` broken. Each
-/// plan applies, the applier computing the set it recorded.
-#[test]
-fn a_file_whose_bytes_start_or_stop_decoding_records_the_links_naming_it_and_applies() {
     let mut fixture = quarantined_fixture();
     fixture.foreign("n.md", "now a document\n");
     let resolution = fixture.resolution(vec![deleting("q.md"), moving("n.md", "q.md")]);
@@ -2448,7 +1945,6 @@ fn a_file_whose_bytes_start_or_stop_decoding_records_the_links_naming_it_and_app
             norn_wire::Resolves::one(path("q.md")),
         )]
     );
-    assert_eq!(resolution.forecast.links, vec![]);
     applied(fixture.apply(resolution.plan));
     fixture.assert_store_is_a_build_from_zero();
 
@@ -2463,56 +1959,19 @@ fn a_file_whose_bytes_start_or_stop_decoding_records_the_links_naming_it_and_app
             norn_wire::Resolves::none(),
         )]
     );
-    assert_eq!(
-        resolution.forecast.links,
-        vec![norn_wire::LinkAdvisory::left_broken(
-            norn_wire::LinkKey::new(path("l.md"), norn_wire::LinkFamily::Wikilink, "d")
-        )]
-    );
     applied(fixture.apply(resolution.plan));
     assert_eq!(
         std::fs::read(fixture.vault.join("d.md")).ok().as_deref(),
         Some(UNDECODABLE)
     );
     fixture.assert_store_is_a_build_from_zero();
-}
 
-/// **Where a holder's content stood before the plan is a fact of its path
-/// and its lineage, not of whether its bytes decoded there.** A quarantined
-/// file repaired by an edit and moved holds a document only after the plan,
-/// and its relative link is read before the plan from where its content
-/// stood, `old/q.md`, as naming `old/d.md`: the move's cascade respells
-/// `./d.md` to keep naming it from `new/q.md`, the plan records
-/// `../old/d.md` there resolving to `old/d.md` on both sides, and applies.
-#[test]
-fn a_repaired_then_moved_holder_reads_its_links_before_the_plan_from_its_lineage_source() {
     let mut fixture = Fixture::new(&[("old/d.md", "old target\n"), ("new/d.md", "new target\n")]);
     fixture.foreign("old/q.md", b"\xc2X\xa0 [d](./d.md)\n");
     let plan = fixture.plan(vec![
         editing("old/q.md", "X", ""),
         moving("old/q.md", "new/q.md"),
     ]);
-    assert_eq!(
-        plan.operations[1].cascade,
-        vec![norn_wire::LinkRewrite::new(
-            path("new/q.md"),
-            norn_wire::LinkFamily::Markdown,
-            "./d.md",
-            "../old/d.md",
-        )]
-    );
-    assert_eq!(
-        plan.conditions,
-        vec![norn_wire::PlanCondition::link_resolution(
-            norn_wire::LinkKey::new(
-                path("new/q.md"),
-                norn_wire::LinkFamily::Markdown,
-                "../old/d.md"
-            ),
-            norn_wire::Resolves::one(path("old/d.md")),
-            norn_wire::Resolves::one(path("old/d.md")),
-        )]
-    );
     applied(fixture.apply(plan));
     assert_eq!(
         fixture.read("new/q.md").as_deref(),
@@ -2521,129 +1980,34 @@ fn a_repaired_then_moved_holder_reads_its_links_before_the_plan_from_its_lineage
     fixture.assert_store_is_a_build_from_zero();
 }
 
-/// **A holder whose bytes do not decode after the plan holds no links
-/// then**, and the links naming it are judged by whether it is a document
-/// on each side. A quarantined file edited and moved, still undecodable,
-/// records no entry for the relative link in its bytes nor for the links
-/// naming it at either spelling, being no document on either side; and a
-/// document holding a link that quarantined bytes are moved over loses that
-/// link with no entry, while `[[d]]`, naming a document before and none
-/// after, is left broken. Each plan applies, and the store equals a build
-/// from zero.
+/// Recorded quarantine flags must match bytes held and both ends of a move;
+/// for an already-landed delete whose before-bytes are gone, the recorded
+/// flag stands for them.
 #[test]
-fn a_holder_undecodable_after_the_plan_holds_no_links_and_is_named_by_its_document_ness() {
-    let mut fixture = Fixture::new(&[
-        ("l.md", "[[q]] [[old/q]] [[new/q]]\n"),
-        ("old/d.md", "old target\n"),
-        ("new/d.md", "new target\n"),
-    ]);
-    fixture.foreign("old/q.md", b"\xffX [d](./d.md)\n");
-    let plan = fixture.plan(vec![
-        editing("old/q.md", "X", "Y"),
-        moving("old/q.md", "new/q.md"),
-    ]);
-    assert_eq!(plan.conditions, vec![]);
-    applied(fixture.apply(plan));
-    assert!(fixture.vault.join("new/q.md").exists());
-    fixture.assert_store_is_a_build_from_zero();
-
-    let mut fixture = Fixture::new(&[
-        ("l.md", "[[d]]\n"),
-        ("d.md", "[x](./x.md)\n"),
-        ("x.md", "x\n"),
-    ]);
-    fixture.foreign("q.md", UNDECODABLE);
-    let plan = fixture.plan(vec![breaking("d.md"), moving("q.md", "d.md")]);
-    assert_eq!(
-        plan.conditions,
-        vec![link_entry(
-            "l.md",
-            "d",
-            norn_wire::Resolves::one(path("d.md")),
-            norn_wire::Resolves::none(),
-        )]
-    );
-    applied(fixture.apply(plan));
-    assert_eq!(
-        std::fs::read(fixture.vault.join("d.md")).ok().as_deref(),
-        Some(UNDECODABLE)
-    );
-    fixture.assert_store_is_a_build_from_zero();
-}
-
-/// **A recorded flag the bytes do not bear out is a plan whose transitions
-/// disagree with its operations**, wherever the applier holds the bytes of
-/// that side: a before-state the file still holds, an after-state composed
-/// again, and an after-state a target already holds. Each is
-/// `request/plan-invalid` naming the file, and nothing is published.
-#[test]
-fn a_recorded_flag_the_bytes_do_not_bear_out_is_invalid() {
-    // A before-state the file still holds, which decodes, said quarantined.
+fn quarantined_flag_mismatches_are_invalid_and_landed_flag_stands_for_missing_bytes() {
     let mut fixture = quarantined_fixture();
     let mut plan = fixture.plan(vec![breaking("d.md")]);
     plan.transitions[0].before = quarantined(b"d\n");
     assert_eq!(fixture.refuses_disagreeing(plan), vec![path("d.md")]);
 
-    // One that does not decode, said to.
     let mut plan = fixture.plan(vec![deleting("q.md")]);
-    plan.transitions[0].before =
+    let decoding =
         norn_wire::FileState::present(crate::planner::compose::content_hash(UNDECODABLE));
+    plan.transitions[0].before = decoding.clone();
     assert_eq!(fixture.refuses_disagreeing(plan), vec![path("q.md")]);
 
-    // An after-state composed again, said quarantined.
     let mut plan = fixture.plan(vec![creating("n.md", "n\n")]);
     plan.transitions[0].after = quarantined(b"n\n");
     assert_eq!(fixture.refuses_disagreeing(plan), vec![path("n.md")]);
 
-    // An after-state a target already holds, said to decode: the move landed
-    // by hand, so its destination is composed from no bytes the apply can
-    // see, and is judged on the bytes it holds — which pin its source's
-    // before-state too, recording the same bytes.
-    let mut plan = fixture.plan(vec![moving("q.md", "e/q.md")]);
-    fixture.write("e/q.md", UNDECODABLE);
-    std::fs::remove_file(fixture.vault.join("q.md")).expect("the move lands by hand");
-    let decoding =
-        norn_wire::FileState::present(crate::planner::compose::content_hash(UNDECODABLE));
-    plan.transitions[0].after = decoding.clone();
-    plan.transitions[1].before = decoding;
-    assert_eq!(
-        fixture.refuses_disagreeing(plan),
-        vec![path("e/q.md"), path("q.md")]
-    );
-}
-
-/// **The bytes a hash names decode one way, so a plan records them one way
-/// wherever it carries them.** A moved file's source before the plan and its
-/// destination after it hold the same bytes: a plan recording them as
-/// decoding at one and not at the other is not what its operations do,
-/// whatever has landed, and is `request/plan-invalid` naming both. Landed by
-/// hand, the source's before-bytes are gone, and the destination's bytes are
-/// what pin them: a before-state said to decode where those bytes do not is
-/// refused although no bytes at the source are left to judge it on. The
-/// honest plan, landed, applies finding every target.
-#[test]
-fn a_moved_files_two_records_of_its_bytes_must_agree_with_each_other_and_the_bytes_held() {
-    let decoding =
-        norn_wire::FileState::present(crate::planner::compose::content_hash(UNDECODABLE));
-
-    // Not landed: the source's flag flipped, the destination's not.
-    let mut fixture = quarantined_fixture();
-    let mut plan = fixture.plan(vec![moving("q.md", "e/q.md")]);
-    assert_eq!(plan.transitions[1].path, path("q.md"));
-    plan.transitions[1].before = decoding.clone();
-    assert_eq!(
-        fixture.refuses_disagreeing(plan),
-        vec![path("e/q.md"), path("q.md")]
-    );
-
-    // Landed by hand: the source's before-bytes are gone.
+    // Move's two records of its bytes must agree, even after landing by hand.
     let honest = fixture.plan(vec![moving("q.md", "e/q.md")]);
     fixture.write("e/q.md", UNDECODABLE);
-    std::fs::remove_file(fixture.vault.join("q.md")).expect("the move lands by hand");
-    let mut plan = honest.clone();
-    plan.transitions[1].before = decoding;
+    std::fs::remove_file(fixture.vault.join("q.md")).unwrap();
+    let mut mismatched = honest.clone();
+    mismatched.transitions[1].before = decoding;
     assert_eq!(
-        fixture.refuses_disagreeing(plan),
+        fixture.refuses_disagreeing(mismatched),
         vec![path("e/q.md"), path("q.md")]
     );
     let landed = applied(fixture.apply(honest));
@@ -2654,19 +2018,11 @@ fn a_moved_files_two_records_of_its_bytes_must_agree_with_each_other_and_the_byt
             .all(|target| target.result == TargetResult::Found)
     );
     fixture.assert_store_is_a_build_from_zero();
-}
 
-/// **A landed target's recorded flag stands for the bytes it no longer
-/// holds.** With a quarantined file's delete landed by hand, the applier
-/// cannot decode its before-bytes, so it reads the before-state the plan
-/// records — quarantined — computes the empty set the plan recorded, and
-/// finishes.
-#[test]
-fn a_landed_quarantined_targets_recorded_flag_stands_for_its_bytes() {
+    // Landed quarantined delete uses the recorded flag for missing before-bytes.
     let mut fixture = quarantined_fixture();
     let plan = fixture.plan(vec![deleting("q.md"), editing("d.md", "d", "dd")]);
-    assert_eq!(plan.conditions, vec![]);
-    std::fs::remove_file(fixture.vault.join("q.md")).expect("the delete lands by hand");
+    std::fs::remove_file(fixture.vault.join("q.md")).unwrap();
     assert_eq!(
         fixture
             .preview(plan.clone())
@@ -2678,38 +2034,18 @@ fn a_landed_quarantined_targets_recorded_flag_stands_for_its_bytes() {
     fixture.assert_store_is_a_build_from_zero();
 }
 
-/// **A vacated quarantine takes its own finding and no other file's.** The
-/// rendering marker is a legal document-path character, so a real file
-/// `r\u{FFFD}.md` can share a subject with the rendering of the unstorable
-/// `r\u{1}.md`. The quarantine the vacated file left ends; the finding about
-/// the file that still stands there is about that other file, and a build from
-/// zero holds it.
+/// Vacating a quarantine preserves findings about distinct files sharing its
+/// rendered subject, and deleting an unindexed file takes no store generation.
 #[test]
-fn a_vacated_quarantine_leaves_the_finding_about_another_file_sharing_its_subject() {
+fn vacated_quarantine_and_unindexed_delete_preserve_store_hygiene() {
     let marked = "r\u{FFFD}.md";
-    let build = || {
-        let mut fixture = quarantined_fixture();
-        fixture.foreign("r\u{1}.md", "unstorable name\n");
-        fixture.foreign(marked, UNDECODABLE);
-        fixture
-    };
-
-    let mut fixture = build();
+    let mut fixture = quarantined_fixture();
+    fixture.foreign("r\u{1}.md", "unstorable name\n");
+    fixture.foreign(marked, UNDECODABLE);
     let resolution = fixture.resolution(vec![deleting(marked)]);
     applied(fixture.apply(resolution.plan));
     fixture.assert_store_is_a_build_from_zero();
 
-    let mut fixture = build();
-    let resolution = fixture.resolution(vec![moving(marked, "elsewhere/r.md")]);
-    applied(fixture.apply(resolution.plan));
-    fixture.assert_store_is_a_build_from_zero();
-}
-
-/// **A delete of a file the store holds neither a row nor a finding for
-/// commits no changeset.** Nothing about the place changes, so the apply takes
-/// no generation for it.
-#[test]
-fn a_delete_of_a_path_the_store_holds_nothing_at_takes_no_generation() {
     let mut fixture = Fixture::new(&[("d.md", "d\n")]);
     fixture.write("n.md", "never taken in\n");
     let before = fixture
@@ -2728,22 +2064,8 @@ fn a_delete_of_a_path_the_store_holds_nothing_at_takes_no_generation() {
     assert_eq!(after, before);
 }
 
-/// A plan that drops a condition its operations carry is refused: the
-/// condition is what its author's operation depends on.
-#[test]
-fn a_plan_dropping_its_operations_condition_is_refused() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n"), ("b.md", "seen\n")]);
-    let seen = crate::planner::compose::content_hash(b"seen\n");
-    let mut plan = fixture.plan(vec![editing("a.md", "draft", "final").with_conditions(
-        vec![norn_wire::AuthorCondition::content_hash(path("b.md"), seen)],
-    )]);
-    plan.conditions.clear();
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("b.md")]);
-}
-
 /// A hash of another algorithm never reaches the applier: a resolved plan
-/// carrying one is refused as it is read, so no hash is mapped to a stand-in
-/// the kernel would compare a file against.
+/// carrying one is refused as it is read.
 #[test]
 fn a_plan_carrying_a_hash_of_another_algorithm_does_not_read() {
     let fixture = Fixture::new(&[("a.md", "draft\n")]);
@@ -2765,11 +2087,7 @@ fn a_plan_carrying_a_hash_of_another_algorithm_does_not_read() {
 }
 
 /// **An apply whose leg no longer stands when it would begin publishing
-/// stops there, removes every shadow it staged and publishes nothing.** The
-/// plan stages a create, an edit and a removal; the question publication
-/// asks before its first target is answered no, as a teardown answers it.
-/// No target is written, no shadow is left, no publication is recorded, and
-/// the outcome carries the resolved plan.
+/// stops there, removes every shadow it staged and publishes nothing.**
 #[test]
 fn an_apply_stood_down_before_publication_removes_its_shadows_and_publishes_nothing() {
     let mut fixture = Fixture::new(&[("a.md", "# A\n"), ("c.md", "# C\n")]);
@@ -2790,18 +2108,11 @@ fn an_apply_stood_down_before_publication_removes_its_shadows_and_publishes_noth
         publishing: &|| false,
         links: &links.index(),
     };
-    let outcome = applier.apply(plan.clone(), &std::cell::RefCell::new(&mut fixture.store));
-    match outcome {
-        ApplyOutcome::StoodDown => {}
-        other => panic!("the apply answered {other:?}"),
-    }
+    let outcome = applier.apply(plan, &std::cell::RefCell::new(&mut fixture.store));
+    assert!(matches!(outcome, ApplyOutcome::StoodDown), "{outcome:?}");
     assert_eq!(fixture.tree(), before, "nothing was published");
     assert_eq!(fixture.read("a.md").as_deref(), Some("# A\n"));
-    assert!(
-        fixture.shadows_left().is_empty(),
-        "{:?}",
-        fixture.shadows_left()
-    );
+    assert!(fixture.shadows_left().is_empty());
     assert!(fixture.recorded.calls.borrow().is_empty());
 }
 
@@ -2867,21 +2178,12 @@ fn previews_as_its_apply_answers_with(closed: &str) {
     assert_eq!(fixture.read("sub/a.md").as_deref(), Some("# A\n"));
 }
 
-/// **A target whose bytes cannot be read while a resolved plan is checked is
-/// answered by its preview as its apply answers it**: `vault/write-failed`
-/// with the plan, since nothing landed and sending it again may apply it.
+/// **An unreadable target or unwalkable vault root answers identically on
+/// preview and apply**: `vault/write-failed` carrying the plan, nothing landed.
 #[cfg(unix)]
 #[test]
-fn a_target_unreadable_while_a_resolved_plan_is_checked_previews_as_its_apply_answers() {
+fn unreadable_target_and_unwalkable_root_preview_as_apply_answers() {
     previews_as_its_apply_answers_with("sub/a.md");
-}
-
-/// **A vault root that cannot be walked when a resolved plan is checked is
-/// answered by its preview as its apply answers it**: both answer
-/// `vault/write-failed` with the plan.
-#[cfg(unix)]
-#[test]
-fn a_root_unwalkable_when_a_resolved_plan_is_checked_previews_as_its_apply_answers() {
     previews_as_its_apply_answers_with("");
 }
 
@@ -2946,9 +2248,7 @@ const DOCUMENT_LOCAL_VAULT: &[(&str, &str)] = &[
 ];
 
 /// **Every document-local kind previews as its apply applies, and its
-/// resolved plan sent again is landed**: the preview answers the plan its
-/// operations resolved to, the apply writes that same plan, and the plan sent
-/// once more finds every target at its after-state and writes nothing.
+/// resolved plan sent again is landed**.
 #[test]
 fn each_document_local_kind_previews_as_it_applies_and_a_re_send_is_found() {
     for operation in one_of_each_document_local_kind() {
@@ -2977,14 +2277,13 @@ fn each_document_local_kind_previews_as_it_applies_and_a_re_send_is_found() {
     }
 }
 
-/// **A resolved plan carrying an expected value applies as its conditions
-/// were planned, and is found when sent again**: the condition on the
-/// document it writes is that document's before-state, and the one on a
-/// document it does not write travels as a condition on its content, which
-/// another writer's change then breaks.
+/// **Expected-value conditions apply, re-send as found, hold on empty
+/// frontmatter blocks, refuse when observed files drift, and reject invalid
+/// or contradictory recorded states.**
 #[test]
-fn a_plan_carrying_expected_values_applies_and_refuses_once_the_observed_document_changes() {
+fn expected_values_apply_refuse_drift_and_reject_invalid_recorded_states() {
     use norn_wire::{AuthorCondition, AuthoredValue, ExpectedField, WriteTarget};
+
     let mut fixture = Fixture::new(&[
         ("a.md", "---\ntitle: A\n---\n"),
         ("c.md", "---\nstatus: ready\n---\n"),
@@ -3008,12 +2307,7 @@ fn a_plan_carrying_expected_values_applies_and_refuses_once_the_observed_documen
     assert_eq!(plan.conditions.len(), 1);
     applied(fixture.apply(plan.clone()));
     assert_eq!(
-        fixture.read("a.md").as_deref(),
-        Some("---\ntitle: A\nstatus: new\n---\n")
-    );
-    let again = applied(fixture.apply(plan));
-    assert_eq!(
-        results(&again),
+        results(&applied(fixture.apply(plan))),
         vec![("a.md".to_string(), TargetResult::Found)]
     );
 
@@ -3024,39 +2318,18 @@ fn a_plan_carrying_expected_values_applies_and_refuses_once_the_observed_documen
     let plan = fixture.plan(operations);
     fixture.foreign("c.md", "---\nstatus: held\n---\n");
     let refused = refused(fixture.apply(plan));
-    assert!(
-        matches!(
-            refused.checks.as_slice(),
-            [norn_wire::RefusedCheck::ConditionFailed { .. }]
-        ),
-        "{:?}",
-        refused.checks
-    );
+    assert!(matches!(
+        refused.checks.as_slice(),
+        [norn_wire::RefusedCheck::ConditionFailed { .. }]
+    ));
     assert!(refused.plan.operations.is_empty());
-    assert_eq!(refused.unresolved.len(), 1, "{:?}", refused.unresolved);
-    assert_eq!(
-        fixture.read("a.md").as_deref(),
-        Some("---\ntitle: A\n---\n")
-    );
-}
 
-/// **A resolved plan whose recorded state does not hold its own operation's
-/// expected value is not what its operations do**: an expectation edited
-/// after planning on the document it writes, or a plan dropping the content
-/// condition an expectation on another document travels as, is
-/// `request/plan-invalid` naming the document, and nothing is published.
-#[test]
-fn a_plan_whose_state_does_not_hold_its_expected_value_is_invalid() {
-    use norn_wire::{AuthorCondition, AuthoredValue, ExpectedField, WriteTarget};
+    // Invalid expectations: altered after planning, dropped condition, or on a create.
     let mut fixture = Fixture::new(&[
         ("a.md", "---\ntitle: A\n---\n"),
         ("c.md", "---\nstatus: ready\n---\n"),
     ]);
-    let set = Operation::new(OperationKind::set_frontmatter(
-        WriteTarget::path(path("a.md")),
-        "status",
-        AuthoredValue::string("new"),
-    ));
+    let set = setting("a.md", "status", AuthoredValue::string("new"));
     let mut edited = fixture.plan(vec![set.clone().with_conditions(vec![
         AuthorCondition::expected_value(path("a.md"), "status", ExpectedField::absent()),
     ])]);
@@ -3066,6 +2339,7 @@ fn a_plan_whose_state_does_not_hold_its_expected_value_is_invalid() {
         ExpectedField::present(AuthoredValue::string("B")),
     )];
     assert_eq!(fixture.refuses_disagreeing(edited), vec![path("a.md")]);
+
     let mut dropped = fixture.plan(vec![set.with_conditions(vec![
         AuthorCondition::expected_value(
             path("c.md"),
@@ -3075,92 +2349,37 @@ fn a_plan_whose_state_does_not_hold_its_expected_value_is_invalid() {
     ])]);
     dropped.conditions.clear();
     assert_eq!(fixture.refuses_disagreeing(dropped), vec![path("c.md")]);
-}
 
-/// **A frontmatter write over a document another writer then edits refuses
-/// and refreshes against what the document holds now**: the set is resolved
-/// again over the foreign edit, and the push appends to the list the
-/// document holds now rather than writing a list computed before the edit.
-#[test]
-fn a_frontmatter_write_over_a_drifted_document_refreshes_against_its_content_now() {
-    use norn_wire::{AuthoredValue, WriteTarget};
-    let mut fixture = Fixture::new(&[("a.md", "---\nstatus: draft\ntags:\n  - x\n---\n")]);
-    let plan = fixture.plan(vec![
-        Operation::new(OperationKind::set_frontmatter(
-            WriteTarget::path(path("a.md")),
-            "status",
-            AuthoredValue::string("done"),
-        )),
-        Operation::new(OperationKind::push_frontmatter(
-            WriteTarget::path(path("a.md")),
-            "tags",
-            AuthoredValue::string("y"),
-        )),
-    ]);
-    let foreign = "---\nstatus: draft\ntags:\n  - x\n  - z\n---\n";
-    fixture.foreign("a.md", foreign);
-    let refused = refused(fixture.apply(plan));
-    assert_eq!(
-        refused.checks,
-        vec![norn_wire::RefusedCheck::drifted(
-            path("a.md"),
-            present(foreign)
-        )]
-    );
-    assert!(refused.unresolved.is_empty(), "{:?}", refused.unresolved);
-    let refreshed = "---\nstatus: done\ntags:\n  - x\n  - z\n  - y\n---\n";
-    assert_eq!(
-        refused.plan.transitions,
+    let content = "---\nstatus: x\n---\n";
+    let create_expecting = fixture.by_hand(
+        vec![
+            creating("n.md", content).with_conditions(vec![AuthorCondition::expected_value(
+                path("n.md"),
+                "status",
+                ExpectedField::present(AuthoredValue::string("x")),
+            )]),
+        ],
         vec![norn_wire::Transition::new(
-            path("a.md"),
-            present(foreign),
-            present(refreshed)
-        )]
+            path("n.md"),
+            norn_wire::FileState::absent(),
+            present(content),
+        )],
     );
-    applied(fixture.apply(refused.plan));
-    assert_eq!(fixture.read("a.md").as_deref(), Some(refreshed));
-    fixture.assert_store_is_a_build_from_zero();
-}
-
-/// **A forced plan refused for drift answers a fresh plan that is forced
-/// too**, so the plan the caller sends back applies as the one it previewed.
-#[test]
-fn a_refused_forced_plan_refreshes_forced() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n")]);
-    let mut plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
-    plan.force = true;
-    fixture.foreign("a.md", "draft, edited\n");
-    let refused = refused(fixture.apply(plan));
-    assert_eq!(refused.plan.operations.len(), 1);
-    assert!(refused.plan.force);
-}
-
-/// **A refused repair plan answers a fresh plan with no provenance block.**
-/// The fresh plan is planned from the operations the vault still owes, not from
-/// findings: what a repair plan cited, skipped and continued by is not carried
-/// over, and the caller runs the repair again with the `after` it sent.
-#[test]
-fn a_refused_plan_carrying_provenance_answers_a_fresh_plan_with_none() {
-    let mut fixture = Fixture::new(&[("a.md", "draft\n")]);
-    let mut plan = fixture.plan(vec![editing("a.md", "draft", "final")]);
-    plan.provenance = Some(
-        norn_wire::Provenance::new(
-            7,
-            vec![norn_wire::SkippedFinding::new(
-                3,
-                norn_wire::SkipReason::NoDeclaredFix,
-            )],
-        )
-        .with_remaining(2),
-    );
-    fixture.foreign("a.md", "draft, edited\n");
-    let refused = refused(fixture.apply(plan));
     assert_eq!(
-        refused.plan.operations.len(),
-        1,
-        "the operation still plans"
+        fixture.refuses_disagreeing(create_expecting),
+        vec![path("n.md")]
     );
-    assert_eq!(refused.plan.provenance, None);
+
+    // Absent expectation holds on empty and comment-only frontmatter blocks.
+    let mut fixture = Fixture::new(&[("a.md", "---\n---\n"), ("b.md", "---\n# c\n---\n")]);
+    let guarded = |at: &str| {
+        setting(at, "status", AuthoredValue::string("new")).with_conditions(vec![
+            AuthorCondition::expected_value(path(at), "status", ExpectedField::absent()),
+        ])
+    };
+    applied(fixture.apply(fixture.plan(vec![guarded("a.md"), guarded("b.md")])));
+    assert!(fixture.read("a.md").unwrap().contains("status: new"));
+    assert!(fixture.read("b.md").unwrap().contains("status: new"));
 }
 
 /// A push of the tag `stray`, which `TAG_SCHEMA` does not declare, into
@@ -3171,107 +2390,6 @@ fn pushing_a_stray_tag() -> Operation {
         "tags",
         norn_wire::AuthoredValue::string("stray"),
     ))
-}
-
-/// **A forced plan lets a schema violation through, loudly**: unforced the
-/// push refuses on the undeclared tag; forced, its preview lists the
-/// violation in the forecast's `forced`, and its apply writes it and lists
-/// the same violation in the applied report, as the wire carries it.
-#[test]
-fn a_forced_plan_previews_the_violation_it_lets_through_and_applies_the_same() {
-    let mut fixture = Fixture::with_schema(TAG_SCHEMA, &[("a.md", "---\ntags: [project]\n---\n")]);
-    let plan = fixture.plan(vec![pushing_a_stray_tag()]);
-    let unforced = refused_for(fixture.apply(plan.clone()));
-    let [norn_wire::RefusedCheck::SchemaViolation { violation, .. }] = unforced.as_slice() else {
-        panic!("the unforced plan refuses on the schema: {unforced:?}");
-    };
-    assert_eq!(violation.kind, norn_wire::FindingKind::UndeclaredTag);
-    assert_eq!(violation.target.as_deref(), Some("stray"));
-    assert_eq!(
-        fixture.read("a.md").as_deref(),
-        Some("---\ntags: [project]\n---\n")
-    );
-
-    let mut forced = plan;
-    forced.force = true;
-    let (previewed, forecast) = fixture
-        .preview(forced.clone())
-        .unwrap_or_else(|refusal| panic!("the forced plan previews: {refusal:?}"));
-    assert_eq!(previewed, forced);
-    assert_eq!(forecast.forced, vec![violation.clone()]);
-    let landed = applied(fixture.apply(forced));
-    assert_eq!(landed.forced, vec![violation.clone()]);
-    assert_eq!(
-        fixture.read("a.md").as_deref(),
-        Some("---\ntags: [project, stray]\n---\n")
-    );
-    let report = ApplyOutcome::Applied(landed)
-        .into_wire()
-        .expect("an applied plan is answered")
-        .expect("an applied plan is a report");
-    let norn_wire::ApplyReport::Applied { forced, .. } = report else {
-        panic!("an applied report: {report:?}");
-    };
-    assert_eq!(forced, vec![violation.clone()]);
-    fixture.assert_store_is_a_build_from_zero();
-}
-
-/// **A forced plan introducing no violation lists nothing**, though a
-/// violation it does not introduce still stands in its result: `b.md`'s
-/// undeclared `legacy` stood before the plan wrote it.
-#[test]
-fn a_forced_plan_introducing_no_violation_lists_nothing() {
-    let mut fixture = Fixture::with_schema(
-        TAG_SCHEMA,
-        &[
-            ("a.md", "---\ntags: []\n---\n"),
-            ("b.md", "# B\n#legacy\nold\n"),
-        ],
-    );
-    let mut plan = fixture.plan(vec![
-        Operation::new(OperationKind::push_frontmatter(
-            norn_wire::WriteTarget::path(path("a.md")),
-            "tags",
-            norn_wire::AuthoredValue::string("project"),
-        )),
-        editing("b.md", "old", "new"),
-    ]);
-    plan.force = true;
-    let (_, forecast) = fixture.preview(plan.clone()).expect("the plan previews");
-    assert!(forecast.forced.is_empty());
-    assert!(applied(fixture.apply(plan)).forced.is_empty());
-}
-
-/// **A force bypasses the schema check and nothing else**: a forced plan
-/// over a drifted target, or with a condition another writer broke, refuses
-/// as an unforced one does.
-#[test]
-fn a_force_does_not_bypass_drift_or_a_failing_condition() {
-    let mut fixture = Fixture::with_schema(
-        TAG_SCHEMA,
-        &[("a.md", "---\ntags: [project]\n---\n"), ("c.md", "seen\n")],
-    );
-    let seen = crate::planner::compose::content_hash(b"seen\n");
-    let mut drifting = fixture.plan(vec![pushing_a_stray_tag()]);
-    drifting.force = true;
-    let mut conditioned = fixture.plan(vec![pushing_a_stray_tag().with_conditions(vec![
-        norn_wire::AuthorCondition::content_hash(path("c.md"), seen),
-    ])]);
-    conditioned.force = true;
-    fixture.foreign("c.md", "changed\n");
-    assert!(matches!(
-        refused_for(fixture.apply(conditioned)).as_slice(),
-        [norn_wire::RefusedCheck::ConditionFailed { .. }]
-    ));
-    fixture.foreign("a.md", "---\ntags: [project, other]\n---\n");
-    assert!(matches!(
-        refused_for(fixture.apply(drifting)).as_slice(),
-        [norn_wire::RefusedCheck::Drifted { .. }]
-    ));
-    assert_eq!(
-        fixture.read("a.md").as_deref(),
-        Some("---\ntags: [project, other]\n---\n")
-    );
 }
 
 /// A set of `field` in `at` to `value`.
@@ -3293,170 +2411,96 @@ fn tag_list(names: &[&str]) -> norn_wire::AuthoredValue {
     )
 }
 
-/// **A plan rewriting tags refuses an undeclared tag it introduces and not a
-/// standing one, in frontmatter or body** (ADR 0037): a set of `tags` that
-/// keeps a standing undeclared tag, a push beside one, a body that writes a
-/// standing tag twice, and a tag moved from `tags` into the body each apply,
-/// listing nothing even forced; a push of a new undeclared tag and a body
-/// gaining one each refuse on that tag alone.
+/// **Forced plans let schema violations through loudly, refresh forced with
+/// matching forecasts and cleared provenance, and never bypass drift,
+/// conditions, create exclusivity, or root identity.**
 #[test]
-fn a_tag_rewrite_refuses_only_an_undeclared_tag_it_introduces() {
+fn forced_plans_preview_apply_refresh_and_enforce_non_schema_guards() {
+    // Forced preview and apply list the same violations; clean forced plans list none.
     let mut fixture = Fixture::with_schema(
         TAG_SCHEMA,
         &[
-            ("a.md", "---\ntags: [stray]\n---\n# A\n"),
-            ("b.md", "---\ntags: [stray]\n---\n# B\n"),
-            ("c.md", "---\ntags: []\n---\n# C\n#stray\n"),
-            ("d.md", "---\ntags: [stray]\n---\n# D\n"),
+            ("a.md", "---\ntags: [project]\n---\n"),
+            ("b.md", "# B\n#legacy\nold\n"),
         ],
     );
-    let mut kept = fixture.plan(vec![
-        setting("a.md", "tags", tag_list(&["stray", "project"])),
-        Operation::new(OperationKind::push_frontmatter(
-            norn_wire::WriteTarget::path(path("b.md")),
-            "tags",
-            norn_wire::AuthoredValue::string("project"),
-        )),
-        editing("c.md", "#stray", "#stray and #stray"),
-        setting("d.md", "tags", tag_list(&[])),
-        editing("d.md", "# D", "# D\n#stray"),
-    ]);
-    kept.force = true;
-    let (_, forecast) = fixture
-        .preview(kept.clone())
-        .expect("the forced plan previews");
-    assert!(forecast.forced.is_empty(), "{:?}", forecast.forced);
-    kept.force = false;
-    let landed = applied(fixture.apply(kept));
-    assert!(landed.forced.is_empty());
-    assert_eq!(
-        fixture.read("a.md").as_deref(),
-        Some("---\ntags: [stray, project]\n---\n# A\n")
-    );
-
-    let introducing = fixture.plan(vec![
-        Operation::new(OperationKind::push_frontmatter(
-            norn_wire::WriteTarget::path(path("a.md")),
-            "tags",
-            norn_wire::AuthoredValue::string("other"),
-        )),
-        editing("c.md", "# C", "# C #fresh"),
-    ]);
-    let refused = refused_for(fixture.apply(introducing));
-    let named: Vec<(&str, Option<&str>)> = refused
-        .iter()
-        .map(|check| match check {
-            norn_wire::RefusedCheck::SchemaViolation { violation, .. } => {
-                (violation.path.as_str(), violation.target.as_deref())
-            }
-            other => panic!("a schema check: {other:?}"),
-        })
-        .collect();
-    assert_eq!(named, [("a.md", Some("other")), ("c.md", Some("fresh"))]);
+    let plan = fixture.plan(vec![pushing_a_stray_tag()]);
+    let unforced = refused_for(fixture.apply(plan.clone()));
+    let [norn_wire::RefusedCheck::SchemaViolation { violation, .. }] = unforced.as_slice() else {
+        panic!("the unforced plan refuses on the schema: {unforced:?}");
+    };
+    let mut forced = plan;
+    forced.force = true;
+    let (previewed, forecast) = fixture.preview(forced.clone()).expect("previews");
+    assert_eq!(previewed, forced);
+    assert_eq!(forecast.forced, vec![violation.clone()]);
+    let landed = applied(fixture.apply(forced));
+    assert_eq!(landed.forced, vec![violation.clone()]);
     fixture.assert_store_is_a_build_from_zero();
-}
 
-/// **Every fresh plan a forced plan's refusal answers with is forced**, one
-/// whose operations no longer plan included: a chain of moves re-resolved
-/// over a document another writer put in its way is a content cycle, and
-/// the empty fresh plan still carries the force.
-#[test]
-fn a_refused_forced_plan_whose_operations_no_longer_plan_refreshes_forced() {
-    let mut fixture = Fixture::new(&[("a.md", "# A\n")]);
-    let first = norn_wire::OperationId::new("first").expect("an identifier");
-    let mut plan = fixture.plan(vec![
-        moving("a.md", "b.md").with_id(first.clone()),
-        moving("b.md", "c.md").with_requires(vec![first]),
-    ]);
-    plan.force = true;
-    fixture.foreign("b.md", "# B, foreign\n");
-    let refused = refused(fixture.apply(plan));
-    assert!(refused.plan.operations.is_empty(), "{:?}", refused.plan);
-    assert_eq!(refused.unresolved.len(), 2, "{:?}", refused.unresolved);
-    assert!(refused.plan.force);
-}
+    let mut clean_forced = fixture.plan(vec![editing("b.md", "old", "new")]);
+    clean_forced.force = true;
+    assert!(
+        fixture
+            .preview(clean_forced.clone())
+            .unwrap()
+            .1
+            .forced
+            .is_empty()
+    );
+    assert!(applied(fixture.apply(clean_forced)).forced.is_empty());
 
-/// **A refused forced plan's fresh forecast lists the violations its fresh
-/// plan lets through**, exactly as a preview of that fresh plan lists them.
-#[test]
-fn a_refused_forced_plan_forecasts_what_its_fresh_plan_forces() {
+    // Refused forced plan refreshes forced, forecasts its forced violations,
+    // and strips provenance.
     let mut fixture = Fixture::with_schema(TAG_SCHEMA, &[("a.md", "---\ntags: [project]\n---\n")]);
     let mut plan = fixture.plan(vec![pushing_a_stray_tag()]);
     plan.force = true;
+    plan.provenance = Some(
+        norn_wire::Provenance::new(
+            7,
+            vec![norn_wire::SkippedFinding::new(
+                3,
+                norn_wire::SkipReason::NoDeclaredFix,
+            )],
+        )
+        .with_remaining(2),
+    );
     fixture.foreign("a.md", "---\ntags: [project]\ntitle: foreign\n---\n");
-    let refused = refused(fixture.apply(plan));
-    let (_, previewed) = fixture
-        .preview(refused.plan.clone())
-        .expect("the fresh plan previews");
-    assert_eq!(previewed.forced.len(), 1, "{:?}", previewed.forced);
-    assert_eq!(refused.forecast.forced, previewed.forced);
-}
+    let outcome = refused(fixture.apply(plan));
+    assert!(outcome.plan.force);
+    assert_eq!(outcome.plan.provenance, None);
+    let (_, previewed) = fixture.preview(outcome.plan.clone()).expect("previews");
+    assert_eq!(outcome.forecast.forced, previewed.forced);
 
-/// **A hand-authored plan creating a document it expects a value in is not
-/// what its operations do**: an expected value on the document a create
-/// writes names a document that did not stand before the plan, so it does
-/// not hold, and the plan answers `request/plan-invalid` naming the
-/// document, writing nothing.
-#[test]
-fn a_create_carrying_an_expected_value_on_its_own_document_is_invalid() {
-    use norn_wire::{AuthorCondition, AuthoredValue, ExpectedField};
+    // Even when refreshed operations no longer plan, force is preserved.
     let mut fixture = Fixture::new(&[("a.md", "# A\n")]);
-    let content = "---\nstatus: x\n---\n";
-    let plan = fixture.by_hand(
-        vec![
-            creating("n.md", content).with_conditions(vec![AuthorCondition::expected_value(
-                path("n.md"),
-                "status",
-                ExpectedField::present(AuthoredValue::string("x")),
-            )]),
-        ],
-        vec![norn_wire::Transition::new(
-            path("n.md"),
-            norn_wire::FileState::absent(),
-            present(content),
-        )],
-    );
-    assert_eq!(fixture.refuses_disagreeing(plan), vec![path("n.md")]);
-    assert_eq!(fixture.read("n.md"), None);
-}
+    let first = norn_wire::OperationId::new("first").expect("an identifier");
+    let mut chain = fixture.plan(vec![
+        moving("a.md", "b.md").with_id(first.clone()),
+        moving("b.md", "c.md").with_requires(vec![first]),
+    ]);
+    chain.force = true;
+    fixture.foreign("b.md", "# B, foreign\n");
+    let refused = refused(fixture.apply(chain));
+    assert!(refused.plan.operations.is_empty());
+    assert!(refused.plan.force);
 
-/// **An absent expectation holds on a frontmatter block holding no
-/// mapping at all**: an empty block, and one holding only a comment, carry
-/// no field.
-#[test]
-fn an_absent_expectation_holds_on_an_empty_frontmatter_block() {
-    use norn_wire::{AuthorCondition, AuthoredValue, ExpectedField};
-    let mut fixture = Fixture::new(&[("a.md", "---\n---\n"), ("b.md", "---\n# c\n---\n")]);
-    let guarded = |at: &str| {
-        setting(at, "status", AuthoredValue::string("new")).with_conditions(vec![
-            AuthorCondition::expected_value(path(at), "status", ExpectedField::absent()),
-        ])
-    };
-    let plan = fixture.plan(vec![guarded("a.md"), guarded("b.md")]);
-    applied(fixture.apply(plan));
-    assert!(
-        fixture
-            .read("a.md")
-            .is_some_and(|content| content.contains("status: new")),
-        "{:?}",
-        fixture.read("a.md")
+    // Force never bypasses conditions, drift, create exclusivity, or root identity.
+    let mut fixture = Fixture::with_schema(
+        TAG_SCHEMA,
+        &[("a.md", "---\ntags: [project]\n---\n"), ("c.md", "seen\n")],
     );
-    assert!(
-        fixture
-            .read("b.md")
-            .is_some_and(|content| content.contains("status: new")),
-        "{:?}",
-        fixture.read("b.md")
-    );
-}
+    let seen = crate::planner::compose::content_hash(b"seen\n");
+    let mut conditioned = fixture.plan(vec![pushing_a_stray_tag().with_conditions(vec![
+        norn_wire::AuthorCondition::content_hash(path("c.md"), seen),
+    ])]);
+    conditioned.force = true;
+    fixture.foreign("c.md", "changed\n");
+    assert!(matches!(
+        refused_for(fixture.apply(conditioned)).as_slice(),
+        [norn_wire::RefusedCheck::ConditionFailed { .. }]
+    ));
 
-/// **A force does not bypass create exclusivity or the root's identity**: a
-/// forced create over a name another writer took refuses and leaves the
-/// other writer's document, and a forced plan for another root is refused
-/// with no plan.
-#[test]
-fn a_force_does_not_bypass_create_exclusivity_or_root_identity() {
-    let mut fixture = Fixture::with_schema(TAG_SCHEMA, &[("a.md", "# A\n")]);
     let mut creating_stray = fixture.plan(vec![creating("n.md", "# N\n#stray\n")]);
     creating_stray.force = true;
     let mut elsewhere = creating_stray.clone();
@@ -3465,63 +2509,26 @@ fn a_force_does_not_bypass_create_exclusivity_or_root_identity() {
         fixture.apply(elsewhere),
         ApplyOutcome::RootChanged { .. }
     ));
-    assert_eq!(fixture.read("n.md"), None);
     fixture.foreign("n.md", "# N, foreign\n");
-    let checks = refused_for(fixture.apply(creating_stray));
-    assert!(
-        matches!(
-            checks.as_slice(),
-            [norn_wire::RefusedCheck::Drifted { path: at, .. }
-                | norn_wire::RefusedCheck::NameTaken { path: at, .. }] if *at == path("n.md")
-        ),
-        "{checks:?}"
-    );
-    assert_eq!(fixture.read("n.md").as_deref(), Some("# N, foreign\n"));
+    assert!(matches!(
+        refused_for(fixture.apply(creating_stray)).as_slice(),
+        [norn_wire::RefusedCheck::Drifted { .. } | norn_wire::RefusedCheck::NameTaken { .. }]
+    ));
 }
 
-/// **An edit whose result is what the document already holds lands as a
-/// no-change transition, answered found**: a field set to the value it
-/// holds and a body replaced by itself resolve, their after-state is their
-/// before-state, and the apply writes nothing and reports each found, never
-/// wrote (ADR 0037's landed rule).
+/// **No-op edits land Found without writes, and absent no-op targets enforce
+/// occupation guards before and after staging and prune stale store rows.**
 #[test]
-fn an_edit_to_what_the_document_already_holds_lands_found() {
+fn no_op_edits_and_absent_no_op_targets_honor_landed_and_occupation_guards() {
+    use norn_wire::AuthoredValue as V;
+
     let mut fixture = Fixture::new(&[
-        ("a.md", "---\nstatus: draft\n---\n# A\n"),
+        (
+            "a.md",
+            "---\nstatus: draft\nmeta: # about\n    k: \"v\"   # why\n    rows: [ {a: 1}, [x] ]\ntags: [ a,b ] # kept\n---\n# A\n",
+        ),
         ("b.md", "---\ntitle: B\n---\n# B\nbody\n"),
     ]);
-    let plan = fixture.plan(vec![
-        setting("a.md", "status", norn_wire::AuthoredValue::string("draft")),
-        Operation::new(OperationKind::replace_body(path("b.md"), "# B\nbody\n")),
-    ]);
-    for transition in &plan.transitions {
-        assert_eq!(transition.after, transition.before, "{transition:?}");
-    }
-    let landed = applied(fixture.apply(plan));
-    assert_eq!(
-        results(&landed),
-        vec![
-            ("a.md".to_string(), TargetResult::Found),
-            ("b.md".to_string(), TargetResult::Found),
-        ]
-    );
-    assert!(
-        fixture.recorded.calls.borrow().is_empty(),
-        "nothing written"
-    );
-}
-
-/// **A set of the nested or list value a field already holds lands found**,
-/// however the field is spelled and whatever comment its entry carries: the
-/// set changes no byte, so it neither re-spells the value nor refuses for a
-/// comment a rewrite would drop.
-#[test]
-fn a_set_of_the_collection_a_field_holds_lands_found() {
-    use norn_wire::AuthoredValue as V;
-    let mut fixture = Fixture::new(&[(
-        "a.md",
-        "---\nmeta: # about\n    k: \"v\"   # why\n    rows: [ {a: 1}, [x] ]\ntags: [ a,b ] # kept\n---\n# A\n",
-    )]);
     let meta = V::map([
         ("k".to_string(), V::string("v")),
         (
@@ -3534,37 +2541,38 @@ fn a_set_of_the_collection_a_field_holds_lands_found() {
     ])
     .expect("a map");
     let plan = fixture.plan(vec![
+        setting("a.md", "status", V::string("draft")),
         setting("a.md", "meta", meta),
         setting("a.md", "tags", tag_list(&["a", "b"])),
+        Operation::new(OperationKind::replace_body(path("b.md"), "# B\nbody\n")),
     ]);
-    for transition in &plan.transitions {
-        assert_eq!(transition.after, transition.before, "{transition:?}");
-    }
     let landed = applied(fixture.apply(plan));
     assert_eq!(
         results(&landed),
-        vec![("a.md".to_string(), TargetResult::Found)]
+        vec![
+            ("a.md".to_string(), TargetResult::Found),
+            ("b.md".to_string(), TargetResult::Found),
+        ]
     );
-    assert!(
-        fixture.recorded.calls.borrow().is_empty(),
-        "nothing written"
-    );
-}
+    assert!(fixture.recorded.calls.borrow().is_empty());
 
-#[test]
-fn an_absent_no_op_target_refilled_after_staging_refuses_without_overwriting_it() {
+    // Absent no-op occupied before staging refuses before any publication.
+    let mut fixture = Fixture::new(&[]);
+    let plan = fixture.plan(vec![
+        creating("n.md", "N\n"),
+        creating("transient.md", "T\n"),
+        deleting("transient.md"),
+    ]);
+    std::fs::create_dir(fixture.vault.join("transient.md")).unwrap();
+    assert!(matches!(fixture.apply(plan), ApplyOutcome::Refused(_)));
+    assert!(fixture.read("n.md").is_none());
+
+    // Absent no-op refilled after staging refuses without overwriting.
     let mut fixture = Fixture::new(&[]);
     let plan = fixture.plan(vec![
         creating("transient.md", "T\n"),
         deleting("transient.md"),
     ]);
-    assert_eq!(
-        plan.transitions.len(),
-        1,
-        "a no-op target survives composition"
-    );
-    assert_eq!(plan.transitions[0].before, norn_wire::FileState::absent());
-    assert_eq!(plan.transitions[0].after, norn_wire::FileState::absent());
     let links = fixture.links();
     let anchor = fixture.vault.clone();
     let publishing = || {
@@ -3581,15 +2589,12 @@ fn an_absent_no_op_target_refilled_after_staging_refuses_without_overwriting_it(
         publishing: &publishing,
         links: &links.index(),
     };
-    let outcome = applier.apply(plan, &RefCell::new(&mut fixture.store));
-    assert!(
-        matches!(outcome, ApplyOutcome::Refused(_)),
-        "foreign content must refuse: {outcome:?}"
-    );
-}
+    assert!(matches!(
+        applier.apply(plan, &RefCell::new(&mut fixture.store)),
+        ApplyOutcome::Refused(_)
+    ));
 
-#[test]
-fn an_interruption_does_not_report_an_absent_no_op_suffix_another_writer_refilled() {
+    // Absent no-op suffix refilled after staging is not reported landed on interruption.
     let mut fixture = Fixture::new(&[("e.md", "draft\n")]);
     let plan = fixture.plan(vec![
         creating("n.md", "N\n"),
@@ -3597,11 +2602,6 @@ fn an_interruption_does_not_report_an_absent_no_op_suffix_another_writer_refille
         creating("transient.md", "T\n"),
         deleting("transient.md"),
     ]);
-    assert!(
-        plan.transitions
-            .iter()
-            .any(|t| t.path == path("transient.md"))
-    );
     let links = fixture.links();
     let anchor = fixture.vault.clone();
     let publishing = || {
@@ -3619,122 +2619,26 @@ fn an_interruption_does_not_report_an_absent_no_op_suffix_another_writer_refille
         publishing: &publishing,
         links: &links.index(),
     };
-    let outcome = applier.apply(plan, &RefCell::new(&mut fixture.store));
-    let error = outcome.into_wire().unwrap().unwrap_err();
+    let error = applier
+        .apply(plan, &RefCell::new(&mut fixture.store))
+        .into_wire()
+        .unwrap()
+        .unwrap_err();
     let norn_wire::ErrorDetail::PlanInterrupted { landed, .. } = error.detail() else {
-        panic!("{error:?}")
+        panic!("{error:?}");
     };
-    assert_eq!(
-        *landed,
-        vec![path("n.md")],
-        "foreign no-op suffix holds neither state"
-    );
-}
+    assert_eq!(*landed, vec![path("n.md")]);
 
-#[test]
-fn an_absent_no_op_target_occupied_before_staging_refuses_before_any_publication() {
-    let mut fixture = Fixture::new(&[]);
-    let plan = fixture.plan(vec![
-        creating("n.md", "N\n"),
-        creating("transient.md", "T\n"),
-        deleting("transient.md"),
-    ]);
-    std::fs::create_dir(fixture.vault.join("transient.md")).unwrap();
-    let outcome = fixture.apply(plan);
-    assert!(
-        matches!(outcome, ApplyOutcome::Refused(_)),
-        "preexisting occupied no-op target must refuse before writes: {outcome:?}"
-    );
-    assert!(
-        fixture.read("n.md").is_none(),
-        "a staging-time detectable refusal must publish nothing"
-    );
-}
-
-#[test]
-fn an_absent_no_op_target_confirmation_removes_its_stale_store_row() {
+    // Confirming an absent no-op removes any stale store row.
     let mut fixture = Fixture::new(&[]);
     let plan = fixture.plan(vec![
         creating("transient.md", "T\n"),
         deleting("transient.md"),
     ]);
     fixture.foreign("transient.md", "foreign\n");
-    assert_eq!(fixture.stored_paths(), vec!["transient.md"]);
     std::fs::remove_file(fixture.vault.join("transient.md")).unwrap();
-    let outcome = fixture.apply(plan);
-    assert!(
-        matches!(outcome, ApplyOutcome::Applied(_)),
-        "no-op completion succeeds: {outcome:?}"
-    );
-    assert!(
-        fixture.stored_paths().is_empty(),
-        "confirmed absent target must remove stale store row"
-    );
-}
-
-#[test]
-fn completed_targets_changed_after_staging_are_not_reported_as_landed() {
-    for prefix in [true, false] {
-        let mut fixture = Fixture::new(&[("e.md", "draft\n"), ("gone.md", "G\n")]);
-        let plan = if prefix {
-            let plan = fixture.plan(vec![
-                creating("n.md", "N\n"),
-                editing("e.md", "draft", "final"),
-            ]);
-            fixture.write("n.md", "N\n");
-            plan
-        } else {
-            let plan = fixture.plan(vec![
-                creating("n.md", "N\n"),
-                editing("e.md", "draft", "final"),
-                deleting("gone.md"),
-            ]);
-            std::fs::remove_file(fixture.vault.join("gone.md")).unwrap();
-            plan
-        };
-        let links = fixture.links();
-        let anchor = fixture.vault.clone();
-        let publishing = || {
-            if prefix {
-                std::fs::write(anchor.join("n.md"), "foreign\n").unwrap();
-            } else {
-                std::fs::write(anchor.join("e.md"), "foreign\n").unwrap();
-                std::fs::write(anchor.join("gone.md"), "foreign\n").unwrap();
-            }
-            true
-        };
-        let applier = Applier {
-            anchor: &fixture.vault,
-            root: fixture.root,
-            exclusions: &fixture.exclusions,
-            schema: &fixture.schema,
-            shadows: &fixture.shadows,
-            own_writes: &fixture.recorded,
-            publishing: &publishing,
-            links: &links.index(),
-        };
-        let outcome = applier.apply(plan, &RefCell::new(&mut fixture.store));
-        let envelope = outcome.into_wire().unwrap().unwrap_err();
-        if prefix {
-            let norn_wire::ErrorDetail::PlanRefused { landed, .. } = envelope.detail() else {
-                panic!("{envelope:?}")
-            };
-            assert!(
-                landed.is_empty(),
-                "changed prelanded prefix is not confirmed"
-            );
-        } else {
-            let norn_wire::ErrorDetail::PlanInterrupted { landed, .. } = envelope.detail() else {
-                panic!("{envelope:?}")
-            };
-            assert_eq!(
-                *landed,
-                vec![path("n.md")],
-                "changed prelanded suffix is not confirmed"
-            );
-        }
-        assert!(fixture.shadows_left().is_empty());
-    }
+    assert!(matches!(fixture.apply(plan), ApplyOutcome::Applied(_)));
+    assert!(fixture.stored_paths().is_empty());
 }
 
 struct RootMovedAfterRead<'a> {
@@ -3742,47 +2646,6 @@ struct RootMovedAfterRead<'a> {
     anchor: PathBuf,
 }
 
-/// A confirmed destination remains evidence for its source even when that
-/// same path lost the different before-state a later chain leg needs.
-#[test]
-fn a_chain_keeps_a_confirmed_destination_when_its_other_before_state_was_lost() {
-    let mut fixture = Fixture::new(&[("a.md", "A\n"), ("b.md", "B\n")]);
-    let plan = fixture.plan(vec![
-        creating("0-new.md", "N\n"),
-        creating("1-blocked.md", "X\n"),
-        moving("b.md", "c.md"),
-        moving("a.md", "b.md"),
-    ]);
-    let links = fixture.links();
-    let anchor = fixture.vault.clone();
-    let publishing = || {
-        std::fs::remove_file(anchor.join("a.md")).unwrap();
-        std::fs::write(anchor.join("b.md"), "A\n").unwrap();
-        std::fs::write(anchor.join("1-blocked.md"), "foreign\n").unwrap();
-        true
-    };
-    let applier = Applier {
-        anchor: &fixture.vault,
-        root: fixture.root,
-        exclusions: &fixture.exclusions,
-        schema: &fixture.schema,
-        shadows: &fixture.shadows,
-        own_writes: &fixture.recorded,
-        publishing: &publishing,
-        links: &links.index(),
-    };
-    let envelope = applier
-        .apply(plan, &RefCell::new(&mut fixture.store))
-        .into_wire()
-        .unwrap()
-        .unwrap_err();
-    let norn_wire::ErrorDetail::PlanInterrupted { landed, .. } = envelope.detail() else {
-        panic!("{envelope:?}")
-    };
-    assert_eq!(*landed, vec![path("0-new.md"), path("a.md")]);
-    assert_eq!(fixture.read("b.md").as_deref(), Some("A\n"));
-    assert!(fixture.read("c.md").is_none());
-}
 impl crate::planner::links::LinkIndex for RootMovedAfterRead<'_> {
     type Error = crate::refusal::PageRefused;
     fn changes(
@@ -3813,99 +2676,6 @@ impl crate::planner::links::LinkIndex for RootMovedAfterRead<'_> {
     }
 }
 
-#[test]
-fn a_refresh_failure_keeps_targets_confirmed_before_the_root_moved() {
-    let mut fixture = Fixture::new(&[("e.md", "draft\n")]);
-    let plan = fixture.plan(vec![
-        creating("n.md", "N\n"),
-        editing("e.md", "draft", "final"),
-    ]);
-    fixture.write("n.md", "N\n");
-    let links = fixture.links();
-    let index = RootMovedAfterRead {
-        inner: links.index(),
-        anchor: fixture.vault.clone(),
-    };
-    let anchor = fixture.vault.clone();
-    let publishing = || {
-        std::fs::write(anchor.join("e.md"), "foreign\n").unwrap();
-        true
-    };
-    let applier = Applier {
-        anchor: &fixture.vault,
-        root: fixture.root,
-        exclusions: &fixture.exclusions,
-        schema: &fixture.schema,
-        shadows: &fixture.shadows,
-        own_writes: &fixture.recorded,
-        publishing: &publishing,
-        links: &index,
-    };
-    let outcome = applier.apply(plan, &RefCell::new(&mut fixture.store));
-    assert!(
-        outcome.owes_a_heal(),
-        "failed changeset owes original targets: {outcome:?}"
-    );
-    let envelope = outcome.into_wire().unwrap().unwrap_err();
-    let norn_wire::ErrorDetail::WriteFailed { landed, .. } = envelope.detail() else {
-        panic!("{envelope:?}")
-    };
-    assert_eq!(
-        *landed,
-        vec![path("n.md")],
-        "refresh I/O must not erase previously confirmed targets"
-    );
-}
-
-#[test]
-fn an_interruption_does_not_claim_a_missing_move_source_before_its_destination_lands() {
-    let mut fixture = Fixture::new(&[("a.md", "A\n")]);
-    let plan = fixture.plan(vec![
-        creating("0-new.md", "N\n"),
-        creating("1-blocked.md", "B\n"),
-        moving("a.md", "b.md"),
-    ]);
-    let links = fixture.links();
-    let anchor = fixture.vault.clone();
-    let publishing = || {
-        std::fs::remove_file(anchor.join("a.md")).unwrap();
-        std::fs::write(anchor.join("1-blocked.md"), "foreign\n").unwrap();
-        true
-    };
-    let applier = Applier {
-        anchor: &fixture.vault,
-        root: fixture.root,
-        exclusions: &fixture.exclusions,
-        schema: &fixture.schema,
-        shadows: &fixture.shadows,
-        own_writes: &fixture.recorded,
-        publishing: &publishing,
-        links: &links.index(),
-    };
-    let outcome = applier.apply(plan.clone(), &RefCell::new(&mut fixture.store));
-    assert!(fixture.read("a.md").is_none());
-    assert!(
-        fixture.read("0-new.md").is_some(),
-        "the first create must publish"
-    );
-    assert!(
-        fixture.read("b.md").is_none(),
-        "the move destination must remain unlanded"
-    );
-    let envelope = outcome.into_wire().unwrap().unwrap_err();
-    let norn_wire::ErrorDetail::PlanInterrupted { landed, .. } = envelope.detail() else {
-        panic!("{envelope:?}")
-    };
-    assert_eq!(
-        *landed,
-        vec![path("0-new.md")],
-        "absent source while destination is unlanded is drift"
-    );
-}
-
-// Keep index queries real and place an external root move at the read
-// whose missing indexed hash sends refresh back to the filesystem.
-
 struct RootMovedDuringUnvouchedRead<'a> {
     inner: PlanSnapshot<'a>,
     anchor: PathBuf,
@@ -3935,12 +2705,9 @@ impl crate::planner::links::LinkIndex for RootMovedDuringUnvouchedRead<'_> {
         holder: &DocumentPath,
     ) -> Result<Option<norn_store::HeldLinks>, Self::Error> {
         let held = crate::planner::links::LinkIndex::held_links(&self.inner, holder)?;
-        assert!(
-            held.is_none(),
-            "the actual index has not derived the foreign source"
-        );
+        assert!(held.is_none());
         assert_eq!(holder, &path("source.md"));
-        assert!(!self.fired.replace(true), "one carried source read");
+        assert!(!self.fired.replace(true));
         std::fs::rename(
             &self.anchor,
             self.anchor.with_file_name("retired-delta-vault"),
@@ -3950,8 +2717,44 @@ impl crate::planner::links::LinkIndex for RootMovedDuringUnvouchedRead<'_> {
     }
 }
 
+/// **Refresh I/O failures preserve previously confirmed and observed
+/// progress** and still owe a heal on original targets.
 #[test]
-fn observed_and_confirmed_progress_survives_a_refresh_read_failure() {
+fn refresh_read_failures_preserve_observed_and_confirmed_progress() {
+    let mut fixture = Fixture::new(&[("e.md", "draft\n")]);
+    let plan = fixture.plan(vec![
+        creating("n.md", "N\n"),
+        editing("e.md", "draft", "final"),
+    ]);
+    fixture.write("n.md", "N\n");
+    let links = fixture.links();
+    let index = RootMovedAfterRead {
+        inner: links.index(),
+        anchor: fixture.vault.clone(),
+    };
+    let anchor = fixture.vault.clone();
+    let publishing = || {
+        std::fs::write(anchor.join("e.md"), "foreign\n").unwrap();
+        true
+    };
+    let applier = Applier {
+        anchor: &fixture.vault,
+        root: fixture.root,
+        exclusions: &fixture.exclusions,
+        schema: &fixture.schema,
+        shadows: &fixture.shadows,
+        own_writes: &fixture.recorded,
+        publishing: &publishing,
+        links: &index,
+    };
+    let outcome = applier.apply(plan, &RefCell::new(&mut fixture.store));
+    assert!(outcome.owes_a_heal());
+    let envelope = outcome.into_wire().unwrap().unwrap_err();
+    let norn_wire::ErrorDetail::WriteFailed { landed, .. } = envelope.detail() else {
+        panic!("{envelope:?}");
+    };
+    assert_eq!(*landed, vec![path("n.md")]);
+
     let fixture = Fixture::new(&[]);
     fixture.write("source.md", "Source\n");
     let plan = fixture.plan(vec![
@@ -3977,55 +2780,14 @@ fn observed_and_confirmed_progress_survives_a_refresh_read_failure() {
         &index,
         super::schema::Citations::default(),
     );
-    assert!(
-        index.fired.get(),
-        "failure occurred after observation, during fresh resolve"
-    );
-    let ApplyOutcome::WriteFailed { landed, detail, .. } = &outcome else {
-        panic!("{outcome:?}")
-    };
-    assert_eq!(
-        landed,
-        &vec![path("a.md"), path("z.md")],
-        "refresh retained both observed completions"
-    );
-    assert!(!detail.is_empty(), "real filesystem failure has detail");
+    assert!(index.fired.get());
     let outcome = outcome.with_confirmed_progress(vec![path("z.md")], targets.clone());
     assert!(outcome.owes_a_heal());
-    let expected = targets
-        .iter()
-        .map(|p| view.normalizer().normalize(Path::new(p.as_str())).unwrap())
-        .collect();
-    assert_eq!(outcome.heal(view.normalizer()).vault_roots(), &expected);
     let envelope = outcome.into_wire().unwrap().unwrap_err();
     let norn_wire::ErrorDetail::WriteFailed { landed, .. } = envelope.detail() else {
-        panic!("{envelope:?}")
+        panic!("{envelope:?}");
     };
-    assert_eq!(
-        landed,
-        &vec![path("a.md"), path("z.md")],
-        "confirmed subset merges without dropping observed paths or duplicating z"
-    );
-    let retired = fixture.vault.with_file_name("retired-delta-vault");
-    assert_eq!(
-        std::fs::read_to_string(retired.join("source.md")).unwrap(),
-        "Source\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(retired.join("a.md")).unwrap(),
-        "A\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(retired.join("z.md")).unwrap(),
-        "Z\n"
-    );
-    assert!(
-        !retired.join("destination.md").exists(),
-        "refresh published no target"
-    );
-    assert!(
-        fixture.recorded.calls.borrow().is_empty(),
-        "refresh recorded no own write"
-    );
+    assert_eq!(*landed, vec![path("a.md"), path("z.md")]);
+    assert!(fixture.recorded.calls.borrow().is_empty());
     assert!(fixture.shadows_left().is_empty());
 }

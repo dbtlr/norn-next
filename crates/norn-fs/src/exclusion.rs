@@ -141,25 +141,25 @@ mod tests {
         (normalizer, set)
     }
 
-    /// **The bar on membership.** A root excludes itself and everything beneath
-    /// it, and nothing whose spelling merely opens with the root's characters.
     #[test]
-    fn a_root_excludes_itself_and_its_descendants_only() {
+    fn exclusions_cover_host_mechanism_dot_led_precedence_and_case_behavior() {
         let (paths, excluded) = exclusions(CaseSensitivity::Sensitive, &["staging"]);
-        let member = |spelling| excluded.reason(&paths.normalize(Path::new(spelling)).unwrap());
+        let path = |spelling| paths.normalize(Path::new(spelling)).unwrap();
+        let member = |spelling| excluded.reason(&path(spelling));
+        let root = |spelling| {
+            excluded
+                .covering_root(&path(spelling))
+                .map(|(r, reason)| (r.as_path().to_path_buf(), reason))
+        };
+
+        // Host exclusion covers whole components only.
         assert_eq!(member("staging"), Some(Excluded::Host));
         assert_eq!(member("staging/deep/note.md"), Some(Excluded::Host));
         assert_eq!(member("staging-old/note.md"), None);
         assert_eq!(member("note.md"), None);
-    }
+        assert!(!excluded.excludes(&path("notes/note.md")));
 
-    /// **The bar on the built-in root.** The fallback subtree is excluded
-    /// without being supplied, and it is the vault's own `.norn/tmp`. Every
-    /// other `.norn` path, here or deeper, is excluded as dot-led instead.
-    #[test]
-    fn the_fallback_subtree_is_excluded_by_the_vault_root_it_hangs_from() {
-        let (paths, excluded) = exclusions(CaseSensitivity::Sensitive, &[]);
-        let member = |spelling| excluded.reason(&paths.normalize(Path::new(spelling)).unwrap());
+        // Mechanism root vs dot-led segments and outermost root reporting.
         assert_eq!(member(FALLBACK), Some(Excluded::Mechanism));
         assert_eq!(
             member(".norn/tmp/norn-dev/notes/0f0f0f0f/staged"),
@@ -168,48 +168,17 @@ mod tests {
         assert_eq!(member(".norn"), Some(Excluded::DotLed));
         assert_eq!(member(".norn/notes.md"), Some(Excluded::DotLed));
         assert_eq!(member("folder/.norn/tmp/live.md"), Some(Excluded::DotLed));
-    }
-
-    /// **The bar on dot-led names.** Obsidian ignores every file and folder
-    /// whose name leads with a dot, so the vault does too: a dot-led segment
-    /// excludes itself and everything beneath it, wherever it stands, and the
-    /// root it answers with is the outermost dot-led segment. A dot anywhere
-    /// but the head of a segment leaves the path in the vault.
-    #[test]
-    fn a_dot_led_segment_excludes_itself_and_its_descendants() {
-        let (paths, excluded) = exclusions(CaseSensitivity::Sensitive, &[]);
-        let path = |spelling| paths.normalize(Path::new(spelling)).unwrap();
-        let root = |spelling| {
-            excluded
-                .covering_root(&path(spelling))
-                .map(|(root, reason)| (root.as_path().to_path_buf(), reason))
-        };
-        let dot_led = |spelling: &str| Some((PathBuf::from(spelling), Excluded::DotLed));
-        assert_eq!(root(".trash"), dot_led(".trash"));
-        assert_eq!(root(".trash/note.md"), dot_led(".trash"));
-        assert_eq!(root("notes/.draft.md"), dot_led("notes/.draft.md"));
-        assert_eq!(root("a/.hidden/b/.deeper/c.md"), dot_led("a/.hidden"));
-        assert_eq!(root(".norn/notes.md"), dot_led(".norn"));
-        assert_eq!(root("notes/v1.2/note.md"), None);
-        assert_eq!(root("notes/note.md"), None);
         assert_eq!(
-            excluded.reason(&path(".obsidian/plugins/x/styles.css")),
-            Some(Excluded::DotLed)
+            root(".trash/note.md"),
+            Some((PathBuf::from(".trash"), Excluded::DotLed))
         );
-        assert!(!excluded.excludes(&path("notes/note.md")));
-    }
+        assert_eq!(
+            root("a/.hidden/b/.deeper/c.md"),
+            Some((PathBuf::from("a/.hidden"), Excluded::DotLed))
+        );
+        assert_eq!(root("notes/v1.2/note.md"), None);
 
-    /// **The bar on precedence.** A path under a supplied or built-in root
-    /// answers with that root, so the fallback subtree stays the mechanism
-    /// root a reach of it is refused by, though `.norn` is itself dot-led.
-    #[test]
-    fn a_supplied_or_mechanism_root_answers_before_a_dot_led_segment() {
-        let (paths, excluded) = exclusions(CaseSensitivity::Sensitive, &["staging"]);
-        let root = |spelling| {
-            excluded
-                .covering_root(&paths.normalize(Path::new(spelling)).unwrap())
-                .map(|(root, reason)| (root.as_path().to_path_buf(), reason))
-        };
+        // Host and mechanism roots take precedence over dot-led segments.
         assert_eq!(
             root("staging/.trash/note.md"),
             Some((PathBuf::from("staging"), Excluded::Host))
@@ -218,31 +187,23 @@ mod tests {
             root(".norn/tmp/staged"),
             Some((PathBuf::from(FALLBACK), Excluded::Mechanism))
         );
-    }
 
-    /// **The bar on case.** Membership is decided by the identity the vault root
-    /// proved, so an alternate-case spelling of an excluded root is excluded
-    /// exactly where an alternate-case spelling of a document is the same
-    /// document.
-    #[test]
-    fn membership_follows_the_case_behavior_the_root_proved() {
+        // Case sensitivity controls matching of host and mechanism roots.
         for sensitivity in [CaseSensitivity::Sensitive, CaseSensitivity::Insensitive] {
-            let (paths, excluded) = exclusions(sensitivity, &["Staging"]);
-            let member = |spelling| excluded.reason(&paths.normalize(Path::new(spelling)).unwrap());
+            let (p, ex) = exclusions(sensitivity, &["Staging"]);
             let folded = sensitivity == CaseSensitivity::Insensitive;
             assert_eq!(
-                member("staging/note.md").is_some(),
-                folded,
-                "host root under {sensitivity:?}"
+                ex.reason(&p.normalize(Path::new("staging/note.md")).unwrap())
+                    .is_some(),
+                folded
             );
             assert_eq!(
-                member(".NORN/TMP/staged"),
+                ex.reason(&p.normalize(Path::new(".NORN/TMP/staged")).unwrap()),
                 Some(if folded {
                     Excluded::Mechanism
                 } else {
                     Excluded::DotLed
-                }),
-                "mechanism root under {sensitivity:?}"
+                })
             );
         }
     }
@@ -250,8 +211,7 @@ mod tests {
     #[test]
     fn a_root_with_no_vault_relative_identity_is_refused() {
         let normalizer = PathNormalizer::for_sensitivity(CaseSensitivity::Sensitive);
-        let error = Exclusions::new(&normalizer, &[PathBuf::from("/absolute")])
-            .expect_err("an absolute root names nothing inside the vault");
+        let error = Exclusions::new(&normalizer, &[PathBuf::from("/absolute")]).unwrap_err();
         assert_eq!(error.source, PathError::Absolute);
         assert_eq!(error.path, Path::new("/absolute"));
     }

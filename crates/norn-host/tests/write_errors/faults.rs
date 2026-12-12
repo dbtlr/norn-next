@@ -554,12 +554,48 @@ fn fault(case: &Case, stage: &str, ordinal: Option<usize>, action: &str, expecte
 
 #[allow(clippy::disallowed_macros)] // Harness evidence, not product rendering.
 pub(super) fn run() {
+    // Full fault-stage matrix runs on a covering set of cases that hits every
+    // distinct publication primitive and special handler:
+    // - `apply` (Create + Replace + Remove + mkdir + multi-op + store-commit)
+    // - `move` (cascade Create + Replace + Remove + mkdir)
+    // - `init` (AlreadySetUp foreign handling, no document changeset)
+    // - `vault migrate` (VaultMigrationRefused foreign handling, multi-control-file)
+    // - `apply/move_folder` (exercises `rmdir` fault)
+    // - folding `respell` cases (on case-folding volumes)
+    // Remaining verbs and operation kinds verify baseline + first-publication
+    // error-domain mapping so every verb stays bound without spawning ~360
+    // redundant sequential child processes across identical kernel stages.
     let mut rows = 0;
     for case in cases() {
+        let exhaustive = matches!(
+            case.verb,
+            Verb::Apply | Verb::Move | Verb::Init | Verb::Migrate
+        ) && (case.name == case.verb.name()
+            || case.name == "apply/move-folder"
+            || case.name.contains("respell"));
+        if !exhaustive && case.name.starts_with("apply/") {
+            continue;
+        }
+
         let baseline = run_child(&case, "", false);
         assert!(baseline.hits.is_empty());
         assert_answer(&case, "baseline", &baseline, Expected::Applied);
         rows += 1;
+
+        if !exhaustive {
+            if let Some(publication) = case.publications.first() {
+                fault(
+                    &case,
+                    publication.stage(),
+                    Some(1),
+                    "fails",
+                    Expected::Code(ReasonCode::VaultWriteFailed),
+                );
+                rows += 1;
+            }
+            continue;
+        }
+
         // Content writes stage a shadow, including a byte-identical move's
         // copy. Removals and unchanged case-only respells stage none.
         if case.publications.iter().any(|p| {

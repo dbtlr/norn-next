@@ -179,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn a_body_reaches_its_target_without_running_far_past_it() {
+    fn body_target_length_blocks_headings_and_code_lines() {
         let shape = fixed_shape(SPAN_SHORT_TO_LONG);
         let mut rng = Rng::new(13);
         for _ in 0..200 {
@@ -192,6 +192,34 @@ mod tests {
                 body.len() - target
             );
         }
+
+        let long_body = build(
+            &mut Rng::new(23),
+            &fixed_shape(SPAN_LONG),
+            20_000,
+            &no_links(),
+        );
+        for marker in ["\n- ", "\n1. ", "```", "\n> ", "\n## "] {
+            assert!(long_body.contains(marker), "missing block {marker:?}");
+        }
+
+        // The calibration probe counts heading lines by their leading bytes,
+        // so a fenced line starting with `#` would be miscounted as one.
+        for line in CODE_LINES {
+            assert!(!line.starts_with('#'), "code line opens with `#`: {line}");
+        }
+
+        let profile = Profile::by_name("realistic").expect("realistic profile");
+        let heading_body = build(&mut Rng::new(29), &profile.body, 40_000, &no_links());
+        let headings = heading_body
+            .lines()
+            .filter(|l| l.starts_with("## "))
+            .count();
+        let expected = 40_000 / profile.body.bytes_per_heading;
+        assert!(
+            headings >= expected / 2 && headings <= expected * 2,
+            "{headings} headings against an expected ~{expected}"
+        );
     }
 
     #[test]
@@ -210,39 +238,5 @@ mod tests {
                 assert_eq!(body.matches(link.as_str()).count(), 1, "link {link}");
             }
         }
-    }
-
-    #[test]
-    fn a_realistic_body_carries_more_than_one_kind_of_block() {
-        let shape = fixed_shape(SPAN_LONG);
-        let mut rng = Rng::new(23);
-        let body = build(&mut rng, &shape, 20_000, &no_links());
-        assert!(body.contains("\n- "), "no bullet list");
-        assert!(body.contains("\n1. "), "no numbered list");
-        assert!(body.contains("```"), "no code fence");
-        assert!(body.contains("\n> "), "no block quote");
-        assert!(body.contains("\n## "), "no heading");
-    }
-
-    #[test]
-    fn no_code_line_opens_with_a_heading_marker() {
-        // The calibration probe counts heading lines by their leading bytes,
-        // so a fenced line starting with `#` would be miscounted as one.
-        for line in CODE_LINES {
-            assert!(!line.starts_with('#'), "code line opens with `#`: {line}");
-        }
-    }
-
-    #[test]
-    fn heading_spacing_tracks_the_declared_interval() {
-        let profile = Profile::by_name("realistic").expect("realistic profile");
-        let mut rng = Rng::new(29);
-        let body = build(&mut rng, &profile.body, 40_000, &no_links());
-        let headings = body.lines().filter(|l| l.starts_with("## ")).count();
-        let expected = 40_000 / profile.body.bytes_per_heading;
-        assert!(
-            headings >= expected / 2 && headings <= expected * 2,
-            "{headings} headings against an expected ~{expected}"
-        );
     }
 }

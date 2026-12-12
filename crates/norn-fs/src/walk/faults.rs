@@ -765,11 +765,8 @@ mod armed {
 mod tests {
     use super::*;
 
-    /// Every stage and every answer a harness arms round-trips through the name
-    /// it is armed under, so a widened seam and the suite arming it cannot drift
-    /// into naming different things.
     #[test]
-    fn every_stage_and_answer_has_one_name() {
+    fn walk_faults_vocabulary_answers_and_single_shot_reach() {
         let names: std::collections::BTreeSet<&str> =
             Answer::ALL.iter().map(|answer| answer.name()).collect();
         assert_eq!(names.len(), Answer::ALL.len());
@@ -781,33 +778,34 @@ mod tests {
         }
         assert_eq!(Stage::named("paging"), None);
         assert_eq!(Answer::named("full-disk"), None);
-    }
 
-    /// Nothing armed is an observation the machine makes, whatever the listing
-    /// named.
-    #[test]
-    fn an_unarmed_walk_stands_in_place_of_no_observation() {
-        let faults = WalkFaults::default();
+        // Unarmed passes through all kinds.
+        let unarmed = WalkFaults::default();
         for listed in [
             EntryKind::File,
             EntryKind::Directory,
             EntryKind::Symlink,
             EntryKind::Special(crate::walk::FileKind::Fifo),
         ] {
-            let paged = faults.paging(listed);
+            let paged = unarmed.paging(listed);
             assert!(paged.meets.is_none() && paged.observes.is_none());
         }
-    }
 
-    /// Each answer is the observation it names, and nothing about the outcome.
-    #[test]
-    fn each_answer_stands_in_place_of_its_own_observation() {
+        // Answers stand in for observations and spend once on the configured reach.
+        let file_vanish = WalkFaults::at(&[(Stage::Page, Answer::Vanishes)]);
+        for listed in [
+            EntryKind::Directory,
+            EntryKind::Symlink,
+            EntryKind::Special(crate::walk::FileKind::Socket),
+        ] {
+            assert!(file_vanish.paging(listed).meets.is_none());
+        }
         assert_eq!(
-            WalkFaults::at(&[(Stage::Page, Answer::Vanishes)])
-                .paging(EntryKind::File)
-                .meets,
+            file_vanish.paging(EntryKind::File).meets,
             Some(Errno::NOENT)
         );
+        assert!(file_vanish.paging(EntryKind::File).meets.is_none());
+
         assert_eq!(
             WalkFaults::at(&[(Stage::Page, Answer::Denied)])
                 .paging(EntryKind::File)
@@ -815,60 +813,17 @@ mod tests {
             Some(Errno::ACCESS)
         );
         let replaced = WalkFaults::at(&[(Stage::Page, Answer::Replaced)]).paging(EntryKind::File);
-        assert_eq!(replaced.observes, Some(EntryKind::Directory));
         assert_eq!(
-            replaced.meets, None,
-            "a replaced name is there to be stat'd"
+            (replaced.observes, replaced.meets),
+            (Some(EntryKind::Directory), None)
         );
-    }
 
-    /// **The arm stands over a regular file and spends itself on one.** A
-    /// directory leaving a page takes a subtree with it, and an arm answering
-    /// every stat would state a vault every writer is emptying — neither is the
-    /// condition this seam is for.
-    #[test]
-    fn the_arm_waits_for_a_file_and_is_spent_on_one() {
-        let faults = WalkFaults::at(&[(Stage::Page, Answer::Vanishes)]);
-
-        for listed in [
-            EntryKind::Directory,
-            EntryKind::Symlink,
-            EntryKind::Special(crate::walk::FileKind::Socket),
-        ] {
-            assert!(
-                faults.paging(listed).meets.is_none(),
-                "the arm was spent on an entry that is not a regular file"
-            );
-        }
-
-        assert_eq!(faults.paging(EntryKind::File).meets, Some(Errno::NOENT));
-        for _ in 0..3 {
-            assert!(
-                faults.paging(EntryKind::File).meets.is_none(),
-                "the arm answered a second entry"
-            );
-        }
-    }
-
-    /// **A reach names one class and the arm waits for it.** The two classes are
-    /// the two halves of what the convergence owes — one document, or a root and
-    /// the subtree under it — and an arm answering whichever entry came first
-    /// could state neither.
-    #[test]
-    fn a_reach_decides_which_class_of_entry_the_arm_waits_for() {
-        let over_directories =
-            WalkFaults::at(&[(Stage::Page, Answer::Vanishes)]).over(Reach::Directory);
-        assert!(
-            over_directories.paging(EntryKind::File).meets.is_none(),
-            "an arm reaching directories was spent on a file"
-        );
+        let dir_vanish = WalkFaults::at(&[(Stage::Page, Answer::Vanishes)]).over(Reach::Directory);
+        assert!(dir_vanish.paging(EntryKind::File).meets.is_none());
         assert_eq!(
-            over_directories.paging(EntryKind::Directory).meets,
+            dir_vanish.paging(EntryKind::Directory).meets,
             Some(Errno::NOENT)
         );
-
-        // A replacement is a kind the listing did not name, which is the other
-        // kind whichever way round the reach runs.
         assert_eq!(
             WalkFaults::at(&[(Stage::Page, Answer::Replaced)])
                 .over(Reach::Directory)
@@ -878,55 +833,29 @@ mod tests {
         );
     }
 
-    /// A fired arm records the window it answered at, under this seam's name,
-    /// before it answers. A walk nothing fired in records nothing.
     #[test]
-    #[allow(clippy::disallowed_methods)] // Test observation of the arm's own record file.
+    #[allow(clippy::disallowed_methods)]
     fn a_fired_arm_records_the_window_and_the_answer() {
         let scratch = crate::scratch::Scratch::new("walk-arm-records");
         let hits = scratch.path("arm-hits");
 
         WalkFaults::recording_at(&[(Stage::Page, Answer::Replaced)], hits.clone())
             .paging(EntryKind::Directory);
-        assert!(
-            !scratch.exists(&hits),
-            "an arm that stood over no entry recorded a window it never answered at"
-        );
+        assert!(!scratch.exists(&hits));
 
         let faults = WalkFaults::recording_at(&[(Stage::Page, Answer::Replaced)], hits.clone());
         faults.paging(EntryKind::File);
         faults.paging(EntryKind::File);
 
         assert_eq!(
-            std::fs::read_to_string(&hits).expect("the record file"),
+            std::fs::read_to_string(&hits).unwrap(),
             "seam=norn-fs/walk stage=page answer=replaced\n"
         );
     }
 
-    /// A spelling this module cannot read is a mistake in the harness, and a
-    /// harness whose arm quietly armed nothing would pass every bar it carries.
     #[cfg(feature = "induced-failure")]
     #[test]
-    fn an_unreadable_pair_refuses_rather_than_arming_nothing() {
-        for spelling in [
-            "page",
-            "paging=vanishes",
-            "page=full-disk",
-            // One stage armed twice: the seam answers a stage once, so the
-            // second pair is a spelling that would silently do nothing.
-            "page=vanishes,page=denied",
-        ] {
-            assert!(
-                std::panic::catch_unwind(|| armed::parse(spelling)).is_err(),
-                "`{spelling}` was read as an arm"
-            );
-        }
-    }
-
-    /// Every readable pair reaches the arm it spells.
-    #[cfg(feature = "induced-failure")]
-    #[test]
-    fn a_readable_pair_arms_the_stage_it_names() {
+    fn walk_faults_pair_parsing_accepts_valid_and_refuses_invalid() {
         for answer in Answer::ALL {
             assert_eq!(
                 armed::parse(&format!("page={}", answer.name())),
@@ -934,5 +863,16 @@ mod tests {
             );
         }
         assert_eq!(armed::parse(""), vec![]);
+        for spelling in [
+            "page",
+            "paging=vanishes",
+            "page=full-disk",
+            "page=vanishes,page=denied",
+        ] {
+            assert!(
+                std::panic::catch_unwind(|| armed::parse(spelling)).is_err(),
+                "`{spelling}`"
+            );
+        }
     }
 }

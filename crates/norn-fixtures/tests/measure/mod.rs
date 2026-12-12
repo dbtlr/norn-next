@@ -14,13 +14,7 @@
 //! read off this test process would include the harness, cargo's test runner
 //! and every other case running beside it.
 //!
-//! Both memory binaries compile this module and each uses part of it — only
-//! the soak lane reads a wall clock — so the unused remainder in either is the
-//! layout rather than a defect.
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use norn_fixtures::Profile;
 use norn_testkit::process::{Run, Sandbox};
@@ -34,7 +28,6 @@ const SEED: &str = "7";
 /// What one generation cost.
 pub struct Reading {
     pub peak_rss_bytes: u64,
-    pub elapsed: Duration,
 }
 
 fn profile(name: &str) -> Profile {
@@ -90,19 +83,13 @@ pub fn generate(label: &str, name: &str) -> Reading {
         .expect("installing the generator");
     let out_dir: PathBuf = sandbox.work_dir().join("vault");
 
-    let started = Instant::now();
-    // The wait's bound is the widest wall clock the lanes sharing this helper
-    // declare, so a generation the harness ends is one past every lane's
-    // budget. Whether a reading fits the lane's own ceiling is that lane's
-    // assertion, taken on the duration this returns.
     let outcome = Run::new(&sandbox, &generator)
         .arg("generate")
         .arg(&out_dir)
         .args(["--profile", name, "--seed", SEED])
-        .deadline(baselines::SOAK_WALL_CLOCK_CEILING)
+        .deadline(baselines::GENERATION_DEADLINE)
         .wait()
         .expect("running the generator");
-    let elapsed = started.elapsed();
     outcome.assert_success();
 
     // A bar is only a statement about a generation that happened. The
@@ -118,7 +105,6 @@ pub fn generate(label: &str, name: &str) -> Reading {
 
     Reading {
         peak_rss_bytes: outcome.peak_rss_bytes,
-        elapsed,
     }
 }
 

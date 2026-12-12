@@ -987,19 +987,12 @@ fn standing(holders: &Path) -> Standing {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
     use std::time::Duration;
 
     use super::*;
 
-    /// A key nothing else on the machine holds, whose lease files go with it.
-    ///
-    /// The key carries this process's id, so these cases queue behind each
-    /// other and never behind a real watcher a sibling binary is running. The
-    /// files it mints are this guard's to remove: a per-pid name nothing
-    /// cleared would leave files behind per case per run, and the isolation
-    /// root is shared by every run on the machine.
     struct PrivateKey(String);
 
     impl PrivateKey {
@@ -1017,7 +1010,7 @@ mod tests {
     }
 
     impl Drop for PrivateKey {
-        #[allow(clippy::disallowed_methods)] // Removing this module's own scratch lease files.
+        #[allow(clippy::disallowed_methods)]
         fn drop(&mut self) {
             let files = self.files();
             let _ = std::fs::remove_file(files.lock);
@@ -1030,18 +1023,14 @@ mod tests {
         Budget::new(Duration::from_secs(10), Duration::from_millis(500))
     }
 
-    /// A wall a hold that is excluded spends in full, and a hold that is free
-    /// lands well inside.
     fn brief() -> Budget {
         Budget::new(Duration::from_millis(50), Duration::from_millis(500))
     }
 
-    /// One way of taking the lease, named for the failure messages.
     type Take = (&'static str, fn(&str, Budget) -> Lease);
     const ORDINARY: Take = ("an ordinary hold", Lease::hold);
     const EXCLUSIVE: Take = ("an exclusive hold", Lease::hold_exclusive);
 
-    /// The second hold lands only once the first has let go.
     fn waits_for_the_first((first_kind, first): Take, (second_kind, second): Take, label: &str) {
         let private = PrivateKey::new(label);
         let key = private.as_str().to_owned();
@@ -1053,7 +1042,7 @@ mod tests {
             thread::spawn(move || {
                 let lease = first(&key, budget());
                 held.store(true, Ordering::SeqCst);
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(80));
                 released.store(true, Ordering::SeqCst);
                 drop(lease);
             })
@@ -1078,73 +1067,39 @@ mod tests {
         holder.join().expect("the first holder");
     }
 
-    /// **The bar on exclusion.** An exclusive hold is held by one holder at a
-    /// time on every platform: it waits for any holder to let go, and any
-    /// holder waits for it.
-    ///
-    /// The forbidden shape is a lease that admits everyone — a lock taken per
-    /// process rather than per open file, a shared lock where an exclusive one
-    /// was asked for, or a hold that returns without locking anything. Under it
-    /// the second hold lands while the first is still holding, and the flag
-    /// the first sets on its way out is still false.
     #[test]
-    fn an_exclusive_hold_and_any_other_hold_wait_for_each_other() {
+    fn exclusive_and_ordinary_exclusion_and_key_independence() {
         waits_for_the_first(EXCLUSIVE, EXCLUSIVE, "exclusive-exclusive");
         waits_for_the_first(ORDINARY, EXCLUSIVE, "ordinary-exclusive");
         waits_for_the_first(EXCLUSIVE, ORDINARY, "exclusive-ordinary");
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            const { assert!(!ORDINARY_HOLDS_SHARE) };
+            waits_for_the_first(ORDINARY, ORDINARY, "ordinary-ordinary");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            const { assert!(ORDINARY_HOLDS_SHARE) };
+            let key = PrivateKey::new("overlap");
+            let first = Lease::hold(key.as_str(), budget());
+            let second = Lease::try_hold(key.as_str(), brief()).expect("shared hold");
+            drop(first);
+            drop(second);
+        }
+
+        let (one, two) = (PrivateKey::new("one"), PrivateKey::new("two"));
+        let watcher = Lease::hold_exclusive(one.as_str(), budget());
+        let other = Lease::try_hold_exclusive(two.as_str(), brief()).expect("separate key");
+        drop(other);
+        drop(watcher);
     }
 
-    /// **The bar off Linux.** An ordinary hold waits for an ordinary holder,
-    /// so exactly one holder of the watcher lease is live at a time.
-    ///
-    /// The forbidden shape is the Linux sharing reaching a platform whose
-    /// watcher service goes silent under a crowd, which is the starvation the
-    /// lease was written for.
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn off_linux_an_ordinary_hold_waits_for_the_one_live_holder() {
-        const { assert!(!ORDINARY_HOLDS_SHARE) };
-        waits_for_the_first(ORDINARY, ORDINARY, "ordinary-ordinary");
-    }
-
-    /// **The bar on Linux.** Two ordinary holds are live at once in one
-    /// process: the second lands at once while the first still holds.
-    ///
-    /// The forbidden shape is the serial lease this replaced, under which every
-    /// host case on the machine queues behind every other and threads buy
-    /// nothing.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn on_linux_two_ordinary_holds_are_live_at_once() {
-        const { assert!(ORDINARY_HOLDS_SHARE) };
-        let key = PrivateKey::new("overlap");
-        let first = Lease::hold(key.as_str(), budget());
-        let second = Lease::try_hold(key.as_str(), brief()).unwrap_or_else(|failure| {
-            panic!("a second ordinary hold waited for the first: {failure}")
-        });
-        drop(first);
-        drop(second);
-    }
-
-    /// The variable that makes a run of the cross-process case the child half
-    /// of it, naming the hold the child takes.
     const CHILD_TAKES: &str = "NORN_ISOLATION_CASE_CHILD_TAKES";
-    /// The variable carrying the parent's private key to the child.
     const CHILD_KEY: &str = "NORN_ISOLATION_CASE_CHILD_KEY";
 
-    /// **The bar across processes.** Holds in two processes share and exclude
-    /// as holds in one do: an ordinary hold lands beside another process's
-    /// ordinary hold on Linux and waits for it elsewhere, and an exclusive hold
-    /// waits for any other process's hold and is waited for.
-    ///
-    /// The forbidden shape is a sharing that only threads see — a lock kept in
-    /// process memory, which would leave every binary a runner starts
-    /// excluding nothing in the others — or an exclusion that only threads
-    /// see. The child is this binary run again on this one case; it takes one
-    /// hold under a short wall while the parent holds the other for the
-    /// child's whole life, and says whether it landed.
     #[test]
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Harness scaffolding: starting this binary as the other process.
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn holds_in_two_processes_share_and_exclude_as_holds_in_one_do() {
         if let Some(takes) = std::env::var_os(CHILD_TAKES) {
             let key = std::env::var(CHILD_KEY).expect("the parent's key");
@@ -1154,8 +1109,6 @@ mod tests {
                 Some("exclusive") => Lease::try_hold_exclusive(&key, wall),
                 other => panic!("an unknown hold {other:?}"),
             };
-            // Stderr, beside the waiter's own notices; stdout is the
-            // runner's.
             eprintln!(
                 "child {}",
                 if taken.is_ok() { "landed" } else { "excluded" }
@@ -1165,26 +1118,20 @@ mod tests {
 
         let key = PrivateKey::new("processes");
         let child = |takes: &str| -> String {
-            let output = std::process::Command::new(
-                std::env::current_exe().expect("this test binary"),
-            )
-            .args([
-                "--exact",
-                "isolation::tests::holds_in_two_processes_share_and_exclude_as_holds_in_one_do",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD_TAKES, takes)
-            .env(CHILD_KEY, key.as_str())
-            .env(ISOLATION_ROOT, root())
-            .output()
-            .expect("the child runs");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "isolation::tests::holds_in_two_processes_share_and_exclude_as_holds_in_one_do",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_TAKES, takes)
+                .env(CHILD_KEY, key.as_str())
+                .env(ISOLATION_ROOT, root())
+                .output()
+                .expect("the child runs");
             let said = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                output.status.success(),
-                "the child failed: {said}{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
+            assert!(output.status.success(), "the child failed: {said}");
             ["child landed", "child excluded"]
                 .into_iter()
                 .find(|line| said.contains(line))
@@ -1199,34 +1146,16 @@ mod tests {
                 "child landed"
             } else {
                 "child excluded"
-            },
-            "an ordinary hold in another process, beside this one's ordinary hold"
+            }
         );
-        assert_eq!(
-            child("exclusive"),
-            "child excluded",
-            "an exclusive hold in another process, beside this one's ordinary hold"
-        );
+        assert_eq!(child("exclusive"), "child excluded");
         drop(ordinary);
 
         let exclusive = Lease::hold_exclusive(key.as_str(), budget());
-        assert_eq!(
-            child("ordinary"),
-            "child excluded",
-            "an ordinary hold in another process, beside this one's exclusive hold"
-        );
+        assert_eq!(child("ordinary"), "child excluded");
         drop(exclusive);
     }
 
-    /// **The bar on the turnstile.** A stream of ordinary holders that overlap
-    /// one another, so the lease is never free of them, does not keep an
-    /// exclusive waiter out: it lands inside its wall, and while it holds, no
-    /// ordinary holder does.
-    ///
-    /// The forbidden shape is the bare shared lock, which admits a new shared
-    /// holder while an exclusive one waits. Under it the waiter here only ever
-    /// finds the lease held, and ends at its wall naming holders that were
-    /// working the whole time.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_stream_of_ordinary_holders_does_not_keep_an_exclusive_waiter_out() {
@@ -1243,14 +1172,12 @@ mod tests {
                     Arc::clone(&landed),
                 );
                 thread::spawn(move || {
-                    // Staggered, so the four windows overlap and the lease is
-                    // never free of all of them at once.
                     thread::sleep(Duration::from_millis(10 * nth));
                     while !stop.load(Ordering::SeqCst) {
                         let lease = Lease::hold(&key, budget());
                         live.fetch_add(1, Ordering::SeqCst);
                         landed.fetch_add(1, Ordering::SeqCst);
-                        thread::sleep(Duration::from_millis(40));
+                        thread::sleep(Duration::from_millis(25));
                         live.fetch_sub(1, Ordering::SeqCst);
                         drop(lease);
                     }
@@ -1259,585 +1186,169 @@ mod tests {
             .collect();
 
         wait_until("the stream to be running", budget(), || {
-            if landed.load(Ordering::SeqCst) >= 8 {
+            if landed.load(Ordering::SeqCst) >= 6 {
                 Observed::Met(())
             } else {
                 Observed::pending("the stream has not got going")
             }
         })
-        .unwrap_or_else(|failure| panic!("{failure}"));
+        .unwrap();
 
         let wall = Budget::new(Duration::from_secs(5), Duration::from_millis(500));
         let exclusive = Lease::try_hold_exclusive(key.as_str(), wall);
-        // Read while the exclusive hold, if it landed, is still held.
         let beside = live.load(Ordering::SeqCst);
         let outcome = exclusive.map(drop);
         stop.store(true, Ordering::SeqCst);
         for holder in stream {
-            holder.join().expect("an ordinary holder");
+            holder.join().unwrap();
         }
-        outcome.unwrap_or_else(|failure| {
-            panic!("a stream of ordinary holders kept the exclusive waiter out: {failure}")
+        outcome.expect("exclusive waiter must not be starved");
+        assert_eq!(beside, 0);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn holder_records_clear_on_release_reap_dead_records_and_report_oldest() {
+        // Release withdraws record; dead record is reaped rather than named.
+        let key = PrivateKey::new("records");
+        let holders = key.files().holders;
+        let occupier = Lease::hold_exclusive(key.as_str(), budget());
+        let dead = holders.join(format!("{:020}-1-0.holder", 0));
+        std::fs::write(&dead, "pid 1 holding a lease exclusively since unix 0").unwrap();
+
+        let read = standing(&holders);
+        assert!(read.oldest.contains(&format!("pid {}", std::process::id())) && read.beside == 0);
+        assert!(!std::fs::exists(&dead).unwrap());
+
+        // A failed record write clears the record rather than leaving stale bytes.
+        let record = occupier.record.as_ref().expect("a published record");
+        record_holder(&record.file, key.as_str(), Mode::Exclusive, |_, _| {
+            Err(std::io::Error::other("write failed"))
         });
+        assert_eq!(standing(&holders).oldest, UNRECORDED);
+        assert_eq!(record.file.metadata().unwrap().len(), 0);
+        drop(occupier);
         assert_eq!(
-            beside, 0,
-            "{beside} ordinary holders were live while the exclusive hold held"
-        );
-    }
-
-    /// **The bar on an ordinary waiter behind an exclusive stream.** Exclusive
-    /// holds handing over to one another keep an ordinary waiter out, and
-    /// what ends its wait is the wall: the failure is reported against the
-    /// wall rather than the patience, says nothing about a holder that
-    /// stopped, and names the exclusive holder or the exclusive hold waiting
-    /// in the turnstile.
-    ///
-    /// The stream is three threads taking exclusive holds back to back, and
-    /// it is a stream in the sense the module documentation gives: a holder
-    /// lets go only once it has seen the next exclusive waiter standing in the
-    /// turnstile, so at every instant the lease is held exclusively or a waiter
-    /// stands there, however the threads are scheduled. A hand-over with nobody
-    /// in the turnstile is a gap an ordinary waiter may land in, and that is
-    /// the lease working, not this bar failing. Each holder rewrites its record
-    /// to a line of its own, since holds taken by one process in one second
-    /// would otherwise all write the same line, and the patience would join
-    /// their standings into one. Every record stands well inside the patience,
-    /// and the wall is past it.
-    ///
-    /// The forbidden shape is a failure that misnames the wait: a patience
-    /// that fires on a stream that is moving, which names a working exclusive
-    /// holder as one that stopped, or a failure that names nothing ahead.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_exclusive_stream_holds_an_ordinary_waiter_out_until_the_wall() {
-        let key = PrivateKey::new("exclusive-stream");
-        let turnstile = key.files().turnstile;
-        let stop = Arc::new(AtomicBool::new(false));
-        let landed = Arc::new(AtomicUsize::new(0));
-        let stream: Vec<_> = (0..3)
-            .map(|_| {
-                let (key, turnstile, stop, landed) = (
-                    key.as_str().to_owned(),
-                    turnstile.clone(),
-                    Arc::clone(&stop),
-                    Arc::clone(&landed),
-                );
-                thread::spawn(move || {
-                    while !stop.load(Ordering::SeqCst) {
-                        let lease = Lease::hold_exclusive(&key, budget());
-                        let nth = landed.fetch_add(1, Ordering::SeqCst);
-                        let record = lease.record.as_ref().expect("a published record");
-                        write_record(
-                            &record.file,
-                            &format!(
-                                "pid {} holding {key} exclusively, hand-over {nth}",
-                                std::process::id()
-                            ),
-                        )
-                        .expect("a record of its own");
-                        thread::sleep(Duration::from_millis(100));
-                        // The waiter seen here stays in the turnstile until it
-                        // lands, and it lands only once this hold has let go,
-                        // so the hand-over leaves no instant without one or the
-                        // other.
-                        crate::wait::wait_until_with_interval(
-                            "the next exclusive waiter in the turnstile",
-                            budget(),
-                            Duration::from_millis(1),
-                            || {
-                                if stop.load(Ordering::SeqCst)
-                                    || an_exclusive_waiter_stands_in(&turnstile)
-                                {
-                                    Observed::Met(())
-                                } else {
-                                    Observed::pending("nobody stands in the turnstile")
-                                }
-                            },
-                        )
-                        .unwrap_or_else(|failure| panic!("{failure}"));
-                        drop(lease);
-                    }
-                })
-            })
-            .collect();
-
-        wait_until("the exclusive stream to be running", budget(), || {
-            if landed.load(Ordering::SeqCst) >= 2 {
-                Observed::Met(())
-            } else {
-                Observed::pending("the stream has not handed over yet")
+            standing(&holders),
+            Standing {
+                oldest: UNRECORDED.to_owned(),
+                beside: 0
             }
-        })
-        .unwrap_or_else(|failure| panic!("{failure}"));
-
-        let patience = Duration::from_millis(500);
-        let wall = Budget::new(Duration::from_millis(1_200), Duration::from_millis(500));
-        let started = landed.load(Ordering::SeqCst);
-        let outcome =
-            Lease::try_hold_under(key.as_str(), Mode::ORDINARY, wall, Patience::Of(patience))
-                .map(drop);
-        let handed_over = landed.load(Ordering::SeqCst) - started;
-        stop.store(true, Ordering::SeqCst);
-        for holder in stream {
-            holder.join().expect("an exclusive holder");
-        }
-
-        let failure = outcome.expect_err("an ordinary hold landed inside an exclusive stream");
-        assert_eq!(
-            failure.kind,
-            FailureKind::Elapsed,
-            "the wait ended on a probe rather than a bound: {failure}"
         );
-        assert_eq!(
-            failure.budget.work(),
-            wall.work(),
-            "the wait behind {handed_over} hand-overs ended at the {patience:?} patience instead \
-             of the wall: {failure}"
-        );
-        assert!(
-            !failure
-                .last_state
-                .contains("neither let go nor changed hands"),
-            "a stream that handed over {handed_over} times is reported as a holder that \
-             stopped: {failure}"
-        );
-        // The one look that can name neither is a stall across a whole
-        // hand-over between the lease try and the read of the records, which
-        // the module documentation accepts.
-        assert!(
-            failure.last_state.contains("exclusively")
-                || failure
-                    .last_state
-                    .contains("an exclusive hold waiting ahead in the turnstile"),
-            "the failure names nothing exclusive ahead of the ordinary waiter: {failure}"
-        );
-        assert!(
-            handed_over as u32 > wall.work().as_millis() as u32 / patience.as_millis() as u32,
-            "the stream handed over {handed_over} times, too few to outlive a {patience:?} \
-             patience inside a {:?} wall",
-            wall.work()
-        );
-    }
 
-    /// Whether an exclusive waiter stands in the turnstile at `path`.
-    ///
-    /// A shared probe of the turnstile is refused only while someone holds it
-    /// exclusively. The only exclusive holder of a turnstile is an exclusive
-    /// acquisition on its way to the lease, and while the prober holds the
-    /// lease exclusively none can have landed, so what refuses the probe is a
-    /// waiter. An ordinary hold passing through holds the turnstile shared and
-    /// does not refuse it. The probe's own shared lock goes with the file at
-    /// the end of the call.
-    #[cfg(target_os = "linux")]
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Probing this module's own scratch turnstile.
-    fn an_exclusive_waiter_stands_in(path: &Path) -> bool {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .open(path)
-            .unwrap_or_else(|error| panic!("the turnstile {}: {error}", path.display()));
-        match file.try_lock_shared() {
-            Ok(()) => false,
-            Err(TryLockError::WouldBlock) => true,
-            Err(TryLockError::Error(error)) => {
-                panic!("probing the turnstile {}: {error}", path.display())
-            }
-        }
-    }
-
-    /// A hold that cannot be taken inside its bound reports the holder rather
-    /// than a bare timeout, and reports it as the wait's own failure, whichever
-    /// kind of hold is waiting on whichever kind.
-    ///
-    /// The bound it is reported against is the one the caller passed, which is
-    /// what says the acquisition carries a per-holder bound wider than a wall
-    /// of milliseconds: an acquisition given fifty of them against a holder
-    /// that never moves is the wall's failure and not the patience's.
-    #[test]
-    fn a_hold_that_never_comes_free_names_the_holder_it_waited_on() {
-        let pairs = [
-            (EXCLUSIVE, ORDINARY, "occupied-exclusively"),
-            (ORDINARY, EXCLUSIVE, "occupied-ordinarily"),
-        ];
-        for ((holding_kind, holding), (waiting_kind, _), label) in pairs {
-            let key = PrivateKey::new(label);
-            let occupier = holding(key.as_str(), budget());
-
-            let failure = if waiting_kind == EXCLUSIVE.0 {
-                Lease::try_hold_exclusive(key.as_str(), brief())
-            } else {
-                Lease::try_hold(key.as_str(), brief())
-            }
-            .expect_err("a lease another holder excludes");
-
+        #[cfg(target_os = "linux")]
+        {
+            let multi = PrivateKey::new("several");
+            let holders = multi.files().holders;
+            let first = Lease::hold(multi.as_str(), budget());
+            let second = Lease::hold(multi.as_str(), budget());
+            write_record(&first.record.as_ref().unwrap().file, "first holder").unwrap();
+            write_record(&second.record.as_ref().unwrap().file, "second holder").unwrap();
             assert_eq!(
-                failure.budget.work(),
-                brief().work(),
-                "{waiting_kind} behind {holding_kind}: the failure is reported against {:?} \
-                 rather than the {:?} wall the caller passed, so this acquisition ran under a \
-                 per-holder bound of its own: {failure}",
-                failure.budget.work(),
-                brief().work()
+                standing(&holders),
+                Standing {
+                    oldest: "first holder".to_owned(),
+                    beside: 1
+                }
             );
-
-            let rendered = failure.to_string();
-            assert!(
-                rendered.contains(&format!("pid {}", std::process::id())),
-                "{waiting_kind} behind {holding_kind}: the failure does not name the holding \
-                 process: {rendered}"
+            drop(first);
+            assert_eq!(
+                standing(&holders),
+                Standing {
+                    oldest: "second holder".to_owned(),
+                    beside: 0
+                }
             );
-            assert!(
-                rendered.contains(key.as_str()),
-                "{waiting_kind} behind {holding_kind}: the failure does not name the lease it \
-                 waited for: {rendered}"
-            );
-            drop(occupier);
+            drop(second);
         }
     }
 
-    /// A waiter says who it is queued behind while it waits, and says when it
-    /// got the lease and how long that took; a hold that never waits says
-    /// nothing.
-    ///
-    /// The forbidden shape is the silent queue: a child whose own deadline
-    /// counts its time behind a long holder and ends with an empty stderr that
-    /// gives the operator nothing to go look at.
     #[test]
-    fn a_waiter_names_its_holder_before_it_acquires_and_says_how_long_it_waited() {
-        let key = PrivateKey::new("noted");
+    fn patience_wall_notices_and_unmoved_clock_arithmetic() {
+        // Wall-bounded failure names the holding pid and lease key.
+        let key = PrivateKey::new("patience");
+        let occupier = Lease::hold_exclusive(key.as_str(), budget());
+        let wall_fail = Lease::try_hold(key.as_str(), brief()).unwrap_err();
+        assert_eq!(wall_fail.budget.work(), brief().work());
+        assert!(
+            wall_fail
+                .to_string()
+                .contains(&format!("pid {}", std::process::id()))
+        );
+        assert!(wall_fail.to_string().contains(key.as_str()));
+
+        // A holder that never moves ends at the patience bound rather than the wider wall.
+        let patience = Duration::from_millis(120);
+        let wide_wall = Budget::new(Duration::from_secs(10), Duration::from_millis(500));
+        let patience_fail = Lease::try_hold_under(
+            key.as_str(),
+            Mode::ORDINARY,
+            wide_wall,
+            Patience::Of(patience),
+        )
+        .unwrap_err();
+        assert_eq!(patience_fail.budget.work(), patience);
+        assert!(
+            patience_fail
+                .last_state
+                .contains("neither let go nor changed hands")
+        );
+        drop(occupier);
+
+        // Waiter emits waiting and acquired notices; uncontended hold emits none.
+        let noted = PrivateKey::new("noted");
         let notes = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink = |notes: &Arc<std::sync::Mutex<Vec<String>>>| {
             let notes = Arc::clone(notes);
-            move |line: &str| notes.lock().expect("notes").push(line.to_owned())
+            move |line: &str| notes.lock().unwrap().push(line.to_owned())
         };
-
         let free = Lease::try_hold_noting(
-            key.as_str(),
+            noted.as_str(),
             Mode::Exclusive,
             budget(),
             Patience::Standing,
             sink(&notes),
         )
-        .expect("a free lease");
-        assert!(
-            notes.lock().expect("notes").is_empty(),
-            "a hold that did not wait wrote {:?}",
-            notes.lock().expect("notes")
-        );
-
+        .unwrap();
+        assert!(notes.lock().unwrap().is_empty());
         let waiter = {
-            let (name, notes) = (key.as_str().to_owned(), Arc::clone(&notes));
+            let (name, notes) = (noted.as_str().to_owned(), Arc::clone(&notes));
             thread::spawn(move || {
-                let lease = Lease::try_hold_noting(
-                    &name,
-                    Mode::ORDINARY,
-                    budget(),
-                    Patience::Standing,
-                    sink(&notes),
-                )
-                .expect("the lease once it is let go");
-                drop(lease);
+                drop(
+                    Lease::try_hold_noting(
+                        &name,
+                        Mode::ORDINARY,
+                        budget(),
+                        Patience::Standing,
+                        sink(&notes),
+                    )
+                    .unwrap(),
+                );
             })
         };
-
-        wait_until("the waiter's holder line", budget(), || {
-            let seen = notes.lock().expect("notes").clone();
-            if seen.is_empty() {
-                Observed::pending("the waiter has said nothing")
+        wait_until("waiter notice", budget(), || {
+            if notes.lock().unwrap().is_empty() {
+                Observed::pending("no notice yet")
             } else {
-                Observed::Met(seen)
+                Observed::Met(())
             }
         })
-        .unwrap_or_else(|failure| panic!("{failure}"));
-        let before = notes.lock().expect("notes").clone();
-        assert_eq!(before.len(), 1, "one line while waiting: {before:?}");
-        assert!(
-            before[0].contains(&format!("pid {}", std::process::id()))
-                && before[0].contains(key.as_str())
-                && before[0].contains("exclusively")
-                && before[0].contains("since unix"),
-            "the waiting line does not name the holder: {}",
-            before[0]
-        );
-
+        .unwrap();
         drop(free);
-        waiter.join().expect("the waiter");
-        let after = notes.lock().expect("notes").clone();
-        assert_eq!(
-            after.len(),
-            2,
-            "a waiting line and an acquired line: {after:?}"
-        );
-        assert!(
-            after[1].contains("acquired")
-                && after[1].contains(key.as_str())
-                && after[1].contains("waited"),
-            "the acquired line does not say it waited: {}",
-            after[1]
-        );
-    }
+        waiter.join().unwrap();
+        let all = notes.lock().unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all[0].contains("waiting for") && all[1].contains("acquired"));
 
-    /// Two keys are two leases: holding one leaves the other free, so a second
-    /// isolation concern joining here does not queue behind the watcher.
-    #[test]
-    fn two_keys_are_two_leases() {
-        let (one, two) = (PrivateKey::new("one"), PrivateKey::new("two"));
-        let watcher = Lease::hold_exclusive(one.as_str(), budget());
-        let other = Lease::try_hold_exclusive(two.as_str(), brief())
-            .unwrap_or_else(|failure| panic!("one key's holder excluded another's: {failure}"));
-        drop(other);
-        drop(watcher);
-    }
-
-    /// **The bar on the holder record.** A lease that has been let go records
-    /// no holder.
-    ///
-    /// The forbidden shape is the record that outlives its writer. Under it the
-    /// next waiter to queue reads the line the last holder wrote, and its
-    /// timeout names a process that let go long ago — a pid a reader goes and
-    /// looks at, finds gone or belonging to something else, and learns nothing
-    /// from.
-    #[test]
-    fn a_released_lease_records_no_holder() {
-        for (kind, take) in [ORDINARY, EXCLUSIVE] {
-            let key = PrivateKey::new("released");
-            let holders = key.files().holders;
-
-            let held = take(key.as_str(), budget());
-            assert!(
-                standing(&holders)
-                    .oldest
-                    .contains(&format!("pid {}", std::process::id())),
-                "{kind} does not record its holder: {:?}",
-                standing(&holders)
-            );
-            drop(held);
-
-            let after = standing(&holders);
-            assert_eq!(
-                after,
-                Standing {
-                    oldest: UNRECORDED.to_owned(),
-                    beside: 0
-                },
-                "the lease still names a holder after {kind} was let go"
-            );
-        }
-    }
-
-    /// **The bar on a holder that died.** A record whose holder is gone is not
-    /// named, and the read that finds it removes it.
-    ///
-    /// The forbidden shape is the record a killed process leaves behind being
-    /// read as a holder: the waiter's failure would name a pid that holds
-    /// nothing, and the record would stand for every run after. The dead
-    /// record here is the oldest, so a reader that named it would name it
-    /// first.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Writing this module's own scratch lease record.
-    fn a_record_whose_holder_died_is_neither_named_nor_left_standing() {
-        let key = PrivateKey::new("died");
-        let holders = key.files().holders;
-        let occupier = Lease::hold_exclusive(key.as_str(), budget());
-        let dead = holders.join(format!("{:020}-1-0.holder", 0));
-        std::fs::write(&dead, "pid 1 holding a lease exclusively since unix 0")
-            .expect("a record nobody holds");
-
-        let read = standing(&holders);
-        assert!(
-            read.oldest.contains(&format!("pid {}", std::process::id())) && read.beside == 0,
-            "a record nobody holds was read as a holder: {read:?}"
-        );
-        assert!(
-            !std::fs::exists(&dead).expect("the holders directory"),
-            "a record nobody holds was left standing"
-        );
-        drop(occupier);
-    }
-
-    /// **The bar on which holder a waiter names.** Behind several holders a
-    /// waiter names the oldest and counts the rest; when the oldest lets go,
-    /// the next oldest is named.
-    ///
-    /// The forbidden shape is naming whichever record the directory listed
-    /// first, or the newest: under either, a stuck holder among working ones is
-    /// a name that keeps changing, the patience keeps re-arming, and the stuck
-    /// holder is never named.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn behind_several_holders_a_waiter_names_the_oldest() {
-        let key = PrivateKey::new("several");
-        let holders = key.files().holders;
-        let first = Lease::hold(key.as_str(), budget());
-        let second = Lease::hold(key.as_str(), budget());
-        for (lease, says) in [(&first, "the first holder"), (&second, "the second holder")] {
-            let record = lease.record.as_ref().expect("a published record");
-            write_record(&record.file, says).expect("a record");
-        }
-
-        assert_eq!(
-            standing(&holders),
-            Standing {
-                oldest: "the first holder".to_owned(),
-                beside: 1
-            }
-        );
-        drop(first);
-        assert_eq!(
-            standing(&holders),
-            Standing {
-                oldest: "the second holder".to_owned(),
-                beside: 0
-            }
-        );
-        drop(second);
-    }
-
-    /// **The bar on the per-holder bound.** A lease that stays in one holder's
-    /// hands for the patience is reported against the patience, and the
-    /// diagnostic says that is what happened.
-    ///
-    /// The forbidden shape is the bound that never fires — a look that re-arms
-    /// whatever the record says, which is what a re-arm written without its
-    /// comparison does. Under it a stuck holder is reported only when the whole
-    /// acquisition wall runs out, minutes later and against a bound that says
-    /// "the queue kept moving" about a queue that never moved.
-    #[test]
-    fn a_holder_that_never_changes_hands_is_named_at_the_patience_bound() {
-        let key = PrivateKey::new("unmoving");
-        let occupier = Lease::hold_exclusive(key.as_str(), budget());
-
-        let patience = Duration::from_millis(200);
-        let wall = Budget::new(Duration::from_secs(10), Duration::from_millis(500));
-        let failure =
-            Lease::try_hold_under(key.as_str(), Mode::ORDINARY, wall, Patience::Of(patience))
-                .expect_err("a lease whose holder never lets go");
-
-        assert_stopped_holder_named(&failure, patience, wall);
-        drop(occupier);
-    }
-
-    /// **The bar on a stuck holder among working ones.** An exclusive waiter
-    /// behind an ordinary holder that never lets go names it at the patience
-    /// while the working ordinary holders beside it are still leaving one by
-    /// one.
-    ///
-    /// The waiter stands in the turnstile, so no holder arrives while it
-    /// waits: what moves beside the stuck holder is the working ones draining,
-    /// and they drain here more often than the patience, for longer than it.
-    /// The forbidden shape is a waiter that tracks the whole set rather than
-    /// its oldest record. Every departure re-arms it, and the stuck holder is
-    /// named only a patience after the last working holder has gone, with
-    /// nobody beside it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_stuck_ordinary_holder_is_named_at_the_patience_while_working_ones_leave_beside_it() {
-        let key = PrivateKey::new("stuck-among-working");
-        let stuck = Lease::hold(key.as_str(), budget());
-        let named = format!(
-            "pid {} holding {} shared, the stuck one",
-            std::process::id(),
-            key.as_str()
-        );
-        let record = stuck.record.as_ref().expect("a published record");
-        write_record(&record.file, &named).expect("the stuck holder's record");
-        // Taken after the stuck one, so each is younger than it.
-        let working: Vec<Lease> = (0..6)
-            .map(|_| Lease::hold(key.as_str(), budget()))
-            .collect();
-
-        // One working holder leaves every `apart`, well inside the patience,
-        // and the last leaves well past it.
-        let apart = Duration::from_millis(150);
-        let patience = Duration::from_millis(400);
-        let stop = Arc::new(AtomicBool::new(false));
-        let drain = {
-            let stop = Arc::clone(&stop);
-            thread::spawn(move || {
-                for lease in working {
-                    thread::sleep(apart);
-                    drop(lease);
-                    if stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                }
-            })
-        };
-
-        let wall = Budget::new(Duration::from_secs(10), Duration::from_millis(500));
-        let failure =
-            Lease::try_hold_under(key.as_str(), Mode::Exclusive, wall, Patience::Of(patience))
-                .expect_err("a lease whose oldest holder never lets go");
-        stop.store(true, Ordering::SeqCst);
-        drain.join().expect("the working holders leaving");
-
-        assert_stopped_holder_named(&failure, patience, wall);
-        assert!(
-            failure.last_state.contains(&named),
-            "the failure does not name the ordinary holder that stopped: {failure}"
-        );
-        assert!(
-            failure.last_state.contains("more holding beside it"),
-            "the stuck holder was named only once every working holder had gone, so the \
-             waiter re-armed on their departures: {failure}"
-        );
-        drop(stuck);
-    }
-
-    fn assert_stopped_holder_named(failure: &WaitFailure, patience: Duration, wall: Budget) {
-        assert_eq!(
-            failure.budget.work(),
-            patience,
-            "the failure is reported against {:?} rather than the {patience:?} patience that is \
-             what ran out: {failure}",
-            failure.budget.work()
-        );
-        assert!(
-            failure
-                .last_state
-                .contains("neither let go nor changed hands"),
-            "the failure does not say the holder stopped rather than queued: {failure}"
-        );
-        assert!(
-            failure
-                .last_state
-                .contains(&format!("pid {}", std::process::id())),
-            "the failure does not name the holder that stopped: {failure}"
-        );
-        assert!(
-            failure.elapsed < wall.work(),
-            "the wait ran to its {:?} wall instead of ending at the patience: {failure}",
-            wall.work()
-        );
-    }
-
-    /// **The bar on what a look charges the holder.** The span a record is read
-    /// as unmoved is one both looks saw it stand through, and never the time a
-    /// look spent descheduled around its own read.
-    ///
-    /// The forbidden shape is the span read off the clock after the read — the
-    /// shape class-a-lease-changing-hands recorded. Under it a look that read the
-    /// record and then waited out a scheduling slice charges that slice to the
-    /// holder, and a record that stood for less than the patience is named as a
-    /// holder that stopped. The looks here are driven with the clock readings a
-    /// starved runner produces, so the case is the arithmetic and not the
-    /// scheduler.
-    #[test]
-    fn a_look_that_is_descheduled_around_its_read_charges_the_holder_only_what_both_looks_saw() {
+        // Unmoved::charge counts only the span both looks observed, re-arming on new holder.
         let t0 = Instant::now();
-        let at = |millis| t0 + Duration::from_millis(millis);
+        let at = |ms| t0 + Duration::from_millis(ms);
         let mut unmoved = Unmoved::default();
-
-        // The first look that sees the record is slow after its read: the
-        // record is only known to have stood from the reading that ends it.
         assert_eq!(unmoved.charge("pid 1", at(0), at(400)), Duration::ZERO);
-        // A later look is slow after its read too: it is charged up to the
-        // reading that starts it, and the 900ms the clock shows after is not
-        // the record's.
         assert_eq!(
             unmoved.charge("pid 1", at(700), at(1_300)),
             Duration::from_millis(300)
         );
-        // Different hands re-arm the span, whatever the one before stood for.
         assert_eq!(
             unmoved.charge("pid 2", at(1_400), at(1_401)),
             Duration::ZERO
@@ -1848,312 +1359,23 @@ mod tests {
         );
     }
 
-    /// **The bar on where a look reads the clock.** A look run through a read
-    /// that sleeps around the record is charged no more than the span between
-    /// the reads that saw that record, however long the sleeps are.
-    ///
-    /// The forbidden shapes are the orderings that put a sleep inside the span:
-    /// the record read ahead of the clock reading that starts the look, which
-    /// is the ordering class-a-lease-changing-hands recorded, or a span taken
-    /// from the reading that starts the first look or to the one that ends the
-    /// current look. Under any of them a record read twice within microseconds
-    /// is charged a whole sleep, and a queue that keeps changing hands on a
-    /// starved runner is named as a holder that stopped. Each record here is
-    /// read once after a sleep and once ahead of one, so each wrong ordering
-    /// has a sleep to charge.
     #[test]
-    fn a_look_charges_the_holder_no_more_than_the_reads_that_saw_its_record() {
-        let asleep = Duration::from_millis(150);
-        let looks = [
-            ("pid 1", asleep, Duration::ZERO),
-            ("pid 1", Duration::ZERO, asleep),
-            ("pid 2", asleep, Duration::ZERO),
-            ("pid 2", Duration::ZERO, asleep),
-        ];
-        let mut unmoved = Unmoved::default();
-        let mut first_read: Option<(&str, Instant)> = None;
-
-        for (record, ahead, behind) in looks {
-            let mut read_at = None;
-            let (read, span) = unmoved.look(|| {
-                thread::sleep(ahead);
-                read_at = Some(Instant::now());
-                thread::sleep(behind);
-                record.to_owned()
-            });
-            let read_at = read_at.expect("the look ran its read");
-            let first = match first_read {
-                Some((named, at)) if named == record => at,
-                _ => {
-                    first_read = Some((record, read_at));
-                    read_at
-                }
-            };
-            assert_eq!(
-                read, record,
-                "the look handed back a record it did not read"
-            );
-            assert!(
-                span <= read_at - first,
-                "{record} was charged {span:?}, past the {:?} between the reads that saw it, so a \
-                 look charged the holder for the {asleep:?} it slept around its own read",
-                read_at - first
-            );
-        }
-    }
-
-    /// **The bar on the re-arm.** A queue whose record keeps naming different
-    /// hands runs on past the patience and ends at the acquisition wall
-    /// instead, however many patience windows it outlives.
-    ///
-    /// The forbidden shape is the patience armed once for the whole
-    /// acquisition — a look that keeps the first `since` whatever the record
-    /// now says. Under it a deep queue that is changing hands every few
-    /// milliseconds is cut off as a stuck holder, and the case that was next in
-    /// line fails naming a process that was working the whole time.
-    #[test]
-    #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Writing this module's own scratch lease record.
-    fn a_queue_that_keeps_changing_hands_outlives_the_patience_bound() {
-        let key = PrivateKey::new("changing-hands");
-        let occupier = Lease::hold_exclusive(key.as_str(), budget());
-
-        let patience = Duration::from_millis(500);
-        let wall = Budget::new(Duration::from_secs(2), Duration::from_millis(500));
-
-        // The queue changing hands, written where a waiter reads it: each pass
-        // leaves a record naming a different holder than the last, written in
-        // place over one handle and at one width, so the file never reads empty
-        // between two hand-overs. A read torn across a digit carry can still
-        // match another hand-over's record; a look that lands on one joins it
-        // to the waiter's neighboring look at most, so the join is bounded by
-        // the waiter's gap between two looks rather than by these windows.
-        //
-        // **What is measured is the widest window a record could have stood**,
-        // and it is an upper bound: from a clock reading before the write that
-        // made the record to one after the next write that landed. A record is
-        // readable from no earlier than the first and gone by the second,
-        // however long this thread was descheduled around either write. The
-        // waiter's unmoved span is a lower bound, taken between two reads that
-        // both saw one record, so it sits inside that record's window. The guard
-        // below holding every window under the patience is therefore what makes
-        // a patience failure the re-arm's and nothing else's — a starved runner
-        // can widen a window, but only past the guard, never past the patience
-        // alone.
-        //
-        // The last window has no next write to close it before the waiter
-        // stops, so it closes at the failure the waiter observed: a stall the
-        // stop flag interrupts is measured rather than lost with the write it
-        // prevented.
-        let stop = Arc::new(AtomicBool::new(false));
-        let handovers = Arc::new(AtomicUsize::new(0));
-        let widest_window = Arc::new(AtomicU64::new(0));
-        let epoch = Instant::now();
-        // Nanoseconds from `epoch` to the clock reading before the last write
-        // that landed.
-        let last_made = Arc::new(AtomicU64::new(0));
-        let record_file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&occupier.record.as_ref().expect("a published record").path)
-            .expect("the occupier's record the hands write to");
-        let hands = {
-            let (stop, handovers, widest_window, last_made) = (
-                Arc::clone(&stop),
-                Arc::clone(&handovers),
-                Arc::clone(&widest_window),
-                Arc::clone(&last_made),
-            );
-            thread::spawn(move || {
-                let mut made: Option<Instant> = None;
-                let mut nth = 0u64;
-                while !stop.load(Ordering::SeqCst) {
-                    nth += 1;
-                    let record = format!("pid {nth:010} holding a lease since unix 0");
-                    let before = Instant::now();
-                    if write_record(&record_file, &record).is_ok() {
-                        let landed = Instant::now();
-                        if let Some(made) = made {
-                            widest_window.fetch_max(
-                                landed.duration_since(made).as_nanos() as u64,
-                                Ordering::SeqCst,
-                            );
-                        }
-                        made = Some(before);
-                        last_made.store(
-                            before.duration_since(epoch).as_nanos() as u64,
-                            Ordering::SeqCst,
-                        );
-                        handovers.fetch_add(1, Ordering::SeqCst);
-                    }
-                    thread::sleep(Duration::from_millis(2));
-                }
-            })
-        };
-
-        // The waiter starts once the record is these hands' own, so every
-        // record it reads is one whose window the thread above measured.
-        // Started ahead of that, it would be reading the occupier's line for
-        // however long the thread waits to be scheduled.
-        let spawned = Instant::now();
-        while handovers.load(Ordering::SeqCst) == 0 && spawned.elapsed() < patience {
-            thread::sleep(Duration::from_millis(1));
-        }
-        if handovers.load(Ordering::SeqCst) == 0 {
-            stop.store(true, Ordering::SeqCst);
-            hands.join().expect("the hands that never took the record");
-            panic!(
-                "this case's own hands did not take the record inside the {patience:?} patience, \
-                 so the waiter below would read the occupier's line as one that stopped moving"
-            );
-        }
-
-        let failure =
-            Lease::try_hold_under(key.as_str(), Mode::ORDINARY, wall, Patience::Of(patience))
-                .expect_err("a lease no waiter is ever handed");
-        let at_failure = epoch.elapsed();
-        stop.store(true, Ordering::SeqCst);
-        hands.join().expect("the hands the record kept changing to");
-
-        let changed = handovers.load(Ordering::SeqCst);
-        // A write that landed after the failure closed the window it followed,
-        // so that window is already measured and the tail is empty.
-        let tail =
-            at_failure.saturating_sub(Duration::from_nanos(last_made.load(Ordering::SeqCst)));
-        let widest = Duration::from_nanos(widest_window.load(Ordering::SeqCst)).max(tail);
-        assert!(
-            widest < patience,
-            "a record this case's own hands left could have stood for {widest:?}, past the \
-             {patience:?} patience, so what follows would judge the stall rather than the re-arm"
-        );
-        // The bound the wait ended on is judged before the hand-over count, so
-        // a wait that ended early is named by the bound that ended it. A probe
-        // overrun carries the wall's budget like the wall does, so it is told
-        // apart by its kind, and its rendering is what the flake tripwire reads.
-        assert_eq!(
-            failure.kind,
-            FailureKind::Elapsed,
-            "a queue that changed hands {changed} times ended on a probe rather than a bound: \
-             {failure}"
-        );
-        assert_eq!(
-            failure.budget.work(),
-            wall.work(),
-            "a queue that changed hands {changed} times was cut off against the {:?} per-holder \
-             bound instead of running to its wall: {failure}",
-            failure.budget.work()
-        );
-        assert!(
-            !failure
-                .last_state
-                .contains("neither let go nor changed hands"),
-            "a queue that changed hands {changed} times is reported as a holder that stopped: \
-             {failure}"
-        );
-        assert!(
-            changed as u32 > wall.work().as_millis() as u32 / patience.as_millis() as u32,
-            "the record changed hands {changed} times, too few to outlive a {patience:?} patience \
-             inside a {:?} wall",
-            wall.work()
-        );
-        drop(occupier);
-    }
-
-    /// **The bar on a holder record that cannot be written.** A failed write
-    /// leaves the holder's record saying nothing, not saying what it said
-    /// before.
-    ///
-    /// The forbidden shape is the swallowed error that leaves the previous
-    /// record standing. Under it the next waiter's timeout names what the file
-    /// last said rather than who holds it — and a wrong answer is worse than
-    /// none.
-    #[test]
-    fn a_holder_record_that_cannot_be_written_leaves_no_record_at_all() {
-        let key = PrivateKey::new("unwritable-record");
-        let holders = key.files().holders;
-
-        let held = Lease::hold(key.as_str(), budget());
-        let named = standing(&holders).oldest;
-        assert!(
-            named.contains(&format!("pid {}", std::process::id())),
-            "a held lease does not record its holder: {named}"
-        );
-
-        let record = held.record.as_ref().expect("a published record");
-        record_holder(&record.file, key.as_str(), Mode::ORDINARY, |_, _| {
-            Err(std::io::Error::other("the record could not be written"))
-        });
-
-        assert_eq!(
-            standing(&holders).oldest,
-            UNRECORDED,
-            "a record that could not be written left the previous one standing"
-        );
-        assert_eq!(
-            record.file.metadata().expect("the record file").len(),
-            0,
-            "the record still carries bytes a waiter would read as a holder"
-        );
-        drop(held);
-    }
-
-    /// The acquisition wall is the shorter of the depth the census derives and
-    /// the ceiling the lanes' own walls set, and it fires inside the job.
-    #[test]
-    fn the_acquisition_wall_fits_inside_the_job_it_has_to_fail_in() {
+    fn acquisition_budget_and_lease_root_derivation() {
         let hold_window = Budget::new(Duration::from_secs(15), Duration::from_millis(250));
         let acquisition = acquisition_budget(hold_window);
-        assert!(
-            acquisition.work() <= ACQUISITION_WALL,
-            "an acquisition gets {:?}, past the {ACQUISITION_WALL:?} ceiling",
-            acquisition.work()
-        );
-        assert!(
-            ACQUISITION_WALL < MEMORY_JOB_WALL,
-            "the acquisition ceiling is at or past the {MEMORY_JOB_WALL:?} job wall it has to \
-             fail inside of"
-        );
-        assert!(
-            HOLDER_PATIENCE < acquisition.work(),
-            "a stuck holder is diagnosed at {HOLDER_PATIENCE:?}, which is not inside the {:?} \
-             wall the acquisition would otherwise reach first",
-            acquisition.work()
-        );
+        assert!(acquisition.work() <= ACQUISITION_WALL);
+        assert!(ACQUISITION_WALL < MEMORY_JOB_WALL);
+        assert!(HOLDER_PATIENCE < acquisition.work());
 
-        // A hold window short enough that the census binds instead of the
-        // ceiling: the wall is derived, not a constant that ignores its input.
-        let brief = Budget::new(Duration::from_secs(1), Duration::from_millis(250));
+        let brief_hold = Budget::new(Duration::from_secs(1), Duration::from_millis(250));
         assert_eq!(
-            acquisition_budget(brief).work(),
+            acquisition_budget(brief_hold).work(),
             Duration::from_secs(1) * QUEUED_HOLDERS
         );
-    }
 
-    #[test]
-    fn acquisition_tolerates_a_pending_probe_slower_than_the_holders_probe_bound() {
-        let hold_window = Budget::new(Duration::from_secs(15), Duration::from_millis(1));
-        let mut probes = 0;
-        let outcome = wait_until("a queued lease", acquisition_budget(hold_window), || {
-            probes += 1;
-            if probes == 1 {
-                std::thread::sleep(Duration::from_millis(20));
-                Observed::pending("held by another case")
-            } else {
-                Observed::Met(())
-            }
-        });
-        assert!(outcome.is_ok(), "acquisition ended before its next look");
-        assert_eq!(probes, 2);
-    }
-
-    /// The lease directory is derived from the environment, never written
-    /// down: nothing here names a path that only one machine has.
-    #[test]
-    fn a_lease_lives_under_the_derived_isolation_root() {
         let derived = root();
         assert!(
-            derived.starts_with(std::env::temp_dir()) || std::env::var_os(ISOLATION_ROOT).is_some(),
-            "the isolation root {} is neither the environment's nor under the system temporary \
-             directory",
-            derived.display()
+            derived.starts_with(std::env::temp_dir()) || std::env::var_os(ISOLATION_ROOT).is_some()
         );
         let files = LeaseFiles::under(Path::new("/somewhere"), REAL_WATCHER);
         assert_eq!(

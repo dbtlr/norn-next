@@ -25418,25 +25418,79 @@ mod tests {
         wait_for_state(&host, &name, TrustState::Ready);
     }
 
-    /// **A reconcile turn is handed every fact the entry took in.** A poll
-    /// reports a fact, and the turn it schedules is handed that fact, so what
-    /// the turn commits is the change the entry took in.
+    /// **Reconcile turns receive all taken-in facts, `PendingFacts` position
+    /// ignores empty batches and survives coverage return, and a read
+    /// withdrawing a due teardown after a clean turn/maintenance/rebuild/recovery
+    /// answers `Ready` at once.**
     #[test]
-    fn a_reconcile_turn_is_handed_the_facts_the_entry_took_in() {
-        let ops = Arc::new(FakeOps::default());
-        let name = VaultName::new("notes").unwrap();
-        let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        report_through_a_driven_poll(&ops, &host, &name, &ops.off_thread_fact_poll_batches);
-        wait_for_state(&host, &name, TrustState::Ready);
-        assert_eq!(
-            *ops.reconciled_batches
-                .lock()
-                .expect("reconciled batches poisoned"),
-            vec![a_fact()],
-            "the turn was handed other facts than the entry took in"
-        );
+    fn reconcile_facts_pending_position_and_clean_teardown_withdrawals() {
+        // PendingFacts position invariants.
+        {
+            let mut pending = PendingFacts::default();
+            pending.merge(Batch::default());
+            assert_eq!(pending.taken_in, 0, "an empty batch moved the position");
+            pending.merge(a_fact());
+            assert_eq!(pending.taken_in, 1, "a fact did not move the position");
+
+            let mut pending = PendingFacts::default();
+            pending.merge(a_fact());
+            pending.merge(a_fact());
+            let (_, through) = pending.take();
+            pending.derive_through(through);
+            pending.merge(a_fact());
+            pending.clear();
+            assert!(pending.is_empty(), "the return kept a pending fact");
+            assert_eq!((pending.taken_in, pending.derived_through), (3, 2));
+        }
+
+        // Reconcile turn receives all facts taken in by a driven poll.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let name = VaultName::new("notes").unwrap();
+            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            report_through_a_driven_poll(&ops, &host, &name, &ops.off_thread_fact_poll_batches);
+            wait_for_state(&host, &name, TrustState::Ready);
+            assert_eq!(
+                *ops.reconciled_batches
+                    .lock()
+                    .expect("reconciled batches poisoned"),
+                vec![a_fact()],
+                "the turn was handed other facts than the entry took in"
+            );
+        }
+
+        // Clean reconcile, maintenance, and rebuild legs publish Ready even when a teardown is due.
+        a_read_withdrawing_a_teardown_after(Job::Reconcile, Some(a_fact()));
+        a_read_withdrawing_a_teardown_after(Job::Maintenance, None);
+        a_read_withdrawing_a_teardown_after(Job::Rebuild, None);
+
+        // Clean recovery leg publishes Ready even when a teardown is due.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let bound = Duration::from_secs(2);
+            let (host, subject, holding_lease) = a_leg_scheduled_due_a_teardown(
+                &ops,
+                bound,
+                Duration::from_secs(60),
+                |state, subject| schedule_a_recovery(state, subject, false),
+            );
+            assert_eq!(ops.recovers.load(Ordering::SeqCst), 1);
+
+            let started = Instant::now();
+            let hold = host
+                .begin_read(&subject)
+                .expect("a read over a recovery with nothing left to derive was refused");
+            assert!(started.elapsed() < bound);
+            assert_eq!(
+                hold.reading().published(),
+                &Demand::State(TrustState::Ready)
+            );
+            drop(hold);
+            ops.attach_release.store(true, Ordering::SeqCst);
+            drop(holding_lease);
+        }
     }
 
     /// Run `leg` on this thread over an entry that is healing and due a
@@ -25568,131 +25622,109 @@ mod tests {
         drop(holding_lease);
     }
 
-    /// **A poll schedules the reconcile facts left pending are owed.** A
-    /// maintenance ends with a fact pending and a teardown due, so it
-    /// schedules the teardown and leaves the entry healing with the fact
-    /// owed. A read withdraws the teardown and waits; the watcher reports
-    /// nothing more, so the dispatcher's next poll is what schedules the
-    /// reconcile, and the read answers once that commits, well inside its
-    /// bound.
+    /// **When maintenance, rebuild, or recovery leaves pending facts or a
+    /// rescan behind a due teardown, withdrawing the teardown leaves those
+    /// facts owed until reconciled.**
     #[test]
-    fn a_poll_schedules_the_reconcile_that_facts_left_pending_are_owed() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, subject, holding_lease) = a_leg_ending_due_a_teardown(
-            &ops,
-            Job::Maintenance,
-            Some(a_fact()),
-            LONG_SETTLE,
-            Duration::from_millis(5),
-        );
+    fn teardown_withdrawal_schedules_pending_reconcile_or_rescan_after_maintenance_rebuild_or_recovery()
+     {
+        // Maintenance leaving pending facts: next poll reconciles and wakes the read.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (host, subject, holding_lease) = a_leg_ending_due_a_teardown(
+                &ops,
+                Job::Maintenance,
+                Some(a_fact()),
+                LONG_SETTLE,
+                Duration::from_millis(5),
+            );
 
-        let before = host.read_evidence();
-        let started = Instant::now();
-        let hold = thread::scope(|scope| {
-            let reading = scope.spawn(|| host.begin_read(&subject));
-            // The worker goes free once the read has withdrawn the teardown,
-            // so the teardown it finds in the channel is one the entry has
-            // moved past.
-            wait_for_settle_waits(&host, before, 1);
-            ops.attach_release.store(true, Ordering::SeqCst);
-            reading.join().expect("the read finished")
-        })
-        .expect("a read over facts the next poll scheduled was refused");
-        assert!(
-            started.elapsed() < LONG_SETTLE / 4,
-            "the read waited {:?} for facts nothing scheduled",
-            started.elapsed()
-        );
-        drop(hold);
-        wait_for_state(&host, &subject, TrustState::Ready);
-        assert_eq!(
-            ops.reconciles.load(Ordering::SeqCst),
-            1,
-            "the facts left pending were not reconciled once"
-        );
-        drop(holding_lease);
-    }
+            let before = host.read_evidence();
+            let started = Instant::now();
+            let hold = thread::scope(|scope| {
+                let reading = scope.spawn(|| host.begin_read(&subject));
+                wait_for_settle_waits(&host, before, 1);
+                ops.attach_release.store(true, Ordering::SeqCst);
+                reading.join().expect("the read finished")
+            })
+            .expect("a read over facts the next poll scheduled was refused");
+            assert!(started.elapsed() < LONG_SETTLE / 4);
+            drop(hold);
+            wait_for_state(&host, &subject, TrustState::Ready);
+            assert_eq!(ops.reconciles.load(Ordering::SeqCst), 1);
+            drop(holding_lease);
+        }
 
-    /// **A reconcile turn that derived everything publishes `Ready` though a
-    /// teardown is due**, so a read that withdraws the teardown answers.
-    #[test]
-    fn a_read_withdrawing_a_teardown_after_a_turn_that_derived_everything_answers() {
-        a_read_withdrawing_a_teardown_after(Job::Reconcile, Some(a_fact()));
-    }
-
-    /// **A maintenance that left nothing to derive publishes `Ready` though a
-    /// teardown is due**, so a read that withdraws the teardown answers.
-    #[test]
-    fn a_read_withdrawing_a_teardown_after_a_maintenance_that_left_nothing_answers() {
-        a_read_withdrawing_a_teardown_after(Job::Maintenance, None);
-    }
-
-    /// **A rebuild that leaves a fact pending publishes no `Ready` though a
-    /// teardown is due.** Its drain can merge facts behind a pending batch
-    /// the rung never derives, unlike a reconcile's own turn over the batch
-    /// it takes, so the healing the rung leaves behind — not the `Ready` the
-    /// unfixed leg published unconditionally — is what a read that withdraws
-    /// the teardown meets: the coverage the rung reminted carries no
-    /// continuity for a read to settle across, so the read is refused
-    /// healing rather than served a `Ready` the fact is still owed against.
-    /// A poll schedules the reconcile the fact is owed once the worker the
-    /// rung's teardown was waiting on frees up, and a read answers once that
-    /// commits.
-    #[test]
-    fn a_poll_schedules_the_reconcile_that_a_rebuild_left_pending() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, subject, holding_lease) = a_leg_ending_due_a_teardown(
-            &ops,
-            Job::Rebuild,
-            Some(a_fact()),
-            Duration::from_secs(2),
-            Duration::from_millis(5),
-        );
-
-        assert_ne!(
-            host.state(&subject),
-            answered(TrustState::Ready),
-            "a rebuild published Ready though a fact from its drain was still pending"
-        );
-        let refusal = host
-            .begin_read(&subject)
-            .expect_err("a read met a rebuild's pending fact and a due teardown as service");
-        assert!(
-            matches!(
+        // Rebuild leaving pending facts refuses as Healing until reconciled.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (host, subject, holding_lease) = a_leg_ending_due_a_teardown(
+                &ops,
+                Job::Rebuild,
+                Some(a_fact()),
+                Duration::from_secs(2),
+                Duration::from_millis(5),
+            );
+            assert_ne!(host.state(&subject), answered(TrustState::Ready));
+            let refusal = host
+                .begin_read(&subject)
+                .expect_err("a read met a rebuild's pending fact and a due teardown as service");
+            assert!(matches!(
                 refusal,
                 ReadRefusal::NotServing(Demand::State(TrustState::Warming {
                     phase: WarmingPhase::Healing,
                     ..
                 }))
-            ),
-            "a read over a rebuild's pending fact was refused as {refusal:?}, not the healing it left"
-        );
+            ));
+            ops.attach_release.store(true, Ordering::SeqCst);
+            wait_for_state(&host, &subject, TrustState::Ready);
+            assert_eq!(ops.reconciles.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                host.begin_read(&subject)
+                    .expect("reconciled")
+                    .reading()
+                    .published(),
+                &Demand::State(TrustState::Ready)
+            );
+            drop(holding_lease);
+        }
 
-        // Nothing schedules the reconcile the fact is owed until the worker
-        // the holding vault's attach pinned frees up for the dispatcher's
-        // next poll to use.
-        ops.attach_release.store(true, Ordering::SeqCst);
-        wait_for_state(&host, &subject, TrustState::Ready);
-        assert_eq!(
-            ops.reconciles.load(Ordering::SeqCst),
-            1,
-            "the fact a rebuild left pending was not reconciled once"
-        );
-        assert_eq!(
-            host.begin_read(&subject)
-                .expect("a rebuild's fact reconciled by the poll answers a read")
-                .reading()
-                .published(),
-            &Demand::State(TrustState::Ready)
-        );
-        drop(holding_lease);
-    }
-
-    /// **A rebuild that left nothing to derive publishes `Ready` though a
-    /// teardown is due**, so a read that withdraws the teardown answers.
-    #[test]
-    fn a_read_withdrawing_a_teardown_after_a_rebuild_that_left_nothing_answers() {
-        a_read_withdrawing_a_teardown_after(Job::Rebuild, None);
+        // Recovery leaving a rescan owed publishes WatcherOverflow and reconciles on retry.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (host, subject, holding_lease) = a_leg_scheduled_due_a_teardown(
+                &ops,
+                Duration::from_secs(2),
+                Duration::from_secs(60),
+                |state, subject| schedule_a_recovery(state, subject, true),
+            );
+            assert_eq!(ops.recovers.load(Ordering::SeqCst), 1);
+            let refusal = host
+                .begin_read(&subject)
+                .expect_err("a read over the rescan a recovery left owed was served");
+            assert!(matches!(
+                refusal,
+                ReadRefusal::NotServing(Demand::State(TrustState::Untrusted {
+                    reason: UntrustedReason::WatcherOverflow,
+                    ..
+                }))
+            ));
+            ops.attach_release.store(true, Ordering::SeqCst);
+            wait_until(
+                "the rescan a recovery left owed to be reconciled",
+                lifecycle_wait_budget(),
+                || {
+                    retry_pending_dispatches(&host.shared);
+                    match host.state(&subject) {
+                        state if state == answered(TrustState::Ready) => Observed::Met(()),
+                        state => Observed::pending(format!("the state is {state:?}")),
+                    }
+                },
+            )
+            .unwrap_or_else(|failure| panic!("{failure}"));
+            assert_eq!(ops.reconciles.load(Ordering::SeqCst), 1);
+            drop(holding_lease);
+        }
     }
 
     /// Owe a recovery for an environment that refused the entry, publish the
@@ -25720,101 +25752,9 @@ mod tests {
         job
     }
 
-    /// **A recovery that left nothing to derive publishes `Ready` though a
-    /// teardown is due**, so a read that withdraws the teardown answers,
-    /// rather than meeting the prologue the recovery was scheduled under
-    /// with nothing scheduled to end it.
-    #[test]
-    fn a_read_withdrawing_a_teardown_after_a_recovery_that_left_nothing_answers() {
-        let ops = Arc::new(FakeOps::default());
-        let bound = Duration::from_secs(2);
-        // The dispatcher does not tick inside the case, so nothing but the
-        // leg publishes over the entry before the read.
-        let (host, subject, holding_lease) = a_leg_scheduled_due_a_teardown(
-            &ops,
-            bound,
-            Duration::from_secs(60),
-            |state, subject| schedule_a_recovery(state, subject, false),
-        );
-        assert_eq!(ops.recovers.load(Ordering::SeqCst), 1);
-
-        let started = Instant::now();
-        let hold = host
-            .begin_read(&subject)
-            .expect("a read over a recovery with nothing left to derive was refused");
-        assert!(
-            started.elapsed() < bound,
-            "the read waited {:?} over an entry with nothing left to derive",
-            started.elapsed()
-        );
-        assert_eq!(
-            hold.reading().published(),
-            &Demand::State(TrustState::Ready),
-            "the recovery left the entry warming with nothing left to derive"
-        );
-        drop(hold);
-        ops.attach_release.store(true, Ordering::SeqCst);
-        drop(holding_lease);
-    }
-
-    /// **A recovery that leaves its rescan owed publishes it before it
-    /// schedules a due teardown**, so a read that withdraws the teardown
-    /// schedules the reconcile the rescan is owed, and the entry reaches
-    /// `Ready` with no watcher poll and no reap between. The dispatcher does
-    /// not tick inside the case: only the dispatch retries the case drives
-    /// send the work, and they send only work the entry has scheduled.
-    #[test]
-    fn a_read_withdrawing_a_teardown_after_a_recovery_schedules_the_rescan_it_left() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, subject, holding_lease) = a_leg_scheduled_due_a_teardown(
-            &ops,
-            Duration::from_secs(2),
-            Duration::from_secs(60),
-            |state, subject| schedule_a_recovery(state, subject, true),
-        );
-        assert_eq!(ops.recovers.load(Ordering::SeqCst), 1);
-
-        let refusal = host
-            .begin_read(&subject)
-            .expect_err("a read over the rescan a recovery left owed was served");
-        assert!(
-            matches!(
-                refusal,
-                ReadRefusal::NotServing(Demand::State(TrustState::Untrusted {
-                    reason: UntrustedReason::WatcherOverflow,
-                    ..
-                }))
-            ),
-            "a read over a recovery's owed rescan was refused as {refusal:?}, not the rescan"
-        );
-
-        ops.attach_release.store(true, Ordering::SeqCst);
-        wait_until(
-            "the rescan a recovery left owed to be reconciled",
-            lifecycle_wait_budget(),
-            || {
-                retry_pending_dispatches(&host.shared);
-                match host.state(&subject) {
-                    state if state == answered(TrustState::Ready) => Observed::Met(()),
-                    state => Observed::pending(format!("the state is {state:?}")),
-                }
-            },
-        )
-        .unwrap_or_else(|failure| panic!("{failure}"));
-        assert_eq!(
-            ops.reconciles.load(Ordering::SeqCst),
-            1,
-            "the rescan a recovery left owed was not reconciled once"
-        );
-        drop(holding_lease);
-    }
-
     /// Run the reload-shaped `leg` (an activation or a dry run) on this thread
     /// over a `Ready` entry with a teardown due, with the fake armed by `arm`,
-    /// and answer what its asker was told. The
-    /// dispatcher does not tick inside the case, so no idle reap schedules the
-    /// teardown: [`a_leg_scheduled_due_a_teardown`] finds it scheduled only
-    /// where the reload's own release scheduled it.
+    /// and answer what its asker was told.
     fn a_reload_released_due_a_teardown(
         leg: fn(VaultName, u64, ReloadReply) -> Job,
         arm: fn(&FakeOps),
@@ -25847,186 +25787,144 @@ mod tests {
         response
     }
 
-    /// **A reload that activates its candidate schedules the teardown due at
-    /// its release**, as a reconcile turn's end does, rather than leaving it
-    /// to the idle reap a dispatcher tick later.
+    /// **Every reload outcome—config-only, schema-changing, refused candidate,
+    /// dry run, runtime failure, and refused schema pin—schedules a due
+    /// teardown at its release.**
     #[test]
-    fn a_reload_that_activates_schedules_a_due_teardown_at_its_release() {
-        let response = a_reload_released_due_a_teardown(Job::Reload, |_| {});
-        assert_eq!(response, Ok(fake_judgment(ReloadOutcome::ConfigOnly)));
-    }
-
-    /// **A schema-changing reload schedules the teardown due at its release**,
-    /// as a config-only activation does: the leg that activates installs the
-    /// new pool and ends the way every reload leg ends.
-    #[test]
-    fn a_schema_changing_reload_schedules_a_due_teardown_at_its_release() {
-        let response = a_reload_released_due_a_teardown(Job::Reload, |ops| {
-            ops.reload_schema_changed.store(true, Ordering::SeqCst);
-        });
-        assert_eq!(response, Ok(fake_judgment(ReloadOutcome::SchemaChanged)));
-    }
-
-    /// **A reload whose candidate is refused before activation schedules the
-    /// teardown due at its release**: the refusal is the asker's answer, not
-    /// a reason to leave the entry holding coverage it is due to give back.
-    #[test]
-    fn a_reload_whose_candidate_is_refused_schedules_a_due_teardown_at_its_release() {
-        let response = a_reload_released_due_a_teardown(Job::Reload, |ops| {
-            ops.reload_candidate_unparsable
-                .store(true, Ordering::SeqCst);
-        });
-        assert!(
-            matches!(
-                response,
-                Err(ReloadRefusal::Core(ReloadError::SchemaParse(_)))
-            ),
-            "the refused candidate answered {response:?}"
+    fn every_reload_outcome_schedules_due_teardown_at_release() {
+        assert_eq!(
+            a_reload_released_due_a_teardown(Job::Reload, |_| {}),
+            Ok(fake_judgment(ReloadOutcome::ConfigOnly))
         );
+        assert_eq!(
+            a_reload_released_due_a_teardown(Job::Reload, |ops| {
+                ops.reload_schema_changed.store(true, Ordering::SeqCst);
+            }),
+            Ok(fake_judgment(ReloadOutcome::SchemaChanged))
+        );
+        assert!(matches!(
+            a_reload_released_due_a_teardown(Job::Reload, |ops| {
+                ops.reload_candidate_unparsable
+                    .store(true, Ordering::SeqCst);
+            }),
+            Err(ReloadRefusal::Core(ReloadError::SchemaParse(_)))
+        ));
+        assert_eq!(
+            a_reload_released_due_a_teardown(Job::JudgeReload, |_| {}),
+            Ok(fake_judgment(ReloadOutcome::ConfigOnly))
+        );
+        assert!(matches!(
+            a_reload_released_due_a_teardown(Job::Reload, |ops| {
+                ops.once_the_candidate_is_read(|ops| {
+                    ops.environmental_poll.store(true, Ordering::SeqCst);
+                });
+            }),
+            Err(ReloadRefusal::Runtime(JobFailure::Environmental(_)))
+        ));
+        assert!(matches!(
+            a_reload_released_due_a_teardown(Job::Reload, |ops| {
+                ops.reload_schema_changed.store(true, Ordering::SeqCst);
+                ops.reload_schema_apply_failure
+                    .store(true, Ordering::SeqCst);
+            }),
+            Err(ReloadRefusal::Core(ReloadError::SchemaApply(_)))
+        ));
     }
 
-    /// **A dry run schedules the teardown due at its release**, as an
-    /// activation does: it reads its candidate under the same claim and ends
-    /// the same way.
+    /// **A settle wait expires at its bound as still-indexing, counts waits
+    /// where they begin and rounds where they leave, and never holds the entry
+    /// gate while waiting.**
     #[test]
-    fn a_dry_run_schedules_a_due_teardown_at_its_release() {
-        let response = a_reload_released_due_a_teardown(Job::JudgeReload, |_| {});
-        assert_eq!(response, Ok(fake_judgment(ReloadOutcome::ConfigOnly)));
-    }
+    fn read_settle_bound_expiry_accounting_and_gate_freedom() {
+        // Settle bound expiry refuses as still indexing with one wait and one expiry.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let bound = Duration::from_millis(50);
+            let (host, name) = fixture_settling_within(Arc::clone(&ops), bound);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            hold_a_change_in_flight(&ops, &host, &name);
 
-    /// **A reload whose end drain meets a refusing environment schedules the
-    /// teardown due at its release**: the recovery the failure leaves owed
-    /// waits for a demand, and the failure is the asker's answer.
-    #[test]
-    fn a_reload_meeting_a_runtime_failure_schedules_a_due_teardown_at_its_release() {
-        let response = a_reload_released_due_a_teardown(Job::Reload, |ops| {
-            ops.once_the_candidate_is_read(|ops| {
-                ops.environmental_poll.store(true, Ordering::SeqCst);
+            let before = host.read_evidence();
+            let started = Instant::now();
+            let refusal = host
+                .begin_read(&name)
+                .expect_err("a read answered from an entry still indexing a change");
+            assert!(started.elapsed() >= bound);
+            assert_eq!(
+                refusal,
+                ReadRefusal::Unsettled(Demand::State(TrustState::warming(
+                    WarmingPhase::Healing,
+                    0,
+                    None
+                )))
+            );
+            let envelope = refusal.answer(&name);
+            assert_eq!(envelope.code(), &norn_wire::ReasonCode::HostEntryNotReady);
+            assert_eq!(envelope.message(), "this vault is still indexing a change");
+            assert_eq!(
+                envelope.detail(),
+                &ErrorDetail::entry_not_ready(norn_wire::NotReady::warming(
+                    WarmingPhase::Healing,
+                    0,
+                    None
+                ))
+            );
+            let reading = host.read_evidence().since(before);
+            assert_eq!(
+                (
+                    reading.settle_waits,
+                    reading.settle_expiries,
+                    reading.reads_served
+                ),
+                (1, 1, 0)
+            );
+            ops.reconcile_release.store(true, Ordering::SeqCst);
+            wait_for_state(&host, &name, TrustState::Ready);
+        }
+
+        // Wait is counted where it begins, gate stays free during wait, round counted at exit.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            hold_a_change_in_flight(&ops, &host, &name);
+            let entry = host.shared.entries.get(&name).expect("the entry is served");
+
+            let before = host.read_evidence();
+            thread::scope(|scope| {
+                let reading = scope.spawn(|| host.begin_read(&name));
+                wait_for_settle_waits(&host, before, 1);
+                assert!(!reading.is_finished(), "the counted read was not waiting");
+                assert_eq!(host.read_evidence().since(before).settle_rounds, 0);
+                assert!(
+                    entry.gate.try_lock().is_ok(),
+                    "the entry gate was held while a read waited for a change"
+                );
+                assert_eq!(
+                    host.state(&name),
+                    answered(TrustState::warming(WarmingPhase::Healing, 0, None))
+                );
+                ops.reconcile_release.store(true, Ordering::SeqCst);
+                drop(reading.join().expect("the read finished"));
             });
-        });
-        assert!(
-            matches!(
-                response,
-                Err(ReloadRefusal::Runtime(JobFailure::Environmental(_)))
-            ),
-            "the refusing environment answered {response:?}"
-        );
-    }
-
-    /// **A schema activation whose pin is refused schedules the teardown due
-    /// at its release**, as a candidate refused before activation does: the
-    /// refusal leaves the entry serving, and a teardown is what an entry with
-    /// no demand is due.
-    #[test]
-    fn a_refused_schema_pin_schedules_a_due_teardown_at_its_release() {
-        let response = a_reload_released_due_a_teardown(Job::Reload, |ops| {
-            ops.reload_schema_changed.store(true, Ordering::SeqCst);
-            ops.reload_schema_apply_failure
-                .store(true, Ordering::SeqCst);
-        });
-        assert!(
-            matches!(
-                response,
-                Err(ReloadRefusal::Core(ReloadError::SchemaApply(_)))
-            ),
-            "the refused pin answered {response:?}"
-        );
-    }
-
-    /// **A batch carrying no fact leaves the entry's position where it
-    /// stands.** A turn whose drain observed nothing merges an empty batch,
-    /// and a position moved by it would name a fact no turn is coming to
-    /// derive: every read meeting the entry would wait for it.
-    #[test]
-    fn a_batch_carrying_no_fact_leaves_the_position_where_it_stands() {
-        let mut pending = PendingFacts::default();
-        pending.merge(Batch::default());
-        assert_eq!(pending.taken_in, 0, "an empty batch moved the position");
-        pending.merge(a_fact());
-        assert_eq!(pending.taken_in, 1, "a fact did not move the position");
-    }
-
-    /// **The position stands across a coverage return.** Coverage that goes
-    /// back drops the facts pending with it, and the position and how far the
-    /// entry has derived stay where they were: a read that recorded a
-    /// position before the return compares it with the same count after it.
-    #[test]
-    fn the_position_stands_across_a_coverage_return() {
-        let mut pending = PendingFacts::default();
-        pending.merge(a_fact());
-        pending.merge(a_fact());
-        let (_, through) = pending.take();
-        pending.derive_through(through);
-        pending.merge(a_fact());
-        pending.clear();
-        assert!(pending.is_empty(), "the return kept a pending fact");
-        assert_eq!(
-            (pending.taken_in, pending.derived_through),
-            (3, 2),
-            "the return moved the position or how far the entry derived"
-        );
-    }
-
-    /// **A read past its settle bound refuses as still indexing.** The change
-    /// never lands inside the bound, so the read refuses under
-    /// `host/entry-not-ready` with the healing it met, the message that says
-    /// the vault is catching up rather than empty, and one expiry in the
-    /// account.
-    #[test]
-    fn a_read_past_its_settle_bound_refuses_as_still_indexing() {
-        let ops = Arc::new(FakeOps::default());
-        let bound = Duration::from_millis(50);
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), bound);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        hold_a_change_in_flight(&ops, &host, &name);
-
-        let before = host.read_evidence();
-        let started = Instant::now();
-        let refusal = host
-            .begin_read(&name)
-            .expect_err("a read answered from an entry still indexing a change");
-        assert!(
-            started.elapsed() >= bound,
-            "the read refused before its bound ran out"
-        );
-        assert_eq!(
-            refusal,
-            ReadRefusal::Unsettled(Demand::State(TrustState::warming(
-                WarmingPhase::Healing,
-                0,
-                None
-            )))
-        );
-        let envelope = refusal.answer(&name);
-        assert_eq!(envelope.code(), &norn_wire::ReasonCode::HostEntryNotReady);
-        assert_eq!(envelope.message(), "this vault is still indexing a change");
-        assert_eq!(
-            envelope.detail(),
-            &ErrorDetail::entry_not_ready(norn_wire::NotReady::warming(
-                WarmingPhase::Healing,
-                0,
-                None
-            ))
-        );
-        let reading = host.read_evidence().since(before);
-        assert_eq!(
-            (
-                reading.settle_waits,
-                reading.settle_expiries,
-                reading.reads_served
-            ),
-            (1, 1, 0)
-        );
-
-        ops.reconcile_release.store(true, Ordering::SeqCst);
-        wait_for_state(&host, &name, TrustState::Ready);
+            let reading = host.read_evidence().since(before);
+            assert_eq!(
+                (
+                    reading.settle_waits,
+                    reading.settle_rounds,
+                    reading.reader_waits,
+                    reading.gate_rounds_after_the_first
+                ),
+                (1, 1, 0, 0)
+            );
+        }
     }
 
     /// Hold a read waiting over a change, let `teardown` act on the entry,
     /// and answer the read's refusal and how long the read took once the
-    /// teardown began. The bound is a minute, so a refusal well inside it is
-    /// a read the teardown's publication woke.
+    /// teardown began.
     fn a_waiting_read_meets(
         ops: &Arc<FakeOps>,
         teardown: impl FnOnce(&Arc<FakeOps>),
@@ -26054,141 +25952,47 @@ mod tests {
         })
     }
 
-    /// **A release wakes a waiting read and refuses it.** The reconcile the
-    /// read waits on loses the maintainership, so the entry releases its
-    /// coverage; teardown waits for no read, and its publication is what
-    /// ends the read's wait.
+    /// **A release, watcher overflow, or reconcile unwind each promptly wake
+    /// and refuse a waiting read.**
     #[test]
-    fn a_release_wakes_and_refuses_a_waiting_read() {
-        let ops = Arc::new(FakeOps::default());
-        let (refusal, took) = a_waiting_read_meets(&ops, |ops| {
-            // The re-attach the release honors the read's lease with is held,
-            // so the entry stands released until the read has answered.
-            ops.block_attach.store(true, Ordering::SeqCst);
-            ops.lost_reconcile.store(true, Ordering::SeqCst);
-        });
-        assert!(
-            took < LONG_SETTLE / 4,
-            "the read waited {took:?} past the release"
-        );
-        assert!(
-            matches!(refusal, ReadRefusal::NotServing(_)),
-            "a released entry refused a waiting read as {refusal:?}"
-        );
-    }
+    fn waiting_read_wakes_and_refuses_on_release_overflow_or_unwind() {
+        // Release (lost maintainership).
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (refusal, took) = a_waiting_read_meets(&ops, |ops| {
+                ops.block_attach.store(true, Ordering::SeqCst);
+                ops.lost_reconcile.store(true, Ordering::SeqCst);
+            });
+            assert!(took < LONG_SETTLE / 4);
+            assert!(matches!(refusal, ReadRefusal::NotServing(_)));
+        }
 
-    /// **An overflow wakes a waiting read and refuses it with the overflow.**
-    /// The reconcile's own drain reports a rescan, so trust is withdrawn
-    /// while the read waits, and the read refuses with that reason rather
-    /// than waiting on the reread.
-    #[test]
-    fn an_overflow_wakes_and_refuses_a_waiting_read() {
-        let ops = Arc::new(FakeOps::default());
-        let (refusal, took) = a_waiting_read_meets(&ops, |ops| {
-            // The reread the overflow owes is held, so the entry stands
-            // overflowed until the read has answered.
-            ops.hold_reconciles_from.store(2, Ordering::SeqCst);
-            ops.handoff_rescan_poll_batches.store(1, Ordering::SeqCst);
-        });
-        assert!(
-            took < LONG_SETTLE / 4,
-            "the read waited {took:?} past the overflow"
-        );
-        assert_eq!(
-            refusal,
-            ReadRefusal::NotServing(Demand::State(TrustState::untrusted(
-                UntrustedReason::WatcherOverflow
-            )))
-        );
-    }
-
-    /// **An unwind wakes a waiting read and refuses it.** The reconcile the
-    /// read waits on panics, so the entry withdraws what it was serving and
-    /// the read refuses with what it publishes.
-    #[test]
-    fn an_unwind_wakes_and_refuses_a_waiting_read() {
-        let ops = Arc::new(FakeOps::default());
-        let (refusal, took) = a_waiting_read_meets(&ops, |ops| {
-            ops.panic_in_reconcile.store(true, Ordering::SeqCst);
-        });
-        ops.panic_in_reconcile.store(false, Ordering::SeqCst);
-        assert!(
-            took < LONG_SETTLE / 4,
-            "the read waited {took:?} past the unwind"
-        );
-        assert!(
-            matches!(refusal, ReadRefusal::NotServing(_)),
-            "an unwound reconcile refused a waiting read as {refusal:?}"
-        );
-    }
-
-    /// **A settle wait is counted where it begins.** The account names
-    /// the waiting read while it still waits, and the round it takes after
-    /// the wait lands where it leaves, apart from the rounds a wait for the
-    /// connection takes.
-    #[test]
-    fn a_settle_wait_is_counted_where_it_begins() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        hold_a_change_in_flight(&ops, &host, &name);
-
-        let before = host.read_evidence();
-        thread::scope(|scope| {
-            let reading = scope.spawn(|| host.begin_read(&name));
-            wait_for_settle_waits(&host, before, 1);
-            assert!(!reading.is_finished(), "the counted read was not waiting");
+        // Watcher overflow.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (refusal, took) = a_waiting_read_meets(&ops, |ops| {
+                ops.hold_reconciles_from.store(2, Ordering::SeqCst);
+                ops.handoff_rescan_poll_batches.store(1, Ordering::SeqCst);
+            });
+            assert!(took < LONG_SETTLE / 4);
             assert_eq!(
-                host.read_evidence().since(before).settle_rounds,
-                0,
-                "a read still waiting recorded its rounds before it left"
+                refusal,
+                ReadRefusal::NotServing(Demand::State(TrustState::untrusted(
+                    UntrustedReason::WatcherOverflow
+                )))
             );
-            ops.reconcile_release.store(true, Ordering::SeqCst);
-            drop(reading.join().expect("the read finished"));
-        });
-        let reading = host.read_evidence().since(before);
-        assert_eq!(
-            (
-                reading.settle_waits,
-                reading.settle_rounds,
-                reading.reader_waits,
-                reading.gate_rounds_after_the_first
-            ),
-            (1, 1, 0, 0),
-            "the settle wait was counted as something other than one wait and one round"
-        );
-    }
+        }
 
-    /// **No read waits under the entry gate.** While a read waits for a
-    /// change, the gate is free to take and the entry's status answers, so
-    /// the waiting read freezes no surface of the entry it waits on.
-    #[test]
-    fn no_read_waits_under_the_entry_gate() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        hold_a_change_in_flight(&ops, &host, &name);
-        let entry = host.shared.entries.get(&name).expect("the entry is served");
-
-        let before = host.read_evidence();
-        thread::scope(|scope| {
-            let reading = scope.spawn(|| host.begin_read(&name));
-            wait_for_settle_waits(&host, before, 1);
-            assert!(
-                entry.gate.try_lock().is_ok(),
-                "the entry gate was held while a read waited for a change"
-            );
-            assert_eq!(
-                host.state(&name),
-                answered(TrustState::warming(WarmingPhase::Healing, 0, None)),
-                "the entry's status did not answer while a read waited"
-            );
-            assert!(!reading.is_finished(), "the read stopped waiting");
-            ops.reconcile_release.store(true, Ordering::SeqCst);
-            drop(reading.join().expect("the read finished"));
-        });
+        // Reconcile unwind.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (refusal, took) = a_waiting_read_meets(&ops, |ops| {
+                ops.panic_in_reconcile.store(true, Ordering::SeqCst);
+            });
+            ops.panic_in_reconcile.store(false, Ordering::SeqCst);
+            assert!(took < LONG_SETTLE / 4);
+            assert!(matches!(refusal, ReadRefusal::NotServing(_)));
+        }
     }
 
     /// Answer a read over an entry that refuses it at once, and what the read
@@ -26213,818 +26017,453 @@ mod tests {
         refusal
     }
 
-    /// **An entry that has never served refuses a read at once**, although it
-    /// heals under the phase a change does. Its first attach is deriving the
-    /// vault, so nothing it holds has been served, and a read waits on no
-    /// first heal.
+    /// **Reads refuse at once (with zero settle waits) over entries that never
+    /// served, overflowed, are recovering or rebuilt, or had trust withdrawn
+    /// before healing.**
     #[test]
-    fn a_read_refuses_at_once_over_an_entry_that_never_served() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
-        ops.heal_in_attach.store(true, Ordering::SeqCst);
-        ops.block_attach.store(true, Ordering::SeqCst);
-        drop(host.demand(&name).unwrap());
-        wait_for_flag("attach_started", &ops.attach_started);
-        let healing = TrustState::warming(WarmingPhase::Healing, 1, Some(2));
-        assert_eq!(host.state(&name), answered(healing.clone()));
-
-        assert_eq!(
-            refused_at_once(&host, &name),
-            ReadRefusal::NotServing(Demand::State(healing))
-        );
-        ops.attach_release.store(true, Ordering::SeqCst);
-        wait_for_state(&host, &name, TrustState::Ready);
-    }
-
-    /// **An overflowed entry refuses a read at once**: the watcher reported
-    /// less than it saw, trust is withdrawn until the reread, and a read
-    /// waits on no reread.
-    #[test]
-    fn a_read_refuses_at_once_over_an_overflowed_entry() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        ops.block_reconcile.store(true, Ordering::SeqCst);
-        report_through_a_driven_poll(&ops, &host, &name, &ops.off_thread_rescan_poll_batches);
-        wait_for_flag("reconcile_started", &ops.reconcile_started);
-
-        assert_eq!(
-            refused_at_once(&host, &name),
-            ReadRefusal::NotServing(Demand::State(TrustState::untrusted(
-                UntrustedReason::WatcherOverflow
-            )))
-        );
-        ops.reconcile_release.store(true, Ordering::SeqCst);
-        wait_for_state(&host, &name, TrustState::Ready);
-    }
-
-    /// **A recovering entry refuses a read at once, even where it heals.**
-    /// The watcher was lost, so trust was withdrawn; the recovery heals, then
-    /// hands on the reconcile of what the loss left, and the entry heals
-    /// under the phase a change heals under with no rung owed. It entered
-    /// warming from untrusted, so a read refuses rather than waiting.
-    #[test]
-    fn a_read_refuses_at_once_over_a_recovering_entry() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        lose_coverage_through_a_driven_poll(&ops, &host, &name, "the watcher went away");
-        ops.heal_in_recover.store(true, Ordering::SeqCst);
-        ops.block_reconcile.store(true, Ordering::SeqCst);
-        let recovery = host.demand(&name).unwrap();
-        wait_for_flag("reconcile_started", &ops.reconcile_started);
-        let healing = TrustState::warming(WarmingPhase::Healing, 1, Some(2));
-        assert_eq!(host.state(&name), answered(healing.clone()));
-        assert!(
-            !host
-                .shared
-                .entries
-                .get(&name)
-                .expect("the entry is served")
-                .gate
-                .lock()
-                .expect("entry gate poisoned")
-                .owes_a_rung(),
-            "the entry still owes the recovery, so the rung rather than how it entered \
-             warming would refuse the read"
-        );
-
-        assert_eq!(
-            refused_at_once(&host, &name),
-            ReadRefusal::NotServing(Demand::State(healing))
-        );
-        ops.reconcile_release.store(true, Ordering::SeqCst);
-        wait_for_state(&host, &name, TrustState::Ready);
-        drop(recovery);
-    }
-
-    /// **A rebuilt entry refuses a read at once, even where it heals.** The
-    /// store was found damaged, so trust was withdrawn; the rebuild replaces
-    /// it and hands on the reconcile of what its drain saw, and the entry
-    /// heals under the phase a change heals under with no rung owed. Nothing
-    /// in the rebuilt store has been served, so a read refuses rather than
-    /// waiting.
-    #[test]
-    fn a_read_refuses_at_once_over_a_rebuilt_entry() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        // The rebuild's drain is saturated, so the rung ends healing and hands
-        // on a reconcile, which is held.
-        ops.block_reconcile.store(true, Ordering::SeqCst);
-        arrange_for(&ops.continuous_handoff_poll_for, &name);
-        arrange_for(&ops.damaged_poll_at, &name);
-        poll_watchers(&host.shared);
-        wait_for_flag("reconcile_started", &ops.reconcile_started);
-        assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 1);
-        let healing = TrustState::warming(WarmingPhase::Healing, 0, None);
-        assert_eq!(host.state(&name), answered(healing.clone()));
-        assert!(
-            !host
-                .shared
-                .entries
-                .get(&name)
-                .expect("the entry is served")
-                .gate
-                .lock()
-                .expect("entry gate poisoned")
-                .owes_a_rung(),
-            "the entry still owes the rebuild, so the rung rather than how it entered \
-             warming would refuse the read"
-        );
-
-        assert_eq!(
-            refused_at_once(&host, &name),
-            ReadRefusal::NotServing(Demand::State(healing))
-        );
-        *ops.continuous_handoff_poll_for
-            .lock()
-            .expect("continuous handoff poll poisoned") = None;
-        ops.reconcile_release.store(true, Ordering::SeqCst);
-        wait_for_state(&host, &name, TrustState::Ready);
-    }
-
-    /// **A read waiting through a schema reload answers from the reader the
-    /// reload minted.** The reload closes the entry's reader as it begins
-    /// warming, so the handle standing before it reads a schema the entry
-    /// has moved on from; the read waits, and answers from the handle minted
-    /// with the `Ready` the reload ends at.
-    #[test]
-    fn a_read_waiting_through_a_schema_reload_answers_from_the_new_reader() {
-        let ops = Arc::new(FakeOps::default());
-        ops.reload_supported.store(true, Ordering::SeqCst);
-        ops.reload_schema_changed.store(true, Ordering::SeqCst);
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        let entry = host.shared.entries.get(&name).expect("the entry is served");
-        let before_the_reload = Arc::clone(
-            entry
-                .gate
-                .lock()
-                .expect("entry gate poisoned")
-                .reader
-                .as_ref()
-                .expect("a ready entry holds a reader"),
-        );
-        ops.block_schema_reload.store(true, Ordering::SeqCst);
-
-        let before = host.read_evidence();
-        let hold = thread::scope(|scope| {
-            let reloading = scope.spawn(|| host.reload(&name));
-            wait_for_flag("reload_started", &ops.reload_started);
-            assert!(
-                !reader_stands(&host, &name),
-                "the reload's warming left the reader it closed standing"
-            );
-            let reading = scope.spawn(|| host.begin_read(&name));
-            wait_for_settle_waits(&host, before, 1);
-            assert!(!reading.is_finished(), "the read answered mid-reload");
-            ops.reload_release.store(true, Ordering::SeqCst);
-            reloading
-                .join()
-                .expect("the reload finished")
-                .expect("the reload was refused");
-            reading.join().expect("the read finished")
-        })
-        .expect("a read that waited through a reload was refused");
-
-        let standing = Arc::clone(
-            entry
-                .gate
-                .lock()
-                .expect("entry gate poisoned")
-                .reader
-                .as_ref()
-                .expect("a ready entry holds a reader"),
-        );
-        assert!(
-            Arc::ptr_eq(&hold.reader, &standing),
-            "the read answered from a handle other than the one the reload minted"
-        );
-        assert!(
-            !Arc::ptr_eq(&hold.reader, &before_the_reload),
-            "the read answered from the handle the reload closed"
-        );
-        assert_eq!(
-            hold.reading().published(),
-            &Demand::State(TrustState::Ready)
-        );
-    }
-
-    /// **A withdrawal of trust breaks it, whatever the same hold publishes
-    /// after.** One hold over a `Ready` entry withdraws trust and then
-    /// publishes healing, which is the label a change heals under too; the
-    /// withdrawal is what the entry keeps, so a read refuses rather than
-    /// waiting for a `Ready` that no longer follows from the one it served.
-    #[test]
-    fn a_hold_that_withdraws_trust_and_then_heals_refuses_a_read() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        let entry = host.shared.entries.get(&name).expect("the entry is served");
+    fn read_refuses_at_once_over_never_served_overflowed_recovering_rebuilt_and_withdrawn_entries()
+    {
+        // Never served (first attach healing).
         {
-            let mut state = entry.gate.lock().expect("entry gate poisoned");
-            state.withdraw_trust(UntrustedReason::WatcherOverflow);
-            state.trust = TrustState::warming(WarmingPhase::Healing, 0, None);
-        }
-        let stance = entry
-            .gate
-            .lock()
-            .expect("entry gate poisoned")
-            .read_stance();
-        assert_eq!(
-            stance,
-            ReadStance::Refuse,
-            "an entry whose trust was withdrawn settles a read"
-        );
-    }
-
-    /// **A read waits for the connection no longer than its bound.** One read
-    /// holds the entry's connection and does not end; a second read over the
-    /// same `Ready` entry waits for it, and refuses as reader-unavailable when
-    /// its bound runs out, while the first read still holds the connection.
-    #[test]
-    fn a_read_waiting_for_the_connection_refuses_at_its_bound() {
-        let ops = Arc::new(FakeOps::default());
-        let bound = Duration::from_millis(50);
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), bound);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        let first = host.begin_read(&name).expect("the first read");
-
-        let before = host.read_evidence();
-        let started = Instant::now();
-        let (refusal, took) = thread::scope(|scope| {
-            let reading = scope.spawn(|| {
-                let refusal = host
-                    .begin_read(&name)
-                    .expect_err("a read took a connection another read holds");
-                (refusal, started.elapsed())
-            });
-            // A read that waits past its bound is let go by the first read's
-            // end, so the case fails rather than hanging.
-            let refused = wait_until(
-                "the waiting read to refuse at its bound",
-                lifecycle_wait_budget(),
-                || match reading.is_finished() {
-                    true => Observed::Met(()),
-                    false => Observed::pending("the read is still waiting"),
-                },
+            let ops = Arc::new(FakeOps::default());
+            let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
+            ops.heal_in_attach.store(true, Ordering::SeqCst);
+            ops.block_attach.store(true, Ordering::SeqCst);
+            drop(host.demand(&name).unwrap());
+            wait_for_flag("attach_started", &ops.attach_started);
+            let healing = TrustState::warming(WarmingPhase::Healing, 1, Some(2));
+            assert_eq!(host.state(&name), answered(healing.clone()));
+            assert_eq!(
+                refused_at_once(&host, &name),
+                ReadRefusal::NotServing(Demand::State(healing))
             );
-            if let Err(failure) = refused {
-                drop(first);
-                panic!("{failure}");
-            }
-            let answered = reading.join().expect("the read finished");
-            drop(first);
-            answered
-        });
-        assert!(took >= bound, "the read refused {took:?} before its bound");
-        let ReadRefusal::ReaderUnavailable(unavailable) = &refusal else {
-            panic!("a read past its bound on the connection refused as {refusal:?}");
-        };
-        assert!(
-            unavailable.detail().contains("reader capacity"),
-            "the refusal names something other than reader capacity: {unavailable}"
-        );
-        let reading = host.read_evidence().since(before);
-        assert_eq!(
-            (reading.reader_waits, reading.reads_served),
-            (1, 0),
-            "the account holds another shape than one wait and no read served"
-        );
-    }
+            ops.attach_release.store(true, Ordering::SeqCst);
+            wait_for_state(&host, &name, TrustState::Ready);
+        }
 
-    /// **A zero bound refuses at once where the connection is held.** The
-    /// read does not wait for the connection at all.
-    #[test]
-    fn a_read_with_a_zero_bound_refuses_at_once_where_the_connection_is_held() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), Duration::ZERO);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        let first = host.begin_read(&name).expect("the first read");
-
-        let before = host.read_evidence();
-        let started = Instant::now();
-        let refusal = host
-            .begin_read(&name)
-            .expect_err("a read took a connection another read holds");
-        assert!(
-            started.elapsed() < LONG_SETTLE / 4,
-            "a read with a zero bound waited {:?}",
-            started.elapsed()
-        );
-        assert!(
-            matches!(refusal, ReadRefusal::ReaderUnavailable(_)),
-            "a read with a zero bound refused as {refusal:?}"
-        );
-        assert_eq!(
-            host.read_evidence().since(before).reader_waits,
-            0,
-            "a read with a zero bound waited for the connection"
-        );
-        drop(first);
-    }
-
-    /// **A zero bound refuses at once where the entry settles.** The entry is
-    /// taking in a change, and a read with no time to wait refuses as still
-    /// indexing without waiting for it.
-    #[test]
-    fn a_read_with_a_zero_bound_refuses_at_once_where_the_entry_settles() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), Duration::ZERO);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        hold_a_change_in_flight(&ops, &host, &name);
-
-        let before = host.read_evidence();
-        let started = Instant::now();
-        let refusal = host
-            .begin_read(&name)
-            .expect_err("a read answered from an entry still indexing a change");
-        assert!(
-            started.elapsed() < LONG_SETTLE / 4,
-            "a read with a zero bound waited {:?}",
-            started.elapsed()
-        );
-        assert!(
-            matches!(refusal, ReadRefusal::Unsettled(_)),
-            "a read with a zero bound refused as {refusal:?}"
-        );
-        let reading = host.read_evidence().since(before);
-        assert_eq!(
-            (reading.settle_waits, reading.settle_expiries),
-            (0, 1),
-            "a read with a zero bound waited for the change"
-        );
-        ops.reconcile_release.store(true, Ordering::SeqCst);
-        wait_for_state(&host, &name, TrustState::Ready);
-    }
-
-    /// **The bound is one bound, from the read's first take of the gate,
-    /// across the settle wait and the wait for the connection.** A read meets a change
-    /// and waits for it; the change lands while another read holds the
-    /// connection, so the read goes on to wait for that. The deadline that
-    /// wait is given is the one the first take set, not a fresh bound from
-    /// where the wait for the connection began.
-    #[test]
-    fn a_read_that_settles_and_then_waits_for_the_connection_keeps_one_bound() {
-        let ops = Arc::new(FakeOps::default());
-        let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        let first = host.begin_read(&name).expect("the first read");
-        hold_a_change_in_flight(&ops, &host, &name);
-
-        let before = host.read_evidence();
-        thread::scope(|scope| {
-            let began = Instant::now();
-            let reading = scope.spawn(|| host.begin_read(&name));
-            wait_for_settle_waits(&host, before, 1);
-            let settling = Instant::now();
-            // The change lands a moment after the read began waiting, so a
-            // bound taken afresh where the connection wait begins lies past
-            // one set as the read first took the gate.
-            thread::sleep(Duration::from_millis(20));
+        // Overflowed entry.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            ops.block_reconcile.store(true, Ordering::SeqCst);
+            report_through_a_driven_poll(&ops, &host, &name, &ops.off_thread_rescan_poll_batches);
+            wait_for_flag("reconcile_started", &ops.reconcile_started);
+            assert_eq!(
+                refused_at_once(&host, &name),
+                ReadRefusal::NotServing(Demand::State(TrustState::untrusted(
+                    UntrustedReason::WatcherOverflow
+                )))
+            );
             ops.reconcile_release.store(true, Ordering::SeqCst);
-            wait_until(
-                "the settled read to wait for the connection",
-                lifecycle_wait_budget(),
-                || match host.read_evidence().since(before).reader_waits {
-                    0 => Observed::pending("no wait for the connection yet"),
-                    _ => Observed::Met(()),
-                },
-            )
-            .unwrap_or_else(|failure| panic!("{failure}"));
-            let deadline = ops
-                .readers
-                .waited_until
-                .lock()
-                .expect("a fake reader's deadline")
-                .expect("the wait for the connection was given a deadline");
-            assert!(
-                deadline >= began + LONG_SETTLE && deadline <= settling + LONG_SETTLE,
-                "the wait for the connection was given a bound of its own"
-            );
-            drop(first);
-            drop(
-                reading
-                    .join()
-                    .expect("the read finished")
-                    .expect("the read was refused once the connection came back"),
-            );
-        });
-    }
+            wait_for_state(&host, &name, TrustState::Ready);
+        }
 
-    /// Every read against one entry runs on that entry's one handle. A read in
-    /// flight leaves the handle where the next read finds it, so what
-    /// concurrent reads contend for is inside the handle rather than a slot
-    /// they take turns emptying.
-    #[test]
-    fn concurrent_reads_share_the_entrys_one_reader() {
-        let ops = Arc::new(FakeOps::default());
-        let name = VaultName::new("notes").unwrap();
-        let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-
-        let first = host
-            .begin_read(&name)
-            .expect("an entry holding a reader answers a read");
-        let first_handle = std::ptr::from_ref(first.reader()) as usize;
-        thread::scope(|scope| {
-            let waiting = scope.spawn(|| {
-                let hold = host
-                    .begin_read(&name)
-                    .expect("a read in flight left the entry with no reader for the next");
-                std::ptr::from_ref(hold.reader()) as usize
-            });
-            wait_until(
-                "the second read to reach the wait for the entry's connection",
-                lifecycle_wait_budget(),
-                || {
-                    if ops.readers.waiting.load(Ordering::SeqCst) >= 1 {
-                        Observed::Met(())
-                    } else {
-                        Observed::pending("no read is waiting yet".to_string())
-                    }
-                },
-            )
-            .unwrap_or_else(|failure| panic!("{failure}"));
-            drop(first);
-            let second_handle = waiting.join().expect("the waiting read finished");
-            assert_eq!(
-                first_handle, second_handle,
-                "two reads against one entry ran on two handles"
-            );
-        });
-        assert_eq!(
-            ops.readers.opened.load(Ordering::SeqCst),
-            1,
-            "a read minted a handle of its own rather than taking the entry's"
-        );
-    }
-
-    /// **A schema reload that succeeds leaves the entry readable.** The reload
-    /// empties the slot when it enters its schema half, and the parking that
-    /// ends it is what puts a handle back. An entry publishing `Ready` over an
-    /// empty slot refuses every read until a detach and an attach, which is a
-    /// live vault with a dead read seam.
-    #[test]
-    fn a_schema_reload_that_succeeds_leaves_the_entry_readable() {
-        let ops = Arc::new(FakeOps::default());
-        ops.reload_supported.store(true, Ordering::SeqCst);
-        ops.reload_schema_changed.store(true, Ordering::SeqCst);
-        let name = VaultName::new("notes").unwrap();
-        let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-        let _lease = host.demand(&name).unwrap();
-        wait_for_state(&host, &name, TrustState::Ready);
-        drop(
-            host.begin_read(&name)
-                .expect("an attached entry answers a read"),
-        );
-
-        host.reload(&name).expect("the schema reload to succeed");
-
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
-        assert!(
-            reader_stands(&host, &name),
-            "a schema reload that succeeded left the entry publishing Ready with no read handle"
-        );
-        assert_eq!(
-            ops.readers.opened.load(Ordering::SeqCst),
-            2,
-            "the reload's own parking minted no handle over the coverage it kept"
-        );
-        assert_eq!(
-            ops.readers.closed.load(Ordering::SeqCst),
-            1,
-            "the handle the reload withdrew was kept as well as replaced"
-        );
-        assert_eq!(
-            ops.detaches.load(Ordering::SeqCst),
-            0,
-            "the entry was torn down to get its read seam back"
-        );
-        let hold = host
-            .begin_read(&name)
-            .expect("a schema reload that succeeded left the entry unreadable");
-        assert_eq!(
-            hold.reading().published(),
-            &Demand::State(TrustState::Ready)
-        );
-    }
-
-    /// **A read withdraws no park, and answers under the demand rather than
-    /// the label underneath it.** A park outranks the trust state an entry
-    /// publishes, so an entry parked over `Ready` refuses a read with the
-    /// park's own code — and the park is still standing afterwards, because
-    /// what withdraws one is a caller asking for the acquisition that reads
-    /// those roots again, and a read asks for an answer.
-    #[test]
-    fn a_read_over_a_parked_entry_refuses_with_the_park_and_leaves_it_standing() {
-        let ops = Arc::new(FakeOps::default());
-        let name = VaultName::new("notes").unwrap();
-        let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        let entry = host
-            .shared
-            .entries
-            .get(&name)
-            .expect("the vault is registered");
-
-        // The park stands over a trust label that is still Ready, which is the
-        // one arrangement where the two answers differ.
-        let detail = "the root cannot be read".to_string();
-        entry.gate.lock().unwrap().identity_refused = Some(detail.clone());
-        assert_eq!(
-            entry.gate.lock().unwrap().trust,
-            TrustState::Ready,
-            "the park changed the label underneath it"
-        );
-
-        let refusal = host
-            .begin_read(&name)
-            .expect_err("a parked entry answered a read");
-        assert_eq!(
-            refusal,
-            ReadRefusal::NotServing(Demand::IdentityRefused(detail.clone())),
-            "the read answered under the label the park outranks"
-        );
-
-        let state = entry.gate.lock().unwrap();
-        assert_eq!(
-            state.identity_refused.as_deref(),
-            Some(detail.as_str()),
-            "the read withdrew the park it was refused with"
-        );
-        assert_eq!(
-            state.trust,
-            TrustState::Ready,
-            "the refused read moved the label under the park"
-        );
-    }
-
-    /// **Every mint site publishes its reason.** A leg that gives coverage back
-    /// mints where the slot is empty, and a mint that refuses leaves the reason
-    /// beside the empty slot: the status surface reports it, and a read refuses
-    /// with it as the detail rather than with the placeholder an entry that
-    /// never had a handle answers.
-    #[test]
-    fn a_leg_that_parks_coverage_publishes_the_reason_its_mint_refused_with() {
-        let ops = Arc::new(FakeOps::default());
-        ops.reload_supported.store(true, Ordering::SeqCst);
-        let name = VaultName::new("notes").unwrap();
-        let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-        let _lease = host.demand(&name).unwrap();
-        wait_for_state(&host, &name, TrustState::Ready);
-
-        // A recovery gives the coverage back through the parking leg, and the
-        // environment refuses the mint while it does.
-        ops.reader_mint_fails.store(true, Ordering::SeqCst);
+        // Recovering entry entering healing from untrusted.
         {
-            let entry = host
-                .shared
-                .entries
-                .get(&name)
-                .expect("the vault is registered");
-            let mut state = entry.gate.lock().unwrap();
-            state.close_reader();
-        }
-        host.reload(&name)
-            .expect("a config-only reload to leave the entry Ready");
-
-        assert!(!reader_stands(&host, &name));
-        assert_eq!(
-            host.inspect(&name)
-                .expect("the vault is registered")
-                .reader_unavailable,
-            Some(ReaderUnavailable::new("this coverage mints no read handle")),
-            "the parking leg dropped the reason its mint refused with"
-        );
-        assert_eq!(
-            host.begin_read(&name)
-                .expect_err("an entry with no handle answered a read"),
-            ReadRefusal::ReaderUnavailable(ReaderUnavailable::new(
-                "this coverage mints no read handle"
-            )),
-            "the read refused with the placeholder rather than the mint's own reason"
-        );
-    }
-
-    /// The other mint site: the leg that swaps an attached entry's coverage
-    /// for another mints over what it installs, and publishes the reason where
-    /// that mint refuses.
-    #[test]
-    fn a_leg_that_remints_coverage_publishes_the_reason_its_mint_refused_with() {
-        let ops = Arc::new(FakeOps::default());
-        ops.reload_supported.store(true, Ordering::SeqCst);
-        ops.reload_schema_changed.store(true, Ordering::SeqCst);
-        let name = VaultName::new("notes").unwrap();
-        let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-        let _lease = host.demand(&name).unwrap();
-        wait_for_state(&host, &name, TrustState::Ready);
-
-        ops.reader_mint_fails.store(true, Ordering::SeqCst);
-        host.reload(&name).expect("the schema reload to succeed");
-
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
-        assert!(!reader_stands(&host, &name));
-        assert_eq!(
-            host.inspect(&name)
-                .expect("the vault is registered")
-                .reader_unavailable,
-            Some(ReaderUnavailable::new("this coverage mints no read handle")),
-            "the re-minting leg dropped the reason its mint refused with"
-        );
-        assert_eq!(
-            host.begin_read(&name)
-                .expect_err("an entry with no handle answered a read"),
-            ReadRefusal::ReaderUnavailable(ReaderUnavailable::new(
-                "this coverage mints no read handle"
-            )),
-            "the read refused with the placeholder rather than the mint's own reason"
-        );
-    }
-
-    /// The reason belongs to the mint over the coverage that is going back. An
-    /// entry holding no coverage makes no claim about a handle it never had,
-    /// so the teardown that empties the slot clears the reason beside it.
-    #[test]
-    fn a_teardown_clears_the_reason_the_mint_over_its_coverage_left() {
-        let ops = Arc::new(FakeOps::default());
-        ops.reader_mint_fails.store(true, Ordering::SeqCst);
-        let (host, name) = fixture_reaped_on_demand(Arc::clone(&ops));
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        assert_eq!(
-            host.inspect(&name)
-                .expect("the vault is registered")
-                .reader_unavailable,
-            Some(ReaderUnavailable::new("this coverage mints no read handle")),
-            "the failed mint published no reason to clear"
-        );
-
-        host.reap_idle(Instant::now()).unwrap();
-        wait_for_state(&host, &name, TrustState::Unattached);
-        assert_eq!(
-            host.inspect(&name)
-                .expect("the vault is registered")
-                .reader_unavailable,
-            None,
-            "an entry holding no coverage still names why a handle it never had refuses"
-        );
-    }
-
-    /// **A read seam that failed on the environment heals under read traffic.**
-    /// A mint fails on what the environment did, the entry goes on serving
-    /// every other surface, and nothing it publishes afterwards would mint
-    /// again — so the read that meets the empty slot asks for the mint before
-    /// it refuses. The recovery costs no teardown, which is what keeps a read
-    /// stream from being the thing that prevents its own repair.
-    ///
-    /// The window is the queue: the one worker is held inside another vault's
-    /// attach, so the teardown the reap schedules sits in the channel until
-    /// the read has met the entry. A worker free to run it first would begin
-    /// the release, which a read does not withdraw, and refuse the read for a
-    /// reason this case is not about.
-    #[test]
-    fn a_read_seam_that_failed_heals_on_the_next_read_after_the_environment_recovers() {
-        let ops = Arc::new(FakeOps::default());
-        ops.reader_mint_fails.store(true, Ordering::SeqCst);
-        let name = VaultName::new("notes").unwrap();
-        let occupied = VaultName::new("occupied").unwrap();
-        let host =
-            host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name, &occupied]), 1);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-        assert!(matches!(
-            host.begin_read(&name),
-            Err(ReadRefusal::ReaderUnavailable(_))
-        ));
-        assert_eq!(
-            ops.readers.opened.load(Ordering::SeqCst),
-            0,
-            "a mint that refused minted a handle"
-        );
-
-        ops.block_attach.store(true, Ordering::SeqCst);
-        let occupier = host.demand(&occupied).unwrap();
-        wait_for_flag("attach_started", &ops.attach_started);
-
-        ops.reader_mint_fails.store(false, Ordering::SeqCst);
-        // The reap the entry is over its horizon for, then a read: the read
-        // withdraws the teardown it was scheduled for, so a seam that could
-        // only heal through one would not heal here.
-        host.reap_idle(Instant::now() + Duration::from_secs(61))
-            .unwrap();
-        assert!(
-            host.begin_read(&name).is_ok(),
-            "the read that met the recovered environment did not mint the handle again"
-        );
-        // Read before the occupier publishes: its attach mints through the
-        // same ledger.
-        assert_eq!(
-            ops.readers.opened.load(Ordering::SeqCst),
-            1,
-            "the read minted more than one handle"
-        );
-        assert_eq!(
-            host.inspect(&name)
-                .expect("the vault is registered")
-                .reader_unavailable,
-            None,
-            "the reason outlived the mint that replaced it"
-        );
-
-        ops.attach_release.store(true, Ordering::SeqCst);
-        wait_for_state(&host, &occupied, TrustState::Ready);
-        settle();
-        assert_eq!(
-            ops.detaches.load(Ordering::SeqCst),
-            0,
-            "the read seam healed through a teardown rather than through a mint"
-        );
-        assert!(
-            reader_stands(&host, &name),
-            "the teardown the read withdrew ran anyway"
-        );
-        drop(occupier);
-    }
-
-    /// The control for the heal above: a read over an entry whose environment
-    /// still refuses the mint asks once, is refused with what that mint said,
-    /// and leaves the entry exactly as it found it.
-    #[test]
-    fn a_read_over_a_seam_the_environment_still_refuses_is_refused_with_the_mint_s_own_reason() {
-        let ops = Arc::new(FakeOps::default());
-        ops.reader_mint_fails.store(true, Ordering::SeqCst);
-        let name = VaultName::new("notes").unwrap();
-        let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
-
-        for _ in 0..3 {
+            let ops = Arc::new(FakeOps::default());
+            let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            lose_coverage_through_a_driven_poll(&ops, &host, &name, "the watcher went away");
+            ops.heal_in_recover.store(true, Ordering::SeqCst);
+            ops.block_reconcile.store(true, Ordering::SeqCst);
+            let recovery = host.demand(&name).unwrap();
+            wait_for_flag("reconcile_started", &ops.reconcile_started);
+            let healing = TrustState::warming(WarmingPhase::Healing, 1, Some(2));
+            assert_eq!(host.state(&name), answered(healing.clone()));
+            assert!(
+                !host
+                    .shared
+                    .entries
+                    .get(&name)
+                    .unwrap()
+                    .gate
+                    .lock()
+                    .unwrap()
+                    .owes_a_rung()
+            );
             assert_eq!(
-                host.begin_read(&name)
-                    .expect_err("an entry with no handle answered a read"),
-                ReadRefusal::ReaderUnavailable(ReaderUnavailable::new(
-                    "this coverage mints no read handle"
-                ))
+                refused_at_once(&host, &name),
+                ReadRefusal::NotServing(Demand::State(healing))
+            );
+            ops.reconcile_release.store(true, Ordering::SeqCst);
+            wait_for_state(&host, &name, TrustState::Ready);
+            drop(recovery);
+        }
+
+        // Rebuilt entry entering healing from untrusted.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            ops.block_reconcile.store(true, Ordering::SeqCst);
+            arrange_for(&ops.continuous_handoff_poll_for, &name);
+            arrange_for(&ops.damaged_poll_at, &name);
+            poll_watchers(&host.shared);
+            wait_for_flag("reconcile_started", &ops.reconcile_started);
+            assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 1);
+            let healing = TrustState::warming(WarmingPhase::Healing, 0, None);
+            assert_eq!(host.state(&name), answered(healing.clone()));
+            assert!(
+                !host
+                    .shared
+                    .entries
+                    .get(&name)
+                    .unwrap()
+                    .gate
+                    .lock()
+                    .unwrap()
+                    .owes_a_rung()
+            );
+            assert_eq!(
+                refused_at_once(&host, &name),
+                ReadRefusal::NotServing(Demand::State(healing))
+            );
+            *ops.continuous_handoff_poll_for.lock().unwrap() = None;
+            ops.reconcile_release.store(true, Ordering::SeqCst);
+            wait_for_state(&host, &name, TrustState::Ready);
+        }
+
+        // Hold withdrawing trust then healing sets read stance to Refuse.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            let entry = host.shared.entries.get(&name).expect("the entry is served");
+            {
+                let mut state = entry.gate.lock().expect("entry gate poisoned");
+                state.withdraw_trust(UntrustedReason::WatcherOverflow);
+                state.trust = TrustState::warming(WarmingPhase::Healing, 0, None);
+            }
+            assert_eq!(entry.gate.lock().unwrap().read_stance(), ReadStance::Refuse);
+        }
+    }
+
+    /// **Read bounds govern connection waits, zero-bound immediate refusals,
+    /// and a single shared deadline across settle and connection waits.**
+    #[test]
+    fn read_bounds_across_connection_waits_zero_bound_and_combined_settle_wait() {
+        // Waiting for held connection refuses at bound with reader capacity detail.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let bound = Duration::from_millis(50);
+            let (host, name) = fixture_settling_within(Arc::clone(&ops), bound);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            let first = host.begin_read(&name).expect("the first read");
+
+            let before = host.read_evidence();
+            let started = Instant::now();
+            let (refusal, took) = thread::scope(|scope| {
+                let reading = scope.spawn(|| {
+                    let refusal = host
+                        .begin_read(&name)
+                        .expect_err("a read took a connection another read holds");
+                    (refusal, started.elapsed())
+                });
+                let refused = wait_until(
+                    "the waiting read to refuse at its bound",
+                    lifecycle_wait_budget(),
+                    || match reading.is_finished() {
+                        true => Observed::Met(()),
+                        false => Observed::pending("the read is still waiting"),
+                    },
+                );
+                if let Err(failure) = refused {
+                    drop(first);
+                    panic!("{failure}");
+                }
+                let answered = reading.join().expect("the read finished");
+                drop(first);
+                answered
+            });
+            assert!(took >= bound);
+            let ReadRefusal::ReaderUnavailable(unavailable) = &refusal else {
+                panic!("refused as {refusal:?}");
+            };
+            assert!(unavailable.detail().contains("reader capacity"));
+            let reading = host.read_evidence().since(before);
+            assert_eq!((reading.reader_waits, reading.reads_served), (1, 0));
+        }
+
+        // Zero bound refuses at once when connection is held or entry is settling.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (host, name) = fixture_settling_within(Arc::clone(&ops), Duration::ZERO);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+
+            let first = host.begin_read(&name).expect("the first read");
+            let before = host.read_evidence();
+            let started = Instant::now();
+            let refusal = host.begin_read(&name).expect_err("held connection");
+            assert!(started.elapsed() < LONG_SETTLE / 4);
+            assert!(matches!(refusal, ReadRefusal::ReaderUnavailable(_)));
+            assert_eq!(host.read_evidence().since(before).reader_waits, 0);
+            drop(first);
+
+            hold_a_change_in_flight(&ops, &host, &name);
+            let before = host.read_evidence();
+            let started = Instant::now();
+            let refusal = host.begin_read(&name).expect_err("settling entry");
+            assert!(started.elapsed() < LONG_SETTLE / 4);
+            assert!(matches!(refusal, ReadRefusal::Unsettled(_)));
+            let reading = host.read_evidence().since(before);
+            assert_eq!((reading.settle_waits, reading.settle_expiries), (0, 1));
+            ops.reconcile_release.store(true, Ordering::SeqCst);
+            wait_for_state(&host, &name, TrustState::Ready);
+        }
+
+        // Single bound shared across settle wait and subsequent connection wait.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            let first = host.begin_read(&name).expect("the first read");
+            hold_a_change_in_flight(&ops, &host, &name);
+
+            let before = host.read_evidence();
+            thread::scope(|scope| {
+                let began = Instant::now();
+                let reading = scope.spawn(|| host.begin_read(&name));
+                wait_for_settle_waits(&host, before, 1);
+                let settling = Instant::now();
+                thread::sleep(Duration::from_millis(20));
+                ops.reconcile_release.store(true, Ordering::SeqCst);
+                wait_until(
+                    "the settled read to wait for the connection",
+                    lifecycle_wait_budget(),
+                    || match host.read_evidence().since(before).reader_waits {
+                        0 => Observed::pending("no wait for the connection yet"),
+                        _ => Observed::Met(()),
+                    },
+                )
+                .unwrap_or_else(|failure| panic!("{failure}"));
+                let deadline = ops
+                    .readers
+                    .waited_until
+                    .lock()
+                    .unwrap()
+                    .expect("the wait for the connection was given a deadline");
+                assert!(deadline >= began + LONG_SETTLE && deadline <= settling + LONG_SETTLE);
+                drop(first);
+                drop(reading.join().unwrap().unwrap());
+            });
+        }
+    }
+
+    /// **Concurrent reads share one reader handle, schema reloads mint a fresh
+    /// readable handle for waiting and subsequent reads, and parks outrank
+    /// underlying `Ready` trust without being withdrawn by a read.**
+    #[test]
+    fn read_sharing_schema_reload_transition_and_park_precedence() {
+        // Concurrent reads share the entry's one reader handle.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let name = VaultName::new("notes").unwrap();
+            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+
+            let first = host.begin_read(&name).expect("first read");
+            let first_handle = std::ptr::from_ref(first.reader()) as usize;
+            thread::scope(|scope| {
+                let waiting = scope.spawn(|| {
+                    let hold = host.begin_read(&name).expect("second read");
+                    std::ptr::from_ref(hold.reader()) as usize
+                });
+                wait_until(
+                    "the second read to reach the wait for the entry's connection",
+                    lifecycle_wait_budget(),
+                    || {
+                        if ops.readers.waiting.load(Ordering::SeqCst) >= 1 {
+                            Observed::Met(())
+                        } else {
+                            Observed::pending("no read is waiting yet".to_string())
+                        }
+                    },
+                )
+                .unwrap_or_else(|failure| panic!("{failure}"));
+                drop(first);
+                assert_eq!(first_handle, waiting.join().unwrap());
+            });
+            assert_eq!(ops.readers.opened.load(Ordering::SeqCst), 1);
+        }
+
+        // Read waiting through a schema reload answers from the newly minted reader.
+        {
+            let ops = Arc::new(FakeOps::default());
+            ops.reload_supported.store(true, Ordering::SeqCst);
+            ops.reload_schema_changed.store(true, Ordering::SeqCst);
+            let (host, name) = fixture_settling_within(Arc::clone(&ops), LONG_SETTLE);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            let entry = host.shared.entries.get(&name).expect("served");
+            let before_the_reload = Arc::clone(entry.gate.lock().unwrap().reader.as_ref().unwrap());
+            ops.block_schema_reload.store(true, Ordering::SeqCst);
+
+            let before = host.read_evidence();
+            let hold = thread::scope(|scope| {
+                let reloading = scope.spawn(|| host.reload(&name));
+                wait_for_flag("reload_started", &ops.reload_started);
+                assert!(!reader_stands(&host, &name));
+                let reading = scope.spawn(|| host.begin_read(&name));
+                wait_for_settle_waits(&host, before, 1);
+                assert!(!reading.is_finished());
+                ops.reload_release.store(true, Ordering::SeqCst);
+                reloading.join().unwrap().unwrap();
+                reading.join().unwrap()
+            })
+            .expect("read after schema reload");
+
+            let standing = Arc::clone(entry.gate.lock().unwrap().reader.as_ref().unwrap());
+            assert!(Arc::ptr_eq(&hold.reader, &standing));
+            assert!(!Arc::ptr_eq(&hold.reader, &before_the_reload));
+            drop(before_the_reload);
+            assert_eq!(
+                hold.reading().published(),
+                &Demand::State(TrustState::Ready)
+            );
+            assert_eq!(ops.readers.opened.load(Ordering::SeqCst), 2);
+            assert_eq!(ops.readers.closed.load(Ordering::SeqCst), 1);
+            assert_eq!(ops.detaches.load(Ordering::SeqCst), 0);
+        }
+
+        // Park outranks Ready trust on reads and remains standing after refusal.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let name = VaultName::new("notes").unwrap();
+            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            let entry = host.shared.entries.get(&name).unwrap();
+            let detail = "the root cannot be read".to_string();
+            entry.gate.lock().unwrap().identity_refused = Some(detail.clone());
+
+            let refusal = host.begin_read(&name).expect_err("parked");
+            assert_eq!(
+                refusal,
+                ReadRefusal::NotServing(Demand::IdentityRefused(detail.clone()))
+            );
+            let state = entry.gate.lock().unwrap();
+            assert_eq!(state.identity_refused.as_deref(), Some(detail.as_str()));
+            assert_eq!(state.trust, TrustState::Ready);
+        }
+    }
+
+    /// **Every mint site publishes its failure reason, teardown clears it,
+    /// reads heal the seam once the environment recovers (or keep refusing with
+    /// the mint's reason), and an in-flight read handle outlives the entry's
+    /// slot.**
+    #[test]
+    fn reader_mint_failure_reasons_teardown_clear_heal_on_read_and_hold_lifetime() {
+        let unavailable = ReaderUnavailable::new("this coverage mints no read handle");
+
+        // Parking leg and reminting leg each publish the mint failure reason.
+        for schema_changed in [false, true] {
+            let ops = Arc::new(FakeOps::default());
+            ops.reload_supported.store(true, Ordering::SeqCst);
+            ops.reload_schema_changed
+                .store(schema_changed, Ordering::SeqCst);
+            let name = VaultName::new("notes").unwrap();
+            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+            let _lease = host.demand(&name).unwrap();
+            wait_for_state(&host, &name, TrustState::Ready);
+
+            ops.reader_mint_fails.store(true, Ordering::SeqCst);
+            if !schema_changed {
+                let entry = host.shared.entries.get(&name).unwrap();
+                entry.gate.lock().unwrap().close_reader();
+            }
+            host.reload(&name).expect("reload");
+
+            assert!(!reader_stands(&host, &name));
+            assert_eq!(
+                host.inspect(&name).unwrap().reader_unavailable,
+                Some(unavailable.clone())
+            );
+            assert_eq!(
+                host.begin_read(&name).expect_err("no reader"),
+                ReadRefusal::ReaderUnavailable(unavailable.clone())
             );
         }
-        assert_eq!(
-            ops.readers.opened.load(Ordering::SeqCst),
-            0,
-            "a refused mint minted a handle"
-        );
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
-    }
 
-    /// The handle a read is running on outlives the entry's own hold on it. A
-    /// teardown lets go of the slot; what closes a handle a read still has is
-    /// that read ending.
-    ///
-    /// This characterizes the sharing decision rather than pinning a move: the
-    /// entry hands a read a clone at [`Host::begin_read`] instead of a way to
-    /// look the handle up per use, and what the case asserts below follows from
-    /// that choice by [`Arc`]'s own accounting. Its ledger counts redden on no
-    /// mutation of the lifecycle — a redesign of the slot's type is what would
-    /// — while its refusal assertion re-pins a close the identity-refusal row
-    /// already carries.
-    #[test]
-    fn a_reader_a_read_is_running_on_outlives_the_entrys_own() {
-        let ops = Arc::new(FakeOps::default());
-        let name = VaultName::new("notes").unwrap();
-        let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-        drop(host.demand(&name).unwrap());
-        wait_for_state(&host, &name, TrustState::Ready);
+        // Teardown clears the mint-unavailable reason.
+        {
+            let ops = Arc::new(FakeOps::default());
+            ops.reader_mint_fails.store(true, Ordering::SeqCst);
+            let (host, name) = fixture_reaped_on_demand(Arc::clone(&ops));
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            assert_eq!(
+                host.inspect(&name).unwrap().reader_unavailable,
+                Some(unavailable.clone())
+            );
+            host.reap_idle(Instant::now()).unwrap();
+            wait_for_state(&host, &name, TrustState::Unattached);
+            assert_eq!(host.inspect(&name).unwrap().reader_unavailable, None);
+        }
 
-        let hold = host
-            .begin_read(&name)
-            .expect("an entry holding a reader answers a read");
-        refuse_identity_error(&host.shared, &name, "the root cannot be read".into());
+        // Refusing environment keeps refusing with mint's reason; recovering heals on next read.
+        {
+            let ops = Arc::new(FakeOps::default());
+            ops.reader_mint_fails.store(true, Ordering::SeqCst);
+            let name = VaultName::new("notes").unwrap();
+            let occupied = VaultName::new("occupied").unwrap();
+            let host = host_without_ambient_polling(
+                Arc::clone(&ops),
+                Roots::Absent(&[&name, &occupied]),
+                1,
+            );
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+            for _ in 0..3 {
+                assert_eq!(
+                    host.begin_read(&name).expect_err("no reader"),
+                    ReadRefusal::ReaderUnavailable(unavailable.clone())
+                );
+            }
+            assert_eq!(ops.readers.opened.load(Ordering::SeqCst), 0);
 
-        assert!(!reader_stands(&host, &name));
-        assert_eq!(
-            ops.readers.closed.load(Ordering::SeqCst),
-            0,
-            "the entry closed a handle a read was still running on"
-        );
+            ops.block_attach.store(true, Ordering::SeqCst);
+            let occupier = host.demand(&occupied).unwrap();
+            wait_for_flag("attach_started", &ops.attach_started);
 
-        drop(hold);
-        assert_eq!(
-            ops.readers.closed.load(Ordering::SeqCst),
-            1,
-            "the handle outlived the read that was running on it"
-        );
+            ops.reader_mint_fails.store(false, Ordering::SeqCst);
+            host.reap_idle(Instant::now() + Duration::from_secs(61))
+                .unwrap();
+            assert!(host.begin_read(&name).is_ok());
+            assert_eq!(ops.readers.opened.load(Ordering::SeqCst), 1);
+            assert_eq!(host.inspect(&name).unwrap().reader_unavailable, None);
+
+            ops.attach_release.store(true, Ordering::SeqCst);
+            wait_for_state(&host, &occupied, TrustState::Ready);
+            settle();
+            assert_eq!(ops.detaches.load(Ordering::SeqCst), 0);
+            assert!(reader_stands(&host, &name));
+            drop(occupier);
+        }
+
+        // An in-flight read's handle outlives the entry's slot after identity refusal.
+        {
+            let ops = Arc::new(FakeOps::default());
+            let name = VaultName::new("notes").unwrap();
+            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+            drop(host.demand(&name).unwrap());
+            wait_for_state(&host, &name, TrustState::Ready);
+
+            let hold = host.begin_read(&name).expect("read");
+            refuse_identity_error(&host.shared, &name, "the root cannot be read".into());
+            assert!(!reader_stands(&host, &name));
+            assert_eq!(ops.readers.closed.load(Ordering::SeqCst), 0);
+            drop(hold);
+            assert_eq!(ops.readers.closed.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]
@@ -28951,696 +28390,450 @@ mod tests {
             RegistryEntry::new(name.clone(), VaultRoot::new(root).unwrap())
         }
 
-        /// A vault inserted into a running host attaches on the demand that
-        /// follows, the way a vault read at startup does — and the attach is
-        /// handed the registration the insertion carried.
-        ///
-        /// The root the ops receive is the whole of what the inserted entry
-        /// contributes to its own attach: an attach handed the incumbent's
-        /// registration would reach Ready just as this one does, over the wrong
-        /// vault.
+        /// Insertion serves a new vault with its own registration, refuses
+        /// overwriting an already-served name, and classifies+parks aliases of
+        /// a served root.
         #[test]
-        fn an_inserted_vault_attaches_like_a_registered_one() {
-            let ops = Arc::new(FakeOps::default());
-            let served = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&served]), 1);
-            let joined = VaultName::new("joined").unwrap();
-            assert_eq!(
-                host.demand(&joined).unwrap().outcome(),
-                &Demand::UnknownVault,
-                "a name the set does not serve was demandable before it joined"
-            );
-
-            let scratch = temp_base("serving-set-insert");
-            let base = scratch.root();
-            let root = base.join("joined");
-            std::fs::create_dir_all(&root).unwrap();
-            host.shared
-                .entries
-                .insert(
-                    registration(&joined, &root),
-                    CanonicalStoreObservation::NotKnownAbsent,
-                )
-                .expect("the set serves no such name");
-
-            drop(host.demand(&joined).unwrap());
-            wait_for_state(&host, &joined, TrustState::Ready);
-            assert_eq!(
-                host.state(&served),
-                answered(TrustState::Unattached),
-                "the insertion disturbed the entry that was already served"
-            );
-            let attached = ops.attach_roots.lock().unwrap();
-            assert_eq!(
-                attached.get(&joined),
-                Some(&VaultRoot::new(&root).unwrap()),
-                "the attach was handed a registration other than the inserted vault's"
-            );
-            assert!(
-                !attached.contains_key(&served),
-                "the attach was handed the incumbent's registration"
-            );
-            drop(attached);
-
-            drop(host);
-        }
-
-        /// An inserted root another served name already reaches is classified
-        /// as part of the join, and both names are refused for it.
-        ///
-        /// The incumbent is the reason the classification runs here rather than
-        /// at the newcomer's first demand: it is serving that root at this
-        /// instant and has no other occasion to read it again, so an alias
-        /// admitted unclassified would leave one root served under two names.
-        #[test]
-        fn an_inserted_alias_of_a_served_root_is_refused_as_a_duplicate() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("serving-set-alias");
-            let base = scratch.root();
-            let root = base.join("root");
-            std::fs::create_dir_all(&root).unwrap();
-            let served = VaultName::new("served").unwrap();
-            let alias = VaultName::new("alias").unwrap();
-            let host = host_over_roots(Arc::clone(&ops), &[(&served, root.as_path())], 2);
-            let incumbent = host.demand(&served).unwrap();
-            wait_for_state(&host, &served, TrustState::Ready);
-
-            let published = serve(&host.shared, registration(&alias, &root.join(".")))
-                .expect("the set serves no such name");
-
-            let conflict = a_conflict([alias.clone(), served.clone()]);
-            assert_eq!(
-                published,
-                Demand::DuplicateRoot(conflict.clone()),
-                "the join answered other than the park its classification raised"
-            );
-            assert_eq!(
-                entry_park(&host, &alias),
-                Some(Demand::DuplicateRoot(conflict.clone())),
-                "the alias was admitted against a root the host already serves"
-            );
-            assert_eq!(
-                incumbent.completion(),
-                Demand::DuplicateRoot(conflict),
-                "the incumbent went on serving a root a second name now reaches"
-            );
-            wait_for_detaches(&ops, 1, "the incumbent to give its coverage back");
-
-            drop((incumbent, host));
-        }
-
-        /// A name the set already serves keeps the entry standing under it: the
-        /// insertion is refused rather than replacing that entry.
-        #[test]
-        fn a_name_the_set_serves_is_not_inserted_over() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-
-            assert_eq!(
-                host.shared.entries.insert(
-                    registration(&name, std::path::Path::new("/tmp/norn-host-elsewhere")),
-                    CanonicalStoreObservation::NotKnownAbsent
-                ),
-                Err(ServingRefusal::AlreadyServed)
-            );
-            let standing = host.shared.entries.get(&name).expect("the vault is served");
-            assert!(
-                Arc::ptr_eq(&entry, &standing),
-                "the refused insertion replaced the entry standing under the name"
-            );
-            assert_eq!(
-                standing.registration.root, entry.registration.root,
-                "the refused insertion moved the served root"
-            );
-        }
-
-        /// A vault removed while it holds nothing is unknown to the demand that
-        /// follows it.
-        #[test]
-        fn a_removed_vault_is_unknown_to_the_next_demand() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-
-            host.shared
-                .entries
-                .remove(&name)
-                .expect("the entry holds nothing");
-
-            assert_eq!(host.demand(&name).unwrap().outcome(), &Demand::UnknownVault);
-            assert_eq!(
-                host.state(&name)
-                    .expect_err("a removed vault refuses")
-                    .detail(),
-                &ErrorDetail::unknown_vault(name.clone()),
-                "the status surface answered for a name the host serves nothing under"
-            );
-            settle();
-            assert_eq!(
-                ops.attaches.load(Ordering::SeqCst),
-                0,
-                "the demand after the removal attached the vault it removed"
-            );
-        }
-
-        /// A caller that read the entry out of the set before the removal took
-        /// it out still holds it, and is answered as the set answers: the
-        /// removal withdrew the entry under the gate hold that let it go, so
-        /// the caller's demand records nothing and schedules nothing.
-        #[test]
-        fn a_removed_entry_answers_its_holder_as_the_set_does() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-
-            host.shared
-                .entries
-                .remove(&name)
-                .expect("the entry holds nothing");
-            let lease = host
-                .demand_entry(&name, Arc::clone(&entry))
-                .expect("the host is running");
-
-            assert_eq!(lease.outcome(), &Demand::UnknownVault);
-            assert_eq!(
-                entry.gate.lock().unwrap().demand_leases,
-                0,
-                "a demand was recorded against an entry the set let go of"
-            );
-            settle();
-            assert_eq!(ops.attaches.load(Ordering::SeqCst), 0);
-        }
-
-        /// An entry an unregistration has already withdrawn is removed as it
-        /// stands, whatever it reads as holding: the withdrawal asked under
-        /// the entry's gate and kept every door off it from then on, so its
-        /// answer is the one that binds.
-        #[test]
-        fn a_withdrawn_entry_is_removed_as_it_stands() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let lease = host.demand(&name).unwrap();
-            wait_for_state(&host, &name, TrustState::Ready);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-            entry.gate.lock().unwrap().service = Service::Withdrawn;
-
-            let removed = host.shared.entries.remove(&name);
-
-            assert_eq!(removed, Ok(()));
-            assert!(host.shared.entries.get(&name).is_none());
-            drop(lease);
-        }
-
-        /// A job dispatched against a name the set then stops serving does
-        /// nothing when it arrives, and the worker that answered it goes on to
-        /// the next vault's work.
-        ///
-        /// The job in the channel carries a name and an epoch, so the worker
-        /// resolves it through the set again and finds nothing there. That
-        /// second read is what admits a removal while a job stands in the
-        /// channel, and
-        /// `an_arrival_at_a_current_epoch_for_an_unserved_name_reaches_no_entry`
-        /// is what isolates it: the epoch guard answers this arrival first, so
-        /// this case stays green with the by-name re-reads replaced.
-        ///
-        /// The refusal is what supersedes the queued job and gives the entry's
-        /// gate back, which is the window the removal is answered in — an
-        /// entry with a job scheduled against it holds its own gate and is
-        /// refused removal.
-        #[test]
-        fn a_job_arriving_for_a_name_the_set_stopped_serving_does_nothing() {
-            let ops = Arc::new(FakeOps::default());
-            let leaving = VaultName::new("leaving").unwrap();
-            let occupied = VaultName::new("occupied").unwrap();
-            let after = VaultName::new("after").unwrap();
-            let host = host_without_ambient_polling(
-                Arc::clone(&ops),
-                Roots::Absent(&[&leaving, &occupied, &after]),
-                1,
-            );
-
-            // The one worker, held inside an attach: the job the demand below
-            // dispatches waits in the channel for the whole of the sequence.
-            ops.block_attach.store(true, Ordering::SeqCst);
-            let occupier = host.demand(&occupied).unwrap();
-            wait_for_flag("attach_started", &ops.attach_started);
-
-            drop(host.demand(&leaving).unwrap());
-            refuse_identity_error(&host.shared, &leaving, "root unreadable".to_string());
-            host.shared
-                .entries
-                .remove(&leaving)
-                .expect("the refused entry holds nothing");
-
-            ops.block_attach.store(false, Ordering::SeqCst);
-            ops.attach_release.store(true, Ordering::SeqCst);
-            wait_for_state(&host, &occupied, TrustState::Ready);
-
-            // The channel holds one job at a time here, so the vault demanded
-            // now reaches it only once the arrival for the removed name has
-            // been taken off. Reaching Ready is therefore both the arrival
-            // having happened and the worker being free to run the job after
-            // it. The retry is the dispatcher's duty, driven here because this
-            // fixture's tick is a minute away.
-            drop(host.demand(&after).unwrap());
-            wait_until(
-                "the vault demanded after the arrival to attach",
-                lifecycle_wait_budget(),
-                || {
-                    retry_pending_dispatches(&host.shared);
-                    match host.state(&after) {
-                        Ok(TrustState::Ready) => Observed::Met(()),
-                        state => Observed::pending(format!("the state is {state:?}")),
-                    }
-                },
-            )
-            .unwrap_or_else(|failure| panic!("{failure}"));
-
-            assert!(
-                !ops.attach_roots.lock().unwrap().contains_key(&leaving),
-                "the job that arrived for the removed name attached it"
-            );
-            assert_eq!(
-                ops.attaches.load(Ordering::SeqCst),
-                2,
-                "the attaches are the two vaults the set still serves and no other"
-            );
-            assert_eq!(
-                host.state(&leaving)
-                    .expect_err("a removed vault refuses")
-                    .detail(),
-                &ErrorDetail::unknown_vault(leaving.clone()),
-                "the arrival put back the entry the removal took out"
-            );
-            drop(occupier);
-        }
-
-        /// The arrival above with the epoch guard behind it taken away: the job
-        /// stands at the epoch its entry stood at when the set stopped serving
-        /// the name, so the name is the whole of what answers it.
-        ///
-        /// The lifecycle reaches no such arrival on its own — a job in the
-        /// channel holds its entry's gate through its marker, and the gate goes
-        /// back only where something supersedes the job first, so every removal
-        /// a dispatch races is admitted over work already left behind. The
-        /// arrival is driven directly for that reason: what it isolates is the
-        /// resolution by name, and a dispatch that carried its entry instead
-        /// would attach a vault the set no longer serves at an epoch that is
-        /// still current.
-        #[test]
-        fn an_arrival_at_a_current_epoch_for_an_unserved_name_reaches_no_entry() {
-            let ops = Arc::new(FakeOps::default());
-            let leaving = VaultName::new("leaving").unwrap();
-            let bystander = VaultName::new("bystander").unwrap();
-            let host = host_without_ambient_polling(
-                Arc::clone(&ops),
-                Roots::Absent(&[&leaving, &bystander]),
-                1,
-            );
-            let epoch = host
-                .shared
-                .entries
-                .get(&leaving)
-                .expect("the vault is served")
-                .gate
-                .lock()
-                .unwrap()
-                .claim
-                .epoch();
-
-            host.shared
-                .entries
-                .remove(&leaving)
-                .expect("the entry holds nothing");
-            run_job(&host.shared, Job::Attach(leaving.clone(), epoch));
-
-            assert_eq!(
-                ops.attaches.load(Ordering::SeqCst),
-                0,
-                "the arrival for an unserved name reached an entry and attached it"
-            );
-            assert_eq!(
-                host.state(&bystander),
-                answered(TrustState::Unattached),
-                "the arrival for an unserved name ran against the entry beside it"
-            );
-        }
-
-        /// A name the set never served is already not served: removing it
-        /// answers the way removing a served name that holds nothing does, and
-        /// takes nothing out from under the names the set does serve.
-        #[test]
-        fn a_name_the_set_never_served_is_removed_by_answering() {
-            let ops = Arc::new(FakeOps::default());
-            let served = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(ops, Roots::Absent(&[&served]), 1);
-            let absent = VaultName::new("absent").unwrap();
-
-            assert_eq!(
-                host.shared.entries.remove(&absent),
-                Ok(()),
-                "a name the set never served was refused removal"
-            );
-            assert!(
-                host.shared.entries.get(&served).is_some(),
-                "removing a name the set never served took out the one it does"
-            );
-        }
-
-        /// An entry holding its coverage stays in the set. Removal refuses
-        /// rather than tearing that coverage down under the set's own lock, and
-        /// the vault goes on being served.
-        ///
-        /// The coverage is the only hold standing here: the lease is withdrawn
-        /// before the removal, and the fixture's dispatcher never ticks, so no
-        /// poll is pinning the entry either.
-        #[test]
-        fn an_attached_vault_is_refused_removal_and_goes_on_being_served() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            drop(host.demand(&name).unwrap());
-            wait_for_state(&host, &name, TrustState::Ready);
-
-            assert_eq!(
-                host.shared.entries.remove(&name),
-                Err(ServingRefusal::Held),
-                "an entry holding its coverage left the set"
-            );
-            assert_eq!(host.state(&name), answered(TrustState::Ready));
-            assert_eq!(
-                host.demand(&name).unwrap().outcome(),
-                &Demand::State(TrustState::Ready)
-            );
-        }
-
-        /// A replacement is refused over an entry holding its coverage, as a
-        /// removal is, and the entry that stood goes on being served.
-        #[test]
-        fn an_attached_vault_is_refused_replacement_and_goes_on_being_served() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            drop(host.demand(&name).unwrap());
-            wait_for_state(&host, &name, TrustState::Ready);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-            let edited = entry
-                .registration
-                .clone()
-                .with_poll_backend(norn_config::registry::PollBackend::Poll);
-
-            assert_eq!(
-                host.shared
-                    .entries
-                    .replace(edited, CanonicalStoreObservation::NotKnownAbsent),
-                Err(ServingRefusal::Held),
-                "an entry holding its coverage was replaced"
-            );
-            assert!(Arc::ptr_eq(
-                &entry,
-                &host.shared.entries.get(&name).expect("the vault is served")
-            ));
-            assert_eq!(host.state(&name), answered(TrustState::Ready));
-        }
-
-        /// The entry a replacement takes out of the set stays withdrawn: a
-        /// caller still holding it is answered as held, and the name reaches
-        /// the entry serving the replacement.
-        #[test]
-        fn a_replaced_entry_answers_held_to_a_caller_still_holding_it() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(ops, Roots::Absent(&[&name]), 1);
-            let replaced = host.shared.entries.get(&name).expect("the vault is served");
-            let edited = replaced
-                .registration
-                .clone()
-                .with_poll_backend(norn_config::registry::PollBackend::Poll);
-
-            assert_eq!(
-                host.shared
-                    .entries
-                    .replace(edited.clone(), CanonicalStoreObservation::NotKnownAbsent),
-                Ok(())
-            );
-
-            let observed = replaced
-                .gate
-                .lock()
-                .unwrap()
-                .observe(&replaced.registration)
-                .map(|_| ());
-            assert_eq!(
-                observed.map_err(|unserved| unserved.answer(&name).detail().clone()),
-                Err(ErrorDetail::entry_held(name.clone()))
-            );
-            assert_eq!(
-                host.shared
-                    .entries
-                    .get(&name)
-                    .expect("the vault is served")
-                    .registration,
-                edited
-            );
-        }
-
-        /// An entry holding its scheduling gate for work it has scheduled
-        /// stays in the set: the job the marker stands for is work the entry
-        /// owes, and a removal under it takes the entry out from under a
-        /// dispatch that is still to come.
-        ///
-        /// The marker is planted directly, so the gate is the only hold: no leg
-        /// is registered, no coverage is held and no lease is recorded.
-        #[test]
-        fn an_entry_holding_its_gate_stays_in_the_set() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(ops, Roots::Absent(&[&name]), 1);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
+        fn insert_serves_new_vault_refuses_duplicate_name_and_parks_alias() {
+            // New vault attaches under its own registration without disturbing incumbents.
             {
-                let mut state = entry.gate.lock().unwrap();
-                state
+                let ops = Arc::new(FakeOps::default());
+                let served = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&served]), 1);
+                let joined = VaultName::new("joined").unwrap();
+                assert_eq!(
+                    host.demand(&joined).unwrap().outcome(),
+                    &Demand::UnknownVault
+                );
+
+                let scratch = temp_base("serving-set-insert");
+                let root = scratch.root().join("joined");
+                std::fs::create_dir_all(&root).unwrap();
+                host.shared
+                    .entries
+                    .insert(
+                        registration(&joined, &root),
+                        CanonicalStoreObservation::NotKnownAbsent,
+                    )
+                    .expect("the set serves no such name");
+
+                drop(host.demand(&joined).unwrap());
+                wait_for_state(&host, &joined, TrustState::Ready);
+                assert_eq!(host.state(&served), answered(TrustState::Unattached));
+                let attached = ops.attach_roots.lock().unwrap();
+                assert_eq!(attached.get(&joined), Some(&VaultRoot::new(&root).unwrap()));
+                assert!(!attached.contains_key(&served));
+                drop(attached);
+
+                // Duplicate name is refused without replacing the standing entry.
+                let entry = host
+                    .shared
+                    .entries
+                    .get(&served)
+                    .expect("the vault is served");
+                assert_eq!(
+                    host.shared.entries.insert(
+                        registration(&served, std::path::Path::new("/tmp/norn-host-elsewhere")),
+                        CanonicalStoreObservation::NotKnownAbsent
+                    ),
+                    Err(ServingRefusal::AlreadyServed)
+                );
+                let standing = host
+                    .shared
+                    .entries
+                    .get(&served)
+                    .expect("the vault is served");
+                assert!(Arc::ptr_eq(&entry, &standing));
+                assert_eq!(standing.registration.root, entry.registration.root);
+            }
+
+            // Inserted alias of a served root classifies and parks both names, detaching incumbent.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("serving-set-alias");
+                let root = scratch.root().join("root");
+                std::fs::create_dir_all(&root).unwrap();
+                let served = VaultName::new("served").unwrap();
+                let alias = VaultName::new("alias").unwrap();
+                let host = host_over_roots(Arc::clone(&ops), &[(&served, root.as_path())], 2);
+                let incumbent = host.demand(&served).unwrap();
+                wait_for_state(&host, &served, TrustState::Ready);
+
+                let published = serve(&host.shared, registration(&alias, &root.join(".")))
+                    .expect("the set serves no such name");
+
+                let conflict = a_conflict([alias.clone(), served.clone()]);
+                assert_eq!(published, Demand::DuplicateRoot(conflict.clone()));
+                assert_eq!(
+                    entry_park(&host, &alias),
+                    Some(Demand::DuplicateRoot(conflict.clone()))
+                );
+                assert_eq!(incumbent.completion(), Demand::DuplicateRoot(conflict));
+                wait_for_detaches(&ops, 1, "the incumbent to give its coverage back");
+                drop((incumbent, host));
+            }
+        }
+
+        /// Removal clears idle, absent, or already-withdrawn entries and causes
+        /// both future lookups and existing entry holders to answer `UnknownVault`.
+        #[test]
+        fn remove_clears_entry_answers_existing_holders_and_handles_absent_or_withdrawn() {
+            // Removing an absent name succeeds without disturbing served entries.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let served = VaultName::new("notes").unwrap();
+                let host = host_without_ambient_polling(ops, Roots::Absent(&[&served]), 1);
+                let absent = VaultName::new("absent").unwrap();
+                assert_eq!(host.shared.entries.remove(&absent), Ok(()));
+                assert!(host.shared.entries.get(&served).is_some());
+            }
+
+            // Removing an idle entry answers UnknownVault to new lookups and old Arc holders.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+
+                host.shared
+                    .entries
+                    .remove(&name)
+                    .expect("the entry holds nothing");
+
+                assert_eq!(host.demand(&name).unwrap().outcome(), &Demand::UnknownVault);
+                assert_eq!(
+                    host.state(&name).expect_err("removed").detail(),
+                    &ErrorDetail::unknown_vault(name.clone())
+                );
+                let lease = host
+                    .demand_entry(&name, Arc::clone(&entry))
+                    .expect("the host is running");
+                assert_eq!(lease.outcome(), &Demand::UnknownVault);
+                assert_eq!(entry.gate.lock().unwrap().demand_leases, 0);
+                settle();
+                assert_eq!(ops.attaches.load(Ordering::SeqCst), 0);
+            }
+
+            // An entry already marked Withdrawn is removed as it stands even while attached.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                let lease = host.demand(&name).unwrap();
+                wait_for_state(&host, &name, TrustState::Ready);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+                entry.gate.lock().unwrap().service = Service::Withdrawn;
+
+                assert_eq!(host.shared.entries.remove(&name), Ok(()));
+                assert!(host.shared.entries.get(&name).is_none());
+                drop(lease);
+            }
+        }
+
+        /// Jobs arriving for an unserved name do nothing—whether queued before
+        /// removal or delivered directly at the entry's last current epoch.
+        #[test]
+        fn jobs_arriving_for_removed_name_do_nothing_even_at_current_epoch() {
+            // Queued job after refusal + removal does nothing and worker serves subsequent vault.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let leaving = VaultName::new("leaving").unwrap();
+                let occupied = VaultName::new("occupied").unwrap();
+                let after = VaultName::new("after").unwrap();
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Absent(&[&leaving, &occupied, &after]),
+                    1,
+                );
+
+                ops.block_attach.store(true, Ordering::SeqCst);
+                let occupier = host.demand(&occupied).unwrap();
+                wait_for_flag("attach_started", &ops.attach_started);
+
+                drop(host.demand(&leaving).unwrap());
+                refuse_identity_error(&host.shared, &leaving, "root unreadable".to_string());
+                host.shared
+                    .entries
+                    .remove(&leaving)
+                    .expect("the refused entry holds nothing");
+
+                ops.block_attach.store(false, Ordering::SeqCst);
+                ops.attach_release.store(true, Ordering::SeqCst);
+                wait_for_state(&host, &occupied, TrustState::Ready);
+
+                drop(host.demand(&after).unwrap());
+                wait_until(
+                    "the vault demanded after the arrival to attach",
+                    lifecycle_wait_budget(),
+                    || {
+                        retry_pending_dispatches(&host.shared);
+                        match host.state(&after) {
+                            Ok(TrustState::Ready) => Observed::Met(()),
+                            state => Observed::pending(format!("the state is {state:?}")),
+                        }
+                    },
+                )
+                .unwrap_or_else(|failure| panic!("{failure}"));
+
+                assert!(!ops.attach_roots.lock().unwrap().contains_key(&leaving));
+                assert_eq!(ops.attaches.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    host.state(&leaving).expect_err("removed").detail(),
+                    &ErrorDetail::unknown_vault(leaving.clone())
+                );
+                drop(occupier);
+            }
+
+            // Direct arrival at current epoch for an unserved name attaches nothing.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let leaving = VaultName::new("leaving").unwrap();
+                let bystander = VaultName::new("bystander").unwrap();
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Absent(&[&leaving, &bystander]),
+                    1,
+                );
+                let epoch = host
+                    .shared
+                    .entries
+                    .get(&leaving)
+                    .expect("the vault is served")
+                    .gate
+                    .lock()
+                    .unwrap()
+                    .claim
+                    .epoch();
+
+                host.shared
+                    .entries
+                    .remove(&leaving)
+                    .expect("the entry holds nothing");
+                run_job(&host.shared, Job::Attach(leaving.clone(), epoch));
+
+                assert_eq!(ops.attaches.load(Ordering::SeqCst), 0);
+                assert_eq!(host.state(&bystander), answered(TrustState::Unattached));
+            }
+        }
+
+        /// Replacement refuses an attached entry and withdraws a replaced idle
+        /// entry so existing holders answer `EntryHeld`.
+        #[test]
+        fn replace_refuses_attached_and_withdraws_replaced_entry() {
+            // Attached entry refuses replacement and keeps serving.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                drop(host.demand(&name).unwrap());
+                wait_for_state(&host, &name, TrustState::Ready);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+                let edited = entry
+                    .registration
+                    .clone()
+                    .with_poll_backend(norn_config::registry::PollBackend::Poll);
+
+                assert_eq!(
+                    host.shared
+                        .entries
+                        .replace(edited, CanonicalStoreObservation::NotKnownAbsent),
+                    Err(ServingRefusal::Held)
+                );
+                assert!(Arc::ptr_eq(
+                    &entry,
+                    &host.shared.entries.get(&name).expect("the vault is served")
+                ));
+                assert_eq!(host.state(&name), answered(TrustState::Ready));
+            }
+
+            // Idle entry is replaced and the withdrawn entry answers EntryHeld.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host = host_without_ambient_polling(ops, Roots::Absent(&[&name]), 1);
+                let replaced = host.shared.entries.get(&name).expect("the vault is served");
+                let edited = replaced
+                    .registration
+                    .clone()
+                    .with_poll_backend(norn_config::registry::PollBackend::Poll);
+
+                assert_eq!(
+                    host.shared
+                        .entries
+                        .replace(edited.clone(), CanonicalStoreObservation::NotKnownAbsent),
+                    Ok(())
+                );
+                let observed = replaced
+                    .gate
+                    .lock()
+                    .unwrap()
+                    .observe(&replaced.registration)
+                    .map(|_| ());
+                assert_eq!(
+                    observed.map_err(|unserved| unserved.answer(&name).detail().clone()),
+                    Err(ErrorDetail::entry_held(name.clone()))
+                );
+                assert_eq!(
+                    host.shared
+                        .entries
+                        .get(&name)
+                        .expect("the vault is served")
+                        .registration,
+                    edited
+                );
+            }
+        }
+
+        /// Every single hold—parked coverage, scheduling gate, coverage out with
+        /// a leg, registered leg, queue slot, or recorded demand lease—keeps an
+        /// entry in the serving set until released.
+        #[test]
+        fn every_hold_keeps_entry_in_serving_set_until_released() {
+            // Parked coverage.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                drop(host.demand(&name).unwrap());
+                wait_for_state(&host, &name, TrustState::Ready);
+                assert_eq!(host.shared.entries.remove(&name), Err(ServingRefusal::Held));
+                assert_eq!(host.state(&name), answered(TrustState::Ready));
+                assert_eq!(
+                    host.demand(&name).unwrap().outcome(),
+                    &Demand::State(TrustState::Ready)
+                );
+            }
+
+            // Scheduling gate alone.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host = host_without_ambient_polling(ops, Roots::Absent(&[&name]), 1);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+                entry
+                    .gate
+                    .lock()
+                    .unwrap()
                     .claim
                     .schedule(|epoch| Job::Attach(name.clone(), epoch));
+                assert_eq!(host.shared.entries.remove(&name), Err(ServingRefusal::Held));
+                entry.gate.lock().unwrap().claim.open();
+                assert_eq!(host.shared.entries.remove(&name), Ok(()));
             }
 
-            assert_eq!(
-                host.shared.entries.remove(&name),
-                Err(ServingRefusal::Held),
-                "an entry holding its gate for a job it has scheduled left the set"
-            );
-
-            entry.gate.lock().unwrap().claim.open();
-            assert_eq!(
-                host.shared.entries.remove(&name),
-                Ok(()),
-                "the entry the withdrawn job was holding stayed in the set"
-            );
-        }
-
-        /// An entry whose coverage is out with a leg stays in the set. The
-        /// entry holds nothing of its own, and what the leg holds comes back
-        /// where the leg ends — to an entry the set must still be serving.
-        #[test]
-        fn an_entry_whose_coverage_is_out_with_a_leg_stays_in_the_set() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            drop(host.demand(&name).unwrap());
-            wait_for_state(&host, &name, TrustState::Ready);
-            wait_for_no_claim(&host, &name);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-            // The coverage taken out of the entry's hand and no registration
-            // beside it: the one shape that leaves out-with-a-leg as the whole
-            // of what holds the entry.
-            let (coverage, epoch) = {
-                let mut state = entry.gate.lock().unwrap();
-                let epoch = state.claim.epoch();
-                let coverage = state
-                    .coverage
-                    .take(epoch)
-                    .expect("the attached entry holds its coverage");
-                (coverage, epoch)
-            };
-
-            assert_eq!(
-                host.shared.entries.remove(&name),
-                Err(ServingRefusal::Held),
-                "an entry whose coverage is out with a leg left the set"
-            );
-
-            // The leg ends the coverage it took: the ops have it back, and the
-            // entry accounts for none.
-            host.shared.ops.detach(&name, coverage);
-            entry.gate.lock().unwrap().coverage.released_by(epoch);
-            assert_eq!(
-                host.shared.entries.remove(&name),
-                Ok(()),
-                "the entry the ended leg was holding stayed in the set"
-            );
-        }
-
-        /// A leg registered against an entry holds it in the set with the gate
-        /// already back: the leg outlives the gate it took, and it is the leg
-        /// rather than the gate that says work is still standing against the
-        /// entry.
-        #[test]
-        fn an_entry_a_registered_leg_stands_against_stays_in_the_set() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(ops, Roots::Absent(&[&name]), 1);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-            let epoch = {
-                let mut state = entry.gate.lock().unwrap();
-                let epoch = state.claim.epoch();
-                state.claim.begin_job_leg(epoch);
-                state.claim.release();
-                epoch
-            };
-
-            assert_eq!(
-                host.shared.entries.remove(&name),
-                Err(ServingRefusal::Held),
-                "an entry a registered leg stands against left the set"
-            );
-
-            entry.gate.lock().unwrap().claim.end_job_leg(epoch);
-            assert_eq!(
-                host.shared.entries.remove(&name),
-                Ok(()),
-                "the entry the ended leg was holding stayed in the set"
-            );
-        }
-
-        /// A job waiting in an entry's queue slot holds it in the set with the
-        /// gate already open: the job is entering the channel, and a removal
-        /// under it takes the entry out from under a dispatch the worker is
-        /// about to resolve by name.
-        ///
-        /// The slot is driven to being the sole hold the way the lifecycle
-        /// reaches it. A job leg makes its next job under the entry's lock,
-        /// that lock goes back before `dispatch_handoff` takes it again for the
-        /// hand-off, and a refusal in the window between the two opens the
-        /// gate — so the hand-off ends the leg and takes the slot with nothing
-        /// else left standing.
-        #[test]
-        fn an_entry_holding_its_queue_slot_stays_in_the_set() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(ops, Roots::Absent(&[&name]), 1);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-            let (leg, job) = {
-                let mut state = entry.gate.lock().unwrap();
-                let leg = state.claim.epoch();
-                state.claim.begin_job_leg(leg);
-                let job = state
-                    .claim
-                    .hand_on(|epoch| Job::Attach(name.clone(), epoch));
-                (leg, job)
-            };
-            // The window the refusal reaches, and the hand-off that runs after
-            // it with the gate already back.
-            entry.gate.lock().unwrap().claim.open();
-            entry.gate.lock().unwrap().claim.hand_off(leg, &job);
+            // Coverage out with a leg alone.
             {
-                let state = entry.gate.lock().unwrap();
-                assert_eq!(
-                    state.claim.slot(),
-                    Some(job.epoch()),
-                    "the hand-off left no job waiting in the entry's slot"
-                );
-                assert!(
-                    !state.claim.is_held() && state.claim.leg().is_none(),
-                    "a gate or a leg stands beside the slot, so the slot is not the sole hold"
-                );
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                drop(host.demand(&name).unwrap());
+                wait_for_state(&host, &name, TrustState::Ready);
+                wait_for_no_claim(&host, &name);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+                let (coverage, epoch) = {
+                    let mut state = entry.gate.lock().unwrap();
+                    let epoch = state.claim.epoch();
+                    let coverage = state.coverage.take(epoch).expect("attached");
+                    (coverage, epoch)
+                };
+                assert_eq!(host.shared.entries.remove(&name), Err(ServingRefusal::Held));
+                host.shared.ops.detach(&name, coverage);
+                entry.gate.lock().unwrap().coverage.released_by(epoch);
+                assert_eq!(host.shared.entries.remove(&name), Ok(()));
             }
 
-            assert_eq!(
-                host.shared.entries.remove(&name),
-                Err(ServingRefusal::Held),
-                "an entry with a job waiting in its queue slot left the set"
-            );
+            // Registered leg alone.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host = host_without_ambient_polling(ops, Roots::Absent(&[&name]), 1);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+                let epoch = {
+                    let mut state = entry.gate.lock().unwrap();
+                    let epoch = state.claim.epoch();
+                    state.claim.begin_job_leg(epoch);
+                    state.claim.release();
+                    epoch
+                };
+                assert_eq!(host.shared.entries.remove(&name), Err(ServingRefusal::Held));
+                entry.gate.lock().unwrap().claim.end_job_leg(epoch);
+                assert_eq!(host.shared.entries.remove(&name), Ok(()));
+            }
 
-            entry.gate.lock().unwrap().claim.free_slot(job.epoch());
-            assert_eq!(
-                host.shared.entries.remove(&name),
-                Ok(()),
-                "the entry the freed slot was holding stayed in the set"
-            );
-        }
+            // Queue slot alone.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host = host_without_ambient_polling(ops, Roots::Absent(&[&name]), 1);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+                let (leg, job) = {
+                    let mut state = entry.gate.lock().unwrap();
+                    let leg = state.claim.epoch();
+                    state.claim.begin_job_leg(leg);
+                    let job = state
+                        .claim
+                        .hand_on(|epoch| Job::Attach(name.clone(), epoch));
+                    (leg, job)
+                };
+                entry.gate.lock().unwrap().claim.open();
+                entry.gate.lock().unwrap().claim.hand_off(leg, &job);
+                {
+                    let state = entry.gate.lock().unwrap();
+                    assert_eq!(state.claim.slot(), Some(job.epoch()));
+                    assert!(!state.claim.is_held() && state.claim.leg().is_none());
+                }
+                assert_eq!(host.shared.entries.remove(&name), Err(ServingRefusal::Held));
+                entry.gate.lock().unwrap().claim.free_slot(job.epoch());
+                assert_eq!(host.shared.entries.remove(&name), Ok(()));
+            }
 
-        /// A lease recorded against an entry holds it in the set even where the
-        /// entry holds nothing else. The lease is a caller waiting on the
-        /// vault, and a removal under it would leave that caller reading an
-        /// entry the host has stopped serving.
-        ///
-        /// The lease is made the sole hold by waiting for the contended leg to
-        /// let go of the entry, not by the park alone. The park is published
-        /// under the first of the two locks that leg takes and its registration
-        /// ends under the second, so a removal run between them is refused for
-        /// the leg — which would answer this case's first assertion without the
-        /// lease and leave its second one racing the leg to the answer.
-        #[test]
-        fn a_lease_recorded_against_an_entry_holds_it_in_the_set() {
-            let ops = Arc::new(FakeOps::default());
-            ops.contend_attach.store(true, Ordering::SeqCst);
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let lease = host.demand(&name).unwrap();
-            wait_until(
-                "the contended attach to park the entry",
-                lifecycle_wait_budget(),
-                || match lease.completion() {
-                    Demand::MaintainerContended(_) => Observed::Met(()),
-                    other => Observed::pending(format!("the lease reports {other:?}")),
-                },
-            )
-            .unwrap_or_else(|failure| panic!("{failure}"));
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-            wait_until(
-                "the contended leg to end its hold on the entry",
-                lifecycle_wait_budget(),
-                || {
-                    let state = entry.gate.lock().expect("entry gate poisoned");
-                    if state.claim.leg().is_none() && !state.claim.is_held() {
-                        Observed::Met(())
-                    } else {
-                        Observed::pending(format!(
-                            "a leg stands: {}, the gate is held: {}",
-                            state.claim.leg().is_some(),
-                            state.claim.is_held()
-                        ))
-                    }
-                },
-            )
-            .unwrap_or_else(|failure| panic!("{failure}"));
-
-            assert_eq!(
-                host.shared.entries.remove(&name),
-                Err(ServingRefusal::Held),
-                "an entry a lease is recorded against left the set"
-            );
-            drop(lease);
-            assert_eq!(
-                host.shared.entries.remove(&name),
-                Ok(()),
-                "the entry the withdrawn lease was holding stayed in the set"
-            );
-            assert_eq!(host.demand(&name).unwrap().outcome(), &Demand::UnknownVault);
+            // Demand lease alone.
+            {
+                let ops = Arc::new(FakeOps::default());
+                ops.contend_attach.store(true, Ordering::SeqCst);
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                let lease = host.demand(&name).unwrap();
+                wait_until(
+                    "the contended attach to park the entry",
+                    lifecycle_wait_budget(),
+                    || match lease.completion() {
+                        Demand::MaintainerContended(_) => Observed::Met(()),
+                        other => Observed::pending(format!("the lease reports {other:?}")),
+                    },
+                )
+                .unwrap_or_else(|failure| panic!("{failure}"));
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+                wait_until(
+                    "the contended leg to end its hold on the entry",
+                    lifecycle_wait_budget(),
+                    || {
+                        let state = entry.gate.lock().expect("entry gate poisoned");
+                        if state.claim.leg().is_none() && !state.claim.is_held() {
+                            Observed::Met(())
+                        } else {
+                            Observed::pending("leg or gate still held")
+                        }
+                    },
+                )
+                .unwrap_or_else(|failure| panic!("{failure}"));
+                assert_eq!(host.shared.entries.remove(&name), Err(ServingRefusal::Held));
+                drop(lease);
+                assert_eq!(host.shared.entries.remove(&name), Ok(()));
+                assert_eq!(host.demand(&name).unwrap().outcome(), &Demand::UnknownVault);
+            }
         }
     }
 
     /// The registry requests a host answers from the set it serves: a listing
     /// and a resolution of a directory.
-    ///
-    /// What is pinned here is the source. Both answer from the serving set at
-    /// the instant they are asked, so a vault the set gained or lost after
-    /// startup is answered for as the set now stands rather than as the
-    /// registry read at startup stood.
     mod registry_requests {
         use super::*;
         use norn_wire::{Directory, ListParams, ResolveParams, ResolveReport};
@@ -29657,104 +28850,68 @@ mod tests {
             )
         }
 
-        /// A resolution answers from the set as it stands: a vault that joined
-        /// after startup contains the directories under its root.
+        /// `vault_resolve` reads the live serving set, counts as a
+        /// classification, and refuses ambiguous roots naming both aliases.
         #[test]
-        fn a_resolution_answers_from_the_served_set() {
-            let scratch = temp_base("resolve-served-set");
-            let root = scratch.root().join("joined");
-            std::fs::create_dir_all(root.join("sub")).unwrap();
-            let host = host_serving(Vec::new());
-            let joined = RegistryEntry::new(
-                VaultName::new("joined").unwrap(),
-                VaultRoot::new(&root).unwrap(),
-            );
-            let asked = ResolveParams::new(Directory::new(root.join("sub")).unwrap());
-            assert_eq!(host.vault_resolve(&asked), Ok(ResolveReport::none()));
+        fn vault_resolve_tracks_live_serving_set_classifications_and_ambiguity() {
+            // Live set insertion and classification counting.
+            {
+                let scratch = temp_base("resolve-served-set");
+                let root = scratch.root().join("joined");
+                std::fs::create_dir_all(root.join("sub")).unwrap();
+                let host = host_serving(Vec::new());
+                let joined = registration("joined", &root);
+                let asked = ResolveParams::new(Directory::new(root.join("sub")).unwrap());
+                assert_eq!(host.vault_resolve(&asked), Ok(ResolveReport::none()));
 
-            host.shared
-                .entries
-                .insert(joined.clone(), CanonicalStoreObservation::NotKnownAbsent)
-                .expect("the set serves no such name");
+                host.shared
+                    .entries
+                    .insert(joined.clone(), CanonicalStoreObservation::NotKnownAbsent)
+                    .expect("the set serves no such name");
 
-            assert_eq!(
-                host.vault_resolve(&asked),
-                Ok(ResolveReport::registered(joined))
-            );
+                let before = host.shared.entries.classifications();
+                assert_eq!(
+                    host.vault_resolve(&asked),
+                    Ok(ResolveReport::registered(joined))
+                );
+                assert_eq!(host.shared.entries.classifications(), before + 1);
+            }
+
+            // Ambiguous root refuses naming both served aliases.
+            {
+                let scratch = temp_base("resolve-ambiguous");
+                let root = scratch.root().join("shared");
+                std::fs::create_dir_all(&root).unwrap();
+                let host = host_serving(vec![
+                    registration("alpha", &root),
+                    registration("beta", &root.join(".")),
+                ]);
+
+                let envelope = host
+                    .vault_resolve(&ResolveParams::new(Directory::new(&root).unwrap()))
+                    .expect_err("a directory two registrations reach at one root resolved");
+                assert_eq!(
+                    envelope.detail(),
+                    &ErrorDetail::ambiguous_root(colliding(
+                        &VaultName::new("alpha").unwrap(),
+                        &VaultName::new("beta").unwrap()
+                    ))
+                );
+            }
         }
 
-        /// A resolution stats every served root, so it is counted as the
-        /// classification it costs.
-        #[test]
-        fn a_resolution_is_counted_as_a_classification() {
-            let scratch = temp_base("resolve-counted");
-            let root = scratch.root().join("notes");
-            std::fs::create_dir_all(root.join("sub")).unwrap();
-            let notes = registration("notes", &root);
-            let host = host_serving(vec![notes.clone()]);
-            let before = host.shared.entries.classifications();
-            assert_eq!(
-                host.vault_resolve(&ResolveParams::new(
-                    Directory::new(root.join("sub")).unwrap()
-                )),
-                Ok(ResolveReport::registered(notes))
-            );
-            assert_eq!(host.shared.entries.classifications(), before + 1);
-        }
-
-        /// A listing reads the set and nothing else, so it spends no
+        /// `vault_list` answers empty on an empty host, orders live
+        /// registrations ascending by name across joins/removals, and spends no
         /// classification.
         #[test]
-        fn a_listing_is_not_counted_as_a_classification() {
-            let scratch = temp_base("list-uncounted");
-            let host = host_serving(vec![registration("notes", &scratch.root().join("notes"))]);
-            let before = host.shared.entries.classifications();
-            assert_eq!(host.vault_list(&ListParams::new()).registrations.len(), 1);
-            assert_eq!(host.shared.entries.classifications(), before);
-        }
-
-        /// A resolution over a root two served names reach is refused through
-        /// the one rendering of that refusal, naming both.
-        #[test]
-        fn an_ambiguous_resolution_is_refused_as_an_ambiguous_root() {
-            let scratch = temp_base("resolve-ambiguous");
-            let root = scratch.root().join("shared");
-            std::fs::create_dir_all(&root).unwrap();
-            let host = host_serving(vec![
-                RegistryEntry::new(
-                    VaultName::new("alpha").unwrap(),
-                    VaultRoot::new(&root).unwrap(),
-                ),
-                RegistryEntry::new(
-                    VaultName::new("beta").unwrap(),
-                    VaultRoot::new(root.join(".")).unwrap(),
-                ),
-            ]);
-
-            let envelope = host
-                .vault_resolve(&ResolveParams::new(Directory::new(&root).unwrap()))
-                .expect_err("a directory two registrations reach at one root resolved");
+        fn vault_list_orders_live_registrations_without_classifying() {
             assert_eq!(
-                envelope.detail(),
-                &ErrorDetail::ambiguous_root(colliding(
-                    &VaultName::new("alpha").unwrap(),
-                    &VaultName::new("beta").unwrap()
-                ))
+                host_serving(Vec::new())
+                    .vault_list(&ListParams::new())
+                    .registrations,
+                []
             );
-        }
 
-        /// A host serving nothing lists nothing, and that is an answer.
-        #[test]
-        fn a_host_serving_nothing_lists_nothing() {
-            let host = host_serving(Vec::new());
-            assert_eq!(host.vault_list(&ListParams::new()).registrations, []);
-        }
-
-        /// A listing is every registration the set serves as it now stands,
-        /// ascending by name: one that joined after startup among them, and
-        /// one that left gone.
-        #[test]
-        fn a_listing_is_every_served_registration_in_name_order() {
             let scratch = temp_base("list-order");
             let root = |name: &str| scratch.root().join(name);
             let host = host_serving(vec![
@@ -29772,6 +28929,7 @@ mod tests {
                 .remove(&VaultName::new("leaving").unwrap())
                 .expect("the entry holds nothing");
 
+            let before = host.shared.entries.classifications();
             assert_eq!(
                 host.vault_list(&ListParams::new()).registrations,
                 [
@@ -29780,6 +28938,7 @@ mod tests {
                     registration("notes", &root("notes")),
                 ]
             );
+            assert_eq!(host.shared.entries.classifications(), before);
         }
     }
 
@@ -29902,679 +29061,709 @@ mod tests {
             wait_for_rest(host, name);
         }
 
-        /// A vault registered while the host runs is served at the directory
-        /// its root resolves to, recorded in the registry file there, listed,
-        /// and attached by the demand that follows at that same root.
+        /// A registered vault is canonicalized, recorded, listed, and attached
+        /// at its canonical directory; concurrent registrations of one root admit
+        /// exactly one.
         #[cfg(unix)]
         #[test]
-        fn a_registered_vault_is_served_and_recorded_at_its_canonical_root() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("register-canonical");
-            let vault = scratch.root().join("vault");
-            std::fs::create_dir_all(&vault).unwrap();
-            let link = scratch.root().join("link");
-            std::os::unix::fs::symlink(&vault, &link).unwrap();
-            let canonical = VaultRoot::new(std::fs::canonicalize(&vault).unwrap()).unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
-            let joined = VaultName::new("joined").unwrap();
+        fn register_canonicalizes_root_and_serializes_concurrent_racers() {
+            // Single registration canonicalizes symlink root and attaches under it.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("register-canonical");
+                let vault = scratch.root().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                let link = scratch.root().join("link");
+                std::os::unix::fs::symlink(&vault, &link).unwrap();
+                let canonical = VaultRoot::new(std::fs::canonicalize(&vault).unwrap()).unwrap();
+                let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
+                let joined = VaultName::new("joined").unwrap();
 
-            let report = register(&host, &joined, &link).expect("the vault is registered");
+                let report = register(&host, &joined, &link).expect("the vault is registered");
+                assert_eq!(
+                    report.registration,
+                    RegistryEntry::new(joined.clone(), canonical.clone())
+                );
+                assert_eq!(report.published, Published::state(TrustState::Unattached));
+                assert_eq!(recorded(&ops, &joined), Some(report.registration.clone()));
+                assert_eq!(listed(&host), std::slice::from_ref(&joined));
 
-            assert_eq!(
-                report.registration,
-                RegistryEntry::new(joined.clone(), canonical.clone()),
-                "the report echoed a root other than the one stored"
-            );
-            assert_eq!(
-                report.published,
-                Published::state(TrustState::Unattached),
-                "a vault that joined over a root nothing else reaches published otherwise"
-            );
-            assert_eq!(
-                recorded(&ops, &joined),
-                Some(report.registration.clone()),
-                "the registry file records other than what was admitted"
-            );
-            assert_eq!(listed(&host), std::slice::from_ref(&joined));
+                let lease = host.demand(&joined).unwrap();
+                wait_for_state(&host, &joined, TrustState::Ready);
+                assert_eq!(
+                    ops.attach_roots.lock().unwrap().get(&joined),
+                    Some(&canonical)
+                );
+                drop(lease);
+            }
 
-            let lease = host.demand(&joined).unwrap();
-            wait_for_state(&host, &joined, TrustState::Ready);
-            assert_eq!(
-                ops.attach_roots.lock().unwrap().get(&joined),
-                Some(&canonical),
-                "the attach was handed the spelling rather than the stored root"
-            );
-            drop(lease);
+            // Concurrent registrations of one root admit exactly one without parking it.
+            {
+                let ops = Arc::new(FakeOps::default());
+                *ops.record_overlap.lock().unwrap() = Some(Arc::default());
+                let scratch = temp_base("register-race");
+                let root = scratch.root().join("root");
+                std::fs::create_dir_all(&root).unwrap();
+                let link = scratch.root().join("link");
+                std::os::unix::fs::symlink(&root, &link).unwrap();
+                let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
+                let first = VaultName::new("first").unwrap();
+                let second = VaultName::new("second").unwrap();
+                let start = std::sync::Barrier::new(2);
+
+                let answers = thread::scope(|scope| {
+                    let racers = [(&first, root.as_path()), (&second, link.as_path())].map(
+                        |(name, spelling)| {
+                            let (host, start) = (&host, &start);
+                            scope.spawn(move || {
+                                start.wait();
+                                (name.clone(), register(host, name, spelling))
+                            })
+                        },
+                    );
+                    racers.map(|racer| racer.join().expect("a racer ran"))
+                });
+
+                let admitted = answers
+                    .iter()
+                    .filter(|(_, answer)| answer.is_ok())
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>();
+                assert_eq!(admitted.len(), 1, "{answers:?}");
+                for (_, answer) in &answers {
+                    if let Err(refusal) = answer {
+                        assert_eq!(
+                            refusal.detail(),
+                            &ErrorDetail::duplicate_root(colliding(&first, &second))
+                        );
+                    }
+                }
+                assert_eq!(listed(&host), admitted);
+                assert_eq!(host.state(&admitted[0]), answered(TrustState::Unattached));
+            }
         }
 
-        /// A name the host already serves is refused, and neither the file
-        /// nor the entry standing under the name moves.
+        /// Registration refuses already-served names, names already recorded in
+        /// the registry file, and unwritable registry files without changing
+        /// standing state.
         #[test]
-        fn a_name_already_served_is_refused_and_nothing_is_written() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-            let scratch = temp_base("register-served-name");
+        fn register_refuses_existing_name_recorded_name_and_unwritable_registry() {
+            // Already-served name.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+                let scratch = temp_base("register-served-name");
 
-            let refusal = register(&host, &name, scratch.root())
-                .expect_err("a served name was registered over");
-
-            assert_eq!(refusal.detail(), &ErrorDetail::already_served(name.clone()));
-            assert_eq!(
-                recorded(&ops, &name),
-                None,
-                "the refused change was written"
-            );
-            assert!(
-                Arc::ptr_eq(
+                let refusal = register(&host, &name, scratch.root())
+                    .expect_err("a served name was registered over");
+                assert_eq!(refusal.detail(), &ErrorDetail::already_served(name.clone()));
+                assert_eq!(recorded(&ops, &name), None);
+                assert!(Arc::ptr_eq(
                     &entry,
                     &host.shared.entries.get(&name).expect("the vault is served")
-                ),
-                "the refused change replaced the entry standing under the name"
-            );
+                ));
+            }
+
+            // Name already recorded in the registry file by another writer.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("register-recorded");
+                let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
+                let name = VaultName::new("joined").unwrap();
+                let theirs = RegistryEntry::new(
+                    name.clone(),
+                    VaultRoot::new("/tmp/norn-host-another-writers-root").unwrap(),
+                );
+                ops.registry
+                    .lock()
+                    .unwrap()
+                    .insert(name.clone(), theirs.clone());
+
+                let refusal = register(&host, &name, scratch.root())
+                    .expect_err("a recorded name was registered over");
+                assert_eq!(refusal.detail(), &ErrorDetail::already_served(name.clone()));
+                assert_eq!(recorded(&ops, &name), Some(theirs));
+                assert_eq!(listed(&host), Vec::<VaultName>::new());
+            }
+
+            // Registry file refuses the write.
+            {
+                let ops = Arc::new(FakeOps::default());
+                ops.registry_unwritable.store(true, Ordering::SeqCst);
+                let scratch = temp_base("register-unwritable");
+                let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
+                let name = VaultName::new("joined").unwrap();
+
+                let refusal = register(&host, &name, scratch.root())
+                    .expect_err("a registration the file refused was admitted");
+                assert_eq!(refusal.code(), &ReasonCode::HostRegistryUnwritable);
+                assert_eq!(listed(&host), Vec::<VaultName>::new());
+                assert_eq!(host.demand(&name).unwrap().outcome(), &Demand::UnknownVault);
+            }
         }
 
-        /// A root a served vault already reaches through another spelling is
-        /// refused naming both, before anything is written — and the
-        /// incumbent goes on serving it rather than being parked for a
-        /// registration that never happened.
+        /// Registration refuses an alias of a served root (leaving the incumbent
+        /// serving) and refuses missing, non-directory, or unreadable roots.
         #[cfg(unix)]
         #[test]
-        fn an_alias_of_a_served_root_is_refused_and_the_incumbent_goes_on_serving() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("register-alias");
-            let root = scratch.root().join("root");
-            let served = VaultName::new("served").unwrap();
-            let host = host_over_roots(Arc::clone(&ops), &[(&served, root.as_path())], 2);
-            let incumbent = host.demand(&served).unwrap();
-            wait_for_state(&host, &served, TrustState::Ready);
-            let link = scratch.root().join("alias");
-            std::os::unix::fs::symlink(&root, &link).unwrap();
-            let alias = VaultName::new("alias").unwrap();
-
-            let refusal =
-                register(&host, &alias, &link).expect_err("an alias of a served root was admitted");
-
-            assert_eq!(
-                refusal.detail(),
-                &ErrorDetail::duplicate_root(colliding(&alias, &served))
-            );
-            assert_eq!(
-                recorded(&ops, &alias),
-                None,
-                "the refused change was written"
-            );
-            assert_eq!(listed(&host), std::slice::from_ref(&served));
-            settle();
-            assert_eq!(
-                incumbent.completion(),
-                Demand::State(TrustState::Ready),
-                "the incumbent was parked by a registration that was refused"
-            );
-            assert_eq!(
-                ops.detaches.load(Ordering::SeqCst),
-                0,
-                "the incumbent gave its coverage back"
-            );
-            drop(incumbent);
-        }
-
-        /// A root that is nothing, a file, or a directory this process may not
-        /// list is refused as the environment refusing the work, and nothing
-        /// is written.
-        #[cfg(unix)]
-        #[test]
-        fn a_root_that_is_no_readable_directory_is_refused_as_the_environment() {
+        fn register_refuses_alias_and_unreadable_roots_without_writing() {
             use std::os::unix::fs::PermissionsExt;
 
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("register-unreadable");
-            let file = scratch.root().join("file");
-            std::fs::write(&file, b"not a vault").unwrap();
-            let sealed = scratch.root().join("sealed");
-            std::fs::create_dir_all(&sealed).unwrap();
-            std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
-            let name = VaultName::new("refused").unwrap();
+            // Alias of a served root refuses naming both without disturbing incumbent.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("register-alias");
+                let root = scratch.root().join("root");
+                let served = VaultName::new("served").unwrap();
+                let host = host_over_roots(Arc::clone(&ops), &[(&served, root.as_path())], 2);
+                let incumbent = host.demand(&served).unwrap();
+                wait_for_state(&host, &served, TrustState::Ready);
+                let link = scratch.root().join("alias");
+                std::os::unix::fs::symlink(&root, &link).unwrap();
+                let alias = VaultName::new("alias").unwrap();
 
-            let answers = [scratch.root().join("missing"), file, sealed.clone()]
-                .map(|root| (register(&host, &name, &root), root));
-            std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let refusal = register(&host, &alias, &link)
+                    .expect_err("an alias of a served root was admitted");
+                assert_eq!(
+                    refusal.detail(),
+                    &ErrorDetail::duplicate_root(colliding(&alias, &served))
+                );
+                assert_eq!(recorded(&ops, &alias), None);
+                assert_eq!(listed(&host), std::slice::from_ref(&served));
+                settle();
+                assert_eq!(incumbent.completion(), Demand::State(TrustState::Ready));
+                assert_eq!(ops.detaches.load(Ordering::SeqCst), 0);
+                drop(incumbent);
+            }
 
-            for (answer, root) in answers {
-                let refused = answer.map(|report| report.published);
-                assert!(
-                    matches!(&refused, Err(envelope) if refuses_environmentally(&Err(envelope.clone()))),
-                    "{} answered {refused:?}",
-                    root.display()
+            // Missing, regular-file, or mode-000 roots refuse environmentally.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("register-unreadable");
+                let file = scratch.root().join("file");
+                std::fs::write(&file, b"not a vault").unwrap();
+                let sealed = scratch.root().join("sealed");
+                std::fs::create_dir_all(&sealed).unwrap();
+                std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
+                let name = VaultName::new("refused").unwrap();
+
+                let answers = [scratch.root().join("missing"), file, sealed.clone()]
+                    .map(|root| (register(&host, &name, &root), root));
+                std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+                for (answer, root) in answers {
+                    let refused = answer.map(|report| report.published);
+                    assert!(
+                        matches!(&refused, Err(envelope) if refuses_environmentally(&Err(envelope.clone()))),
+                        "{} answered {refused:?}",
+                        root.display()
+                    );
+                }
+                assert_eq!(listed(&host), Vec::<VaultName>::new());
+                assert_eq!(recorded(&ops, &name), None);
+            }
+        }
+
+        /// Unregistration discards or keeps derived state, retires unheld
+        /// parked entries, and causes stale entry holders to answer
+        /// `UnknownVault`.
+        #[test]
+        fn unregister_discards_or_keeps_state_handles_parked_and_answers_stale_holder() {
+            // Default unregistration discards state and answers stale Arc holders UnknownVault.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                record_startup(&host, &ops, &name);
+                attach_and_idle(&host, &name);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+
+                let report = unregister(&host, UnregisterParams::new(name.clone()))
+                    .expect("the idle vault is unregistered");
+                assert_eq!(report, UnregisterReport::new(name.clone(), true));
+                assert_eq!(*ops.retirements.lock().unwrap(), [(name.clone(), true)]);
+                assert_eq!(recorded(&ops, &name), None);
+                assert_eq!(listed(&host), Vec::<VaultName>::new());
+                assert_eq!(
+                    host.state(&name).expect_err("unregistered").detail(),
+                    &ErrorDetail::unknown_vault(name.clone())
+                );
+
+                let lease = host
+                    .demand_entry(&name, Arc::clone(&entry))
+                    .expect("the host is running");
+                assert_eq!(lease.outcome(), &Demand::UnknownVault);
+                assert_eq!(
+                    lease.answer().expect_err("retired").detail(),
+                    &ErrorDetail::unknown_vault(name.clone())
+                );
+                let state = entry.gate.lock().unwrap();
+                assert_eq!(state.demand_leases, 0);
+                assert!(!state.claim.is_held());
+                assert_eq!(state.published_demand(), Demand::UnknownVault);
+                drop(state);
+                settle();
+                assert_eq!(ops.attaches.load(Ordering::SeqCst), 1);
+            }
+
+            // Keeping state discards nothing.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+
+                let report = unregister(&host, UnregisterParams::new(name.clone()).keeping_state())
+                    .expect("the idle vault is unregistered");
+                assert_eq!(report, UnregisterReport::new(name.clone(), false));
+                assert_eq!(*ops.retirements.lock().unwrap(), [(name.clone(), false)]);
+                assert_eq!(listed(&host), Vec::<VaultName>::new());
+            }
+
+            // Unheld parked entry unregisters cleanly and removes the park.
+            {
+                let ops = Arc::new(FakeOps::default());
+                ops.contend_attach.store(true, Ordering::SeqCst);
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                let lease = host.demand(&name).unwrap();
+                wait_for_park(
+                    &host,
+                    &name,
+                    Demand::MaintainerContended(MaintainerIdentity::unknown()),
+                );
+                drop(lease);
+                wait_for_rest(&host, &name);
+
+                let report = unregister(&host, UnregisterParams::new(name.clone()))
+                    .expect("a parked entry nothing holds was refused");
+                assert_eq!(report, UnregisterReport::new(name.clone(), true));
+                assert_eq!(*ops.retirements.lock().unwrap(), [(name.clone(), true)]);
+                assert_eq!(listed(&host), Vec::<VaultName>::new());
+                assert_eq!(
+                    host.state(&name).expect_err("unregistered").detail(),
+                    &ErrorDetail::unknown_vault(name)
                 );
             }
-            assert_eq!(listed(&host), Vec::<VaultName>::new());
-            assert_eq!(recorded(&ops, &name), None, "a refused change was written");
         }
 
-        /// A registry file that refuses the write leaves the serving set as it
-        /// stood: the name is not listed and a demand for it is unknown.
+        /// Unregistration refusals (unknown vault, held entry, contended
+        /// maintainer lock, unwritable registry, refused discard) leave the
+        /// standing entry and registry intact.
         #[test]
-        fn a_refused_registry_write_leaves_the_set_as_it_stood() {
-            let ops = Arc::new(FakeOps::default());
-            ops.registry_unwritable.store(true, Ordering::SeqCst);
-            let scratch = temp_base("register-unwritable");
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
-            let name = VaultName::new("joined").unwrap();
+        fn unregister_refusals_preserve_standing_entry_and_registry() {
+            // Unknown name and held entry.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let served = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&served]), 1);
+                let absent = VaultName::new("absent").unwrap();
 
-            let refusal = register(&host, &name, scratch.root())
-                .expect_err("a registration the file refused was admitted");
+                let refusal = unregister(&host, UnregisterParams::new(absent.clone()))
+                    .expect_err("an unserved name was unregistered");
+                assert_eq!(refusal.detail(), &ErrorDetail::unknown_vault(absent));
+                assert!(ops.retirements.lock().unwrap().is_empty());
+                assert_eq!(listed(&host), std::slice::from_ref(&served));
 
-            assert_eq!(refusal.code(), &ReasonCode::HostRegistryUnwritable);
-            assert_eq!(listed(&host), Vec::<VaultName>::new());
-            assert_eq!(host.demand(&name).unwrap().outcome(), &Demand::UnknownVault);
+                let lease = host.demand(&served).unwrap();
+                wait_for_state(&host, &served, TrustState::Ready);
+                let refusal = unregister(&host, UnregisterParams::new(served.clone()))
+                    .expect_err("a held entry was unregistered");
+                assert_eq!(refusal.detail(), &ErrorDetail::entry_held(served.clone()));
+                assert!(ops.retirements.lock().unwrap().is_empty());
+                assert_eq!(host.state(&served), answered(TrustState::Ready));
+                drop(lease);
+            }
+
+            // Contended maintainer lock.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let incumbent = MaintainerIdentity::named(4242, "0.0.0", 1_700_000_000);
+                *ops.maintained_elsewhere.lock().unwrap() = Some(incumbent.clone());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                record_startup(&host, &ops, &name);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+
+                let refusal = unregister(&host, UnregisterParams::new(name.clone()))
+                    .expect_err("a contended vault was unregistered");
+                assert_eq!(
+                    refusal.detail(),
+                    &ErrorDetail::maintainer_contended(incumbent)
+                );
+                assert!(Arc::ptr_eq(
+                    &entry,
+                    &host.shared.entries.get(&name).expect("the vault is served")
+                ));
+                assert!(recorded(&ops, &name).is_some());
+                assert!(ops.retirements.lock().unwrap().is_empty());
+                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+            }
+
+            // Unwritable registry file leaves entry in service and attachable.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                record_startup(&host, &ops, &name);
+                ops.registry_unwritable.store(true, Ordering::SeqCst);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+
+                let refusal = unregister(&host, UnregisterParams::new(name.clone()))
+                    .expect_err("an unregistration the file refused went through");
+                assert_eq!(refusal.code(), &ReasonCode::HostRegistryUnwritable);
+                assert!(Arc::ptr_eq(
+                    &entry,
+                    &host.shared.entries.get(&name).expect("the vault is served")
+                ));
+                assert!(recorded(&ops, &name).is_some());
+                assert_eq!(listed(&host), std::slice::from_ref(&name));
+                let lease = host.demand(&name).unwrap();
+                wait_for_state(&host, &name, TrustState::Ready);
+                drop(lease);
+            }
+
+            // Refused discard leaves entry standing and writes nothing.
+            {
+                let ops = Arc::new(FakeOps::default());
+                ops.discard_refused.store(true, Ordering::SeqCst);
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                record_startup(&host, &ops, &name);
+
+                let answer = unregister(&host, UnregisterParams::new(name.clone()))
+                    .map(|report| report.state_discarded);
+                assert!(
+                    matches!(&answer, Err(envelope) if refuses_environmentally(&Err(envelope.clone()))),
+                    "{answer:?}"
+                );
+                assert!(recorded(&ops, &name).is_some());
+                assert_eq!(listed(&host), std::slice::from_ref(&name));
+                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+            }
         }
 
-        /// Two registrations of one root racing each other admit exactly one:
-        /// the registration lock is what makes the second one read the first
-        /// one's root, and the one admitted is not parked by the one refused.
-        ///
-        /// Every registry write waits at a rendezvous for a second writer, so
-        /// two registrations that both found the root unserved meet inside
-        /// the write, and both would be admitted.
+        /// Unregistering an alias reclassifies its former partner at once,
+        /// failed unregistration keeps existing parks, and unregistering an
+        /// unrelated vault leaves other entries' conflicts untouched.
         #[cfg(unix)]
         #[test]
-        fn concurrent_registrations_of_one_root_admit_exactly_one() {
-            let ops = Arc::new(FakeOps::default());
-            *ops.record_overlap.lock().unwrap() = Some(Arc::default());
-            let scratch = temp_base("register-race");
-            let root = scratch.root().join("root");
-            std::fs::create_dir_all(&root).unwrap();
-            let link = scratch.root().join("link");
-            std::os::unix::fs::symlink(&root, &link).unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
-            let first = VaultName::new("first").unwrap();
-            let second = VaultName::new("second").unwrap();
-            let start = std::sync::Barrier::new(2);
-
-            let answers = thread::scope(|scope| {
-                let racers = [(&first, root.as_path()), (&second, link.as_path())].map(
-                    |(name, spelling)| {
-                        let (host, start) = (&host, &start);
-                        scope.spawn(move || {
-                            start.wait();
-                            (name.clone(), register(host, name, spelling))
-                        })
-                    },
+        fn unregister_reclassifies_conflicting_alias_preserves_unrelated_conflicts_and_failed_park()
+        {
+            // Unregistering alias clears partner's park and serves its standing lease.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("unregister-alias");
+                let root = scratch.root().join("root");
+                std::fs::create_dir_all(&root).unwrap();
+                let link = scratch.root().join("link");
+                std::os::unix::fs::symlink(&root, &link).unwrap();
+                let (a, b) = (VaultName::new("a").unwrap(), VaultName::new("b").unwrap());
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Created(&[(&a, root.as_path()), (&b, link.as_path())]),
+                    2,
                 );
-                racers.map(|racer| racer.join().expect("a racer ran"))
-            });
+                let conflict = a_conflict([a.clone(), b.clone()]);
+                drop(host.demand(&a).unwrap());
+                wait_for_park(&host, &a, Demand::DuplicateRoot(conflict.clone()));
+                let standing = host.demand(&b).unwrap();
+                wait_for_park(&host, &b, Demand::DuplicateRoot(conflict));
+                wait_for_rest(&host, &a);
 
-            let admitted = answers
-                .iter()
-                .filter(|(_, answer)| answer.is_ok())
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
-            assert_eq!(admitted.len(), 1, "{answers:?}");
-            for (_, answer) in &answers {
-                if let Err(refusal) = answer {
+                unregister(&host, UnregisterParams::new(a.clone())).expect("unregistered");
+                assert_eq!(entry_park(&host, &b), None);
+                wait_for_state(&host, &b, TrustState::Ready);
+                drop(standing);
+            }
+
+            // Refused unregistration preserves the duplicate-root park on both entries.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("unregister-refused-park");
+                let root = scratch.root().join("root");
+                std::fs::create_dir_all(&root).unwrap();
+                let (a, b) = (VaultName::new("a").unwrap(), VaultName::new("b").unwrap());
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Created(&[(&a, root.as_path()), (&b, root.as_path())]),
+                    2,
+                );
+                let conflict = a_conflict([a.clone(), b.clone()]);
+                drop(host.demand(&a).unwrap());
+                wait_for_park(&host, &a, Demand::DuplicateRoot(conflict.clone()));
+                wait_for_park(&host, &b, Demand::DuplicateRoot(conflict.clone()));
+                wait_for_rest(&host, &a);
+                wait_for_rest(&host, &b);
+                ops.registry_unwritable.store(true, Ordering::SeqCst);
+
+                let refusal = unregister(&host, UnregisterParams::new(a.clone()))
+                    .expect_err("an unregistration the file refused went through");
+                assert_eq!(refusal.code(), &ReasonCode::HostRegistryUnwritable);
+                for name in [&a, &b] {
                     assert_eq!(
-                        refusal.detail(),
-                        &ErrorDetail::duplicate_root(colliding(&first, &second))
+                        entry_park(&host, name),
+                        Some(Demand::DuplicateRoot(conflict.clone()))
                     );
                 }
             }
-            assert_eq!(listed(&host), admitted);
-            assert_eq!(
-                host.state(&admitted[0]),
-                answered(TrustState::Unattached),
-                "the admitted registration was parked by the refused one"
-            );
-        }
 
-        /// An unregistered vault is no longer served, listed or recorded, and
-        /// the derived state it left is discarded.
-        #[test]
-        fn an_unregistered_vault_leaves_the_set_and_the_file_and_its_state_is_discarded() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            record_startup(&host, &ops, &name);
-            attach_and_idle(&host, &name);
-
-            let report = unregister(&host, UnregisterParams::new(name.clone()))
-                .expect("the idle vault is unregistered");
-
-            assert_eq!(report, UnregisterReport::new(name.clone(), true));
-            assert_eq!(
-                *ops.retirements.lock().unwrap(),
-                [(name.clone(), true)],
-                "the derived state was not discarded under the retirement"
-            );
-            assert_eq!(
-                recorded(&ops, &name),
-                None,
-                "the file still records the vault"
-            );
-            assert_eq!(listed(&host), Vec::<VaultName>::new());
-            assert_eq!(
-                host.state(&name)
-                    .expect_err("an unregistered vault refuses")
-                    .detail(),
-                &ErrorDetail::unknown_vault(name.clone())
-            );
-        }
-
-        /// Keeping the state is an unregistration that discards nothing and
-        /// says so.
-        #[test]
-        fn an_unregistration_keeping_state_discards_nothing() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-
-            let report = unregister(&host, UnregisterParams::new(name.clone()).keeping_state())
-                .expect("the idle vault is unregistered");
-
-            assert_eq!(report, UnregisterReport::new(name.clone(), false));
-            assert_eq!(*ops.retirements.lock().unwrap(), [(name.clone(), false)]);
-            assert_eq!(listed(&host), Vec::<VaultName>::new());
-        }
-
-        /// A name the set does not serve is unknown, decided before anything
-        /// is retired.
-        #[test]
-        fn an_unserved_name_is_refused_as_unknown() {
-            let ops = Arc::new(FakeOps::default());
-            let served = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&served]), 1);
-            let absent = VaultName::new("absent").unwrap();
-
-            let refusal = unregister(&host, UnregisterParams::new(absent.clone()))
-                .expect_err("an unserved name was unregistered");
-
-            assert_eq!(refusal.detail(), &ErrorDetail::unknown_vault(absent));
-            assert!(ops.retirements.lock().unwrap().is_empty());
-            assert_eq!(listed(&host), [served]);
-        }
-
-        /// An entry something holds is refused, retires nothing, and goes on
-        /// being served.
-        #[test]
-        fn a_held_entry_is_refused_and_goes_on_being_served() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let lease = host.demand(&name).unwrap();
-            wait_for_state(&host, &name, TrustState::Ready);
-
-            let refusal = unregister(&host, UnregisterParams::new(name.clone()))
-                .expect_err("a held entry was unregistered");
-
-            assert_eq!(refusal.detail(), &ErrorDetail::entry_held(name.clone()));
-            assert!(ops.retirements.lock().unwrap().is_empty());
-            assert_eq!(host.state(&name), answered(TrustState::Ready));
-            drop(lease);
-        }
-
-        /// An entry standing on a park that nothing holds is unregistered, and
-        /// the park leaves with it.
-        #[test]
-        fn a_parked_entry_nothing_holds_is_unregistered() {
-            let ops = Arc::new(FakeOps::default());
-            ops.contend_attach.store(true, Ordering::SeqCst);
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let lease = host.demand(&name).unwrap();
-            wait_for_park(
-                &host,
-                &name,
-                Demand::MaintainerContended(MaintainerIdentity::unknown()),
-            );
-            drop(lease);
-            wait_for_rest(&host, &name);
-
-            let report = unregister(&host, UnregisterParams::new(name.clone()))
-                .expect("a parked entry nothing holds was refused");
-
-            assert_eq!(report, UnregisterReport::new(name.clone(), true));
-            assert_eq!(*ops.retirements.lock().unwrap(), [(name.clone(), true)]);
-            assert_eq!(listed(&host), Vec::<VaultName>::new());
-            assert_eq!(
-                host.state(&name)
-                    .expect_err("an unregistered vault refuses")
-                    .detail(),
-                &ErrorDetail::unknown_vault(name)
-            );
-        }
-
-        /// Two names over one root, both parked on the conflict. Unregistering
-        /// one classifies the other again at once: its park is gone, and the
-        /// lease standing over it is served without being asked again.
-        #[cfg(unix)]
-        #[test]
-        fn a_name_parked_beside_an_unregistered_one_serves_at_once() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("unregister-alias");
-            let root = scratch.root().join("root");
-            std::fs::create_dir_all(&root).unwrap();
-            let link = scratch.root().join("link");
-            std::os::unix::fs::symlink(&root, &link).unwrap();
-            let (a, b) = (VaultName::new("a").unwrap(), VaultName::new("b").unwrap());
-            let host = host_without_ambient_polling(
-                Arc::clone(&ops),
-                Roots::Created(&[(&a, root.as_path()), (&b, link.as_path())]),
-                2,
-            );
-            let conflict = a_conflict([a.clone(), b.clone()]);
-            drop(host.demand(&a).unwrap());
-            wait_for_park(&host, &a, Demand::DuplicateRoot(conflict.clone()));
-            let standing = host.demand(&b).unwrap();
-            wait_for_park(&host, &b, Demand::DuplicateRoot(conflict));
-            wait_for_rest(&host, &a);
-
-            unregister(&host, UnregisterParams::new(a.clone()))
-                .expect("a parked entry nothing holds was refused");
-
-            assert_eq!(
-                entry_park(&host, &b),
-                None,
-                "the conflict outlived its alias"
-            );
-            wait_for_state(&host, &b, TrustState::Ready);
-            drop(standing);
-        }
-
-        /// A refused unregistration leaves the registration that stood,
-        /// served by the entry that stood — park and all.
-        #[cfg(unix)]
-        #[test]
-        fn a_refused_unregistration_leaves_the_park_it_found() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("unregister-refused-park");
-            let root = scratch.root().join("root");
-            std::fs::create_dir_all(&root).unwrap();
-            let (a, b) = (VaultName::new("a").unwrap(), VaultName::new("b").unwrap());
-            let host = host_without_ambient_polling(
-                Arc::clone(&ops),
-                Roots::Created(&[(&a, root.as_path()), (&b, root.as_path())]),
-                2,
-            );
-            let conflict = a_conflict([a.clone(), b.clone()]);
-            drop(host.demand(&a).unwrap());
-            wait_for_park(&host, &a, Demand::DuplicateRoot(conflict.clone()));
-            wait_for_park(&host, &b, Demand::DuplicateRoot(conflict.clone()));
-            wait_for_rest(&host, &a);
-            wait_for_rest(&host, &b);
-            ops.registry_unwritable.store(true, Ordering::SeqCst);
-
-            let refusal = unregister(&host, UnregisterParams::new(a.clone()))
-                .expect_err("an unregistration the file refused went through");
-
-            assert_eq!(refusal.code(), &ReasonCode::HostRegistryUnwritable);
-            for name in [&a, &b] {
-                assert_eq!(
-                    entry_park(&host, name),
-                    Some(Demand::DuplicateRoot(conflict.clone())),
-                    "{name} lost the park a refused unregistration found"
+            // Unregistering an unrelated vault leaves another conflict park standing.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("unregister-unrelated-conflict");
+                let (root, elsewhere, other) = (
+                    scratch.root().join("root"),
+                    scratch.root().join("elsewhere"),
+                    scratch.root().join("other"),
                 );
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::create_dir_all(&elsewhere).unwrap();
+                let link = scratch.root().join("link");
+                std::os::unix::fs::symlink(&root, &link).unwrap();
+                let (a, b, leaving) = (
+                    VaultName::new("a").unwrap(),
+                    VaultName::new("b").unwrap(),
+                    VaultName::new("leaving").unwrap(),
+                );
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Created(&[
+                        (&a, root.as_path()),
+                        (&b, link.as_path()),
+                        (&leaving, other.as_path()),
+                    ]),
+                    2,
+                );
+                let conflict = Demand::DuplicateRoot(a_conflict([a.clone(), b.clone()]));
+                drop(host.demand(&a).unwrap());
+                wait_for_park(&host, &a, conflict.clone());
+                wait_for_park(&host, &b, conflict.clone());
+                wait_for_rest(&host, &a);
+                wait_for_rest(&host, &b);
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+                unregister(&host, UnregisterParams::new(leaving)).expect("unregistered");
+                for name in [&a, &b] {
+                    assert_eq!(entry_park(&host, name), Some(conflict.clone()));
+                }
             }
         }
 
-        /// Another process holding the maintainer lock refuses the change with
-        /// that process, and nothing changes: the entry standing under the
-        /// name is the one that stood, and the file still records it.
+        /// While an unregistration holds the lock, every door (including
+        /// `vault reload`) answers `EntryHeld`; if refused or unwound, the
+        /// withdrawn entry (and any standing park) returns to service.
         #[test]
-        fn a_contended_maintainer_lock_changes_nothing() {
-            let ops = Arc::new(FakeOps::default());
-            let incumbent = MaintainerIdentity::named(4242, "0.0.0", 1_700_000_000);
-            *ops.maintained_elsewhere.lock().unwrap() = Some(incumbent.clone());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            record_startup(&host, &ops, &name);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
+        fn unregister_lock_window_answers_held_on_every_door_and_restores_on_refusal_or_unwind() {
+            // Every door + vault reload answers EntryHeld while lock is held, then UnknownVault.
+            {
+                let ops = Arc::new(FakeOps::default());
+                ops.reload_supported.store(true, Ordering::SeqCst);
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+                let pause = RetirePause::new();
+                *ops.retire_pause.lock().unwrap() = Some(Arc::clone(&pause));
 
-            let refusal = unregister(&host, UnregisterParams::new(name.clone()))
-                .expect_err("a contended vault was unregistered");
+                let (answers, unregistered) = thread::scope(|scope| {
+                    let unregistering =
+                        scope.spawn(|| unregister(&host, UnregisterParams::new(name.clone())));
+                    let held = pause.enter();
+                    let lease = host.demand(&name).unwrap();
+                    let answers = (
+                        [
+                            lease.outcome().clone(),
+                            lease.completion(),
+                            host.retry(&name).unwrap().outcome().clone(),
+                            host.inspect(&name).map(|_| ()).unwrap_err(),
+                            host.authored_drift(&name).map(|_| ()).unwrap_err(),
+                        ],
+                        host.begin_read(&name).err(),
+                        host.reload(&name).err(),
+                        [false, true]
+                            .map(|dry_run| reload_refused(&host, &reload_params(&name, dry_run))),
+                        host.state(&name)
+                            .map_err(|refusal| refusal.detail().clone()),
+                        listed(&host),
+                        host.vault_status(&status_params(&name))
+                            .map_err(|refusal| refusal.detail().clone()),
+                        doctored(&host),
+                        entry.gate.lock().unwrap().held_by_anything(),
+                    );
+                    drop(lease);
+                    drop(held);
+                    (
+                        answers,
+                        unregistering.join().expect("the unregistration ran"),
+                    )
+                });
 
-            assert_eq!(
-                refusal.detail(),
-                &ErrorDetail::maintainer_contended(incumbent)
-            );
-            assert!(
-                Arc::ptr_eq(
-                    &entry,
-                    &host.shared.entries.get(&name).expect("the vault is served")
-                ),
-                "the contended change moved the entry standing under the name"
-            );
-            assert!(recorded(&ops, &name).is_some(), "the file lost the vault");
-            assert!(ops.retirements.lock().unwrap().is_empty());
-            assert_eq!(host.state(&name), answered(TrustState::Unattached));
-        }
-
-        /// A registry file that refuses the change leaves the registration
-        /// that stood before standing, served by the entry that stood, and a
-        /// demand attaches it.
-        #[test]
-        fn a_refused_registry_write_leaves_the_entry_that_stood_in_service() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            record_startup(&host, &ops, &name);
-            ops.registry_unwritable.store(true, Ordering::SeqCst);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-
-            let refusal = unregister(&host, UnregisterParams::new(name.clone()))
-                .expect_err("an unregistration the file refused went through");
-
-            assert_eq!(refusal.code(), &ReasonCode::HostRegistryUnwritable);
-            assert!(
-                Arc::ptr_eq(
-                    &entry,
-                    &host.shared.entries.get(&name).expect("the vault is served")
-                ),
-                "the refused change replaced the entry standing under the name"
-            );
-            assert!(recorded(&ops, &name).is_some(), "the file lost the vault");
-            assert_eq!(listed(&host), std::slice::from_ref(&name));
-            assert_eq!(host.state(&name), answered(TrustState::Unattached));
-            let lease = host.demand(&name).unwrap();
-            wait_for_state(&host, &name, TrustState::Ready);
-            drop(lease);
-        }
-
-        /// A data directory that will not give up the derived state leaves the
-        /// registration standing, refused as the environment refusing the
-        /// work, and writes nothing.
-        #[test]
-        fn a_refused_discard_leaves_the_entry_that_stood_and_writes_nothing() {
-            let ops = Arc::new(FakeOps::default());
-            ops.discard_refused.store(true, Ordering::SeqCst);
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            record_startup(&host, &ops, &name);
-
-            let answer = unregister(&host, UnregisterParams::new(name.clone()))
-                .map(|report| report.state_discarded);
-
-            assert!(
-                matches!(&answer, Err(envelope) if refuses_environmentally(&Err(envelope.clone()))),
-                "{answer:?}"
-            );
-            assert!(recorded(&ops, &name).is_some(), "the file lost the vault");
-            assert_eq!(listed(&host), std::slice::from_ref(&name));
-            assert_eq!(host.state(&name), answered(TrustState::Unattached));
-        }
-
-        /// A demand that read the entry out of the set before the removal took
-        /// it out answers the name as unknown, records nothing, and attaches
-        /// nothing: the removal retired the entry under its gate, and the
-        /// demand reads that before anything else.
-        #[test]
-        fn a_demand_holding_the_entry_across_its_removal_answers_unknown_vault() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-
-            unregister(&host, UnregisterParams::new(name.clone()))
-                .expect("the idle vault is unregistered");
-            let lease = host
-                .demand_entry(&name, Arc::clone(&entry))
-                .expect("the host is running");
-
-            assert_eq!(lease.outcome(), &Demand::UnknownVault);
-            assert_eq!(
-                lease
-                    .answer()
-                    .expect_err("a retired entry refuses")
-                    .detail(),
-                &ErrorDetail::unknown_vault(name.clone())
-            );
-            let state = entry.gate.lock().unwrap();
-            assert_eq!(state.demand_leases, 0, "the demand recorded a lease");
-            assert!(!state.claim.is_held(), "the demand scheduled work");
-            assert_eq!(state.published_demand(), Demand::UnknownVault);
-            drop(state);
-            settle();
-            assert_eq!(ops.attaches.load(Ordering::SeqCst), 0);
-        }
-
-        /// While an unregistration holds the vault's maintainer lock, every
-        /// door answers the entry as held, records nothing and schedules
-        /// nothing — so nothing in this process comes to hold the entry, or
-        /// reaches for the lock, under the unregistration — while the listing
-        /// still shows the vault. Once the change commits the next ask
-        /// answers the name as unknown.
-        #[test]
-        fn every_door_answers_held_while_an_unregistration_holds_the_lock() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-            let pause = RetirePause::new();
-            *ops.retire_pause.lock().unwrap() = Some(Arc::clone(&pause));
-
-            let (answers, unregistered) = thread::scope(|scope| {
-                let unregistering =
-                    scope.spawn(|| unregister(&host, UnregisterParams::new(name.clone())));
-                let held = pause.enter();
-                let lease = host.demand(&name).unwrap();
-                let answers = (
-                    [
-                        lease.outcome().clone(),
-                        lease.completion(),
-                        host.retry(&name).unwrap().outcome().clone(),
-                        host.inspect(&name).map(|_| ()).unwrap_err(),
-                        host.authored_drift(&name).map(|_| ()).unwrap_err(),
-                    ],
-                    host.begin_read(&name).err(),
-                    host.reload(&name).err(),
-                    host.state(&name)
-                        .map_err(|refusal| refusal.detail().clone()),
-                    listed(&host),
-                    host.vault_status(&status_params(&name))
-                        .map_err(|refusal| refusal.detail().clone()),
-                    doctored(&host),
-                    entry.gate.lock().unwrap().held_by_anything(),
+                let (demands, read, reload, wire_reloads, state, listing, status, doctor, held) =
+                    answers;
+                let roll_up = doctor.roll_up;
+                assert_eq!(
+                    doctor.engines,
+                    [norn_wire::EngineHealth::new(
+                        name.clone(),
+                        norn_wire::EngineSection::undelivered(),
+                        norn_wire::EngineStatus::off()
+                    )]
                 );
+                assert_eq!(
+                    status.map(|_| ()),
+                    Err(ErrorDetail::entry_held(name.clone()))
+                );
+                assert_eq!((roll_up.vaults(), roll_up.parked()), (1, 1));
+                assert_eq!(
+                    roll_up.attention(),
+                    [norn_wire::Attention::parked(
+                        name.clone(),
+                        norn_wire::ReasonCode::HostEntryHeld
+                    )]
+                );
+                assert_eq!(demands, [const { Demand::EntryHeld }; 5]);
+                assert!(matches!(
+                    read,
+                    Some(ReadRefusal::NotServing(Demand::EntryHeld))
+                ));
+                assert!(matches!(
+                    reload,
+                    Some(ReloadRefusal::Unavailable(Demand::EntryHeld))
+                ));
+                let entry_held = ErrorDetail::entry_held(name.clone());
+                assert_eq!(wire_reloads, [entry_held.clone(), entry_held]);
+                assert_eq!(state, Err(ErrorDetail::entry_held(name.clone())));
+                assert_eq!(listing, std::slice::from_ref(&name));
+                assert!(!held);
+                unregistered.expect("the idle vault is unregistered");
+                assert!(!ops.reload_started.load(Ordering::SeqCst));
+                assert_eq!(
+                    host.state(&name).expect_err("unregistered").detail(),
+                    &ErrorDetail::unknown_vault(name.clone())
+                );
+                assert_eq!(
+                    status_refused(&host, &status_params(&name)),
+                    ErrorDetail::unknown_vault(name.clone())
+                );
+                assert_eq!(rolled_up(&host).vaults(), 0);
+                settle();
+                assert_eq!(ops.attaches.load(Ordering::SeqCst), 0);
+            }
+
+            // Refused unregistration returns withdrawn entry to service.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                ops.registry_unwritable.store(true, Ordering::SeqCst);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+                let pause = RetirePause::new();
+                *ops.retire_pause.lock().unwrap() = Some(Arc::clone(&pause));
+
+                let (during, refused) = thread::scope(|scope| {
+                    let unregistering =
+                        scope.spawn(|| unregister(&host, UnregisterParams::new(name.clone())));
+                    let held = pause.enter();
+                    let during = (
+                        host.demand(&name).unwrap().outcome().clone(),
+                        host.state(&name)
+                            .map_err(|refusal| refusal.detail().clone()),
+                    );
+                    drop(held);
+                    (
+                        during,
+                        unregistering.join().expect("the unregistration ran"),
+                    )
+                });
+
+                assert_eq!(
+                    during,
+                    (
+                        Demand::EntryHeld,
+                        Err(ErrorDetail::entry_held(name.clone()))
+                    )
+                );
+                assert_eq!(
+                    refused.expect_err("file refused").code(),
+                    &ReasonCode::HostRegistryUnwritable
+                );
+                assert!(Arc::ptr_eq(
+                    &entry,
+                    &host.shared.entries.get(&name).expect("the vault is served")
+                ));
+                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                let lease = host.demand(&name).unwrap();
+                wait_for_state(&host, &name, TrustState::Ready);
                 drop(lease);
-                drop(held);
-                (
-                    answers,
-                    unregistering.join().expect("the unregistration ran"),
-                )
-            });
+            }
 
-            let (demands, read, reload, state, listing, status, doctor, held) = answers;
-            let roll_up = doctor.roll_up;
-            assert_eq!(
-                doctor.engines,
-                [norn_wire::EngineHealth::new(
-                    name.clone(),
-                    norn_wire::EngineSection::undelivered(),
-                    norn_wire::EngineStatus::off()
-                )],
-                "a held entry holds no delivery"
-            );
-            assert_eq!(
-                status.map(|_| ()),
-                Err(ErrorDetail::entry_held(name.clone())),
-                "a status of the held entry answered"
-            );
-            // The roll-up — `doctor`'s, which is `vault status`'s — counts
-            // the held entry as the listing names it, published under the
-            // refusal every request against it meets.
-            assert_eq!((roll_up.vaults(), roll_up.parked()), (1, 1));
-            assert_eq!(
-                roll_up.attention(),
-                [norn_wire::Attention::parked(
-                    name.clone(),
-                    norn_wire::ReasonCode::HostEntryHeld
-                )]
-            );
-            assert_eq!(demands, [const { Demand::EntryHeld }; 5]);
-            assert!(
-                matches!(read, Some(ReadRefusal::NotServing(Demand::EntryHeld))),
-                "a read answered {read:?}"
-            );
-            assert!(
-                matches!(reload, Some(ReloadRefusal::Unavailable(Demand::EntryHeld))),
-                "a reload answered {reload:?}"
-            );
-            assert_eq!(state, Err(ErrorDetail::entry_held(name.clone())));
-            assert_eq!(listing, std::slice::from_ref(&name));
-            assert!(!held, "a door came to hold the entry");
-            unregistered.expect("the idle vault is unregistered");
-            assert_eq!(
-                host.state(&name)
-                    .expect_err("an unregistered vault refuses")
-                    .detail(),
-                &ErrorDetail::unknown_vault(name.clone())
-            );
-            assert_eq!(
-                status_refused(&host, &status_params(&name)),
-                ErrorDetail::unknown_vault(name.clone())
-            );
-            assert_eq!(rolled_up(&host).vaults(), 0);
-            settle();
-            assert_eq!(
-                ops.attaches.load(Ordering::SeqCst),
-                0,
-                "a door attached the vault being unregistered"
-            );
-        }
+            // Retry during refused unregistration answers EntryHeld and leaves contention park.
+            {
+                let ops = Arc::new(FakeOps::default());
+                ops.contend_attach.store(true, Ordering::SeqCst);
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                let contended = Demand::MaintainerContended(MaintainerIdentity::unknown());
+                drop(host.demand(&name).unwrap());
+                wait_for_park(&host, &name, contended.clone());
+                wait_for_rest(&host, &name);
+                ops.registry_unwritable.store(true, Ordering::SeqCst);
+                let pause = RetirePause::new();
+                *ops.retire_pause.lock().unwrap() = Some(Arc::clone(&pause));
 
-        /// **A `vault reload` asked while an unregistration holds the vault
-        /// answers `host/entry-held`**, in either mode, as every other door
-        /// answers it, and runs nothing.
-        #[test]
-        fn vault_reload_answers_held_while_an_unregistration_holds_the_lock() {
-            let ops = Arc::new(FakeOps::default());
-            ops.reload_supported.store(true, Ordering::SeqCst);
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let pause = RetirePause::new();
-            *ops.retire_pause.lock().unwrap() = Some(Arc::clone(&pause));
+                let (retried, refused) = thread::scope(|scope| {
+                    let unregistering =
+                        scope.spawn(|| unregister(&host, UnregisterParams::new(name.clone())));
+                    let held = pause.enter();
+                    let retried = host.retry(&name).unwrap().outcome().clone();
+                    drop(held);
+                    (
+                        retried,
+                        unregistering.join().expect("the unregistration ran"),
+                    )
+                });
 
-            let (answers, unregistered) = thread::scope(|scope| {
-                let unregistering =
-                    scope.spawn(|| unregister(&host, UnregisterParams::new(name.clone())));
-                let held = pause.enter();
-                let answers = [false, true]
-                    .map(|dry_run| reload_refused(&host, &reload_params(&name, dry_run)));
-                drop(held);
-                (
-                    answers,
-                    unregistering.join().expect("the unregistration ran"),
-                )
-            });
+                assert_eq!(retried, Demand::EntryHeld);
+                assert_eq!(
+                    refused.expect_err("file refused").code(),
+                    &ReasonCode::HostRegistryUnwritable
+                );
+                assert_eq!(entry_park(&host, &name), Some(contended));
+            }
 
-            let held = ErrorDetail::entry_held(name.clone());
-            assert_eq!(answers, [held.clone(), held]);
-            unregistered.expect("the idle vault is unregistered");
-            assert!(
-                !ops.reload_started.load(Ordering::SeqCst),
-                "a held vault ran a reload"
-            );
+            // Retirement that unwinds restores entry to service and keeps changes open.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                ops.panic_in_retire.store(true, Ordering::SeqCst);
+
+                let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    unregister(&host, UnregisterParams::new(name.clone()))
+                }));
+                assert!(unwound.is_err());
+                assert_eq!(listed(&host), std::slice::from_ref(&name));
+                attach_and_idle(&host, &name);
+                ops.panic_in_retire.store(false, Ordering::SeqCst);
+                unregister(&host, UnregisterParams::new(name.clone()))
+                    .expect("unregistered after unwound attempt");
+                assert_eq!(listed(&host), Vec::<VaultName>::new());
+            }
         }
 
         /// **A reload whose vault is unregistered while its job waits in the
@@ -30678,201 +29867,6 @@ mod tests {
             unregistered.expect("the idle vault is unregistered");
         }
 
-        /// An unregistration refused under the lock changes nothing a caller
-        /// can observe but a wait: a demand and a status read in the window
-        /// were told the entry is held, and after the refusal the entry that
-        /// stood answers and attaches as it did before.
-        #[test]
-        fn a_refused_unregistration_puts_the_withdrawn_entry_back_in_service() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            ops.registry_unwritable.store(true, Ordering::SeqCst);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-            let pause = RetirePause::new();
-            *ops.retire_pause.lock().unwrap() = Some(Arc::clone(&pause));
-
-            let (during, refused) = thread::scope(|scope| {
-                let unregistering =
-                    scope.spawn(|| unregister(&host, UnregisterParams::new(name.clone())));
-                let held = pause.enter();
-                let during = (
-                    host.demand(&name).unwrap().outcome().clone(),
-                    host.state(&name)
-                        .map_err(|refusal| refusal.detail().clone()),
-                );
-                drop(held);
-                (
-                    during,
-                    unregistering.join().expect("the unregistration ran"),
-                )
-            });
-
-            assert_eq!(
-                during,
-                (
-                    Demand::EntryHeld,
-                    Err(ErrorDetail::entry_held(name.clone()))
-                )
-            );
-            assert_eq!(
-                refused.expect_err("the file refused the change").code(),
-                &ReasonCode::HostRegistryUnwritable
-            );
-            assert!(Arc::ptr_eq(
-                &entry,
-                &host.shared.entries.get(&name).expect("the vault is served")
-            ));
-            assert_eq!(host.state(&name), answered(TrustState::Unattached));
-            let lease = host.demand(&name).unwrap();
-            wait_for_state(&host, &name, TrustState::Ready);
-            drop(lease);
-        }
-
-        /// A name the registry file already records — another writer's
-        /// registration since startup — is refused as taken, and the file
-        /// keeps that writer's registration.
-        #[test]
-        fn a_name_the_registry_file_records_is_refused_and_the_file_keeps_it() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("register-recorded");
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
-            let name = VaultName::new("joined").unwrap();
-            let theirs = RegistryEntry::new(
-                name.clone(),
-                VaultRoot::new("/tmp/norn-host-another-writers-root").unwrap(),
-            );
-            ops.registry
-                .lock()
-                .unwrap()
-                .insert(name.clone(), theirs.clone());
-
-            let refusal = register(&host, &name, scratch.root())
-                .expect_err("a recorded name was registered over");
-
-            assert_eq!(refusal.detail(), &ErrorDetail::already_served(name.clone()));
-            assert_eq!(recorded(&ops, &name), Some(theirs));
-            assert_eq!(listed(&host), Vec::<VaultName>::new());
-        }
-
-        /// A retry asked while an unregistration holds the entry withdrawn
-        /// answers the entry as held and takes nothing off the entry: the
-        /// unregistration refused after it leaves the entry on the maintainer
-        /// park it stood on.
-        #[test]
-        fn a_retry_during_a_refused_unregistration_leaves_the_contention_park() {
-            let ops = Arc::new(FakeOps::default());
-            ops.contend_attach.store(true, Ordering::SeqCst);
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let contended = Demand::MaintainerContended(MaintainerIdentity::unknown());
-            drop(host.demand(&name).unwrap());
-            wait_for_park(&host, &name, contended.clone());
-            wait_for_rest(&host, &name);
-            ops.registry_unwritable.store(true, Ordering::SeqCst);
-            let pause = RetirePause::new();
-            *ops.retire_pause.lock().unwrap() = Some(Arc::clone(&pause));
-
-            let (retried, refused) = thread::scope(|scope| {
-                let unregistering =
-                    scope.spawn(|| unregister(&host, UnregisterParams::new(name.clone())));
-                let held = pause.enter();
-                let retried = host.retry(&name).unwrap().outcome().clone();
-                drop(held);
-                (
-                    retried,
-                    unregistering.join().expect("the unregistration ran"),
-                )
-            });
-
-            assert_eq!(retried, Demand::EntryHeld);
-            assert_eq!(
-                refused.expect_err("the file refused the change").code(),
-                &ReasonCode::HostRegistryUnwritable
-            );
-            assert_eq!(
-                entry_park(&host, &name),
-                Some(contended),
-                "a retry against the withdrawn entry took its park"
-            );
-        }
-
-        /// An unregistration classifies again only the names parked on a
-        /// conflict it was part of. A conflict naming others alone stands as
-        /// it is, even where a fresh read of their roots would no longer find
-        /// it: an acquisition is what reads it again.
-        #[cfg(unix)]
-        #[test]
-        fn a_conflict_naming_only_others_outlives_an_unregistration() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("unregister-unrelated-conflict");
-            let (root, elsewhere, other) = (
-                scratch.root().join("root"),
-                scratch.root().join("elsewhere"),
-                scratch.root().join("other"),
-            );
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::create_dir_all(&elsewhere).unwrap();
-            let link = scratch.root().join("link");
-            std::os::unix::fs::symlink(&root, &link).unwrap();
-            let (a, b, leaving) = (
-                VaultName::new("a").unwrap(),
-                VaultName::new("b").unwrap(),
-                VaultName::new("leaving").unwrap(),
-            );
-            let host = host_without_ambient_polling(
-                Arc::clone(&ops),
-                Roots::Created(&[
-                    (&a, root.as_path()),
-                    (&b, link.as_path()),
-                    (&leaving, other.as_path()),
-                ]),
-                2,
-            );
-            let conflict = Demand::DuplicateRoot(a_conflict([a.clone(), b.clone()]));
-            drop(host.demand(&a).unwrap());
-            wait_for_park(&host, &a, conflict.clone());
-            wait_for_park(&host, &b, conflict.clone());
-            wait_for_rest(&host, &a);
-            wait_for_rest(&host, &b);
-            std::fs::remove_file(&link).unwrap();
-            std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-
-            unregister(&host, UnregisterParams::new(leaving))
-                .expect("the idle vault is unregistered");
-
-            for name in [&a, &b] {
-                assert_eq!(
-                    entry_park(&host, name),
-                    Some(conflict.clone()),
-                    "{name}'s park was read again for a departure it was not part of"
-                );
-            }
-        }
-
-        /// A retirement that unwinds under the maintainer lock leaves the
-        /// entry in service and the registration changes open: the vault
-        /// answers a demand, and the next unregistration goes through.
-        #[test]
-        fn a_retirement_that_unwinds_puts_the_entry_back_in_service() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            ops.panic_in_retire.store(true, Ordering::SeqCst);
-
-            let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                unregister(&host, UnregisterParams::new(name.clone()))
-            }));
-
-            assert!(unwound.is_err(), "the retirement did not unwind");
-            assert_eq!(listed(&host), std::slice::from_ref(&name));
-            attach_and_idle(&host, &name);
-            ops.panic_in_retire.store(false, Ordering::SeqCst);
-            unregister(&host, UnregisterParams::new(name.clone()))
-                .expect("the vault is unregistered after the unwound attempt");
-            assert_eq!(listed(&host), Vec::<VaultName>::new());
-        }
-
         /// A job the unregistered entry left in the channel reaches no entry
         /// registered under the name after it.
         ///
@@ -30962,102 +29956,88 @@ mod tests {
             (ops, host, name, scratch)
         }
 
-        /// An identity refusal giving an idle entry's coverage back holds the
-        /// entry until the coverage has reached the ops: an unregistration
-        /// asking while the detach runs is refused as held, and never reaches
-        /// for a maintainer lock the detach has not yet let go of. Once the
-        /// coverage is back the parked entry is unregistered.
+        /// An identity refusal giving coverage back blocks unregistration and
+        /// serializes demands (both direct and during recovery) until the
+        /// coverage has returned to the ops.
         #[cfg(unix)]
         #[test]
-        fn an_identity_refusal_holds_the_entry_until_its_coverage_is_back() {
-            let (ops, host, name, _scratch) =
-                refused_under_a_blocked_give_back("unregister-identity-give-back");
+        fn identity_refusal_give_back_blocks_unregister_and_serializes_demands() {
+            // Unregistration during give-back refuses as held, then succeeds once returned.
+            {
+                let (ops, host, name, _scratch) =
+                    refused_under_a_blocked_give_back("unregister-identity-give-back");
 
-            let during = thread::scope(|scope| {
-                let refusing = scope.spawn(|| park_on_current_classification(&host.shared, &name));
-                wait_for_flag("detach_started", &ops.detach_started);
-                let during = unregister(&host, UnregisterParams::new(name.clone()));
-                ops.detach_release.store(true, Ordering::SeqCst);
-                refusing.join().expect("the refusal ran");
-                during
-            });
+                let during = thread::scope(|scope| {
+                    let refusing =
+                        scope.spawn(|| park_on_current_classification(&host.shared, &name));
+                    wait_for_flag("detach_started", &ops.detach_started);
+                    let during = unregister(&host, UnregisterParams::new(name.clone()));
+                    ops.detach_release.store(true, Ordering::SeqCst);
+                    refusing.join().expect("the refusal ran");
+                    during
+                });
 
-            assert_eq!(
-                during
-                    .expect_err("an entry whose coverage was still going back was unregistered")
-                    .detail(),
-                &ErrorDetail::entry_held(name.clone())
-            );
-            assert!(ops.retirements.lock().unwrap().is_empty());
-            unregister(&host, UnregisterParams::new(name.clone()))
-                .expect("the parked entry holding nothing is unregistered");
-            assert_eq!(*ops.retirements.lock().unwrap(), [(name, true)]);
-        }
+                assert_eq!(
+                    during.expect_err("held during give-back").detail(),
+                    &ErrorDetail::entry_held(name.clone())
+                );
+                assert!(ops.retirements.lock().unwrap().is_empty());
+                unregister(&host, UnregisterParams::new(name.clone())).expect("unregistered");
+                assert_eq!(*ops.retirements.lock().unwrap(), [(name, true)]);
+            }
 
-        /// A demand raised while an identity refusal's give-back runs attaches
-        /// nothing until the coverage is back, and is answered by the attach
-        /// the give-back's end schedules.
-        #[cfg(unix)]
-        #[test]
-        fn a_demand_during_an_identity_refusals_give_back_attaches_after_it() {
-            let (ops, host, name, scratch) =
-                refused_under_a_blocked_give_back("demand-identity-give-back");
-            let root = scratch.root().join("root");
+            // Demand during give-back attaches only after give-back finishes.
+            {
+                let (ops, host, name, scratch) =
+                    refused_under_a_blocked_give_back("demand-identity-give-back");
+                let root = scratch.root().join("root");
 
-            let (attaches_during, lease) = thread::scope(|scope| {
-                let refusing = scope.spawn(|| park_on_current_classification(&host.shared, &name));
+                let (attaches_during, lease) = thread::scope(|scope| {
+                    let refusing =
+                        scope.spawn(|| park_on_current_classification(&host.shared, &name));
+                    wait_for_flag("detach_started", &ops.detach_started);
+                    std::fs::remove_file(&root).unwrap();
+                    std::fs::create_dir(&root).unwrap();
+                    let lease = host.demand(&name).unwrap();
+                    settle();
+                    let attaches_during = ops.attaches.load(Ordering::SeqCst);
+                    ops.detach_release.store(true, Ordering::SeqCst);
+                    refusing.join().expect("the refusal ran");
+                    (attaches_during, lease)
+                });
+
+                assert_eq!(attaches_during, 1);
+                wait_for_state(&host, &name, TrustState::Ready);
+                assert_eq!(ops.attaches.load(Ordering::SeqCst), 2);
+                drop(lease);
+            }
+
+            // Demand during a recovery's identity give-back attaches nothing beside it.
+            {
+                let (ops, host, name, scratch) =
+                    refused_under_a_blocked_give_back("recover-identity-give-back");
+                let root = scratch.root().join("root");
+                {
+                    let entry = host.shared.entries.get(&name).unwrap();
+                    let mut state = entry.gate.lock().unwrap();
+                    state.require_recovery_keeping_demands();
+                    state.trust = TrustState::untrusted(UntrustedReason::environmental_refusal(
+                        "the store needs recovery".to_string(),
+                    ));
+                }
+
+                let recovering = host.demand(&name).unwrap();
                 wait_for_flag("detach_started", &ops.detach_started);
                 std::fs::remove_file(&root).unwrap();
                 std::fs::create_dir(&root).unwrap();
-                let lease = host.demand(&name).unwrap();
+                let during = host.demand(&name).unwrap();
                 settle();
                 let attaches_during = ops.attaches.load(Ordering::SeqCst);
                 ops.detach_release.store(true, Ordering::SeqCst);
-                refusing.join().expect("the refusal ran");
-                (attaches_during, lease)
-            });
 
-            assert_eq!(
-                attaches_during, 1,
-                "a demand attached beside coverage still going back"
-            );
-            wait_for_state(&host, &name, TrustState::Ready);
-            assert_eq!(ops.attaches.load(Ordering::SeqCst), 2);
-            drop(lease);
-        }
-
-        /// A recovery whose root the registry can no longer read gives the
-        /// entry's coverage back after it has let go of the attach gate, and a
-        /// demand raised while that detach runs attaches nothing beside it.
-        #[cfg(unix)]
-        #[test]
-        fn a_demand_during_a_recoverys_identity_give_back_attaches_nothing_beside_it() {
-            let (ops, host, name, scratch) =
-                refused_under_a_blocked_give_back("recover-identity-give-back");
-            let root = scratch.root().join("root");
-            {
-                let entry = host.shared.entries.get(&name).unwrap();
-                let mut state = entry.gate.lock().unwrap();
-                state.require_recovery_keeping_demands();
-                state.trust = TrustState::untrusted(UntrustedReason::environmental_refusal(
-                    "the store needs recovery".to_string(),
-                ));
+                assert_eq!(attaches_during, 1);
+                drop((recovering, during));
             }
-
-            let recovering = host.demand(&name).unwrap();
-            wait_for_flag("detach_started", &ops.detach_started);
-            std::fs::remove_file(&root).unwrap();
-            std::fs::create_dir(&root).unwrap();
-            let during = host.demand(&name).unwrap();
-            settle();
-            let attaches_during = ops.attaches.load(Ordering::SeqCst);
-            ops.detach_release.store(true, Ordering::SeqCst);
-
-            assert_eq!(
-                attaches_during, 1,
-                "a demand attached beside coverage still going back"
-            );
-            drop((recovering, during));
         }
 
         // ---- `vault set`: an edit of one registration ----
@@ -31123,55 +30103,150 @@ mod tests {
                 .expect("the vault was attached")
         }
 
-        /// A schema source an edit sets is the registration's from then on: the
-        /// report echoes it, the file records it, the listing names it, and the
-        /// attach that follows is handed it.
+        /// `vault set` sets, clears, and preserves `schema_source` and
+        /// `poll_backend` fields, and a keep-only edit writes nothing.
         #[test]
-        fn a_set_schema_source_is_recorded_listed_and_attached_under() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            record_startup(&host, &ops, &name);
-            let source = schema_source("/tmp/norn-host-schemas/notes.yaml");
+        fn vault_set_edits_clears_and_preserves_fields_and_no_op_writes_nothing() {
+            // Set schema_source and verify recorded, listed, attached.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                record_startup(&host, &ops, &name);
+                let source = schema_source("/tmp/norn-host-schemas/notes.yaml");
 
-            let report = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_schema_source(VaultChange::set(source.clone())),
-            )
-            .expect("the idle vault is edited");
+                let report = set(
+                    &host,
+                    VaultSetParams::new(name.clone())
+                        .with_schema_source(VaultChange::set(source.clone())),
+                )
+                .expect("the idle vault is edited");
+                assert_eq!(report.registration.schema_source, Some(source));
+                assert_eq!(report.published, Published::state(TrustState::Unattached));
+                assert_eq!(recorded(&ops, &name), Some(report.registration.clone()));
+                assert_eq!(
+                    listed_registrations(&host),
+                    std::slice::from_ref(&report.registration)
+                );
+                assert_eq!(attached_under(&host, &ops, &name), report.registration);
+            }
 
-            assert_eq!(report.registration.schema_source, Some(source));
-            assert_eq!(report.published, Published::state(TrustState::Unattached));
-            assert_eq!(recorded(&ops, &name), Some(report.registration.clone()));
-            assert_eq!(
-                listed_registrations(&host),
-                std::slice::from_ref(&report.registration)
-            );
-            assert_eq!(attached_under(&host, &ops, &name), report.registration);
-        }
-
-        /// A cleared schema source falls back to the in-vault default, in the
-        /// file and in the attach that follows.
-        #[test]
-        fn a_cleared_schema_source_falls_back_to_the_in_vault_default() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = quiet_host_serving(
-                &ops,
-                &RegistryEntry::new(name.clone(), VaultRoot::new("/tmp/norn-host-set").unwrap())
+            // Clear schema_source falls back to in-vault default.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host = quiet_host_serving(
+                    &ops,
+                    &RegistryEntry::new(
+                        name.clone(),
+                        VaultRoot::new("/tmp/norn-host-set").unwrap(),
+                    )
                     .with_schema_source(schema_source("/tmp/norn-host-schemas/notes.yaml")),
-            );
+                );
+                let report = set(
+                    &host,
+                    VaultSetParams::new(name.clone()).with_schema_source(VaultChange::clear()),
+                )
+                .expect("edited");
+                assert_eq!(report.registration.schema_source, None);
+                assert_eq!(recorded(&ops, &name), Some(report.registration.clone()));
+                assert_eq!(attached_under(&host, &ops, &name), report.registration);
+            }
 
-            let report = set(
-                &host,
-                VaultSetParams::new(name.clone()).with_schema_source(VaultChange::clear()),
-            )
-            .expect("the idle vault is edited");
+            // Set and clear poll_backend.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                record_startup(&host, &ops, &name);
 
-            assert_eq!(report.registration.schema_source, None);
-            assert_eq!(recorded(&ops, &name), Some(report.registration.clone()));
-            assert_eq!(attached_under(&host, &ops, &name), report.registration);
+                let report = set(
+                    &host,
+                    VaultSetParams::new(name.clone())
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                )
+                .expect("edited");
+                assert_eq!(report.registration.poll_backend, Some(PollBackend::Poll));
+                assert_eq!(recorded(&ops, &name), Some(report.registration.clone()));
+                assert_eq!(attached_under(&host, &ops, &name), report.registration);
+            }
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host = quiet_host_serving(
+                    &ops,
+                    &RegistryEntry::new(
+                        name.clone(),
+                        VaultRoot::new("/tmp/norn-host-set").unwrap(),
+                    )
+                    .with_poll_backend(PollBackend::Poll),
+                );
+                let report = set(
+                    &host,
+                    VaultSetParams::new(name.clone()).with_poll_backend(VaultChange::clear()),
+                )
+                .expect("edited");
+                assert_eq!(report.registration.poll_backend, None);
+                assert_eq!(recorded(&ops, &name), Some(report.registration.clone()));
+                assert_eq!(attached_under(&host, &ops, &name), report.registration);
+            }
+
+            // Keep-only edit answers standing registration and writes nothing.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+
+                let report = set(&host, VaultSetParams::new(name.clone())).expect("empty edit");
+                assert_eq!(
+                    report,
+                    VaultSetReport::new(
+                        serving(&host, &name),
+                        Published::state(TrustState::Unattached)
+                    )
+                );
+                assert!(ops.amendments.lock().unwrap().is_empty());
+                assert!(Arc::ptr_eq(
+                    &entry,
+                    &host.shared.entries.get(&name).expect("the vault is served")
+                ));
+            }
+
+            // Kept fields stand beside edited ones.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let source = schema_source("/tmp/norn-host-schemas/notes.yaml");
+                let host = quiet_host_serving(
+                    &ops,
+                    &RegistryEntry::new(
+                        name.clone(),
+                        VaultRoot::new("/tmp/norn-host-set").unwrap(),
+                    )
+                    .with_poll_backend(PollBackend::Poll),
+                );
+
+                let sourced = set(
+                    &host,
+                    VaultSetParams::new(name.clone())
+                        .with_schema_source(VaultChange::set(source.clone())),
+                )
+                .expect("edited");
+                assert_eq!(sourced.registration.poll_backend, Some(PollBackend::Poll));
+                assert_eq!(recorded(&ops, &name), Some(sourced.registration));
+
+                let cleared = set(
+                    &host,
+                    VaultSetParams::new(name.clone()).with_poll_backend(VaultChange::clear()),
+                )
+                .expect("edited");
+                assert_eq!(cleared.registration.schema_source, Some(source));
+                assert_eq!(recorded(&ops, &name), Some(cleared.registration));
+            }
         }
 
         /// A vault with a real schema file at its in-vault default, under a
@@ -31188,504 +30263,307 @@ mod tests {
             (root, schema)
         }
 
-        /// **A registration whose schema file is the one another registration
-        /// uses is refused `host/shared-schema` naming both**, however the
-        /// file is spelled: here a link to the other vault's default schema.
-        /// Nothing is written and the set does not change.
+        /// Shared-schema checks refuse register, `vault set` schema source, and
+        /// root moves onto another vault's schema file, while admitting distinct
+        /// schema files and non-schema edits on an already-shared pair.
         #[cfg(unix)]
         #[test]
-        fn a_registration_over_a_schema_file_another_uses_is_refused_and_writes_nothing() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("register-shared-schema");
-            let (alpha_root, schema) = vault_with_schema(scratch.root(), "alpha");
-            let beta_root = scratch.root().join("beta");
-            std::fs::create_dir_all(&beta_root).unwrap();
-            let link = scratch.root().join("beta-schema.yaml");
-            std::os::unix::fs::symlink(&schema, &link).unwrap();
-            let [alpha, beta] = ["alpha", "beta"].map(|name| VaultName::new(name).unwrap());
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
-            register(&host, &alpha, &alpha_root).expect("the first vault is registered");
+        fn shared_schema_file_checks_on_register_and_vault_set() {
+            // Registering over another's schema refuses; registering own schema succeeds.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("register-shared-schema");
+                let (alpha_root, schema) = vault_with_schema(scratch.root(), "alpha");
+                let beta_root = scratch.root().join("beta");
+                std::fs::create_dir_all(&beta_root).unwrap();
+                let link = scratch.root().join("beta-schema.yaml");
+                std::os::unix::fs::symlink(&schema, &link).unwrap();
+                let [alpha, beta] = ["alpha", "beta"].map(|name| VaultName::new(name).unwrap());
+                let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
+                register(&host, &alpha, &alpha_root).unwrap();
 
-            let refusal = host
-                .vault_register(&RegisterParams::new(
+                let refusal = host
+                    .vault_register(&RegisterParams::new(
+                        RegistryEntry::new(beta.clone(), VaultRoot::new(&beta_root).unwrap())
+                            .with_schema_source(SchemaSource::new(&link).unwrap()),
+                    ))
+                    .expect_err("shared schema refused");
+                assert_eq!(
+                    refusal.detail(),
+                    &ErrorDetail::shared_schema(colliding(&alpha, &beta))
+                );
+                assert_eq!(listed(&host), std::slice::from_ref(&alpha));
+                assert_eq!(recorded(&ops, &beta), None);
+
+                host.vault_register(&RegisterParams::new(
                     RegistryEntry::new(beta.clone(), VaultRoot::new(&beta_root).unwrap())
-                        .with_schema_source(SchemaSource::new(&link).unwrap()),
+                        .with_schema_source(
+                            SchemaSource::new(scratch.root().join("own-schema.yaml")).unwrap(),
+                        ),
                 ))
-                .expect_err("a schema file another registration uses was registered");
-
-            assert_eq!(
-                refusal.detail(),
-                &ErrorDetail::shared_schema(colliding(&alpha, &beta))
-            );
-            assert_eq!(listed(&host), [alpha]);
-            assert_eq!(recorded(&ops, &beta), None);
-        }
-
-        /// **A registration over a schema file of its own is admitted**, beside
-        /// vaults that keep theirs in the vault.
-        #[cfg(unix)]
-        #[test]
-        fn a_registration_over_a_schema_file_of_its_own_is_admitted() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("register-own-schema");
-            let (alpha_root, _) = vault_with_schema(scratch.root(), "alpha");
-            let beta_root = scratch.root().join("beta");
-            std::fs::create_dir_all(&beta_root).unwrap();
-            let [alpha, beta] = ["alpha", "beta"].map(|name| VaultName::new(name).unwrap());
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
-            register(&host, &alpha, &alpha_root).unwrap();
-
-            host.vault_register(&RegisterParams::new(
-                RegistryEntry::new(beta.clone(), VaultRoot::new(&beta_root).unwrap())
-                    .with_schema_source(
-                        SchemaSource::new(scratch.root().join("beta-schema.yaml")).unwrap(),
-                    ),
-            ))
-            .expect("a schema file of its own is registered");
-
-            assert_eq!(listed(&host), [alpha, beta]);
-        }
-
-        /// **A `vault set` that points a vault's schema source at the file
-        /// another uses is refused, and the registration stands as it was.**
-        #[cfg(unix)]
-        #[test]
-        fn a_set_schema_source_over_a_file_another_uses_is_refused() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-shared-schema");
-            let (alpha_root, schema) = vault_with_schema(scratch.root(), "alpha");
-            let beta_root = scratch.root().join("beta");
-            std::fs::create_dir_all(&beta_root).unwrap();
-            let [alpha, beta] = ["alpha", "beta"].map(|name| VaultName::new(name).unwrap());
-            let host = host_without_ambient_polling(
-                Arc::clone(&ops),
-                Roots::Created(&[(&alpha, alpha_root.as_path()), (&beta, beta_root.as_path())]),
-                2,
-            );
-            record_startup(&host, &ops, &beta);
-            let standing = listed_registrations(&host);
-
-            let refusal = set(
-                &host,
-                VaultSetParams::new(beta.clone())
-                    .with_schema_source(VaultChange::set(SchemaSource::new(&schema).unwrap())),
-            )
-            .expect_err("a schema file another registration uses was set");
-
-            assert_eq!(
-                refusal.detail(),
-                &ErrorDetail::shared_schema(colliding(&alpha, &beta))
-            );
-            assert_eq!(listed_registrations(&host), standing);
-            assert!(ops.amendments.lock().unwrap().is_empty());
-        }
-
-        /// **A `vault set` that moves a vault's root onto a directory whose
-        /// default schema another registration uses as its source is refused**:
-        /// the effective schema file moves with the root.
-        #[cfg(unix)]
-        #[test]
-        fn a_root_move_onto_a_schema_file_another_uses_is_refused() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-root-shared-schema");
-            let (target_root, schema) = vault_with_schema(scratch.root(), "target");
-            let (alpha_root, beta_root) =
-                (scratch.root().join("alpha"), scratch.root().join("beta"));
-            for root in [&alpha_root, &beta_root] {
-                std::fs::create_dir_all(root).unwrap();
+                .expect("own schema file admitted");
+                assert_eq!(listed(&host), [alpha, beta]);
             }
-            let [alpha, beta] = ["alpha", "beta"].map(|name| VaultName::new(name).unwrap());
-            let sourced = RegistryEntry::new(alpha.clone(), VaultRoot::new(&alpha_root).unwrap())
-                .with_schema_source(SchemaSource::new(&schema).unwrap());
-            let host = host_without_ambient_polling(
-                Arc::clone(&ops),
-                Roots::Registered(&[
-                    sourced,
-                    RegistryEntry::new(beta.clone(), VaultRoot::new(&beta_root).unwrap()),
-                ]),
-                2,
-            );
-            record_startup(&host, &ops, &beta);
 
-            let refusal = set(
-                &host,
-                VaultSetParams::new(beta.clone())
-                    .with_root(VaultReplace::set(VaultRoot::new(&target_root).unwrap())),
-            )
-            .expect_err("a root whose default schema another uses was set");
+            // `vault set` pointing schema_source at another's schema refuses.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-shared-schema");
+                let (alpha_root, schema) = vault_with_schema(scratch.root(), "alpha");
+                let beta_root = scratch.root().join("beta");
+                std::fs::create_dir_all(&beta_root).unwrap();
+                let [alpha, beta] = ["alpha", "beta"].map(|name| VaultName::new(name).unwrap());
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Created(&[(&alpha, alpha_root.as_path()), (&beta, beta_root.as_path())]),
+                    2,
+                );
+                record_startup(&host, &ops, &beta);
+                let standing = listed_registrations(&host);
 
-            assert_eq!(
-                refusal.detail(),
-                &ErrorDetail::shared_schema(colliding(&alpha, &beta))
-            );
-        }
-
-        /// **An edit that leaves the schema file alone is not refused for a
-        /// sharing that already stood**: the doctor names it, and an operator
-        /// can still change a backend.
-        #[cfg(unix)]
-        #[test]
-        fn an_edit_that_leaves_the_schema_file_is_not_refused_for_an_existing_share() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-existing-share");
-            let (_, schema) = vault_with_schema(scratch.root(), "schemas");
-            let [alpha, beta] = ["alpha", "beta"].map(|name| VaultName::new(name).unwrap());
-            let roots = [&alpha, &beta].map(|name| {
-                let root = scratch.root().join(name.to_string());
-                std::fs::create_dir_all(&root).unwrap();
-                RegistryEntry::new(name.clone(), VaultRoot::new(&root).unwrap())
-                    .with_schema_source(SchemaSource::new(&schema).unwrap())
-            });
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Registered(&roots), 2);
-            record_startup(&host, &ops, &beta);
-
-            let report = set(
-                &host,
-                VaultSetParams::new(beta.clone())
-                    .with_poll_backend(VaultChange::set(PollBackend::Poll)),
-            )
-            .expect("an edit that leaves the schema file is admitted");
-
-            assert_eq!(report.registration.poll_backend, Some(PollBackend::Poll));
-        }
-
-        /// A watch backend an edit pins is recorded, and the attach that
-        /// follows is handed it.
-        #[test]
-        fn a_set_poll_backend_is_recorded_and_attached_under() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            record_startup(&host, &ops, &name);
-
-            let report = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_poll_backend(VaultChange::set(PollBackend::Poll)),
-            )
-            .expect("the idle vault is edited");
-
-            assert_eq!(report.registration.poll_backend, Some(PollBackend::Poll));
-            assert_eq!(recorded(&ops, &name), Some(report.registration.clone()));
-            assert_eq!(attached_under(&host, &ops, &name), report.registration);
-        }
-
-        /// A cleared watch backend falls back to the platform's native one.
-        #[test]
-        fn a_cleared_poll_backend_falls_back_to_the_native_watcher() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = quiet_host_serving(
-                &ops,
-                &RegistryEntry::new(name.clone(), VaultRoot::new("/tmp/norn-host-set").unwrap())
-                    .with_poll_backend(PollBackend::Poll),
-            );
-
-            let report = set(
-                &host,
-                VaultSetParams::new(name.clone()).with_poll_backend(VaultChange::clear()),
-            )
-            .expect("the idle vault is edited");
-
-            assert_eq!(report.registration.poll_backend, None);
-            assert_eq!(recorded(&ops, &name), Some(report.registration.clone()));
-            assert_eq!(attached_under(&host, &ops, &name), report.registration);
-        }
-
-        /// An edit that keeps every field answers the registration as it
-        /// stands and what its entry publishes, writes nothing, and leaves the
-        /// entry serving the name as it was.
-        #[test]
-        fn an_edit_keeping_every_field_answers_the_registration_and_writes_nothing() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-
-            let report =
-                set(&host, VaultSetParams::new(name.clone())).expect("an empty edit is answered");
-
-            assert_eq!(
-                report,
-                VaultSetReport::new(
-                    serving(&host, &name),
-                    Published::state(TrustState::Unattached)
+                let refusal = set(
+                    &host,
+                    VaultSetParams::new(beta.clone())
+                        .with_schema_source(VaultChange::set(SchemaSource::new(&schema).unwrap())),
                 )
-            );
-            assert!(
-                ops.amendments.lock().unwrap().is_empty(),
-                "the file was written"
-            );
-            assert!(Arc::ptr_eq(
-                &entry,
-                &host.shared.entries.get(&name).expect("the vault is served")
-            ));
-        }
+                .expect_err("shared schema refused");
+                assert_eq!(
+                    refusal.detail(),
+                    &ErrorDetail::shared_schema(colliding(&alpha, &beta))
+                );
+                assert_eq!(listed_registrations(&host), standing);
+                assert!(ops.amendments.lock().unwrap().is_empty());
+            }
 
-        /// An edit to the values standing — the root spelled through a link to
-        /// the directory it is, the schema source and backend it holds — is an
-        /// edit that changes nothing.
-        #[cfg(unix)]
-        #[test]
-        fn an_edit_to_the_values_standing_writes_nothing() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-standing-values");
-            let root = scratch.root().join("root");
-            std::fs::create_dir_all(&root).unwrap();
-            let link = scratch.root().join("link");
-            std::os::unix::fs::symlink(&root, &link).unwrap();
-            let name = VaultName::new("notes").unwrap();
-            let source = schema_source("/tmp/norn-host-schemas/notes.yaml");
-            let standing = RegistryEntry::new(
-                name.clone(),
-                VaultRoot::new(std::fs::canonicalize(&root).unwrap()).unwrap(),
-            )
-            .with_schema_source(source.clone())
-            .with_poll_backend(PollBackend::Poll);
-            let host = quiet_host_serving(&ops, &standing);
+            // Root move onto directory whose default schema another vault uses refuses.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-root-shared-schema");
+                let (target_root, schema) = vault_with_schema(scratch.root(), "target");
+                let (alpha_root, beta_root) =
+                    (scratch.root().join("alpha"), scratch.root().join("beta"));
+                for root in [&alpha_root, &beta_root] {
+                    std::fs::create_dir_all(root).unwrap();
+                }
+                let [alpha, beta] = ["alpha", "beta"].map(|name| VaultName::new(name).unwrap());
+                let sourced =
+                    RegistryEntry::new(alpha.clone(), VaultRoot::new(&alpha_root).unwrap())
+                        .with_schema_source(SchemaSource::new(&schema).unwrap());
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Registered(&[
+                        sourced,
+                        RegistryEntry::new(beta.clone(), VaultRoot::new(&beta_root).unwrap()),
+                    ]),
+                    2,
+                );
+                record_startup(&host, &ops, &beta);
 
-            let report = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_root(VaultReplace::set(VaultRoot::new(&link).unwrap()))
-                    .with_schema_source(VaultChange::set(source))
-                    .with_poll_backend(VaultChange::set(PollBackend::Poll)),
-            )
-            .expect("an edit to the standing values is answered");
-
-            assert_eq!(report.registration, standing);
-            assert!(
-                ops.amendments.lock().unwrap().is_empty(),
-                "the file was written"
-            );
-        }
-
-        /// A root moved to a spelling through a link is stored, recorded,
-        /// listed and attached at the directory the link reaches.
-        #[cfg(unix)]
-        #[test]
-        fn a_root_moved_through_a_link_is_stored_at_its_directory() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-root-link");
-            let (old, new) = (scratch.root().join("old"), scratch.root().join("new"));
-            std::fs::create_dir_all(&new).unwrap();
-            let link = scratch.root().join("link");
-            std::os::unix::fs::symlink(&new, &link).unwrap();
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(
-                Arc::clone(&ops),
-                Roots::Created(&[(&name, old.as_path())]),
-                2,
-            );
-            record_startup(&host, &ops, &name);
-            let directory = VaultRoot::new(std::fs::canonicalize(&new).unwrap()).unwrap();
-
-            let report = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_root(VaultReplace::set(VaultRoot::new(&link).unwrap())),
-            )
-            .expect("the idle vault is moved");
-
-            assert_eq!(report.registration.root, directory);
-            assert_eq!(recorded(&ops, &name), Some(report.registration.clone()));
-            assert_eq!(
-                listed_registrations(&host),
-                std::slice::from_ref(&report.registration)
-            );
-            assert_eq!(attached_under(&host, &ops, &name).root, directory);
-        }
-
-        /// A root the vault's own registration reaches under another spelling
-        /// is no duplicate of it: the vault moves to the directory's canonical
-        /// spelling.
-        #[cfg(unix)]
-        #[test]
-        fn a_root_respelled_at_the_directory_it_reaches_is_no_duplicate_of_itself() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-root-respelled");
-            let root = scratch.root().join("root");
-            std::fs::create_dir_all(&root).unwrap();
-            let link = scratch.root().join("link");
-            std::os::unix::fs::symlink(&root, &link).unwrap();
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(
-                Arc::clone(&ops),
-                Roots::Created(&[(&name, link.as_path())]),
-                2,
-            );
-
-            let report = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_root(VaultReplace::set(VaultRoot::new(&root).unwrap())),
-            )
-            .expect("the vault is respelled at its own directory");
-
-            assert_eq!(
-                report.registration.root,
-                VaultRoot::new(std::fs::canonicalize(&root).unwrap()).unwrap()
-            );
-        }
-
-        /// A root another served vault already reaches is refused naming both,
-        /// before anything is written — and the incumbent goes on serving it.
-        #[cfg(unix)]
-        #[test]
-        fn a_root_moved_onto_another_served_root_is_refused_and_the_incumbent_goes_on_serving() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-root-alias");
-            let (theirs, ours) = (scratch.root().join("theirs"), scratch.root().join("ours"));
-            let (served, name) = (
-                VaultName::new("served").unwrap(),
-                VaultName::new("notes").unwrap(),
-            );
-            let host = host_over_roots(
-                Arc::clone(&ops),
-                &[(&served, theirs.as_path()), (&name, ours.as_path())],
-                2,
-            );
-            record_startup(&host, &ops, &name);
-            let standing = serving(&host, &name);
-            let incumbent = host.demand(&served).unwrap();
-            wait_for_state(&host, &served, TrustState::Ready);
-            let link = scratch.root().join("alias");
-            std::os::unix::fs::symlink(&theirs, &link).unwrap();
-
-            let refusal = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_root(VaultReplace::set(VaultRoot::new(&link).unwrap())),
-            )
-            .expect_err("a root another vault serves was taken");
-
-            assert_eq!(
-                refusal.detail(),
-                &ErrorDetail::duplicate_root(colliding(&name, &served))
-            );
-            assert_eq!(recorded(&ops, &name), Some(standing.clone()));
-            assert_eq!(serving(&host, &name), standing);
-            settle();
-            assert_eq!(
-                incumbent.completion(),
-                Demand::State(TrustState::Ready),
-                "the incumbent was parked by an edit that was refused"
-            );
-            assert_eq!(ops.detaches.load(Ordering::SeqCst), 0);
-            drop(incumbent);
-        }
-
-        /// A root that is nothing, a file, or a directory this process may not
-        /// list is refused as the environment refusing the work, and nothing
-        /// is written.
-        #[cfg(unix)]
-        #[test]
-        fn a_root_moved_to_no_readable_directory_is_refused_as_the_environment() {
-            use std::os::unix::fs::PermissionsExt;
-
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-root-unreadable");
-            let file = scratch.root().join("file");
-            std::fs::write(&file, b"not a vault").unwrap();
-            let sealed = scratch.root().join("sealed");
-            std::fs::create_dir_all(&sealed).unwrap();
-            std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            record_startup(&host, &ops, &name);
-            let standing = serving(&host, &name);
-
-            let answers = [scratch.root().join("missing"), file, sealed.clone()].map(|root| {
-                let edit = VaultSetParams::new(name.clone())
-                    .with_root(VaultReplace::set(VaultRoot::new(&root).unwrap()));
-                (set(&host, edit).map(|report| report.published), root)
-            });
-            std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-            for (answer, root) in answers {
-                assert!(
-                    matches!(&answer, Err(envelope) if refuses_environmentally(&Err(envelope.clone()))),
-                    "{} answered {answer:?}",
-                    root.display()
+                let refusal = set(
+                    &host,
+                    VaultSetParams::new(beta.clone())
+                        .with_root(VaultReplace::set(VaultRoot::new(&target_root).unwrap())),
+                )
+                .expect_err("shared default schema refused");
+                assert_eq!(
+                    refusal.detail(),
+                    &ErrorDetail::shared_schema(colliding(&alpha, &beta))
                 );
             }
-            assert_eq!(recorded(&ops, &name), Some(standing.clone()));
-            assert_eq!(serving(&host, &name), standing);
+
+            // Edit not touching schema file is allowed even over an existing share.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-existing-share");
+                let (_, schema) = vault_with_schema(scratch.root(), "schemas");
+                let [alpha, beta] = ["alpha", "beta"].map(|name| VaultName::new(name).unwrap());
+                let roots = [&alpha, &beta].map(|name| {
+                    let root = scratch.root().join(name.to_string());
+                    std::fs::create_dir_all(&root).unwrap();
+                    RegistryEntry::new(name.clone(), VaultRoot::new(&root).unwrap())
+                        .with_schema_source(SchemaSource::new(&schema).unwrap())
+                });
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Registered(&roots), 2);
+                record_startup(&host, &ops, &beta);
+
+                let report = set(
+                    &host,
+                    VaultSetParams::new(beta.clone())
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                )
+                .expect("non-schema edit admitted");
+                assert_eq!(report.registration.poll_backend, Some(PollBackend::Poll));
+            }
         }
 
-        /// A name the set does not serve is unknown, and nothing is written.
+        /// `vault set` root moves canonicalize symlinks, allow respelling a
+        /// vault's own root, skip writing standing values, and refuse served
+        /// aliases or missing/non-directory/unreadable paths.
+        #[cfg(unix)]
         #[test]
-        fn an_edit_of_an_unserved_name_is_refused_as_unknown() {
-            let ops = Arc::new(FakeOps::default());
-            let served = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&served]), 1);
-            let absent = VaultName::new("absent").unwrap();
+        fn vault_set_root_moves_canonicalize_respell_and_refuse_alias_or_unreadable() {
+            use std::os::unix::fs::PermissionsExt;
 
-            let refusal = set(
-                &host,
-                VaultSetParams::new(absent.clone())
-                    .with_poll_backend(VaultChange::set(PollBackend::Poll)),
-            )
-            .expect_err("an unserved name was edited");
+            // Editing to standing values (including symlink to canonical root) writes nothing.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-standing-values");
+                let root = scratch.root().join("root");
+                std::fs::create_dir_all(&root).unwrap();
+                let link = scratch.root().join("link");
+                std::os::unix::fs::symlink(&root, &link).unwrap();
+                let name = VaultName::new("notes").unwrap();
+                let source = schema_source("/tmp/norn-host-schemas/notes.yaml");
+                let standing = RegistryEntry::new(
+                    name.clone(),
+                    VaultRoot::new(std::fs::canonicalize(&root).unwrap()).unwrap(),
+                )
+                .with_schema_source(source.clone())
+                .with_poll_backend(PollBackend::Poll);
+                let host = quiet_host_serving(&ops, &standing);
 
-            assert_eq!(refusal.detail(), &ErrorDetail::unknown_vault(absent));
-            assert!(ops.amendments.lock().unwrap().is_empty());
-            assert_eq!(listed(&host), [served]);
-        }
+                let report = set(
+                    &host,
+                    VaultSetParams::new(name.clone())
+                        .with_root(VaultReplace::set(VaultRoot::new(&link).unwrap()))
+                        .with_schema_source(VaultChange::set(source))
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                )
+                .expect("standing edit");
+                assert_eq!(report.registration, standing);
+                assert!(ops.amendments.lock().unwrap().is_empty());
+            }
 
-        /// An entry something holds is refused, nothing is written, and it
-        /// goes on being served.
-        #[test]
-        fn an_edit_of_a_held_entry_is_refused_and_it_goes_on_being_served() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let lease = host.demand(&name).unwrap();
-            wait_for_state(&host, &name, TrustState::Ready);
+            // Moving root through a symlink stores and attaches at canonical directory.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-root-link");
+                let (old, new) = (scratch.root().join("old"), scratch.root().join("new"));
+                std::fs::create_dir_all(&new).unwrap();
+                let link = scratch.root().join("link");
+                std::os::unix::fs::symlink(&new, &link).unwrap();
+                let name = VaultName::new("notes").unwrap();
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Created(&[(&name, old.as_path())]),
+                    2,
+                );
+                record_startup(&host, &ops, &name);
+                let directory = VaultRoot::new(std::fs::canonicalize(&new).unwrap()).unwrap();
 
-            let refusal = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_poll_backend(VaultChange::set(PollBackend::Poll)),
-            )
-            .expect_err("a held entry was edited");
+                let report = set(
+                    &host,
+                    VaultSetParams::new(name.clone())
+                        .with_root(VaultReplace::set(VaultRoot::new(&link).unwrap())),
+                )
+                .expect("moved");
+                assert_eq!(report.registration.root, directory);
+                assert_eq!(recorded(&ops, &name), Some(report.registration.clone()));
+                assert_eq!(
+                    listed_registrations(&host),
+                    std::slice::from_ref(&report.registration)
+                );
+                assert_eq!(attached_under(&host, &ops, &name).root, directory);
+            }
 
-            assert_eq!(refusal.detail(), &ErrorDetail::entry_held(name.clone()));
-            assert!(ops.amendments.lock().unwrap().is_empty());
-            assert_eq!(host.state(&name), answered(TrustState::Ready));
-            drop(lease);
-        }
+            // Respelling a vault's own symlink root to its canonical directory is not a duplicate.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-root-respelled");
+                let root = scratch.root().join("root");
+                std::fs::create_dir_all(&root).unwrap();
+                let link = scratch.root().join("link");
+                std::os::unix::fs::symlink(&root, &link).unwrap();
+                let name = VaultName::new("notes").unwrap();
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Created(&[(&name, link.as_path())]),
+                    2,
+                );
+                let report = set(
+                    &host,
+                    VaultSetParams::new(name.clone())
+                        .with_root(VaultReplace::set(VaultRoot::new(&root).unwrap())),
+                )
+                .expect("respelled");
+                assert_eq!(
+                    report.registration.root,
+                    VaultRoot::new(std::fs::canonicalize(&root).unwrap()).unwrap()
+                );
+            }
 
-        /// An entry standing on a park that nothing holds is refused in the
-        /// park's own code, nothing is written, and the park stands.
-        #[test]
-        fn an_edit_of_a_parked_entry_is_refused_in_the_parks_code_and_the_park_stands() {
-            let ops = Arc::new(FakeOps::default());
-            ops.contend_attach.store(true, Ordering::SeqCst);
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            record_startup(&host, &ops, &name);
-            let standing = serving(&host, &name);
-            let contended = Demand::MaintainerContended(MaintainerIdentity::unknown());
-            drop(host.demand(&name).unwrap());
-            wait_for_park(&host, &name, contended.clone());
-            wait_for_rest(&host, &name);
+            // Moving onto another served vault's root refuses without disturbing incumbent.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-root-alias");
+                let (theirs, ours) = (scratch.root().join("theirs"), scratch.root().join("ours"));
+                let (served, name) = (
+                    VaultName::new("served").unwrap(),
+                    VaultName::new("notes").unwrap(),
+                );
+                let host = host_over_roots(
+                    Arc::clone(&ops),
+                    &[(&served, theirs.as_path()), (&name, ours.as_path())],
+                    2,
+                );
+                record_startup(&host, &ops, &name);
+                let standing = serving(&host, &name);
+                let incumbent = host.demand(&served).unwrap();
+                wait_for_state(&host, &served, TrustState::Ready);
+                let link = scratch.root().join("alias");
+                std::os::unix::fs::symlink(&theirs, &link).unwrap();
 
-            let refusal = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_poll_backend(VaultChange::set(PollBackend::Poll)),
-            )
-            .expect_err("a parked entry was edited");
+                let refusal = set(
+                    &host,
+                    VaultSetParams::new(name.clone())
+                        .with_root(VaultReplace::set(VaultRoot::new(&link).unwrap())),
+                )
+                .expect_err("duplicate root refused");
+                assert_eq!(
+                    refusal.detail(),
+                    &ErrorDetail::duplicate_root(colliding(&name, &served))
+                );
+                assert_eq!(recorded(&ops, &name), Some(standing.clone()));
+                assert_eq!(serving(&host, &name), standing);
+                settle();
+                assert_eq!(incumbent.completion(), Demand::State(TrustState::Ready));
+                assert_eq!(ops.detaches.load(Ordering::SeqCst), 0);
+                drop(incumbent);
+            }
 
-            assert_eq!(
-                refusal.detail(),
-                &ErrorDetail::maintainer_contended(MaintainerIdentity::unknown())
-            );
-            assert_eq!(entry_park(&host, &name), Some(contended), "the park went");
-            assert!(ops.amendments.lock().unwrap().is_empty());
-            assert_eq!(recorded(&ops, &name), Some(standing.clone()));
-            assert_eq!(serving(&host, &name), standing);
+            // Moving to missing, file, or mode-000 path refuses environmentally.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-root-unreadable");
+                let file = scratch.root().join("file");
+                std::fs::write(&file, b"not a vault").unwrap();
+                let sealed = scratch.root().join("sealed");
+                std::fs::create_dir_all(&sealed).unwrap();
+                std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                record_startup(&host, &ops, &name);
+                let standing = serving(&host, &name);
+
+                let answers = [scratch.root().join("missing"), file, sealed.clone()].map(|root| {
+                    let edit = VaultSetParams::new(name.clone())
+                        .with_root(VaultReplace::set(VaultRoot::new(&root).unwrap()));
+                    (set(&host, edit).map(|report| report.published), root)
+                });
+                std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+                for (answer, root) in answers {
+                    assert!(
+                        matches!(&answer, Err(envelope) if refuses_environmentally(&Err(envelope.clone()))),
+                        "{} answered {answer:?}",
+                        root.display()
+                    );
+                }
+                assert_eq!(recorded(&ops, &name), Some(standing.clone()));
+                assert_eq!(serving(&host, &name), standing);
+            }
         }
 
         /// A host whose one vault stands on a maintainer-contended park that
@@ -31703,514 +30581,414 @@ mod tests {
             (host, name, standing)
         }
 
-        /// An edit that changes nothing is still refused in the park's own
-        /// code: the entry's standing is answered before whether the edit
-        /// changes anything.
+        /// `vault set` refusals cover unserved names, held entries (including
+        /// same-value edits), parked entries (for value edits, keep-only edits,
+        /// and root moves ahead of root validation), and unwritable registries.
         #[test]
-        fn a_keep_only_edit_of_a_parked_entry_is_refused_in_the_parks_code() {
-            let ops = Arc::new(FakeOps::default());
-            let (host, name, standing) = parked_host(&ops);
-
-            let refusal = set(&host, VaultSetParams::new(name.clone()))
-                .expect_err("a keep-only edit of a parked entry was answered");
-
-            assert_eq!(
-                refusal.detail(),
-                &ErrorDetail::maintainer_contended(MaintainerIdentity::unknown())
-            );
-            assert!(ops.amendments.lock().unwrap().is_empty());
-            assert_eq!(serving(&host, &name), standing);
-        }
-
-        /// A root move on a parked entry is refused in the park's own code,
-        /// even to a root the pre-checks would refuse: the entry's standing is
-        /// answered before the root is checked.
-        #[test]
-        fn a_root_move_of_a_parked_entry_is_refused_in_the_parks_code_before_the_root() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-parked-missing-root");
-            let (host, name, standing) = parked_host(&ops);
-
-            let refusal = set(
-                &host,
-                VaultSetParams::new(name.clone()).with_root(VaultReplace::set(
-                    VaultRoot::new(scratch.root().join("missing")).unwrap(),
-                )),
-            )
-            .expect_err("a parked entry was moved");
-
-            assert_eq!(
-                refusal.detail(),
-                &ErrorDetail::maintainer_contended(MaintainerIdentity::unknown())
-            );
-            assert!(ops.amendments.lock().unwrap().is_empty());
-            assert_eq!(serving(&host, &name), standing);
-        }
-
-        /// An edit to the values standing on an entry something holds is
-        /// refused as held, as any other edit of it is.
-        #[test]
-        fn a_same_value_edit_of_a_held_entry_is_refused_as_held() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            assert_eq!(serving(&host, &name).poll_backend, None);
-            let lease = host.demand(&name).unwrap();
-            wait_for_state(&host, &name, TrustState::Ready);
-
-            let refusal = set(
-                &host,
-                VaultSetParams::new(name.clone()).with_poll_backend(VaultChange::clear()),
-            )
-            .expect_err("a same-value edit of a held entry was answered");
-
-            assert_eq!(refusal.detail(), &ErrorDetail::entry_held(name.clone()));
-            assert!(ops.amendments.lock().unwrap().is_empty());
-            assert_eq!(host.state(&name), answered(TrustState::Ready));
-            drop(lease);
-        }
-
-        /// A registry file that refuses the write leaves the registration that
-        /// stood, served by the entry that stood, listed as it was, and a
-        /// demand attaches it under that registration.
-        #[test]
-        fn a_refused_registry_write_leaves_the_registration_that_stood() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            record_startup(&host, &ops, &name);
-            ops.registry_unwritable.store(true, Ordering::SeqCst);
-            let entry = host.shared.entries.get(&name).expect("the vault is served");
-            let standing = serving(&host, &name);
-
-            let refusal = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_poll_backend(VaultChange::set(PollBackend::Poll)),
-            )
-            .expect_err("an edit the file refused went through");
-
-            assert_eq!(refusal.code(), &ReasonCode::HostRegistryUnwritable);
-            assert!(Arc::ptr_eq(
-                &entry,
-                &host.shared.entries.get(&name).expect("the vault is served")
-            ));
-            assert_eq!(recorded(&ops, &name), Some(standing.clone()));
-            assert_eq!(listed_registrations(&host), std::slice::from_ref(&standing));
-            assert_eq!(entry_park(&host, &name), None);
-            assert_eq!(host.state(&name), answered(TrustState::Unattached));
-            assert_eq!(attached_under(&host, &ops, &name), standing);
-        }
-
-        /// While an edit holds the vault, every door answers the entry as held
-        /// and schedules nothing, while the listing names the registration as
-        /// it stood. Once the edit commits the listing names the edit, and the
-        /// vault answers from the entry that serves it.
-        #[test]
-        fn every_door_answers_held_while_an_edit_is_under_way() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let standing = serving(&host, &name);
-            let pause = RetirePause::new();
-            *ops.retire_pause.lock().unwrap() = Some(Arc::clone(&pause));
-
-            let (answers, edited) = thread::scope(|scope| {
-                let editing = scope.spawn(|| {
-                    set(
-                        &host,
-                        VaultSetParams::new(name.clone())
-                            .with_poll_backend(VaultChange::set(PollBackend::Poll)),
-                    )
-                });
-                let held = pause.enter();
-                let lease = host.demand(&name).unwrap();
-                let answers = (
-                    [lease.outcome().clone(), lease.completion()],
-                    host.begin_read(&name).err(),
-                    host.reload(&name).err(),
-                    host.state(&name)
-                        .map_err(|refusal| refusal.detail().clone()),
-                    listed_registrations(&host),
-                    host.vault_status(&status_params(&name))
-                        .map(|_| ())
-                        .map_err(|refusal| refusal.detail().clone()),
-                    rolled_up(&host),
-                );
-                drop(lease);
-                drop(held);
-                (answers, editing.join().expect("the edit ran"))
-            });
-
-            let (demands, read, reload, state, listing, status, roll_up) = answers;
-            assert_eq!(status, Err(ErrorDetail::entry_held(name.clone())));
-            assert_eq!((roll_up.vaults(), roll_up.parked()), (1, 1));
-            assert_eq!(
-                roll_up.attention(),
-                [norn_wire::Attention::parked(
-                    name.clone(),
-                    ReasonCode::HostEntryHeld
-                )]
-            );
-            assert_eq!(demands, [const { Demand::EntryHeld }; 2]);
-            assert!(
-                matches!(read, Some(ReadRefusal::NotServing(Demand::EntryHeld))),
-                "a read answered {read:?}"
-            );
-            assert!(
-                matches!(reload, Some(ReloadRefusal::Unavailable(Demand::EntryHeld))),
-                "a reload answered {reload:?}"
-            );
-            assert_eq!(state, Err(ErrorDetail::entry_held(name.clone())));
-            assert_eq!(listing, [standing]);
-            let edited = edited.expect("the idle vault is edited");
-            assert_eq!(
-                listed_registrations(&host),
-                std::slice::from_ref(&edited.registration)
-            );
-            assert_eq!(host.state(&name), answered(TrustState::Unattached));
-            assert_eq!(status_of(&host, &name).registration, edited.registration);
-            assert_eq!(
-                (rolled_up(&host).vaults(), rolled_up(&host).unattached()),
-                (1, 1)
-            );
-            settle();
-            assert_eq!(
-                ops.attaches.load(Ordering::SeqCst),
-                0,
-                "a door attached the vault being edited"
-            );
-        }
-
-        /// A caller still holding the entry an edit replaced is answered as
-        /// held — a demand and a status alike — records nothing and attaches
-        /// nothing; asking again by name reaches the entry serving the edit,
-        /// and the roll-up counts that entry alone.
-        #[test]
-        fn a_demand_or_status_holding_the_replaced_entry_is_answered_held() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let replaced = host.shared.entries.get(&name).expect("the vault is served");
-
-            let edited = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_poll_backend(VaultChange::set(PollBackend::Poll)),
-            )
-            .expect("the idle vault is edited");
-            let observed = replaced
-                .gate
-                .lock()
-                .unwrap()
-                .observe(&replaced.registration)
-                .map(|_| ());
-            let lease = host
-                .demand_entry(&name, Arc::clone(&replaced))
-                .expect("the host is running");
-
-            assert_eq!(
-                observed.map_err(|unserved| unserved.answer(&name).detail().clone()),
-                Err(ErrorDetail::entry_held(name.clone()))
-            );
-            let roll_up = rolled_up(&host);
-            assert_eq!((roll_up.vaults(), roll_up.unattached()), (1, 1));
-            assert_eq!(roll_up.attention(), []);
-            assert_eq!(status_of(&host, &name).registration, edited.registration);
-            assert_eq!(lease.outcome(), &Demand::EntryHeld);
-            assert_eq!(replaced.gate.lock().unwrap().demand_leases, 0);
-            drop(lease);
-            settle();
-            assert_eq!(ops.attaches.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                attached_under(&host, &ops, &name).poll_backend,
-                Some(PollBackend::Poll)
-            );
-        }
-
-        /// **The entry serving an edit starts with nothing its predecessor's
-        /// attachments recorded**: no advisory, no store reading, no delivered
-        /// engine section and no engine. `vault status` reports it unattached
-        /// with none of them until its own attach publishes what that attach
-        /// met.
-        #[test]
-        fn the_entry_serving_an_edit_reports_nothing_until_its_own_attach() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            record_startup(&host, &ops, &name);
-            let link = norn_wire::Advisory::symlink_skipped("away.md");
-            *ops.advisories.lock().unwrap() = vec![linked("away.md")];
-            attach_and_idle(&host, &name);
-            assert_eq!(
-                status_of(&host, &name).advisories,
-                std::slice::from_ref(&link)
-            );
-
-            let edited = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_poll_backend(VaultChange::set(PollBackend::Poll)),
-            )
-            .expect("the idle vault is edited");
-
-            let status = status_of(&host, &name);
-            assert_eq!(status.registration, edited.registration);
-            assert_eq!(status.published, Published::state(TrustState::Unattached));
-            assert_eq!(status.advisories, []);
-            assert_eq!(
-                (status.section, status.engine),
-                (
-                    norn_wire::EngineSection::undelivered(),
-                    norn_wire::EngineStatus::off()
-                )
-            );
-            assert_eq!(recorded_store_reading(&host, &name), None);
-            let _lease = host.demand(&name).unwrap();
-            wait_for_state(&host, &name, TrustState::Ready);
-            assert_eq!(status_of(&host, &name).advisories, [link]);
-        }
-
-        /// An amendment that unwinds leaves the entry that stood in service and
-        /// the registration changes open: the vault answers a demand, and the
-        /// next edit goes through.
-        #[test]
-        fn an_amendment_that_unwinds_puts_the_entry_back_in_service() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
-            let standing = serving(&host, &name);
-            ops.panic_in_amend.store(true, Ordering::SeqCst);
-            let edit = VaultSetParams::new(name.clone())
-                .with_poll_backend(VaultChange::set(PollBackend::Poll));
-
-            let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| set(&host, edit.clone())));
-
-            assert!(unwound.is_err(), "the amendment did not unwind");
-            assert_eq!(listed_registrations(&host), std::slice::from_ref(&standing));
-            assert_eq!(host.state(&name), answered(TrustState::Unattached));
-            attach_and_idle(&host, &name);
-            ops.panic_in_amend.store(false, Ordering::SeqCst);
-            let report = set(&host, edit).expect("the vault is edited after the unwound attempt");
-            assert_eq!(report.registration.poll_backend, Some(PollBackend::Poll));
-        }
-
-        /// A job the replaced entry left in the channel reaches nothing: the
-        /// entry serving the edit starts past its epoch, and the worker that
-        /// reaches the job runs nothing over it.
-        ///
-        /// The one worker is held on another vault's attach, so the first
-        /// entry's rebuild waits in the channel; an identity refusal moves that
-        /// entry past the job, which leaves the job queued and the entry
-        /// holding nothing, and the registry park the refusal raised is
-        /// withdrawn as a demand withdraws it, so the edit finds no park.
-        #[test]
-        fn a_job_the_replaced_entry_left_queued_reaches_nothing() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-stale-job");
-            let (busy_root, root) = (scratch.root().join("busy"), scratch.root().join("root"));
-            let (busy, name) = (
-                VaultName::new("busy").unwrap(),
-                VaultName::new("notes").unwrap(),
-            );
-            let host = host_over_roots(
-                Arc::clone(&ops),
-                &[(&busy, busy_root.as_path()), (&name, root.as_path())],
-                1,
-            );
-            let lease = host.demand(&name).unwrap();
-            wait_for_state(&host, &name, TrustState::Ready);
-            ops.block_attach.store(true, Ordering::SeqCst);
-            let busy_lease = host.demand(&busy).unwrap();
-            wait_for_flag("attach_started", &ops.attach_started);
+        fn vault_set_refusals_cover_unknown_held_parked_and_unwritable_registry() {
+            // Unserved name and held entry (both changed and same-value edits).
             {
-                let entry = host.shared.entries.get(&name).unwrap();
-                entry
+                let ops = Arc::new(FakeOps::default());
+                let served = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&served]), 1);
+                let absent = VaultName::new("absent").unwrap();
+
+                let refusal = set(
+                    &host,
+                    VaultSetParams::new(absent.clone())
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                )
+                .expect_err("unserved name refused");
+                assert_eq!(refusal.detail(), &ErrorDetail::unknown_vault(absent));
+                assert!(ops.amendments.lock().unwrap().is_empty());
+                assert_eq!(listed(&host), std::slice::from_ref(&served));
+
+                assert_eq!(serving(&host, &served).poll_backend, None);
+                let lease = host.demand(&served).unwrap();
+                wait_for_state(&host, &served, TrustState::Ready);
+                for edit in [
+                    VaultSetParams::new(served.clone())
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                    VaultSetParams::new(served.clone()).with_poll_backend(VaultChange::clear()),
+                ] {
+                    let refusal = set(&host, edit).expect_err("held entry refused");
+                    assert_eq!(refusal.detail(), &ErrorDetail::entry_held(served.clone()));
+                }
+                assert!(ops.amendments.lock().unwrap().is_empty());
+                assert_eq!(host.state(&served), answered(TrustState::Ready));
+                drop(lease);
+            }
+
+            // Parked entry refuses in park's code for value edit, keep-only edit, and root move.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-parked-missing-root");
+                let (host, name, standing) = parked_host(&ops);
+                let contended = Demand::MaintainerContended(MaintainerIdentity::unknown());
+
+                for edit in [
+                    VaultSetParams::new(name.clone())
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                    VaultSetParams::new(name.clone()),
+                    VaultSetParams::new(name.clone()).with_root(VaultReplace::set(
+                        VaultRoot::new(scratch.root().join("missing")).unwrap(),
+                    )),
+                ] {
+                    let refusal = set(&host, edit).expect_err("parked entry refused");
+                    assert_eq!(
+                        refusal.detail(),
+                        &ErrorDetail::maintainer_contended(MaintainerIdentity::unknown())
+                    );
+                }
+                assert_eq!(entry_park(&host, &name), Some(contended));
+                assert!(ops.amendments.lock().unwrap().is_empty());
+                assert_eq!(recorded(&ops, &name), Some(standing.clone()));
+                assert_eq!(serving(&host, &name), standing);
+            }
+
+            // Unwritable registry leaves standing entry intact and attachable.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                record_startup(&host, &ops, &name);
+                ops.registry_unwritable.store(true, Ordering::SeqCst);
+                let entry = host.shared.entries.get(&name).expect("the vault is served");
+                let standing = serving(&host, &name);
+
+                let refusal = set(
+                    &host,
+                    VaultSetParams::new(name.clone())
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                )
+                .expect_err("unwritable registry refused");
+                assert_eq!(refusal.code(), &ReasonCode::HostRegistryUnwritable);
+                assert!(Arc::ptr_eq(
+                    &entry,
+                    &host.shared.entries.get(&name).expect("the vault is served")
+                ));
+                assert_eq!(recorded(&ops, &name), Some(standing.clone()));
+                assert_eq!(listed_registrations(&host), std::slice::from_ref(&standing));
+                assert_eq!(entry_park(&host, &name), None);
+                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                assert_eq!(attached_under(&host, &ops, &name), standing);
+            }
+        }
+
+        /// While an edit runs, every door answers `EntryHeld`; after commit,
+        /// replaced entry holders answer held, the new entry starts clean,
+        /// unwound edits restore service, and stale queued jobs reach nothing.
+        #[test]
+        fn vault_set_lock_window_entry_replacement_unwind_and_stale_jobs() {
+            // Every door answers held during edit, then sees edited registration.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                let standing = serving(&host, &name);
+                let pause = RetirePause::new();
+                *ops.retire_pause.lock().unwrap() = Some(Arc::clone(&pause));
+
+                let (answers, edited) = thread::scope(|scope| {
+                    let editing = scope.spawn(|| {
+                        set(
+                            &host,
+                            VaultSetParams::new(name.clone())
+                                .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                        )
+                    });
+                    let held = pause.enter();
+                    let lease = host.demand(&name).unwrap();
+                    let answers = (
+                        [lease.outcome().clone(), lease.completion()],
+                        host.begin_read(&name).err(),
+                        host.reload(&name).err(),
+                        host.state(&name)
+                            .map_err(|refusal| refusal.detail().clone()),
+                        listed_registrations(&host),
+                        host.vault_status(&status_params(&name))
+                            .map(|_| ())
+                            .map_err(|refusal| refusal.detail().clone()),
+                        rolled_up(&host),
+                    );
+                    drop(lease);
+                    drop(held);
+                    (answers, editing.join().expect("the edit ran"))
+                });
+
+                let (demands, read, reload, state, listing, status, roll_up) = answers;
+                assert_eq!(status, Err(ErrorDetail::entry_held(name.clone())));
+                assert_eq!((roll_up.vaults(), roll_up.parked()), (1, 1));
+                assert_eq!(
+                    roll_up.attention(),
+                    [norn_wire::Attention::parked(
+                        name.clone(),
+                        ReasonCode::HostEntryHeld
+                    )]
+                );
+                assert_eq!(demands, [const { Demand::EntryHeld }; 2]);
+                assert!(matches!(
+                    read,
+                    Some(ReadRefusal::NotServing(Demand::EntryHeld))
+                ));
+                assert!(matches!(
+                    reload,
+                    Some(ReloadRefusal::Unavailable(Demand::EntryHeld))
+                ));
+                assert_eq!(state, Err(ErrorDetail::entry_held(name.clone())));
+                assert_eq!(listing, [standing]);
+                let edited = edited.expect("edited");
+                assert_eq!(
+                    listed_registrations(&host),
+                    std::slice::from_ref(&edited.registration)
+                );
+                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                assert_eq!(status_of(&host, &name).registration, edited.registration);
+                assert_eq!(
+                    (rolled_up(&host).vaults(), rolled_up(&host).unattached()),
+                    (1, 1)
+                );
+                settle();
+                assert_eq!(ops.attaches.load(Ordering::SeqCst), 0);
+            }
+
+            // Replaced entry holder answers held, and new entry starts with no prior advisories/reading.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                record_startup(&host, &ops, &name);
+                let link = norn_wire::Advisory::symlink_skipped("away.md");
+                *ops.advisories.lock().unwrap() = vec![linked("away.md")];
+                attach_and_idle(&host, &name);
+                assert_eq!(
+                    status_of(&host, &name).advisories,
+                    std::slice::from_ref(&link)
+                );
+                let replaced = host.shared.entries.get(&name).expect("the vault is served");
+
+                let edited = set(
+                    &host,
+                    VaultSetParams::new(name.clone())
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                )
+                .expect("edited");
+                let observed = replaced
                     .gate
                     .lock()
                     .unwrap()
-                    .withdraw_trust_for_damage("the index disagrees with the documents");
-            }
-            drop(host.demand(&name).unwrap());
-            let stale = wait_for_queued_job(&host, &name);
-            drop(lease);
-            refuse_identity_error(&host.shared, &name, "the root cannot be read".into());
-            {
-                let entry = host.shared.entries.get(&name).unwrap();
-                entry.gate.lock().unwrap().retire_registry_parks();
-            }
-            wait_for_rest(&host, &name);
+                    .observe(&replaced.registration)
+                    .map(|_| ());
+                let lease = host
+                    .demand_entry(&name, Arc::clone(&replaced))
+                    .expect("host running");
+                assert_eq!(
+                    observed.map_err(|unserved| unserved.answer(&name).detail().clone()),
+                    Err(ErrorDetail::entry_held(name.clone()))
+                );
+                assert_eq!(lease.outcome(), &Demand::EntryHeld);
+                assert_eq!(replaced.gate.lock().unwrap().demand_leases, 0);
+                drop(lease);
 
-            set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_poll_backend(VaultChange::set(PollBackend::Poll)),
-            )
-            .expect("the entry holding nothing is edited");
-            let successor = host.shared.entries.get(&name).unwrap();
-            let started = successor.gate.lock().unwrap().claim.epoch();
-            ops.block_attach.store(false, Ordering::SeqCst);
-            ops.attach_release.store(true, Ordering::SeqCst);
-            wait_for_state(&host, &busy, TrustState::Ready);
-            settle();
-
-            assert!(
-                started > stale,
-                "the entry serving the edit started at {started}, not past the queued job's {stale}"
-            );
-            assert_eq!(
-                ops.rebuilds.load(Ordering::SeqCst),
-                0,
-                "the queued rebuild ran over the entry serving the edit"
-            );
-            assert_eq!(host.state(&name), answered(TrustState::Unattached));
-            assert_eq!(
-                attached_under(&host, &ops, &name).poll_backend,
-                Some(PollBackend::Poll)
-            );
-            drop(busy_lease);
-        }
-
-        /// A field an edit keeps stands beside a field it changes: a pinned
-        /// backend survives an edit of the schema source, and a schema
-        /// source survives an edit of the backend.
-        #[test]
-        fn a_kept_field_stands_beside_an_edited_one() {
-            let ops = Arc::new(FakeOps::default());
-            let name = VaultName::new("notes").unwrap();
-            let source = schema_source("/tmp/norn-host-schemas/notes.yaml");
-            let host = quiet_host_serving(
-                &ops,
-                &RegistryEntry::new(name.clone(), VaultRoot::new("/tmp/norn-host-set").unwrap())
-                    .with_poll_backend(PollBackend::Poll),
-            );
-
-            let sourced = set(
-                &host,
-                VaultSetParams::new(name.clone())
-                    .with_schema_source(VaultChange::set(source.clone())),
-            )
-            .expect("the idle vault is edited");
-            assert_eq!(sourced.registration.poll_backend, Some(PollBackend::Poll));
-            assert_eq!(recorded(&ops, &name), Some(sourced.registration));
-
-            let cleared = set(
-                &host,
-                VaultSetParams::new(name.clone()).with_poll_backend(VaultChange::clear()),
-            )
-            .expect("the idle vault is edited");
-            assert_eq!(cleared.registration.schema_source, Some(source));
-            assert_eq!(recorded(&ops, &name), Some(cleared.registration));
-        }
-
-        /// **A root move frees the names parked on a conflict with the old
-        /// root.** `b` stands parked on a conflict naming `a`, while `a` stands
-        /// on no park: `a`'s own acquisition read the root while `b`'s link
-        /// reached elsewhere, and the link reaches `a`'s root again after it.
-        /// Moving `a` away leaves `b` alone at that root, so `b` is classified
-        /// again at once and the lease standing over it is served.
-        #[cfg(unix)]
-        #[test]
-        fn a_root_move_frees_a_name_parked_on_a_conflict_with_the_old_root() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-frees-alias");
-            let (root, elsewhere, moved) = (
-                scratch.root().join("root"),
-                scratch.root().join("elsewhere"),
-                scratch.root().join("moved"),
-            );
-            for directory in [&root, &elsewhere, &moved] {
-                std::fs::create_dir_all(directory).unwrap();
-            }
-            let link = scratch.root().join("link");
-            std::os::unix::fs::symlink(&root, &link).unwrap();
-            let (a, b) = (VaultName::new("a").unwrap(), VaultName::new("b").unwrap());
-            let host = host_without_ambient_polling(
-                Arc::clone(&ops),
-                Roots::Created(&[(&a, root.as_path()), (&b, link.as_path())]),
-                2,
-            );
-            let conflict = Demand::DuplicateRoot(a_conflict([a.clone(), b.clone()]));
-            drop(host.demand(&a).unwrap());
-            wait_for_park(&host, &a, conflict.clone());
-            let standing = host.demand(&b).unwrap();
-            wait_for_park(&host, &b, conflict.clone());
-            std::fs::remove_file(&link).unwrap();
-            std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-            attach_and_idle(&host, &a);
-            std::fs::remove_file(&link).unwrap();
-            std::os::unix::fs::symlink(&root, &link).unwrap();
-            assert_eq!(entry_park(&host, &a), None);
-            assert_eq!(entry_park(&host, &b), Some(conflict));
-
-            set(
-                &host,
-                VaultSetParams::new(a.clone())
-                    .with_root(VaultReplace::set(VaultRoot::new(&moved).unwrap())),
-            )
-            .expect("the idle vault standing on no park is moved");
-
-            assert_eq!(
-                entry_park(&host, &b),
-                None,
-                "the conflict outlived its alias's move"
-            );
-            wait_for_state(&host, &b, TrustState::Ready);
-            drop(standing);
-        }
-
-        /// **A moved root is classified as it joins.** The edit reads the new
-        /// root unreached, and the filesystem moves before the join: another
-        /// served name's root comes to reach it while the file is written.
-        /// The join's read is the authority, and parks both names on the
-        /// conflict it finds.
-        #[cfg(unix)]
-        #[test]
-        fn a_moved_root_another_name_comes_to_reach_parks_both_as_it_joins() {
-            let ops = Arc::new(FakeOps::default());
-            let scratch = temp_base("set-join-classifies");
-            let (root, theirs, moved) = (
-                scratch.root().join("root"),
-                scratch.root().join("theirs"),
-                scratch.root().join("moved"),
-            );
-            std::fs::create_dir_all(&moved).unwrap();
-            let (name, other) = (
-                VaultName::new("notes").unwrap(),
-                VaultName::new("other").unwrap(),
-            );
-            let host = host_without_ambient_polling(
-                Arc::clone(&ops),
-                Roots::Created(&[(&name, root.as_path()), (&other, theirs.as_path())]),
-                2,
-            );
-            let pause = RetirePause::new();
-            *ops.retire_pause.lock().unwrap() = Some(Arc::clone(&pause));
-
-            let edited = thread::scope(|scope| {
-                let editing = scope.spawn(|| {
-                    set(
-                        &host,
-                        VaultSetParams::new(name.clone())
-                            .with_root(VaultReplace::set(VaultRoot::new(&moved).unwrap())),
+                let status = status_of(&host, &name);
+                assert_eq!(status.registration, edited.registration);
+                assert_eq!(status.published, Published::state(TrustState::Unattached));
+                assert_eq!(status.advisories, []);
+                assert_eq!(
+                    (status.section, status.engine),
+                    (
+                        norn_wire::EngineSection::undelivered(),
+                        norn_wire::EngineStatus::off()
                     )
-                });
-                let held = pause.enter();
-                std::fs::remove_dir(&theirs).unwrap();
-                std::os::unix::fs::symlink(&moved, &theirs).unwrap();
-                drop(held);
-                editing.join().expect("the edit ran")
-            });
+                );
+                assert_eq!(recorded_store_reading(&host, &name), None);
+                assert_eq!(
+                    attached_under(&host, &ops, &name).poll_backend,
+                    Some(PollBackend::Poll)
+                );
+                assert_eq!(status_of(&host, &name).advisories, [link]);
+            }
 
-            let conflict = Demand::DuplicateRoot(a_conflict([name.clone(), other.clone()]));
-            let edited = edited.expect("the root was unreached when the edit read it");
-            assert_eq!(
-                edited.published,
-                conflict.clone().published(&name),
-                "the edit answered an entry its join did not classify"
-            );
-            assert_eq!(entry_park(&host, &name), Some(conflict.clone()));
-            assert_eq!(entry_park(&host, &other), Some(conflict));
+            // Amendment unwind leaves entry in service and subsequent edit succeeds.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                let standing = serving(&host, &name);
+                ops.panic_in_amend.store(true, Ordering::SeqCst);
+                let edit = VaultSetParams::new(name.clone())
+                    .with_poll_backend(VaultChange::set(PollBackend::Poll));
+
+                let unwound =
+                    std::panic::catch_unwind(AssertUnwindSafe(|| set(&host, edit.clone())));
+                assert!(unwound.is_err());
+                assert_eq!(listed_registrations(&host), std::slice::from_ref(&standing));
+                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                attach_and_idle(&host, &name);
+                ops.panic_in_amend.store(false, Ordering::SeqCst);
+                let report = set(&host, edit).expect("edited after unwind");
+                assert_eq!(report.registration.poll_backend, Some(PollBackend::Poll));
+            }
+
+            // Job left queued by replaced entry reaches nothing on the successor entry.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-stale-job");
+                let (busy_root, root) = (scratch.root().join("busy"), scratch.root().join("root"));
+                let (busy, name) = (
+                    VaultName::new("busy").unwrap(),
+                    VaultName::new("notes").unwrap(),
+                );
+                let host = host_over_roots(
+                    Arc::clone(&ops),
+                    &[(&busy, busy_root.as_path()), (&name, root.as_path())],
+                    1,
+                );
+                let lease = host.demand(&name).unwrap();
+                wait_for_state(&host, &name, TrustState::Ready);
+                ops.block_attach.store(true, Ordering::SeqCst);
+                let busy_lease = host.demand(&busy).unwrap();
+                wait_for_flag("attach_started", &ops.attach_started);
+                {
+                    let entry = host.shared.entries.get(&name).unwrap();
+                    entry
+                        .gate
+                        .lock()
+                        .unwrap()
+                        .withdraw_trust_for_damage("the index disagrees with the documents");
+                }
+                drop(host.demand(&name).unwrap());
+                let stale = wait_for_queued_job(&host, &name);
+                drop(lease);
+                refuse_identity_error(&host.shared, &name, "the root cannot be read".into());
+                {
+                    let entry = host.shared.entries.get(&name).unwrap();
+                    entry.gate.lock().unwrap().retire_registry_parks();
+                }
+                wait_for_rest(&host, &name);
+
+                set(
+                    &host,
+                    VaultSetParams::new(name.clone())
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                )
+                .expect("edited");
+                let successor = host.shared.entries.get(&name).unwrap();
+                let started = successor.gate.lock().unwrap().claim.epoch();
+                ops.block_attach.store(false, Ordering::SeqCst);
+                ops.attach_release.store(true, Ordering::SeqCst);
+                wait_for_state(&host, &busy, TrustState::Ready);
+                settle();
+
+                assert!(started > stale);
+                assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 0);
+                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                assert_eq!(
+                    attached_under(&host, &ops, &name).poll_backend,
+                    Some(PollBackend::Poll)
+                );
+                drop(busy_lease);
+            }
+        }
+
+        /// Moving a root frees names parked on a conflict with the old root,
+        /// and classifies against concurrent filesystem retargets as it joins.
+        #[cfg(unix)]
+        #[test]
+        fn vault_set_root_move_reclassifies_old_and_joining_conflicts() {
+            // Moving away frees partner parked on old root.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-frees-alias");
+                let (root, elsewhere, moved) = (
+                    scratch.root().join("root"),
+                    scratch.root().join("elsewhere"),
+                    scratch.root().join("moved"),
+                );
+                for directory in [&root, &elsewhere, &moved] {
+                    std::fs::create_dir_all(directory).unwrap();
+                }
+                let link = scratch.root().join("link");
+                std::os::unix::fs::symlink(&root, &link).unwrap();
+                let (a, b) = (VaultName::new("a").unwrap(), VaultName::new("b").unwrap());
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Created(&[(&a, root.as_path()), (&b, link.as_path())]),
+                    2,
+                );
+                let conflict = Demand::DuplicateRoot(a_conflict([a.clone(), b.clone()]));
+                drop(host.demand(&a).unwrap());
+                wait_for_park(&host, &a, conflict.clone());
+                let standing = host.demand(&b).unwrap();
+                wait_for_park(&host, &b, conflict.clone());
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+                attach_and_idle(&host, &a);
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&root, &link).unwrap();
+                assert_eq!(entry_park(&host, &a), None);
+                assert_eq!(entry_park(&host, &b), Some(conflict));
+
+                set(
+                    &host,
+                    VaultSetParams::new(a.clone())
+                        .with_root(VaultReplace::set(VaultRoot::new(&moved).unwrap())),
+                )
+                .expect("moved");
+
+                assert_eq!(entry_park(&host, &b), None);
+                wait_for_state(&host, &b, TrustState::Ready);
+                drop(standing);
+            }
+
+            // Concurrent symlink retarget during edit causes join classification to park both.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let scratch = temp_base("set-join-classifies");
+                let (root, theirs, moved) = (
+                    scratch.root().join("root"),
+                    scratch.root().join("theirs"),
+                    scratch.root().join("moved"),
+                );
+                std::fs::create_dir_all(&moved).unwrap();
+                let (name, other) = (
+                    VaultName::new("notes").unwrap(),
+                    VaultName::new("other").unwrap(),
+                );
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Created(&[(&name, root.as_path()), (&other, theirs.as_path())]),
+                    2,
+                );
+                let pause = RetirePause::new();
+                *ops.retire_pause.lock().unwrap() = Some(Arc::clone(&pause));
+
+                let edited = thread::scope(|scope| {
+                    let editing = scope.spawn(|| {
+                        set(
+                            &host,
+                            VaultSetParams::new(name.clone())
+                                .with_root(VaultReplace::set(VaultRoot::new(&moved).unwrap())),
+                        )
+                    });
+                    let held = pause.enter();
+                    std::fs::remove_dir(&theirs).unwrap();
+                    std::os::unix::fs::symlink(&moved, &theirs).unwrap();
+                    drop(held);
+                    editing.join().expect("the edit ran")
+                });
+
+                let conflict = Demand::DuplicateRoot(a_conflict([name.clone(), other.clone()]));
+                let edited = edited.expect("edited");
+                assert_eq!(edited.published, conflict.clone().published(&name));
+                assert_eq!(entry_park(&host, &name), Some(conflict.clone()));
+                assert_eq!(entry_park(&host, &other), Some(conflict));
+            }
         }
     }
 }

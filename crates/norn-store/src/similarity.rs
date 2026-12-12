@@ -138,42 +138,28 @@ pub fn required_shared(t: usize) -> usize {
 mod tests {
     use super::*;
 
-    /// An adjacent transposition costs one edit over Unicode characters.
+    /// Adjacent transposition, distance bounds, and OSA's single-edit-per-substring rule.
     #[test]
-    fn an_adjacent_transposition_is_one_edit() {
+    fn osa_distance_transposition_bounds_and_single_edit_rule() {
         assert_eq!(osa_distance(&['é', 'a'], &['a', 'é'], 1), Some(1));
-    }
-
-    /// A distance beyond the requested bound has no answer.
-    #[test]
-    fn the_distance_bound_answers_none_past_it() {
         assert_eq!(osa_distance(&['a'], &['b', 'c', 'd'], 1), None);
         assert_eq!(osa_distance(&['a', 'b'], &['c', 'd'], 1), None);
         assert_eq!(osa_distance(&['a', 'b'], &['c', 'd'], 2), Some(2));
-    }
-
-    /// OSA cannot edit a substring twice as unrestricted Damerau can.
-    #[test]
-    fn a_substring_cannot_be_edited_twice() {
         assert_eq!(osa_distance(&['c', 'a'], &['a', 'b', 'c'], 3), Some(3));
     }
 
     #[test]
-    fn padding_and_set_shape() {
+    fn trigrams_and_nfc_lowercase_folding() {
         assert_eq!(
             trigrams("ab"),
             ["  a", " ab", "ab "].map(String::from).into()
         );
-    }
-
-    #[test]
-    fn fold_is_nfc_then_character_lowercase() {
         assert_eq!(fold("E\u{301}COLE"), fold("École"));
         assert_eq!(fold("ABC"), "abc");
     }
 
     #[test]
-    fn jaccard_of_a_known_pair() {
+    fn jaccard_cutoff_and_required_shared_lower_bound() {
         let left = ["abc", "bcd", "cde"].map(String::from).into();
         let right = ["abc", "bcd", "def"].map(String::from).into();
         let score = jaccard(&left, &right);
@@ -181,13 +167,7 @@ mod tests {
         assert!(score.reaches_cutoff());
         assert_eq!(score.to_string(), "0.50");
         assert_eq!(score, jaccard_counts(1, 1, 2));
-    }
 
-    /// No leaf-stem length ceiling exists, so the premise, not the sampled range, carries
-    /// the claim: CUTOFF.shared >= 1 makes t * shared >= 1 for t >= 1, so its ceiling quotient
-    /// is at least 1.
-    #[test]
-    fn required_shared_is_positive_for_nonempty_sets() {
         const { assert!(CUTOFF.shared >= 1) };
         for t in 1..=100 {
             assert!(required_shared(t) >= 1);
