@@ -1713,9 +1713,10 @@ convenience:
   configuration inside a vault is making a vault request, so its disposition belongs to
   the **verb charter** — not to the machine-local verb set.
 - **The shipped CLI uses Rust Loom.** All direct Loom dependencies use one exact
-  Git revision recorded with the lockfile. Loom owns parsing, routing and rendering.
-  Keep shared presentation policy in `norn-console` and domain-specific choices in
-  `norn-client`. Developer tools keep their own argument parsers.
+  Git revision recorded with the lockfile. Loom parses and routes commands.
+  `norn-console` owns the single rendering boundary and adapts Loom's views and
+  diagnostics. `norn-client` projects wire types onto those views. Developer tools
+  keep their own argument parsers.
 
 ### Dependency allowlist
 
