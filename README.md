@@ -22,9 +22,11 @@ norn --vault notes count --by status
 norn count --vault notes --by status --eq type:article --format json
 ```
 
-The default table quotes text. `(absent)` means the document has no scalar
-value for that field. A document with several values can appear in several
-groups, so adding the counts can overstate the number of documents.
+The default table quotes text. The `(absent)` group includes documents with
+no scalar value for the field and those whose value cannot be read as the
+type the vault uses to order that field. A document with several values can
+appear in several groups, so adding the counts can overstate the number of
+documents.
 
 Use `--limit` to bound a page and `--cursor` to continue it. JSON includes
 the complete answer. With `--format jsonl`, each group gets one row line and

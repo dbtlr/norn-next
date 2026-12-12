@@ -29,11 +29,11 @@
 //! `_exit`. The kernel frees `serve.lock` and every maintainer lock with the
 //! process, and a store left mid-write recovers through the heal path.
 //!
-//! **Exit statuses.** 0 after a drain a signal, a drain request or the idle
+//! **Host exit statuses.** 0 after a drain a signal, a drain request or the idle
 //! exit began; 1 for a refused start or an abnormal stop; 2 for a usage error
 //! from the CLI. For a launched start only, 10 when a verified host serves
 //! this channel and 11 when the channel lock is held and no verified host
-//! answers at this endpoint.
+//! answers at this endpoint. Client commands return their own exit codes.
 //!
 //! **No async type reaches `norn-host`** (ruling R2): the host is built,
 //! called and dropped on ordinary threads, and nothing it is handed is a
@@ -167,8 +167,7 @@ const CONNECTION_BOUND: usize = 512;
 /// The listen backlog connects wait in while accept is paused.
 const LISTEN_BACKLOG: u32 = 64;
 
-/// Run the host process for this channel until a drain stops it, and answer
-/// the status it exits with (the module doc's exit statuses).
+/// Return the client exit code or start the host and return its final status.
 ///
 /// Route on the calling thread under the host mask. The router restores the
 /// inherited mask for a client before starting work. A host keeps stop signals
