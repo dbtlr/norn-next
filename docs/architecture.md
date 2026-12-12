@@ -2194,7 +2194,7 @@ MCP bridge remain part of the target shape.
 
 The composition root blocks the host's stop signals before parsing. One Loom grammar
 accepts applicable global options on either side of the command. Routing installs no
-process signal handlers. A `serve` action hands the parsed settings to the composition
+process signal handlers. A `serve` action hands the parsed arguments to the composition
 root, which starts the host after the CLI runtime has returned. The host keeps its
 signal mask and inherited SIGHUP behavior. Client work restores the inherited mask
 before starting workers. Help and usage errors require no host or vault.
@@ -2208,9 +2208,15 @@ from literal text and reports continuations without summing overlapping groups.
 JSON preserves the complete wire answer. JSON Lines emits each tally as
 `{"type":"row","row":…}`, then one `{"type":"meta","meta":…}` containing the answer
 with only `report.rows` removed, even for an empty page. Unsatisfied requests still
-produce an answer on stdout and exit 3. A host refusal in either machine format
-writes one object containing `error` and `class` to stderr, matching MCP structured
-content. Local errors use Loom's diagnostic format.
+produce an answer on stdout and exit 3. In either machine format, failures write
+one JSON line to stderr. A host refusal carries `error` and `class`, matching MCP
+structured content. Local errors use Loom's diagnostic format.
+
+A complete count exits 0, including zero matches. Local runtime or output failure
+exits 1. Invalid requests exit 2 whether detected locally or by the host. The
+remaining fault classes map to exits 20 through 26 in order — unauthorized,
+missing, conflict, too large, unavailable, operator action needed and defect.
+Host lifecycle and signal exits are separate.
 
 ### Prepared MCP tools
 
