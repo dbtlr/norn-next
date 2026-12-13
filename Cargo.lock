@@ -904,7 +904,7 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 [[package]]
 name = "loomcli-core"
 version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=7256f7a70a18629489576878e37d02c2c1d99995#7256f7a70a18629489576878e37d02c2c1d99995"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
 dependencies = [
  "futures-core",
  "jiff",
@@ -922,7 +922,7 @@ dependencies = [
 [[package]]
 name = "loomcli-derive"
 version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=7256f7a70a18629489576878e37d02c2c1d99995#7256f7a70a18629489576878e37d02c2c1d99995"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -932,7 +932,7 @@ dependencies = [
 [[package]]
 name = "loomcli-plugins"
 version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=7256f7a70a18629489576878e37d02c2c1d99995#7256f7a70a18629489576878e37d02c2c1d99995"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
 dependencies = [
  "loomcli-core",
  "regex",
@@ -943,12 +943,12 @@ dependencies = [
 [[package]]
 name = "loomcli-style"
 version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=7256f7a70a18629489576878e37d02c2c1d99995#7256f7a70a18629489576878e37d02c2c1d99995"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
 
 [[package]]
 name = "loomcli-validators"
 version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=7256f7a70a18629489576878e37d02c2c1d99995#7256f7a70a18629489576878e37d02c2c1d99995"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
 dependencies = [
  "jiff",
  "loomcli-core",
