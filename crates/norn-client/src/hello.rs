@@ -61,6 +61,11 @@ impl Verified {
         &self.answer
     }
 
+    /// Whether an idle connection has closed since its last answer.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
     /// Send `request` on this connection with the bearer, and read its
     /// answer whole. Any `Authorization` the request carried is replaced.
     /// A connection that has closed fails; it is never reopened, because a

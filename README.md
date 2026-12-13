@@ -126,6 +126,58 @@ matching error was found. If the host could only honor part of the request,
 the command exits 3 and keeps both the verdict and the unsatisfied parts in
 the report. A successful check with no matching errors exits 0.
 
+## Change frontmatter
+
+`set` takes one vault-relative document path or a set of filters. The host
+expands filters when it plans the change. A filter that finds no documents
+leaves the operation unresolved and the host refuses the plan.
+
+```sh
+norn --vault notes set projects/plan.md --set status=done --dry-run
+norn --vault notes set --where 'status=[draft,review]' --set-json checked=true
+norn -C ~/notes set projects/plan.md --push 'tags="work"' --yes
+```
+
+`--set FIELD=TEXT` preserves literal text such as `001`. Use
+`--set-json FIELD=JSON` to write a typed value. `--push FIELD=JSON` appends one
+list element, `--pop FIELD=JSON` removes all equal elements and `--remove FIELD`
+deletes a field. Use one kind of change per field. Repeating the same
+option preserves order. For example, two `--push` options append values in
+the order given. To combine different operations on one field, put them
+in an authored plan and use `norn apply`. `--condition` takes a
+JSON author condition. `--force` allows and reports new schema violations.
+It grants no approval.
+
+Both `set` and `apply` preview without writing under `--dry-run` and apply
+directly under `--yes`. Choose at most one. Otherwise, when stdin and stderr
+are terminals, the CLI previews on stderr and asks whether to apply that
+exact plan. Enter declines with exit 5. Redirecting stdout or choosing JSON
+keeps this behavior. In CI, with `--no-input`, or without both terminals,
+the default is a preview. A successful preview exits 0. A plan with nothing
+left to change needs no confirmation.
+
+## Apply a saved plan
+
+Save the `report.plan` object from a JSON preview intact, preserving map
+order and number types. Keep plan files private as they can include document
+content. `apply` accepts one native JSON plan from a file or piped stdin.
+With `-C DIR`, relative plan paths start at `DIR`. The plan names its
+vault even when the file lives elsewhere. An optional `--vault` must match.
+
+```sh
+norn apply plan.json --dry-run
+norn apply - --dry-run < plan.json
+norn apply plan.json --yes
+```
+
+If a check fails, the host publishes nothing. A fresh plan in a refusal
+needs separate review. Exit 6 means publication was interrupted after some
+changes landed. Inspect `error.detail.landed` and `error.detail.cause`, then
+save `error.detail.plan` to preview what remains. Exit 7 means the write
+outcome is unknown. Inspect the affected files before deciding whether to
+apply a recovered plan. Repeating the original operations requests a new
+change. Even a resolved plan can reapply a change someone has since undone.
+
 ## Help and connections
 
 Run `norn -h` for a summary and `norn vault --help` to list vault commands.

@@ -33,6 +33,7 @@ publish = false
 # The shipped CLI shares one Loom revision. Developer commands retain clap.
 loomcli-core = { git = "https://github.com/dbtlr/loomcli.git", rev = "385ab9e12a59f4915a3d8443c9d695ca608ac572" }
 loomcli-plugins = { git = "https://github.com/dbtlr/loomcli.git", rev = "385ab9e12a59f4915a3d8443c9d695ca608ac572" }
+loomcli-prompts = { git = "https://github.com/dbtlr/loomcli.git", rev = "385ab9e12a59f4915a3d8443c9d695ca608ac572" }
 loomcli-validators = { git = "https://github.com/dbtlr/loomcli.git", rev = "385ab9e12a59f4915a3d8443c9d695ca608ac572" }
 clap = { version = "4.6.6", features = ["derive"] }
 # The local clock reading a plan fills `{{now}}`, `{{date}}` and `{{time}}`

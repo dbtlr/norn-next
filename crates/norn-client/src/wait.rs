@@ -108,11 +108,6 @@ impl Budget {
 
     /// Give back the time between `began` and `ended` spent awaiting a
     /// person's reply, which the budget does not count.
-    ///
-    /// **A dormant carrier.** The plan workflow's confirmation prompt
-    /// (NORN-597) is the consuming layer: no command here asks a question
-    /// yet, so nothing on the current call graph reaches it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn exclude(&mut self, began: Instant, ended: Instant) {
         if let Some(deadline) = self.deadline.as_mut() {
             *deadline += ended.saturating_duration_since(began);

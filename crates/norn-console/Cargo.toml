@@ -9,7 +9,8 @@ publish.workspace = true
 
 [dependencies]
 loomcli-core.workspace = true
+loomcli-prompts.workspace = true
 # A structured document or section uses the records renderer alongside tables.
-loomcli-plugins = { workspace = true, features = ["help", "format", "records", "table"] }
+loomcli-plugins = { workspace = true, features = ["help", "format", "interaction", "records", "table"] }
 serde.workspace = true
 serde_json.workspace = true

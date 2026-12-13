@@ -738,7 +738,7 @@ mod tests {
             &self,
             folder: &norn_fs::NormalizedPath,
             visit: &mut dyn FnMut(&std::ffi::OsStr) -> std::ops::ControlFlow<()>,
-        ) -> Result<(), Self::Error> {
+        ) -> Result<bool, Self::Error> {
             self.streamed.visit_folder_names(folder, visit)
         }
 

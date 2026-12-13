@@ -6,14 +6,15 @@ pub use process::options;
 
 pub use loomcli_plugins::help::extension::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 pub use loomcli_plugins::help::help;
+pub use loomcli_plugins::interaction::interaction;
 
 use loomcli_core::{
-    Activation, Error, Failure, FatalError, MiddlewareContext, Next, NoOptions, Out, Outcome,
-    Plugin, ResultViews, View, ViewContext, escape, escape_control_characters,
+    Activation, Context, Error, Failure, FatalError, MiddlewareContext, Next, NoOptions, Out,
+    Outcome, Plugin, ResultViews, View, ViewContext, escape, escape_control_characters,
 };
 use loomcli_plugins::format::{json, json_mapped, jsonl, jsonl_mapped};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 pub use loomcli_plugins::format::format;
 use loomcli_plugins::records::{Field as RecordField, RecordsConfig, records};
@@ -119,6 +120,14 @@ pub async fn json_line<R>(out: &Out<R>, value: &Value) -> Result<(), Error> {
     out.draw(value, &jsonl()).await.map(drop)
 }
 
+/// Preserve authored JSON for data a caller can submit again. A generic
+/// JSON tree can reorder map keys, and Loom's JavaScript number formatting
+/// would turn floats like 3.0 into integers. The Loom view still handles
+/// terminal escaping and line framing.
+pub fn exact_json<T: Serialize>(value: &T) -> Box<RawValue> {
+    serde_json::value::to_raw_value(value).expect("wire data serializes")
+}
+
 /// A domain refusal preserves its typed payload instead of reducing it to
 /// Loom's local diagnostic fields.
 #[derive(Debug, Failure)]
@@ -126,16 +135,25 @@ pub async fn json_line<R>(out: &Out<R>, value: &Value) -> Result<(), Error> {
 struct Refusal {
     #[failure(base)]
     base: FatalError,
-    report: Value,
+    report: Box<RawValue>,
+    recovery: Option<Box<RawValue>>,
     message: String,
 }
 
-pub fn refusal(message: &str, report: Value) -> Error {
+pub fn refusal(message: &str, report: impl Serialize, recovery: Option<&impl Serialize>) -> Error {
     Error::from_failure(Refusal {
         base: FatalError::new(literal(message)),
-        report,
+        report: exact_json(&report),
+        recovery: recovery.map(exact_json),
         message: literal(message),
     })
+}
+
+/// Whether a human refusal already includes its recovery document.
+pub fn has_recovery(error: &Error) -> bool {
+    error
+        .downcast_failure::<Refusal>()
+        .is_some_and(|failure| failure.recovery.is_some())
 }
 
 /// Handle the domain envelope on the selected view's error stream. All
@@ -153,7 +171,49 @@ async fn render_refusal(context: MiddlewareContext<NoOptions>, next: Next) -> Ou
             context.out.draw(&refusal.report, &jsonl()).await?;
         } else {
             context.out.error(refusal.message.clone()).await?;
+            if let Some(value) = &refusal.recovery {
+                context.out.draw(value, &jsonl()).await?;
+            }
         }
     }
     Ok(())
+}
+
+/// Whether the command selected a machine-readable result.
+pub fn machine_view<I, R>(ctx: &Context<I, R>) -> Result<bool, Error> {
+    Ok(matches!(
+        ctx.option::<Option<String>>("format")?.as_deref(),
+        Some("json" | "jsonl")
+    ))
+}
+
+/// A reusable value as one JSON line on stderr.
+pub async fn document<R>(out: &Out<R>, value: &impl Serialize) -> Result<(), Error> {
+    out.draw(&exact_json(value), &jsonl()).await.map(drop)
+}
+
+/// Show the proposed result on stderr even when stdout is redirected or
+/// machine-readable. Keep rendering outside the time excluded for operator input.
+pub async fn preview<I, R: 'static, T: Serialize + Sync + 'static>(
+    ctx: &Context<I, R>,
+    preview: &T,
+    human: impl Fn(&T, &ViewContext) -> Result<String, Error> + Send + Sync + 'static,
+) -> Result<(), Error> {
+    if machine_view(ctx)? {
+        // This is the only copy a caller may get if the final reply is lost.
+        ctx.out.print("Preview").await?;
+        document(&ctx.out, preview).await?;
+    } else {
+        ctx.out.draw(preview, &View::new(human)).await?;
+    }
+    Ok(())
+}
+
+/// Ask for approval. An empty answer always declines.
+pub async fn confirm<I, R: 'static>(ctx: &Context<I, R>, question: &str) -> Result<bool, Error> {
+    loomcli_prompts::confirm(
+        ctx,
+        loomcli_prompts::ConfirmSettings::new(question).default(false),
+    )
+    .await
 }

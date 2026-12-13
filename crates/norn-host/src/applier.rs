@@ -556,7 +556,12 @@ fn previewing(
                     // The judgment is answered only beside the answer it
                     // judged: a forecast that fails answers the write that
                     // failed, which the schema did not stop.
-                    Ok(forecast) => {
+                    Ok(mut forecast) => {
+                        forecast.landed = checked
+                            .landed
+                            .iter()
+                            .map(|&index| plan.transitions[index].path.clone())
+                            .collect();
                         if let Some(whole) = whole {
                             *whole = judged;
                         }

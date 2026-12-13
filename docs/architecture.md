@@ -2367,9 +2367,56 @@ verb: `vault/plan-interrupted` exits 6, `host/apply-outcome-unknown` exits 7, an
 `serve/outcome-unknown`, a lost connection, the stall interval or the `--timeout`
 passing while a request is in flight exits 7 for a request that may change
 registrations, control state or documents — a registration change or an activating
-reload — and 24 for a read or a dry-run reload. A request that never reached a host that
+reload or applying a plan — and 24 for a read, a preview or a dry-run reload.
+`host/apply-not-run` follows the fault class of its cause.
+A request that never reached a host that
 could run it is 24 whatever it would have done. Host lifecycle and signal exits are
 separate.
+
+### CLI plan approval and recovery
+
+`set` sends `SetParams` with one document path or a nonempty conjunction of
+the shared filters. The host expands the conjunction and composes the changes.
+Loom preserves order within a repeated option. Mixing change options for one
+field exits 2 before dispatch, so grouping options cannot reorder that field's
+changes. An authored plan can express mixed operations in a specified order.
+`apply` reads one `PlanDocument` from a caller-supplied JSON file or piped
+stdin (`-`). The client resolves relative plan paths against `-C DIR` when
+given, otherwise against the process directory. This file lookup is
+independent of vault discovery.
+The plan carries its own vault address and an explicit `--vault` must agree with
+the name. The client sends `ApplyParams` with that address intact, including
+any registration precondition. Both commands use the request's vault for
+progress checks.
+
+The two commands share one approval policy. `--yes` sends a single applying
+request and `--dry-run` sends a preview. The two together exit 2 locally.
+With neither, the first request previews. Loom allows a question only with
+terminal stdin and stderr, outside CI and without `--no-input`. A preview
+that needs no question goes to stdout. A successful preview's forecast
+includes `landed` when the host observed targets at their after-states,
+in transition order. This comes from the applier's existing check. The
+resolved plan still carries every transition. When all targets have landed
+and no folder changes remain, there is nothing to approve.
+
+An interactive preview and the default-No question go to stderr. The final
+report goes to stdout, including the preview on decline (exit 5). Approval
+submits only the resolved plan returned by that preview. A closed idle
+connection is replaced through verified dialing before this first submission.
+Neither a restart nor a changed match set causes a new directory lookup or
+another expansion. Drift can yield a fresh plan in a refusal, which the CLI
+never submits on its own.
+
+JSON and JSON Lines carry the complete report or the typed refusal with its
+class. Reusable documents retain the order of authored maps and the distinction
+between integer and floating-point values. The machine-format interactive
+preview preserves a copy on stderr even if the subsequent write loses its
+reply. The human view prints a recovery document when the host supplies one
+or an approved submission loses its answer. An interrupted publication
+identifies landed paths and its cause. A lost reply can leave publication
+running. The client never retries an uncertain write or launches a replacement
+for it. Even the exact plan could undo an intervening revert, so recovery
+is a separate caller decision under [ADR 0037](decisions/0037-a-plan-refuses-exactly-the-violations-it-introduces.md).
 
 ### Connecting, launching and waiting
 

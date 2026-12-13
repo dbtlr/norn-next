@@ -1,5 +1,5 @@
-//! The shared read grammar: the option sets every read command flattens, and
-//! their one translation to wire types.
+//! Shared option sets for read commands and document selection, and their
+//! translation to wire types.
 //!
 //! Each option set checks its words before any connection and builds the wire
 //! value directly; nothing here keeps a parallel model of a request. A command
@@ -33,7 +33,7 @@ use serde_json::Value;
 
 use super::usage;
 
-/// The conjunction a read filters by. Repeat any option to add a part.
+/// The conjunction a request filters by. Repeat any option to add a part.
 #[derive(Inputs)]
 #[inputs(option_set)]
 pub(crate) struct Filters {
@@ -71,7 +71,7 @@ pub(crate) struct Filters {
     /// Require a link resolving to the one document TARGET names.
     #[option(name = "links-to")]
     pub(crate) links_to: Vec<String>,
-    /// Require the document TARGET resolves to (find only).
+    /// Require the document TARGET resolves to (find and set).
     #[option]
     pub(crate) resolves: Vec<String>,
     /// Require a finding of KIND, such as link/broken.

@@ -25,7 +25,8 @@ http-body-util = "0.1.5"
 # connect) and the task that drives its connection. A single-thread runtime runs
 # CLI routing and bounds the verified connection and the read; `macros` races a
 # pending request against its progress checks and deadlines (`connect.rs`).
-tokio = { version = "1.52", features = ["macros", "net", "rt", "time"] }
+# File I/O reads an explicitly supplied plan relative to the command directory.
+tokio = { version = "1.52", features = ["fs", "macros", "net", "rt", "time"] }
 # The operating system's random source the hello's nonce is drawn from.
 getrandom = "0.4"
 # HMAC-SHA256: the hello answer's MAC, verified in constant time under the

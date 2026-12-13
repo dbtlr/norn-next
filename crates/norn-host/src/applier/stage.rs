@@ -196,6 +196,9 @@ pub(super) fn check_and_stage(
 /// phase, with the lineage its publication order follows. Its contents are
 /// held only until [`stage`] has staged them.
 pub(super) struct Checked {
+    /// Indices observed at their after-states, for the preview's forecast.
+    /// An apply reports the kernel's later confirmation at publication.
+    pub(super) landed: Vec<usize>,
     /// Every schema violation the plan's force let through: none for a plan
     /// that is not forced, which refuses on each instead.
     pub(super) forced: Vec<SchemaViolation>,
@@ -466,6 +469,11 @@ where
     }
     let phases: Vec<Phase> = units.iter().map(|unit| phase(plan, *unit)).collect();
     Ok(Checked {
+        landed: states
+            .iter()
+            .enumerate()
+            .filter_map(|(i, state)| state.landed().then_some(i))
+            .collect(),
         forced,
         links: recomputed.advisories,
         units,
@@ -491,6 +499,7 @@ pub(super) fn stage(
     checked: Checked,
 ) -> Result<StagedPlan, Stop> {
     let Checked {
+        landed: _,
         forced,
         links: _,
         units,

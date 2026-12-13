@@ -1096,3 +1096,63 @@ fn a_redial_and_its_progress_checks_keep_the_resolved_registration() {
         });
     }
 }
+
+/// A stopped worker's 503 is not the pre-admission draining refusal, even
+/// for a resolved plan. Reissuing either kind of plan could undo a revert.
+#[test]
+fn worker_loss_never_repeats_an_authored_or_resolved_plan() {
+    use norn_wire::{
+        ApplyMode, ApplyParams, AuthoredPlan, PlanDocument, ResolvedPlan, RootIdentity,
+    };
+    let case = Case::new("norn-connect-worker-loss");
+    runtime().block_on(async {
+        let resolved = ResolvedPlan::new(
+            vault(),
+            RootIdentity::from_device_and_inode(1, 2),
+            vec![],
+            vec![],
+            vec![],
+        );
+        let planned = resolved.clone();
+        let fake = Arc::new(Fake::new(move |_, call| {
+            let detail = if call == 1 {
+                ErrorDetail::outcome_unknown()
+            } else {
+                ErrorDetail::apply_outcome_unknown(planned.clone())
+            };
+            Reply::Answer(503, json!(ErrorEnvelope::new("Worker stopped.", detail)))
+        }));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, error)| error)
+            .unwrap();
+        for (plan, expected) in [
+            (
+                PlanDocument::operations(AuthoredPlan::new(vault(), vec![])),
+                ReasonCode::ServeOutcomeUnknown,
+            ),
+            (
+                PlanDocument::resolved(resolved),
+                ReasonCode::HostApplyOutcomeUnknown,
+            ),
+        ] {
+            let params = ApplyParams::new(ApplyMode::Apply, plan);
+            let response = connection
+                .exchange(
+                    Verb::Apply,
+                    Bytes::from(serde_json::to_vec(&params).unwrap()),
+                    Some(params.plan.vault()),
+                    |_, _| std::future::ready(()),
+                )
+                .await
+                .unwrap();
+            let Answer::Refused(error) = response else {
+                panic!("worker loss must be a refusal")
+            };
+            assert_eq!(error.code(), &expected);
+        }
+        assert_eq!(fake.calls("apply"), 2);
+        assert_eq!(case.counters().connection_attempts, 1);
+    });
+}
