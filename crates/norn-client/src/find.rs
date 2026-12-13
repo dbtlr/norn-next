@@ -94,7 +94,7 @@ pub(super) fn command(client: Client) -> Command<Find, ValueResult<Shown<FindRep
 
 /// The column key a requested projection is read from on a serialized row,
 /// tagged so a field named like a column stays a field. Path is always shown.
-fn label(column: &Column) -> Option<String> {
+pub(crate) fn label(column: &Column) -> Option<String> {
     match column {
         Column::Path {} => None,
         Column::Field { key, .. } => Some(format!("field:{key}")),
@@ -104,7 +104,7 @@ fn label(column: &Column) -> Option<String> {
     }
 }
 
-fn cell(row: &DocumentRow, label: &str) -> String {
+pub(crate) fn cell(row: &DocumentRow, label: &str) -> String {
     if let Some(key) = label.strip_prefix("field:") {
         return match &row.fields {
             Some(Content::Known { value, .. }) => value
@@ -166,6 +166,15 @@ pub(crate) fn unknown<R: Serialize>(reason: &R) -> String {
     )
 }
 
+/// Keep the field qualifier where a heading would otherwise be ambiguous.
+pub(crate) fn header(label: &str) -> String {
+    let name = label
+        .strip_prefix("field:")
+        .filter(|key| !super::grammar::COLUMNS.contains(key) && !key.starts_with("field:"))
+        .unwrap_or(label);
+    literal(name)
+}
+
 fn human(shown: &Shown<FindReport>, ctx: &ViewContext) -> Result<String, Error> {
     let answer = &shown.answer;
     let page = &answer.report.page;
@@ -178,11 +187,7 @@ fn human(shown: &Shown<FindReport>, ctx: &ViewContext) -> Result<String, Error> 
                 .format(|_, row: &DocumentRow, _| literal(row.path.as_str())),
         ];
         for label in &shown.labels {
-            let header = label
-                .strip_prefix("field:")
-                .filter(|key| !super::grammar::COLUMNS.contains(key) && !key.starts_with("field:"))
-                .unwrap_or(label);
-            let header = literal(header);
+            let header = header(label);
             let label = label.clone();
             columns.push(
                 View::new("path")

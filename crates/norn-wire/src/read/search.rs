@@ -48,6 +48,27 @@
 //! **`search` never sorts by a field.** A ranked answer is ordered by its
 //! ranking, so there is no sort on [`SearchParams`] and no spelling of one: a
 //! request that wants a field order wants `find`.
+//!
+//! **An explanation is asked for, never assumed.** A request setting
+//! [`SearchParams::explain`] asks the host to say, on each hit it returns, how
+//! that hit's score was reached ([`HitExplanation`]); a request that omits the
+//! field asks for none, reads as it always did and writes no `explain` field
+//! back, and its hits write no `explanation` field. The host derives an
+//! explanation from the one ranking the answer ran, on the same snapshot: it
+//! never searches a second time and never changes a hit, its score, the order
+//! or a cursor, so the same request with and without `explain` answers the
+//! same page. Only the returned hits carry one, so what an explanation adds
+//! is bounded by the page and by the ladder's retrieval rungs:
+//!
+//! - **One retrieval rung ranked the answer**
+//!   ([`HitExplanation::Single`]): the rung, the method it scores by and its
+//!   native score, which is the hit's own `score`.
+//! - **The answer fused rungs** ([`HitExplanation::Fused`]): the fusion
+//!   method and its constant `k`, and for each rung that ranked the hit, in
+//!   ladder order, its one-based rank in that rung's own ranking and the share
+//!   `1 / (k + rank)` it added. A rung that did not rank the hit is absent
+//!   rather than listed at zero. The shares, summed in ladder order, are the
+//!   fused `score`, which is the hit's own.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -59,6 +80,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use crate::address::VaultAddress;
 use crate::cursor::{Cursor, Page, Score};
 use crate::document::{Column, DocumentPath, DocumentRow};
+use crate::plan::document::is_false;
 use crate::predicate::Predicate;
 use crate::read::validate::RuleSet;
 use crate::reading::{LadderDeclaration, Rung, retrieval_rungs};
@@ -368,6 +390,11 @@ pub struct Hit {
     /// and `null` where the request projected no column.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document: Option<DocumentRow>,
+    /// How the ranking reached `score`, where the request set `explain`.
+    /// Absent where it did not: a request that asks for no explanation
+    /// answers hits of the shape it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<HitExplanation>,
 }
 
 impl Hit {
@@ -377,6 +404,7 @@ impl Hit {
             path,
             score,
             document: None,
+            explanation: None,
         }
     }
 
@@ -385,6 +413,130 @@ impl Hit {
     pub fn with_document(mut self, document: DocumentRow) -> Self {
         self.document = Some(document);
         self
+    }
+
+    /// The hit carrying how its score was reached.
+    #[must_use]
+    pub fn with_explanation(mut self, explanation: HitExplanation) -> Self {
+        self.explanation = Some(explanation);
+        self
+    }
+}
+
+/// How one retrieval rung scores what it ranks: the scale a single-rung
+/// answer's scores are on.
+///
+/// On the wire the flat string: `"bm25"`, `"dot_product"`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ScoringMethod {
+    /// The lexical floor's: FTS5's BM25 over the full-text index, negated so
+    /// that a higher score is the more relevant hit.
+    Bm25,
+    /// The vector rung's: the dot product of the document's derived vector
+    /// with the query's embedding, higher for the nearer document.
+    DotProduct,
+}
+
+/// How a ladder of several retrieval rungs fuses their rankings into one.
+///
+/// On the wire the flat string: `"reciprocal_rank"`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FusionMethod {
+    /// Reciprocal-rank fusion: a hit's score is the sum, over the rungs that
+    /// ranked it, of `1 / (k + rank)`, its rank in each counted from one.
+    ReciprocalRank,
+}
+
+/// What one rung added to a fused hit's score.
+///
+/// The first lexical hit contributes `{"rung":"lexical","rank":1,"contribution":0.01639344262295082}` when `k` is 60.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct RungContribution {
+    /// The rung that ranked the hit.
+    pub rung: Rung,
+    /// The hit's position in that rung's own ranking, counted from one: the
+    /// position fusion read, among at most the rung's depth of candidates.
+    pub rank: u32,
+    /// What that position added to the fused score: `1 / (k + rank)`.
+    pub contribution: Score,
+}
+
+impl RungContribution {
+    /// `rung` ranked the hit at `rank`, adding `contribution`.
+    pub const fn new(rung: Rung, rank: u32, contribution: Score) -> Self {
+        RungContribution {
+            rung,
+            rank,
+            contribution,
+        }
+    }
+}
+
+/// How the ranking reached one returned hit's score, written only where the
+/// request set `explain`.
+///
+/// On the wire an object tagged `ranking`:
+/// `{"ranking":"single","rung":"lexical","method":"bm25","score":2.5}`,
+/// `{"ranking":"fused","method":"reciprocal_rank","k":60,"contributions":[…],"score":0.03}`.
+/// Its `score` is the hit's own, so an explanation reads whole without the
+/// hit beside it.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "ranking", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HitExplanation {
+    /// One retrieval rung ranked the answer, so the hit's score is that
+    /// rung's native score on that rung's own scale.
+    #[non_exhaustive]
+    Single {
+        /// The rung that ranked the answer.
+        rung: Rung,
+        /// How that rung scores.
+        method: ScoringMethod,
+        /// The rung's native score for the hit.
+        score: Score,
+    },
+    /// Several retrieval rungs ranked the answer and their rankings were
+    /// fused.
+    #[non_exhaustive]
+    Fused {
+        /// How the rankings were fused.
+        method: FusionMethod,
+        /// The fusion's constant: a hit ranked `rank` by a rung gains
+        /// `1 / (k + rank)` from it.
+        k: u32,
+        /// Each rung that ranked the hit, in ladder order, with its rank and
+        /// share. A rung of the ladder that did not rank the hit is absent.
+        contributions: Vec<RungContribution>,
+        /// The fused score: the shares summed in ladder order.
+        score: Score,
+    },
+}
+
+impl HitExplanation {
+    /// One rung, `rung`, ranked the answer by `method`, scoring the hit
+    /// `score`.
+    pub const fn single(rung: Rung, method: ScoringMethod, score: Score) -> Self {
+        HitExplanation::Single {
+            rung,
+            method,
+            score,
+        }
+    }
+
+    /// Reciprocal-rank fusion under the constant `k` scored the hit `score`
+    /// from `contributions`, in ladder order.
+    pub const fn fused(k: u32, contributions: Vec<RungContribution>, score: Score) -> Self {
+        HitExplanation::Fused {
+            method: FusionMethod::ReciprocalRank,
+            k,
+            contributions,
+            score,
+        }
     }
 }
 
@@ -475,11 +627,17 @@ pub struct SearchParams {
     pub limit: Option<u32>,
     /// Where to continue from. `null` starts at the first hit.
     pub after: Option<Cursor>,
+    /// Whether each returned hit carries how its score was reached. Absent is
+    /// `false`, and `false` is written as no field, so a request that asks
+    /// for no explanation keeps the bytes it always had. Explaining changes
+    /// no hit, score, order or cursor.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub explain: bool,
 }
 
 impl SearchParams {
     /// A `search` of `vault` for `query`, over the vault's enabled set whole,
-    /// hydrating no document row.
+    /// hydrating no document row and explaining no hit.
     pub fn new(vault: VaultAddress, query: impl Into<String>) -> Self {
         SearchParams {
             vault,
@@ -490,7 +648,16 @@ impl SearchParams {
             columns: Vec::new(),
             limit: None,
             after: None,
+            explain: false,
         }
+    }
+
+    /// The request asking each returned hit to carry how its score was
+    /// reached.
+    #[must_use]
+    pub const fn with_explain(mut self) -> Self {
+        self.explain = true;
+        self
     }
 
     /// The request filtered by `predicates`.

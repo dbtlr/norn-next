@@ -29,6 +29,7 @@ mod get;
 mod grammar;
 pub mod hello;
 mod reads;
+mod search;
 mod select;
 mod validate;
 mod vault;
@@ -193,6 +194,7 @@ pub fn run(
         .examples([
             CommandExample::new("serve"),
             CommandExample::new("find --vault notes --eq status:draft --col due"),
+            CommandExample::new("search --vault notes 'release plan' --explain"),
             CommandExample::new("get --vault notes projects/plan"),
             CommandExample::new("count --vault notes --by status"),
             CommandExample::new("vault list"),
@@ -209,6 +211,7 @@ pub fn run(
         .globals::<Globals>()
         .command(serve_command(host.clone()))
         .command(find::command(client()))
+        .command(search::command(client()))
         .command(get::command(client()))
         .command(count::command(client()))
         .command(describe::command(client()))

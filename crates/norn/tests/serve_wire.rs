@@ -920,3 +920,6 @@ mod vault_cli;
 
 #[path = "serve_wire/read_cli.rs"]
 mod read_cli;
+
+#[path = "serve_wire/search_cli.rs"]
+mod search_cli;
