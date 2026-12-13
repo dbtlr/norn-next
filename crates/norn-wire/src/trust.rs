@@ -36,6 +36,17 @@
 //! [`TrustState::Warming`] is read as "attached and not readable" rather than
 //! as a promise about where the entry is heading.
 //!
+//! **A waiting caller compares two readings of one run.** Warming carries a
+//! `run` beside its counters, and a `step` naming which of a from-zero build's
+//! five steps the counters count, or none for a heal over an existing store.
+//! Within one run a reading never goes back: the producer begins a new run
+//! wherever its next reading would ([`NotReady::continues`]). So a caller that
+//! extends a wait only on forward movement reads [`NotReady::advances_over`]
+//! against the reading it last held, and a repeated sample, an estimate that
+//! changed alone, or a restarted run buys it nothing. A heartbeat or another
+//! vault's warming is not a reading of the vault waited on, so it is not
+//! compared at all.
+//!
 //! **Two watcher reasons, split by who resumes.** [`UntrustedReason::WatcherOverflow`]
 //! is a running watcher that reported less than it saw, and the entry re-heals
 //! itself; [`UntrustedReason::WatcherLost`] is coverage that ended, and the
@@ -91,7 +102,7 @@ use serde::{Deserialize, Serialize};
 /// A vault entry's trust state.
 ///
 /// On the wire the state is an object tagged `state`: `{"state":"ready"}`,
-/// `{"state":"warming","phase":"healing","healed":12,"total_estimate":400}`.
+/// `{"state":"warming","phase":"healing","run":3,"step":"content","healed":12,"total_estimate":400}`.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -119,12 +130,20 @@ pub enum TrustState {
     Warming {
         /// The kind of work the entry is doing.
         phase: WarmingPhase,
-        /// Documents the heal has finished with. It stands at zero until the
-        /// heal begins.
+        /// The warming run these counters belong to. Within one run a
+        /// reading never goes back; a reading under another run is a
+        /// restart. Compare run identifiers for equality only.
+        run: u64,
+        /// The current build step, or `null` during an existing-store heal
+        /// or either phase that has no count.
+        step: Option<BuildStep>,
+        /// Units completed in this step. The walk counts entries checked,
+        /// including attachments. Link health counts judgment pages committed.
+        /// The other build steps count documents. Each step starts at zero.
         healed: u64,
-        /// Documents the heal expects to touch, and `null` when that estimate
-        /// is not known yet. The count the heal finishes at may differ from
-        /// it.
+        /// Units the current step expects to finish, and `null` when that
+        /// estimate is not known yet. The count the step finishes at may
+        /// differ from it.
         total_estimate: Option<u64>,
     },
     /// Derived state is current, and reads answer from it.
@@ -139,12 +158,20 @@ pub enum TrustState {
 }
 
 impl TrustState {
-    /// An entry warming in `phase`, `healed` documents in, against
-    /// `total_estimate` documents expected — `None` while that estimate is not
-    /// known yet.
-    pub const fn warming(phase: WarmingPhase, healed: u64, total_estimate: Option<u64>) -> Self {
+    /// An entry warming in `phase` under `run`, `healed` units into `step`,
+    /// against `total_estimate` units expected — `None` while that estimate
+    /// is not known yet.
+    pub const fn warming(
+        phase: WarmingPhase,
+        run: u64,
+        step: Option<BuildStep>,
+        healed: u64,
+        total_estimate: Option<u64>,
+    ) -> Self {
         TrustState::Warming {
             phase,
+            run,
+            step,
             healed,
             total_estimate,
         }
@@ -189,10 +216,14 @@ impl TrustState {
             TrustState::Unattached => Some(NotReady::Unattached {}),
             TrustState::Warming {
                 phase,
+                run,
+                step,
                 healed,
                 total_estimate,
             } => Some(NotReady::Warming {
                 phase: *phase,
+                run: *run,
+                step: *step,
                 healed: *healed,
                 total_estimate: *total_estimate,
             }),
@@ -204,7 +235,7 @@ impl TrustState {
 /// An entry that holds nothing a request can be answered from yet.
 ///
 /// On the wire it is an object tagged `state`: `{"state":"unattached"}`,
-/// `{"state":"warming","phase":"healing","healed":12,"total_estimate":400}`.
+/// `{"state":"warming","phase":"healing","run":3,"step":"content","healed":12,"total_estimate":400}`.
 /// The two members are the two trust states a poll walks out of, and they
 /// carry exactly what those states carry.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -217,10 +248,15 @@ pub enum NotReady {
     Warming {
         /// The kind of work the entry is doing.
         phase: WarmingPhase,
-        /// Documents the heal has finished with.
+        /// The warming run these counters belong to.
+        run: u64,
+        /// The from-zero build step `healed` counts, or `null` where nothing
+        /// is building.
+        step: Option<BuildStep>,
+        /// Units the current step has finished.
         healed: u64,
-        /// Documents the heal expects to touch, and `null` when that estimate
-        /// is not known yet.
+        /// Units the current step expects to finish, and `null` when that
+        /// estimate is not known yet.
         total_estimate: Option<u64>,
     },
     /// Registered and holding nothing.
@@ -228,20 +264,149 @@ pub enum NotReady {
 }
 
 impl NotReady {
-    /// An entry warming in `phase`, `healed` documents in, against
-    /// `total_estimate` documents expected.
-    pub const fn warming(phase: WarmingPhase, healed: u64, total_estimate: Option<u64>) -> Self {
+    /// An entry warming in `phase` under `run`, `healed` units into `step`,
+    /// against `total_estimate` units expected.
+    pub const fn warming(
+        phase: WarmingPhase,
+        run: u64,
+        step: Option<BuildStep>,
+        healed: u64,
+        total_estimate: Option<u64>,
+    ) -> Self {
         NotReady::Warming {
             phase,
+            run,
+            step,
             healed,
             total_estimate,
         }
+    }
+
+    /// Whether this reading is forward progress over `earlier`, a reading of
+    /// the same vault taken before it.
+    ///
+    /// Only movement within one run counts: from the prologue into the
+    /// counted work, to a later build step, or past the count `earlier`
+    /// stood at in the same step. A repeated reading, an estimate that
+    /// changed alone, a reading under another run (a restart), and any
+    /// reading of the teardown phase or of an unattached entry are not
+    /// progress. A caller extends a wait on this answer and on nothing else.
+    pub fn advances_over(&self, earlier: &NotReady) -> bool {
+        match (self.progress_mark(), earlier.progress_mark()) {
+            (Some((run, later)), Some((prior_run, prior))) => {
+                run == prior_run && later.partial_cmp(&prior) == Some(std::cmp::Ordering::Greater)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this reading belongs to the run `earlier` was read under and
+    /// stands at or past it, the estimate set aside. A producer that would
+    /// publish a reading failing this begins a new run instead, which is what
+    /// keeps every reading within one run from going back.
+    pub fn continues(&self, earlier: &NotReady) -> bool {
+        match (self.progress_mark(), earlier.progress_mark()) {
+            (Some((run, later)), Some((prior_run, prior))) => {
+                run == prior_run
+                    && matches!(
+                        later.partial_cmp(&prior),
+                        Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    fn progress_mark(&self) -> Option<(u64, ProgressMark)> {
+        let NotReady::Warming {
+            phase,
+            run,
+            step,
+            healed,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let mark = match (phase, step) {
+            (WarmingPhase::InstallingCoverage, _) => ProgressMark::Prologue,
+            (WarmingPhase::Healing, None) => ProgressMark::Heal(*healed),
+            (WarmingPhase::Healing, Some(step)) => ProgressMark::Build(*step, *healed),
+            (WarmingPhase::ReleasingCoverage, _) => return None,
+        };
+        Some((*run, mark))
     }
 
     /// An entry holding nothing.
     pub const fn unattached() -> Self {
         NotReady::Unattached {}
     }
+}
+
+/// Where one run stands, ordered only where its readings are comparable: the
+/// prologue precedes either kind of counted work, a heal over an existing
+/// store compares by documents checked, and a build by step and then count. A
+/// heal and a build are not comparable, because one turning into the other is
+/// the counted work starting again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProgressMark {
+    Prologue,
+    Heal(u64),
+    Build(BuildStep, u64),
+}
+
+impl PartialOrd for ProgressMark {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (ProgressMark::Prologue, ProgressMark::Prologue) => Some(Ordering::Equal),
+            (ProgressMark::Prologue, _) => Some(Ordering::Less),
+            (_, ProgressMark::Prologue) => Some(Ordering::Greater),
+            (ProgressMark::Heal(left), ProgressMark::Heal(right)) => Some(left.cmp(right)),
+            (ProgressMark::Build(left, at), ProgressMark::Build(right, to)) => {
+                Some((left, at).cmp(&(right, to)))
+            }
+            (ProgressMark::Heal(_), ProgressMark::Build(..))
+            | (ProgressMark::Build(..), ProgressMark::Heal(_)) => None,
+        }
+    }
+}
+
+/// One step of a from-zero build, in the order a build runs them.
+///
+/// On the wire a step is the flat string itself: `"names"`, `"content"`,
+/// `"structure"`, `"link_health"`, `"full_text"`. The declared order is the
+/// order a run moves through them, so a later step is forward progress over an
+/// earlier one whatever either has counted.
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, Hash, JsonSchema, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BuildStep {
+    /// Counts entries checked during the walk, including attachments.
+    /// The total is unknown until the walk ends.
+    Names,
+    /// Stored bytes, fields and frontmatter facts. Counts documents written.
+    Content,
+    /// Body facts derived from the stored bytes. Counts documents derived.
+    Structure,
+    /// One judgment of every link's health. Counts judgment pages committed,
+    /// against no total.
+    LinkHealth,
+    /// Full-text indexing. Counts documents indexed.
+    FullText,
+}
+
+impl BuildStep {
+    /// Every step, in the order a build runs them.
+    pub const ALL: [BuildStep; 5] = [
+        BuildStep::Names,
+        BuildStep::Content,
+        BuildStep::Structure,
+        BuildStep::LinkHealth,
+        BuildStep::FullText,
+    ];
 }
 
 /// The kind of work an entry is doing while it is attached and not readable.

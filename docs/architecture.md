@@ -111,6 +111,26 @@ restores trust. Three rungs, cheapest first:
    its counters rather than counters alone. An entry that has not finished that prologue
    and an entry whose heal is not advancing are different waits, and zero healed against an
    unknown total is the whole truth of both.
+
+   **A waiting client extends its wait only on forward movement of one run.** `Warming`, in
+   a status and in a `host/entry-not-ready` refusal alike, carries a `run`, a `step` and the
+   step's counters. A heal over an existing store — an attach, a recovery, a schema reload —
+   has no step and counts entries checked, usually without a total. A from-zero build
+   reports five steps in order. The `names` walk includes attachments, so its count can
+   overestimate the documents processed by `content` and `structure`. The `link_health`
+   step counts judgment pages. The `full_text` step counts indexed rows and uses the
+   structure pass's count as its initial estimate. Requeued changes leave the step's
+   count unchanged. Within one run a reading never goes back: the host begins a new run wherever
+   its next reading would — a count lower, an earlier step, a heal turned into a rebuild, a
+   prologue entered again, the teardown. A host-wide counter starts at a random
+   offset so a replacement process serving the same build and port is unlikely to reuse
+   the last run identifier. Clients compare identifiers for equality only.
+   `NotReady::advances_over` is the one test of progress: the same run, and the prologue
+   left, a later step, or a higher count in the same step. A repeated reading, an estimate
+   that moved alone, a new run, another vault's warming and a heartbeat are not progress.
+   Counters wake no waiter. Each report takes the entry gate once. The names walk and
+   existing-store heal report per entry checked. Content, structure and full text report
+   per chunk, and link health reports per judgment page.
 3. **Rebuild from zero** — the derived database is discarded and rebuilt.
 
 Vault files are never the thing being healed; they are the source of truth. The ladder
@@ -3283,7 +3303,7 @@ for a step, a capacity or cold-open wait and the gate retakes share the read's o
 deadline, which no phase renews. Only a construction's begin, publication or closure and
 its authority's withdrawal wake a waiter; progress counters never do. A wait that expires
 is refused as `host/entry-not-ready` with the message "this vault is still being indexed"
-and the published warming phase and counters. Startup, registration and registration
+and the published warming run, phase, step and counters. Startup, registration and registration
 replacement observe the canonical store name outside entry gates: a vault with no store
 there is provisional, so a read meeting its first attach waits for the build to begin, and
 the end of a claim that began none closes it. An attach over existing storage — reused,

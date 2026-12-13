@@ -3,6 +3,7 @@
 use super::*;
 use crate::derivation::{plan_content_document, plan_structure_document};
 use norn_store::{AmbiguityIgnore, ContentWrite, Span, Step};
+use norn_wire::BuildStep;
 use std::os::unix::ffi::OsStringExt;
 
 /// Run the canonical document steps with one walk account, closing it only once
@@ -55,6 +56,11 @@ pub(super) fn documents(
     )?;
     store.finish_step(Step::Names).map_err(store_effect)?;
     boundary(ops, publisher, Step::Names);
+    // The walk includes attachments, so its count can exceed the number
+    // of Markdown documents the content and structure steps process.
+    let named = progress.reported();
+    progress.begin_step(BuildStep::Content, Some(named));
+    let mut written = 0;
     let source = norn_fs::Vault::open(root, exclusions).map_err(effect)?;
     let commits = store.construction_group_commits();
     let mut opening = true;
@@ -108,6 +114,8 @@ pub(super) fn documents(
             count += paths.len();
             content_chunk(ops, &mut pending, &source, &paths)?;
             pending.flush()?;
+            written += paths.len() as u64;
+            progress.report(written, None);
             checkpoint();
             #[cfg(feature = "induced-failure")]
             ops.loading_boundary(LoadingBoundary::RequeueCalled);
@@ -198,6 +206,8 @@ pub(super) fn documents(
     )?;
     store.finish_step(Step::Content).map_err(store_effect)?;
     boundary(ops, publisher, Step::Content);
+    progress.begin_step(BuildStep::Structure, Some(named));
+    let mut derived = 0;
     let declared = Declaration::read(store)?;
     let commits = store.construction_group_commits();
     let mut opening = true;
@@ -234,7 +244,9 @@ pub(super) fn documents(
                 break;
             }
             count += rows.len();
+            derived += rows.len() as u64;
             structure_chunk(group.store(), rows, &declared.model)?;
+            progress.report(derived, None);
             checkpoint();
             #[cfg(feature = "induced-failure")]
             ops.loading_boundary(LoadingBoundary::RequeueCalled);
@@ -338,6 +350,9 @@ pub(super) fn requeue(
     if taken.roots.is_empty() {
         return Ok(());
     }
+    // The requeue settles a change the step's own count does not cover, so it
+    // moves the build's published progress neither way.
+    let progress = &progress.uncounted();
     if grouped || store.construction_step() == Some(Step::Names) {
         requeue_taken(
             ops, store, root, exclusions, progress, publisher, &taken, walk,

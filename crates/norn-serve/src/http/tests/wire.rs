@@ -95,7 +95,13 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
             S::SERVICE_UNAVAILABLE,
         ),
         (
-            ErrorDetail::entry_not_ready(NotReady::warming(WarmingPhase::Healing, 1, None)),
+            ErrorDetail::entry_not_ready(NotReady::warming(
+                WarmingPhase::Healing,
+                0,
+                None,
+                1,
+                None,
+            )),
             S::SERVICE_UNAVAILABLE,
         ),
         (

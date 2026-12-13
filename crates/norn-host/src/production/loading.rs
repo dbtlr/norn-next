@@ -3,6 +3,7 @@ use super::*;
 use crate::lifecycle::loading::{Begun, BuildToken};
 use norn_fs::watch::BuildAuthority;
 use norn_store::Step;
+use norn_wire::BuildStep;
 
 pub(super) mod steps;
 
@@ -320,7 +321,7 @@ impl ProductionEntryOps {
         {
             return Err(JobFailure::LostMaintainership);
         }
-        let healing = progress.healing();
+        let healing = progress.building();
         let exclusions = exclusions_at(
             &attachment.registration,
             &attachment.shadows,
@@ -335,10 +336,17 @@ impl ProductionEntryOps {
             publisher,
             attachment.subscription.as_ref(),
         )?;
+        // Use the structure pass's last count to estimate full-text work.
+        // Indexing can also visit rows the structure pass skipped.
+        let full_text_estimate = healing.reported();
         let declared = Declaration::read(&mut attachment.store)?;
+        healing.begin_step(BuildStep::LinkHealth, None);
+        let mut pages = 0;
         let mut request = attachment.store.begin_request();
         let result =
             request.judge_link_health_deferred(declared.model.content_model(), &mut || {
+                pages += 1;
+                healing.report(pages, None);
                 #[cfg(feature = "induced-failure")]
                 self.loading_boundary(LoadingBoundary::LinkHealthChunk);
             });
@@ -373,12 +381,17 @@ impl ProductionEntryOps {
         }
         attachment.store.begin_request().end_link_health_deferral();
         publisher.publish(Step::Relations);
+        healing.begin_step(BuildStep::FullText, Some(full_text_estimate));
+        let mut indexed = 0;
         loop {
             let mut request = attachment.store.begin_request();
             let result = request.full_text_batch(self.policy.changeset_size);
             let steps = request.read_steps();
-            crate::evidence::count_increment_work(&request.finish(), steps);
+            let counters = request.finish();
+            indexed += counters.full_text_rows_indexed();
+            crate::evidence::count_increment_work(&counters, steps);
             let complete = result.map_err(store_effect)?;
+            healing.report(indexed, None);
             #[cfg(feature = "induced-failure")]
             self.loading_boundary(LoadingBoundary::FullTextBatch);
             if complete {

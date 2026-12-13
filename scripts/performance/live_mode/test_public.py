@@ -13,7 +13,7 @@ from revalidation import COMMANDS, GET_WORK, FIND_WORK
 
 def event(index=0, ready=False):
     response, manifest = example()
-    trust = {'state':'ready'} if ready else dict(state='warming', phase='healing', healed=1, total_estimate=314)
+    trust = {'state':'ready'} if ready else dict(state='warming', phase='healing', run=1, step='content', healed=1, total_estimate=314)
     response['answer']['reading']['trust'] = trust
     if index:
         manifest = dict(active_paths=[f'bench/{i:02}.md' for i in range(30)])
@@ -37,7 +37,7 @@ class PublicReceipts(unittest.TestCase):
         warming, manifest=event()
         ready,_=event(ready=True)
         self.assertEqual(public_answer(0,warming,manifest),public_answer(0,ready,manifest))
-        for trust in ({'state':'untrusted'}, {'state':'warming','phase':'releasing_coverage','healed':0,'total_estimate':None}, {'state':'ready','extra':True}):
+        for trust in ({'state':'untrusted'}, {'state':'warming','phase':'releasing_coverage','run':1,'step':None,'healed':0,'total_estimate':None}, {'state':'ready','extra':True}):
             wrong=copy.deepcopy(warming);wrong['answer']['reading']['trust']=trust
             with self.subTest(trust=trust), self.assertRaises(ValueError): public_answer(0,wrong,manifest)
         wrong=copy.deepcopy(warming);wrong['answer']['reading']['epoch']=''
@@ -72,7 +72,7 @@ class PublicReceipts(unittest.TestCase):
 
     def test_refusal_preserves_cost_and_has_no_invented_builder_account(self):
         row,_=event();row.update(disposition='unavailable',answer=None,counters=None,builder_work=None,early_answer=False,
-            error=dict(code='host/entry-not-ready',message='this vault is still indexing for the first time',detail=dict(code='host/entry-not-ready',state=dict(state='warming',phase='healing',healed=0,total_estimate=314))))
+            error=dict(code='host/entry-not-ready',message='this vault is still indexing for the first time',detail=dict(code='host/entry-not-ready',state=dict(state='warming',phase='healing',run=1,step=None,healed=0,total_estimate=314))))
         self.assertIsNone(public_answer(0,row,{}))
         counts=account([row,event(1)[0]],{})
         self.assertEqual(counts['canonical_host_calls'],483)

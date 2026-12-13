@@ -580,7 +580,7 @@ mod tests {
     fn warming(phase: WarmingPhase) -> Dispatched {
         Dispatched::Refused(ErrorEnvelope::new(
             "warming",
-            ErrorDetail::entry_not_ready(NotReady::warming(phase, 0, None)),
+            ErrorDetail::entry_not_ready(NotReady::warming(phase, 0, None, 0, None)),
         ))
     }
 

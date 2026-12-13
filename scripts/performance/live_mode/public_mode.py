@@ -10,9 +10,11 @@ SCOPE = 'public Host first-open requests'
 def trust(value, *, answer=False):
     if value == {'state':'ready'}:
         return 'ready'
-    if (isinstance(value,dict) and set(value)=={'state','phase','healed','total_estimate'}
+    if (isinstance(value,dict) and set(value)=={'state','phase','run','step','healed','total_estimate'}
             and value['state']=='warming' and value['phase'] in ('healing','installing_coverage')
-            and (not answer or value['phase']=='healing')):
+            and (not answer or value['phase']=='healing')
+            and value['step'] in (None,'names','content','structure','link_health','full_text')):
+        integer(value['run'])
         integer(value['healed'])
         if value['total_estimate'] is not None:integer(value['total_estimate'])
         return 'warming'

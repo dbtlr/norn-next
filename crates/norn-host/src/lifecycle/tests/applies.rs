@@ -458,18 +458,18 @@ fn apply_intake_publishes_healing_and_respects_fact_cutoff() {
 
         assert!(
             matches!(
-                host.state(&name),
+                host.state_without_run(&name),
                 Ok(TrustState::Warming {
                     phase: WarmingPhase::Healing,
                     ..
                 })
             ),
             "the intake derived under {:?}",
-            host.state(&name)
+            host.state_without_run(&name)
         );
         ops.reconcile_release.store(true, Ordering::SeqCst);
         wait_for_flag("apply_started", &ops.apply_started);
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         ops.apply_release.store(true, Ordering::SeqCst);
         applied(answer_of(pending));
         drop((lease, host));
@@ -814,7 +814,7 @@ fn queued_applies_answered_not_applied_on_unwind_lost_trust_or_failed_attach() {
         ops.reconcile_release.store(true, Ordering::SeqCst);
         let lost = TrustState::untrusted(watcher_lost(WatchError::Backend("lost".into())));
         assert_eq!(
-            not_applied_cause(answer_of(pending)),
+            not_applied_cause(answer_of(pending)).runless(),
             ReadRefusal::NotServing(Demand::State(lost)).answer(&name)
         );
         assert!(ops.applies_ran.lock().unwrap().is_empty());
@@ -849,7 +849,7 @@ fn queued_applies_answered_not_applied_on_unwind_lost_trust_or_failed_attach() {
         ops.attach_release.store(true, Ordering::SeqCst);
         let lost = TrustState::untrusted(watcher_lost(WatchError::Backend("lost".into())));
         assert_eq!(
-            not_applied_cause(answer_of(pending)),
+            not_applied_cause(answer_of(pending)).runless(),
             ReadRefusal::NotServing(Demand::State(lost)).answer(&name)
         );
         assert!(ops.applies_ran.lock().unwrap().is_empty());
@@ -917,9 +917,11 @@ fn host_destruction_answers_queued_applies_at_once_behind_turn_or_detach() {
         let destroyed = thread::spawn(move || drop(host));
         let cause = not_applied_cause(answer_of(pending));
         assert_eq!(
-            cause,
+            cause.runless(),
             ReadRefusal::NotServing(Demand::State(TrustState::warming(
                 WarmingPhase::ReleasingCoverage,
+                0,
+                None,
                 0,
                 None
             )))
@@ -946,9 +948,11 @@ fn host_destruction_answers_queued_applies_at_once_behind_turn_or_detach() {
         let destroyed = thread::spawn(move || drop(host));
         let cause = not_applied_cause(answer_of(pending));
         assert_eq!(
-            cause,
+            cause.runless(),
             ReadRefusal::NotServing(Demand::State(TrustState::warming(
                 WarmingPhase::ReleasingCoverage,
+                0,
+                None,
                 0,
                 None
             )))
@@ -1014,7 +1018,7 @@ fn idle_detach_in_flight_rearms_attach_or_answers_queue_when_unrearmed() {
         ops.detach_release.store(true, Ordering::SeqCst);
 
         assert_eq!(
-            not_applied_cause(answer_of(pending)),
+            not_applied_cause(answer_of(pending)).runless(),
             ReadRefusal::NotServing(Demand::State(TrustState::Unattached)).answer(&name)
         );
         assert_eq!(ops.attaches.load(Ordering::SeqCst), 1);
@@ -1330,13 +1334,13 @@ fn apply_reader_mint_retry_refusal_and_queued_attach_mint_failure() {
         ops.attach_release.store(true, Ordering::SeqCst);
 
         assert_eq!(
-            not_applied_cause(answer_of(pending)),
+            not_applied_cause(answer_of(pending)).runless(),
             ReadRefusal::ReaderUnavailable(ReaderUnavailable::new(
                 "this coverage mints no read handle"
             ))
             .answer(&name)
         );
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         assert!(ops.applies_ran.lock().unwrap().is_empty());
         drop(host);
     }
@@ -1374,7 +1378,7 @@ fn read_damage_carried_before_or_during_turn_and_admission_refusal() {
             "the store is damaged",
         ));
         assert_eq!(
-            not_applied_cause(answer_of(pending)),
+            not_applied_cause(answer_of(pending)).runless(),
             ReadRefusal::NotServing(Demand::State(damaged)).answer(&name)
         );
         wait_for_flag("rebuild_started", &ops.rebuild_started);
@@ -1418,7 +1422,7 @@ fn read_damage_carried_before_or_during_turn_and_admission_refusal() {
             "the store is damaged",
         ));
         assert_eq!(
-            not_applied_cause(answer_of(pending)),
+            not_applied_cause(answer_of(pending)).runless(),
             ReadRefusal::NotServing(Demand::State(damaged)).answer(&name)
         );
         wait_for_flag("rebuild_started", &ops.rebuild_started);
@@ -1506,7 +1510,7 @@ fn damage_or_lost_maintainership_during_apply_intake_snapshot_or_execution() {
             "the store is damaged",
         ));
         assert_eq!(
-            not_applied_cause(answer_of(pending)),
+            not_applied_cause(answer_of(pending)).runless(),
             ReadRefusal::NotServing(Demand::State(damaged)).answer(&name)
         );
         wait_for_flag("rebuild_started", &ops.rebuild_started);
@@ -1531,7 +1535,7 @@ fn damage_or_lost_maintainership_during_apply_intake_snapshot_or_execution() {
             "the store is damaged",
         ));
         assert_eq!(
-            not_applied_cause(answer_of(pending)),
+            not_applied_cause(answer_of(pending)).runless(),
             ReadRefusal::NotServing(Demand::State(damaged)).answer(&name)
         );
         wait_for_flag("rebuild_started", &ops.rebuild_started);
@@ -1578,9 +1582,11 @@ fn damage_or_lost_maintainership_during_apply_intake_snapshot_or_execution() {
 
         let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
         assert_eq!(
-            not_applied_cause(answer_of(pending)),
+            not_applied_cause(answer_of(pending)).runless(),
             ReadRefusal::NotServing(Demand::State(TrustState::warming(
                 WarmingPhase::InstallingCoverage,
+                0,
+                None,
                 0,
                 None
             )))

@@ -722,7 +722,7 @@ pub use status::{
 };
 pub use tag::fold_tag;
 pub use target::{Anchor, IllegalTarget, ResolutionTarget};
-pub use trust::{NotReady, TrustState, UntrustedReason, WarmingPhase, WatcherLossCause};
+pub use trust::{BuildStep, NotReady, TrustState, UntrustedReason, WarmingPhase, WatcherLossCause};
 pub use vault::list::{ListParams, ListReport};
 pub use vault::migrate::{MigrateParams, MigrateReport, MigrationRefusal};
 pub use vault::register::{RegisterParams, RegisterReport};

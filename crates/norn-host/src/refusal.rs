@@ -1016,16 +1016,26 @@ mod tests {
                     WarmingPhase::InstallingCoverage,
                     0,
                     None,
+                    0,
+                    None,
                 )),
                 None,
             ),
             (
-                Demand::State(TrustState::warming(WarmingPhase::Healing, 3, Some(9))),
+                Demand::State(TrustState::warming(
+                    WarmingPhase::Healing,
+                    0,
+                    None,
+                    3,
+                    Some(9),
+                )),
                 None,
             ),
             (
                 Demand::State(TrustState::warming(
                     WarmingPhase::ReleasingCoverage,
+                    0,
+                    None,
                     0,
                     None,
                 )),
@@ -1327,11 +1337,15 @@ mod reload_tests {
             (
                 ReloadRefusal::Unavailable(Demand::State(TrustState::warming(
                     WarmingPhase::Healing,
+                    0,
+                    None,
                     3,
                     Some(9),
                 ))),
                 Some(ErrorDetail::entry_not_ready(NotReady::warming(
                     WarmingPhase::Healing,
+                    0,
+                    None,
                     3,
                     Some(9),
                 ))),
@@ -1432,9 +1446,13 @@ mod reload_tests {
                     WarmingPhase::ReleasingCoverage,
                     0,
                     None,
+                    0,
+                    None,
                 ))),
                 Some(ErrorDetail::entry_not_ready(NotReady::warming(
                     WarmingPhase::ReleasingCoverage,
+                    0,
+                    None,
                     0,
                     None,
                 ))),
@@ -1480,6 +1498,8 @@ mod reload_tests {
         let building = || {
             Demand::State(TrustState::warming(
                 WarmingPhase::InstallingCoverage,
+                0,
+                None,
                 0,
                 None,
             ))
@@ -1626,12 +1646,12 @@ mod read_tests {
         for (state, expected) in [
             (TrustState::Unattached, NotReady::unattached()),
             (
-                TrustState::warming(WarmingPhase::Healing, 3, Some(9)),
-                NotReady::warming(WarmingPhase::Healing, 3, Some(9)),
+                TrustState::warming(WarmingPhase::Healing, 0, None, 3, Some(9)),
+                NotReady::warming(WarmingPhase::Healing, 0, None, 3, Some(9)),
             ),
             (
-                TrustState::warming(WarmingPhase::ReleasingCoverage, 0, None),
-                NotReady::warming(WarmingPhase::ReleasingCoverage, 0, None),
+                TrustState::warming(WarmingPhase::ReleasingCoverage, 0, None, 0, None),
+                NotReady::warming(WarmingPhase::ReleasingCoverage, 0, None, 0, None),
             ),
         ] {
             let envelope =
@@ -1644,13 +1664,19 @@ mod read_tests {
             assert!(!envelope.message().is_empty());
         }
 
-        let warming = TrustState::warming(WarmingPhase::Healing, 3, Some(9));
+        let warming = TrustState::warming(WarmingPhase::Healing, 0, None, 3, Some(9));
         let unsettled =
             ReadRefusal::Unsettled(Demand::State(warming.clone())).answer(&name("notes"));
         assert_eq!(unsettled.code(), &ReasonCode::HostEntryNotReady);
         assert_eq!(
             unsettled.detail(),
-            &ErrorDetail::entry_not_ready(NotReady::warming(WarmingPhase::Healing, 3, Some(9)))
+            &ErrorDetail::entry_not_ready(NotReady::warming(
+                WarmingPhase::Healing,
+                0,
+                None,
+                3,
+                Some(9)
+            ))
         );
         assert_eq!(unsettled.message(), "this vault is still indexing a change");
         let control = ReadRefusal::NotServing(Demand::State(warming)).answer(&name("notes"));

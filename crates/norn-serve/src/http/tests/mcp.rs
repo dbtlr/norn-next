@@ -397,6 +397,8 @@ fn a_ready_call_is_one_dispatch_and_a_warming_one_is_retried() {
             norn_wire::WarmingPhase::Healing,
             0,
             None,
+            0,
+            None,
         )),
     )));
     case.answers.push(Dispatched::Report(b"{}".to_vec()));

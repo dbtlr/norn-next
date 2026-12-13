@@ -13,8 +13,9 @@ use norn_config::registry::Entry as Registration;
 use norn_fs::{Batch, Identity, RescanScope, WatchError};
 use norn_store::{ContentModel, StoreReading};
 use norn_wire::{
-    AnswerReading, ErrorDetail, ErrorEnvelope, MaintainerIdentity, PlanDocument, TrustState,
-    UntrustedReason, VaultAnswer, VaultName, VaultSetParams, WarmingPhase, WatcherLossCause,
+    AnswerReading, BuildStep, ErrorDetail, ErrorEnvelope, MaintainerIdentity, NotReady,
+    PlanDocument, TrustState, UntrustedReason, VaultAnswer, VaultName, VaultSetParams,
+    WarmingPhase, WatcherLossCause,
 };
 
 use crate::apply::PlanGround;
@@ -866,7 +867,15 @@ impl<A: SnapshotSource> ProgressReporter<A> {
     /// counted progress is reported through.
     pub fn healing(&self) -> Healing<'_, A> {
         self.enter(WarmingPhase::Healing);
-        Healing(self)
+        Healing::counting(self)
+    }
+
+    /// Enter a from-zero build at its first step, names, with nothing counted
+    /// yet, and take the handle the build's progress is reported through.
+    /// Each later step is entered on that handle ([`Healing::begin_step`]).
+    pub fn building(&self) -> Healing<'_, A> {
+        self.publish(|_| (WarmingPhase::Healing, Some(BuildStep::Names), 0, None));
+        Healing::counting(self)
     }
 
     /// Record `reading` as where this entry's lane-1 store stands: the reading
@@ -992,18 +1001,24 @@ impl<A: SnapshotSource> ProgressReporter<A> {
             return;
         }
         state.close_reader();
-        state.trust = TrustState::warming(WarmingPhase::Healing, 0, None);
+        warm(&mut state.trust, WarmingPhase::Healing);
         state.reload_replacing_at = Some(self.epoch);
     }
 
+    /// Enter `phase`. The prologue counts nothing, so entering it sets the
+    /// counters down; the heal keeps whatever step and counts stand.
     fn enter(&self, phase: WarmingPhase) {
-        self.publish(|_, healed, total| TrustState::warming(phase, healed, total));
+        self.publish(|prior| match phase {
+            WarmingPhase::Healing => (phase, prior.step, prior.healed, prior.total_estimate),
+            _ => (phase, None, 0, None),
+        });
     }
 
     /// Replace this entry's warming state, under this job's own epoch and only
     /// while the entry is still warming. Anything else has moved past what
-    /// this job has to say.
-    fn publish(&self, next: impl FnOnce(WarmingPhase, u64, Option<u64>) -> TrustState) {
+    /// this job has to say. The run stands where the next reading continues
+    /// the published one, and a new run begins where it would go back.
+    fn publish(&self, next: impl FnOnce(Counted) -> CountedReading) {
         let Some(entry) = self.entry.upgrade() else {
             return;
         };
@@ -1013,6 +1028,7 @@ impl<A: SnapshotSource> ProgressReporter<A> {
         }
         let TrustState::Warming {
             phase,
+            step,
             healed,
             total_estimate,
             ..
@@ -1020,30 +1036,144 @@ impl<A: SnapshotSource> ProgressReporter<A> {
         else {
             return;
         };
-        state.trust = next(phase, healed, total_estimate);
+        let (phase, step, healed, total) = next(Counted {
+            phase,
+            step,
+            healed,
+            total_estimate,
+        });
+        state.trust = warming_after(&state.trust, phase, step, healed, total);
     }
 }
 
-/// The counting half of a warming entry, reached only by entering the heal.
-///
-/// It borrows the reporter that made it, so it cannot outlive the job whose
-/// progress it publishes, and holding one is the standing evidence that the
-/// counts it publishes belong to the phase it was entered under.
-pub struct Healing<'a, A: SnapshotSource>(&'a ProgressReporter<A>);
+/// The counters a warming entry publishes, as a job's next reading reads them.
+#[derive(Clone, Copy)]
+struct Counted {
+    phase: WarmingPhase,
+    step: Option<BuildStep>,
+    healed: u64,
+    total_estimate: Option<u64>,
+}
 
-impl<A: SnapshotSource> Healing<'_, A> {
-    /// Publish how far the heal has come, keeping the phase it is running
-    /// under.
+/// A warming reading without its run: phase, step, count and estimate.
+type CountedReading = (WarmingPhase, Option<BuildStep>, u64, Option<u64>);
+
+/// A replacement host can use the same port and build. Give each process a
+/// fresh counter origin so two first runs do not look like one advancing run
+/// to a reconnecting client. Leave room for increments in JSON's exact integer
+/// range. Run numbers are opaque and carry no authority.
+fn next_warming_run() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::{LazyLock, atomic::AtomicU64};
+
+    static RUNS: LazyLock<AtomicU64> = LazyLock::new(|| {
+        let origin = RandomState::new().hash_one(std::process::id()) >> 12;
+        AtomicU64::new(origin)
+    });
+    RUNS.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The warming reading `(phase, step, healed, total)` published over `prior`:
+/// under `prior`'s run where the reading continues it, and under a new run
+/// wherever it would go back — a count lower, an earlier step, a heal turned
+/// into a build, a prologue entered again after counting, the teardown — or
+/// where `prior` is not warming at all. So no two readings of one run ever
+/// show a waiting client movement backwards.
+fn warming_after(
+    prior: &TrustState,
+    phase: WarmingPhase,
+    step: Option<BuildStep>,
+    healed: u64,
+    total: Option<u64>,
+) -> TrustState {
+    let run = match prior.not_ready() {
+        Some(prior @ NotReady::Warming { run, .. })
+            if NotReady::warming(phase, run, step, healed, total).continues(&prior) =>
+        {
+            run
+        }
+        _ => next_warming_run(),
+    };
+    TrustState::warming(phase, run, step, healed, total)
+}
+
+/// Publish `phase` with its counters set down, over whatever `trust` stood
+/// at: the run continues only where the entry already stood there with
+/// nothing counted.
+pub(crate) fn warm(trust: &mut TrustState, phase: WarmingPhase) {
+    *trust = warming_after(trust, phase, None, 0, None);
+}
+
+/// A progress handle for an existing-store heal or a from-zero build.
+/// A heal counts checks across the walk. A build restarts the count at
+/// each step. The handle borrows the reporter for the lifetime of the job.
+pub struct Healing<'a, A: SnapshotSource> {
+    reporter: &'a ProgressReporter<A>,
+    /// Whether this handle's reports reach the entry. A build's requeue
+    /// settles a change the step's own count does not cover, so it reports
+    /// through a handle that does not.
+    counts: bool,
+    /// The last count this handle reported, for a step that seeds its
+    /// estimate from the one before it.
+    reported: std::cell::Cell<u64>,
+}
+
+impl<'a, A: SnapshotSource> Healing<'a, A> {
+    fn counting(reporter: &'a ProgressReporter<A>) -> Self {
+        Self {
+            reporter,
+            counts: true,
+            reported: std::cell::Cell::new(0),
+        }
+    }
+
+    /// A handle over the same heal whose reports publish nothing.
+    pub fn uncounted(&self) -> Healing<'a, A> {
+        Self {
+            reporter: self.reporter,
+            counts: false,
+            reported: std::cell::Cell::new(0),
+        }
+    }
+
+    /// The last count this handle reported.
+    pub fn reported(&self) -> u64 {
+        self.reported.get()
+    }
+
+    /// Publish how far the current step has come, keeping the phase and step
+    /// it is running under. A count below the published one keeps the
+    /// published one.
     pub fn report(&self, healed: u64, total_estimate: Option<u64>) {
-        self.0.publish(|phase, prior_healed, prior_total| {
-            let healed = healed.max(prior_healed);
-            let total = match (prior_total, total_estimate) {
+        self.reported.set(healed);
+        if !self.counts {
+            return;
+        }
+        self.reporter.publish(|prior| {
+            let healed = healed.max(prior.healed);
+            let total = match (prior.total_estimate, total_estimate) {
                 (Some(left), Some(right)) => Some(left.max(right).max(healed)),
                 (Some(left), None) => Some(left.max(healed)),
                 (None, Some(right)) => Some(right.max(healed)),
                 (None, None) => None,
             };
-            TrustState::warming(phase, healed, total)
+            (prior.phase, prior.step, healed, total)
+        });
+    }
+
+    /// Enter a later step of a from-zero build, its count at zero against
+    /// `total_estimate`. A step at or before the published one changes
+    /// nothing: a run's steps only move forward.
+    pub fn begin_step(&self, step: BuildStep, total_estimate: Option<u64>) {
+        self.reported.set(0);
+        if !self.counts {
+            return;
+        }
+        self.reporter.publish(|prior| match prior.step {
+            Some(standing) if standing >= step => {
+                (prior.phase, prior.step, prior.healed, prior.total_estimate)
+            }
+            _ => (WarmingPhase::Healing, Some(step), 0, total_estimate),
         });
     }
 }
@@ -1966,7 +2096,7 @@ impl<A: SnapshotSource> EntryState<A> {
     /// delivered are what is left to derive.
     fn publish_pending_reconcile(&mut self) {
         if !self.pending.has_rescans() {
-            self.trust = TrustState::warming(WarmingPhase::Healing, 0, None);
+            warm(&mut self.trust, WarmingPhase::Healing);
         } else {
             self.withdraw_trust(UntrustedReason::WatcherOverflow);
         }
@@ -3017,7 +3147,7 @@ impl DemandedWork {
     fn publish_scheduled<A: SnapshotSource>(self, state: &mut EntryState<A>) {
         match self {
             Self::Attach | Self::Recover => {
-                state.trust = TrustState::warming(WarmingPhase::InstallingCoverage, 0, None);
+                warm(&mut state.trust, WarmingPhase::InstallingCoverage);
             }
             Self::Rebuild => {}
             Self::Reconcile => state.publish_pending_reconcile(),
@@ -3319,10 +3449,11 @@ fn judge_damage_a_background_read_met<O: EntryOps>(
     if state.damage_met_under_a_claim.is_none() {
         state.damage_met_under_a_claim = Some(detail);
     }
-    let scheduled = publish_damage_a_read_met(&mut state, name).is_some();
-    drop(state);
-    if scheduled {
-        let _ = dispatch_pending_where_free(shared, &entry);
+    if publish_damage_a_read_met(&mut state, name).is_some() {
+        // Reserve the queue slot before publishing the verdict to readers.
+        // Otherwise a status read can win the gate back and leave the
+        // rebuild waiting for the next dispatcher tick.
+        let _ = dispatch_marked(shared, &entry, state);
     }
 }
 
@@ -3493,7 +3624,7 @@ fn begin_release<A: SnapshotSource>(state: &mut EntryState<A>) {
     state.close_reader();
     state.trust_unbroken_since_ready = false;
     state.detach_in_flight = true;
-    state.trust = TrustState::warming(WarmingPhase::ReleasingCoverage, 0, None);
+    warm(&mut state.trust, WarmingPhase::ReleasingCoverage);
 }
 
 /// How a release ends: whether the lease standing at its end is answered by the
@@ -3600,7 +3731,7 @@ fn finish_release<O: EntryOps>(
         return;
     }
     if state.demand_leases > 0 && reattach_requested && state.parked().is_none() {
-        state.trust = TrustState::warming(WarmingPhase::InstallingCoverage, 0, None);
+        warm(&mut state.trust, WarmingPhase::InstallingCoverage);
         let next = state
             .claim
             .hand_on(|epoch| Job::Attach(name.clone(), epoch));
@@ -7490,7 +7621,7 @@ fn poll_claimed_entry<O: EntryOps>(
                         if rescan {
                             state.withdraw_trust(UntrustedReason::WatcherOverflow);
                         } else {
-                            state.trust = TrustState::warming(WarmingPhase::Healing, 0, None);
+                            warm(&mut state.trust, WarmingPhase::Healing);
                         }
                     }
                     state.coverage.park_by(epoch, attachment);
@@ -8579,7 +8710,7 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                     state.trust,
                     TrustState::Warming { .. } | TrustState::Untrusted { .. }
                 ) {
-                    state.trust = TrustState::warming(WarmingPhase::Healing, 0, None);
+                    warm(&mut state.trust, WarmingPhase::Healing);
                 }
                 (attachment, work, through)
             };
@@ -9143,7 +9274,7 @@ fn take_in_delivered_facts<'entry, O: EntryOps>(
     let (delivered, through) = state.pending.take();
     work.merge(delivered);
     if !work.is_empty() && state.trust == TrustState::Ready {
-        state.trust = TrustState::warming(WarmingPhase::Healing, 0, None);
+        warm(&mut state.trust, WarmingPhase::Healing);
     }
     drop(state);
     let derived = if work.is_empty() {
@@ -10127,6 +10258,138 @@ fn dispatch_followup<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) {
                 release_queue_slot(entry, epoch);
             }
         }
+    }
+}
+
+/// `state` with its warming run set to zero, for a case that pins the label a
+/// vault publishes and not the run it publishes it under. Runs are minted from
+/// one host-wide counter, so no case can name one; the cases that pin runs
+/// read them directly.
+#[cfg(test)]
+pub(crate) fn without_run(state: TrustState) -> TrustState {
+    match state {
+        TrustState::Warming {
+            phase,
+            step,
+            healed,
+            total_estimate,
+            ..
+        } => TrustState::warming(phase, 0, step, healed, total_estimate),
+        other => other,
+    }
+}
+
+/// A value read off a host with every warming run in it set to zero
+/// ([`without_run`]).
+#[cfg(test)]
+pub(crate) trait Runless {
+    fn runless(self) -> Self;
+}
+
+#[cfg(test)]
+impl Runless for TrustState {
+    fn runless(self) -> Self {
+        without_run(self)
+    }
+}
+
+#[cfg(test)]
+impl Runless for Demand {
+    fn runless(self) -> Self {
+        match self {
+            Demand::State(state) => Demand::State(without_run(state)),
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Runless for ReadRefusal {
+    fn runless(self) -> Self {
+        match self {
+            ReadRefusal::NotServing(demand) => ReadRefusal::NotServing(demand.runless()),
+            ReadRefusal::Unsettled(demand) => ReadRefusal::Unsettled(demand.runless()),
+            ReadRefusal::StillIndexing(demand) => ReadRefusal::StillIndexing(demand.runless()),
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Runless for crate::ReloadRefusal {
+    fn runless(self) -> Self {
+        match self {
+            crate::ReloadRefusal::Unavailable(demand) => {
+                crate::ReloadRefusal::Unavailable(demand.runless())
+            }
+            crate::ReloadRefusal::Unreported(demand) => {
+                crate::ReloadRefusal::Unreported(demand.runless())
+            }
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Runless for norn_wire::Published {
+    fn runless(self) -> Self {
+        match self {
+            norn_wire::Published::State { state, .. } => {
+                norn_wire::Published::state(without_run(state))
+            }
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Runless for ErrorEnvelope {
+    fn runless(self) -> Self {
+        match self.detail() {
+            norn_wire::ErrorDetail::EntryNotReady {
+                state:
+                    NotReady::Warming {
+                        phase,
+                        step,
+                        healed,
+                        total_estimate,
+                        ..
+                    },
+                ..
+            } => ErrorEnvelope::new(
+                self.message(),
+                norn_wire::ErrorDetail::entry_not_ready(NotReady::warming(
+                    *phase,
+                    0,
+                    *step,
+                    *healed,
+                    *total_estimate,
+                )),
+            ),
+            _ => self,
+        }
+    }
+}
+
+#[cfg(test)]
+impl<T: Runless> Runless for Option<T> {
+    fn runless(self) -> Self {
+        self.map(Runless::runless)
+    }
+}
+
+#[cfg(test)]
+impl<T, E: Runless> Runless for Result<T, E> {
+    fn runless(self) -> Self {
+        self.map_err(Runless::runless)
+    }
+}
+
+#[cfg(test)]
+impl<O: EntryOps> Host<O> {
+    /// [`Self::state`] with its warming run set to zero ([`without_run`]).
+    pub(crate) fn state_without_run(&self, name: &VaultName) -> Result<TrustState, ErrorEnvelope> {
+        self.state(name).map(without_run)
     }
 }
 
@@ -12225,7 +12488,7 @@ mod tests {
             &format!("the trust state to become {expected:?}"),
             lifecycle_wait_budget(),
             || {
-                let state = host.state(name);
+                let state = host.state_without_run(name);
                 if state == expected {
                     Observed::Met(())
                 } else {
@@ -12244,14 +12507,18 @@ mod tests {
     /// label saying they are back — and a park standing over the entry is a
     /// separate fact about whether the entry may be served at all.
     fn published_label<O: EntryOps>(host: &Host<O>, name: &VaultName) -> Option<TrustState> {
-        host.shared.entries.get(name).map(|entry| {
-            entry
-                .gate
-                .lock()
-                .expect("entry gate poisoned")
-                .trust
-                .clone()
-        })
+        host.shared
+            .entries
+            .get(name)
+            .map(|entry| {
+                entry
+                    .gate
+                    .lock()
+                    .expect("entry gate poisoned")
+                    .trust
+                    .clone()
+            })
+            .map(without_run)
     }
 
     /// Wait for the entry to publish one exact trust state, read underneath any
@@ -12414,7 +12681,7 @@ mod tests {
         );
         let refusal = UntrustedReason::environmental_refusal(detail);
         assert_eq!(
-            host.state(name)
+            host.state_without_run(name)
                 .as_ref()
                 .expect_err("a parked entry refuses")
                 .detail(),
@@ -12438,7 +12705,7 @@ mod tests {
             "the entry to publish an environmental refusal",
             lifecycle_wait_budget(),
             || {
-                let state = host.state(name);
+                let state = host.state_without_run(name);
                 if refuses_environmentally(&state) {
                     Observed::Met(())
                 } else {
@@ -12615,18 +12882,22 @@ mod tests {
         let (host, name) = fixture(Arc::clone(&ops), Duration::from_secs(60));
         let lease = host.demand(&name).unwrap();
         assert_eq!(
-            *lease.outcome(),
+            lease.outcome().clone().runless(),
             Demand::State(TrustState::warming(
                 WarmingPhase::InstallingCoverage,
+                0,
+                None,
                 0,
                 None
             ))
         );
         wait_for_flag("attach_started", &ops.attach_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::warming(
                 WarmingPhase::InstallingCoverage,
+                0,
+                None,
                 0,
                 None
             ))
@@ -12648,8 +12919,14 @@ mod tests {
         let lease = host.demand(&name).unwrap();
         wait_for_flag("attach_started", &ops.attach_started);
         assert_eq!(
-            host.state(&name),
-            answered(TrustState::warming(WarmingPhase::Healing, 1, Some(2)))
+            host.state_without_run(&name),
+            answered(TrustState::warming(
+                WarmingPhase::Healing,
+                0,
+                None,
+                1,
+                Some(2)
+            ))
         );
         ops.attach_release.store(true, Ordering::SeqCst);
         wait_for_state(&host, &name, TrustState::Ready);
@@ -12676,7 +12953,7 @@ mod tests {
         wait_for_state(&host, &name, TrustState::Ready);
 
         assert_eq!(host.reload(&name), Err(ReloadRefusal::Unsupported));
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         let entry = host.shared.entries.get(&name).unwrap();
         let state = entry.gate.lock().unwrap();
         assert!(!state.recovery_required);
@@ -12742,7 +13019,7 @@ mod tests {
         )
         .unwrap_or_else(|failure| panic!("{failure}"));
         assert_eq!(response, Ok(fake_judgment(ReloadOutcome::ConfigOnly)));
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
     }
 
     /// A reload-shaped leg whose claim is taken away by `park` while it runs,
@@ -12835,7 +13112,7 @@ mod tests {
         // says nothing of the control files.
         let refused = reload.join().unwrap();
         assert_eq!(
-            refused,
+            refused.clone().runless(),
             Err(ReloadRefusal::Unreported(Demand::State(releasing())))
         );
         assert_eq!(
@@ -12898,7 +13175,7 @@ mod tests {
 
         // The dry run read its candidate before it met the release.
         assert_eq!(
-            judgment.join().unwrap(),
+            (judgment.join().unwrap()).runless(),
             Err(ReloadRefusal::Unreported(Demand::State(releasing())))
         );
         wait_for_state(&host, &name, TrustState::Ready);
@@ -12956,13 +13233,13 @@ mod tests {
         let sibling_ready = wait_until(
             "the sibling to attach between bounded reload turns",
             lifecycle_wait_budget(),
-            || match host.state(&sibling) {
+            || match host.state_without_run(&sibling) {
                 Ok(TrustState::Ready) => Observed::Met(()),
                 state => Observed::pending(format!("the sibling state is {state:?}")),
             },
         );
         assert!(matches!(
-            host.state(&reloaded),
+            host.state_without_run(&reloaded),
             Ok(TrustState::Warming { .. })
         ));
         *ops.continuous_handoff_poll_for.lock().unwrap() = None;
@@ -13130,7 +13407,10 @@ mod tests {
             0,
             "the status attached"
         );
-        assert_eq!(host.state(&name), answered(TrustState::Unattached));
+        assert_eq!(
+            host.state_without_run(&name),
+            answered(TrustState::Unattached)
+        );
     }
 
     /// **A ready entry reports ready, and its lease is the only demand on
@@ -13176,7 +13456,7 @@ mod tests {
 
         status_of(&host, &name);
         rolled_up(&host);
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         host.reap_idle(released + host.shared.idle_after).unwrap();
 
         wait_for_state(&host, &name, TrustState::Unattached);
@@ -13196,8 +13476,14 @@ mod tests {
         wait_for_flag("attach_started", &ops.attach_started);
 
         assert_eq!(
-            status_of(&host, &name).published,
-            norn_wire::Published::state(TrustState::warming(WarmingPhase::Healing, 1, Some(2)))
+            (status_of(&host, &name).published).runless(),
+            norn_wire::Published::state(TrustState::warming(
+                WarmingPhase::Healing,
+                0,
+                None,
+                1,
+                Some(2)
+            ))
         );
         ops.attach_release.store(true, Ordering::SeqCst);
         wait_for_state(&host, &name, TrustState::Ready);
@@ -13795,7 +14081,7 @@ mod tests {
 
         let parked = ErrorDetail::duplicate_root(conflict.aliases().clone());
         assert_eq!(
-            host.state(&name)
+            host.state_without_run(&name)
                 .map_err(|refused| refused.detail().clone()),
             Err(parked.clone())
         );
@@ -13876,7 +14162,7 @@ mod tests {
         let first = thread::spawn(move || holding.reload(&held));
         wait_for_flag("reload_started", &ops.reload_started);
 
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         for dry_run in [false, true] {
             assert_eq!(
                 reload_refused(&host, &reload_params(&name, dry_run)),
@@ -13901,7 +14187,7 @@ mod tests {
                 reload_refused(&host, &reload_params(&name, dry_run)),
                 ErrorDetail::reload_failed(norn_wire::ReloadFailure::unsupported())
             );
-            assert_eq!(host.state(&name), answered(TrustState::Ready));
+            assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         }
     }
 
@@ -13931,7 +14217,7 @@ mod tests {
             );
             wait_for_flag("rebuild_started", &ops.rebuild_started);
             assert_eq!(
-                host.state(&name),
+                host.state_without_run(&name),
                 answered(TrustState::untrusted(
                     UntrustedReason::store_damaged_rebuilding(detail)
                 )),
@@ -14325,7 +14611,7 @@ mod tests {
             lifecycle_wait_budget(),
             || {
                 let attaches = ops.attaches.load(Ordering::SeqCst);
-                let state = host.state(&name);
+                let state = host.state_without_run(&name);
                 let refuses = state.as_ref().err().map(ErrorEnvelope::detail) == Some(&contended);
                 if attaches == 1 && refuses {
                     Observed::Met(())
@@ -14370,12 +14656,12 @@ mod tests {
         ops.block_detach.store(true, Ordering::SeqCst);
         host.reap_idle(Instant::now()).unwrap();
         wait_for_flag("detach_started", &ops.detach_started);
-        let releasing = TrustState::warming(WarmingPhase::ReleasingCoverage, 0, None);
-        assert_eq!(host.state(&name), answered(releasing.clone()));
+        let releasing = TrustState::warming(WarmingPhase::ReleasingCoverage, 0, None, 0, None);
+        assert_eq!(host.state_without_run(&name), answered(releasing.clone()));
         assert_eq!(ops.detaches.load(Ordering::SeqCst), 0);
         let lease = host.demand(&name).unwrap();
         assert_eq!(
-            lease.completion(),
+            (lease.completion()).runless(),
             Demand::State(releasing),
             "teardown must not advertise coverage installation, or a readable entry"
         );
@@ -14389,7 +14675,7 @@ mod tests {
     /// The state a leg publishes while the resources it is giving back are
     /// still out.
     fn releasing() -> TrustState {
-        TrustState::warming(WarmingPhase::ReleasingCoverage, 0, None)
+        TrustState::warming(WarmingPhase::ReleasingCoverage, 0, None, 0, None)
     }
 
     /// Provoke one teardown leg, answering the lease it took to provoke it.
@@ -14807,7 +15093,7 @@ mod tests {
         {
             let state = entry.gate.lock().unwrap();
             assert_eq!(
-                state.trust,
+                state.trust.clone().runless(),
                 releasing(),
                 "the refusal published released over a leg that could still install coverage"
             );
@@ -15597,7 +15883,10 @@ mod tests {
             1,
             "a lease that merely stands re-armed the leg that unwound"
         );
-        assert_eq!(host.state(&name), answered(unwound(ATTACH_PANIC)));
+        assert_eq!(
+            host.state_without_run(&name),
+            answered(unwound(ATTACH_PANIC))
+        );
 
         // The pool's one slot outlives the run, so the vault beside it attaches
         // on the same worker.
@@ -16227,7 +16516,7 @@ mod tests {
                     Observed::pending(format!(
                         "{} reconciles, standing at {:?}",
                         ops.reconciles.load(Ordering::SeqCst),
-                        host.state(&name)
+                        host.state_without_run(&name)
                     ))
                 }
             },
@@ -16290,7 +16579,10 @@ mod tests {
         // against an entry whose release is still in flight and free to
         // re-acquire when it ends.
         let lease = host.demand(&a).unwrap();
-        assert_eq!(*lease.outcome(), Demand::State(releasing()));
+        assert_eq!(
+            lease.outcome().clone().runless(),
+            Demand::State(releasing())
+        );
 
         ops.detach_release.store(true, Ordering::SeqCst);
         refusal.join().unwrap();
@@ -16322,11 +16614,13 @@ mod tests {
             WarmingPhase::InstallingCoverage,
             0,
             None,
+            0,
+            None,
         ));
-        assert_eq!(*lease.outcome(), installing);
+        assert_eq!(lease.outcome().clone().runless(), installing);
         wait_for_flag("attach_started", &ops.attach_started);
         assert_eq!(
-            lease.completion(),
+            lease.completion().runless(),
             installing,
             "the lease reported a conflict against the work the same demand scheduled"
         );
@@ -16374,7 +16668,7 @@ mod tests {
         )
         .unwrap_or_else(|failure| panic!("{failure}"));
         assert!(
-            refuses_environmentally(&host.state(&name)),
+            refuses_environmentally(&host.state_without_run(&name)),
             "the entry published no refusal over the root the registry cannot read"
         );
         settle();
@@ -16405,7 +16699,7 @@ mod tests {
         let conflict = a_conflict([a.clone(), b.clone()]);
         let refused_detail = |detail: &ErrorDetail| {
             assert_eq!(
-                host.state(&a)
+                host.state_without_run(&a)
                     .as_ref()
                     .expect_err("a parked entry refuses")
                     .detail(),
@@ -16634,7 +16928,7 @@ mod tests {
         wait_for_published_label(&host, &a, TrustState::Unattached);
 
         assert!(matches!(lease.completion(), Demand::DuplicateRoot(_)));
-        let answered = host.state(&a);
+        let answered = host.state_without_run(&a);
         assert_eq!(
             answered
                 .as_ref()
@@ -16677,7 +16971,7 @@ mod tests {
             Some(TrustState::Unattached),
             "the label the contention parks over is not the settled one"
         );
-        let answered = host.state(&name);
+        let answered = host.state_without_run(&name);
         assert_eq!(
             answered
                 .as_ref()
@@ -16724,7 +17018,7 @@ mod tests {
             "the entry is not in the release window this case is about"
         );
         assert_eq!(
-            host.state(&a)
+            host.state_without_run(&a)
                 .expect_err("a parked entry refuses through its release")
                 .detail(),
             &ErrorDetail::duplicate_root(colliding(&a, &b)),
@@ -16841,7 +17135,7 @@ mod tests {
             "a root that classifies against nothing parked the entry"
         );
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(lost(
                 WatcherLossCause::CoverageLost,
                 &format!("watch coverage was lost for {}", root.display()),
@@ -16928,7 +17222,7 @@ mod tests {
             "the {leg} leg parked an entry whose root classifies against nothing"
         );
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(lost(
                 WatcherLossCause::CoverageLost,
                 &format!(
@@ -17090,7 +17384,7 @@ mod tests {
                 "the entry stopped serving over coverage the loss said nothing about"
             );
         }
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
 
         drop((lease, entry, host));
     }
@@ -17205,8 +17499,8 @@ mod tests {
         );
         settle();
         assert_eq!(
-            host.state(&b),
-            host.state(&a),
+            host.state_without_run(&b),
+            host.state_without_run(&a),
             "one root's two names stand at different states"
         );
 
@@ -17582,7 +17876,7 @@ mod tests {
             "the demand dropped a conflict no acquisition is coming to read"
         );
         assert_eq!(
-            host.state(&a)
+            host.state_without_run(&a)
                 .as_ref()
                 .expect_err("a contended entry refuses")
                 .detail(),
@@ -17654,7 +17948,10 @@ mod tests {
         wait_for_flag("detach_started", &ops.detach_started);
 
         let lease = host.demand(&name).unwrap();
-        assert_eq!(*lease.outcome(), Demand::State(releasing()));
+        assert_eq!(
+            lease.outcome().clone().runless(),
+            Demand::State(releasing())
+        );
         assert_eq!(
             ops.attaches.load(Ordering::SeqCst),
             1,
@@ -17687,7 +17984,10 @@ mod tests {
         wait_for_flag("detach_started", &ops.detach_started);
 
         let lease = host.demand(&name).unwrap();
-        assert_eq!(*lease.outcome(), Demand::State(releasing()));
+        assert_eq!(
+            lease.outcome().clone().runless(),
+            Demand::State(releasing())
+        );
 
         ops.block_attach.store(true, Ordering::SeqCst);
         ops.detach_release.store(true, Ordering::SeqCst);
@@ -17851,7 +18151,7 @@ mod tests {
         ops.detach_release.store(true, Ordering::SeqCst);
         wait_for_published_label(&host, &name, TrustState::Unattached);
         settle();
-        let answered = host.state(&name);
+        let answered = host.state_without_run(&name);
         assert_eq!(
             answered
                 .as_ref()
@@ -17935,7 +18235,7 @@ mod tests {
         let destruction = thread::spawn(move || drop(host));
         wait_for_flag("detach_started", &ops.detach_started);
         assert_eq!(
-            lease.completion(),
+            (lease.completion()).runless(),
             Demand::State(releasing()),
             "destruction reported the entry readable, or released, while its resources were out"
         );
@@ -18031,7 +18331,7 @@ mod tests {
         {
             let state = entry.gate.lock().unwrap();
             assert_eq!(
-                state.trust,
+                state.trust.clone().runless(),
                 releasing(),
                 "destruction published released over coverage a leg still held"
             );
@@ -18269,7 +18569,7 @@ mod tests {
             (state.trust.clone(), state.detach_in_flight)
         };
         assert_eq!(
-            trust,
+            (trust).runless(),
             releasing(),
             "destruction published released over coverage a leg still held"
         );
@@ -18547,7 +18847,7 @@ mod tests {
         thread::sleep(Duration::from_millis(30));
         drop(lease);
         host.reap_idle(Instant::now()).unwrap();
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         thread::sleep(Duration::from_millis(25));
         host.reap_idle(Instant::now()).unwrap();
         wait_for_state(&host, &name, TrustState::Unattached);
@@ -18564,13 +18864,13 @@ mod tests {
         // and more while the lease is held, so the reap that follows is the
         // one a fresh interval has to survive.
         thread::sleep(idle_after + Duration::from_millis(50));
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         assert_eq!(ops.detaches.load(Ordering::SeqCst), 0);
 
         let released = Instant::now();
         drop(lease);
         host.reap_idle(released + idle_after / 2).unwrap();
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         assert_eq!(ops.detaches.load(Ordering::SeqCst), 0);
         wait_for_state(&host, &name, TrustState::Unattached);
         assert_eq!(ops.detaches.load(Ordering::SeqCst), 1);
@@ -18627,7 +18927,7 @@ mod tests {
             lifecycle_wait_budget(),
             || {
                 let reconciles = ops.reconciles.load(Ordering::SeqCst);
-                let state = host.state(&name);
+                let state = host.state_without_run(&name);
                 if reconciles >= 1 && state == answered(TrustState::Ready) {
                     Observed::Met(())
                 } else {
@@ -18695,7 +18995,7 @@ mod tests {
         wait_for_state(&host, &name, TrustState::Ready);
         host.reap_idle(Instant::now()).unwrap();
         settle();
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         assert_eq!(ops.detaches.load(Ordering::SeqCst), 0);
         drop(lease);
         wait_for_state(&host, &name, TrustState::Unattached);
@@ -18801,12 +19101,12 @@ mod tests {
             ops.polls.lock().unwrap().get(&name).copied().unwrap_or(0) > polls_at_loss + 4,
             "the dispatcher stopped polling the entry"
         );
-        assert_eq!(host.state(&name), answered(expected.clone()));
+        assert_eq!(host.state_without_run(&name), answered(expected.clone()));
 
         report_through_an_ambient_poll(&ops.off_thread_rescan_poll_batches);
         settle();
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(expected),
             "a rescan replaced the cause that ended coverage"
         );
@@ -18833,7 +19133,7 @@ mod tests {
         wait_for_published_label(&host, &name, TrustState::Unattached);
         settle();
         assert_eq!(
-            host.state(&name)
+            host.state_without_run(&name)
                 .expect_err("a contended entry refuses")
                 .detail(),
             &ErrorDetail::maintainer_contended(MaintainerIdentity::unknown()),
@@ -18880,7 +19180,10 @@ mod tests {
 
         let lease = host.demand(&name).unwrap();
         wait_for_flag("reconcile_started", &ops.reconcile_started);
-        assert!(matches!(host.state(&name), Ok(TrustState::Warming { .. })));
+        assert!(matches!(
+            host.state_without_run(&name),
+            Ok(TrustState::Warming { .. })
+        ));
 
         ops.reconcile_release.store(true, Ordering::SeqCst);
         wait_for_state(&host, &name, TrustState::Ready);
@@ -18897,7 +19200,7 @@ mod tests {
         let lease = host.demand(&name).unwrap();
         wait_for_flag("reconcile_started", &ops.reconcile_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(UntrustedReason::WatcherOverflow))
         );
 
@@ -18962,7 +19265,7 @@ mod tests {
         .unwrap_or_else(|failure| panic!("{failure}"));
         assert_eq!(ops.reconciles.load(Ordering::SeqCst), 2);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(UntrustedReason::WatcherOverflow))
         );
 
@@ -19030,7 +19333,7 @@ mod tests {
         settle();
         assert_eq!(ops.reconciles.load(Ordering::SeqCst), failed_count);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(
                 UntrustedReason::environmental_refusal("refused")
             ))
@@ -19070,7 +19373,10 @@ mod tests {
         wait_until(
             "the rebuild to put the entry back into service",
             lifecycle_wait_budget(),
-            || match (ops.rebuilds.load(Ordering::SeqCst), host.state(&name)) {
+            || match (
+                ops.rebuilds.load(Ordering::SeqCst),
+                host.state_without_run(&name),
+            ) {
                 (1, Ok(TrustState::Ready)) => Observed::Met(()),
                 (rebuilds, state) => {
                     Observed::pending(format!("{rebuilds} rebuilds, the entry is {state:?}"))
@@ -19161,7 +19467,7 @@ mod tests {
             "the read was refused with another demand than the damage it published"
         );
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(damaged.clone()),
             "the entry publishes another state than the read was refused with"
         );
@@ -19226,7 +19532,7 @@ mod tests {
         poll_watchers(&host.shared);
         wait_for_flag("rebuild_started", &ops.rebuild_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(
                 UntrustedReason::store_damaged_rebuilding("the store is damaged")
             )),
@@ -19259,9 +19565,11 @@ mod tests {
         hold_a_change_in_flight(&ops, &host, &name);
         let refusal = host.withdraw_for_read_damage(&hold, "the store is damaged".to_string());
         assert_eq!(
-            refusal,
+            refusal.clone().runless(),
             ReadRefusal::NotServing(Demand::State(TrustState::warming(
                 WarmingPhase::Healing,
+                0,
+                None,
                 0,
                 None
             ))),
@@ -19278,7 +19586,7 @@ mod tests {
         ops.reconcile_release.store(true, Ordering::SeqCst);
         wait_for_flag("rebuild_started", &ops.rebuild_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(
                 UntrustedReason::store_damaged_rebuilding("the store is damaged")
             )),
@@ -19337,7 +19645,7 @@ mod tests {
             );
         }
         drop(hold);
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 0);
     }
 
@@ -19375,7 +19683,7 @@ mod tests {
             ReadRefusal::NotServing(Demand::State(damaged.clone())),
             "a read over published damage was refused with another demand than it publishes"
         );
-        assert_eq!(host.state(&name), answered(damaged));
+        assert_eq!(host.state_without_run(&name), answered(damaged));
         drop(hold);
 
         ops.rebuild_release.store(true, Ordering::SeqCst);
@@ -19420,7 +19728,7 @@ mod tests {
         // ask for: nothing was demanded between the verdict and this leg.
         wait_for_flag("rebuild_started", &ops.rebuild_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(
                 UntrustedReason::store_damaged_rebuilding("the database disk image is malformed")
             )),
@@ -19473,7 +19781,7 @@ mod tests {
         wait_for_state(&host, &name, withdrawn.clone());
         wait_for_flag("rebuild_started", &ops.rebuild_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(withdrawn),
             "the entry retired the damage verdict before the rung resolving it had"
         );
@@ -19522,7 +19830,7 @@ mod tests {
             lifecycle_wait_budget(),
             || {
                 let rebuilds = ops.rebuilds.load(Ordering::SeqCst);
-                match host.state(&name) {
+                match host.state_without_run(&name) {
                     Err(envelope)
                         if rebuilds == 1
                             && matches!(
@@ -19594,7 +19902,7 @@ mod tests {
         wait_for_state(&host, &name, withdrawn.clone());
         wait_for_flag("rebuild_started", &ops.rebuild_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(withdrawn),
             "the entry retired the damage verdict before the rung resolving it had"
         );
@@ -19630,7 +19938,7 @@ mod tests {
         wait_for_state(&host, &name, withdrawn.clone());
         wait_for_flag("rebuild_started", &ops.rebuild_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(withdrawn),
             "the entry retired the damage verdict before the rung resolving it had"
         );
@@ -19679,7 +19987,7 @@ mod tests {
         wait_for_state(&host, &name, withdrawn.clone());
         wait_for_flag("rebuild_started", &ops.rebuild_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(withdrawn),
             "the entry retired the damage verdict before the rung resolving it had"
         );
@@ -19750,7 +20058,7 @@ mod tests {
             "a reconcile ran over a store a read found damaged before its rebuild"
         );
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(
                 UntrustedReason::store_damaged_rebuilding(detail)
             )),
@@ -19886,7 +20194,7 @@ mod tests {
         );
         wait_for_flag("rebuild_started", &ops.rebuild_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(
                 UntrustedReason::store_damaged_rebuilding(detail)
             )),
@@ -19926,7 +20234,7 @@ mod tests {
         settle();
 
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(awaiting),
             "the entry moved off a verdict nothing had answered"
         );
@@ -19994,14 +20302,14 @@ mod tests {
             lifecycle_wait_budget(),
             || {
                 if ops.rebuilds.load(Ordering::SeqCst) == 1
-                    && host.state(&name) == answered(TrustState::Ready)
+                    && host.state_without_run(&name) == answered(TrustState::Ready)
                 {
                     Observed::Met(())
                 } else {
                     Observed::pending(format!(
                         "{} rebuilds, standing at {:?}",
                         ops.rebuilds.load(Ordering::SeqCst),
-                        host.state(&name)
+                        host.state_without_run(&name)
                     ))
                 }
             },
@@ -20061,14 +20369,14 @@ mod tests {
             lifecycle_wait_budget(),
             || {
                 if ops.rebuilds.load(Ordering::SeqCst) >= 1
-                    && host.state(&damaged) == answered(TrustState::Ready)
+                    && host.state_without_run(&damaged) == answered(TrustState::Ready)
                 {
                     Observed::Met(())
                 } else {
                     Observed::pending(format!(
                         "{} rebuilds, the damaged entry at {:?}",
                         ops.rebuilds.load(Ordering::SeqCst),
-                        host.state(&damaged)
+                        host.state_without_run(&damaged)
                     ))
                 }
             },
@@ -20081,7 +20389,7 @@ mod tests {
             "a rung ran against a vault whose derived state nothing said was damaged"
         );
         assert_eq!(
-            host.state(&sibling),
+            host.state_without_run(&sibling),
             answered(TrustState::Ready),
             "one vault's damaged store withdrew another vault"
         );
@@ -20138,7 +20446,7 @@ mod tests {
         settle();
         assert_eq!(ops.reconciles.load(Ordering::SeqCst), 0);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(
                 UntrustedReason::environmental_refusal("refused")
             ))
@@ -20258,14 +20566,14 @@ mod tests {
             lifecycle_wait_budget(),
             || {
                 if ops.rebuilds.load(Ordering::SeqCst) == 1
-                    && host.state(name) == answered(TrustState::Ready)
+                    && host.state_without_run(name) == answered(TrustState::Ready)
                 {
                     Observed::Met(())
                 } else {
                     Observed::pending(format!(
                         "{} rebuilds, standing at {:?}",
                         ops.rebuilds.load(Ordering::SeqCst),
-                        host.state(name)
+                        host.state_without_run(name)
                     ))
                 }
             },
@@ -20288,7 +20596,7 @@ mod tests {
     ) -> DemandLease<Arc<FakeOps>> {
         let lease = host.demand(name).unwrap();
         assert_eq!(
-            host.state(name),
+            host.state_without_run(name),
             answered(backend_lost()),
             "the demand reached an unclaimed entry and scheduled the work itself"
         );
@@ -20387,7 +20695,7 @@ mod tests {
         ops.poll_release.store(true, Ordering::SeqCst);
         wait_for_state(&host, &name, backend_lost());
         settle();
-        assert_eq!(host.state(&name), answered(backend_lost()));
+        assert_eq!(host.state_without_run(&name), answered(backend_lost()));
         assert_eq!(
             ops.recovers.load(Ordering::SeqCst),
             0,
@@ -20436,7 +20744,10 @@ mod tests {
             ReleaseTail::HonorDemand,
         );
 
-        assert_eq!(host.state(&name), answered(TrustState::Unattached));
+        assert_eq!(
+            host.state_without_run(&name),
+            answered(TrustState::Unattached)
+        );
         assert_eq!(
             ops.attaches.load(Ordering::SeqCst),
             1,
@@ -20493,7 +20804,7 @@ mod tests {
             0,
             "a demand nobody was holding restarted the entry on its own"
         );
-        assert_eq!(host.state(&name), answered(backend_lost()));
+        assert_eq!(host.state_without_run(&name), answered(backend_lost()));
 
         let retry = host.demand(&name).unwrap();
         wait_for_state(&host, &name, TrustState::Ready);
@@ -21309,7 +21620,7 @@ mod tests {
             "the terminally failed attach acquired coverage again on its own"
         );
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(backend_lost()),
             "the entry moved off the failure nothing addressed"
         );
@@ -21645,7 +21956,10 @@ mod tests {
 
         park_on_current_classification(&host.shared, &refused);
         assert_the_identity_park_stands_on_both_surfaces(&host, &refused);
-        assert_eq!(host.state(&healthy), answered(TrustState::Ready));
+        assert_eq!(
+            host.state_without_run(&healthy),
+            answered(TrustState::Ready)
+        );
         assert_eq!(ops.detaches.load(Ordering::SeqCst), 1);
 
         drop((renewed_healthy, refused_lease, healthy_lease, host));
@@ -21685,7 +21999,7 @@ mod tests {
         wait_until(
             "warming progress to advance past zero",
             lifecycle_wait_budget(),
-            || match host.state(&name) {
+            || match host.state_without_run(&name) {
                 Ok(TrustState::Warming { healed, .. }) if healed > 0 => Observed::Met(()),
                 state => Observed::pending(format!("the state is {state:?}")),
             },
@@ -21705,7 +22019,7 @@ mod tests {
                 .expect("the read finished")
                 .expect("the read waiting on the reconcile was refused");
             assert_eq!(
-                hold.reading().published(),
+                &hold.reading().published().clone().runless(),
                 &Demand::State(TrustState::Ready)
             );
         });
@@ -21743,7 +22057,7 @@ mod tests {
         wait_until(
             "the polled batch to open a warming leg",
             lifecycle_wait_budget(),
-            || match host.state(&name) {
+            || match host.state_without_run(&name) {
                 Ok(TrustState::Warming { .. }) => Observed::Met(()),
                 state => Observed::pending(format!("the state is {state:?}")),
             },
@@ -21800,7 +22114,7 @@ mod tests {
             .begin_read(&name)
             .expect("an entry holding a reader answers a read");
         assert_eq!(
-            hold.reading().published(),
+            &hold.reading().published().clone().runless(),
             &Demand::State(TrustState::Ready),
             "the hold reports a demand the entry does not publish"
         );
@@ -22403,7 +22717,7 @@ mod tests {
             0,
             "a teardown ran under a read still holding the entry"
         );
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
 
         drop(hold);
         host.reap_idle(Instant::now()).unwrap();
@@ -22452,7 +22766,7 @@ mod tests {
             .begin_read(&working)
             .expect("a scheduled teardown is not what a read consults");
         assert_eq!(
-            hold.reading().published(),
+            &hold.reading().published().clone().runless(),
             &Demand::State(TrustState::Ready)
         );
 
@@ -22465,7 +22779,7 @@ mod tests {
             "the teardown the read withdrew ran anyway"
         );
         assert_eq!(
-            host.state(&working),
+            host.state_without_run(&working),
             answered(TrustState::Ready),
             "the entry the read is running against stopped serving"
         );
@@ -22502,9 +22816,11 @@ mod tests {
             .begin_read(&name)
             .expect_err("an entry giving its resources back answered a read");
         assert_eq!(
-            refusal,
+            refusal.clone().runless(),
             ReadRefusal::NotServing(Demand::State(TrustState::warming(
                 WarmingPhase::ReleasingCoverage,
+                0,
+                None,
                 0,
                 None
             ))),
@@ -22529,9 +22845,11 @@ mod tests {
             .begin_read(&name)
             .expect_err("an unattached entry answered a read");
         assert_eq!(
-            refusal,
+            refusal.clone().runless(),
             ReadRefusal::NotServing(Demand::State(TrustState::warming(
                 WarmingPhase::InstallingCoverage,
+                0,
+                None,
                 0,
                 None
             ))),
@@ -22548,7 +22866,7 @@ mod tests {
             .begin_read(&name)
             .expect("the attach a read scheduled left the entry readable");
         assert_eq!(
-            hold.reading().published(),
+            &hold.reading().published().clone().runless(),
             &Demand::State(TrustState::Ready)
         );
     }
@@ -22585,9 +22903,9 @@ mod tests {
                 0,
                 "pass {pass}: the read that just ended did not restart the idle interval"
             );
-            assert_eq!(host.state(&name), answered(TrustState::Ready));
+            assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         }
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
 
         // The horizon is what the entry is reaped at, once no read is asking
         // for it any more.
@@ -22618,7 +22936,7 @@ mod tests {
             "an entry whose mint refused is holding a handle"
         );
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::Ready),
             "a read seam that is down changed what the entry serves"
         );
@@ -22986,7 +23304,7 @@ mod tests {
             "the entry gate was free while the read's establishing statement ran"
         );
         assert_eq!(
-            hold.reading().published(),
+            &hold.reading().published().clone().runless(),
             &Demand::State(TrustState::Ready)
         );
         drop(hold);
@@ -23417,7 +23735,7 @@ mod tests {
         entry.gate.clear_poison();
         ops.readers.mint_panics.store(false, Ordering::SeqCst);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::Ready),
             "the entry's state is unreadable after the gate was recovered"
         );
@@ -24163,7 +24481,7 @@ mod tests {
             0,
             "a read restarted a recovery nothing had changed for"
         );
-        assert_eq!(host.state(&name), answered(withheld_state()));
+        assert_eq!(host.state_without_run(&name), answered(withheld_state()));
     }
 
     /// **A fact taken in after the failed attempt makes the recovery owed to
@@ -24265,7 +24583,10 @@ mod tests {
         wait_until(
             "the recovery to run and publish the withheld reason again",
             lifecycle_wait_budget(),
-            || match (ops.recovers.load(Ordering::SeqCst), host.state(name)) {
+            || match (
+                ops.recovers.load(Ordering::SeqCst),
+                host.state_without_run(name),
+            ) {
                 (1, state) if state == answered(withheld_state()) => Observed::Met(()),
                 (recovers, state) => {
                     Observed::pending(format!("{recovers} recoveries, the entry is {state:?}"))
@@ -24328,7 +24649,7 @@ mod tests {
         wait_until(
             "the entry to publish the withheld trust its attach carried",
             lifecycle_wait_budget(),
-            || match host.state(&name) {
+            || match host.state_without_run(&name) {
                 Err(envelope)
                     if matches!(
                         envelope.detail(),
@@ -24456,7 +24777,7 @@ mod tests {
                     .handle
                     .expect("the entry minted no handle over the coverage it holds")
             };
-            assert_eq!(host.state(&name), answered(TrustState::Ready));
+            assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
 
             drop(first);
             (
@@ -24517,8 +24838,8 @@ mod tests {
         report_through_a_driven_poll(ops, host, name, &ops.off_thread_fact_poll_batches);
         wait_for_flag("reconcile_started", &ops.reconcile_started);
         assert_eq!(
-            host.state(name),
-            answered(TrustState::warming(WarmingPhase::Healing, 0, None)),
+            host.state_without_run(name),
+            answered(TrustState::warming(WarmingPhase::Healing, 0, None, 0, None)),
             "the change did not leave the entry healing"
         );
     }
@@ -24575,7 +24896,7 @@ mod tests {
         .expect("a read that met a change was refused once the change was indexed");
 
         assert_eq!(
-            hold.reading().published(),
+            &hold.reading().published().clone().runless(),
             &Demand::State(TrustState::Ready),
             "the read answered under a state other than the one the change ended at"
         );
@@ -24631,7 +24952,7 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(
-            hold.reading().published(),
+            &hold.reading().published().clone().runless(),
             &Demand::State(TrustState::Ready)
         );
     }
@@ -24658,7 +24979,7 @@ mod tests {
             .expect("a read over a vault whose facts never stop arriving was refused");
         assert!(
             matches!(
-                hold.reading().published(),
+                &hold.reading().published().clone().runless(),
                 Demand::State(TrustState::Warming {
                     phase: WarmingPhase::Healing,
                     ..
@@ -24747,7 +25068,7 @@ mod tests {
         .expect("a read whose facts were derived was refused");
         assert!(
             matches!(
-                hold.reading().published(),
+                &hold.reading().published().clone().runless(),
                 Demand::State(TrustState::Warming {
                     phase: WarmingPhase::Healing,
                     ..
@@ -24988,7 +25309,7 @@ mod tests {
             "the read answered from a handle other than the one the reload minted"
         );
         assert_eq!(
-            hold.reading().published(),
+            &hold.reading().published().clone().runless(),
             &Demand::State(TrustState::Ready)
         );
     }
@@ -25217,9 +25538,11 @@ mod tests {
             "the read waited {waited:?} for a gate held past its bound of {bound:?}"
         );
         assert_eq!(
-            refusal,
+            refusal.clone().runless(),
             ReadRefusal::Unsettled(Demand::State(TrustState::warming(
                 WarmingPhase::Healing,
+                0,
+                None,
                 0,
                 None
             ))),
@@ -25303,9 +25626,11 @@ mod tests {
             "the read waited {waited:?} for a held gate to send the attach it scheduled"
         );
         assert_eq!(
-            refusal,
+            refusal.clone().runless(),
             ReadRefusal::NotServing(Demand::State(TrustState::warming(
                 WarmingPhase::InstallingCoverage,
+                0,
+                None,
                 0,
                 None
             ))),
@@ -25405,7 +25730,7 @@ mod tests {
         );
 
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(
                 UntrustedReason::store_damaged_rebuilding("the store is damaged")
             )),
@@ -25493,7 +25818,7 @@ mod tests {
                 .expect("a read over a recovery with nothing left to derive was refused");
             assert!(started.elapsed() < bound);
             assert_eq!(
-                hold.reading().published(),
+                &hold.reading().published().clone().runless(),
                 &Demand::State(TrustState::Ready)
             );
             drop(hold);
@@ -25519,7 +25844,7 @@ mod tests {
             if let Some(batch) = pending {
                 state.pending.merge(batch);
             }
-            state.trust = TrustState::warming(WarmingPhase::Healing, 0, None);
+            state.trust = TrustState::warming(WarmingPhase::Healing, 0, None, 0, None);
             state.claim.schedule(|epoch| leg(subject.clone(), epoch))
         })
     }
@@ -25621,12 +25946,15 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(
-            hold.reading().published(),
+            &hold.reading().published().clone().runless(),
             &Demand::State(TrustState::Ready),
             "the leg left the entry healing with nothing left to derive"
         );
         drop(hold);
-        assert_eq!(host.state(&subject), answered(TrustState::Ready));
+        assert_eq!(
+            host.state_without_run(&subject),
+            answered(TrustState::Ready)
+        );
         ops.attach_release.store(true, Ordering::SeqCst);
         drop(holding_lease);
     }
@@ -25674,7 +26002,10 @@ mod tests {
                 Duration::from_secs(2),
                 Duration::from_millis(5),
             );
-            assert_ne!(host.state(&subject), answered(TrustState::Ready));
+            assert_ne!(
+                host.state_without_run(&subject),
+                answered(TrustState::Ready)
+            );
             let refusal = host
                 .begin_read(&subject)
                 .expect_err("a read met a rebuild's pending fact and a due teardown as service");
@@ -25724,7 +26055,7 @@ mod tests {
                 lifecycle_wait_budget(),
                 || {
                     retry_pending_dispatches(&host.shared);
-                    match host.state(&subject) {
+                    match host.state_without_run(&subject) {
                         state if state == answered(TrustState::Ready) => Observed::Met(()),
                         state => Observed::pending(format!("the state is {state:?}")),
                     }
@@ -25754,8 +26085,8 @@ mod tests {
         ));
         let job = schedule_demand(state, subject);
         assert_eq!(
-            state.trust,
-            TrustState::warming(WarmingPhase::InstallingCoverage, 0, None),
+            state.trust.clone().runless(),
+            TrustState::warming(WarmingPhase::InstallingCoverage, 0, None, 0, None),
             "a scheduled recovery warms under the coverage prologue"
         );
         job
@@ -25861,9 +26192,11 @@ mod tests {
                 .expect_err("a read answered from an entry still indexing a change");
             assert!(started.elapsed() >= bound);
             assert_eq!(
-                refusal,
+                refusal.clone().runless(),
                 ReadRefusal::Unsettled(Demand::State(TrustState::warming(
                     WarmingPhase::Healing,
+                    0,
+                    None,
                     0,
                     None
                 )))
@@ -25872,9 +26205,11 @@ mod tests {
             assert_eq!(envelope.code(), &norn_wire::ReasonCode::HostEntryNotReady);
             assert_eq!(envelope.message(), "this vault is still indexing a change");
             assert_eq!(
-                envelope.detail(),
+                envelope.clone().runless().detail(),
                 &ErrorDetail::entry_not_ready(norn_wire::NotReady::warming(
                     WarmingPhase::Healing,
+                    0,
+                    None,
                     0,
                     None
                 ))
@@ -25912,8 +26247,8 @@ mod tests {
                     "the entry gate was held while a read waited for a change"
                 );
                 assert_eq!(
-                    host.state(&name),
-                    answered(TrustState::warming(WarmingPhase::Healing, 0, None))
+                    host.state_without_run(&name),
+                    answered(TrustState::warming(WarmingPhase::Healing, 0, None, 0, None))
                 );
                 ops.reconcile_release.store(true, Ordering::SeqCst);
                 drop(reading.join().expect("the read finished"));
@@ -26040,10 +26375,10 @@ mod tests {
             ops.block_attach.store(true, Ordering::SeqCst);
             drop(host.demand(&name).unwrap());
             wait_for_flag("attach_started", &ops.attach_started);
-            let healing = TrustState::warming(WarmingPhase::Healing, 1, Some(2));
-            assert_eq!(host.state(&name), answered(healing.clone()));
+            let healing = TrustState::warming(WarmingPhase::Healing, 0, None, 1, Some(2));
+            assert_eq!(host.state_without_run(&name), answered(healing.clone()));
             assert_eq!(
-                refused_at_once(&host, &name),
+                (refused_at_once(&host, &name)).runless(),
                 ReadRefusal::NotServing(Demand::State(healing))
             );
             ops.attach_release.store(true, Ordering::SeqCst);
@@ -26060,7 +26395,7 @@ mod tests {
             report_through_a_driven_poll(&ops, &host, &name, &ops.off_thread_rescan_poll_batches);
             wait_for_flag("reconcile_started", &ops.reconcile_started);
             assert_eq!(
-                refused_at_once(&host, &name),
+                refused_at_once(&host, &name).runless(),
                 ReadRefusal::NotServing(Demand::State(TrustState::untrusted(
                     UntrustedReason::WatcherOverflow
                 )))
@@ -26080,8 +26415,8 @@ mod tests {
             ops.block_reconcile.store(true, Ordering::SeqCst);
             let recovery = host.demand(&name).unwrap();
             wait_for_flag("reconcile_started", &ops.reconcile_started);
-            let healing = TrustState::warming(WarmingPhase::Healing, 1, Some(2));
-            assert_eq!(host.state(&name), answered(healing.clone()));
+            let healing = TrustState::warming(WarmingPhase::Healing, 0, None, 1, Some(2));
+            assert_eq!(host.state_without_run(&name), answered(healing.clone()));
             assert!(
                 !host
                     .shared
@@ -26094,7 +26429,7 @@ mod tests {
                     .owes_a_rung()
             );
             assert_eq!(
-                refused_at_once(&host, &name),
+                refused_at_once(&host, &name).runless(),
                 ReadRefusal::NotServing(Demand::State(healing))
             );
             ops.reconcile_release.store(true, Ordering::SeqCst);
@@ -26114,8 +26449,8 @@ mod tests {
             poll_watchers(&host.shared);
             wait_for_flag("reconcile_started", &ops.reconcile_started);
             assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 1);
-            let healing = TrustState::warming(WarmingPhase::Healing, 0, None);
-            assert_eq!(host.state(&name), answered(healing.clone()));
+            let healing = TrustState::warming(WarmingPhase::Healing, 0, None, 0, None);
+            assert_eq!(host.state_without_run(&name), answered(healing.clone()));
             assert!(
                 !host
                     .shared
@@ -26128,7 +26463,7 @@ mod tests {
                     .owes_a_rung()
             );
             assert_eq!(
-                refused_at_once(&host, &name),
+                refused_at_once(&host, &name).runless(),
                 ReadRefusal::NotServing(Demand::State(healing))
             );
             *ops.continuous_handoff_poll_for.lock().unwrap() = None;
@@ -26146,7 +26481,7 @@ mod tests {
             {
                 let mut state = entry.gate.lock().expect("entry gate poisoned");
                 state.withdraw_trust(UntrustedReason::WatcherOverflow);
-                state.trust = TrustState::warming(WarmingPhase::Healing, 0, None);
+                state.trust = TrustState::warming(WarmingPhase::Healing, 0, None, 0, None);
             }
             assert_eq!(entry.gate.lock().unwrap().read_stance(), ReadStance::Refuse);
         }
@@ -26335,7 +26670,7 @@ mod tests {
             assert!(!Arc::ptr_eq(&hold.reader, &before_the_reload));
             drop(before_the_reload);
             assert_eq!(
-                hold.reading().published(),
+                &hold.reading().published().clone().runless(),
                 &Demand::State(TrustState::Ready)
             );
             assert_eq!(ops.readers.opened.load(Ordering::SeqCst), 2);
@@ -26497,7 +26832,7 @@ mod tests {
         )
         .unwrap_or_else(|failure| panic!("{failure}"));
         assert_eq!(ops.maintenances.load(Ordering::SeqCst), 1);
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         drop(lease);
     }
 
@@ -26700,7 +27035,7 @@ mod tests {
             !scheduled && !runnable,
             "an entry owing a recovery kept a job scheduled against coverage it no longer has"
         );
-        assert!(refuses_environmentally(&host.state(&name)));
+        assert!(refuses_environmentally(&host.state_without_run(&name)));
         assert_eq!(ops.reconciles.load(Ordering::SeqCst), 0);
 
         drop(lease);
@@ -27147,7 +27482,10 @@ mod tests {
             "a tick took an entry whose next job was already on its way to a worker"
         );
         assert!(
-            matches!(host.state(&working), Ok(TrustState::Warming { .. })),
+            matches!(
+                host.state_without_run(&working),
+                Ok(TrustState::Warming { .. })
+            ),
             "the entry stopped waiting for the reconcile its leg handed it"
         );
 
@@ -27415,7 +27753,7 @@ mod tests {
         )
         .unwrap_or_else(|failure| panic!("{failure}"));
         assert_eq!(ops.reconciles.load(Ordering::SeqCst), 0);
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         let _ = newer;
         drop(lease);
     }
@@ -27521,7 +27859,7 @@ mod tests {
         ops.block_reconcile.store(true, Ordering::SeqCst);
         report_through_a_driven_poll(&ops, &host, &name, &ops.off_thread_rescan_poll_batches);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(UntrustedReason::WatcherOverflow)),
             "the reported rescan left the entry trusted while nothing had reread it"
         );
@@ -27556,8 +27894,8 @@ mod tests {
         ops.block_reconcile.store(true, Ordering::SeqCst);
         report_through_a_driven_poll(&ops, &host, &name, &ops.off_thread_fact_poll_batches);
         assert_eq!(
-            host.state(&name),
-            answered(TrustState::warming(WarmingPhase::Healing, 0, None)),
+            host.state_without_run(&name),
+            answered(TrustState::warming(WarmingPhase::Healing, 0, None, 0, None)),
             "the entry went on serving against facts nothing had reconciled"
         );
 
@@ -27575,7 +27913,7 @@ mod tests {
                 .expect("the read finished")
                 .expect("the read waiting on the reconcile was refused");
             assert_eq!(
-                hold.reading().published(),
+                &hold.reading().published().clone().runless(),
                 &Demand::State(TrustState::Ready)
             );
         });
@@ -27688,7 +28026,7 @@ mod tests {
         wait_for_flag("attach_started", &ops.attach_started);
         wait_for_a_scheduled_detach(&host, &working);
         assert_eq!(
-            host.state(&working),
+            host.state_without_run(&working),
             answered(TrustState::untrusted(UntrustedReason::WatcherOverflow)),
             "the entry the demand below reads is not holding an overflow"
         );
@@ -27780,7 +28118,7 @@ mod tests {
         let lease = host.demand(&name).unwrap();
         let scheduled = Scheduled {
             work: marked_work(&host, &name),
-            published: host.state(&name),
+            published: host.state_without_run(&name),
         };
         drop(lease);
         scheduled
@@ -27801,7 +28139,7 @@ mod tests {
         schedule_demanded_work(&mut state, &name);
         Scheduled {
             work: state.claim.marker().and_then(scheduled_work),
-            published: state.published_demand().answer(&name),
+            published: state.published_demand().runless().answer(&name),
         }
     }
 
@@ -27813,7 +28151,8 @@ mod tests {
     /// the divergence itself.
     #[test]
     fn both_demand_sites_answer_an_entry_the_same_way() {
-        let coverage_prologue = TrustState::warming(WarmingPhase::InstallingCoverage, 0, None);
+        let coverage_prologue =
+            TrustState::warming(WarmingPhase::InstallingCoverage, 0, None, 0, None);
         for (shape, coverage, recovery, work, published) in [
             (
                 "no coverage in hand",
@@ -27990,7 +28329,7 @@ mod tests {
         owe_maintenance(&host, &ops, &name);
         ops.reconcile_release.store(true, Ordering::SeqCst);
         wait_for_flag("maintenance_started", &ops.maintenance_started);
-        let at_maintenance = host.state(&name);
+        let at_maintenance = host.state_without_run(&name);
         ops.maintenance_release.store(true, Ordering::SeqCst);
 
         assert_eq!(
@@ -28153,7 +28492,7 @@ mod tests {
                 lifecycle_wait_budget(),
                 || {
                     poll_watchers(&host.shared);
-                    assert_eq!(host.state(&name).unwrap(), TrustState::Ready);
+                    assert_eq!(host.state_without_run(&name).unwrap(), TrustState::Ready);
                     let status = status_of(&host, &name)
                         .rolling_heal
                         .expect("attached status");
@@ -28224,7 +28563,8 @@ mod tests {
         let epoch = entry.gate.lock().unwrap().claim.epoch();
         let progress = reporter(&entry, epoch);
         let allowed_when_ready = progress.quiet_maintenance_allowed();
-        entry.gate.lock().unwrap().trust = TrustState::warming(WarmingPhase::Healing, 1, Some(1));
+        entry.gate.lock().unwrap().trust =
+            TrustState::warming(WarmingPhase::Healing, 0, None, 1, Some(1));
         let allowed_when_warming = progress.quiet_maintenance_allowed();
         entry.gate.lock().unwrap().trust = TrustState::Ready;
         ops.maintenance_release.store(true, Ordering::SeqCst);
@@ -28276,7 +28616,10 @@ mod tests {
         ops.maintenance_release.store(true, Ordering::SeqCst);
 
         wait_for_flag("reconcile_started", &ops.reconcile_started);
-        assert!(matches!(host.state(&name), Ok(TrustState::Warming { .. })));
+        assert!(matches!(
+            host.state_without_run(&name),
+            Ok(TrustState::Warming { .. })
+        ));
 
         ops.reconcile_release.store(true, Ordering::SeqCst);
         wait_for_state(&host, &name, TrustState::Ready);
@@ -28301,7 +28644,7 @@ mod tests {
 
         wait_for_flag("reconcile_started", &ops.reconcile_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::untrusted(UntrustedReason::WatcherOverflow))
         );
 
@@ -28430,7 +28773,10 @@ mod tests {
 
                 drop(host.demand(&joined).unwrap());
                 wait_for_state(&host, &joined, TrustState::Ready);
-                assert_eq!(host.state(&served), answered(TrustState::Unattached));
+                assert_eq!(
+                    host.state_without_run(&served),
+                    answered(TrustState::Unattached)
+                );
                 let attached = ops.attach_roots.lock().unwrap();
                 assert_eq!(attached.get(&joined), Some(&VaultRoot::new(&root).unwrap()));
                 assert!(!attached.contains_key(&served));
@@ -28514,7 +28860,7 @@ mod tests {
 
                 assert_eq!(host.demand(&name).unwrap().outcome(), &Demand::UnknownVault);
                 assert_eq!(
-                    host.state(&name).expect_err("removed").detail(),
+                    host.state_without_run(&name).expect_err("removed").detail(),
                     &ErrorDetail::unknown_vault(name.clone())
                 );
                 let lease = host
@@ -28580,7 +28926,7 @@ mod tests {
                     lifecycle_wait_budget(),
                     || {
                         retry_pending_dispatches(&host.shared);
-                        match host.state(&after) {
+                        match host.state_without_run(&after) {
                             Ok(TrustState::Ready) => Observed::Met(()),
                             state => Observed::pending(format!("the state is {state:?}")),
                         }
@@ -28591,7 +28937,9 @@ mod tests {
                 assert!(!ops.attach_roots.lock().unwrap().contains_key(&leaving));
                 assert_eq!(ops.attaches.load(Ordering::SeqCst), 2);
                 assert_eq!(
-                    host.state(&leaving).expect_err("removed").detail(),
+                    host.state_without_run(&leaving)
+                        .expect_err("removed")
+                        .detail(),
                     &ErrorDetail::unknown_vault(leaving.clone())
                 );
                 drop(occupier);
@@ -28625,7 +28973,10 @@ mod tests {
                 run_job(&host.shared, Job::Attach(leaving.clone(), epoch));
 
                 assert_eq!(ops.attaches.load(Ordering::SeqCst), 0);
-                assert_eq!(host.state(&bystander), answered(TrustState::Unattached));
+                assert_eq!(
+                    host.state_without_run(&bystander),
+                    answered(TrustState::Unattached)
+                );
             }
         }
 
@@ -28657,7 +29008,7 @@ mod tests {
                     &entry,
                     &host.shared.entries.get(&name).expect("the vault is served")
                 ));
-                assert_eq!(host.state(&name), answered(TrustState::Ready));
+                assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
             }
 
             // Idle entry is replaced and the withdrawn entry answers EntryHeld.
@@ -28712,7 +29063,7 @@ mod tests {
                 drop(host.demand(&name).unwrap());
                 wait_for_state(&host, &name, TrustState::Ready);
                 assert_eq!(host.shared.entries.remove(&name), Err(ServingRefusal::Held));
-                assert_eq!(host.state(&name), answered(TrustState::Ready));
+                assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
                 assert_eq!(
                     host.demand(&name).unwrap().outcome(),
                     &Demand::State(TrustState::Ready)
@@ -29152,7 +29503,10 @@ mod tests {
                     }
                 }
                 assert_eq!(listed(&host), admitted);
-                assert_eq!(host.state(&admitted[0]), answered(TrustState::Unattached));
+                assert_eq!(
+                    host.state_without_run(&admitted[0]),
+                    answered(TrustState::Unattached)
+                );
             }
         }
 
@@ -29309,7 +29663,9 @@ mod tests {
                 assert_eq!(recorded(&ops, &name), None);
                 assert_eq!(listed(&host), Vec::<VaultName>::new());
                 assert_eq!(
-                    host.state(&name).expect_err("unregistered").detail(),
+                    host.state_without_run(&name)
+                        .expect_err("unregistered")
+                        .detail(),
                     &ErrorDetail::unknown_vault(name.clone())
                 );
 
@@ -29366,7 +29722,9 @@ mod tests {
                 assert_eq!(*ops.retirements.lock().unwrap(), [(name.clone(), true)]);
                 assert_eq!(listed(&host), Vec::<VaultName>::new());
                 assert_eq!(
-                    host.state(&name).expect_err("unregistered").detail(),
+                    host.state_without_run(&name)
+                        .expect_err("unregistered")
+                        .detail(),
                     &ErrorDetail::unknown_vault(name)
                 );
             }
@@ -29397,7 +29755,7 @@ mod tests {
                     .expect_err("a held entry was unregistered");
                 assert_eq!(refusal.detail(), &ErrorDetail::entry_held(served.clone()));
                 assert!(ops.retirements.lock().unwrap().is_empty());
-                assert_eq!(host.state(&served), answered(TrustState::Ready));
+                assert_eq!(host.state_without_run(&served), answered(TrustState::Ready));
                 drop(lease);
             }
 
@@ -29424,7 +29782,10 @@ mod tests {
                 ));
                 assert!(recorded(&ops, &name).is_some());
                 assert!(ops.retirements.lock().unwrap().is_empty());
-                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                assert_eq!(
+                    host.state_without_run(&name),
+                    answered(TrustState::Unattached)
+                );
             }
 
             // Unwritable registry file leaves entry in service and attachable.
@@ -29468,7 +29829,10 @@ mod tests {
                 );
                 assert!(recorded(&ops, &name).is_some());
                 assert_eq!(listed(&host), std::slice::from_ref(&name));
-                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                assert_eq!(
+                    host.state_without_run(&name),
+                    answered(TrustState::Unattached)
+                );
             }
         }
 
@@ -29613,7 +29977,7 @@ mod tests {
                         host.reload(&name).err(),
                         [false, true]
                             .map(|dry_run| reload_refused(&host, &reload_params(&name, dry_run))),
-                        host.state(&name)
+                        host.state_without_run(&name)
                             .map_err(|refusal| refusal.detail().clone()),
                         listed(&host),
                         host.vault_status(&status_params(&name))
@@ -29669,7 +30033,9 @@ mod tests {
                 unregistered.expect("the idle vault is unregistered");
                 assert!(!ops.reload_started.load(Ordering::SeqCst));
                 assert_eq!(
-                    host.state(&name).expect_err("unregistered").detail(),
+                    host.state_without_run(&name)
+                        .expect_err("unregistered")
+                        .detail(),
                     &ErrorDetail::unknown_vault(name.clone())
                 );
                 assert_eq!(
@@ -29698,7 +30064,7 @@ mod tests {
                     let held = pause.enter();
                     let during = (
                         host.demand(&name).unwrap().outcome().clone(),
-                        host.state(&name)
+                        host.state_without_run(&name)
                             .map_err(|refusal| refusal.detail().clone()),
                     );
                     drop(held);
@@ -29723,7 +30089,10 @@ mod tests {
                     &entry,
                     &host.shared.entries.get(&name).expect("the vault is served")
                 ));
-                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                assert_eq!(
+                    host.state_without_run(&name),
+                    answered(TrustState::Unattached)
+                );
                 let lease = host.demand(&name).unwrap();
                 wait_for_state(&host, &name, TrustState::Ready);
                 drop(lease);
@@ -30635,7 +31004,7 @@ mod tests {
                     assert_eq!(refusal.detail(), &ErrorDetail::entry_held(served.clone()));
                 }
                 assert!(ops.amendments.lock().unwrap().is_empty());
-                assert_eq!(host.state(&served), answered(TrustState::Ready));
+                assert_eq!(host.state_without_run(&served), answered(TrustState::Ready));
                 drop(lease);
             }
 
@@ -30691,7 +31060,10 @@ mod tests {
                 assert_eq!(recorded(&ops, &name), Some(standing.clone()));
                 assert_eq!(listed_registrations(&host), std::slice::from_ref(&standing));
                 assert_eq!(entry_park(&host, &name), None);
-                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                assert_eq!(
+                    host.state_without_run(&name),
+                    answered(TrustState::Unattached)
+                );
                 assert_eq!(attached_under(&host, &ops, &name), standing);
             }
         }
@@ -30725,7 +31097,7 @@ mod tests {
                         [lease.outcome().clone(), lease.completion()],
                         host.begin_read(&name).err(),
                         host.reload(&name).err(),
-                        host.state(&name)
+                        host.state_without_run(&name)
                             .map_err(|refusal| refusal.detail().clone()),
                         listed_registrations(&host),
                         host.vault_status(&status_params(&name))
@@ -30764,7 +31136,10 @@ mod tests {
                     listed_registrations(&host),
                     std::slice::from_ref(&edited.registration)
                 );
-                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                assert_eq!(
+                    host.state_without_run(&name),
+                    answered(TrustState::Unattached)
+                );
                 assert_eq!(status_of(&host, &name).registration, edited.registration);
                 assert_eq!(
                     (rolled_up(&host).vaults(), rolled_up(&host).unattached()),
@@ -30847,7 +31222,10 @@ mod tests {
                     std::panic::catch_unwind(AssertUnwindSafe(|| set(&host, edit.clone())));
                 assert!(unwound.is_err());
                 assert_eq!(listed_registrations(&host), std::slice::from_ref(&standing));
-                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                assert_eq!(
+                    host.state_without_run(&name),
+                    answered(TrustState::Unattached)
+                );
                 attach_and_idle(&host, &name);
                 ops.panic_in_amend.store(false, Ordering::SeqCst);
                 let report = set(&host, edit).expect("edited after unwind");
@@ -30906,7 +31284,10 @@ mod tests {
 
                 assert!(started > stale);
                 assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 0);
-                assert_eq!(host.state(&name), answered(TrustState::Unattached));
+                assert_eq!(
+                    host.state_without_run(&name),
+                    answered(TrustState::Unattached)
+                );
                 assert_eq!(
                     attached_under(&host, &ops, &name).poll_backend,
                     Some(PollBackend::Poll)
