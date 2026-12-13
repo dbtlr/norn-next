@@ -1,6 +1,7 @@
 //! A count sends one typed request on the connection that passed hello. A
 //! count selected by working directory resolves it first on that connection.
 use super::dispatch::{Client, Effect, shell_word};
+use super::predicate::PredicateOptions;
 use super::select::Selection;
 use super::{Globals, usage};
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
@@ -8,8 +9,8 @@ use norn_console::{
     Column, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
 };
 use norn_wire::{
-    CountParams, CountReport, GroupKey, Predicate, Tally, Unsatisfied, VaultAddress, VaultAnswer,
-    VaultName, Verb,
+    CountParams, CountReport, GroupKey, Tally, Unsatisfied, VaultAddress, VaultAnswer, VaultName,
+    Verb,
 };
 use serde_json::json;
 
@@ -20,9 +21,8 @@ pub(super) struct Count {
     /// Group documents by this frontmatter field.
     #[option]
     by: String,
-    /// Match a literal FIELD:VALUE.
-    #[option]
-    eq: Option<String>,
+    #[inputs(flatten)]
+    filters: PredicateOptions,
     /// Return at most this many groups.
     #[option]
     limit: Option<String>,
@@ -38,14 +38,7 @@ impl Count {
         if self.by.is_empty() {
             return Err(usage("Supply a field name after --by."));
         }
-        let mut predicates = Vec::new();
-        if let Some(pair) = &self.eq {
-            let (key, value) = pair
-                .split_once(':')
-                .filter(|(key, _)| !key.is_empty())
-                .ok_or_else(|| usage("Use --eq FIELD:VALUE."))?;
-            predicates.push(Predicate::equal_to(key, value));
-        }
+        let predicates = self.filters.predicates()?;
         let limit = self
             .limit
             .as_ref()
@@ -87,12 +80,17 @@ pub(super) fn command(client: Client) -> Command<Count, ValueResult<Answer>> {
             "Select a registered vault with --vault NAME, or run inside one; -C DIR \
             resolves DIR instead. The host starts if none answers, unless --config or \
             --port names its endpoint. \
+            Repeat --where KEY=VALUE to require every filter. A bracketed list matches \
+            any listed value. Double-quote items to preserve spaces or commas. \
+            Double-quote the whole value to match literal brackets. \
             A document can occur in several groups. Use --cursor for the next page. \
             See norn --help for global options.",
         )
         .examples([
             CommandExample::new("count --vault notes --by status"),
             CommandExample::new("-C notes count --by status"),
+            CommandExample::new("count --vault notes --by status --where 'status=[draft,review]'"),
+            CommandExample::new(r#"count --vault notes --by status --where 'status="[draft]"'"#),
         ]);
     Command::new("count")
         .description("Count documents grouped by a frontmatter field.")

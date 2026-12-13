@@ -106,6 +106,189 @@ fn named_count_reads_one_page_through_the_verified_host() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+#[test]
+fn where_count_matches_a_native_conjunction_in_one_dispatch() {
+    let (fixture, served, port, bearer) = host("cli-where-count", "");
+    let root = a_vault(&fixture, "notes");
+    for (path, status, topic) in [
+        ("guide-draft.md", "draft", "guide"),
+        ("guide-review.md", "review", "guide"),
+        ("guide-published.md", "published", "guide"),
+        ("reference-review.md", "review", "reference"),
+    ] {
+        std::fs::write(
+            root.join(path),
+            format!("---\nstatus: {status}\ntopic: {topic}\n---\n"),
+        )
+        .unwrap();
+    }
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let body = json!({
+        "vault": address("notes"),
+        "by": [{"by":"field", "key":"status"}],
+        "predicates": [
+            {"op":"in", "key":"status", "values":["draft", "review"]},
+            {"op":"eq", "key":"topic", "value":"guide"}
+        ]
+    });
+    let native = || json_of(&call::<CountParams>(port, &bearer, Verb::Count, &body));
+    support::eventually("the count to reach Ready", || {
+        native()["reading"]["trust"]["state"] == "ready"
+    });
+    let expected = native();
+    assert_eq!(
+        expected["report"]["rows"],
+        json!([{"group":["draft"], "count":1}, {"group":["review"], "count":1}])
+    );
+    #[cfg(feature = "counters")]
+    let before = counted::counters(port, &bearer);
+    let output = cli(
+        &fixture,
+        port,
+        &[
+            "count",
+            "--vault",
+            "notes",
+            "--by",
+            "status",
+            "--where",
+            "status=[draft, review]",
+            "--where",
+            "topic=guide",
+            "--format",
+            "json",
+        ],
+        0,
+    );
+    #[cfg(feature = "counters")]
+    assert_eq!(
+        counted::delta(
+            &before,
+            &counted::counters(port, &bearer),
+            "serve.dispatches"
+        ),
+        1
+    );
+    assert!(output.stderr.is_empty(), "{}", output.stderr_text());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        expected
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn quoted_where_and_eq_match_literal_brackets_in_native_and_mcp() {
+    let (fixture, served, port, bearer) = host("cli-literal-count", "");
+    let root = a_vault(&fixture, "notes");
+    std::fs::write(root.join("brackets.md"), "---\nstatus: '[draft]'\n---\n").unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let body = json!({
+        "vault": address("notes"),
+        "by": [{"by":"field", "key":"status"}],
+        "predicates": [{"op":"eq", "key":"status", "value":"[draft]"}]
+    });
+    let native = || json_of(&call::<CountParams>(port, &bearer, Verb::Count, &body));
+    support::eventually("the count to reach Ready", || {
+        native()["reading"]["trust"]["state"] == "ready"
+    });
+    let expected = native();
+    assert_eq!(
+        expected["report"]["rows"],
+        json!([{"group":["[draft]"], "count":1}])
+    );
+
+    let mcp = support::exchange_with(
+        port,
+        "POST",
+        "/mcp",
+        Some(&bearer),
+        &[("MCP-Protocol-Version", "2025-11-25")],
+        &serde_json::to_vec(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"count", "arguments":body}}))
+        .unwrap(),
+        std::time::Duration::from_secs(10),
+    );
+    assert_eq!(mcp.status, 200, "{}", mcp.body_text());
+    assert_eq!(json_of(&mcp)["result"]["structuredContent"], expected);
+
+    for (option, filter) in [
+        ("--where", r#"status="[draft]""#),
+        ("--eq", "status:[draft]"),
+    ] {
+        let output = cli(
+            &fixture,
+            port,
+            &[
+                "count", "--vault", "notes", "--by", "status", option, filter, "--format", "json",
+            ],
+            0,
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            expected
+        );
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn malformed_where_lists_exit_two_without_contacting_a_host() {
+    let fixture = Fixture::new("cli-bad-where");
+    let port = free_port().to_string();
+    #[cfg(feature = "counters")]
+    let counter_file = fixture.sandbox.work_dir().join("client-counters.jsonl");
+    let malformed = [
+        "status=[]",
+        "status=[ ]",
+        "status=[,draft]",
+        "status=[draft,,review]",
+        "status=[draft, ]",
+        "status=[draft,[review]]",
+        "status=[draft",
+        r#"status=["draft]"#,
+        r#"status=["draft" "review"]"#,
+    ];
+    for clause in malformed {
+        let run = Run::new(&fixture.sandbox, &fixture.binary);
+        #[cfg(feature = "counters")]
+        let run = run.env("NORN_CLIENT_COUNTERS", &counter_file);
+        let output = run
+            .args([
+                "--port", &port, "count", "--vault", "notes", "--by", "status", "--where", clause,
+                "--format", "json",
+            ])
+            .wait()
+            .unwrap();
+        assert_eq!(
+            output.status,
+            RunStatus::Exited(2),
+            "{clause}: {}",
+            output.stderr_text()
+        );
+        assert!(output.stdout.is_empty());
+        let diagnostic: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(diagnostic["error"]["exitCode"], 2);
+        assert!(
+            diagnostic["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--where")
+        );
+        assert_eq!(output.stderr_text().lines().count(), 1);
+    }
+    #[cfg(feature = "counters")]
+    {
+        let log = std::fs::read_to_string(&counter_file).unwrap();
+        assert_eq!(log.lines().count(), malformed.len());
+        for line in log.lines() {
+            let record: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["client"]["connection_attempts"], 0);
+            assert_eq!(record["client"]["dispatches"], 0);
+        }
+    }
+}
+
 #[cfg(feature = "counters")]
 #[test]
 fn client_counters_record_the_exit_of_an_incomplete_count() {

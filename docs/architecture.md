@@ -2233,6 +2233,14 @@ scanning the registry or reading vault files. A Ready host dispatches once. A si
 invocation returns one page. The human view distinguishes an absent group value
 from literal text and reports continuations without summing overlapping groups.
 
+The shared CLI predicate parser reads each `--where KEY=VALUE` once, before
+connecting. Repeated filters form a conjunction. A flat bracketed list becomes
+one membership predicate even with a single item. Bare list items are trimmed
+and double-quoted strings use JSON string escapes and preserve spaces and commas.
+An explicitly quoted whole value becomes equality. `--eq FIELD:VALUE` sends
+literal equality. Every value crosses as text. Empty lists, omitted items and
+nested lists exit 2 locally.
+
 A vault-scoped command without `--vault` sends `vault_resolve` for its working
 directory, or for `-C DIR`, on the same connection, then its own request. The client
 sends the absolute directory as the process sees it. The host judges containment on
