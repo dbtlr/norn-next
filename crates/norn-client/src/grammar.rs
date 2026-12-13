@@ -27,7 +27,8 @@
 
 use loomcli_core::{Error, Inputs};
 use norn_wire::{
-    Column, Cursor, Direction, FindingKind, GroupKey, Predicate, ResolutionTarget, Sort, SortKey,
+    Column, Cursor, Direction, FindingKind, GroupKey, Predicate, ResolutionTarget, Severity, Sort,
+    SortKey,
 };
 use serde_json::Value;
 
@@ -357,11 +358,53 @@ pub(crate) fn group_keys(by: &[String]) -> Result<Vec<GroupKey>, Error> {
         .collect()
 }
 
+/// Finding selection shared by validate and repair.
+#[derive(Default, Inputs)]
+#[inputs(option_set)]
+pub(crate) struct Findings {
+    /// Select findings of this kind, such as link/broken. Repeat for several kinds.
+    #[option]
+    pub(crate) kind: Vec<String>,
+    /// Select findings at this severity or above (error or warning).
+    #[option]
+    pub(crate) severity: Option<String>,
+    /// Select only findings citing this schema rule.
+    #[option]
+    pub(crate) rule: Option<String>,
+}
+
+impl Findings {
+    pub(crate) fn kinds(&self) -> Result<Vec<FindingKind>, Error> {
+        self.kind.iter().map(|kind| finding_kind(kind)).collect()
+    }
+
+    pub(crate) fn severity(&self) -> Result<Option<Severity>, Error> {
+        self.severity
+            .as_deref()
+            .map(|word| {
+                Severity::try_from(word).map_err(|_| {
+                    usage(format!(
+                        "Unknown severity {}. Use error or warning.",
+                        serde_json::json!(word)
+                    ))
+                })
+            })
+            .transpose()
+    }
+
+    pub(crate) fn rule(&self) -> Result<Option<String>, Error> {
+        if self.rule.as_deref() == Some("") {
+            return Err(usage("Name a schema rule after --rule."));
+        }
+        Ok(self.rule.clone())
+    }
+}
+
 /// One page's bounds.
 #[derive(Inputs)]
 #[inputs(option_set)]
 pub(crate) struct Paging {
-    /// Return at most this many rows.
+    /// Set the page or batch size.
     #[option]
     pub(crate) limit: Option<String>,
     /// Continue from the cursor the previous page printed.

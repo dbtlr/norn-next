@@ -775,7 +775,7 @@ fn draining_envelope() -> ErrorEnvelope {
 fn outcome_unknown_envelope() -> ErrorEnvelope {
     ErrorEnvelope::new(
         "the host could no longer answer this request while it was running, so whether it took \
-         effect is not known; read the state back, or send the request again",
+         effect is not known. Check the current state before deciding how to proceed.",
         ErrorDetail::outcome_unknown(),
     )
 }
@@ -806,9 +806,8 @@ fn still_running(verb: Verb) -> &'static str {
              wrote the schema — or read the vault's state back with vault status"
         }
         Verb::VaultMigrate => {
-            "the host stopped while this migration was running, so whether it took effect is not \
-             known; send it again — a resend answering already_current means nothing is left \
-             to migrate — or read the vault's state back with vault status"
+            "the host stopped during migration. The outcome is unknown. Inspect the control \
+             files and check vault status. A new migration may plan different changes"
         }
         Verb::VaultReload => {
             "the host stopped while this reload was running, so whether it took effect is not \

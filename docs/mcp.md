@@ -192,6 +192,13 @@ the schema lists all the properties and the tool's description says which
 combination is required, for example "Give exactly one of `path` or `where`." The
 host enforces the rule when it reads the call.
 
+To confirm a `vault_migrate_preview` that returns `migrated`, pass its
+`report.plan` intact as `expected` to `vault_migrate`, with the plan's
+`vault` as the request's `vault`. The host refuses if the migration has
+changed. Omitting `expected` asks for a new migration. Check
+`reload_refused` beside an applied report before assuming activation.
+An `already_current` answer needs no confirmation.
+
 To use a `vault_resolve` result, pass its full `registration` in
 `"vault": {"by":"resolved","registration":{…}}`. For `vault_set` and
 `vault_unregister`, pass the registration object as `name`. If the name

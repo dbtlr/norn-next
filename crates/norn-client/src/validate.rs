@@ -4,7 +4,7 @@
 //! Exit 4 reports a matching error. An unsatisfied part takes precedence with
 //! exit 3. Both outcomes preserve the report.
 use super::dispatch::Client;
-use super::grammar::{Filters, PageRequest, Paging, finding_kind};
+use super::grammar::{Filters, Findings, PageRequest, Paging};
 use super::reads::{self, FILTER_HELP, SELECT_HELP, continuation, notes};
 use super::usage;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
@@ -12,8 +12,7 @@ use norn_console::{
     Column, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
 };
 use norn_wire::{
-    FindingRow, KindTally, Severity, ValidateParams, ValidateReport, VaultAddress, VaultAnswer,
-    Verb,
+    FindingRow, KindTally, ValidateParams, ValidateReport, VaultAddress, VaultAnswer, Verb,
 };
 use serde_json::json;
 
@@ -21,16 +20,8 @@ type Answer = VaultAnswer<ValidateReport>;
 
 #[derive(Inputs)]
 pub(super) struct Validate {
-    /// Report only findings of this kind, such as link/broken. Repeat for
-    /// several kinds.
-    #[option]
-    kind: Vec<String>,
-    /// Report findings at this severity or above: error or warning.
-    #[option]
-    severity: Option<String>,
-    /// Report only findings that cite this schema rule.
-    #[option]
-    rule: Option<String>,
+    #[inputs(flatten)]
+    findings: Findings,
     /// Answer one count per kind and severity instead of the findings.
     #[option]
     summary: bool,
@@ -44,26 +35,9 @@ impl Validate {
     /// Check every input locally, before any connection, and return the
     /// params for whichever vault the selection names.
     fn query(&self) -> Result<impl FnOnce(VaultAddress) -> ValidateParams + use<>, Error> {
-        let kinds = self
-            .kind
-            .iter()
-            .map(|kind| finding_kind(kind))
-            .collect::<Result<Vec<_>, _>>()?;
-        let severity = self
-            .severity
-            .as_deref()
-            .map(|word| {
-                Severity::try_from(word).map_err(|_| {
-                    usage(format!(
-                        "Unknown severity {}. Use error or warning.",
-                        json!(word)
-                    ))
-                })
-            })
-            .transpose()?;
-        if self.rule.as_deref() == Some("") {
-            return Err(usage("Name a schema rule after --rule."));
-        }
+        let kinds = self.findings.kinds()?;
+        let severity = self.findings.severity()?;
+        let rule = self.findings.rule()?;
         if self.summary && self.paging.is_set() {
             return Err(usage(
                 "A summary answers every count at once. Remove --limit and --cursor, \
@@ -72,7 +46,7 @@ impl Validate {
         }
         let predicates = self.filters.predicates()?;
         let PageRequest { limit, after } = self.paging.page()?;
-        let (rule, summary) = (self.rule.clone(), self.summary);
+        let summary = self.summary;
         Ok(move |vault| {
             let mut params = ValidateParams::new(vault)
                 .with_predicates(predicates)
@@ -204,13 +178,11 @@ mod tests {
     use super::*;
     use crate::grammar::tests::{message, no_filters};
     use norn_wire::VaultName;
-    use norn_wire::{FindingKind, Predicate};
+    use norn_wire::{FindingKind, Predicate, Severity};
 
     fn validate() -> Validate {
         Validate {
-            kind: vec![],
-            severity: None,
-            rule: None,
+            findings: Findings::default(),
             summary: false,
             filters: no_filters(),
             paging: Paging {
@@ -224,9 +196,11 @@ mod tests {
     fn validate_builds_one_typed_request_from_the_shared_grammar() {
         let name = VaultName::new("notes").unwrap();
         let asked = Validate {
-            kind: vec!["link/broken".into(), "document/undeclared-tag".into()],
-            severity: Some("error".into()),
-            rule: Some("tasks".into()),
+            findings: Findings {
+                kind: vec!["link/broken".into(), "document/undeclared-tag".into()],
+                severity: Some("error".into()),
+                rule: Some("tasks".into()),
+            },
             filters: Filters {
                 path: vec!["projects/**".into()],
                 ..no_filters()
@@ -261,21 +235,30 @@ mod tests {
         for (bad, expected) in [
             (
                 Validate {
-                    kind: vec!["nope".into()],
+                    findings: Findings {
+                        kind: vec!["nope".into()],
+                        ..Findings::default()
+                    },
                     ..validate()
                 },
                 "Unknown finding kind \"nope\"",
             ),
             (
                 Validate {
-                    severity: Some("fatal".into()),
+                    findings: Findings {
+                        severity: Some("fatal".into()),
+                        ..Findings::default()
+                    },
                     ..validate()
                 },
                 "Unknown severity \"fatal\"",
             ),
             (
                 Validate {
-                    rule: Some(String::new()),
+                    findings: Findings {
+                        rule: Some(String::new()),
+                        ..Findings::default()
+                    },
                     ..validate()
                 },
                 "Name a schema rule",

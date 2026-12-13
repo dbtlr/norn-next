@@ -30,6 +30,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::ResolvedPlan;
 use crate::address::VaultAddress;
 use crate::apply::{ApplyMode, ApplyReport};
 use crate::error::ErrorEnvelope;
@@ -41,16 +42,44 @@ use crate::error::ErrorEnvelope;
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct MigrateParams {
-    /// The registered vault migrated, addressed by name.
+    /// The registered vault migrated, including any registration precondition.
     pub vault: VaultAddress,
     /// Whether to preview the migration or apply it. There is no default.
     pub mode: ApplyMode,
+    /// Require exactly this previewed migration, including its registration,
+    /// rewrites and before-states. A guard never changes the requested mode.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "expected_plan"
+    )]
+    #[schemars(with = "ResolvedPlan")]
+    pub expected: Option<Box<ResolvedPlan>>,
+}
+
+// Only omission selects an unguarded migration. In particular, reject a
+// missing plan supplied as null rather than applying a new migration.
+fn expected_plan<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> Result<Option<Box<ResolvedPlan>>, D::Error> {
+    Box::<ResolvedPlan>::deserialize(reader).map(Some)
 }
 
 impl MigrateParams {
     /// A request to `mode` the migration of `vault`.
     pub const fn new(vault: VaultAddress, mode: ApplyMode) -> Self {
-        MigrateParams { vault, mode }
+        MigrateParams {
+            vault,
+            mode,
+            expected: None,
+        }
+    }
+
+    /// Require the exact plan a migration preview returned.
+    #[must_use]
+    pub fn with_expected(mut self, plan: ResolvedPlan) -> Self {
+        self.expected = Some(Box::new(plan));
+        self
     }
 }
 

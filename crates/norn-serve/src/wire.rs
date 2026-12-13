@@ -272,6 +272,15 @@ pub(crate) fn dispatch(
             host_answered(host.vault_reload(&params))
         }),
         Verb::VaultMigrate => call(body, |params: MigrateParams| {
+            #[cfg(feature = "induced-failure")]
+            if std::env::var("NORN_TEST_MIGRATION_LADDERS").as_deref() == Ok("1") {
+                use norn_host::migration_fixture::{config_ladder, schema_ladder};
+                return encoded(host.vault_migrate_with_ladders(
+                    &params,
+                    &schema_ladder(),
+                    &config_ladder(),
+                ));
+            }
             encoded(host.vault_migrate(&params))
         }),
         Verb::DoctorRegistry => call(body, |params: DoctorRegistryParams| {

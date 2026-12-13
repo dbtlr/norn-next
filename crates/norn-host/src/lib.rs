@@ -16,6 +16,8 @@ mod evidence;
 mod init;
 mod lifecycle;
 mod migrate;
+#[cfg(feature = "induced-failure")]
+pub mod migration_fixture;
 mod planner;
 mod production;
 mod read;

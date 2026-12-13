@@ -4983,6 +4983,12 @@ impl<O: EntryOps> ReadHold<O> {
         &self.content_model
     }
 
+    /// A control-file preview must bind its roles to the registration
+    /// that supplied its ground, even when selected by name.
+    pub(crate) fn registration(&self) -> &Registration {
+        &self.entry.registration
+    }
+
     /// The ground a preview on this hold plans against: what the entry's
     /// coverage recorded, read in the gate hold that established the
     /// snapshot, so a preview reads it without taking the gate again; `None`

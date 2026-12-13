@@ -443,10 +443,10 @@ impl InterruptionCause {
     }
 }
 
-/// What is wrong with a plan's own shape. Every fault but a content cycle
-/// and a resolved plan's disagreeing transitions is one whatever vault the
-/// plan is for; a content cycle is judged against what the vault holds at
-/// planning, since only a name a document stands at makes an operation wait
+/// What is wrong with a plan's own shape. Most faults are independent of
+/// the vault. Migration guards, transition disagreements and content cycles
+/// depend on its state. A content cycle is judged at planning, since only a
+/// name a document stands at makes an operation wait
 /// for what vacates it, and only a document standing at planning has content
 /// another target can draw on. An operation is named by its position in the
 /// plan's operation list, counting from 0; a file, by its path.
@@ -457,6 +457,9 @@ impl InterruptionCause {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PlanFault {
+    /// A plan offered as a migration is not the host's exact migration
+    /// for the selected registration and control files.
+    NotMigration {},
     /// More than one operation carries one identifier.
     #[non_exhaustive]
     DuplicateId {
