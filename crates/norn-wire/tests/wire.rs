@@ -3095,7 +3095,7 @@ mod round_trip {
                 1_700_000_000,
             )),
             ErrorDetail::unknown_vault(name("notes")),
-            ErrorDetail::already_served(name("notes")),
+            ErrorDetail::already_served(name("notes"), name("notes-2")),
             ErrorDetail::entry_held(name("notes")),
             ErrorDetail::reader_unavailable("this coverage mints no read handle"),
             ErrorDetail::registry_unwritable("the registry file is read-only"),
@@ -4299,7 +4299,7 @@ mod round_trip {
             .into_iter()
             .map(ResolveReport::registered)
             .collect();
-        reports.push(ResolveReport::none());
+        reports.push(ResolveReport::none(name("my-notes")));
         reports
     }
 

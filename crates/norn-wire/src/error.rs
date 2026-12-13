@@ -370,7 +370,7 @@ pub enum ReasonCode {
     HostUnknownVault,
     /// `host/already-served` — the host serves, or the registry file records,
     /// a registration under this name, so nothing was registered over it. The
-    /// detail is the name.
+    /// detail is the name and the name the host suggests instead.
     #[serde(rename = "host/already-served")]
     HostAlreadyServed,
     /// `host/entry-held` — the entry is holding something, or something is
@@ -833,12 +833,19 @@ pub enum ErrorDetail {
         /// would have to parse again.
         name: VaultName,
     },
-    /// The detail of `host/already-served`: the name already in service.
+    /// The detail of `host/already-served`: the name already in service,
+    /// and the one the host suggests registering under instead.
     #[serde(rename = "host/already-served")]
     #[non_exhaustive]
     AlreadyServed {
         /// The name an entry already stands under.
         name: VaultName,
+        /// The name the host suggests instead: free in the serving set when
+        /// the refusal was made, and never the refused name itself. It
+        /// follows the rule a `vault resolve` of an unregistered directory
+        /// suggests by, so a suggestion another registration took first is
+        /// refused carrying the next one.
+        suggested_name: VaultName,
     },
     /// The detail of `host/entry-held`: the name whose entry is held.
     #[serde(rename = "host/entry-held")]
@@ -1199,9 +1206,12 @@ impl ErrorDetail {
     }
 
     /// The detail of `host/already-served`, for the `name` already in
-    /// service.
-    pub const fn already_served(name: VaultName) -> Self {
-        ErrorDetail::AlreadyServed { name }
+    /// service and the `suggested_name` the host offers instead.
+    pub const fn already_served(name: VaultName, suggested_name: VaultName) -> Self {
+        ErrorDetail::AlreadyServed {
+            name,
+            suggested_name,
+        }
     }
 
     /// The detail of `host/entry-held`, for the held entry's `name`.
@@ -1734,9 +1744,10 @@ pub(crate) mod tests {
             ReasonCode::HostUnknownVault => {
                 ErrorDetail::unknown_vault(VaultName::new("notes").expect("a legal vault name"))
             }
-            ReasonCode::HostAlreadyServed => {
-                ErrorDetail::already_served(VaultName::new("notes").expect("a legal vault name"))
-            }
+            ReasonCode::HostAlreadyServed => ErrorDetail::already_served(
+                VaultName::new("notes").expect("a legal vault name"),
+                VaultName::new("notes-2").expect("a legal vault name"),
+            ),
             ReasonCode::HostEntryHeld => {
                 ErrorDetail::entry_held(VaultName::new("notes").expect("a legal vault name"))
             }

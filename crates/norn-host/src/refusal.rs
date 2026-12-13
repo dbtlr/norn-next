@@ -59,9 +59,7 @@ use norn_wire::{
     VaultName,
 };
 
-use crate::lifecycle::{
-    Demand, HostError, JobFailure, ReadRefusal, ServingRefusal, StandingPark, Unserved,
-};
+use crate::lifecycle::{Demand, HostError, JobFailure, ReadRefusal, StandingPark, Unserved};
 use crate::registry::{AliasConflict, RegistrationRefusal, ResolveRefusal};
 use crate::reload::{ReloadError, ReloadFile, ReloadRefusal, ReloadStage};
 
@@ -192,41 +190,14 @@ fn unknown_vault(name: &VaultName) -> ErrorEnvelope {
     )
 }
 
-impl ServingRefusal {
-    /// This refusal in the wire vocabulary, for the vault `name` the change
-    /// was asked for under.
-    ///
-    /// Both members are facts about the host's serving of an entry, so both
-    /// are `host/…` and both echo the name: what a caller does about either
-    /// one is addressed to that name.
-    ///
-    /// The registry verbs — `vault register`, `vault unregister` and `vault
-    /// set` — refuse through this, by way of [`RegistrationRefusal::answer`].
-    pub(crate) fn answer(self, name: &VaultName) -> ErrorEnvelope {
-        match self {
-            ServingRefusal::AlreadyServed => ErrorEnvelope::new(
-                format!("this host already serves a vault under the name `{name}`"),
-                ErrorDetail::already_served(name.clone()),
-            ),
-            ServingRefusal::Held => ErrorEnvelope::new(
-                format!(
-                    "the entry serving `{name}` is holding something, or something is holding \
-                     it, so it stays in service"
-                ),
-                ErrorDetail::entry_held(name.clone()),
-            ),
-        }
-    }
-}
-
 impl RegistrationRefusal {
     /// This refusal in the wire vocabulary, for the vault `name` the change
     /// was asked for under.
     ///
     /// Every member is a fact about the host's serving of a registration, so
-    /// every one is `host/…`. The serving set's own two render through
-    /// [`ServingRefusal::answer`], a name the registry file already records
-    /// renders as the name being taken, and the three facts a registration
+    /// every one is `host/…`. A name the set serves and a name the registry
+    /// file already records both render as the name being taken, carrying the
+    /// name suggested instead, and the three facts a registration
     /// change shares with a demand — another maintainer, a root the registry
     /// cannot read, a name nothing is served under — render as a demand
     /// renders them, as does a park an edit is refused under. The data
@@ -234,15 +205,27 @@ impl RegistrationRefusal {
     /// work, which is the reason `host/entry-untrusted` already names.
     pub(crate) fn answer(self, name: &VaultName) -> ErrorEnvelope {
         match self {
-            RegistrationRefusal::Serving(refusal) => refusal.answer(name),
+            RegistrationRefusal::AlreadyServed(suggested) => ErrorEnvelope::new(
+                format!(
+                    "this host already serves a vault under the name `{name}`. Try `{suggested}`."
+                ),
+                ErrorDetail::already_served(name.clone(), suggested),
+            ),
+            RegistrationRefusal::Held => ErrorEnvelope::new(
+                format!(
+                    "the entry serving `{name}` is holding something, or something is holding \
+                     it, so it stays in service"
+                ),
+                ErrorDetail::entry_held(name.clone()),
+            ),
             RegistrationRefusal::Parked(park) => park.answer(),
             RegistrationRefusal::UnknownVault => unknown_vault(name),
-            RegistrationRefusal::AlreadyRecorded => ErrorEnvelope::new(
+            RegistrationRefusal::AlreadyRecorded(suggested) => ErrorEnvelope::new(
                 format!(
                     "the registry file already records a vault under the name `{name}`, and a \
-                     registration is not written over it"
+                     registration is not written over it. Try `{suggested}`."
                 ),
-                ErrorDetail::already_served(name.clone()),
+                ErrorDetail::already_served(name.clone(), suggested),
             ),
             RegistrationRefusal::DuplicateRoot(conflict) => duplicate_registration(name, &conflict),
             RegistrationRefusal::SharedSchema(conflict) => shared_schema(name, &conflict),
@@ -1161,53 +1144,49 @@ mod tests {
 }
 
 #[cfg(test)]
-mod serving_tests {
+mod registration_tests {
     use norn_wire::{ErrorDetail, VaultName};
 
-    use crate::lifecycle::ServingRefusal;
+    use crate::registry::RegistrationRefusal;
 
     fn name(text: &str) -> VaultName {
         VaultName::new(text).expect("a legal vault name")
     }
 
-    /// Every refusal the serving set makes, paired with the detail it is filed
-    /// under. The match below carries no wildcard, so a refusal minted without
-    /// a row here does not compile.
-    fn every_refusal() -> Vec<(ServingRefusal, ErrorDetail)> {
-        let refusals = [ServingRefusal::AlreadyServed, ServingRefusal::Held];
-        refusals
-            .into_iter()
-            .map(|refusal| {
-                let detail = match refusal {
-                    ServingRefusal::AlreadyServed => ErrorDetail::already_served(name("notes")),
-                    ServingRefusal::Held => ErrorDetail::entry_held(name("notes")),
-                };
-                (refusal, detail)
-            })
-            .collect()
-    }
-
-    /// Every serving refusal reaches exactly one detail, under the name the
-    /// change was asked for, and says so in words.
+    /// A taken name, whether the set serves it or the file records it, is
+    /// `host/already-served` carrying the suggestion; a held entry is
+    /// `host/entry-held`. Each names the vault in words, and a taken name
+    /// names the suggestion too.
     #[test]
-    fn every_serving_refusal_reaches_exactly_one_refusal_detail() {
-        for (refusal, expected) in every_refusal() {
+    fn a_taken_name_refuses_carrying_its_suggestion_and_a_held_entry_refuses_as_held() {
+        for (refusal, expected, mentions) in [
+            (
+                RegistrationRefusal::AlreadyServed(name("notes-2")),
+                ErrorDetail::already_served(name("notes"), name("notes-2")),
+                &["notes", "notes-2"][..],
+            ),
+            (
+                RegistrationRefusal::AlreadyRecorded(name("notes-2")),
+                ErrorDetail::already_served(name("notes"), name("notes-2")),
+                &["notes", "notes-2"][..],
+            ),
+            (
+                RegistrationRefusal::Held,
+                ErrorDetail::entry_held(name("notes")),
+                &["notes"][..],
+            ),
+        ] {
+            let label = format!("{refusal:?}");
             let envelope = refusal.answer(&name("notes"));
-            assert_eq!(
-                envelope.detail(),
-                &expected,
-                "{refusal:?} refuses with another detail"
-            );
-            assert_eq!(envelope.code(), &expected.code());
-            assert!(
-                !envelope.message().is_empty(),
-                "{refusal:?} refuses without saying so"
-            );
-            assert!(
-                envelope.message().contains("notes"),
-                "{refusal:?} refuses without naming the vault: {}",
-                envelope.message()
-            );
+            assert_eq!(envelope.detail(), &expected, "{label}");
+            assert_eq!(envelope.code(), &expected.code(), "{label}");
+            for mention in mentions {
+                assert!(
+                    envelope.message().contains(&format!("`{mention}`")),
+                    "{label} refuses without naming `{mention}`: {}",
+                    envelope.message()
+                );
+            }
         }
     }
 }

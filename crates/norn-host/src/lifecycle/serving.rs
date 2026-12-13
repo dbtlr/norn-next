@@ -45,7 +45,7 @@ use norn_fs::Identity;
 
 use super::background::BackgroundWake;
 use super::{Entry, Service, SnapshotSource};
-use crate::registry::{ResolveRefusal, RootReading, containing, reaching, recheck};
+use crate::registry::{Resolution, ResolveRefusal, RootReading, reaching, recheck, resolution};
 
 /// What the caller established about the canonical store name before joining the set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -246,24 +246,37 @@ impl<A: SnapshotSource> ServingSet<A> {
     }
 
     /// The registration whose root most specifically contains `directory`,
-    /// judged by [`containing`] against every registration the set serves at
-    /// this instant.
+    /// judged by [`containing`](crate::registry::containing) against every
+    /// registration the set serves at this instant, or the name suggested for
+    /// it where none does: the [`resolution`] of the one snapshot.
     ///
     /// The registrations are copied out through [`ServingSet::registrations`]
     /// and keyed by the name the set keys them by, so the stats the judgement
     /// takes stand outside the set's lock. Those stats reach every served
     /// root, which is a classification's cost, so the pass is counted as one.
-    pub(crate) fn containing(
-        &self,
-        directory: &Path,
-    ) -> Result<Option<Registration>, ResolveRefusal> {
+    pub(crate) fn containing(&self, directory: &Path) -> Result<Resolution, ResolveRefusal> {
         let registrations = self
             .registrations()
             .into_iter()
             .map(|registration| (registration.name.clone(), registration))
             .collect();
         self.classifications.fetch_add(1, Ordering::SeqCst);
-        containing(&registrations, directory)
+        resolution(&registrations, directory)
+    }
+
+    /// Every name the set serves at this instant, ascending: the account of
+    /// taken names a suggestion is judged against. The names are copied out
+    /// under the read guard, which goes back before this returns.
+    pub(crate) fn names(&self) -> Vec<VaultName> {
+        let names: Vec<_> = self
+            .entries
+            .read()
+            .expect("serving set poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        crate::request_tally::visit_registrations(names.len());
+        names
     }
 
     /// Classify `name`'s root against every other root the set serves.

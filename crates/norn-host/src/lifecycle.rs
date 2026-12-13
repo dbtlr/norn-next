@@ -3730,7 +3730,7 @@ impl<'a, A: SnapshotSource> Withdrawal<'a, A> {
     /// nothing and that nothing holds, refused as held otherwise.
     fn idle(state: &EntryState<A>) -> Result<(), RegistrationRefusal> {
         if state.held_by_anything() {
-            return Err(RegistrationRefusal::Serving(ServingRefusal::Held));
+            return Err(RegistrationRefusal::Held);
         }
         Ok(())
     }
@@ -5450,23 +5450,22 @@ impl<O: EntryOps> Host<O> {
     pub(crate) fn containing(
         &self,
         directory: &std::path::Path,
-    ) -> Result<Option<Registration>, crate::registry::ResolveRefusal> {
+    ) -> Result<crate::registry::Resolution, crate::registry::ResolveRefusal> {
         self.shared.entries.containing(directory)
     }
 
     /// Admit `registration` into the registry file and the serving set, and
     /// answer the registration as admitted beside what its entry publishes.
     ///
-    /// Everything runs under the registration lock, and in this order: a name
-    /// the set serves is refused; the root is admitted at its canonical
-    /// spelling, or refused where it is no readable directory; a root a served
-    /// vault already reaches is refused naming every such vault; a schema file
-    /// another registration uses is refused naming every such registration;
-    /// the file is written, or refused where it already records the name; and only then
-    /// does the set change. So every refusal leaves both as they stood, and
-    /// two registrations of one root cannot both find it unserved. The read of
-    /// the served roots is best-effort — the classification the join runs is
-    /// the authority, and what it finds is in the demand this answers.
+    /// Under the registration lock, refuse a served name, then admit the root
+    /// at its canonical spelling if it is a readable directory. A root or
+    /// schema file already in use is refused naming every registration that
+    /// uses it. Write the file unless it already records the name, then
+    /// change the set. Both name conflicts suggest an alternative under the
+    /// same lock. A refusal leaves the registry file and the serving set
+    /// unchanged. Two registrations of one root cannot both find it unserved.
+    /// The read of the served roots is best-effort — the classification the
+    /// join runs is the authority, and what it finds is in the demand this answers.
     pub(crate) fn register(
         &self,
         registration: Registration,
@@ -5474,8 +5473,14 @@ impl<O: EntryOps> Host<O> {
         let shared = &self.shared;
         let _changing = registration_gate(shared);
         let name = registration.name.clone();
+        let instead = |recorded: Vec<VaultName>| {
+            crate::registry::suggested_instead_of(
+                &name,
+                shared.entries.names().into_iter().chain(recorded),
+            )
+        };
         if shared.entries.get(&name).is_some() {
-            return Err(RegistrationRefusal::Serving(ServingRefusal::AlreadyServed));
+            return Err(RegistrationRefusal::AlreadyServed(instead(Vec::new())));
         }
         let (admitted, identity) = crate::registry::admitted(registration)?;
         unclaimed_by_another(shared, &name, identity)?;
@@ -5484,7 +5489,9 @@ impl<O: EntryOps> Host<O> {
             .ops
             .record(&admitted)
             .map_err(|refused| match refused {
-                RecordRefusal::AlreadyRecorded => RegistrationRefusal::AlreadyRecorded,
+                RecordRefusal::AlreadyRecorded(names) => {
+                    RegistrationRefusal::AlreadyRecorded(instead(names))
+                }
                 RecordRefusal::Unwritable(unwritable) => {
                     RegistrationRefusal::RegistryUnwritable(unwritable)
                 }
@@ -11862,7 +11869,9 @@ mod tests {
             }
             let mut registry = self.registry.lock().expect("registry poisoned");
             if registry.contains_key(&registration.name) {
-                return Err(RecordRefusal::AlreadyRecorded);
+                return Err(RecordRefusal::AlreadyRecorded(
+                    registry.keys().cloned().collect(),
+                ));
             }
             registry.insert(registration.name.clone(), registration.clone());
             Ok(())
@@ -28375,6 +28384,7 @@ mod tests {
     mod applies;
     mod background;
     mod lane;
+    mod registration_names;
     mod reloads;
 
     /// A vault the set gains while the host runs, and a vault it loses.
@@ -28862,7 +28872,10 @@ mod tests {
                 let host = host_serving(Vec::new());
                 let joined = registration("joined", &root);
                 let asked = ResolveParams::new(Directory::new(root.join("sub")).unwrap());
-                assert_eq!(host.vault_resolve(&asked), Ok(ResolveReport::none()));
+                assert_eq!(
+                    host.vault_resolve(&asked),
+                    Ok(ResolveReport::none(VaultName::new("sub").unwrap()))
+                );
 
                 host.shared
                     .entries
@@ -29159,7 +29172,10 @@ mod tests {
 
                 let refusal = register(&host, &name, scratch.root())
                     .expect_err("a served name was registered over");
-                assert_eq!(refusal.detail(), &ErrorDetail::already_served(name.clone()));
+                assert_eq!(
+                    refusal.detail(),
+                    &ErrorDetail::already_served(name.clone(), VaultName::new("notes-2").unwrap())
+                );
                 assert_eq!(recorded(&ops, &name), None);
                 assert!(Arc::ptr_eq(
                     &entry,
@@ -29184,7 +29200,10 @@ mod tests {
 
                 let refusal = register(&host, &name, scratch.root())
                     .expect_err("a recorded name was registered over");
-                assert_eq!(refusal.detail(), &ErrorDetail::already_served(name.clone()));
+                assert_eq!(
+                    refusal.detail(),
+                    &ErrorDetail::already_served(name.clone(), VaultName::new("joined-2").unwrap())
+                );
                 assert_eq!(recorded(&ops, &name), Some(theirs));
                 assert_eq!(listed(&host), Vec::<VaultName>::new());
             }
