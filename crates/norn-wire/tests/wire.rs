@@ -1364,7 +1364,7 @@ mod schema {
                 .expect("the warming branch");
             assert_eq!(
                 property_names(warming),
-                ["state", "phase", "healed", "total_estimate"]
+                ["state", "phase", "run", "step", "healed", "total_estimate"]
                     .into_iter()
                     .collect()
             );
@@ -2866,11 +2866,11 @@ mod round_trip {
         Addressing, AdvisoriesOmitted, Advisory, AdvisoryValueType, AmbiguousEnd, Anchor,
         AnswerAdvisory, AnswerReading, AnswerShape, AppliedTarget, ApplyMode, ApplyParams,
         ApplyReport, Attention, AuthorCondition, AuthoredPlan, AuthoredValue, BlockRow, BodyText,
-        CANDIDATE_HEAD, Candidate, CandidateHead, ChangesetOutcome, Citation, CitedFinding,
-        Collection, CollectionPage, CollectionSelector, Column, ComparedBy, ComputedAdvisories,
-        Confidence, ConflictingDefault, ContainerKind, ContentHash, ControlFile,
-        ControlFileFailure, CountParams, Cursor, CursorKey, CursorOrderChanged, DefaultCandidate,
-        DeleteParams, DescribeParams, Direction, Directory, DoctorRegistryParams,
+        BuildStep, CANDIDATE_HEAD, Candidate, CandidateHead, ChangesetOutcome, Citation,
+        CitedFinding, Collection, CollectionPage, CollectionSelector, Column, ComparedBy,
+        ComputedAdvisories, Confidence, ConflictingDefault, ContainerKind, ContentHash,
+        ControlFile, ControlFileFailure, CountParams, Cursor, CursorKey, CursorOrderChanged,
+        DefaultCandidate, DeleteParams, DescribeParams, Direction, Directory, DoctorRegistryParams,
         DoctorRegistryReport, DocumentEdit, DocumentPath, DocumentPathHead, DocumentRow, Drift,
         EditParams, ElsewhereNamesDocuments, EmbeddingCoverage, EngineHealth, EngineSection,
         EngineStatus, ErrorDetail, ErrorEnvelope, ExpectedField, Facet, FacetKind, FieldChange,
@@ -2969,9 +2969,10 @@ mod round_trip {
         let mut states = vec![TrustState::Unattached, TrustState::Ready];
         states.extend(warming_phases().into_iter().flat_map(|phase| {
             [
-                TrustState::warming(phase, 0, None),
-                TrustState::warming(phase, 0, Some(0)),
-                TrustState::warming(phase, 12, Some(400)),
+                TrustState::warming(phase, 1, None, 0, None),
+                TrustState::warming(phase, 1, None, 0, Some(0)),
+                TrustState::warming(phase, 2, None, 12, Some(400)),
+                TrustState::warming(phase, 3, Some(BuildStep::FullText), 12, Some(400)),
             ]
         }));
         states.extend(untrusted_reasons().into_iter().map(TrustState::untrusted));
@@ -3034,7 +3035,7 @@ mod round_trip {
         states.extend(
             warming_phases()
                 .into_iter()
-                .map(|phase| NotReady::warming(phase, 12, Some(400))),
+                .map(|phase| NotReady::warming(phase, 2, Some(BuildStep::Content), 12, Some(400))),
         );
         states
     }
@@ -5786,8 +5787,15 @@ mod round_trip {
             );
             for phase in warming_phases() {
                 assert_eq!(
-                    TrustState::warming(phase, 12, Some(400)).not_ready(),
-                    Some(NotReady::warming(phase, 12, Some(400))),
+                    TrustState::warming(phase, 4, Some(BuildStep::Names), 12, Some(400))
+                        .not_ready(),
+                    Some(NotReady::warming(
+                        phase,
+                        4,
+                        Some(BuildStep::Names),
+                        12,
+                        Some(400)
+                    )),
                     "a warming entry lost its counters on the way"
                 );
             }
@@ -6660,14 +6668,14 @@ mod round_trip {
             );
             assert!(
                 serde_json::from_str::<TrustState>(
-                    r#"{"state":"warming","phase":"daydreaming","healed":0}"#
+                    r#"{"state":"warming","phase":"daydreaming","run":1,"healed":0}"#
                 )
                 .is_err(),
                 "a warming phase nobody minted read back as one"
             );
             assert!(
                 serde_json::from_str::<TrustState>(
-                    r#"{"state":"warming","phase":null,"healed":0}"#
+                    r#"{"state":"warming","phase":null,"run":1,"healed":0}"#
                 )
                 .is_err(),
                 "a null phase read back as a phase"
@@ -6684,10 +6692,10 @@ mod round_trip {
         // a_warming_state_without_a_phase_is_refused_rather_than_defaulted
         {
             for json in [
-                r#"{"state":"warming","healed":0,"total_estimate":null}"#,
-                r#"{"state":"warming","healed":12,"total_estimate":400}"#,
-                r#"{"state":"warming","healed":0}"#,
-                r#"{"state":"warming","phase":null,"healed":0,"total_estimate":null}"#,
+                r#"{"state":"warming","run":1,"healed":0,"total_estimate":null}"#,
+                r#"{"state":"warming","run":1,"healed":12,"total_estimate":400}"#,
+                r#"{"state":"warming","run":1,"healed":0}"#,
+                r#"{"state":"warming","phase":null,"run":1,"healed":0,"total_estimate":null}"#,
             ] {
                 assert!(
                     serde_json::from_str::<TrustState>(json).is_err(),
@@ -8986,6 +8994,8 @@ mod round_trip {
                 status(Published::state(TrustState::Unattached)),
                 status(Published::state(TrustState::warming(
                     WarmingPhase::Healing,
+                    1,
+                    None,
                     0,
                     None,
                 ))),
@@ -11809,6 +11819,142 @@ mod round_trip {
                     "a facet stops a page at no text at all: {facet:?}"
                 );
             }
+        }
+    }
+}
+
+/// What a waiting client reads off two warming samples: forward movement within
+/// and between steps of one run, and nothing else.
+mod warming_progress {
+    use norn_wire::{BuildStep, NotReady, TrustState, WarmingPhase};
+
+    fn healing(run: u64, step: Option<BuildStep>, healed: u64, total: Option<u64>) -> NotReady {
+        NotReady::warming(WarmingPhase::Healing, run, step, healed, total)
+    }
+
+    fn installing(run: u64) -> NotReady {
+        NotReady::warming(WarmingPhase::InstallingCoverage, run, None, 0, None)
+    }
+
+    #[test]
+    fn a_build_advances_within_and_between_its_five_steps_and_nothing_else_does() {
+        let steps = BuildStep::ALL;
+        assert_eq!(
+            steps,
+            [
+                BuildStep::Names,
+                BuildStep::Content,
+                BuildStep::Structure,
+                BuildStep::LinkHealth,
+                BuildStep::FullText,
+            ]
+        );
+        // advancing_into_the_first_step_from_the_prologue_is_progress
+        assert!(healing(7, Some(BuildStep::Names), 0, None).advances_over(&installing(7)));
+        for pair in steps.windows(2) {
+            let earlier = healing(7, Some(pair[0]), 500, Some(500));
+            let later = healing(7, Some(pair[1]), 0, Some(500));
+            assert!(
+                later.advances_over(&earlier),
+                "{:?} at zero did not advance over {:?} at its end",
+                pair[1],
+                pair[0]
+            );
+            assert!(
+                !earlier.advances_over(&later),
+                "going back to {:?} read as progress",
+                pair[0]
+            );
+        }
+        for step in steps {
+            let first = healing(7, Some(step), 10, None);
+            let more = healing(7, Some(step), 11, None);
+            assert!(more.advances_over(&first), "{step:?} 10 → 11 is progress");
+            assert!(
+                !first.advances_over(&first),
+                "a repeated sample is not progress"
+            );
+            assert!(
+                !healing(7, Some(step), 10, Some(900)).advances_over(&first),
+                "an estimate that changed alone is not progress"
+            );
+            assert!(
+                !first.advances_over(&more),
+                "a count that went back is not progress"
+            );
+            assert!(
+                !healing(8, Some(step), 11, None).advances_over(&first),
+                "a new run is a restart, not progress"
+            );
+        }
+    }
+
+    #[test]
+    fn an_existing_store_heal_advances_on_documents_checked_with_no_total() {
+        let first = healing(3, None, 40, None);
+        assert!(healing(3, None, 41, None).advances_over(&first));
+        assert!(healing(3, None, 0, None).advances_over(&installing(3)));
+        assert!(!healing(3, None, 40, None).advances_over(&first));
+        assert!(!healing(4, None, 41, None).advances_over(&first));
+        // a_heal_that_turns_into_a_build_is_a_restart_either_way
+        assert!(!healing(3, Some(BuildStep::Names), 41, None).advances_over(&first));
+        assert!(!first.advances_over(&healing(3, Some(BuildStep::Names), 1, None)));
+    }
+
+    #[test]
+    fn nothing_but_warming_counts_as_progress() {
+        let releasing = NotReady::warming(WarmingPhase::ReleasingCoverage, 5, None, 0, None);
+        let healing_one = healing(5, None, 1, None);
+        assert!(!releasing.advances_over(&healing_one));
+        assert!(!healing_one.advances_over(&releasing));
+        assert!(!installing(5).advances_over(&installing(5)));
+        assert!(!installing(5).advances_over(&healing(5, None, 0, None)));
+        assert!(!NotReady::unattached().advances_over(&healing_one));
+        assert!(!healing_one.advances_over(&NotReady::unattached()));
+    }
+
+    #[test]
+    fn status_and_refusal_carry_the_same_run_step_and_counters() {
+        let state = TrustState::warming(
+            WarmingPhase::Healing,
+            9,
+            Some(BuildStep::LinkHealth),
+            12,
+            Some(400),
+        );
+        assert_eq!(
+            state.not_ready(),
+            Some(NotReady::warming(
+                WarmingPhase::Healing,
+                9,
+                Some(BuildStep::LinkHealth),
+                12,
+                Some(400)
+            ))
+        );
+        let json = serde_json::to_value(&state).expect("a warming state as JSON");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "state": "warming",
+                "phase": "healing",
+                "run": 9,
+                "step": "link_health",
+                "healed": 12,
+                "total_estimate": 400,
+            })
+        );
+        let heal = serde_json::to_value(NotReady::warming(WarmingPhase::Healing, 9, None, 3, None))
+            .expect("a heal as JSON");
+        assert_eq!(heal["step"], serde_json::Value::Null);
+        for (step, spelled) in BuildStep::ALL.into_iter().zip([
+            "names",
+            "content",
+            "structure",
+            "link_health",
+            "full_text",
+        ]) {
+            assert_eq!(serde_json::to_value(step).unwrap(), spelled);
         }
     }
 }

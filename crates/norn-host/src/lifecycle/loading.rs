@@ -563,7 +563,7 @@ impl<A: SnapshotSource> EntryState<A> {
                 }
             )
         {
-            self.trust = TrustState::warming(WarmingPhase::Healing, 0, None);
+            super::warm(&mut self.trust, WarmingPhase::Healing);
         }
     }
 

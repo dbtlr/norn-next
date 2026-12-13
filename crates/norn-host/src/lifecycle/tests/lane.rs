@@ -381,6 +381,36 @@ fn wait_for_lane_turns(host: &Host<Arc<FakeOps>>, count: u64) {
     .unwrap_or_else(|failure| panic!("{failure}"));
 }
 
+/// A status read can take the entry gate as soon as it sees damage. The
+/// rebuild must already have its queue slot by then, without a second gate
+/// acquisition that could leave it waiting for a dispatcher tick.
+#[test]
+fn a_background_damage_verdict_reserves_its_rebuild_in_the_publishing_hold() {
+    let ops = Arc::new(FakeOps::default());
+    let name = VaultName::new("checked").unwrap();
+    let (host, _leases) = ready_vaults_under(&ops, &[&name], crate::BACKGROUND_TURN_BUDGET);
+    stand_on(&host, &name, "lifetime-a");
+    let entry = host.shared.entries.get(&name).unwrap();
+
+    // Intercept the send, so a worker cannot take the gate before we count
+    // the verdict's own holds. The scheduler is quiet and no tick is due.
+    let (sender, queued) = mpsc::sync_channel(1);
+    let workers = host.shared.jobs.lock().unwrap().replace(sender).unwrap();
+    let before = entry.gate.times_taken();
+    judge_damage_a_background_read_met(&host.shared, &name, "lifetime-a", "damage".into());
+    let holds = entry.gate.times_taken() - before;
+    let job = queued.try_recv().expect("rebuild queued without a tick");
+    assert!(matches!(&job, Job::Rebuild(vault, _) if vault == &name));
+    *host.shared.jobs.lock().unwrap() = Some(workers.clone());
+    workers.send(job).unwrap();
+    wait_for_state(&host, &name, TrustState::Ready);
+    assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        holds, 1,
+        "the verdict released the gate before reserving the rebuild"
+    );
+}
+
 /// **Feed-read damage is judged against the entry's current store lifetime or,
 /// when unrecorded, the ops' lifetime: matching lifetimes schedule one rebuild
 /// while stale lifetimes schedule nothing.**
@@ -398,7 +428,10 @@ fn feed_damage_judges_against_current_or_ops_store_lifetime() {
         host.wake_background();
 
         wait_for_flag("rebuild_started", &ops.rebuild_started);
-        assert_eq!(host.state(&name), answered(damaged_by_the_feed()));
+        assert_eq!(
+            host.state_without_run(&name),
+            answered(damaged_by_the_feed())
+        );
         ops.rebuild_release.store(true, Ordering::SeqCst);
         wait_for_state(&host, &name, TrustState::Ready);
         wait_for_lane_units(&ops, 1);
@@ -417,7 +450,7 @@ fn feed_damage_judges_against_current_or_ops_store_lifetime() {
         host.wake_background();
 
         wait_for_lane_turns(&host, 1);
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 0);
         drop((leases, host));
     }
@@ -468,7 +501,7 @@ fn in_flight_feed_damage_during_refusal_or_rebuild_schedules_nothing_extra() {
 
         ops.lane_unit_release.store(true, Ordering::SeqCst);
         wait_for_lane_turns(&host, 1);
-        assert_eq!(host.state(&name), answered(refused));
+        assert_eq!(host.state_without_run(&name), answered(refused));
         assert_eq!(ops.rebuilds.load(Ordering::SeqCst), 0);
         let entry = host.shared.entries.get(&name).unwrap();
         assert!(

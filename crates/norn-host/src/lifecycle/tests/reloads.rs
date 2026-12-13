@@ -146,13 +146,13 @@ fn wait_for_maintenances(ops: &FakeOps, expected: usize) {
 /// gets while the release that loss opened is still giving the coverage back.
 fn releasing() -> Answer {
     Err(ReloadRefusal::Unavailable(Demand::State(
-        TrustState::warming(WarmingPhase::ReleasingCoverage, 0, None),
+        TrustState::warming(WarmingPhase::ReleasingCoverage, 0, None, 0, None),
     )))
 }
 
 /// The healing a `Ready` vault settles a change under.
 fn healing() -> TrustState {
-    TrustState::warming(WarmingPhase::Healing, 0, None)
+    TrustState::warming(WarmingPhase::Healing, 0, None, 0, None)
 }
 
 /// The answer a reload whose drain met a watcher overflow gets: where the
@@ -172,7 +172,7 @@ fn hold_a_settling_turn(host: &SharedHost, ops: &Arc<FakeOps>, name: &VaultName)
     report_through_a_driven_poll(ops, host, name, &ops.off_thread_fact_poll_batches);
     wait_for_flag("reconcile_started", &ops.reconcile_started);
     assert_eq!(
-        host.state(name),
+        host.state_without_run(name),
         answered(healing()),
         "the edit did not leave the vault settling"
     );
@@ -332,7 +332,7 @@ fn reload_displaces_scheduled_maintenance_or_reconcile_turn() {
             !ops.reconciled_batches.lock().unwrap()[0].is_empty(),
             "dry run: {dry_run}: the fold derived nothing"
         );
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         assert_eq!(
             ops.reconciles.load(Ordering::SeqCst),
             1,
@@ -450,7 +450,7 @@ fn routine_work_leaving_facts_hands_claim_to_waiting_reload_and_publishes_healin
         ops.maintenance_release.store(true, Ordering::SeqCst);
         wait_for_flag("poll_started", &ops.poll_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(healing()),
             "the leg's end left the vault Ready with a fact pending"
         );
@@ -907,7 +907,7 @@ fn waiting_reload_answers_routine_work_environmental_loss_or_park() {
         ops.lost_poll.store(true, Ordering::SeqCst);
         ops.poll_release.store(true, Ordering::SeqCst);
 
-        assert_eq!(answer_of(&answer), releasing());
+        assert_eq!(answer_of(&answer).runless(), releasing());
         ops.detach_release.store(true, Ordering::SeqCst);
         poll.join().unwrap();
         wait_for_state(&host, &name, TrustState::Ready);
@@ -925,7 +925,7 @@ fn waiting_reload_answers_routine_work_environmental_loss_or_park() {
         ops.lost_maintenance.store(true, Ordering::SeqCst);
         ops.maintenance_release.store(true, Ordering::SeqCst);
 
-        assert_eq!(answer_of(&answer), releasing());
+        assert_eq!(answer_of(&answer).runless(), releasing());
         ops.detach_release.store(true, Ordering::SeqCst);
         wait_for_state(&host, &name, TrustState::Ready);
         drop((lease, host));
@@ -989,7 +989,7 @@ fn reload_over_quiet_and_settling_vaults_folds_facts_and_drains_at_end() {
             2,
             "dry run: {dry_run}: the fold's drain and the end's drain"
         );
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         drop((lease, host));
     }
 
@@ -1004,7 +1004,7 @@ fn reload_over_quiet_and_settling_vaults_folds_facts_and_drains_at_end() {
         let answer = ask_a_reload(&host, &name, false);
         wait_for_reconciles(&ops, fold, "the fold's commit to begin");
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(healing()),
             "Ready while the fold derives an edit"
         );
@@ -1053,7 +1053,7 @@ fn reload_over_quiet_and_settling_vaults_folds_facts_and_drains_at_end() {
         end_the_turn_leaving_a_fact(&ops);
         wait_for_flag("reload_started", &ops.reload_started);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(healing()),
             "dry run: {dry_run}: the fold published Ready over the candidate's reading"
         );
@@ -1094,12 +1094,12 @@ fn reload_end_drain_saturation_edit_stream_and_chained_reloads() {
             2,
             "the turn's commit and the fold's"
         );
-        assert_eq!(host.state(&name), answered(healing()));
+        assert_eq!(host.state_without_run(&name), answered(healing()));
 
         ops.reload_release.store(true, Ordering::SeqCst);
         assert_eq!(answer_of(&answer), judged());
         assert_ne!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::Ready),
             "Ready published under an edit stream"
         );
@@ -1120,7 +1120,7 @@ fn reload_end_drain_saturation_edit_stream_and_chained_reloads() {
         ops.reload_release.store(true, Ordering::SeqCst);
 
         assert_eq!(answer_of(&answer), judged());
-        let after = host.state(&name);
+        let after = host.state_without_run(&name);
         *ops.continuous_handoff_poll_for.lock().unwrap() = None;
         assert_ne!(
             after,
@@ -1211,7 +1211,10 @@ fn reads_during_reload_fold_and_candidate_window() {
                 .join()
                 .expect("the read finished")
                 .expect("a read that met the folded change was refused");
-            assert_eq!(hold.reading().published(), &Demand::State(healing()));
+            assert_eq!(
+                hold.reading().published().clone().runless(),
+                Demand::State(healing())
+            );
         });
 
         ops.reload_release.store(true, Ordering::SeqCst);
@@ -1234,7 +1237,10 @@ fn reads_during_reload_fold_and_candidate_window() {
         let hold = host
             .begin_read(&name)
             .expect("a read in the reload leg's gap was refused");
-        assert_eq!(hold.reading().published(), &Demand::State(healing()));
+        assert_eq!(
+            hold.reading().published().clone().runless(),
+            Demand::State(healing())
+        );
         assert_eq!(
             ops.facts_on_next_polls.load(Ordering::SeqCst),
             1,
@@ -1344,7 +1350,7 @@ fn candidate_failure_keeps_trust_while_fold_failure_withdraws_and_owes_recovery(
         );
         assert_eq!(*ops.reconciles_at_reload.lock().unwrap(), vec![2]);
         assert_eq!(
-            host.state(&name),
+            host.state_without_run(&name),
             answered(TrustState::Ready),
             "dry run: {dry_run}: the candidate's failure withdrew trust"
         );
@@ -1483,7 +1489,7 @@ fn schema_changing_reload_quiet_settling_and_leaving_facts() {
             host.reload(&name),
             Ok(fake_judgment(ReloadOutcome::SchemaChanged))
         );
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         let installed = standing_reader(&host, &name).expect("the reload installed a pool");
         assert!(
             !Arc::ptr_eq(&installed, &closed),
@@ -1506,7 +1512,7 @@ fn schema_changing_reload_quiet_settling_and_leaving_facts() {
             answer_of(&answer),
             Ok(fake_judgment(ReloadOutcome::SchemaChanged))
         );
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         drop((lease, host));
     }
 
@@ -1524,7 +1530,7 @@ fn schema_changing_reload_quiet_settling_and_leaving_facts() {
             "the reload was not answered as its leg ended"
         );
         wait_for_reconciles(&ops, next_turn, "the reconcile the leg's end handed on to");
-        assert_eq!(host.state(&name), answered(healing()));
+        assert_eq!(host.state_without_run(&name), answered(healing()));
         assert!(
             standing_reader(&host, &name).is_some(),
             "the leg ended with no pool installed"
@@ -1599,7 +1605,10 @@ fn reads_across_schema_activation_and_unwound_activation() {
                 .join()
                 .expect("the read finished")
                 .expect("a read the activation derived was refused");
-            assert_eq!(hold.reading().published(), &Demand::State(healing()));
+            assert_eq!(
+                hold.reading().published().clone().runless(),
+                Demand::State(healing())
+            );
             let installed = standing_reader(&host, &name).expect("the leg installed a pool");
             assert!(
                 Arc::ptr_eq(&hold.reader, &installed),
@@ -1644,7 +1653,7 @@ fn reads_across_schema_activation_and_unwound_activation() {
                 .expect("the read finished")
                 .expect("a read whose facts were derived was refused");
             assert_eq!(
-                hold.reading().published(),
+                &hold.reading().published().clone().runless(),
                 &Demand::State(healing()),
                 "the read waited past the intake that derived its facts"
             );
@@ -1698,7 +1707,7 @@ fn reads_across_schema_activation_and_unwound_activation() {
                 .expect("the read finished")
                 .expect("a read whose edit was derived was refused");
             assert_eq!(
-                hold.reading().published(),
+                &hold.reading().published().clone().runless(),
                 &Demand::State(healing()),
                 "the read waited past the turn that derived its edit"
             );
@@ -1726,7 +1735,7 @@ fn refused_schema_pin_preserves_serving_and_wakes_waiting_reads() {
 
         assert_eq!(host.reload(&name), a_refused_pin());
 
-        assert_eq!(host.state(&name), answered(TrustState::Ready));
+        assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
         let minted = standing_reader(&host, &name).expect("the refused activation left no reader");
         assert!(
             !Arc::ptr_eq(&minted, &closed),
@@ -1737,7 +1746,7 @@ fn refused_schema_pin_preserves_serving_and_wakes_waiting_reads() {
             .begin_read(&name)
             .expect("a read over the refused activation was refused");
         assert_eq!(
-            hold.reading().published(),
+            &hold.reading().published().clone().runless(),
             &Demand::State(TrustState::Ready)
         );
         drop(hold);
@@ -1779,7 +1788,7 @@ fn refused_schema_pin_preserves_serving_and_wakes_waiting_reads() {
                 .expect("the read finished")
                 .expect("a read meeting the refused activation was refused");
             assert_eq!(
-                hold.reading().published(),
+                &hold.reading().published().clone().runless(),
                 &Demand::State(TrustState::Ready)
             );
         });
@@ -1816,7 +1825,7 @@ fn refused_schema_pin_over_settling_vault_and_damaged_end_drain() {
             let entry = host.shared.entries.get(&name).unwrap();
             let state = entry.gate.lock().unwrap();
             assert_eq!(
-                state.trust,
+                state.trust.clone().runless(),
                 healing(),
                 "the refused pin left the vault there"
             );
@@ -1847,7 +1856,7 @@ fn refused_schema_pin_over_settling_vault_and_damaged_end_drain() {
         });
 
         let answer = host.reload(&name);
-        let state = host.state(&name);
+        let state = host.state_without_run(&name);
         ops.rebuild_release.store(true, Ordering::SeqCst);
         assert_eq!(
             answer,

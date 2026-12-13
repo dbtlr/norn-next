@@ -6,6 +6,7 @@ use norn_testkit::{
     scratch::Scratch,
     wait::{Budget, Observed, wait_until},
 };
+use std::collections::BTreeSet;
 use std::sync::Condvar;
 
 const BUDGET: Budget = Budget::new(Duration::from_secs(15), Duration::from_millis(100));
@@ -55,7 +56,10 @@ impl Drop for Release<'_> {
 }
 
 #[allow(clippy::disallowed_methods)] // This unit owns its filesystem fixture.
-fn host_over(scratch: &Scratch, pause: Arc<Pause>) -> (VaultName, Host<ProductionEntryOps>) {
+fn host_over(
+    scratch: &Scratch,
+    pause: Arc<dyn LoadingProbe>,
+) -> (VaultName, Host<ProductionEntryOps>) {
     let root = scratch.join("vault");
     std::fs::create_dir_all(root.join(".norn")).unwrap();
     std::fs::write(root.join(".norn/schema.yaml"), "version: 1\n").unwrap();
@@ -332,14 +336,15 @@ fn stale_reporters_publication_guards_and_counter_wakes() {
     // Counters never wake a waiter, while publication does.
     {
         let entry = entry_at(3);
-        entry.gate.lock().unwrap().trust = TrustState::warming(WarmingPhase::Healing, 0, None);
+        entry.gate.lock().unwrap().trust =
+            TrustState::warming(WarmingPhase::Healing, 0, None, 0, None);
         let progress = reporter(&entry, 3);
         let token = begin(&progress, &subscription, &store, &budget);
         let seen = entry.gate.stance_generation();
         progress.healing().report(5, Some(10));
         assert_eq!(
             entry.gate.lock().unwrap().trust,
-            TrustState::warming(WarmingPhase::Healing, 5, Some(10))
+            TrustState::warming(WarmingPhase::Healing, 0, None, 5, Some(10))
         );
         assert_eq!(
             entry.gate.stance_generation(),
@@ -604,4 +609,280 @@ fn a_report_after_admission_refuses_even_after_derivation() {
         "the held snapshot predates even a derived report"
     );
     subscription.finish_heal().unwrap();
+}
+
+/// The warming reading an entry publishes now.
+fn reading_of(entry: &Entry<crate::production::ProductionAttachment>) -> NotReady {
+    entry
+        .gate
+        .lock()
+        .unwrap()
+        .trust
+        .not_ready()
+        .expect("a warming entry")
+}
+
+fn run_of(reading: &NotReady) -> u64 {
+    match reading {
+        NotReady::Warming { run, .. } => *run,
+        other => panic!("not warming: {other:?}"),
+    }
+}
+
+/// A new host can serve the same build on the same port. The first heal
+/// after reconnecting must not extend a wait on the previous process's run.
+#[test]
+fn a_restarted_host_does_not_continue_the_previous_hosts_first_run() {
+    const CHILD: &str = "NORN_TEST_FIRST_WARMING_COUNT";
+    const TEST: &str = "lifecycle::loading::tests::a_restarted_host_does_not_continue_the_previous_hosts_first_run";
+    if let Ok(count) = std::env::var(CHILD) {
+        let entry = entry_at(1);
+        super::super::warm(
+            &mut entry.gate.lock().unwrap().trust,
+            WarmingPhase::InstallingCoverage,
+        );
+        reporter(&entry, 1)
+            .healing()
+            .report(count.parse().unwrap(), None);
+        eprintln!(
+            "reading={}",
+            serde_json::to_string(&reading_of(&entry)).unwrap()
+        );
+        return;
+    }
+    let sample = |count: &str| -> NotReady {
+        let child = crate::child_gate::output_of_test_binary(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, count),
+        )
+        .unwrap();
+        let stderr = String::from_utf8(child.stderr).unwrap();
+        assert!(child.status.success(), "{stderr}");
+        let reading = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("reading="))
+            .expect("child reading");
+        serde_json::from_str(reading).unwrap()
+    };
+    let previous = sample("1");
+    let replacement = sample("2");
+    assert!(
+        !replacement.advances_over(&previous),
+        "{replacement:?} followed {previous:?}"
+    );
+}
+
+/// Each reading a waiting client takes either moves forward within one run
+/// or is no evidence at all: a repeat, a count that would go back, an
+/// estimate alone, a step already passed.
+#[test]
+fn a_build_publishes_forward_movement_within_and_between_its_five_steps_under_one_run() {
+    let entry = entry_at(5);
+    super::super::warm(
+        &mut entry.gate.lock().unwrap().trust,
+        WarmingPhase::InstallingCoverage,
+    );
+    let progress = reporter(&entry, 5);
+    let mut held = reading_of(&entry);
+    let run = run_of(&held);
+    let advance = |held: &mut NotReady| {
+        let next = reading_of(&entry);
+        assert!(
+            next.advances_over(held),
+            "{next:?} is no progress over {held:?}"
+        );
+        assert_eq!(run_of(&next), run, "a forward step restarted the run");
+        *held = next;
+    };
+
+    let build = progress.building();
+    advance(&mut held);
+    build.report(1, None);
+    advance(&mut held);
+    build.report(2, None);
+    advance(&mut held);
+    assert_eq!(reading_of(&entry), held, "a repeated sample moved");
+    build.report(1, None);
+    assert_eq!(reading_of(&entry), held, "a count went back");
+    build.report(2, Some(9));
+    assert!(
+        !reading_of(&entry).advances_over(&held),
+        "an estimate alone read as progress"
+    );
+    assert_eq!(run_of(&reading_of(&entry)), run);
+    for step in [
+        BuildStep::Content,
+        BuildStep::Structure,
+        BuildStep::LinkHealth,
+        BuildStep::FullText,
+    ] {
+        build.begin_step(step, Some(2));
+        advance(&mut held);
+        assert!(matches!(held, NotReady::Warming { step: Some(at), healed: 0, .. } if at == step));
+        build.report(1, None);
+        advance(&mut held);
+        build.uncounted().report(2, Some(50));
+        assert_eq!(
+            reading_of(&entry),
+            held,
+            "a requeue's count reached the step"
+        );
+    }
+    build.begin_step(BuildStep::Names, None);
+    assert_eq!(reading_of(&entry), held, "a step already passed came back");
+
+    // The next attach's prologue is a restart, never progress.
+    super::super::warm(
+        &mut entry.gate.lock().unwrap().trust,
+        WarmingPhase::InstallingCoverage,
+    );
+    let restarted = reading_of(&entry);
+    assert_ne!(run_of(&restarted), run);
+    assert!(!restarted.advances_over(&held));
+}
+
+/// A heal over an existing store — a reattach, or a schema reload over a
+/// served vault — counts documents checked against no total, each one
+/// progress within its run, and the reload begins a run of its own.
+#[test]
+fn an_existing_store_heal_counts_checked_documents_with_no_total_on_reattach_and_reload() {
+    let entry = entry_at(6);
+    super::super::warm(
+        &mut entry.gate.lock().unwrap().trust,
+        WarmingPhase::InstallingCoverage,
+    );
+    let progress = reporter(&entry, 6);
+    let mut held = reading_of(&entry);
+    let healing = progress.healing();
+    for checked in 0..=3 {
+        healing.report(checked, None);
+        let next = reading_of(&entry);
+        assert!(next.advances_over(&held), "{next:?} over {held:?}");
+        assert_eq!(
+            next,
+            NotReady::warming(WarmingPhase::Healing, run_of(&held), None, checked, None)
+        );
+        held = next;
+    }
+    let reattach = run_of(&held);
+
+    entry.gate.lock().unwrap().trust = TrustState::Ready;
+    progress.begin_schema_reload();
+    let mut held = reading_of(&entry);
+    assert_ne!(
+        run_of(&held),
+        reattach,
+        "a reload continued the reattach's run"
+    );
+    assert_eq!(
+        held,
+        NotReady::warming(WarmingPhase::Healing, run_of(&held), None, 0, None)
+    );
+    let healing = progress.healing();
+    for checked in 1..=3 {
+        healing.report(checked, None);
+        let next = reading_of(&entry);
+        assert!(next.advances_over(&held), "{next:?} over {held:?}");
+        held = next;
+    }
+    // A rebuild from zero met inside the same leg restarts the count.
+    let _rebuild = progress.building();
+    let rebuilt = reading_of(&entry);
+    assert_ne!(run_of(&rebuilt), run_of(&held));
+    assert!(!rebuilt.advances_over(&held));
+}
+
+/// Records the warming reading the entry publishes at every construction
+/// boundary, on the building thread itself, so no sample is a race.
+#[derive(Default)]
+struct Recorder {
+    entry: std::sync::OnceLock<std::sync::Weak<Entry<crate::production::ProductionAttachment>>>,
+    readings: Mutex<Vec<NotReady>>,
+}
+impl LoadingProbe for Recorder {
+    fn at(&self, _boundary: LoadingBoundary) {
+        let Some(entry) = self.entry.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let reading = entry.gate.lock().unwrap().trust.not_ready();
+        if let Some(reading) = reading {
+            self.readings.lock().unwrap().push(reading);
+        }
+    }
+}
+
+/// A real from-zero build moves visibly through all five steps, counting
+/// within each, under one run, and never shows a reading that goes back.
+#[test]
+#[cfg(feature = "induced-failure")]
+#[allow(clippy::disallowed_methods)] // This unit owns its filesystem fixture.
+fn a_cold_build_shows_progress_through_every_step_under_one_run() {
+    let scratch = Scratch::new("cold-build-progress");
+    let _watcher = isolation::Lease::hold(
+        isolation::REAL_WATCHER,
+        isolation::acquisition_budget(BUDGET),
+    );
+    let root = scratch.join("vault");
+    std::fs::create_dir_all(&root).unwrap();
+    for index in 0..7 {
+        std::fs::write(
+            root.join(format!("note-{index}.md")),
+            format!("# Note {index}\n[[note-{}]]\n", (index + 1) % 7),
+        )
+        .unwrap();
+    }
+    let recorder = Arc::new(Recorder::default());
+    let (name, host) = host_over(&scratch, recorder.clone());
+    recorder
+        .entry
+        .set(Arc::downgrade(&host.shared.entries.get(&name).unwrap()))
+        .ok()
+        .unwrap();
+    let _lease = host.demand(&name).unwrap();
+    wait_until("the build to reach ready", BUDGET, || {
+        if host.state(&name) == Ok(TrustState::Ready) {
+            Observed::Met(())
+        } else {
+            Observed::pending(format!("{:?}", host.state(&name)))
+        }
+    })
+    .unwrap();
+
+    let readings = recorder.readings.lock().unwrap().clone();
+    let runs: BTreeSet<u64> = readings.iter().map(run_of).collect();
+    assert_eq!(runs.len(), 1, "the build restarted: {readings:?}");
+    for pair in readings.windows(2) {
+        assert!(
+            pair[1].continues(&pair[0]),
+            "{:?} went back from {:?}",
+            pair[1],
+            pair[0]
+        );
+    }
+    for step in BuildStep::ALL {
+        let counts: Vec<u64> = readings
+            .iter()
+            .filter_map(|reading| match reading {
+                NotReady::Warming {
+                    step: Some(at),
+                    healed,
+                    ..
+                } if *at == step => Some(*healed),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            counts.iter().any(|count| *count > 0),
+            "{step:?} never counted: {readings:?}"
+        );
+    }
+    let advances = readings
+        .windows(2)
+        .filter(|pair| pair[1].advances_over(&pair[0]))
+        .count();
+    assert!(
+        advances >= BuildStep::ALL.len() * 2,
+        "too little movement between samples: {readings:?}"
+    );
 }
