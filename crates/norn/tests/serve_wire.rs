@@ -917,3 +917,6 @@ mod cli;
 
 #[path = "serve_wire/vault_cli.rs"]
 mod vault_cli;
+
+#[path = "serve_wire/read_cli.rs"]
+mod read_cli;

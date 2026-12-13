@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 pub use loomcli_plugins::format::format;
+use loomcli_plugins::records::{Field as RecordField, RecordsConfig, records};
 pub use loomcli_plugins::table::{Column, TableConfig, table};
 
 /// Quote terminal and markup control characters in a value supplied as data.
@@ -29,8 +30,11 @@ pub fn copyable(value: &str) -> bool {
     escape_control_characters(value) == value
 }
 
-/// Supply both machine views so the formatter cannot project away metadata.
-/// Only the row array moves. Every other field keeps its place in the answer.
+/// Views for one page of a host answer: JSON writes it whole. JSON Lines
+/// writes one `{"type":"row","row":…}` line per row that `take_rows` removes,
+/// then one `{"type":"meta","meta":…}` line holding every other field in its
+/// place, even for an empty page. When `take_rows` finds no page (a nonpaged
+/// shape of the same verb), the answer is one line.
 pub fn page_views<T: Serialize + 'static>(
     human: impl Fn(&T, &ViewContext) -> Result<String, Error> + Send + Sync + 'static,
     take_rows: impl Fn(&mut Value) -> Option<Value> + Send + Sync + 'static,
@@ -43,7 +47,7 @@ pub fn page_views<T: Serialize + 'static>(
             jsonl_mapped(move |answer: &T| {
                 let mut meta = serde_json::to_value(answer).expect("a page serializes");
                 let Some(Value::Array(rows)) = take_rows(&mut meta) else {
-                    unreachable!("a page has a row array")
+                    return vec![meta];
                 };
                 rows.into_iter()
                     .map(|row| json!({"type":"row", "row":row}))
@@ -51,6 +55,49 @@ pub fn page_views<T: Serialize + 'static>(
                     .collect::<Vec<_>>()
             }),
         )
+}
+
+/// Text that keeps its line breaks and tabs, with every other control
+/// character and markup quoted as [`literal`] quotes it: a body or section
+/// shown as data.
+pub fn literal_text(value: &str) -> String {
+    // Keep standalone carriage returns escaped, including one at end of input.
+    value
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(|line| line.split('\t').map(literal).collect::<Vec<_>>().join("\t"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One object as a Loom record: each `(label, value)` pair a line, labels
+/// dim and aligned, `identifier` highlighted. Values are text the caller has
+/// already made literal.
+pub fn record(
+    identifier: &str,
+    entries: &[(&str, String)],
+    context: &ViewContext,
+) -> Result<String, Error> {
+    let row: serde_json::Map<String, Value> = entries
+        .iter()
+        .map(|(label, value)| ((*label).to_owned(), Value::String(value.clone())))
+        .collect();
+    let fields = entries
+        .iter()
+        .map(|(label, _)| {
+            RecordField::new(label).format(
+                |value: &Value, _: &serde_json::Map<String, Value>, _: &ViewContext| {
+                    value.as_str().unwrap_or_default().to_owned()
+                },
+            )
+        })
+        .collect();
+    let view = records(RecordsConfig::new(identifier).field_list(fields));
+    let mut text = view.render_row(&row, 0, context)?;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    Ok(text)
 }
 
 /// Views for one unpaged host report: the human text, and the report itself

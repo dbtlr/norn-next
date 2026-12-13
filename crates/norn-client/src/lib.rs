@@ -22,9 +22,13 @@ use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 
 mod connect;
 mod count;
+mod describe;
 mod dispatch;
+mod find;
+mod get;
+mod grammar;
 pub mod hello;
-mod predicate;
+mod reads;
 mod select;
 mod vault;
 mod wait;
@@ -175,6 +179,8 @@ pub fn run(
             }
         },
     );
+    // Every host-bound command shares the exit slot and the dialing counters.
+    let client = || dispatch::Client::new(build, status.clone(), Arc::clone(&counters));
     let root_help = HelpCommandFacts::new()
         .details(
             "A command starts this channel's host when none answers. With --config or \
@@ -185,6 +191,8 @@ pub fn run(
         )
         .examples([
             CommandExample::new("serve"),
+            CommandExample::new("find --vault notes --eq status:draft --col due"),
+            CommandExample::new("get --vault notes projects/plan"),
             CommandExample::new("count --vault notes --by status"),
             CommandExample::new("vault list"),
         ]);
@@ -199,16 +207,11 @@ pub fn run(
         .extend([HELP_COMMAND.value(root_help)])
         .globals::<Globals>()
         .command(serve_command(host.clone()))
-        .command(count::command(dispatch::Client::new(
-            build,
-            status.clone(),
-            Arc::clone(&counters),
-        )))
-        .command(vault::command(dispatch::Client::new(
-            build,
-            status.clone(),
-            Arc::clone(&counters),
-        )));
+        .command(find::command(client()))
+        .command(get::command(client()))
+        .command(count::command(client()))
+        .command(describe::command(client()))
+        .command(vault::command(client()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
