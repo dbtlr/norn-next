@@ -42,6 +42,13 @@ norn --vault notes count --by status
 norn -C ~/notes count --by status --eq type:article --format json
 ```
 
+Repeat `--where KEY=VALUE` to require every filter. Use a nonempty,
+comma-separated list to match any listed value, as in `--where 'status=[draft,review]'`.
+Bare list items are trimmed. Double quotes preserve spaces and commas, as in
+`--where 'title=["Smith, J.","Jones, A."]'`. Double-quote the whole value for
+literal brackets (`--where 'status="[draft]"'`), or use `--eq 'status:[draft]'`.
+Values such as `001` and `true` pass to the host as text.
+
 When no vault contains the selected directory, `count` exits 21 and prints
 setup guidance. The `vault resolve` lookup itself succeeds and suggests a name.
 

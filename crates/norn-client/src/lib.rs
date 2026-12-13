@@ -24,6 +24,7 @@ mod connect;
 mod count;
 mod dispatch;
 pub mod hello;
+mod predicate;
 mod select;
 mod vault;
 mod wait;
