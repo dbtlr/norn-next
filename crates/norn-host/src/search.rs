@@ -77,6 +77,18 @@
 //! one ranked-cursor judgment, so a continuation under a moved sidecar reports
 //! that the sidecar moved and one ranked by another ladder is refused.
 //!
+//! **An explanation reads the ranking it explains.** Where the request sets
+//! `explain`, each hit of the page is explained from the ranking that ordered
+//! it, on the same snapshot and in the same answer: a one-rung ladder names
+//! its rung, the method it scores by and the hit's native score; a fused
+//! ladder names each rung that ranked the hit, at the one-based rank fusion
+//! read and with the share [`contribution`] gave it, the same function the
+//! fused score is summed from. Explaining a fused ranking builds a path-to-rank
+//! map for each contributing rung, with up to [`RUNG_DEPTH`] entries per map.
+//! The host looks up each returned hit in those maps. Only hits on the page
+//! carry explanations ([`SearchCost::explained`]). No search runs twice, and
+//! the scores, ordering and cursor stay unchanged.
+//!
 //! **Every answer declares its ladder.** A ladder holding the vector rung
 //! names the model that derived its vectors and how far that derivation
 //! trails the snapshot's store reading ([`freshness`]), and it is not
@@ -92,9 +104,10 @@ use norn_store::{
     page_limit,
 };
 use norn_wire::{
-    AnswerAdvisory, Cursor, CursorKey, ErrorDetail, ErrorEnvelope, FindParams, LadderDeclaration,
-    ModelIdentity, Page, RUNG_DEPTH, Rung, RungReport, RungSelection, RungSet, Score, SearchParams,
-    SearchReport, Unsatisfied, VaultName,
+    AnswerAdvisory, Cursor, CursorKey, ErrorDetail, ErrorEnvelope, FindParams, HitExplanation,
+    LadderDeclaration, ModelIdentity, NonFiniteScore, Page, RUNG_DEPTH, Rung, RungContribution,
+    RungReport, RungSelection, RungSet, Score, ScoringMethod, SearchParams, SearchReport,
+    Unsatisfied, VaultName,
 };
 
 use crate::lifecycle::loading::Request;
@@ -147,6 +160,10 @@ pub struct SearchCost {
     pub paths_checked: u64,
     /// What the vector rung's scan read, scored and held, where it answered.
     pub vector: Option<NearestWork>,
+    /// The returned hits that carry an explanation: every hit of the page
+    /// where the request set `explain`, and zero where it did not. Explaining
+    /// adds to no other count.
+    pub explained: u64,
 }
 
 /// The documents a request's conjunction admits on one snapshot, by path,
@@ -319,15 +336,27 @@ fn order(ranked: &mut [Ranked]) {
     });
 }
 
+/// What a document ranked `rank` by one rung, counted from one, adds to its
+/// fused score: `1 / (RRF_K + rank)`. The fusion and its explanation both
+/// read this one function, so an explanation's shares are the summands.
+fn contribution(rank: u32) -> f64 {
+    1.0 / (f64::from(RRF_K) + f64::from(rank))
+}
+
+/// The one-based rank of `at`, a position in a rung's ranking, which holds
+/// at most [`RUNG_DEPTH`] documents.
+fn rank_at(at: usize) -> u32 {
+    u32::try_from(at + 1).unwrap_or(u32::MAX)
+}
+
 /// The reciprocal-rank fusion of `rankings`, each a rung's documents best
 /// first, in ladder order: every document's score is the sum over the rungs
-/// that ranked it of `1 / (RRF_K + rank)`, summed in ladder order.
+/// that ranked it of [`contribution`] at its rank, summed in ladder order.
 fn fused(rankings: &[Vec<String>]) -> Vec<Ranked> {
     let mut scores: BTreeMap<&str, f64> = BTreeMap::new();
     for ranking in rankings {
         for (at, path) in ranking.iter().enumerate() {
-            let rank = at as f64 + 1.0;
-            *scores.entry(path.as_str()).or_insert(0.0) += 1.0 / (f64::from(RRF_K) + rank);
+            *scores.entry(path.as_str()).or_insert(0.0) += contribution(rank_at(at));
         }
     }
     let mut ranked: Vec<Ranked> = scores
@@ -339,6 +368,63 @@ fn fused(rankings: &[Vec<String>]) -> Vec<Ranked> {
         .collect();
     order(&mut ranked);
     ranked
+}
+
+/// One rung's ranking as fusion read it: each document's one-based rank.
+struct Ranks<'a> {
+    rung: Rung,
+    by_path: BTreeMap<&'a str, u32>,
+}
+
+impl<'a> Ranks<'a> {
+    /// The ranks of `ranking`, `rung`'s documents best first.
+    fn of(rung: Rung, ranking: &'a [String]) -> Self {
+        Ranks {
+            rung,
+            by_path: ranking
+                .iter()
+                .enumerate()
+                .map(|(at, path)| (path.as_str(), rank_at(at)))
+                .collect(),
+        }
+    }
+}
+
+/// How fusion scored `hit` from `by_rung`, the fused rankings in ladder
+/// order: each rung that ranked it, at its rank, with its share. A rung that
+/// did not rank it is left out.
+fn fused_explanation(
+    hit: &Ranked,
+    by_rung: &[Ranks<'_>],
+) -> Result<HitExplanation, NonFiniteScore> {
+    let contributions = by_rung
+        .iter()
+        .filter_map(|ranks| {
+            let rank = *ranks.by_path.get(hit.path.as_str())?;
+            Some(
+                Score::new(contribution(rank))
+                    .map(|share| RungContribution::new(ranks.rung, rank, share)),
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(HitExplanation::fused(
+        RRF_K,
+        contributions,
+        Score::new(hit.score)?,
+    ))
+}
+
+/// The lexical floor's explanation of each hit of `report`'s page: the rung,
+/// BM25, and the hit's own score.
+fn explain_lexical(report: &mut SearchReport) -> u64 {
+    for hit in &mut report.page.rows {
+        hit.explanation = Some(HitExplanation::single(
+            Rung::Lexical,
+            ScoringMethod::Bm25,
+            hit.score,
+        ));
+    }
+    report.page.rows.len() as u64
 }
 
 /// The vector rung's neighbors on their own scale, ordered. Every score is
@@ -651,7 +737,10 @@ fn lexical_answer(
 ) -> Result<Built<SearchReport, SearchCost>, BuildRefused> {
     let searched = snapshot.search(&lexical_page(params), declared)?;
     cost.lexical = Some(searched.work);
-    let (unsatisfied, mut advisories, report) = searched.into_report();
+    let (unsatisfied, mut advisories, mut report) = searched.into_report();
+    if params.explain {
+        cost.explained = explain_lexical(&mut report);
+    }
     advisories.extend(resolved.skipped);
     Ok(Built {
         unsatisfied,
@@ -789,6 +878,17 @@ fn restricted(
     })
 }
 
+/// The refusal of a ranking that scored a hit with no finite number.
+fn no_relevance_score() -> BuildRefused {
+    BuildRefused::Answered(
+        VectorRefusal::Failed {
+            message: "this vault's engine failed to answer the vector rung".to_string(),
+            detail: "a fused score is no relevance score".to_string(),
+        }
+        .envelope(),
+    )
+}
+
 /// A ladder holding the vector rung: each rung's candidates to its depth,
 /// fused where the ladder holds two, paged, and hydrated.
 fn ranked_answer(
@@ -834,6 +934,10 @@ fn ranked_answer(
         &answer.work,
         &mut cost,
     )?;
+    // The rankings fusion read, in ladder order, kept to explain the page
+    // they ordered where the request asks; none where the ladder fused
+    // nothing.
+    let mut fused_rankings: Option<[Vec<String>; 2]> = None;
     let (unsatisfied, ranked) = match searched {
         Some(searched) => {
             if searched.next.is_some() {
@@ -854,7 +958,12 @@ fn ranked_answer(
                 .collect();
             let vector: Vec<String> = vector.into_iter().map(|hit| hit.path).collect();
             cost.lexical = Some(searched.work);
-            (searched.unsatisfied, fused(&[lexical, vector]))
+            let rankings = [lexical, vector];
+            let ranked = fused(&rankings);
+            if params.explain {
+                fused_rankings = Some(rankings);
+            }
+            (searched.unsatisfied, ranked)
         }
         None => {
             advisories.extend(admitted.advisories.iter().cloned());
@@ -879,22 +988,29 @@ fn ranked_answer(
         resume.as_ref().map(|(score, path)| (*score, path.as_str())),
         limit,
     );
-    let scored: Vec<(Candidate, Score)> = page
-        .iter()
-        .filter_map(|hit| {
-            let candidate = admitted.by_path.get(&hit.path)?.clone();
-            Some(Score::new(hit.score).map(|score| (candidate, score)))
-        })
-        .collect::<Result<_, _>>()
-        .map_err(|_| {
-            BuildRefused::Answered(
-                VectorRefusal::Failed {
-                    message: "this vault's engine failed to answer the vector rung".to_string(),
-                    detail: "a fused score is no relevance score".to_string(),
+    let by_rung = fused_rankings.as_ref().map(|[lexical, vector]| {
+        [
+            Ranks::of(Rung::Lexical, lexical),
+            Ranks::of(Rung::Vector, vector),
+        ]
+    });
+    let mut scored: Vec<(Candidate, Score)> = Vec::with_capacity(page.len());
+    let mut explanations: Vec<HitExplanation> = Vec::new();
+    for hit in &page {
+        let Some(candidate) = admitted.by_path.get(&hit.path) else {
+            continue;
+        };
+        let score = Score::new(hit.score).map_err(|_| no_relevance_score())?;
+        if params.explain {
+            explanations.push(match &by_rung {
+                Some(by_rung) => {
+                    fused_explanation(hit, by_rung).map_err(|_| no_relevance_score())?
                 }
-                .envelope(),
-            )
-        })?;
+                None => HitExplanation::single(Rung::Vector, ScoringMethod::DotProduct, score),
+            });
+        }
+        scored.push((candidate.clone(), score));
+    }
     let mut sidecar_reading = admitted.snapshot.clone();
     sidecar_reading.sidecar_revision = Some(sidecar);
     let next = match (more, scored.last()) {
@@ -904,7 +1020,14 @@ fn ranked_answer(
         )),
         _ => None,
     };
-    let hydrated = snapshot.hydrate_hits(&scored, &params.columns, declared)?;
+    let mut hydrated = snapshot.hydrate_hits(&scored, &params.columns, declared)?;
+    if params.explain {
+        // The hydration answers one hit per scored document, in order.
+        cost.explained = explanations.len() as u64;
+        for (hit, explanation) in hydrated.hits.iter_mut().zip(explanations) {
+            hit.explanation = Some(explanation);
+        }
+    }
 
     let mut unsatisfied = unsatisfied;
     unsatisfied.extend(hydrated.unsatisfied);
@@ -1204,6 +1327,62 @@ mod tests {
             score: -0.0,
         }]);
         assert!(scaled[0].score.is_sign_positive());
+    }
+
+    /// **A fused explanation reads the ranks fusion read** (NORN-595): each
+    /// rung that ranked a hit, in ladder order, at its one-based rank, adding
+    /// `1 / (RRF_K + rank)`; a rung that did not rank the hit is absent; the
+    /// shares sum to the fused score exactly, and two hits tied on that score
+    /// keep the path order the ranking gave them.
+    #[test]
+    fn a_fused_explanation_names_each_contributing_rank_and_sums_to_the_score() {
+        use norn_wire::{HitExplanation, RungContribution};
+        let rankings = [named(&["b.md", "both.md"]), named(&["a.md", "both.md"])];
+        let ranked = fused(&rankings);
+        assert_eq!(paths(&ranked), ["both.md", "a.md", "b.md"]);
+        let by_rung = [
+            Ranks::of(Rung::Lexical, &rankings[0]),
+            Ranks::of(Rung::Vector, &rankings[1]),
+        ];
+        let score = |value: f64| Score::new(value).expect("a score");
+        let share = |rank: u32| 1.0 / (f64::from(RRF_K) + f64::from(rank));
+        let explained: Vec<HitExplanation> = ranked
+            .iter()
+            .map(|hit| fused_explanation(hit, &by_rung).expect("an explanation"))
+            .collect();
+        assert_eq!(
+            explained,
+            [
+                HitExplanation::fused(
+                    RRF_K,
+                    vec![
+                        RungContribution::new(Rung::Lexical, 2, score(share(2))),
+                        RungContribution::new(Rung::Vector, 2, score(share(2))),
+                    ],
+                    score(ranked[0].score),
+                ),
+                HitExplanation::fused(
+                    RRF_K,
+                    vec![RungContribution::new(Rung::Vector, 1, score(share(1)))],
+                    score(ranked[1].score),
+                ),
+                HitExplanation::fused(
+                    RRF_K,
+                    vec![RungContribution::new(Rung::Lexical, 1, score(share(1)))],
+                    score(ranked[2].score),
+                ),
+            ]
+        );
+        for (hit, explanation) in ranked.iter().zip(&explained) {
+            let HitExplanation::Fused { contributions, .. } = explanation else {
+                panic!("a fused hit explained as {explanation:?}");
+            };
+            let sum = contributions
+                .iter()
+                .fold(0.0, |sum, part| sum + part.contribution.get());
+            assert_eq!(sum, hit.score, "{}", hit.path);
+        }
+        assert_eq!(ranked[1].score, ranked[2].score, "a tie");
     }
 
     fn unavailable() -> VectorRefusal {

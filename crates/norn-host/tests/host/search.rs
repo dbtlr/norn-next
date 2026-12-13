@@ -14,8 +14,9 @@ use norn_testkit::process::Sandbox;
 use norn_testkit::wait::{Budget, Observed, wait_until};
 use norn_wire::{
     AnswerAdvisory, CursorKey, CursorOrderChanged, ErrorDetail, ErrorEnvelope, Freshness,
-    LadderDeclaration, ModelIdentity, Moved, Predicate, ReasonCode, Rung, RungReport,
-    RungSelection, RungSet, RungSkipReason, SearchParams, SearchReport, TrustState, VaultAddress,
+    FusionMethod, HitExplanation, LadderDeclaration, ModelIdentity, Moved, Predicate, ReasonCode,
+    Rung, RungReport, RungSelection, RungSet, RungSkipReason, ScoringMethod, SearchParams,
+    SearchReport, TrustState, VaultAddress,
 };
 
 use crate::attach;
@@ -918,4 +919,192 @@ fn margin_covering_edits_and_deletes_matches_filtered_path() {
         assert_eq!(answer.answer.report, expected.answer.report);
         assert_eq!(answer.answer.advisories, expected.answer.advisories);
     }
+}
+
+/// A hit's explanation where the request asked for one: what `request`
+/// answered, with every hit's explanation taken off, beside the explanations.
+fn without_explanations(
+    answer: &Answered<SearchReport, SearchCost>,
+) -> (SearchReport, Vec<HitExplanation>) {
+    let mut report = answer.answer.report.clone();
+    let explanations = report
+        .page
+        .rows
+        .iter_mut()
+        .map(|hit| hit.explanation.take().expect("an explained hit"))
+        .collect();
+    (report, explanations)
+}
+
+/// **An explanation describes the one ranking the search ran, and changes
+/// nothing about it** (NORN-595): asked for, every returned hit carries how
+/// its score was reached — the one rung's method and native score, or each
+/// contributing rung's one-based rank and reciprocal-rank share summing to
+/// the fused score, a rung that did not rank the hit absent — while the
+/// hits, their scores and order, the cursor, the ladder, what the answer is
+/// advised of and the work the search did stay those of the same request
+/// unexplained. Not asked for, no hit carries one.
+#[test]
+fn an_explanation_describes_the_one_ranking_without_changing_it() {
+    let (_sandbox, vault) = a_vault("search-explained", Some("[engine.semantic]\n"));
+    let serving = serve(&vault);
+    let ranking = |rung: Rung| {
+        paths(&answered(
+            &serving,
+            &searching(&vault, "alpha")
+                .with_rungs(exactly([rung]))
+                .with_limit(norn_wire::RUNG_DEPTH),
+        ))
+    };
+    let (lexical, vector) = (ranking(Rung::Lexical), ranking(Rung::Vector));
+    assert!(lexical.len() < vector.len(), "a hit only one rung ranks");
+
+    for selection in [
+        exactly([Rung::Lexical]),
+        exactly([Rung::Vector]),
+        RungSelection::enabled(),
+    ] {
+        let plain = searching(&vault, "alpha")
+            .with_rungs(selection.clone())
+            .with_limit(3);
+        let unexplained = answered(&serving, &plain);
+        assert!(
+            unexplained
+                .answer
+                .report
+                .page
+                .rows
+                .iter()
+                .all(|hit| hit.explanation.is_none()),
+            "{selection:?}"
+        );
+        assert_eq!(unexplained.work.explained, 0);
+
+        let explained = answered(&serving, &plain.clone().with_explain());
+        let (report, explanations) = without_explanations(&explained);
+        assert_eq!(report, unexplained.answer.report, "{selection:?}");
+        assert_eq!(explained.answer.unsatisfied, unexplained.answer.unsatisfied);
+        assert_eq!(explained.answer.advisories, unexplained.answer.advisories);
+        assert_eq!(explained.work.explained, report.page.rows.len() as u64);
+        // Each explanation is bounded by the ladder's two retrieval rungs.
+        for explanation in &explanations {
+            let bytes = serde_json::to_string(explanation).expect("JSON").len();
+            assert!(bytes <= 256, "{bytes} bytes: {explanation:?}");
+        }
+        assert_eq!(
+            SearchCost {
+                explained: 0,
+                ..explained.work.clone()
+            },
+            unexplained.work,
+            "{selection:?}: explaining searched again"
+        );
+
+        for (hit, explanation) in report.page.rows.iter().zip(&explanations) {
+            let path = hit.path.as_str();
+            match explanation {
+                HitExplanation::Single {
+                    rung,
+                    method,
+                    score,
+                    ..
+                } => {
+                    let expected = if selection == exactly([Rung::Lexical]) {
+                        (Rung::Lexical, ScoringMethod::Bm25)
+                    } else {
+                        (Rung::Vector, ScoringMethod::DotProduct)
+                    };
+                    assert_eq!((*rung, *method), expected, "{path}");
+                    assert_eq!(*score, hit.score, "{path}");
+                }
+                HitExplanation::Fused {
+                    method,
+                    k,
+                    contributions,
+                    score,
+                    ..
+                } => {
+                    assert_eq!(selection, RungSelection::enabled());
+                    assert_eq!((*method, *k), (FusionMethod::ReciprocalRank, RRF_K));
+                    assert_eq!(*score, hit.score, "{path}");
+                    let expected: Vec<(Rung, u32)> =
+                        [(Rung::Lexical, &lexical), (Rung::Vector, &vector)]
+                            .into_iter()
+                            .filter_map(|(rung, ranked)| {
+                                let at = ranked.iter().position(|ranked| ranked == path)?;
+                                Some((rung, at as u32 + 1))
+                            })
+                            .collect();
+                    assert_eq!(
+                        contributions
+                            .iter()
+                            .map(|part| (part.rung, part.rank))
+                            .collect::<Vec<_>>(),
+                        expected,
+                        "{path}"
+                    );
+                    let mut sum = 0.0;
+                    for part in contributions {
+                        assert_eq!(
+                            part.contribution.get(),
+                            1.0 / (f64::from(RRF_K) + f64::from(part.rank))
+                        );
+                        sum += part.contribution.get();
+                    }
+                    assert_eq!(sum, hit.score.get(), "{path}: the parts do not sum");
+                }
+                other => panic!("an explanation of no known ranking: {other:?}"),
+            }
+        }
+        if selection == RungSelection::enabled() {
+            assert!(
+                explanations
+                    .iter()
+                    .all(|explanation| matches!(explanation, HitExplanation::Fused { .. }))
+            );
+        }
+
+        // Every page of an explained drain is the unexplained drain's page.
+        let mut request = plain.clone().with_explain();
+        let mut unexplained_request = plain.clone();
+        loop {
+            let explained = answered(&serving, &request);
+            let unexplained = answered(&serving, &unexplained_request);
+            let (report, _) = without_explanations(&explained);
+            assert_eq!(report, unexplained.answer.report, "{selection:?}");
+            match report.page.next {
+                Some(next) => {
+                    request = request.with_after(next.clone());
+                    unexplained_request = unexplained_request.with_after(next);
+                }
+                None => break,
+            }
+        }
+    }
+
+    // A hybrid hit only the vector rung ranked names that rung's part alone.
+    let whole = answered(
+        &serving,
+        &searching(&vault, "alpha")
+            .with_limit(norn_wire::RUNG_DEPTH)
+            .with_explain(),
+    );
+    let (report, explanations) = without_explanations(&whole);
+    let vector_only = report
+        .page
+        .rows
+        .iter()
+        .zip(&explanations)
+        .find(|(hit, _)| !lexical.contains(&hit.path.as_str().to_string()))
+        .expect("a hit the lexical rung did not rank");
+    let HitExplanation::Fused { contributions, .. } = vector_only.1 else {
+        panic!("a hybrid hit explained as {:?}", vector_only.1);
+    };
+    assert_eq!(
+        contributions
+            .iter()
+            .map(|part| part.rung)
+            .collect::<Vec<_>>(),
+        [Rung::Vector]
+    );
 }

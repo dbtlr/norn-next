@@ -46,7 +46,7 @@ fn served_vault(label: &str) -> (Fixture, Served, u16, String) {
     (fixture, served, port, bearer)
 }
 
-fn mcp(port: u16, bearer: &str, tool: &str, arguments: &Value) -> Value {
+pub(super) fn mcp(port: u16, bearer: &str, tool: &str, arguments: &Value) -> Value {
     let reply = support::exchange_with(
         port,
         "POST",
@@ -62,14 +62,14 @@ fn mcp(port: u16, bearer: &str, tool: &str, arguments: &Value) -> Value {
     json_of(&reply)["result"]["structuredContent"].clone()
 }
 
-fn json_out(out: &Outcome) -> Value {
+pub(super) fn json_out(out: &Outcome) -> Value {
     assert!(out.stderr.is_empty(), "{}", out.stderr_text());
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
 /// The answer a JSON Lines page reassembles to: every row line, then exactly
 /// one final meta line, which puts the rows back at `rows_at`.
-fn from_lines(out: &Outcome, rows_at: &[&str]) -> (Value, usize) {
+pub(super) fn from_lines(out: &Outcome, rows_at: &[&str]) -> (Value, usize) {
     assert!(out.stderr.is_empty(), "{}", out.stderr_text());
     let mut frames: Vec<Value> = out
         .stdout_text()

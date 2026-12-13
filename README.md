@@ -48,6 +48,32 @@ Use `--col field:body` for a frontmatter field named `body`. The built-in
 `--col body` selects document text. When a body or nested collection is
 truncated, the human view shows its full size.
 
+## Search documents
+
+`search` ranks documents by relevance to a plain-text query. A bare search
+uses every available ranking method, just like `--mode hybrid`. The current
+`norn serve` build provides full-text search (`--mode lexical`). Requesting
+`--mode semantic` requires a host with a vector engine. If the engine is
+unavailable, the command reports the refusal.
+
+Use `--no-lexical` or `--no-vector` to exclude a method from the default
+selection. Omit `--mode` when using either flag. Search supports the column
+options and filters from `find` except `--resolves`. Use `find --resolves` to
+list the documents a target names. Passing `--resolves` to `search` returns
+the ranked results with an unsatisfied filter and exit 3.
+
+```sh
+norn --vault notes search 'release plan' --tag work --col status
+norn --vault notes search plan --mode lexical --explain
+norn --vault notes search -- -draft
+```
+
+Use `--min-score` to set a score threshold, `--limit` to bound the page and
+`--cursor` to continue. With `--explain`, a single ranking shows the scoring
+method and native score. A combined ranking shows each method's rank and
+contribution to the score. Scores, order and cursors stay the same. Over
+MCP, set `explain` to `true` in the `search` arguments.
+
 ## Count documents
 
 Omit `--by` to count matching documents. Repeat it to group by multiple

@@ -706,8 +706,8 @@ pub use read::describe::{
 pub use read::find::{Direction, FindParams, FindReport, Sort, SortKey};
 pub use read::get::{CollectionPage, CollectionSelector, GetParams, GetReport};
 pub use read::search::{
-    Hit, NoRetrievalRung, RUNG_DEPTH, RungSelection, RungSet, RungSubtraction, SearchParams,
-    SearchReport,
+    FusionMethod, Hit, HitExplanation, NoRetrievalRung, RUNG_DEPTH, RungContribution,
+    RungSelection, RungSet, RungSubtraction, ScoringMethod, SearchParams, SearchReport,
 };
 pub use read::validate::{IllegalRuleSet, KindTally, RuleSet, ValidateParams, ValidateReport};
 pub use reading::{

@@ -12010,3 +12010,113 @@ mod validate_verdict {
         }
     }
 }
+
+/// **A ranking explanation is asked for, never assumed** (NORN-595): a
+/// search request that omits `explain` reads as one that asks for none and
+/// writes back without the field, a hit carrying no explanation writes no
+/// field, and an explanation names either the one rung that scored the
+/// answer, by method and native score, or each rung that contributed to a
+/// fused score, by its one-based rank and its share.
+mod search_explanations {
+    use norn_wire::{
+        DocumentPath, FusionMethod, Hit, HitExplanation, Rung, RungContribution, Score,
+        ScoringMethod, SearchParams, VaultAddress, VaultName,
+    };
+    use serde_json::{Value, json};
+
+    fn score(value: f64) -> Score {
+        Score::new(value).expect("a finite score")
+    }
+
+    fn vault() -> VaultAddress {
+        VaultAddress::name(VaultName::new("notes").expect("a name"))
+    }
+
+    #[test]
+    fn a_request_that_omits_explain_asks_for_none_and_keeps_its_bytes() {
+        let omitted = json!({"vault":{"by":"name","name":"notes"},"query":"alpha",
+            "predicates":[],"rungs":{"select":"enabled","without":[]},"min_score":null,
+            "columns":[],"limit":null,"after":null});
+        let read: SearchParams = serde_json::from_value(omitted.clone()).expect("an old request");
+        assert!(!read.explain);
+        assert_eq!(read, SearchParams::new(vault(), "alpha"));
+        assert_eq!(serde_json::to_value(&read).unwrap(), omitted);
+
+        let explained = SearchParams::new(vault(), "alpha").with_explain();
+        let mut expected = omitted;
+        expected["explain"] = json!(true);
+        assert_eq!(serde_json::to_value(&explained).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<SearchParams>(expected).unwrap(),
+            explained
+        );
+
+        let schema = serde_json::to_value(schemars::schema_for!(SearchParams)).unwrap();
+        assert_eq!(schema["properties"]["explain"]["type"], "boolean");
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("required properties")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!required.contains(&"explain"), "{required:?}");
+    }
+
+    #[test]
+    fn a_hit_writes_an_explanation_only_where_it_carries_one() {
+        let path = DocumentPath::new("notes/a.md").expect("a path");
+        let plain = Hit::new(path.clone(), score(1.5));
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"path":"notes/a.md","score":1.5})
+        );
+
+        let single = Hit::new(path.clone(), score(1.5)).with_explanation(HitExplanation::single(
+            Rung::Lexical,
+            ScoringMethod::Bm25,
+            score(1.5),
+        ));
+        assert_eq!(
+            serde_json::to_value(&single).unwrap(),
+            json!({"path":"notes/a.md","score":1.5,"explanation":
+                {"ranking":"single","rung":"lexical","method":"bm25","score":1.5}})
+        );
+        let vector = HitExplanation::single(Rung::Vector, ScoringMethod::DotProduct, score(0.25));
+        assert_eq!(
+            serde_json::to_value(&vector).unwrap(),
+            json!({"ranking":"single","rung":"vector","method":"dot_product","score":0.25})
+        );
+
+        let fused = HitExplanation::fused(
+            60,
+            vec![
+                RungContribution::new(Rung::Lexical, 1, score(1.0 / 61.0)),
+                RungContribution::new(Rung::Vector, 3, score(1.0 / 63.0)),
+            ],
+            score(1.0 / 61.0 + 1.0 / 63.0),
+        );
+        assert_eq!(
+            serde_json::to_value(&fused).unwrap(),
+            json!({"ranking":"fused","method":"reciprocal_rank","k":60,
+                "contributions":[
+                    {"rung":"lexical","rank":1,"contribution":1.0 / 61.0},
+                    {"rung":"vector","rank":3,"contribution":1.0 / 63.0}],
+                "score":1.0 / 61.0 + 1.0 / 63.0})
+        );
+        assert!(matches!(
+            &fused,
+            HitExplanation::Fused {
+                method: FusionMethod::ReciprocalRank,
+                ..
+            }
+        ));
+        for hit in [
+            plain,
+            single,
+            Hit::new(path, score(0.1)).with_explanation(fused),
+        ] {
+            let text = serde_json::to_string(&hit).unwrap();
+            assert_eq!(serde_json::from_str::<Hit>(&text).unwrap(), hit, "{text}");
+        }
+    }
+}
