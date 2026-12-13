@@ -157,6 +157,12 @@ fn nonempty<'a>(word: &'a str, shape: &str) -> Result<&'a str, Error> {
     Ok(word)
 }
 
+pub(crate) fn assignment<'a>(pair: &'a str, option: &str) -> Result<(&'a str, &'a str), Error> {
+    pair.split_once('=')
+        .filter(|(key, _)| !key.is_empty())
+        .ok_or_else(|| usage(format!("Use {option} FIELD=VALUE.")))
+}
+
 /// A target as a link writes one: `note`, `folder/note`, `note#Heading` or
 /// `note#^block`.
 pub(crate) fn resolution_target(text: &str, option: &str) -> Result<ResolutionTarget, Error> {

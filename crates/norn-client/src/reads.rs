@@ -92,7 +92,7 @@ where
     client.finish(ctx, code).await
 }
 
-fn target_hint(head: &CandidateHead) -> String {
+pub(crate) fn target_hint(head: &CandidateHead) -> String {
     let paths = head
         .candidates()
         .iter()

@@ -6,7 +6,7 @@ use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal};
 use norn_wire::{AuthoredValue, DocumentPath, FieldChange, SetParams, Verb, WriteTarget};
 
 use super::dispatch::Client;
-use super::grammar::Filters;
+use super::grammar::{Filters, assignment};
 use super::plan::{self, Approval, Guards, Output};
 use super::reads::{FILTER_HELP, SELECT_HELP};
 use super::usage;
@@ -37,12 +37,6 @@ pub(super) struct Set {
     approval: Approval,
     #[inputs(flatten)]
     guards: Guards,
-}
-
-fn assignment<'a>(pair: &'a str, option: &str) -> Result<(&'a str, &'a str), Error> {
-    pair.split_once('=')
-        .filter(|(key, _)| !key.is_empty())
-        .ok_or_else(|| usage(format!("Use {option} FIELD=VALUE.")))
 }
 
 impl Set {

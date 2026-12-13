@@ -25,10 +25,13 @@ mod connect;
 mod count;
 mod describe;
 mod dispatch;
+mod edit;
 mod find;
 mod get;
 mod grammar;
 pub mod hello;
+mod links;
+mod new;
 mod plan;
 mod reads;
 mod search;
@@ -226,7 +229,12 @@ pub fn run(
         .command(count::command(client()))
         .command(describe::command(client()))
         .command(validate::command(client()))
+        .command(new::command(client()))
         .command(set::command(client()))
+        .command(edit::command(client()))
+        .command(links::move_path(client()))
+        .command(links::delete(client()))
+        .command(links::rewrite_wikilink(client()))
         .command(apply::command(client()))
         .command(vault::command(client()));
     let runtime = tokio::runtime::Builder::new_current_thread()
