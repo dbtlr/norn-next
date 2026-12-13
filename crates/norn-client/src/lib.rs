@@ -12,7 +12,7 @@ use loomcli_core::{
     Activation, Application, Command, Context, Error, FatalError, InputError, InputSchema, Inputs,
     Issue, MiddlewareContext, Next, NoOptions, Plugin, ValidationContext, Validator,
 };
-use loomcli_validators::{path, port};
+use loomcli_validators::{duration, path, port};
 use norn_config::ConfigDirs;
 use norn_config::machine::Endpoint;
 use norn_config::machine::settings::{
@@ -20,11 +20,13 @@ use norn_config::machine::settings::{
 };
 use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 
+mod connect;
 mod count;
 mod dispatch;
 pub mod hello;
 mod select;
 mod vault;
+mod wait;
 
 /// The only arguments that cross from the client to the host entry.
 #[derive(Clone)]
@@ -74,6 +76,10 @@ pub(crate) struct Globals {
     /// Work from this directory instead of the current one.
     #[option(short = 'C', short_only, validate = NativePath)]
     directory: Option<PathBuf>,
+    /// Stop waiting for the host after this long, starting it included (for
+    /// example 30s).
+    #[option(validate = duration().min("1ms"))]
+    timeout: Option<std::time::Duration>,
 }
 
 #[derive(Inputs)]
@@ -88,9 +94,8 @@ pub(crate) fn usage(message: impl Into<String>) -> Error {
 
 /// The endpoint selected by the channel or an explicit settings file.
 ///
-/// The process suite uses this seam to compare with a running host. Layer 6.3
-/// auto-launch will need the endpoint without a port override. The current
-/// connect-only client uses `resolve_endpoint` to collect warnings as well.
+/// The process suite uses this seam to compare with a running host. The
+/// client itself uses `resolve_endpoint`, which also collects warnings.
 pub fn endpoint(dirs: &ConfigDirs, config: Option<&Path>) -> Result<Endpoint, SettingsError> {
     resolve_endpoint(dirs, config, None).map(|(endpoint, _)| endpoint)
 }
@@ -150,6 +155,7 @@ pub fn run(
 ) -> Result<ServeArgs, ExitCode> {
     let status = Arc::new(OnceLock::new());
     let host = Arc::new(OnceLock::new());
+    let counters = Arc::default();
     let routing = Plugin::new("norn/routing").middleware(
         Activation::Always,
         move |ctx: MiddlewareContext<NoOptions>, next: Next| {
@@ -160,7 +166,7 @@ pub fn run(
             async move {
                 restored.map_err(|e| {
                     Error::from_failure(FatalError::new(format!(
-                        "Cannot restore client signals: {e}"
+                        "Cannot prepare the client process: {e}"
                     )))
                 })?;
                 next.run().await?;
@@ -170,7 +176,8 @@ pub fn run(
     );
     let root_help = HelpCommandFacts::new()
         .details(
-            "Start the host with serve. Use --config or --port to select its endpoint. \
+            "A command starts this channel's host when none answers. With --config or \
+            --port it only connects, and says how to start a host there with serve. \
             A vault command uses --vault NAME, or the registered vault containing the \
             working directory; -C DIR resolves DIR instead. \
             Use --help after a command for examples.",
@@ -191,17 +198,54 @@ pub fn run(
         .extend([HELP_COMMAND.value(root_help)])
         .globals::<Globals>()
         .command(serve_command(host.clone()))
-        .command(count::command(dispatch::Client::new(build, status.clone())))
-        .command(vault::command(dispatch::Client::new(build, status.clone())));
+        .command(count::command(dispatch::Client::new(
+            build,
+            status.clone(),
+            Arc::clone(&counters),
+        )))
+        .command(vault::command(dispatch::Client::new(
+            build,
+            status.clone(),
+            Arc::clone(&counters),
+        )));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| ExitCode::FAILURE)?;
-    let code = runtime.block_on(app.run(norn_console::options()));
-    if code.get() != 0 {
+    let code = match runtime.block_on(app.run(norn_console::options())).get() {
+        0 => status.get().copied().unwrap_or(0),
+        error => error,
+    };
+    #[cfg(feature = "counters")]
+    record_counters(&counters, code);
+    #[cfg(not(feature = "counters"))]
+    let _ = counters;
+    if code != 0 {
         return Err(code.into());
     }
-    host.get()
-        .cloned()
-        .ok_or_else(|| ExitCode::from(status.get().copied().unwrap_or(0)))
+    host.get().cloned().ok_or(ExitCode::SUCCESS)
+}
+
+/// Where a counters build appends one JSON line of this invocation's dialing
+/// counts (`connect.rs`), for the benchmark that pairs them with the host's.
+#[cfg(feature = "counters")]
+pub const COUNTERS_FILE: &str = "NORN_CLIENT_COUNTERS";
+
+#[cfg(feature = "counters")]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Measurement output a counters build writes where its harness names.
+fn record_counters(counters: &std::sync::Mutex<connect::Counters>, exit: u8) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os(COUNTERS_FILE) else {
+        return;
+    };
+    let counters = counters.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut line = serde_json::json!({"exit": exit, "client": counters}).to_string();
+    line.push('\n');
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
 }

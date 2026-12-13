@@ -40,8 +40,8 @@ http-body-util = "0.1.5"
 # thread hands a host call's answer back on, and the drain's and the stop
 # trigger's wake-ups.
 tokio = { version = "1.52", features = ["macros", "net", "rt", "sync", "time"] }
-# The four calls the process lifecycle needs and the standard library does not
-# name, in `sys.rs` alone: the thread signal mask set before any thread is
+# Process lifecycle calls in `sys.rs` alone: close-on-exec for extra inherited
+# descriptors, the thread signal mask set before any thread is
 # spawned, `sigwait` on the signal thread, reading SIGHUP's inherited
 # disposition so `nohup` keeps ignoring it, and `_exit`, which a hard deadline
 # fires without writing anything or running a destructor.

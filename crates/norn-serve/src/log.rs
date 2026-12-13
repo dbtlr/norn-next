@@ -1,11 +1,21 @@
-//! The server log: one plain-text line per lifecycle event, on stderr.
+//! The server log: one plain-text line per lifecycle event, on stderr for a
+//! foreground host and in the channel's private log for an auto-launched one.
 //!
 //! **Every line is best effort, and logging never waits.** A process that
 //! [`start`]s the log hands each line to one log thread through a bounded
 //! queue; a full queue drops the line and counts it, and the log thread says
-//! how many it lost once it writes again. So a stderr pipe nobody drains can
-//! stall the log thread alone: it cannot hold the I/O thread, a drain, or a
-//! hard deadline, each of which exits without writing anything.
+//! how many it lost once it writes again. So a sink nobody drains — a stderr
+//! pipe nobody reads, a log file on a stalled disk — can stall the log thread
+//! alone: it cannot hold the I/O thread, a drain, or a hard deadline, each of
+//! which exits without writing anything.
+//!
+//! **An auto-launched host writes [`Sink::Private`]** (`norn-config`'s
+//! `HostLog`): `serve.log` in the channel's state directory, rotated at 5 MiB
+//! with one previous file, owner-only. The launching client hands it no stream
+//! of its own. The log thread opens the file, never the start, so a log that
+//! cannot be opened costs the start nothing: the thread writes the reason and
+//! every later line to stderr instead, and the client that launched the host
+//! has already told its caller, since it opens the same log before launching.
 //!
 //! Where no log thread was started — this crate's own tests — a line is
 //! written from the thread that has it.
@@ -17,8 +27,20 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use norn_config::StateDir;
+use norn_config::machine::host_log::HostLog;
+
 /// Lines the queue holds before a further line is dropped.
 const QUEUE_LINES: usize = 1024;
+
+/// Where the log thread writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Sink {
+    /// The process's stderr: a foreground or service-managed host.
+    Stderr,
+    /// The channel's private log file: an auto-launched host.
+    Private,
+}
 
 /// The log thread's queue, once its thread has started.
 static QUEUE: OnceLock<Queue> = OnceLock::new();
@@ -44,7 +66,7 @@ struct Counts {
 /// The queue is published only once its thread is running: a spawn that
 /// fails leaves no queue, so the refusal it causes is still written straight
 /// to stderr rather than into a queue nothing reads.
-pub(crate) fn start() -> std::io::Result<()> {
+pub(crate) fn start(sink: Sink) -> std::io::Result<()> {
     if QUEUE.get().is_some() {
         return Ok(());
     }
@@ -54,7 +76,10 @@ pub(crate) fn start() -> std::io::Result<()> {
         let counts = Arc::clone(&counts);
         std::thread::Builder::new()
             .name("norn-log".into())
-            .spawn(move || write_from(&receiver, &counts))?;
+            .spawn(move || {
+                let mut out = Out::open(sink);
+                write_from(&receiver, &counts, &mut out);
+            })?;
     }
     // A start that lost a race to another keeps the first queue; this one's
     // sender goes, and its thread ends with it.
@@ -62,16 +87,58 @@ pub(crate) fn start() -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_from(receiver: &Receiver<String>, counts: &Counts) {
+fn write_from(receiver: &Receiver<String>, counts: &Counts, out: &mut Out) {
     while let Ok(line) = receiver.recv() {
         let dropped = counts.dropped.swap(0, Ordering::SeqCst);
         if dropped > 0 {
-            write_line(format_args!(
-                "warning: {dropped} server log lines were dropped while stderr was not read"
+            out.write(&format!(
+                "warning: {dropped} server log lines were dropped while the log was not written"
             ));
         }
-        write_line(format_args!("{line}"));
+        out.write(&line);
         counts.written.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The log thread's sink once opened: the private log, or stderr.
+enum Out {
+    Stderr,
+    Private(HostLog),
+}
+
+impl Out {
+    /// The sink `sink` names, or stderr with the reason the private log
+    /// could not be opened.
+    fn open(sink: Sink) -> Out {
+        if sink == Sink::Stderr {
+            return Out::Stderr;
+        }
+        match StateDir::from_environment().and_then(|state| HostLog::open(&state)) {
+            Ok(log) => Out::Private(log),
+            Err(error) => {
+                write_line(format_args!(
+                    "warning: the private host log could not be opened, so this host logs \
+                     to stderr: {error}"
+                ));
+                Out::Stderr
+            }
+        }
+    }
+
+    /// Write `line`. A private log that refuses one line is reported on
+    /// stderr with that line; the next line tries the log again.
+    fn write(&mut self, line: &str) {
+        match self {
+            Out::Stderr => write_line(format_args!("{line}")),
+            Out::Private(log) => {
+                if let Err(error) = log.append(line) {
+                    write_line(format_args!(
+                        "warning: writing the private host log failed: {error}"
+                    ));
+                    write_line(format_args!("{line}"));
+                }
+            }
+        }
     }
 }
 

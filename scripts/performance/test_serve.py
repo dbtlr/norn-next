@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from serve import Serve, hello_mac, hello_mac_input, launch_command, other_servers, params, socket_address, subject_config
+from serve import HOST_LOG, Serve, hello_mac, hello_mac_input, launch_command, other_servers, params, socket_address, subject_config, wait_listening
 
 
 class ServingEngine(unittest.TestCase):
@@ -31,6 +31,27 @@ class ServingEngine(unittest.TestCase):
         # An auto-launched host idles out; the run holds the setting at its maximum.
         self.assertEqual(config["serve"]["auto_exit_after"], "24h")
         self.assertEqual(config["serve"]["idle_after"], "1m")
+
+    def test_the_auto_launched_subject_is_read_from_its_private_log(self):
+        import time
+        self.assertEqual(HOST_LOG, Path("state/norn-dev/serve.log"))
+
+        class Running:
+            def poll(self):
+                return None
+
+        class Exited:
+            def poll(self):
+                return 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "serve.log"
+            with self.assertRaises(TimeoutError):
+                wait_listening(log, Running(), time.monotonic() + 0.01)
+            with self.assertRaises(RuntimeError):
+                wait_listening(log, Exited(), time.monotonic() + 5)
+            log.write_text("starting: binding 127.0.0.1:1\nlistening: channel norn-dev, port 1\n")
+            wait_listening(log, Exited(), time.monotonic() + 5)
 
     def test_the_first_answer_boundary_is_named_for_the_auto_launch(self):
         source = (Path(__file__).parent / "serve.py").read_text()

@@ -1,6 +1,4 @@
-//! The four operating-system calls the process lifecycle needs and the
-//! standard library does not name: the thread signal mask, `sigwait`, reading
-//! a signal's inherited disposition, and `_exit`.
+//! Operating-system calls for signals, descriptor inheritance and hard exit.
 //!
 //! **This is the crate's one module allowed `unsafe`**, each call a plain
 //! libc call over values this module owns, with its safety argument beside
@@ -13,6 +11,55 @@ use std::io;
 use std::mem::MaybeUninit;
 
 pub(crate) use libc::c_int;
+
+/// Before client workers start, mark extra caller streams close-on-exec.
+/// The client keeps its descriptors, but a long-lived host cannot keep
+/// the caller's pipes or files open. Rust opens its own files close-on-exec.
+#[allow(clippy::disallowed_methods)] // Process descriptor table only.
+pub(crate) fn isolate_streams() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: integer arguments only. CLOEXEC changes inheritance without
+        // closing any descriptor owned by the runtime or another library.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+    }
+    // macOS and older Linux kernels expose the open descriptors here.
+    // Visit only those present, independent of the descriptor limit.
+    for entry in std::fs::read_dir("/dev/fd")? {
+        let Ok(fd) = entry?.file_name().to_string_lossy().parse::<c_int>() else {
+            continue;
+        };
+        if fd < 3 {
+            continue;
+        }
+        // SAFETY: fcntl validates the descriptor. Neither operation changes
+        // ownership, and F_SETFD takes the descriptor flags as an integer.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EBADF) {
+                continue;
+            }
+            return Err(error);
+        }
+        if flags & libc::FD_CLOEXEC == 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 /// A set of signals, as the mask and `sigwait` take it.
 #[derive(Clone, Copy)]

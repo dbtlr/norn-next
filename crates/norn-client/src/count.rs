@@ -85,7 +85,8 @@ pub(super) fn command(client: Client) -> Command<Count, ValueResult<Answer>> {
     let help = HelpCommandFacts::new()
         .details(
             "Select a registered vault with --vault NAME, or run inside one; -C DIR \
-            resolves DIR instead. The host must already be running. \
+            resolves DIR instead. The host starts if none answers, unless --config or \
+            --port names its endpoint. \
             A document can occur in several groups. Use --cursor for the next page. \
             See norn --help for global options.",
         )
@@ -113,7 +114,7 @@ pub(super) fn command(client: Client) -> Command<Count, ValueResult<Answer>> {
                     .await?;
                 let code = if answer.is_complete() { 0 } else { 3 };
                 ctx.out.results(answer).await?;
-                client.finish(code);
+                client.finish(&ctx, code).await?;
                 Ok(())
             }
         })

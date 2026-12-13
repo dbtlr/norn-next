@@ -494,7 +494,10 @@ fn status_reads_and_reload_tells_a_dry_run_from_activation() {
         0,
     )
     .stdout_text();
-    assert!(human.contains("Dry run"), "{human}");
+    assert!(
+        human.contains("Dry run") && human.contains("notes"),
+        "{human}"
+    );
 
     // Ordinary reload activates without interaction and takes no --yes.
     let out = cli(
@@ -506,6 +509,20 @@ fn status_reads_and_reload_tells_a_dry_run_from_activation() {
     let activated = json_out(&out);
     assert_eq!(activated["activated"], true, "{activated}");
     assert_eq!(activated["outcome"], "schema_changed");
+    assert!(activated.get("name").is_none(), "{activated}");
+    let human = cli(
+        &fixture,
+        port,
+        &["-C", path_arg(&root), "vault", "reload"],
+        0,
+    )
+    .stdout_text();
+    assert!(human.contains("notes"), "{human}");
+    assert!(activated["fingerprints"]["config"].is_null());
+    assert!(human.contains("default settings"), "{human}");
+    std::fs::write(root.join(".norn/config.toml"), "").unwrap();
+    let configured = cli(&fixture, port, &["vault", "reload", "--vault", "notes"], 0).stdout_text();
+    assert!(configured.contains("configuration file"), "{configured}");
     cli(
         &fixture,
         port,
@@ -699,4 +716,63 @@ fn a_lost_write_directs_the_check_to_the_same_endpoint() {
         assert!(advice.contains(&expected), "{advice}");
         assert!(!advice.contains("norn vault status"), "{advice}");
     });
+}
+
+#[test]
+fn a_held_registration_explains_when_to_retry_without_changing_the_envelope() {
+    let (fixture, served, port, bearer) = host("cli-attached", "");
+    let root = a_vault(&fixture, "notes");
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    await_ready(port, &bearer, "notes");
+    for args in [
+        &["vault", "unregister", "--vault", "notes", "--keep-state"][..],
+        &["vault", "set", "--vault", "notes", "--watch", "poll"],
+    ] {
+        let message = cli(&fixture, port, args, 24).stderr_text();
+        assert!(
+            message.contains("idle_after") && message.contains("detach"),
+            "{message}"
+        );
+        let mut machine = args.to_vec();
+        machine.extend(["--format", "json"]);
+        let refused = json_err(&cli(&fixture, port, &machine, 24));
+        assert_eq!(refused["error"]["code"], "host/entry-held");
+        assert!(
+            !refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("idle_after")
+        );
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn named_status_explains_why_the_vault_is_untrusted() {
+    let (fixture, served, port, bearer) = host("cli-schema-error", "");
+    let root = a_vault(&fixture, "invalid");
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    std::fs::write(root.join(".norn/schema.yaml"), "version: invalid\n").unwrap();
+    assert_eq!(register(port, &bearer, "invalid", &root).status, 200);
+    cli(
+        &fixture,
+        port,
+        &["count", "--vault", "invalid", "--by", "status"],
+        25,
+    );
+    let named = ["vault", "status", "--vault", "invalid"];
+    let report = json_out(&cli(
+        &fixture,
+        port,
+        &[&named[..], &["--format", "json"]].concat(),
+        0,
+    ));
+    let reason = &report["status"]["published"]["state"]["reason"];
+    assert_eq!(reason["kind"], "schema_unreadable");
+    let human = cli(&fixture, port, &named, 0).stdout_text();
+    assert!(
+        human.contains("schema unreadable") && human.contains(reason["detail"].as_str().unwrap()),
+        "{human}"
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
 }

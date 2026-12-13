@@ -23,8 +23,9 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 http-body-util = "0.1.5"
 # The socket the dialer connects with (`SO_REUSEADDR` set once, before the
 # connect) and the task that drives its connection. A single-thread runtime runs
-# CLI routing and bounds the verified connection and the read.
-tokio = { version = "1.52", features = ["net", "rt", "time"] }
+# CLI routing and bounds the verified connection and the read; `macros` races a
+# pending request against its progress checks and deadlines (`connect.rs`).
+tokio = { version = "1.52", features = ["macros", "net", "rt", "time"] }
 # The operating system's random source the hello's nonce is drawn from.
 getrandom = "0.4"
 # HMAC-SHA256: the hello answer's MAC, verified in constant time under the
@@ -40,8 +41,19 @@ norn-config = { path = "../norn-config" }
 # comparison of an answer's facts with its connection.
 norn-wire = { path = "../norn-wire" }
 
+[features]
+# One JSON line of the invocation's dialing counts (connection attempts,
+# verified hellos, dispatches, bytes and the connect-through-verified-hello
+# clock), appended to the file `NORN_CLIENT_COUNTERS` names, for the benchmark
+# that pairs them with the host's counters route. `norn`'s `counters` feature
+# turns it on; shipped builds leave it off.
+counters = []
+
 # The scratch directory the dialer's unit suite keeps a token file in. A
 # development edge: the allowlist does not describe it, and the architecture
-# gate reads and discards it.
+# gate reads and discards it. The connection lifecycle's cases answer the
+# hello from a fake host of their own: hyper's server half, which the
+# workspace already builds for `norn-serve`.
 [dev-dependencies]
 norn-testkit = { path = "../norn-testkit" }
+hyper = { version = "1.11", features = ["client", "http1", "server"] }

@@ -9,8 +9,9 @@ publish.workspace = true
 
 [features]
 # A build of the binary that serves `GET /v1/debug/counters`, for the token
-# counter bar and the nightly subject. Shipped builds leave it off.
-counters = ["norn-serve/counters"]
+# counter bar and the nightly subject, and whose client appends its dialing
+# counts where `NORN_CLIENT_COUNTERS` names. Shipped builds leave it off.
+counters = ["norn-serve/counters", "norn-client/counters"]
 # A build of the binary whose host arms norn-fs's write seam from its
 # environment, for the drain cases that hold an apply at a write stage while
 # the process runs. Shipped builds leave it off.

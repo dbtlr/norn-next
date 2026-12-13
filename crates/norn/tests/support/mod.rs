@@ -5,6 +5,11 @@
 //!
 //! A host that outlives its test is killed by the pid the suite started, and
 //! by nothing wider.
+//!
+//! **An auto-launched host logs to the channel's private log**, not stderr
+//! (`norn-config`'s `HostLog`), so a start with the marker is read by tailing
+//! that file from where it stood at the start; every other start is read from
+//! its stderr.
 #![allow(dead_code)] // Each suite uses its own share of this module.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // Harness scaffolding: the settings and token files a case arranges.
 
@@ -18,8 +23,9 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-use norn_config::ConfigDirs;
+use norn_config::machine::host_log::HostLog;
 use norn_config::machine::tokens::{self, TokenLabel};
+use norn_config::{ConfigDirs, StateDir};
 use norn_testkit::process::{Run, RunStatus, Sandbox};
 
 /// Long enough for a debug build to construct an empty host and bind.
@@ -82,6 +88,16 @@ impl Fixture {
         path
     }
 
+    /// The channel's state directory, as the started binary resolves it.
+    pub fn state(&self) -> StateDir {
+        StateDir::new(&self.sandbox.environment()["XDG_STATE_HOME"]).expect("the sandbox's state")
+    }
+
+    /// The private log an auto-launched host writes.
+    pub fn host_log(&self) -> PathBuf {
+        HostLog::path(&self.state())
+    }
+
     /// Where the token file sits; the external-reader contract names it.
     pub fn tokens_file(&self) -> PathBuf {
         self.dirs().config_dir().join("tokens.toml")
@@ -142,17 +158,28 @@ impl Fixture {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         arrange(&mut command);
+        let auto = args.contains(&"--auto-launched");
+        let log = self.host_log();
+        let from = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
         let mut child = command.spawn().expect("starting norn serve");
         let stderr = child.stderr.take().unwrap();
         let (sender, lines) = channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                if sender.send(line).is_err() {
-                    break;
+        if auto {
+            // The private log is where its lines go; stderr stays drained.
+            let drained = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
+            });
+            std::thread::spawn(move || tail(&log, from, &sender, drained));
+        } else {
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines() {
+                    let Ok(line) = line else { break };
+                    if sender.send(line).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
         Served {
             child,
             lines,
@@ -166,6 +193,61 @@ impl Fixture {
         assert_eq!(served.listening_port(), port);
         let bearer = self.default_bearer();
         (served, bearer)
+    }
+}
+
+/// Follow the private log through rotations. Once the child's stderr closes,
+/// read the last lines and exit even if the log never appeared.
+fn tail(
+    path: &Path,
+    from: u64,
+    sender: &std::sync::mpsc::Sender<String>,
+    drained: std::thread::JoinHandle<()>,
+) {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let mut partial = String::new();
+    let mut held: Option<std::fs::File> = None;
+    let mut offset = from;
+    loop {
+        let finished = drained.is_finished();
+        if held.is_none()
+            && let Ok(mut file) = std::fs::File::open(path)
+            && file.seek(SeekFrom::Start(offset)).is_ok()
+        {
+            held = Some(file);
+        }
+        let Some(file) = held.as_mut() else {
+            if finished {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let mut added = String::new();
+        let _ = file.read_to_string(&mut added);
+        partial.push_str(&added);
+        while let Some(end) = partial.find('\n') {
+            let line: String = partial.drain(..=end).collect();
+            if sender.send(line.trim_end_matches('\n').to_owned()).is_err() {
+                return;
+            }
+        }
+        if added.is_empty() {
+            let rotated = match (file.metadata(), std::fs::metadata(path)) {
+                (Ok(handle), Ok(name)) => handle.ino() != name.ino(),
+                _ => false,
+            };
+            if rotated {
+                held = None;
+                offset = 0;
+                continue;
+            }
+            if finished {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

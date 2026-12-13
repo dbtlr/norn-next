@@ -25,6 +25,7 @@
 //! share no path, and no argument reaches across them because no API takes a
 //! channel.
 
+pub mod host_log;
 pub mod settings;
 pub mod tokens;
 

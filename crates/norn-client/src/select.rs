@@ -36,7 +36,7 @@ impl<'a> Selection<'a> {
     }
 
     /// The selected registration's name, resolving a directory on `link`.
-    pub(crate) async fn name(self, link: &mut Link) -> Result<VaultName, Error> {
+    pub(crate) async fn name<R>(self, link: &mut Link<R>) -> Result<VaultName, Error> {
         let (directory, globals) = match self {
             Selection::Named(name) => return Ok(name),
             Selection::Directory(directory, globals) => (directory, globals),
