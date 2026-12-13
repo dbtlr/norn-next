@@ -617,13 +617,15 @@ impl<'a> Request<'a> {
     /// reaches its link, and nothing a caller records would file it again.
     ///
     /// A finding goes **whole**, memberships included, and the count is findings
-    /// rather than rows.
+    /// rather than rows. After construction, a deletion that files no replacement
+    /// findings takes its own write generation.
     pub fn discard_findings_about(
         &mut self,
         path: &DocumentPath,
         scope: DiscardScope<'_>,
     ) -> Result<Invalidation, StoreError> {
         check_callers_discard(scope)?;
+        let finished = !self.store.under_construction();
         let transaction = self
             .store
             .database
@@ -636,6 +638,9 @@ impl<'a> Request<'a> {
             &directories,
             self.store.link_health_deferred,
         )?;
+        if finished && (discarded != 0 || redecided.discarded != 0) && redecided.findings == 0 {
+            norn_db::meta::next_generation(&transaction)?;
+        }
         transaction
             .commit()
             .map_err(|error| error::sql("committing findings discard", error))?;

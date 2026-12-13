@@ -30,6 +30,7 @@ mod grammar;
 pub mod hello;
 mod reads;
 mod select;
+mod validate;
 mod vault;
 mod wait;
 
@@ -211,6 +212,7 @@ pub fn run(
         .command(get::command(client()))
         .command(count::command(client()))
         .command(describe::command(client()))
+        .command(validate::command(client()))
         .command(vault::command(client()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -119,6 +119,7 @@
 
 mod batch;
 mod statement;
+mod verdict;
 
 use norn_db::EmittedPlan;
 use norn_wire::{
@@ -140,6 +141,8 @@ pub use batch::{RepairBatch, RepairSelection};
 pub(crate) use statement::compose_rule_sets;
 use statement::{Findings, compose_findings};
 pub use statement::{VALIDATE_STATEMENTS, ValidateStatement};
+use verdict::VerdictKey;
+pub(crate) use verdict::Verdicts;
 
 /// What [`Snapshot::validate`] answers: the findings or their tally, what the
 /// request could not apply, and what the parts it applied assumed.
@@ -147,6 +150,9 @@ pub use statement::{VALIDATE_STATEMENTS, ValidateStatement};
 pub struct Validated {
     /// The page of findings, or the tally of them.
     pub answer: Validation,
+    /// Whether an error-severity finding stands anywhere the request selects,
+    /// whatever page `answer` holds.
+    pub has_errors: bool,
     /// The parts of the request that could not be applied as asked, in the
     /// order the request names them.
     pub unsatisfied: Vec<Unsatisfied>,
@@ -196,8 +202,8 @@ impl Validated {
                 rule_sets,
                 next,
                 moved,
-            } => ValidateReport::findings(Page::new(rows, next, moved), rule_sets),
-            Validation::Summary { by_kind } => ValidateReport::summary(by_kind),
+            } => ValidateReport::findings(Page::new(rows, next, moved), rule_sets, self.has_errors),
+            Validation::Summary { by_kind } => ValidateReport::summary(by_kind, self.has_errors),
         };
         (self.unsatisfied, self.advisories, report)
     }
@@ -209,9 +215,9 @@ impl Validated {
 /// ran them**, read off each statement's own status once its rows are read
 /// and summed over those statements and every statement the page's drive ran
 /// beside them — the walk's windows, the parts' counts and the vault's span —
-/// never the probes the conjunction's compilation ran, nor the statements
-/// that read the page's candidate heads or its rule sets. The rows read are
-/// the page statements' alone.
+/// and the verdict statement where it ran. They omit the conjunction's probes
+/// and the statements that read the page's candidate heads or rule sets. The
+/// rows read are the page statements' alone.
 /// A pair of validates over two vault sizes reads whether a validate's work
 /// grows with the vault by comparing them.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -440,12 +446,14 @@ impl Snapshot {
                 moved,
             }
         };
+        let has_errors = self.errors_stand(params, &narrowing, lookups, &mut work)?;
         let advisories =
             self.offset_advisories(&narrowing.conjunction.date_comparisons([]), lookups)?;
         let unsatisfied = self.resolve(narrowing.conjunction.reports, declared, lookups)?;
         work.statements = self.counters().statements_executed() - started;
         Ok(Validated {
             answer,
+            has_errors,
             unsatisfied,
             advisories,
             snapshot,
@@ -530,6 +538,73 @@ impl Snapshot {
         work.rows_read = page.read;
         work.stepped(page.stepped);
         Ok((page.rows, page.next))
+    }
+
+    /// Whether an error-severity finding stands anywhere `narrowing` admits:
+    /// one existence statement ([`ValidateStatement::Verdict`]) unless this
+    /// store already judged this selection at the same snapshot identity.
+    /// Every severity floor admits error. Only work run here is counted, and
+    /// the boolean never adds a row to `rows_read`.
+    fn errors_stand(
+        &self,
+        params: &ValidateParams,
+        narrowing: &Narrowing,
+        lookups: &mut Lookups,
+        work: &mut ValidateWork,
+    ) -> Result<bool, StoreError> {
+        if narrowing.conjunction.matches_nothing {
+            return Ok(false);
+        }
+        let retained = self
+            .validation_verdicts()
+            // A glob without a literal prefix can exclude every error in the
+            // vault. Repeating that walk for every page makes a drain quadratic.
+            .filter(|_| !narrowing.conjunction.filters.is_empty())
+            .map(|verdicts| {
+                (
+                    verdicts,
+                    VerdictKey::new(params, self.reading(), &narrowing.fingerprint),
+                )
+            });
+        if let Some((verdicts, key)) = &retained
+            && let Some(has_errors) = verdicts.get(key)
+        {
+            return Ok(has_errors);
+        }
+        let error = [Severity::Error.as_str()];
+        let composed = compose_findings(&Findings {
+            statement: ValidateStatement::Verdict,
+            fingerprint: &narrowing.fingerprint,
+            rule: narrowing.rule.as_deref(),
+            kinds: &narrowing.kinds,
+            severities: Some(&error),
+            after: None,
+            filters: &narrowing.conjunction.filters,
+            driver: None,
+            rows: 0,
+            until: None,
+            window: None,
+        });
+        let verdict =
+            Ran::new(ValidateStatement::Verdict, composed).narrowed_by(narrowing.shapes());
+        let read = self
+            .run_statement(&mut lookups.ran, verdict, |row| row.get::<_, bool>(0))
+            .map_err(|problem| error::sql("reading whether an error stands", problem))?;
+        work.stepped(
+            lookups
+                .ran
+                .last()
+                .expect("the verdict was just recorded")
+                .stepped,
+        );
+        let has_errors = read
+            .first()
+            .copied()
+            .expect("an existence query returns a row");
+        if let Some((verdicts, key)) = retained {
+            verdicts.remember(key, has_errors);
+        }
+        Ok(has_errors)
     }
 
     /// The tallies `narrowing` admits, one per kind and severity.

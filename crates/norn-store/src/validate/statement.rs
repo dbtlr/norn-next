@@ -135,10 +135,25 @@ pub enum ValidateStatement {
     /// the one path by its key, and each arm reaches its finding's link as a
     /// merged page's does.
     DocumentTail,
+    /// Whether an error-severity finding stands anywhere a validate's
+    /// selection reaches, beyond the page it answers: one `SELECT EXISTS` over
+    /// the arm a summary tallies, narrowed to the error severity, so each
+    /// `(kind, error)` cell is one covering seek of
+    /// `findings_fingerprint_kind_severity_nocase` — of
+    /// `finding_rules_fingerprint_rule_kind_severity_nocase` where a rule is
+    /// selected — which a path part's folded range bounds, and the statement
+    /// stops at the first finding it admits. It takes no page bound and no
+    /// cursor, so every page of a selection and its summary answer the same
+    /// verdict. Where a document part can drive, it first tests a bounded
+    /// prefix of the error cells for a cheap answer. If the prefix neither
+    /// finds a match nor exhausts the error cells, the matched documents
+    /// drive the rest of the decision. For several kinds, each matched
+    /// document seeks its path once and tests the findings there.
+    Verdict,
 }
 
 /// How many statement shapes [`ValidateStatement::all`] holds.
-pub const VALIDATE_STATEMENTS: usize = 7;
+pub const VALIDATE_STATEMENTS: usize = 8;
 
 impl ValidateStatement {
     /// Every statement shape, in slot order.
@@ -151,6 +166,7 @@ impl ValidateStatement {
             Self::RuleSets,
             Self::MergedPage,
             Self::DocumentTail,
+            Self::Verdict,
         ]
     }
 
@@ -165,6 +181,7 @@ impl ValidateStatement {
             Self::RuleSets => 4,
             Self::MergedPage => 5,
             Self::DocumentTail => 6,
+            Self::Verdict => 7,
         };
         assert!(
             slot < VALIDATE_STATEMENTS,
@@ -234,7 +251,9 @@ impl Findings<'_> {
                 assert!(self.rule.is_some(), "a rule's statement names its rule");
                 true
             }
-            ValidateStatement::MergedPage | ValidateStatement::DocumentTail => self.rule.is_some(),
+            ValidateStatement::MergedPage
+            | ValidateStatement::DocumentTail
+            | ValidateStatement::Verdict => self.rule.is_some(),
             ValidateStatement::RuleSets => {
                 unreachable!("the rule sets are read by `compose_rule_sets`")
             }
@@ -329,9 +348,10 @@ impl<'a> Narrowed<'a> {
                 | ValidateStatement::MergedPage
         );
         match (statement, self.driven, self.driver) {
-            // A tail reads one document's findings, whose row each part
-            // tests where it stands.
-            (ValidateStatement::DocumentTail, _, _) | (_, false, _) => Drive::Tested,
+            // A tail reads only one document. A verdict selects its drives
+            // separately because it can switch within the statement.
+            (ValidateStatement::DocumentTail | ValidateStatement::Verdict, _, _)
+            | (_, false, _) => Drive::Tested,
             (_, true, Some(Driver::Ordered(at))) if paged => Drive::Ordered(at),
             (_, true, Some(Driver::Matched(at))) if paged => Drive::Matched(Some(at)),
             (_, true, Some(Driver::Walked)) if paged => Drive::Tested,
@@ -346,6 +366,9 @@ enum Drive {
     /// Seeks the findings in the answer's path order and tests the document
     /// row at each one's path against every document part.
     Tested,
+    /// The verdict's error-cell seek with path parts alone, yielding paths
+    /// whose documents can then be tested within the bounded prefix.
+    ErrorCandidates,
     /// The document part at this position among the parts drives it from its
     /// source, in the answer's path order from the statement's place on; each
     /// document reaches its findings by one seek at its path, and the row is
@@ -371,6 +394,7 @@ enum Drive {
 pub(crate) fn compose_findings(findings: &Findings<'_>) -> (String, Vec<Value>) {
     let mut binder = Binder::default();
     let narrowed = Narrowed::of(findings.filters, findings.driver);
+    let drive = narrowed.drive(findings.statement);
     let seeked = Seeked::of(findings.ruled());
     let limit = |binder: &mut Binder| {
         let limit = binder.bind(Value::Integer(
@@ -388,10 +412,10 @@ pub(crate) fn compose_findings(findings: &Findings<'_>) -> (String, Vec<Value>) 
     };
     let text = match findings.statement {
         ValidateStatement::KindPage | ValidateStatement::RulePage => {
-            let arm = compose_arm(findings, &narrowed, findings.kinds, &mut binder);
+            let arm = compose_arm(findings, &narrowed, drive, findings.kinds, &mut binder);
             let ordered = format!(
                 "{}, {}, {}",
-                ordering(&narrowed, findings.statement, &seeked.column("path")),
+                ordering(drive, &seeked.column("path")),
                 seeked.column("position"),
                 seeked.id
             );
@@ -400,16 +424,14 @@ pub(crate) fn compose_findings(findings: &Findings<'_>) -> (String, Vec<Value>) 
                 "{arm}\n                     ORDER BY {ordered}\n                     LIMIT {limit}"
             )
         }
-        ValidateStatement::MergedPage
-            if matches!(narrowed.drive(findings.statement), Drive::Ordered(_)) =>
-        {
+        ValidateStatement::MergedPage if matches!(drive, Drive::Ordered(_)) => {
             // The part's documents are read once, in path order, and each
             // seeks every kind read at its path, so the one arm is already in
             // the merge's order, and only the findings of one document are
             // ordered among themselves.
             assert!(!findings.kinds.is_empty(), "a merged read reads a kind");
-            let arm = compose_arm(findings, &narrowed, findings.kinds, &mut binder);
-            let ordered = ordering(&narrowed, findings.statement, MERGE_PATH);
+            let arm = compose_arm(findings, &narrowed, drive, findings.kinds, &mut binder);
+            let ordered = ordering(drive, MERGE_PATH);
             let limit = limit(&mut binder);
             format!(
                 "{arm}\n                     ORDER BY {ordered}, {MERGE_POSITION}, {MERGE_ID}\n                     LIMIT {limit}"
@@ -421,7 +443,13 @@ pub(crate) fn compose_findings(findings: &Findings<'_>) -> (String, Vec<Value>) 
                 .kinds
                 .iter()
                 .map(|kind| {
-                    compose_arm(findings, &narrowed, std::slice::from_ref(kind), &mut binder)
+                    compose_arm(
+                        findings,
+                        &narrowed,
+                        drive,
+                        std::slice::from_ref(kind),
+                        &mut binder,
+                    )
                 })
                 .collect();
             let arms = arms.join("\n                     UNION ALL\n                     ");
@@ -441,12 +469,13 @@ pub(crate) fn compose_findings(findings: &Findings<'_>) -> (String, Vec<Value>) 
             }
         }
         ValidateStatement::Summary | ValidateStatement::RuleSummary => {
-            let arm = compose_arm(findings, &narrowed, findings.kinds, &mut binder);
+            let arm = compose_arm(findings, &narrowed, drive, findings.kinds, &mut binder);
             let (kind, severity) = (seeked.column("kind"), seeked.column("severity"));
             format!(
                 "{arm}\n                     GROUP BY {kind}, {severity}\n                     ORDER BY {kind}, {severity}"
             )
         }
+        ValidateStatement::Verdict => compose_verdict(findings, &narrowed, &mut binder),
         ValidateStatement::RuleSets => {
             unreachable!("the rule sets are read by `compose_rule_sets`")
         }
@@ -457,11 +486,41 @@ pub(crate) fn compose_findings(findings: &Findings<'_>) -> (String, Vec<Value>) 
 /// The terms ordering a page's findings by their path in the answer order:
 /// the driving source's own columns where an ordered part drives it, which
 /// hand the documents back in that order, and `column`'s otherwise.
-fn ordering(narrowed: &Narrowed<'_>, statement: ValidateStatement, column: &str) -> String {
-    match narrowed.drive(statement) {
+fn ordering(drive: Drive, column: &str) -> String {
+    match drive {
         Drive::Ordered(_) => "dv.folded, dv.path".to_string(),
         Drive::Tested | Drive::Matched(_) => answer_ordering(column, ""),
+        Drive::ErrorCandidates => unreachable!("a verdict does not order its candidates"),
     }
+}
+
+/// With a keeping document part, try a few errors before investing in its
+/// matched set. `EXISTS` stops the compound at the first accepted path. If
+/// the prefix misses, the offset seek checks for any untested candidate and
+/// `CASE` runs the document drive only when there is one.
+fn compose_verdict(
+    findings: &Findings<'_>,
+    narrowed: &Narrowed<'_>,
+    binder: &mut Binder,
+) -> String {
+    const ERROR_PREFIX: usize = 16;
+    let arm =
+        |drive, binder: &mut Binder| compose_arm(findings, narrowed, drive, findings.kinds, binder);
+    if !narrowed.driven {
+        return format!("SELECT EXISTS ({})", arm(Drive::Tested, binder));
+    }
+
+    let candidates = arm(Drive::ErrorCandidates, binder);
+    let tested = matching_document_at("candidate.path", &narrowed.documents, binder);
+    let matched = arm(Drive::Matched(None), binder);
+    format!(
+        "SELECT EXISTS (
+            SELECT 1 FROM ({candidates} LIMIT {ERROR_PREFIX}) AS candidate
+            WHERE {tested}
+            UNION ALL
+            SELECT 1 WHERE CASE WHEN ({candidates} LIMIT 1 OFFSET {ERROR_PREFIX}) IS NOT NULL
+                                THEN ({matched} LIMIT 1) END)"
+    )
 }
 
 /// One arm of a statement: a `SELECT` of `kinds` — the one kind of a page's
@@ -513,15 +572,14 @@ fn ordering(narrowed: &Narrowed<'_>, statement: ValidateStatement, column: &str)
 fn compose_arm(
     findings: &Findings<'_>,
     narrowed: &Narrowed<'_>,
+    drive: Drive,
     kinds: &[&str],
     binder: &mut Binder,
 ) -> String {
     let statement = findings.statement;
-    let drive = narrowed.drive(statement);
     let Narrowed {
         parts, documents, ..
     } = narrowed;
-    let on_a_document = !documents.is_empty();
     let rows = matches!(
         statement,
         ValidateStatement::KindPage
@@ -541,7 +599,21 @@ fn compose_arm(
             ),
         "a window is read off one kind's or one rule's page"
     );
-    let seeked = Seeked::of(ruled);
+    // With more than one kind, a cell seek for every (document, kind)
+    // pair repeats the same path lookup even for kinds with no findings.
+    // A single kind can keep its covering seek.
+    let by_path = statement == ValidateStatement::Verdict
+        && matches!(drive, Drive::Matched(_))
+        && kinds.len() > 1;
+    let seeked = if by_path {
+        Seeked {
+            table: "findings",
+            alias: "vf",
+            id: "vf.id",
+        }
+    } else {
+        Seeked::of(ruled)
+    };
     let (table, seek, id) = (seeked.table, seeked.alias, seeked.id);
     let column = |name: &str| seeked.column(name);
 
@@ -551,11 +623,12 @@ fn compose_arm(
         binder.bind(Value::Text(findings.fingerprint.to_string()))
     )];
     if let Some(rule) = findings.rule {
-        conditions.push(format!(
-            "{} = {}",
-            column("rule"),
-            binder.bind(Value::Text(rule.to_string()))
-        ));
+        let rule = binder.bind(Value::Text(rule.to_string()));
+        conditions.push(if by_path {
+            format!("EXISTS (SELECT 1 FROM finding_rules AS vr WHERE vr.finding = {id} AND vr.rule = {rule})")
+        } else {
+            format!("{} = {rule}", column("rule"))
+        });
     }
     match (rows, kinds) {
         (true, [kind]) => conditions.push(format!(
@@ -769,21 +842,22 @@ fn compose_arm(
         // path order, so a summary's cell stays covered at each document. The
         // bytewise equality matches a finding to the document at its exact
         // path.
-        format!(
-            "FROM documents AS dv
+        if by_path {
+            format!(
+                "FROM documents AS dv
+                     CROSS JOIN {table} AS {seek} INDEXED BY findings_path
+                         ON {path_column} = dv.path"
+            )
+        } else {
+            format!(
+                "FROM documents AS dv
                      CROSS JOIN {table} AS {seek}
                          ON {path_column} = dv.path COLLATE NOCASE AND {path_column} = dv.path{reached}"
-        )
+            )
+        }
     } else {
-        if on_a_document {
-            let tested: Vec<String> = std::iter::once(format!("dv.path = {path_column}"))
-                .chain(documents.iter().map(|filter| filter.test("dv.id", binder)))
-                .collect();
-            conditions.push(format!(
-                "EXISTS (SELECT 1 FROM documents AS dv
-                     WHERE {})",
-                tested.join("\n                       AND ")
-            ));
+        if drive == Drive::Tested && !documents.is_empty() {
+            conditions.push(matching_document_at(&path_column, documents, binder));
         }
         format!("FROM {table} AS {seek}{reached}")
     };
@@ -807,6 +881,8 @@ fn compose_arm(
         ValidateStatement::Summary | ValidateStatement::RuleSummary => {
             format!("{}, {}, COUNT(*)", column("kind"), column("severity"))
         }
+        ValidateStatement::Verdict if drive == Drive::ErrorCandidates => path_column,
+        ValidateStatement::Verdict => "1".to_string(),
         ValidateStatement::RuleSets => {
             unreachable!("the rule sets are read by `compose_rule_sets`")
         }
@@ -814,6 +890,19 @@ fn compose_arm(
     format!(
         "SELECT {selected} {from}
                      WHERE {conditions}"
+    )
+}
+
+/// A finding subject satisfies document parts only if a matching document
+/// stands at its exact path.
+fn matching_document_at(path: &str, documents: &[&Filter], binder: &mut Binder) -> String {
+    let tested: Vec<String> = std::iter::once(format!("dv.path = {path}"))
+        .chain(documents.iter().map(|filter| filter.test("dv.id", binder)))
+        .collect();
+    format!(
+        "EXISTS (SELECT 1 FROM documents AS dv
+                     WHERE {})",
+        tested.join("\n                       AND ")
     )
 }
 

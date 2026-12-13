@@ -40,6 +40,7 @@ use norn_wire::{
 use sha2::{Digest, Sha256};
 
 mod batch;
+mod verdict;
 
 // ---- fixtures ----
 
@@ -1200,6 +1201,7 @@ fn statement_barred_by(statement: ValidateStatement) -> &'static str {
         ValidateStatement::DocumentTail => {
             "batch::a_documents_tail_merges_one_seek_per_kind_at_one_path"
         }
+        ValidateStatement::Verdict => "verdict::the_verdict_seeks_the_error_cells_and_stops_at_one",
     }
 }
 

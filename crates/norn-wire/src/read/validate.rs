@@ -26,6 +26,15 @@
 //! answered with an empty page, because an empty page would say the rule
 //! holds everywhere.
 //!
+//! **Both shapes carry the selection's error verdict.** `has_errors` answers
+//! whether an error-severity finding stands anywhere the request selects —
+//! every predicate, kind, severity floor and rule applied — independently of
+//! the page's bound and cursor: every page of one selection and its summary
+//! answer the same verdict, read on the snapshot the report was answered
+//! from, so an error on an earlier or a later page is reported on this one.
+//! An unsatisfied part is reported alongside the verdict, even when it
+//! excludes every finding. It takes precedence in the CLI exit status.
+//!
 //! **A resolution predicate is not applicable.** `resolves` answers which
 //! documents a target names, which is a `find`; a `validate` carrying one is
 //! answered with the findings it earned and reports the part as
@@ -200,28 +209,51 @@ pub enum ValidateReport {
         /// Every rule set the page's rows cite, each once, in the order of its
         /// identity; empty where no row cites one.
         rule_sets: Vec<RuleSet>,
+        /// Whether an error-severity finding stands anywhere the request
+        /// selects, on this page or any other.
+        has_errors: bool,
     },
     /// How many findings stand, one tally per kind and severity.
     #[non_exhaustive]
     Summary {
         /// The tallies, one per kind and severity some finding stands under.
         by_kind: Vec<KindTally>,
+        /// Whether an error-severity finding stands anywhere the request
+        /// selects: an error tally, answered by its own existence read.
+        has_errors: bool,
     },
 }
 
 impl ValidateReport {
-    /// The findings themselves, with the rule sets their rows cite.
-    pub fn findings(page: Page<FindingRow>, rule_sets: impl IntoIterator<Item = RuleSet>) -> Self {
+    /// The findings themselves, with the rule sets their rows cite and
+    /// whether an error stands anywhere the request selects.
+    pub fn findings(
+        page: Page<FindingRow>,
+        rule_sets: impl IntoIterator<Item = RuleSet>,
+        has_errors: bool,
+    ) -> Self {
         ValidateReport::Findings {
             page,
             rule_sets: rule_sets.into_iter().collect(),
+            has_errors,
         }
     }
 
-    /// The tally of them, `by_kind`.
-    pub fn summary(by_kind: impl IntoIterator<Item = KindTally>) -> Self {
+    /// The tally of them, `by_kind`, and whether an error stands anywhere the
+    /// request selects.
+    pub fn summary(by_kind: impl IntoIterator<Item = KindTally>, has_errors: bool) -> Self {
         ValidateReport::Summary {
             by_kind: by_kind.into_iter().collect(),
+            has_errors,
+        }
+    }
+
+    /// Whether an error-severity finding stands anywhere the request
+    /// selects, whichever shape answers it.
+    pub const fn has_errors(&self) -> bool {
+        match self {
+            ValidateReport::Findings { has_errors, .. }
+            | ValidateReport::Summary { has_errors, .. } => *has_errors,
         }
     }
 }
@@ -229,7 +261,8 @@ impl ValidateReport {
 /// What a `validate` request carries.
 ///
 /// A validate answers the findings standing over a vault, as rows or as one
-/// tally per kind and severity. A `resolves` predicate is answered with the
+/// tally per kind and severity, and either way whether an error stands
+/// anywhere it selects. A `resolves` predicate is answered with the
 /// findings the rest of the request earned and reported back as the
 /// unsatisfied part `resolves_not_applicable`. A `rule` narrows either to the
 /// findings citing that rule.

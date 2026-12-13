@@ -1164,7 +1164,12 @@ snapshot pins — and runs no rule and emits no plan. It answers a page of findi
 order on every root — the order a find answers paths in — and a path's findings by their
 position, the ordinal of the link each is about with a finding about the document ahead of
 every link's; or a summary of one tally per kind and severity, which is one aggregate and is
-not paged. The position is a generated column, the ordinal with `NULL` read as `-1`, because a
+not paged. Both shapes report whether any error matches the filters, kinds, severity
+floor and rule. Every page and summary for the same selection and snapshot shares this
+verdict. The store runs one existence statement on that snapshot unless the filters
+already exclude every finding or the store can reuse an identical verdict as described
+below. An unsatisfied part is reported alongside the verdict.
+The position is a generated column, the ordinal with `NULL` read as `-1`, because a
 row-value seek that reaches a `NULL` passes no row. A link holds at most one finding under one
 fingerprint, a partial unique index refusing a second, so only findings about the document
 share a position at one path. Its conjunction is compiled by the same
@@ -1187,7 +1192,7 @@ names a value. **A validate may select the findings citing one rule**: the rule
 composes with the kinds, a severity floor, a path part, a document part and paging, a
 summary tallies only the findings citing it, and a rule the pinned declaration does not
 declare is refused as `vault/unknown-rule` naming it rather than answered with an empty page.
-It names seven statements under the same discipline, each
+It names eight statements under the same discipline, each
 carrying a plan bar with a negative control and held by a census to exactly one bar: a
 kind's page, a seek of `(fingerprint, kind)` in `(path COLLATE NOCASE, path, position, id)` order past
 the page's position on all four — of `(fingerprint, kind, severity)` where a severity floor admits one
@@ -1208,20 +1213,48 @@ page and a rule's summary, the same two seeks one column further in — `(finger
 kind[, severity])` over the finding-to-rule rows, which hold one row per finding and rule it
 cites with the finding's key copied beside the rule in the findings' order — each rule row
 of a page reaching its finding by row id and a rule's summary reading neither; the rule
-sets a page cites, one primary-key seek per set; and the two reads of a repair batch, which
-the next paragraph describes. A work bar
+sets a page cites, one primary-key seek per set; the verdict, one `EXISTS` over the
+summary's cells narrowed to the error severity; and the two reads of a repair batch,
+described below. A work bar
 reads their SQLite counters over two vault sizes: a validate narrowed by kind, severity, a
-path part or a document part costs the same at both and steps through no full scan, on
+fixed path range or a selective document part costs the same at both and steps through no full scan, on
 either root, and so does one selecting a rule together with any of those; a page of a range
 that matches every finding costs the same at both, by kind and by rule alike, and a page
 deep among many findings at one path costs what the page one page in costs; a continuation
 narrowed by any document part matching every document the vault adds, near the start of
 what it matched and near the end, costs the same while the documents it matches grow with
-the vault, counted over every statement its drive ran. On a
+the vault. The bar counts every statement the page's drive and the verdict run. On a
 root that tells spellings apart a path part's folded range also reads the findings at paths
 spelling its prefix in another case, which its glob rejects. A
 payload bar holds that no statement a page or a summary runs, under every narrowing the drain
 reads, reads a document's body, its frontmatter or the full-text body column.
+
+The verdict covers the complete selection. It seeks each error cell through the covering
+`(fingerprint, kind, severity)` index, or `(fingerprint, rule, kind, severity)` for a rule,
+within any path part's folded range. A document predicate tests the document at the
+finding's exact path. When a document predicate can drive from its index, the verdict
+tests up to sixteen error candidates first. If none matches and the error cells hold
+more, the same statement switches to the matched documents. For a single kind it
+seeks that kind's error cell at each document's path. For multiple kinds it seeks
+`findings_path` once per document and checks kind and severity there. A rule filter
+then tests membership by the `(finding, rule)` primary key. The verdict stops at the
+first qualifying error. The work bar grows excluded errors with selective field and
+full-text predicates and grows matched documents where errors are scarce.
+
+A finished store retains its sixteen most recently used verdicts for selections with a
+path or document predicate. A glob without a literal prefix can test every error on
+the first page. Reuse avoids repeating that work on each continuation.
+The store's reader handles can reuse a verdict for the same full selection,
+epoch, write generation and schema pin. Page size and cursor position are independent
+of that selection. Snapshots established during construction compute their own verdicts
+because construction can publish indexed facts without taking a generation. After the
+store commits construction, a new snapshot can reuse a verdict even while the host
+still reports warming. Snapshots with relations still loading always compute their own.
+Standalone findings deletions on a finished store take a generation in their
+transaction when they file no replacements.
+No lock spans verdict SQL, and the counters record only statements
+that ran. The drain work bar grows both the matched warnings and the excluded errors
+while checking that later pages do no further verdict work.
 
 **The same builder reads a repair batch path-first.** Where a validate pages kind-first, a
 repair plans a document at a time, so the builder also answers the findings of the next
@@ -1721,7 +1754,7 @@ contract.
 | `norn-mcp` | **MCP semantics, no transport** — derives ordered, grouped tool definitions and prepared revision-specific list bodies from `norn-wire`; reads each `/mcp` message's envelope as raw fields, classifies its revision from its metadata and headers, answers the constant methods, and composes every JSON-RPC error with its status, gives every tool result its status, and owns the mode-given and bad-arguments refusals and their wording; splices a tool's mode into a call's raw arguments, and composes a wire report or failure into a tool result from its bytes. Pure functions, unit-testable like `norn-text`. Its `serde_json` reads with the workspace's `raw_value` feature. | The derived-renderings owner for the MCP surface; protocol shape quarantined from both orchestration and plumbing. |
 | `norn-serve` | **The HTTP surface and the host process it runs in** — the entry `norn serve` runs, which is the one way a host process starts ([ADR 0053](decisions/0053-one-host-per-channel-started-only-by-norn-serve.md)): the channel lock taken through `norn-config` before any other start-up work, the takeover of an auto-launched host by an explicit start, the bearer token minted at first start, the serving socket on the channel's resolved loopback endpoint, the auto-launched host's idle exit, and the bounded drain on SIGTERM. In front of the routes stand the hello, the one exchange the bearer middleware admits without a bearer ([ADR 0054](decisions/0054-a-client-verifies-the-host-before-it-sends-a-bearer.md)), and the bearer middleware, whose verification and freshness read the token file through `norn-config`. Behind them stand two routes: the native wire route, wire params in and wire reports out, dispatched to `norn-host`; and MCP over Streamable HTTP at `/mcp`, translated by `norn-mcp`. The route's readiness retry is this crate's, and so is the server log: on stderr for a foreground host, and in the channel's private `serve.log` (through `norn-config`) for an auto-launched one. The takeover dial and the drain request are its own too: it runs its own hello and wire route through a minimal HTTP client of its own, so it has no edge to `norn-client` and needs none. Above the protocol, whatever accretes later is this crate's (TLS when a real remote consumer exists, rate limits). It holds no verb logic: it routes, authenticates and translates. The architecture gate holds its dependency edges; that it only routes is held by review, since a dependency graph cannot prove it. Its third-party dependencies — the operating system's random source the token is minted from (`getrandom`), the HMAC the hello answers with (`hmac` over the workspace's `sha2`, which also digests a presented bearer), the constant-time comparison a bearer is checked by (`subtle`), the minimal HTTP client the takeover dial speaks, hyper 1's low-level `client::conn::http1` on the same runtime, and the process calls the standard library does not name (`libc`: the signal mask, `sigwait`, a signal's inherited disposition, descriptor inheritance and `_exit`, in one module, the crate's only `unsafe`) — are declared with a rationale in its manifest; they are not workspace edges and the allowlist does not name them. So is its HTTP stack, hyper 1 on a current-thread tokio runtime. No async type reaches `norn-host`, whose calls run on ordinary threads; that is the lasting rule, and it does not keep tokio and hyper in this crate: `norn-client`'s hello dialer runs on them too. What runs today is the whole host process: the serving settings read, the channel lock taken, waited for and taken over from a verified auto-launched host, the start-bound watchdog, the `default` token minted where the file holds none, the registry read and the host built over it, the port probe, the bind and `listening`; the hello and the bearer middleware in front of every path, behind them the wire route serving every verb through `wire.rs`'s `dispatch` on two fixed blocking pools, `/mcp` serving every served verb as MCP tools in both revisions through the same run, with a per-request wrapper composed from `norn-mcp`'s functions, the drain request, and the counters route under the `counters` feature, which turns on `norn-host`'s `evidence` feature, and forwards `induced-failure` to `norn-host` for the drain-hold tests, which shipped builds leave off; the lock-name recheck, the auto-launched host's idle exit, the signal thread, and the bounded drain every stop runs. Its `serde` dependency reads a mutation's vault off its body before the body is parsed whole. | The serving effect seam; it keeps HTTP-layer growth and the process lifecycle out of the orchestrator. |
 | `norn-console` | **CLI presentation** — adapts Rust Loom's help, output views and diagnostics to shared conventions. Its inputs are generic, with no workspace dependencies. | One rendering boundary independent of the wire vocabulary. |
-| `norn-client` | **Everything outside the host** — argv → wire params; loopback routing to the channel endpoint `norn-config` resolves — the channel default or `config.toml`'s `[endpoint]`, or a `--port` or `--config` for one invocation — with no endpoint file and no discovery handshake; the token read via `norn-config`; the hello, run as the first exchange of every connection it opens and verified before it sends a bearer; auto-launch (connect-or-spawn of `norn serve` with the auto-launch marker — the same artifact's one host entry point, always a separate process — dialing again after a lost launch race); projections of wire reports onto `norn-console` conventions; the stdio-MCP shim (JSON-RPC framing only; the MCP rendering lives in `norn-mcp`; every connection it reopens runs the hello again); the token commands (`norn token add`, `list` and `revoke`), each a request to the host, which mints; and the machine-local verbs: self-update (which takes over an older auto-launched host and asks for an older explicit one to be restarted), service install (whose unit runs `norn serve` and touches no token), `completions`, `manpage`. The CLI provides `serve`, the document reads `find`, `get`, `describe` and grouped `count`, and the seven vault management commands described below, over the connection lifecycle described in [Connecting, launching and waiting](#connecting-launching-and-waiting): auto-launch, re-dial, progress checks, the stall interval and `--timeout`. The client declares them in one Rust Loom grammar, translates inputs directly to wire types and projects answers through `norn-console`. The other client commands are still to come. Its third-party dependencies for the hello — the random source its nonce is drawn from (`getrandom`), the HMAC it checks (`hmac` over the workspace's `sha2`), and the HTTP client stack it dials over, hyper 1's low-level `client::conn::http1` on tokio with `hyper-util` and `http-body-util`, one connection per dial and no pool — are declared with a rationale in its manifest; they are not workspace edges. | The always-routed enforcement seam (see boundary invariant 1). |
+| `norn-client` | **Everything outside the host** — argv → wire params; loopback routing to the channel endpoint `norn-config` resolves — the channel default or `config.toml`'s `[endpoint]`, or a `--port` or `--config` for one invocation — with no endpoint file and no discovery handshake; the token read via `norn-config`; the hello, run as the first exchange of every connection it opens and verified before it sends a bearer; auto-launch (connect-or-spawn of `norn serve` with the auto-launch marker — the same artifact's one host entry point, always a separate process — dialing again after a lost launch race); projections of wire reports onto `norn-console` conventions; the stdio-MCP shim (JSON-RPC framing only; the MCP rendering lives in `norn-mcp`; every connection it reopens runs the hello again); the token commands (`norn token add`, `list` and `revoke`), each a request to the host, which mints; and the machine-local verbs: self-update (which takes over an older auto-launched host and asks for an older explicit one to be restarted), service install (whose unit runs `norn serve` and touches no token), `completions`, `manpage`. The CLI provides `serve`, the document reads `find`, `get`, `describe`, grouped `count` and `validate`, and the seven vault management commands described below, over the connection lifecycle described in [Connecting, launching and waiting](#connecting-launching-and-waiting): auto-launch, re-dial, progress checks, the stall interval and `--timeout`. The client declares them in one Rust Loom grammar, translates inputs directly to wire types and projects answers through `norn-console`. The other client commands are still to come. Its third-party dependencies for the hello — the random source its nonce is drawn from (`getrandom`), the HMAC it checks (`hmac` over the workspace's `sha2`), and the HTTP client stack it dials over, hyper 1's low-level `client::conn::http1` on tokio with `hyper-util` and `http-body-util`, one connection per dial and no pool — are declared with a rationale in its manifest; they are not workspace edges. | The always-routed enforcement seam (see boundary invariant 1). |
 | `norn` (bin) | **Composition root only** — wires `norn-serve` and `norn-client` into the single shipped artifact. `norn-client` parses argv; a `serve` command is handed to `norn-serve`'s entry, which runs the host process in this process — a process entry, not a request — and every other command runs in `norn-client`. The two crates share no type, so the parsed `serve` arguments cross here field by field. Its build script captures the build identity — the package version and the source commit, `-dirty` when the work tree had changes, `+unknown` without git — which the bin hands to `norn-serve` as a string for `norn-serve` to wrap in `norn-wire`'s `BuildIdentity`; `norn-client` takes it the same way once the CLI's dialer compares the hello's build. Its `counters` feature turns on `norn-serve/counters`, so a test or nightly build of the binary serves the counters route; a shipped build leaves it off. Its `induced-failure` feature forwards to `norn-serve` so the drain-hold process tests can hold an apply at a write stage; a shipped build leaves it off too. | Distribution: one artifact for self-update, service install and auto-launch alike, each of which runs `norn serve`. |
 | `norn-fixtures` (dev) | **The deterministic vault generator** — the same `(profile, seed)` produces the same tree, byte for byte, up to the filesystem's own filename normalization. Six realism knobs: body-length distribution, ambiguity-class size `k`, link density, directory shape (tree depth and fan-out, root placement, placement skew, leaf-name shape), non-Markdown clutter, symbolic links by species (in-vault file, in-vault directory, dangling, outbound); heading density is a field of body shape, and document count is the profile's own scale. A profile asking for symbolic links **refuses to generate** where one cannot be created — asked of the build before the target is touched, and of the filesystem under the output directory before the tree is written — rather than emitting a tree without them. Self-contained leaf; its writer is its own. See [ADR 0002](decisions/0002-fixture-determinism-and-calibration.md). | Shared by tests, per-PR gates, and the soak lane; never ships. Writing temp trees is its job, so (with testkit) it holds use-site allows for the filesystem rule. |
 | `norn-testkit` (dev) | **Assertion helpers and harness scaffolding** — counter, `EXPLAIN`, work-bar and size-independence assertions; the two-store equivalence comparator and the operational-validity leg beside it, with the fidelity seam a comparison's verdict is recorded through; the derived-rows digest a pinned corpus derived from zero is held to beside the derivation version; the churn driver, whose seeded workload families a host suite applies to a live tree; corpus activation gating; regression-registry loading and its dormancy gate; the Layer 2 certification machinery — the case inventory and its reconciliation, the suite-manifest digest, the reader that turns a lane's suite logs into a record's case lines, and the qualification record's type; the architecture gate; the build-subject guard, whose build script records testkit's own OPT_LEVEL and effective rustflags as the workspace proxy and whose runtime scan refuses profile and optimization overrides. It also owns the non-shipping `norn-process` command. That command registers one development process group before it releases the workload and removes the group on every controlled end. Suites execute as integration tests in the crates they exercise, and a suite whose subject is workspace-wide data lives with that data in the `norn` bin package: the argv corpus, which additionally needs the built binary cargo only makes reachable there, the regression registry, and the certification inventory. | Enforcement machinery lives once: helpers here, suites with the subjects they exercise. |
@@ -2228,15 +2261,21 @@ that verified connection. No bearer crosses before verification. How it finds, s
 waits on the host is [Connecting, launching and waiting](#connecting-launching-and-waiting).
 
 `norn --vault NAME count --by status` sends one typed `CountParams` to the existing
-host over its verified connection, as `find`, `get` and `describe` send their own
-params. The CLI selects the registration by name without scanning the registry or
+host over its verified connection, as `find`, `get`, `describe` and `validate` send
+their own params. The CLI selects the registration by name without scanning the registry or
 reading vault files. A Ready host dispatches once. A single invocation returns one
 page and never drains the next. The human view distinguishes an absent value from
 literal text and reports continuations without summing overlapping groups; `count`
 without `--by` answers the match total as one ungrouped tally. `get` answers a
 structured record, the section or block its target's anchor names, or one bounded
 page of one nested collection, and labels a body or collection cut to fit the row
-with its full size. It is not a Markdown export.
+with its full size. It is not a Markdown export. `validate` answers one page of
+findings, or with `--summary` one unpaged tally per kind and severity, narrowed by the
+shared filters and by `--kind`, `--severity` and `--rule`. Its exit follows the report's
+error verdict over the whole selection, not the page: 4 when the request was fully
+honored and errors stand, 3 when a part is unsatisfied even where errors stand, and 0
+otherwise. The report is written in full on 3 and 4, and the human view states the
+verdict on its own line.
 
 The read grammar in `norn-client`'s `grammar` module is shared option sets that
 translate directly to wire types before connecting: filters (`--eq`, `--not-eq`,
@@ -2283,8 +2322,9 @@ the client omits the copyable command.
 JSON preserves the complete wire answer. JSON Lines emits each page row as
 `{"type":"row","row":…}`, then one `{"type":"meta","meta":…}` containing the answer
 with only the page's row array removed, even for an empty page. A `get` record,
-section or block is one line. Unsatisfied requests still
-produce an answer on stdout and exit 3. In either machine format, failures write
+section or block, and a `validate` summary, is one line. Unsatisfied requests still
+produce an answer on stdout and exit 3, and a fully honored `validate` whose selection
+holds errors produces its report and exits 4. In either machine format, failures write
 one JSON line to stderr. A host refusal carries `error` and `class`, matching MCP
 structured content. Local errors use Loom's diagnostic format.
 

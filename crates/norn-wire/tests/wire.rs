@@ -3870,19 +3870,23 @@ mod round_trip {
     /// Every shape a `validate` answers with.
     fn validate_reports() -> Vec<ValidateReport> {
         vec![
-            ValidateReport::findings(Page::new(vec![finding_row()], None, vec![]), []),
+            ValidateReport::findings(Page::new(vec![finding_row()], None, vec![]), [], true),
             ValidateReport::findings(
                 Page::new(vec![rule_finding_row()], None, vec![]),
                 [
                     RuleSet::new(3, ["tasks".to_string(), "open-tasks".to_string()])
                         .expect("a rule set"),
                 ],
+                false,
             ),
-            ValidateReport::summary([KindTally::new(
-                FindingKind::UndeclaredTag,
-                Severity::Warning,
-                3,
-            )]),
+            ValidateReport::summary(
+                [KindTally::new(
+                    FindingKind::UndeclaredTag,
+                    Severity::Warning,
+                    3,
+                )],
+                false,
+            ),
         ]
     }
 
@@ -11955,6 +11959,54 @@ mod warming_progress {
             "full_text",
         ]) {
             assert_eq!(serde_json::to_value(step).unwrap(), spelled);
+        }
+    }
+}
+
+mod validate_verdict {
+    use norn_wire::{FindingKind, KindTally, Page, Severity, ValidateReport};
+    use serde_json::{Value, json};
+
+    /// **Both shapes of a validate carry its error verdict**, a required
+    /// boolean beside the rows or the tallies, so a reader never takes an
+    /// absent verdict for a clean one.
+    #[test]
+    fn both_validate_shapes_carry_a_required_error_verdict() {
+        let findings = ValidateReport::findings(Page::new(vec![], None, vec![]), [], true);
+        assert_eq!(
+            serde_json::to_value(&findings).unwrap(),
+            json!({"shape":"findings","page":{"rows":[],"next":null,"moved":[]},
+                "rule_sets":[],"has_errors":true})
+        );
+        let summary = ValidateReport::summary(
+            [KindTally::new(
+                FindingKind::UndeclaredTag,
+                Severity::Warning,
+                3,
+            )],
+            false,
+        );
+        let wire = serde_json::to_value(&summary).unwrap();
+        assert_eq!(wire["has_errors"], false);
+        assert_eq!(
+            serde_json::from_value::<ValidateReport>(wire.clone()).unwrap(),
+            summary
+        );
+
+        let mut unjudged = wire;
+        unjudged.as_object_mut().unwrap().remove("has_errors");
+        assert!(serde_json::from_value::<ValidateReport>(unjudged).is_err());
+
+        let schema = serde_json::to_value(schemars::schema_for!(ValidateReport)).unwrap();
+        let shapes = schema["oneOf"].as_array().expect("one branch per shape");
+        assert_eq!(shapes.len(), 2);
+        for shape in shapes {
+            assert_eq!(
+                shape["properties"]["has_errors"]["type"], "boolean",
+                "{shape}"
+            );
+            let required: Vec<&Value> = shape["required"].as_array().unwrap().iter().collect();
+            assert!(required.contains(&&json!("has_errors")), "{shape}");
         }
     }
 }
