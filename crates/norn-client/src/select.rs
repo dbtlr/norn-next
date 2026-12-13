@@ -1,0 +1,107 @@
+//! Which registered vault a vault-scoped command addresses.
+//!
+//! An explicit `--vault NAME` selects that registration with no lookup.
+//! Otherwise the host resolves the working directory, or the `-C DIR`
+//! directory, on the command's verified connection (ADR 0033). The client
+//! never reads the registry or a vault to decide: it sends the directory as
+//! the process sees it, and the host judges containment on canonical paths.
+//!
+//! A directory no registration contains is missing (21), naming the
+//! directory and the setup command. A resolution the host refuses, such as
+//! two registrations over one root, keeps its refusal: it is not evidence
+//! that the directory is unregistered.
+
+use std::path::PathBuf;
+
+use loomcli_core::{Context, Error, Failure, FatalError};
+use norn_console::literal;
+use norn_wire::{Directory, ResolveParams, ResolveReport, VaultName, Verb};
+
+use super::dispatch::{Effect, Link, shell_word, unavailable};
+use super::{Globals, usage};
+
+/// A vault-scoped command's selection, checked before any connection.
+pub(crate) enum Selection<'a> {
+    Named(VaultName),
+    Directory(Directory, &'a Globals),
+}
+
+impl<'a> Selection<'a> {
+    /// The explicit name, or else the directory to resolve.
+    pub(crate) fn of<I, R>(ctx: &Context<I, R>, globals: &'a Globals) -> Result<Self, Error> {
+        match named(globals)? {
+            Some(name) => Ok(Selection::Named(name)),
+            None => Ok(Selection::Directory(directory(ctx, globals)?, globals)),
+        }
+    }
+
+    /// The selected registration's name, resolving a directory on `link`.
+    pub(crate) async fn name(self, link: &mut Link) -> Result<VaultName, Error> {
+        let (directory, globals) = match self {
+            Selection::Named(name) => return Ok(name),
+            Selection::Directory(directory, globals) => (directory, globals),
+        };
+        let params = ResolveParams::new(directory.clone());
+        match link
+            .call::<_, ResolveReport>(Verb::VaultResolve, &params, Effect::Reads)
+            .await?
+        {
+            ResolveReport::Registered { registration, .. } => Ok(registration.name),
+            ResolveReport::None { suggested_name, .. } => {
+                Err(unregistered(&directory, &suggested_name, globals))
+            }
+            _ => Err(unavailable(
+                "The host answered with a resolution this build cannot read.",
+            )),
+        }
+    }
+}
+
+/// The `--vault` name, checked locally.
+pub(crate) fn named(globals: &Globals) -> Result<Option<VaultName>, Error> {
+    globals
+        .vault
+        .as_deref()
+        .map(|name| VaultName::new(name).map_err(|e| usage(literal(&e.to_string()))))
+        .transpose()
+}
+
+/// The directory a command works from: `-C DIR`, or the process's own.
+pub(crate) fn working_directory<I, R>(ctx: &Context<I, R>, globals: &Globals) -> PathBuf {
+    globals
+        .directory
+        .clone()
+        .unwrap_or_else(|| ctx.host.cwd.clone())
+}
+
+/// [`working_directory`], as the absolute UTF-8 directory the wire carries.
+pub(crate) fn directory<I, R>(ctx: &Context<I, R>, globals: &Globals) -> Result<Directory, Error> {
+    Directory::new(working_directory(ctx, globals)).map_err(|e| usage(literal(&e.to_string())))
+}
+
+/// Only offer a copyable command when the paths survive terminal rendering.
+pub(crate) fn setup(directory: &Directory, globals: &Globals) -> String {
+    if let Some(command) = globals.invocation()
+        && norn_console::copyable(directory.as_str())
+    {
+        return format!("Run {command} -C {} init", shell_word(directory.as_str()));
+    }
+    "Run init from that directory with the same endpoint options.".to_owned()
+}
+
+#[derive(Debug, Failure)]
+#[failure(code = "unregistered", exit_code = 21)]
+struct Unregistered {
+    #[failure(base)]
+    base: FatalError,
+}
+
+fn unregistered(directory: &Directory, suggested: &VaultName, globals: &Globals) -> Error {
+    Error::from_failure(Unregistered {
+        base: FatalError::new(literal(&format!(
+            "No registered vault contains {}. Suggested name: \"{suggested}\". {}",
+            directory.as_str(),
+            setup(directory, globals)
+        ))),
+    })
+}

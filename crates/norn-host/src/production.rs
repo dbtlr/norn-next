@@ -12124,6 +12124,9 @@ mod tests {
 
             #[cfg(unix)]
             {
+                // On macOS the next fixture needs the same exclusive watcher
+                // lease. Stop the first host before giving up its fixture.
+                drop((_lease, host, f));
                 let f = Fixture::new("status-links");
                 std::os::unix::fs::symlink("elsewhere.md", f.vault().join("away.md")).unwrap();
                 let (host, name, _lease) = ready_host(&f, fixture_ops(&f));

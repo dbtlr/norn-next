@@ -1030,6 +1030,7 @@ dependencies = [
  "norn-console",
  "norn-testkit",
  "norn-wire",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",

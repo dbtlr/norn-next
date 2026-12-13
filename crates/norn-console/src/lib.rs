@@ -11,7 +11,7 @@ use loomcli_core::{
     Activation, Error, Failure, FatalError, MiddlewareContext, Next, NoOptions, Outcome, Plugin,
     ResultViews, View, ViewContext, escape, escape_control_characters,
 };
-use loomcli_plugins::format::{json, jsonl, jsonl_mapped};
+use loomcli_plugins::format::{json, json_mapped, jsonl, jsonl_mapped};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -21,6 +21,12 @@ pub use loomcli_plugins::table::{Column, TableConfig, table};
 /// Quote terminal and markup control characters in a value supplied as data.
 pub fn literal(value: &str) -> String {
     escape(&escape_control_characters(value))
+}
+
+/// Whether the terminal can show this word without replacing any characters.
+/// The shell cannot recover an original path from display escapes.
+pub fn copyable(value: &str) -> bool {
+    escape_control_characters(value) == value
 }
 
 /// Supply both machine views so the formatter cannot project away metadata.
@@ -45,6 +51,19 @@ pub fn page_views<T: Serialize + 'static>(
                     .collect::<Vec<_>>()
             }),
         )
+}
+
+/// Views for one unpaged host report: the human text, and the report itself
+/// as one JSON object or one JSON Lines line. `machine` picks the report out
+/// of a result that carries local context for the human view.
+pub fn report_views<T: Serialize + 'static, M: Serialize + 'static>(
+    human: impl Fn(&T, &ViewContext) -> Result<String, Error> + Send + Sync + 'static,
+    machine: impl Fn(&T) -> M + Clone + Send + Sync + 'static,
+) -> ResultViews<T> {
+    ResultViews::new()
+        .view("table", View::new(human))
+        .view("json", json_mapped(machine.clone()))
+        .view("jsonl", jsonl_mapped(machine))
 }
 
 /// A domain refusal preserves its typed payload instead of reducing it to

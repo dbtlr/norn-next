@@ -914,3 +914,6 @@ mod counted {
 
 #[path = "serve_wire/cli.rs"]
 mod cli;
+
+#[path = "serve_wire/vault_cli.rs"]
+mod vault_cli;

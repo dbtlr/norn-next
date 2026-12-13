@@ -21,7 +21,10 @@ use norn_config::machine::settings::{
 use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 
 mod count;
+mod dispatch;
 pub mod hello;
+mod select;
+mod vault;
 
 /// The only arguments that cross from the client to the host entry.
 #[derive(Clone)]
@@ -33,10 +36,10 @@ pub struct ServeArgs {
 
 /// Loom validates the native word, but its normalized path would collapse
 /// `link/..` before the filesystem has followed `link`. Keep those components
-/// for the settings reader and for any suggested start command.
-struct SettingsPath;
+/// for the settings reader, the host's resolution and any suggested command.
+pub(crate) struct NativePath;
 
-impl Validator for SettingsPath {
+impl Validator for NativePath {
     type Output = PathBuf;
 
     fn validate(&self, input: &str, context: &ValidationContext) -> Result<PathBuf, Vec<Issue>> {
@@ -58,16 +61,19 @@ impl Validator for SettingsPath {
 }
 
 #[derive(Inputs)]
-struct Globals {
+pub(crate) struct Globals {
     /// Read host settings from this file instead of the channel default.
-    #[option(validate = SettingsPath)]
+    #[option(validate = NativePath)]
     config: Option<PathBuf>,
     /// Override the loopback port for this invocation (1–65535).
     #[option(validate = port())]
     port: Option<u16>,
-    /// Select a registered vault by name for a read.
+    /// Select a registered vault by name.
     #[option]
     vault: Option<String>,
+    /// Work from this directory instead of the current one.
+    #[option(short = 'C', short_only, validate = NativePath)]
+    directory: Option<PathBuf>,
 }
 
 #[derive(Inputs)]
@@ -76,7 +82,7 @@ struct HostOptions {
     auto_launched: bool,
 }
 
-fn usage(message: impl Into<String>) -> Error {
+pub(crate) fn usage(message: impl Into<String>) -> Error {
     Error::from_failure(InputError::new(message.into(), vec![]))
 }
 
@@ -165,11 +171,14 @@ pub fn run(
     let root_help = HelpCommandFacts::new()
         .details(
             "Start the host with serve. Use --config or --port to select its endpoint. \
+            A vault command uses --vault NAME, or the registered vault containing the \
+            working directory; -C DIR resolves DIR instead. \
             Use --help after a command for examples.",
         )
         .examples([
             CommandExample::new("serve"),
             CommandExample::new("count --vault notes --by status"),
+            CommandExample::new("vault list"),
         ]);
     let app = Application::new("norn")
         .plugins((
@@ -182,7 +191,8 @@ pub fn run(
         .extend([HELP_COMMAND.value(root_help)])
         .globals::<Globals>()
         .command(serve_command(host.clone()))
-        .command(count::command(build, status.clone()));
+        .command(count::command(dispatch::Client::new(build, status.clone())))
+        .command(vault::command(dispatch::Client::new(build, status.clone())));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
