@@ -31,11 +31,28 @@ schema file or watch backend, `vault reload` activates edited control files
 registration without touching its documents. `vault status` without
 `--vault` summarizes every registration.
 
-## Count documents by field
+## Read documents
 
 Select a registered vault by name or run inside one. `-C DIR` selects the
-vault containing `DIR`. For example, to count notes by their status and then
-restrict the count to articles, run
+vault containing `DIR`. Use `describe` to inspect the available fields,
+`find` to list matching documents, and `get` to read a document or section.
+
+```sh
+norn --vault notes describe --facets observed_field
+norn --vault notes find --eq type:note --col status --limit 20
+norn --vault notes get 'projects/plan#Next steps'
+norn --vault notes get projects/plan --collection links --limit 10
+```
+
+Use `--col field:body` for a frontmatter field named `body`. The built-in
+`--col body` selects document text. When a body or nested collection is
+truncated, the human view shows its full size.
+
+## Count documents
+
+Omit `--by` to count matching documents. Repeat it to group by multiple
+keys. Use `--by tag` for vault tags and `--by field:tag` for a frontmatter
+field named `tag`.
 
 ```sh
 norn --vault notes count --by status

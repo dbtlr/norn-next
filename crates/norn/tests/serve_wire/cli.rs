@@ -357,7 +357,10 @@ fn machine_pages_preserve_metadata_even_when_empty_or_unsatisfied() {
     assert_eq!(first["report"]["rows"].as_array().unwrap().len(), 1);
     let cursor = &first["report"]["next"];
     assert!(!cursor.is_null());
-    let next = run(&["--cursor", &cursor.to_string()], 0);
+    let next = run(&["--cursor", cursor.as_str().unwrap()], 0);
+    // Earlier count output supplied a JSON string, including its quotes.
+    let quoted = run(&["--cursor", &cursor.to_string()], 0);
+    assert_eq!(quoted["report"]["rows"], next["report"]["rows"]);
     assert_ne!(first["report"]["rows"], next["report"]["rows"]);
     assert!(next["report"]["next"].is_null());
     for (pair, exit) in [("status:unknown", 0), ("unknown:value", 3)] {
