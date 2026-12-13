@@ -4940,6 +4940,7 @@ mod round_trip {
     /// Every fault a plan's own shape has.
     fn plan_faults() -> Vec<PlanFault> {
         vec![
+            PlanFault::NotMigration {},
             PlanFault::duplicate_id(operation_id("edit-a"), vec![0, 3]),
             PlanFault::unknown_requirement(2, operation_id("make-z")),
             PlanFault::requires_cycle(vec![1, 2]),
@@ -6465,6 +6466,24 @@ mod round_trip {
                     serde_json::from_str::<MigrateParams>(refused).is_err(),
                     "{refused} read as a migrate request"
                 );
+            }
+        }
+        // The optional guard can only be a complete resolved plan. In
+        // particular, null must not turn confirmation into a direct apply.
+        {
+            let request = |expected| {
+                serde_json::json!({
+                    "vault":{"by":"name","name":"notes"}, "mode":"apply", "expected":expected
+                })
+            };
+            let guarded = request(serde_json::to_value(a_bare_resolved_plan()).unwrap());
+            let params: MigrateParams = serde_json::from_value(guarded.clone()).unwrap();
+            assert_eq!(serde_json::to_value(params).unwrap(), guarded);
+            for invalid in [
+                serde_json::Value::Null,
+                serde_json::to_value(an_authored_plan()).unwrap(),
+            ] {
+                assert!(serde_json::from_value::<MigrateParams>(request(invalid)).is_err());
             }
         }
         // a_migrate_report_is_migrated_or_already_current

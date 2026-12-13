@@ -128,19 +128,21 @@ the report. A successful check with no matching errors exits 0.
 
 ## Preview and approve changes
 
-`new`, `set`, `edit`, `move`, `delete`, `rewrite-wikilink` and `apply` preview
-without writing under `--dry-run` and apply directly under `--yes`. Choose at
-most one. Otherwise, when stdin and stderr are terminals, the CLI previews
-on stderr and asks whether to apply that exact plan. Enter declines with
-exit 5. Redirecting stdout or choosing JSON keeps this behavior. In CI,
-with `--no-input`, or without both terminals, the default is a preview.
+`new`, `set`, `edit`, `move`, `delete`, `rewrite-wikilink`, `repair`, `apply` and
+`vault migrate` preview without writing under `--dry-run` and apply directly
+under `--yes`. Choose at most one. Otherwise, when stdin and stderr are
+terminals, the CLI previews on stderr and asks whether to apply that exact
+plan. Enter declines with exit 5. Redirecting stdout or choosing JSON keeps
+this behavior. In CI, with `--no-input`, or without both terminals, the
+default is a preview.
 A successful preview exits 0. A plan with nothing left to change needs no
 confirmation.
 
-The document commands accept repeated `--condition` options, each a JSON
-author condition. `--force` allows and reports new schema violations. It
+Document changes accept repeated `--condition` options, each a JSON author
+condition. `--force` allows and reports new schema violations. It
 grants no approval and leaves all other checks in place. For `apply`, these
-settings come from the plan.
+settings come from the plan. The host supplies the conditions for `repair`
+and `vault migrate`. Neither command accepts `--force` or `--condition`.
 
 ## Create documents
 
@@ -227,6 +229,42 @@ frontmatter. A missing OLD selects broken wikilinks to that path. Give
 whole document targets without anchors. The destination must resolve to
 one document. Each rewritten link keeps its own anchor, title and embed marker.
 
+## Repair findings
+
+`repair` plans one batch of fixes. Narrow the selection with the same
+document filters, `--kind`, `--severity` and `--rule` as `validate`. The
+host refuses an unsupported selection before planning any changes.
+
+```sh
+norn --vault notes repair --rule tasks --threshold declared --limit 20 --dry-run
+norn --vault notes repair --kind link/broken --threshold suggested --dry-run
+```
+
+The default threshold, `derived`, includes fixes declared in the schema
+and fixes with a unique answer. Use `declared` for schema fixes alone.
+Review guesses carefully before approving a batch with `suggested`.
+The report explains skipped fixes and lists any schema advisories separately.
+An advisory never changes a file.
+
+`--limit` counts findings. A batch includes every selected finding in its
+last document, even if that exceeds the limit. Repeat the selection with
+`--cursor` and the value from `report.plan.provenance.cursor` to continue
+after that document. Approving the preview applies only the plan shown.
+
+## Migrate control files
+
+`norn --vault notes vault migrate --dry-run` checks the registered schema
+and vault configuration. Missing files stay absent. Both formats are
+current in this build, so an attached vault with readable, current files
+answers `already_current` without a prompt.
+
+When a migration is available, confirmation applies the exact preview.
+A changed registration, different rewrite or changed target set stops
+the migration. The host reloads the vault after a successful write. If
+activation fails, the report keeps both the applied change and
+`reload_refused`. The exit code reflects the refusal. Check the files and
+use `norn --vault notes vault reload` to activate them.
+
 ## Apply a saved plan
 
 Save the `report.plan` object from a JSON preview intact, preserving map
@@ -248,6 +286,9 @@ save `error.detail.plan` to preview what remains. Exit 7 means the write
 outcome is unknown. Inspect the affected files before deciding whether to
 apply a recovered plan. Repeating the original operations requests a new
 change. Even a resolved plan can reapply a change someone has since undone.
+For a migration, a previewed plan sits at `report.plan` inside the
+`migrated` result. If you recover control files with `apply`, run
+`vault reload` separately to activate them.
 
 ## Help and connections
 

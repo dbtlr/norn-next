@@ -4,14 +4,23 @@ use std::collections::{HashMap, HashSet};
 use loomcli_core::{Error, ViewContext};
 use norn_console::literal;
 use norn_wire::{
-    AmbiguousEnd, ApplyReport, Backlinks, ChangesetOutcome, ErrorDetail, ErrorEnvelope, Forecast,
-    LinkAdvisory, LinkFamily, OperationKind, PlanCondition, RefusedCheck, ResolvedPlan, Resolves,
-    SchemaViolation, TargetResult, UnresolvedReason, Verb,
+    AmbiguousEnd, ApplyReport, Backlinks, ChangesetOutcome, ControlFile, DocumentPath, ErrorDetail,
+    ErrorEnvelope, Forecast, LinkAdvisory, LinkFamily, OperationKind, PlanCondition, RefusedCheck,
+    RepairAdvisories, ResolvedPlan, Resolves, SchemaViolation, TargetResult, UnresolvedReason,
+    ValueHead, VaultAddress, Verb,
 };
 use serde::Serialize;
 
 use super::{Answer, changes};
-use crate::reads::{notes, target_hint};
+use crate::reads::{continuation, notes, target_hint};
+
+fn value_text(head: &ValueHead) -> String {
+    let mut text = raw(&head.text());
+    if head.is_truncated() {
+        text.push_str(" (truncated)");
+    }
+    text
+}
 
 fn violation_text(violation: &SchemaViolation) -> String {
     let mut text = violation.message.trim_end_matches('.').to_owned();
@@ -19,10 +28,8 @@ fn violation_text(violation: &SchemaViolation) -> String {
         text.push_str(&format!(" ({})", raw(target)));
     }
     if let Some(head) = &violation.value {
-        text.push_str(&format!(" {}", raw(&head.text())));
-        if head.is_truncated() {
-            text.push_str(" (truncated)");
-        }
+        text.push(' ');
+        text.push_str(&value_text(head));
     }
     text.push('.');
     text
@@ -46,7 +53,13 @@ pub(crate) fn recovery(error: &ErrorEnvelope) -> Option<&ResolvedPlan> {
     }
 }
 
-pub(super) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
+fn writes_controls(plan: &ResolvedPlan) -> bool {
+    plan.operations
+        .iter()
+        .any(|op| matches!(op.kind, OperationKind::WriteControlFile { .. }))
+}
+
+pub(crate) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
     match error.detail() {
         ErrorDetail::ApplyNotRun { cause, .. } => Some(format!(
             "Cause: {} ({}).",
@@ -57,12 +70,16 @@ pub(super) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
             Some("The write outcome is unknown. Do not repeat the original operations.".into())
         }
         ErrorDetail::PlanInterrupted {
+            plan,
             landed,
             cause,
             forced,
             ..
         } => {
             let mut text = format!("Landed: {}. Cause: {}.", raw(landed), raw(cause));
+            if writes_controls(plan) {
+                text.push_str(" After finishing the plan with apply, run vault reload on the same vault to activate the control files.");
+            }
             for violation in forced {
                 text.push_str(&format!(
                     " Warning: forced schema violation. {}",
@@ -176,6 +193,9 @@ fn operation(kind: &OperationKind) -> String {
         OperationKind::PopFrontmatter { field, value, .. } => {
             format!("Remove {} from {}", raw(value), raw(field))
         }
+        OperationKind::WriteControlFile { file, content } => {
+            format!("Write control file {} with {}", raw(file), raw(content))
+        }
         OperationKind::CreateDocument { path, content } => {
             format!("Create {} with {}", raw(path), raw(content))
         }
@@ -187,6 +207,35 @@ fn operation(kind: &OperationKind) -> String {
             format!("Move folder {} to {}", raw(from), raw(to))
         }
         OperationKind::MoveDocument { from, to } => format!("Move {} to {}", raw(from), raw(to)),
+        OperationKind::RewriteLink {
+            path,
+            syntax,
+            from,
+            to,
+        } => format!(
+            "{}  Rewrite {} {} to {}",
+            raw(path),
+            family(*syntax),
+            raw(from),
+            raw(to)
+        ),
+        OperationKind::RewriteAnchor {
+            path,
+            syntax,
+            address,
+            from,
+            to,
+        } => format!(
+            "{}  Rewrite {} anchor at {} from {} to {}",
+            raw(path),
+            family(*syntax),
+            raw(address),
+            raw(from),
+            raw(to)
+        ),
+        OperationKind::RewriteTag { path, from, to } => {
+            format!("{}  Rewrite tag {} to {}", raw(path), raw(from), raw(to))
+        }
         OperationKind::RewriteWikilink { old, new } => {
             format!("Retarget wikilinks from {} to {}", raw(old), raw(new))
         }
@@ -255,7 +304,6 @@ fn operation(kind: &OperationKind) -> String {
             raw(content),
             raw(heading)
         ),
-        _ => raw(kind),
     }
 }
 
@@ -319,6 +367,20 @@ fn link_warnings(text: &mut String, plan: &ResolvedPlan, forecast: &Forecast) {
     }
 }
 
+// The wire's schema path names a role. Only a resolved registration
+// tells us which file the role actually addresses (ADR 0034).
+fn target_name(plan: &ResolvedPlan, path: &DocumentPath) -> String {
+    if path.as_str() == norn_config::IN_VAULT_SCHEMA_PATH {
+        let VaultAddress::Resolved { registration, .. } = &plan.vault else {
+            return "the registered schema".into();
+        };
+        if let Some(source) = &registration.schema_source {
+            return data(source);
+        }
+    }
+    data(path)
+}
+
 fn preview(plan: &ResolvedPlan, forecast: &Forecast) -> String {
     let mut text = format!(
         "Preview for {}. Nothing written.\n",
@@ -366,7 +428,10 @@ fn preview(plan: &ResolvedPlan, forecast: &Forecast) -> String {
             } else {
                 "Pending"
             };
-            text.push_str(&format!("{state} {}\n", data(&transition.path)));
+            text.push_str(&format!(
+                "{state} {}\n",
+                target_name(plan, &transition.path)
+            ));
         }
         if !changes(plan, forecast) {
             return text;
@@ -374,6 +439,11 @@ fn preview(plan: &ResolvedPlan, forecast: &Forecast) -> String {
         text.push_str("Original operations\n");
     }
     for op in &plan.operations {
+        if plan.provenance.is_some()
+            && let Some(id) = &op.id
+        {
+            text.push_str(&format!("{}  ", data(id)));
+        }
         if let Some(path) = op.kind.target().and_then(|target| target.as_path()) {
             text.push_str(&format!("{}  ", data(path)));
         }
@@ -407,10 +477,75 @@ fn preview(plan: &ResolvedPlan, forecast: &Forecast) -> String {
     text
 }
 
+fn repair_notes(text: &mut String, plan: &ResolvedPlan) {
+    let Some(source) = &plan.provenance else {
+        return;
+    };
+    text.push_str(&format!(
+        "Repair from finding generation {}.\n",
+        source.finding_generation
+    ));
+    for citation in &source.citations {
+        for fix in &citation.findings {
+            text.push_str(&format!(
+                "{}  Finding {}  Confidence {}",
+                data(&citation.operation),
+                fix.finding,
+                data(&fix.confidence)
+            ));
+            if let Some(value) = &fix.value {
+                text.push_str("  Original value ");
+                text.push_str(&literal(&value_text(value)));
+            }
+            text.push('\n');
+            for note in &fix.notes {
+                text.push_str(&format!("  {}\n", literal(note)));
+            }
+        }
+    }
+    list(text, "Planning condition", &plan.conditions);
+    list(text, "Skipped finding", &source.skipped);
+    match &source.advisories {
+        Some(RepairAdvisories::Omitted(reason)) => {
+            text.push_str(&format!("Repair advisories omitted ({}).\n", data(reason)));
+        }
+        Some(RepairAdvisories::Computed(head)) => {
+            text.push_str(&format!(
+                "Repair advisories ({} of {}).\n",
+                head.items().len(),
+                head.total()
+            ));
+            list(text, "Advisory", head.items());
+        }
+        Some(other) => text.push_str(&format!("Repair advisories {}\n", data(other))),
+        None => {}
+    }
+    if let Some(remaining) = source.remaining {
+        text.push_str(&format!(
+            "Selected findings outside this batch ({remaining} remaining).\n"
+        ));
+    }
+    text.push_str(&continuation(source.cursor.as_deref(), &[]));
+}
+
 pub(super) fn human(answer: &Answer, _: &ViewContext) -> Result<String, Error> {
-    let (mut text, forced) = match &answer.report {
+    let mut text = apply_text(&answer.report)?;
+    // A standalone apply has no automatic activation step. The migration
+    // command renders its own reload outcome beside the nested report.
+    if let ApplyReport::Applied { plan, .. } = &answer.report
+        && writes_controls(plan)
+    {
+        text.push_str("Run vault reload on the same vault to activate the control files.\n");
+    }
+    text.push_str(&notes(answer));
+    Ok(text)
+}
+
+/// The native landing or forecast, also used inside a control-file report.
+pub(crate) fn apply_text(report: &ApplyReport) -> Result<String, Error> {
+    let (mut text, forced, plan) = match report {
         ApplyReport::Previewed { plan, forecast, .. } => {
-            (preview(plan, forecast), &forecast.forced)
+            (preview(plan, forecast), &forecast.forced, plan)
         }
         ApplyReport::Applied {
             plan,
@@ -443,23 +578,40 @@ pub(super) fn human(answer: &Answer, _: &ViewContext) -> Result<String, Error> {
                     TargetResult::Found => "Already landed",
                     _ => "Applied",
                 };
-                text.push_str(&format!("{result} {}\n", data(&target.path)));
+                text.push_str(&format!("{result} {}\n", target_name(plan, &target.path)));
             }
             list(&mut text, "Created folder", folders_made);
             list(&mut text, "Removed folder", folders_removed);
             if *changeset == ChangesetOutcome::Healing {
                 text.push_str("The index is healing.\n");
             }
-            (text, forced)
+            (text, forced, plan)
         }
         _ => return Err(crate::dispatch::unavailable("Unrecognized apply report.")),
     };
+    // The preview's operation names the role, while the landing already
+    // lists the destination alongside the result.
+    if matches!(report, ApplyReport::Previewed { .. })
+        && let VaultAddress::Resolved { registration, .. } = &plan.vault
+        && let Some(source) = &registration.schema_source
+        && plan.operations.iter().any(|op| {
+            matches!(
+                op.kind,
+                OperationKind::WriteControlFile {
+                    file: ControlFile::Schema,
+                    ..
+                }
+            )
+        })
+    {
+        text.push_str(&format!("Registered schema source {}\n", data(source)));
+    }
+    repair_notes(&mut text, plan);
     for violation in forced {
         text.push_str(&format!(
             "Warning: forced schema violation. {}\n",
             literal(&violation_text(violation))
         ));
     }
-    text.push_str(&notes(answer));
     Ok(text)
 }

@@ -8,8 +8,8 @@ use norn_wire::{
 use serde::Serialize;
 
 mod view;
-pub(super) use view::recovery;
-use view::{human, refusal};
+use view::human;
+pub(super) use view::{apply_text, recovery, refusal};
 
 use super::dispatch::{Client, Effect, Link};
 use super::select::Selection;

@@ -151,7 +151,7 @@ fn unmigratable_control_files_and_unknown_vault_are_refused() {
 
 #[cfg(feature = "induced-failure")]
 mod over_test_ladders {
-    use norn_config::migration::{Format, Ladder, Step};
+    use norn_host::migration_fixture::{config_ladder, schema_ladder};
     use norn_wire::{
         AppliedTarget, ApplyReport, ContentHash, FileState, OperationKind, ResolvedPlan,
         TargetResult,
@@ -163,30 +163,6 @@ mod over_test_ladders {
     const NEW_SCHEMA: &str = "version: 1\n# the owner's note\nfields:\n  status: # renamed by the step\n    type: text\n";
     const OLD_CONFIG: &str = "# engines\n[engine.old]\nlimit = 4 # a bound\n";
     const NEW_CONFIG: &str = "# engines\n[engine.new]\nlimit = 4 # a bound\n";
-
-    fn schema_ladder() -> Ladder {
-        Ladder {
-            format: Format::Yaml,
-            current: 2,
-            version_of: |text| Ok(if text.contains("legacy:") { 1 } else { 2 }),
-            steps: vec![Step {
-                from: 1,
-                rewrite: |text| text.replacen("legacy:", "status:", 1),
-            }],
-        }
-    }
-
-    fn config_ladder() -> Ladder {
-        Ladder {
-            format: Format::Toml,
-            current: 2,
-            version_of: |text| Ok(if text.contains("[engine.old]") { 1 } else { 2 }),
-            steps: vec![Step {
-                from: 1,
-                rewrite: |text| text.replacen("[engine.old]", "[engine.new]", 1),
-            }],
-        }
-    }
 
     fn migrate(
         host: &attach::ServingHost,
@@ -230,6 +206,118 @@ mod over_test_ladders {
             .active_fingerprints
             .expect("the vault serves fingerprints")
             .schema
+    }
+
+    #[test]
+    fn confirmation_requires_the_entire_preview_and_activates_only_that_plan() {
+        let (_sandbox, vault) = a_vault("migrate-confirm", &[(SCHEMA, OLD_SCHEMA)]);
+        let host = vault.host();
+        let _lease = attach::attach_and_wait(&host, vault.name());
+        let plan = previewed(migrate(&host, &vault, ApplyMode::Preview).unwrap());
+        assert!(matches!(plan.vault, VaultAddress::Resolved { .. }));
+        let guarded = |request: &MigrateParams| {
+            host.vault_migrate_with_ladders(request, &schema_ladder(), &config_ladder())
+        };
+        let mut request =
+            MigrateParams::new(plan.vault.clone(), ApplyMode::Preview).with_expected(plan.clone());
+        assert_eq!(previewed(guarded(&request).unwrap()), plan);
+        assert_eq!(read(&vault, SCHEMA).as_deref(), Some(OLD_SCHEMA));
+        request.mode = ApplyMode::Apply;
+        std::fs::write(vault.path().join(CONFIG), OLD_CONFIG).unwrap();
+        assert_eq!(
+            refusal(&guarded(&request).unwrap_err()),
+            (ControlFile::Config, MigrationRefusal::changed())
+        );
+        assert_eq!(read(&vault, CONFIG).as_deref(), Some(OLD_CONFIG));
+        assert_eq!(read(&vault, SCHEMA).as_deref(), Some(OLD_SCHEMA));
+
+        let both = previewed(migrate(&host, &vault, ApplyMode::Preview).unwrap());
+        let confirm = |expected| {
+            guarded(
+                &MigrateParams::new(both.vault.clone(), ApplyMode::Apply).with_expected(expected),
+            )
+        };
+        let edited = format!("{OLD_SCHEMA}# edited after preview\n");
+        std::fs::write(vault.path().join(SCHEMA), &edited).unwrap();
+        assert_eq!(
+            refusal(&confirm(both.clone()).unwrap_err()),
+            (ControlFile::Schema, MigrationRefusal::changed())
+        );
+        assert_eq!(read(&vault, SCHEMA), Some(edited));
+        assert_eq!(read(&vault, CONFIG).as_deref(), Some(OLD_CONFIG));
+        std::fs::write(vault.path().join(SCHEMA), OLD_SCHEMA).unwrap();
+
+        let mut stale_root = both.clone();
+        stale_root.root = norn_wire::RootIdentity::from_device_and_inode(1, 2);
+        assert_eq!(
+            confirm(stale_root).unwrap_err().code(),
+            &ReasonCode::VaultRootChanged
+        );
+        let mut stale = both.clone();
+        let VaultAddress::Resolved { registration, .. } = &mut stale.vault else {
+            unreachable!()
+        };
+        registration.poll_backend = Some(norn_wire::PollBackend::Poll);
+        let named = params(&vault, ApplyMode::Apply).with_expected(stale);
+        assert_eq!(
+            guarded(&named).unwrap_err().code(),
+            &ReasonCode::HostRegistrationChanged
+        );
+
+        for altered in [
+            {
+                let mut p = both.clone();
+                p.force = true;
+                p
+            },
+            {
+                let mut p = both.clone();
+                p.vault = VaultAddress::name(vault.name().clone());
+                p
+            },
+            {
+                let mut p = both.clone();
+                p.operations.clear();
+                p
+            },
+            {
+                let mut p = both.clone();
+                p.transitions.clear();
+                p
+            },
+            {
+                let mut p = both.clone();
+                p.operations[0].kind =
+                    OperationKind::write_control_file(ControlFile::Schema, "version: 1\n");
+                p
+            },
+        ] {
+            assert!(confirm(altered).is_err());
+            assert_eq!(read(&vault, SCHEMA).as_deref(), Some(OLD_SCHEMA));
+            assert_eq!(read(&vault, CONFIG).as_deref(), Some(OLD_CONFIG));
+        }
+        let MigrateReport::Migrated {
+            report,
+            reload_refused,
+            ..
+        } = confirm(both.clone()).unwrap()
+        else {
+            panic!("expected a landing")
+        };
+        assert!(matches!(*report, ApplyReport::Applied { plan, .. } if plan == both));
+        assert_eq!(
+            attach::reload_refusal_once_settled(&host, vault.name(), reload_refused),
+            None
+        );
+        assert_eq!(
+            active_schema(&host, &vault),
+            norn_fs::ContentHash::of(NEW_SCHEMA.as_bytes())
+        );
+        assert_eq!(read(&vault, CONFIG).as_deref(), Some(NEW_CONFIG));
+        assert!(
+            confirm(both.clone()).is_err(),
+            "a now-empty migration cannot replace the approved one"
+        );
     }
 
     /// Preview plans both rewrites deterministically without writing; apply lands

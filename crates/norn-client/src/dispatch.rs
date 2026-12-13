@@ -556,7 +556,7 @@ fn literal_path(path: &Path) -> String {
 
 /// The exit for a refusal of a request with `effect` (Q23). Write outcomes
 /// take priority over the fault class.
-fn exit(error: &ErrorEnvelope, effect: Effect) -> u8 {
+pub(crate) fn exit(error: &ErrorEnvelope, effect: Effect) -> u8 {
     match (error.code(), effect) {
         (ReasonCode::VaultPlanInterrupted, _) => 6,
         (ReasonCode::HostApplyOutcomeUnknown, _) => 7,

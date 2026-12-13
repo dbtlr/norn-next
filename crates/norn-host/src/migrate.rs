@@ -22,8 +22,9 @@
 //! them.** A plan's before-state is read again when it is previewed, so a
 //! file another writer changed between the migration's read and the preview
 //! is refused as changed rather than planned over: its rewrite was composed
-//! from bytes the file no longer holds. An apply plans afresh within the one
-//! call, as a preview does, and sends that resolved plan; a file changed
+//! from bytes the file no longer holds. A direct apply sends that resolved
+//! plan. With an expected plan the host uses its own preview only to verify
+//! that the supplied plan is still the exact migration. A file changed
 //! after that, before anything landed, refuses the apply by drift, which a
 //! migration answers as changed too, never with the refusal's fresh plan,
 //! whose whole-file content was composed from the bytes that drifted and
@@ -49,7 +50,7 @@ use norn_store::Snapshot;
 use norn_wire::{
     ApplyMode, ApplyReport, AuthoredPlan, ContentHash, ControlFile, ErrorDetail, ErrorEnvelope,
     MigrateParams, MigrateReport, MigrationRefusal, Operation, OperationKind, PlanDocument,
-    RefusedCheck, ResolvedPlan, VaultAddress, VaultName,
+    PlanFault, RefusedCheck, ResolvedPlan, VaultAddress, VaultName,
 };
 
 use crate::apply::{PlanGround, unreadable};
@@ -87,10 +88,52 @@ struct Standing {
     hash: ContentHash,
 }
 
+/// Both files and the registration that determines where each role lands.
+struct Controls {
+    vault: VaultAddress,
+    files: [(ControlFile, Option<Standing>); 2],
+}
+
 /// What planning a migration came to: its preview, or every file current.
 enum Planned {
     Previewed(Box<ResolvedPlan>, norn_wire::Forecast),
     Current,
+}
+
+fn not_migration() -> ErrorEnvelope {
+    ErrorEnvelope::new(
+        "the supplied plan does not match this vault's migration. Preview the migration again",
+        ErrorDetail::plan_invalid(PlanFault::NotMigration {}),
+    )
+}
+
+/// The submitted plan is a precondition, never authority to supply arbitrary
+/// control text. Compare the whole native plan, including roles that joined
+/// or left the migration, before admitting any write.
+fn verify_expected(expected: &ResolvedPlan, planned: &Planned) -> Result<(), ErrorEnvelope> {
+    let current = match planned {
+        Planned::Previewed(plan, _) if plan.as_ref() == expected => return Ok(()),
+        Planned::Previewed(plan, _) if plan.root != expected.root => {
+            return Err(ErrorEnvelope::new(
+                "the plan was resolved against another vault root",
+                ErrorDetail::root_changed(expected.root.clone(), plan.root.clone()),
+            ));
+        }
+        Planned::Previewed(plan, _) => Some(plan.as_ref()),
+        Planned::Current => None,
+    };
+    for file in [ControlFile::Schema, ControlFile::Config] {
+        let before = |plan: &ResolvedPlan| {
+            plan.transitions
+                .iter()
+                .find(|target| &target.path == control_path(file))
+                .map(|target| target.before.clone())
+        };
+        if before(expected) != current.and_then(before) {
+            return Err(refused(file, MigrationRefusal::changed()));
+        }
+    }
+    Err(not_migration())
 }
 
 /// The refusal of `file`, for `reason`, with a message saying so.
@@ -133,8 +176,8 @@ where
     /// control file of the registered vault `params` names that is behind
     /// the version this build reads, or answer that none is.
     ///
-    /// An apply plans afresh, as a preview does, sends that resolved plan,
-    /// and then reloads the vault under what landed, as `vault reload` does.
+    /// An apply sends the verified expected plan, or its own resolved plan
+    /// on direct apply, then reloads the vault under what landed.
     /// A reload that refuses is answered beside the landing, the files on
     /// disk and reported as a reload pending.
     ///
@@ -172,8 +215,25 @@ where
         params: &MigrateParams,
         ladders: &Ladders<'_>,
     ) -> Result<MigrateReport, ErrorEnvelope> {
-        let name = params.vault.registered_name().clone();
-        let (plan, forecast) = match self.plan_migration(&name, &params.vault, ladders)? {
+        // A caller can repeat its original name selection. The plan's
+        // stronger precondition must still govern the very first read.
+        let vault = match params.expected.as_deref() {
+            None => &params.vault,
+            Some(plan) => match &plan.vault {
+                VaultAddress::Resolved { registration, .. }
+                    if params.vault.matches(registration) =>
+                {
+                    &plan.vault
+                }
+                _ => return Err(not_migration()),
+            },
+        };
+        let name = vault.registered_name();
+        let planned = self.plan_migration(name, vault, ladders)?;
+        if let Some(expected) = &params.expected {
+            verify_expected(expected, &planned)?;
+        }
+        let (plan, forecast) = match planned {
             Planned::Current => return Ok(MigrateReport::already_current()),
             Planned::Previewed(plan, forecast) => (*plan, forecast),
         };
@@ -182,8 +242,10 @@ where
                 plan, forecast,
             ))),
             ApplyMode::Apply => {
+                let plan = params.expected.as_deref().cloned().unwrap_or(plan);
+                let vault = plan.vault.clone();
                 let applied = self
-                    .admit_apply(&name, PlanDocument::resolved(plan))?
+                    .admit_apply(name, PlanDocument::resolved(plan))?
                     .wait()
                     .map_err(changed_since)?;
                 // What landed stands whatever the reload answers, so a
@@ -194,7 +256,7 @@ where
                 // admitted, can leave the entry warming over their reconcile;
                 // the reload is then refused not ready with nothing of it run,
                 // and the caller's `vault reload` is what activates them.
-                if let Ok(Err(refused)) = self.selected_reload(&params.vault, false) {
+                if let Ok(Err(refused)) = self.selected_reload(&vault, false) {
                     return Ok(MigrateReport::migrated_reload_refused(
                         applied.report,
                         refused,
@@ -217,7 +279,8 @@ where
         ladders: &Ladders<'_>,
     ) -> Result<Planned, ErrorEnvelope> {
         let mut rewrites = Vec::new();
-        for (file, read) in self.control_files(vault)? {
+        let controls = self.control_files(vault)?;
+        for (file, read) in controls.files {
             let Some(standing) = read else {
                 continue;
             };
@@ -235,7 +298,7 @@ where
             return Ok(Planned::Current);
         }
         let authored = AuthoredPlan::new(
-            vault.clone(),
+            controls.vault,
             rewrites
                 .iter()
                 .map(|rewrite| {
@@ -282,10 +345,7 @@ where
     /// read as a reload reads it, which refuses a source naming nothing.
     /// Something at a control file's path that is no file reads as no
     /// version, which the migration refuses naming it.
-    fn control_files(
-        &self,
-        vault: &VaultAddress,
-    ) -> Result<[(ControlFile, Option<Standing>); 2], ErrorEnvelope> {
+    fn control_files(&self, vault: &VaultAddress) -> Result<Controls, ErrorEnvelope> {
         let name = vault.registered_name();
         let hold = self.selected_read(vault, norn_store::ReadNeed::Source)?;
         hold.reading().answer_reading(name)?;
@@ -300,8 +360,10 @@ where
         ground.standing(name)?;
         let schema = schema_standing(name, ground)?;
         let config = in_vault(name, ground, ControlFile::Config)?;
-        drop(hold);
-        Ok([(ControlFile::Schema, schema), (ControlFile::Config, config)])
+        Ok(Controls {
+            vault: VaultAddress::resolved(hold.registration().clone()),
+            files: [(ControlFile::Schema, schema), (ControlFile::Config, config)],
+        })
     }
 }
 

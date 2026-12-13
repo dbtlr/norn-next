@@ -34,6 +34,7 @@ mod links;
 mod new;
 mod plan;
 mod reads;
+mod repair;
 mod search;
 mod select;
 mod set;
@@ -235,6 +236,7 @@ pub fn run(
         .command(links::move_path(client()))
         .command(links::delete(client()))
         .command(links::rewrite_wikilink(client()))
+        .command(repair::command(client()))
         .command(apply::command(client()))
         .command(vault::command(client()));
     let runtime = tokio::runtime::Builder::new_current_thread()

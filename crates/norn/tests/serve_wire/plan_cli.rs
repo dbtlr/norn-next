@@ -675,3 +675,9 @@ mod documents;
 
 #[path = "plan_cli/links.rs"]
 mod links;
+
+#[path = "plan_cli/repair.rs"]
+mod repair;
+
+#[path = "plan_cli/migrate.rs"]
+mod migrate;

@@ -1,5 +1,5 @@
-//! `norn vault …`: registrations and per-vault control, each one typed wire
-//! request on the shared verified dispatch.
+//! `norn vault …`: registrations and per-vault control over the shared
+//! verified dispatch.
 //!
 //! A command that acts on one registered vault takes `--vault NAME` or
 //! resolves its working directory (`select`). `vault status` naming no vault
@@ -33,6 +33,8 @@ use super::dispatch::{Client, Effect, shell_word};
 use super::select::{self, Selection};
 use super::{Globals, usage};
 
+mod migrate;
+
 const GLOBALS: &str = "See norn --help for global options.";
 
 pub(super) fn command(client: Client) -> GroupCommand {
@@ -49,7 +51,8 @@ pub(super) fn command(client: Client) -> GroupCommand {
         .command(set(client.clone()))
         .command(resolve(client.clone()))
         .command(status(client.clone()))
-        .command(reload(client))
+        .command(reload(client.clone()))
+        .command(migrate::command(client))
 }
 
 fn help(details: &str, examples: &[&str]) -> HelpCommandFacts {
