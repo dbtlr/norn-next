@@ -45,9 +45,10 @@ impl SignalSet {
 /// now on leave those signals pending for `sigwait` rather than running their
 /// default action.
 pub(crate) fn block(set: &SignalSet) -> io::Result<SignalSet> {
-    let mut inherited = MaybeUninit::uninit();
+    // Linux may write only the kernel-sized prefix of libc's sigset_t.
+    let mut inherited = MaybeUninit::<libc::sigset_t>::zeroed();
     // SAFETY: set is initialized. On success pthread_sigmask writes the
-    // calling thread's entire previous mask into inherited.
+    // previous mask and any untouched integer storage stays initialized.
     unsafe {
         let status = libc::pthread_sigmask(libc::SIG_BLOCK, &set.0, inherited.as_mut_ptr());
         if status != 0 {
