@@ -1,162 +1,197 @@
 #![forbid(unsafe_code)]
-//! Everything outside the host.
-//!
-//! The crate map in `docs/architecture.md` gives this crate argv, loopback
-//! routing, the hello's dialer half, auto-launch, the projections onto the
-//! render seam and the machine-local verbs. **It lands carrying only the
-//! `serve` command's argument grammar** — `--port`, `--config` and the hidden
-//! auto-launch marker — the endpoint resolution every dialer will stand on,
-//! and the [`hello`] dialer the 6.3 CLI and stdio shim will open every
-//! connection with. Every other command arrives with the surfaces (6.3).
-//!
-//! [`parse`] reads argv and answers an [`Invocation`]; the composition root
-//! hands a [`Invocation::Serve`] to `norn-serve`'s entry, which this crate has
-//! no edge to (boundary invariant 1). Until `norn-console` exists, a usage
-//! error and `norn serve --help` are clap's stock output.
+//! The shipped command grammar, typed requests and verified loopback client.
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
+use std::io;
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, OnceLock};
 
-use clap::{Args, Parser, Subcommand};
+use loomcli_core::{
+    Activation, Application, Command, Context, Error, FatalError, InputError, InputSchema, Inputs,
+    Issue, MiddlewareContext, Next, NoOptions, Plugin, ValidationContext, Validator,
+};
+use loomcli_validators::{path, port};
 use norn_config::ConfigDirs;
 use norn_config::machine::Endpoint;
-use norn_config::machine::settings::{ServingSettings, SettingsError, SettingsSource};
+use norn_config::machine::settings::{
+    ServingSettings, SettingsError, SettingsSource, SettingsWarning,
+};
+use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 
+mod count;
 pub mod hello;
 
-/// What one invocation of the `norn` binary asks for.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Invocation {
-    /// Run the host process for this channel.
-    Serve(ServeArgs),
-}
-
-/// The `norn serve` arguments, as parsed.
-#[derive(Args, Clone, Debug, Eq, PartialEq)]
+/// The only arguments that cross from the client to the host entry.
+#[derive(Clone)]
 pub struct ServeArgs {
-    /// Listen on this port instead of the configured one, for this invocation.
-    #[arg(
-        long,
-        value_name = "N",
-        value_parser = clap::value_parser!(u16).range(1..),
-        conflicts_with = "auto_launched"
-    )]
-    pub port: Option<u16>,
-    /// Read serving settings from this file instead of the channel's config.toml.
-    // A path is free text, so one beginning with a hyphen is a path rather
-    // than a flag.
-    #[arg(long, value_name = "PATH", allow_hyphen_values = true)]
+    pub port: Option<NonZeroU16>,
     pub config: Option<PathBuf>,
-    /// The auto-launch marker. Hidden: only a client launching a host passes
-    /// it, and such a host binds only its resolved endpoint, which is why it
-    /// conflicts with `--port`.
-    #[arg(long, hide = true)]
     pub auto_launched: bool,
 }
 
-#[derive(Parser, Debug)]
-#[command(name = "norn", about = "Deterministic Markdown vault engine")]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
+/// Loom validates the native word, but its normalized path would collapse
+/// `link/..` before the filesystem has followed `link`. Keep those components
+/// for the settings reader and for any suggested start command.
+struct SettingsPath;
+
+impl Validator for SettingsPath {
+    type Output = PathBuf;
+
+    fn validate(&self, input: &str, context: &ValidationContext) -> Result<PathBuf, Vec<Issue>> {
+        self.validate_os(input.as_ref(), context)
+    }
+
+    fn validate_os(
+        &self,
+        input: &OsStr,
+        context: &ValidationContext,
+    ) -> Result<PathBuf, Vec<Issue>> {
+        path().validate_os(input, context)?;
+        Ok(context.host.cwd.join(input))
+    }
+
+    fn input_schema(&self) -> InputSchema {
+        path().input_schema()
+    }
 }
 
-#[derive(Subcommand, Debug)]
-enum Command {
-    /// Run the host process for this channel.
-    Serve(ServeArgs),
+#[derive(Inputs)]
+struct Globals {
+    /// Read host settings from this file instead of the channel default.
+    #[option(validate = SettingsPath)]
+    config: Option<PathBuf>,
+    /// Override the loopback port for this invocation (1–65535).
+    #[option(validate = port())]
+    port: Option<u16>,
+    /// Select a registered vault by name for a read.
+    #[option]
+    vault: Option<String>,
 }
 
-/// Parse argv (program name first) into an [`Invocation`], or the usage error
-/// or help clap answers with.
-pub fn try_parse<I, T>(args: I) -> Result<Invocation, clap::Error>
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    let cli = Cli::try_parse_from(args)?;
-    Ok(match cli.command {
-        Command::Serve(serve) => Invocation::Serve(serve),
-    })
+#[derive(Inputs)]
+struct HostOptions {
+    #[option(name = "auto-launched", hidden)]
+    auto_launched: bool,
 }
 
-/// Parse argv, or end the process the way clap does: help on stdout with
-/// status 0, a usage error on stderr with status 2.
-pub fn parse<I, T>(args: I) -> Invocation
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    try_parse(args).unwrap_or_else(|error| error.exit())
+fn usage(message: impl Into<String>) -> Error {
+    Error::from_failure(InputError::new(message.into(), vec![]))
 }
 
-/// The endpoint a client dials: the channel default, or `[endpoint]` from the
-/// channel's `config.toml` or from the file `config` names.
+/// The endpoint selected by the channel or an explicit settings file.
 ///
-/// **A dormant carrier for the 6.3 dialer.** Loopback routing and auto-launch
-/// dial this endpoint, and neither is built, so nothing in the shipped binary
-/// calls it yet. It is here now because a host and a client reading one file
-/// must agree, and the one way to keep them agreeing is that both resolve
-/// through the same `norn-config` read; the `norn` package's process suite
-/// holds it to the port `norn serve` listens on from the same file.
+/// The process suite uses this seam to compare with a running host. Layer 6.3
+/// auto-launch will need the endpoint without a port override. The current
+/// connect-only client uses `resolve_endpoint` to collect warnings as well.
 pub fn endpoint(dirs: &ConfigDirs, config: Option<&Path>) -> Result<Endpoint, SettingsError> {
-    let source = config.map_or(SettingsSource::ChannelDefault, SettingsSource::Explicit);
-    ServingSettings::read(dirs, source, None).map(|(settings, _)| settings.endpoint)
+    resolve_endpoint(dirs, config, None).map(|(endpoint, _)| endpoint)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn resolve_endpoint(
+    dirs: &ConfigDirs,
+    config: Option<&Path>,
+    port: Option<NonZeroU16>,
+) -> Result<(Endpoint, Vec<SettingsWarning>), SettingsError> {
+    let source = config.map_or(SettingsSource::ChannelDefault, SettingsSource::Explicit);
+    ServingSettings::read(dirs, source, port)
+        .map(|(settings, warnings)| (settings.endpoint, warnings))
+}
 
-    fn serve(args: &[&str]) -> Result<ServeArgs, clap::Error> {
-        let argv = ["norn", "serve"].iter().chain(args).copied();
-        try_parse(argv).map(|Invocation::Serve(serve)| serve)
-    }
+const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach an option-like \
+    path with --config=-settings.toml. Stop with Ctrl-C to drain active requests. \
+    See norn --help for global options.";
 
-    #[test]
-    fn serve_takes_a_port_and_a_config_path() {
-        assert_eq!(
-            serve(&["--port", "4100", "--config", "/elsewhere/config.toml"]).unwrap(),
-            ServeArgs {
-                port: Some(4100),
-                config: Some(PathBuf::from("/elsewhere/config.toml")),
-                auto_launched: false,
+fn serve_command(result: Arc<OnceLock<ServeArgs>>) -> Command<HostOptions> {
+    Command::new("serve")
+        .description("Run this channel's host in the foreground.")
+        .extend([HELP_COMMAND.value(
+            HelpCommandFacts::new()
+                .details(SERVE_HELP)
+                .examples([CommandExample::new("serve --port 4100")]),
+        )])
+        .inputs::<HostOptions>()
+        .action(move |context: Context<HostOptions>| {
+            let result = result.clone();
+            async move {
+                let globals = context.globals::<Globals>()?;
+                if globals.vault.is_some() {
+                    return Err(usage(
+                        "The host serves all registrations. Remove --vault from serve.",
+                    ));
+                }
+                if context.inputs.auto_launched && globals.port.is_some() {
+                    return Err(usage(
+                        "An automatically launched host cannot override --port.",
+                    ));
+                }
+                let _ = result.set(ServeArgs {
+                    config: globals.config,
+                    port: globals.port.and_then(NonZeroU16::new),
+                    auto_launched: context.inputs.auto_launched,
+                });
+                Ok(())
             }
-        );
-    }
+        })
+}
 
-    #[test]
-    fn a_config_path_may_begin_with_a_hyphen() {
-        assert_eq!(
-            serve(&["--config", "-settings.toml"]).unwrap().config,
-            Some(PathBuf::from("-settings.toml"))
-        );
+/// Return the host arguments after dropping the CLI runtime, or the finished
+/// client's exit code. No worker or signal listener runs before routing.
+pub fn run(
+    build: &'static str,
+    restore: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+) -> Result<ServeArgs, ExitCode> {
+    let status = Arc::new(OnceLock::new());
+    let host = Arc::new(OnceLock::new());
+    let routing = Plugin::new("norn/routing").middleware(
+        Activation::Always,
+        move |ctx: MiddlewareContext<NoOptions>, next: Next| {
+            let is_host = ctx.command.name.as_deref() == Some("serve")
+                && ctx.request.is_some()
+                && !matches!(ctx.option::<Option<bool>>("help"), Ok(Some(true)));
+            let restored = if is_host { Ok(()) } else { restore() };
+            async move {
+                restored.map_err(|e| {
+                    Error::from_failure(FatalError::new(format!(
+                        "Cannot restore client signals: {e}"
+                    )))
+                })?;
+                next.run().await?;
+                Ok(())
+            }
+        },
+    );
+    let root_help = HelpCommandFacts::new()
+        .details(
+            "Start the host with serve. Use --config or --port to select its endpoint. \
+            Use --help after a command for examples.",
+        )
+        .examples([
+            CommandExample::new("serve"),
+            CommandExample::new("count --vault notes --by status"),
+        ]);
+    let app = Application::new("norn")
+        .plugins((
+            routing,
+            norn_console::help(),
+            norn_console::format(),
+            norn_console::refusals(),
+        ))
+        .description("Query and maintain Markdown vaults.")
+        .extend([HELP_COMMAND.value(root_help)])
+        .globals::<Globals>()
+        .command(serve_command(host.clone()))
+        .command(count::command(build, status.clone()));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| ExitCode::FAILURE)?;
+    let code = runtime.block_on(app.run(norn_console::options()));
+    if code.get() != 0 {
+        return Err(code.into());
     }
-
-    #[test]
-    fn port_zero_is_a_usage_error() {
-        let error = serve(&["--port", "0"]).unwrap_err();
-        assert_eq!(error.exit_code(), 2);
-    }
-
-    #[test]
-    fn the_auto_launch_marker_conflicts_with_a_port() {
-        let error = serve(&["--auto-launched", "--port", "4100"]).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
-        assert_eq!(error.exit_code(), 2);
-        assert!(serve(&["--auto-launched"]).unwrap().auto_launched);
-    }
-
-    #[test]
-    fn the_auto_launch_marker_is_hidden_from_help() {
-        let help = serve(&["--help"]).unwrap_err().to_string();
-        assert!(help.contains("--port"), "{help}");
-        assert!(!help.contains("--auto-launched"), "{help}");
-    }
-
-    #[test]
-    fn a_command_other_than_serve_is_a_usage_error() {
-        let error = try_parse(["norn", "find"]).unwrap_err();
-        assert_eq!(error.exit_code(), 2);
-    }
+    host.get()
+        .cloned()
+        .ok_or_else(|| ExitCode::from(status.get().copied().unwrap_or(0)))
 }

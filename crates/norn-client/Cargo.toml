@@ -8,9 +8,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The argument grammar: clap derives the parser, the usage errors and the
-# stock help that stand until the render seam lands.
-clap = { workspace = true }
+# Typed command declarations over the shared presentation adapter.
+loomcli-core.workspace = true
+loomcli-validators.workspace = true
+norn-console = { path = "../norn-console" }
 # The hello's transport: the low-level HTTP/1.1 client the dialer speaks over
 # one connection it owns, so a bearer goes only where that connection's own
 # hello verified. No pooling client: a pooled connection would carry a bearer
@@ -21,9 +22,9 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 # The hello's request body, and the capped read of its answer.
 http-body-util = "0.1.5"
 # The socket the dialer connects with (`SO_REUSEADDR` set once, before the
-# connect) and the task that drives its connection. The caller's runtime runs
-# both; this crate starts none.
-tokio = { version = "1.52", features = ["net", "rt"] }
+# connect) and the task that drives its connection. A single-thread runtime runs
+# CLI routing and bounds the verified connection and the read.
+tokio = { version = "1.52", features = ["net", "rt", "time"] }
 # The operating system's random source the hello's nonce is drawn from.
 getrandom = "0.4"
 # HMAC-SHA256: the hello answer's MAC, verified in constant time under the
