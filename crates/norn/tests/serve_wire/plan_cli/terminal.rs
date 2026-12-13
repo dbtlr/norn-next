@@ -17,7 +17,7 @@ impl Drop for Running {
     }
 }
 
-fn terminal(
+pub(super) fn terminal(
     fixture: &Fixture,
     port: u16,
     args: &[&str],
@@ -413,8 +413,10 @@ fn approving_an_operations_file_uses_the_displayed_plan_even_if_the_file_changes
     let (fixture, served, port, bearer) = host("cli-apply-approve", "");
     let root = a_vault(&fixture, "notes");
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
-    let operations = json!({"plan":"operations","vault":address("notes"),"operations":[
-        {"kind":"create_document","fields":{"path":"new/created.md","content":"# New\n"}}
+    let operations = json!({"plan":"operations","vault":address("notes"),
+        "footnote":"Verify the archive first.","operations":[
+        {"kind":"create_document","fields":{"path":"new/created.md","content":"# New\n"},
+            "footnote":"Keep the draft.\nWait for sync."}
     ]});
     let file = fixture.sandbox.work_dir().join("create.json");
     std::fs::write(&file, operations.to_string()).unwrap();
@@ -427,6 +429,8 @@ fn approving_an_operations_file_uses_the_displayed_plan_even_if_the_file_changes
         Some("y\r"),
         |text| {
             assert!(!root.join("new").exists());
+            assert!(text.contains("Verify the archive first."), "{text}");
+            assert!(text.contains(r"Keep the draft.\nWait for sync."), "{text}");
             assert!(
                 text.contains("Would create folder") && text.contains("new/created.md"),
                 "{text}"

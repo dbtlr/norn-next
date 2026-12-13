@@ -122,7 +122,9 @@ pub(super) async fn document<I, P: Serialize>(
     let address = selection.resolve(&mut link).await?.into_address();
     let params = query(address.clone(), mode);
     let answer: Answer = link
-        .call_with_next_step(verb, &params, Some(&address), Effect::plan(mode), refusal)
+        .call_with_next_step(verb, &params, Some(&address), Effect::plan(mode), |error| {
+            refusal(verb, error)
+        })
         .await?;
     finish(client, ctx, &mut link, approval, answer).await
 }
@@ -167,11 +169,52 @@ pub(super) async fn apply(
             &params,
             Some(params.plan.vault()),
             Effect::plan(mode),
-            refusal,
+            |error| refusal(Verb::Apply, error),
         )
         .await;
     if let (Err(error), PlanDocument::Resolved(plan)) = (&result, &params.plan) {
         link.recover_if_unknown(error, plan).await;
     }
     result
+}
+
+/// A standalone Loom stdin declaration advertises a bare pipe as input.
+/// These commands require explicit --stdin, even with redirected stdin.
+#[derive(Inputs)]
+#[inputs(option_set, exclusive("content", "stdin"))]
+pub(super) struct TextInput {
+    /// Literal text. Use --content=- for a single dash.
+    #[option]
+    content: Option<String>,
+    /// Send UTF-8 text from piped stdin without trimming it.
+    #[option]
+    stdin: bool,
+}
+
+impl TextInput {
+    pub(super) fn provided(&self) -> bool {
+        self.stdin || self.content.is_some()
+    }
+
+    pub(super) async fn read(&self, host: &loomcli_core::Host) -> Result<Option<String>, Error> {
+        if !self.stdin {
+            return Ok(self.content.clone());
+        }
+        if host.terminal.stdin().is_tty {
+            return Err(usage("Pipe text into norn when using --stdin."));
+        }
+        let input = host.stdin();
+        let mut bytes = Vec::new();
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            let n = input.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| usage("Supply valid UTF-8 text on stdin."))
+    }
 }

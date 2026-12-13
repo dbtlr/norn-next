@@ -126,6 +126,46 @@ matching error was found. If the host could only honor part of the request,
 the command exits 3 and keeps both the verdict and the unsatisfied parts in
 the report. A successful check with no matching errors exits 0.
 
+## Preview and approve changes
+
+`new`, `set`, `edit`, `move`, `delete`, `rewrite-wikilink` and `apply` preview
+without writing under `--dry-run` and apply directly under `--yes`. Choose at
+most one. Otherwise, when stdin and stderr are terminals, the CLI previews
+on stderr and asks whether to apply that exact plan. Enter declines with
+exit 5. Redirecting stdout or choosing JSON keeps this behavior. In CI,
+with `--no-input`, or without both terminals, the default is a preview.
+A successful preview exits 0. A plan with nothing left to change needs no
+confirmation.
+
+The document commands accept repeated `--condition` options, each a JSON
+author condition. `--force` allows and reports new schema violations. It
+grants no approval and leaves all other checks in place. For `apply`, these
+settings come from the plan.
+
+## Create documents
+
+Give `new` a vault-relative path and the full document text. The host fills
+required defaults and refuses to overwrite an existing file. Omit the path
+to use a creation rule with `--as`, or omit both to capture in the inbox.
+These forms depend on the vault schema and take text as an optional body.
+
+```sh
+norn --vault notes new projects/plan.md --content '# Plan' --dry-run
+norn --vault notes new --as task --var project=docs --set status=draft
+printf '%s\n' 'Call Sam' | norn --vault notes new --stdin
+```
+
+For rule and inbox fields, repeat `--set FIELD=TEXT` or
+`--set-json FIELD=JSON` in field order. Use one spelling per invocation.
+For a mix of types, use `--set-json` throughout, for example
+`--set-json 'code="001"' --set-json done=false`. Each field and each rule
+variable can appear once.
+
+For both `new` and `edit`, `--content` takes literal text, even a single
+`-`. Only `--stdin` reads piped UTF-8. Attach an option-like value with
+`=` and put option-like paths after `--`, as in
+`norn --vault notes new --content=-draft -- -note.md`.
+
 ## Change frontmatter
 
 `set` takes one vault-relative document path or a set of filters. The host
@@ -144,17 +184,48 @@ list element, `--pop FIELD=JSON` removes all equal elements and `--remove FIELD`
 deletes a field. Use one kind of change per field. Repeating the same
 option preserves order. For example, two `--push` options append values in
 the order given. To combine different operations on one field, put them
-in an authored plan and use `norn apply`. `--condition` takes a
-JSON author condition. `--force` allows and reports new schema violations.
-It grants no approval.
+in an authored plan and use `norn apply`.
 
-Both `set` and `apply` preview without writing under `--dry-run` and apply
-directly under `--yes`. Choose at most one. Otherwise, when stdin and stderr
-are terminals, the CLI previews on stderr and asks whether to apply that
-exact plan. Enter declines with exit 5. Redirecting stdout or choosing JSON
-keeps this behavior. In CI, with `--no-input`, or without both terminals,
-the default is a preview. A successful preview exits 0. A plan with nothing
-left to change needs no confirmation.
+## Edit text
+
+`--replace OLD` requires exactly one occurrence. `--replace-body` keeps the
+frontmatter. To edit a section, give its heading to `--replace-section`,
+`--append-to-section`, `--insert-before-heading` or `--insert-after-heading`.
+Body and section edits use the document's line endings. `--delete-section`
+removes the heading and section and takes no content.
+
+```sh
+norn --vault notes edit projects/plan.md --replace draft --content final
+norn --vault notes edit projects/plan.md --append-to-section Notes --stdin < update.txt
+norn --vault notes edit projects/plan.md \
+  --edit '{"edit":"str_replace","old_str":"Next","new_str":"Done"}' \
+  --edit '{"edit":"append_to_section","heading":"Done","content":"Published\n"}'
+```
+
+Choose one edit option. To compose several, repeat `--edit` with one native
+JSON edit per occurrence, as in the last example. The host applies each
+edit to the previous result and refuses ambiguous or missing matches.
+
+## Move, delete and retarget links
+
+```sh
+norn --vault notes move projects/plan.md archive/summary.md --dry-run
+norn --vault notes move drafts archive/drafts --dry-run
+norn --vault notes delete obsolete.md --rewrite-to projects/current --dry-run
+norn --vault notes rewrite-wikilink 'Old name' 'New name' --dry-run
+```
+
+`move` takes two document paths or two folder paths. A folder move takes
+the documents beneath it. The preview lists other files left behind, link
+rewrites and warnings. `delete` refuses a document with backlinks unless
+you redirect them with `--rewrite-to TARGET` or explicitly leave them as
+written with `--allow-broken-links`.
+
+Moves and redirecting deletes update both Markdown links and wikilinks.
+`rewrite-wikilink OLD NEW` changes only wikilinks, including those in
+frontmatter. A missing OLD selects broken wikilinks to that path. Give
+whole document targets without anchors. The destination must resolve to
+one document. Each rewritten link keeps its own anchor, title and embed marker.
 
 ## Apply a saved plan
 
