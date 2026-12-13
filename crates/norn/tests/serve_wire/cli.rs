@@ -2,7 +2,7 @@
 use super::*;
 use norn_testkit::process::{Outcome, Run, RunStatus};
 
-fn cli(fixture: &Fixture, port: u16, args: &[&str], exit: i32) -> Outcome {
+pub(super) fn cli(fixture: &Fixture, port: u16, args: &[&str], exit: i32) -> Outcome {
     let output = Run::new(&fixture.sandbox, &fixture.binary)
         .args(["--port", &port.to_string()])
         .args(args)

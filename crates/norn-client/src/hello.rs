@@ -1,7 +1,7 @@
 //! The hello, from the dialer's side: the first exchange of every connection
 //! this crate opens to a host, verified before a bearer is sent.
 //!
-//! Every count uses this dialer. The process suite runs the same relay
+//! Every host-bound command dials through it. The process suite runs the same relay
 //! matrix against it and the serving crate's takeover dial.
 //!
 //! **What the two dialers share is `norn-wire`'s**: the request, the reply's

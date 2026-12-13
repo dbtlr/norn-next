@@ -31,7 +31,9 @@ getrandom = "0.4"
 # token the dialer read. Built on the workspace's `sha2`.
 hmac = "0.13"
 sha2 = { workspace = true }
-# The hello's request JSON.
+# The hello's request JSON, and every typed request and answer the shared
+# dispatch sends and reads.
+serde = { workspace = true }
 serde_json = { workspace = true }
 norn-config = { path = "../norn-config" }
 # BuildIdentity and the hello v1 types, the reply's reading and the dialer's
