@@ -49,7 +49,8 @@
 //! store epoch. The vault's own documents, at either root, are never touched.
 //!
 //! The other refusals are `host/unknown-vault` where no such registration
-//! exists, `host/entry-held` where the entry is in use,
+//! exists, `host/registration-changed` for a stale selection,
+//! `host/entry-held` where the entry is in use,
 //! `host/registry-unwritable` where the registry file could not be read or
 //! replaced, and the pre-check codes a register meets where the edit moves the
 //! root: `host/duplicate-root` where another registration already reaches the
@@ -68,7 +69,7 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::address::{PollBackend, SchemaSource, VaultRoot};
+use crate::address::{PollBackend, RegistrationTarget, SchemaSource, VaultRoot};
 use crate::name::VaultName;
 use crate::status::{Published, Registration};
 
@@ -184,7 +185,7 @@ impl<T: JsonSchema + Serialize + DeserializeOwned> Default for VaultReplace<T> {
 #[non_exhaustive]
 pub struct VaultSetParams {
     /// The registration to edit.
-    pub name: VaultName,
+    pub name: RegistrationTarget,
     /// What to do with the root. `keep` leaves it as registered; `set` moves
     /// the registration to the given root. There is no `clear`: a
     /// registration cannot be without a root.
@@ -202,6 +203,11 @@ pub struct VaultSetParams {
 impl VaultSetParams {
     /// An edit of `name` that changes nothing.
     pub const fn new(name: VaultName) -> Self {
+        Self::selected(RegistrationTarget::Name(name))
+    }
+
+    /// Use the selected registration as the subject of the change.
+    pub const fn selected(name: RegistrationTarget) -> Self {
         VaultSetParams {
             name,
             root: VaultReplace::keep(),

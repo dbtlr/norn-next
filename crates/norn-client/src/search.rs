@@ -26,7 +26,7 @@ use norn_console::{
 };
 use norn_wire::{
     Column, Freshness, Hit, HitExplanation, LadderDeclaration, Rung, RungReport, RungSelection,
-    RungSet, Score, SearchParams, SearchReport, VaultAddress, VaultName, Verb,
+    RungSet, Score, SearchParams, SearchReport, VaultAddress, Verb,
 };
 use serde_json::json;
 
@@ -66,7 +66,13 @@ impl Search {
     /// params for whichever vault the selection names.
     fn query(
         &self,
-    ) -> Result<(impl FnOnce(VaultName) -> SearchParams + use<>, Vec<Column>), Error> {
+    ) -> Result<
+        (
+            impl FnOnce(VaultAddress) -> SearchParams + use<>,
+            Vec<Column>,
+        ),
+        Error,
+    > {
         let rungs = self.rungs()?;
         let min_score = self
             .min_score
@@ -83,8 +89,8 @@ impl Search {
         let columns = self.projection.columns()?;
         let PageRequest { limit, after } = self.paging.page()?;
         let (text, explain, shown) = (self.query.clone(), self.explain, columns.clone());
-        let query = move |name| {
-            let mut params = SearchParams::new(VaultAddress::name(name), text)
+        let query = move |vault| {
+            let mut params = SearchParams::new(vault, text)
                 .with_predicates(predicates)
                 .with_rungs(rungs)
                 .with_columns(columns);
@@ -299,6 +305,7 @@ mod tests {
     use crate::grammar::tests::{message, no_filters};
     use norn_wire::Column;
     use norn_wire::Predicate;
+    use norn_wire::VaultName;
 
     fn search(query: &str) -> Search {
         Search {
@@ -324,7 +331,7 @@ mod tests {
         let (query, _) = search
             .query()
             .unwrap_or_else(|error| panic!("{}", message(error)));
-        query(VaultName::new("notes").unwrap())
+        query(VaultAddress::name(VaultName::new("notes").unwrap()))
     }
 
     fn selected(search: &Search) -> RungSelection {

@@ -21,9 +21,8 @@
 //!
 //! **It reports the published demand whole.** An entry on a park reports the
 //! park in its own code, in band, rather than being refused: the park is what
-//! an operator asks a status about. The two answers that are refusals are the
-//! two a status has nothing to report for — a name the host serves nothing
-//! under, and an entry a registration change holds.
+//! an operator asks a status about. An absent name, a changed registration
+//! in a conditional request and an entry held for a registry change refuse.
 //!
 //! The roll-up is computed from the same per-entry statuses, and `doctor`'s
 //! registry half reads the same list, so the three never describe an entry
@@ -134,6 +133,7 @@ impl<O: EntryOps> Host<O> {
     /// A named vault is refused `host/unknown-vault` where the host serves no
     /// entry under the name, and `host/entry-held` while a registration change
     /// — an unregistration or a `vault set` — holds the entry.
+    /// A stale selection is refused as `host/registration-changed`.
     /// Everything else about an entry — a park, an untrusted state, a
     /// read seam that refuses, a reload that failed — is reported in the
     /// status rather than refused. The roll-up refuses nothing.
@@ -141,10 +141,8 @@ impl<O: EntryOps> Host<O> {
         let Some(address) = &params.vault else {
             return Ok(StatusReport::roll_up(RollUp::of(&self.statuses())));
         };
-        let name = address.registered_name();
-        self.observe(name)
+        self.selected_observation(address)
             .map(|observation| StatusReport::vault(self.status_of(observation)))
-            .map_err(|unserved| unserved.answer(name))
     }
 
     /// The status of every entry this host serves, ascending by name: the

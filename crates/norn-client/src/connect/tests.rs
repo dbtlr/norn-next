@@ -80,6 +80,7 @@ struct Fake {
     secret: Vec<u8>,
     script: Box<Script>,
     calls: Mutex<HashMap<String, usize>>,
+    requests: Mutex<Vec<(String, Bytes)>>,
     drains: AtomicUsize,
     /// Stop serving this long after a drain request.
     stop_after_drain: Option<Duration>,
@@ -94,6 +95,7 @@ impl Fake {
             secret: SECRET.to_vec(),
             script: Box::new(script),
             calls: Mutex::default(),
+            requests: Mutex::default(),
             drains: AtomicUsize::new(0),
             stop_after_drain: None,
         }
@@ -183,6 +185,7 @@ async fn answer(
         return reply(202, json!({"version":1,"draining":true}));
     }
     let verb = path.trim_start_matches("/v1/wire/").to_owned();
+    fake.requests.lock().unwrap().push((verb.clone(), body));
     let call = {
         let mut calls = fake.calls.lock().unwrap();
         let count = calls.entry(verb.clone()).or_default();
@@ -1043,4 +1046,53 @@ fn a_stall_while_redialing_reports_the_last_reading() {
         assert_eq!(last, Some(reading(7, 51)));
         assert_eq!(case.counters().draining_redials, 1);
     });
+}
+
+/// A redial retains the original precondition. Even a successful probe for
+/// the same name on a different root cannot authorize another warming retry.
+#[test]
+fn a_redial_and_its_progress_checks_keep_the_resolved_registration() {
+    for same in [false, true] {
+        let case = Case::new("norn-connect-selected");
+        runtime().block_on(async {
+            let fake = Arc::new(Fake::new(move |verb, call| match (verb, call) {
+                ("count", 1) => Reply::Answer(503, draining()),
+                ("count", 2) => Reply::Answer(503, not_ready(reading(7, 50))),
+                ("vault_status", _) => Reply::Answer(200, status(7, 51)),
+                ("count", 3) => Reply::Answer(200, json!({})),
+                _ => panic!("unexpected request: {verb}"),
+            }));
+            let _serving = serve(Arc::clone(&fake), case.address);
+            let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+                .await
+                .map_err(|(_, u)| u)
+                .unwrap();
+            let root = if same { "/vault" } else { "/original" };
+            let address = VaultAddress::resolved(Registration::new(
+                VaultName::new("notes").unwrap(),
+                VaultRoot::new(root).unwrap(),
+            ));
+            let body = serde_json::to_vec(&norn_wire::CountParams::new(address.clone())).unwrap();
+            let answer = connection
+                .exchange(Verb::Count, Bytes::from(body), Some(&address), |_, _| {
+                    std::future::ready(())
+                })
+                .await;
+            if same {
+                assert!(matches!(answer, Ok(Answer::Report(_))), "{answer:?}");
+            } else {
+                let Ok(Answer::Refused(refusal)) = answer else {
+                    panic!("the replacement authorized a retry: {answer:?}")
+                };
+                assert_eq!(refusal.code(), &ReasonCode::HostEntryNotReady);
+            }
+            assert_eq!(fake.calls("count"), if same { 3 } else { 2 });
+            assert_eq!(fake.calls("vault_status"), 1);
+            assert_eq!(case.counters().verified_hellos, 2);
+            for (verb, body) in fake.requests.lock().unwrap().iter() {
+                let value: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(value["vault"], json!(address), "{verb}");
+            }
+        });
+    }
 }

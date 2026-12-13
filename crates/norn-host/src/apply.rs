@@ -1275,9 +1275,7 @@ where
             &dyn Fn(PageRefused) -> ErrorEnvelope,
         ) -> Result<T, ErrorEnvelope>,
     ) -> Result<(AnswerReading, T), ErrorEnvelope> {
-        let hold = self
-            .begin_read(name)
-            .map_err(|refusal| refusal.answer(name))?;
+        let hold = self.selected_read(&vault, norn_store::ReadNeed::Source)?;
         let reading = hold.reading().answer_reading(name)?;
         let ground = planning_ground(&hold, name)?;
         let snapshot = PlanSnapshot::held(vault, hold.snapshot(), hold.content_model());

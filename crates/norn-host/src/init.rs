@@ -71,10 +71,16 @@ use norn_wire::{
 };
 
 use crate::apply::{PlanGround, unreadable};
-use crate::lifecycle::{EntryOps, Host, ReadRefusal, ReadSource, SnapshotSource};
+use crate::lifecycle::{DemandLease, EntryOps, Host, ReadSource, SnapshotSource};
 use crate::planner::control::control_path;
 use crate::planner::view::{Entry, TreeView, VaultView, identity_of};
 use crate::read::{BuildRefused, Built};
+
+/// The selected registration either names a schema or is held through init.
+pub(crate) enum InitAdmission<O: EntryOps> {
+    Elsewhere(norn_wire::SchemaSource),
+    Ready(DemandLease<O>),
+}
 
 /// One frontmatter key the vault's documents carry: how many carry it, and
 /// every container its values sit in, in the vocabulary's order.
@@ -270,20 +276,10 @@ where
     /// entry's untrusted refusal, as a read of it does, not `already_set_up`.
     pub fn init(&self, params: &InitParams) -> Result<InitReport, ErrorEnvelope> {
         let name = params.vault.registered_name().clone();
-        if let Some(source) = self
-            .registrations()
-            .into_iter()
-            .find(|registration| registration.name == name)
-            .and_then(|registration| registration.schema_source)
-        {
-            return Ok(InitReport::schema_elsewhere(source));
-        }
-        // The vault's first build runs in the foreground: init answers once
-        // the vault is `Ready`, or with what ended that build short of it.
-        // The lease holds the vault attached until init has answered.
-        let _serving = self
-            .demand_until_ready(&name)
-            .map_err(|ended| ReadRefusal::NotServing(ended).answer(&name))?;
+        let _serving = match self.admit_init(&params.vault)? {
+            InitAdmission::Elsewhere(source) => return Ok(InitReport::schema_elsewhere(source)),
+            InitAdmission::Ready(lease) => lease,
+        };
         let (plan, forecast) = match self.plan_starter(&name, &params.vault)? {
             Starter::AlreadySetUp(schema) => return Ok(InitReport::already_set_up(schema)),
             Starter::Planned(plan, forecast) => (*plan, forecast),
@@ -313,9 +309,7 @@ where
                 // admitted, can leave the entry warming over its reconcile;
                 // the reload is then refused not ready with nothing of it run,
                 // and the caller's `vault reload` is what activates the schema.
-                if let Err(refusal) = self.reload(&name)
-                    && let Ok(refused) = refusal.answer(&name)
-                {
+                if let Ok(Err(refused)) = self.selected_reload(&params.vault, false) {
                     return Ok(InitReport::scaffolded_reload_refused(
                         applied.report,
                         refused,

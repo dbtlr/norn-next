@@ -26,6 +26,7 @@
 //! that root.
 //!
 //! The refusals are `host/unknown-vault` where no such registration exists,
+//! `host/registration-changed` for a stale selection,
 //! `host/entry-held` where the entry is in use, `host/maintainer-contended`
 //! where another process maintains the derived state,
 //! `host/registry-unwritable` where the registry file could not be read or
@@ -38,6 +39,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::address::RegistrationTarget;
 use crate::name::VaultName;
 
 /// What a `vault unregister` request carries.
@@ -45,7 +47,7 @@ use crate::name::VaultName;
 #[non_exhaustive]
 pub struct UnregisterParams {
     /// The registration to remove.
-    pub name: VaultName,
+    pub name: RegistrationTarget,
     /// Whether to leave the vault's derived state on disk. `false` discards
     /// the derived database, its sidecars and the shadow homes; `true` keeps
     /// all of them where they are.
@@ -55,6 +57,11 @@ pub struct UnregisterParams {
 impl UnregisterParams {
     /// A request to remove `name` and discard its derived state.
     pub const fn new(name: VaultName) -> Self {
+        Self::selected(RegistrationTarget::Name(name))
+    }
+
+    /// Use the selected registration as the subject of the change.
+    pub const fn selected(name: RegistrationTarget) -> Self {
         UnregisterParams {
             name,
             keep_state: false,

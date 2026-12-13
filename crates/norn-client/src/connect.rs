@@ -775,9 +775,7 @@ async fn check(
     };
     *checking = Some(connection);
     match serde_json::from_slice::<StatusReport>(reply.body()).ok()? {
-        StatusReport::Vault { status, .. }
-            if &status.registration.name == vault.registered_name() =>
-        {
+        StatusReport::Vault { status, .. } if vault.matches(&status.registration) => {
             match status.published {
                 Published::State { state, .. } => Some(state),
                 _ => None,

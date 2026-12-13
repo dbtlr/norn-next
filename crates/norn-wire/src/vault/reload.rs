@@ -12,7 +12,8 @@
 //! **A reload carries a vault address, as every vault-scope request does.**
 //!
 //! The refusals are the ones a reload answers with: `host/unknown-vault` for a
-//! name this host serves no vault under, `host/entry-held` for an entry a
+//! name this host serves no vault under, `host/registration-changed` for a
+//! stale selection, `host/entry-held` for an entry a
 //! registration change holds, the park's own code for an entry standing on a
 //! park — `host/duplicate-root`, `host/maintainer-contended`, or
 //! `host/entry-untrusted` for a root the registry cannot read — exactly as

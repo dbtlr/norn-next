@@ -10,7 +10,7 @@
 use loomcli_core::{Context, Error, ValueResult};
 use norn_console::literal;
 use norn_wire::{
-    CandidateHead, Cursor, ErrorDetail, FieldValue, Moved, Unsatisfied, VaultAnswer, VaultName,
+    CandidateHead, Cursor, ErrorDetail, FieldValue, Moved, Unsatisfied, VaultAddress, VaultAnswer,
     Verb,
 };
 use serde::Serialize;
@@ -39,7 +39,7 @@ pub(crate) async fn answer<I, P, T, O>(
     client: &Client,
     ctx: &Context<I, ValueResult<O>>,
     verb: Verb,
-    query: impl FnOnce(VaultName) -> P,
+    query: impl FnOnce(VaultAddress) -> P,
     show: impl FnOnce(VaultAnswer<T>) -> O,
 ) -> Result<(), Error>
 where
@@ -58,7 +58,7 @@ pub(crate) async fn judged<I, P, T, O>(
     client: &Client,
     ctx: &Context<I, ValueResult<O>>,
     verb: Verb,
-    query: impl FnOnce(VaultName) -> P,
+    query: impl FnOnce(VaultAddress) -> P,
     judge: impl FnOnce(&T) -> u8,
     show: impl FnOnce(VaultAnswer<T>) -> O,
 ) -> Result<(), Error>
@@ -70,14 +70,18 @@ where
     let globals = ctx.globals::<Globals>()?;
     let selection = Selection::of(ctx, &globals)?;
     let mut link = client.connect(ctx, &globals).await?;
-    let name = selection.name(&mut link).await?;
+    let address = selection.resolve(&mut link).await?.into_address();
     let answer: VaultAnswer<T> = link
-        .call_with_next_step(verb, &query(name), Effect::of(verb), |error| {
-            match error.detail() {
+        .call_with_next_step(
+            verb,
+            &query(address.clone()),
+            Some(&address),
+            Effect::of(verb),
+            |error| match error.detail() {
                 ErrorDetail::AmbiguousTarget { head, .. } => Some(target_hint(head)),
                 _ => None,
-            }
-        })
+            },
+        )
         .await?;
     let code = if answer.is_complete() {
         judge(&answer.report)

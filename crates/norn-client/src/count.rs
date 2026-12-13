@@ -10,7 +10,7 @@ use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{
     Column, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
 };
-use norn_wire::{CountParams, CountReport, Tally, VaultAddress, VaultName, Verb};
+use norn_wire::{CountParams, CountReport, Tally, VaultAddress, Verb};
 
 #[derive(Inputs)]
 pub(super) struct Count {
@@ -27,12 +27,12 @@ pub(super) struct Count {
 impl Count {
     /// Check every input locally, before any connection, and return the
     /// params for whichever vault the selection names.
-    fn query(&self) -> Result<impl FnOnce(VaultName) -> CountParams + use<>, Error> {
+    fn query(&self) -> Result<impl FnOnce(VaultAddress) -> CountParams + use<>, Error> {
         let by = group_keys(&self.by)?;
         let predicates = self.filters.predicates()?;
         let PageRequest { limit, after } = self.paging.page()?;
-        Ok(move |name| {
-            let mut params = CountParams::new(VaultAddress::name(name))
+        Ok(move |vault| {
+            let mut params = CountParams::new(vault)
                 .with_by(by)
                 .with_predicates(predicates);
             if let Some(limit) = limit {
@@ -122,6 +122,7 @@ mod tests {
     use super::*;
     use crate::grammar::tests::no_filters;
     use norn_wire::GroupKey;
+    use norn_wire::VaultName;
 
     fn count(by: &[&str]) -> Count {
         Count {
@@ -137,14 +138,14 @@ mod tests {
     #[test]
     fn count_groups_by_several_keys_in_order_or_none_for_the_total() {
         let name = VaultName::new("notes").unwrap();
-        let params = count(&["status", "tag"]).query().unwrap()(name.clone());
+        let params = count(&["status", "tag"]).query().unwrap()(VaultAddress::name(name.clone()));
         assert_eq!(
             params,
             CountParams::new(VaultAddress::name(name.clone()))
                 .with_by([GroupKey::field("status"), GroupKey::tag()])
                 .with_limit(2)
         );
-        let total = count(&[]).query().unwrap()(name.clone());
+        let total = count(&[]).query().unwrap()(VaultAddress::name(name.clone()));
         assert!(total.by.is_empty());
     }
 }

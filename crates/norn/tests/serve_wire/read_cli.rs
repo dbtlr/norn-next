@@ -694,3 +694,21 @@ fn a_named_read_on_a_ready_host_dispatches_once() {
     }
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// Selection is an admission condition. It does not change the grouping
+/// or fork a retained count into two unrelated cursor histories.
+#[test]
+fn a_named_and_directory_count_share_one_retained_result() {
+    let (fixture, served, port, _) = served_vault("cli-count-selection");
+    let first = |selection: &[&str]| {
+        let mut args = selection.to_vec();
+        args.extend([
+            "count", "--by", "topic", "--by", "status", "--limit", "1", "--format", "json",
+        ]);
+        json_out(&cli(&fixture, port, &args, 0))
+    };
+    let named = first(&["--vault", "notes"]);
+    assert!(named["report"]["next"].is_string());
+    assert_eq!(first(&["-C", "notes"]), named);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

@@ -143,6 +143,7 @@ fn register(client: Client) -> Command<Register, ValueResult<RegisterReport>> {
                     .call_with_next_step(
                         Verb::VaultRegister,
                         &RegisterParams::new(registration.clone()),
+                        None,
                         Effect::of(Verb::VaultRegister),
                         |error| suggestion(error, &registration, &globals),
                     )
@@ -233,7 +234,8 @@ fn unregister(client: Client) -> Command<Unregister, ValueResult<UnregisterRepor
                     let globals = ctx.globals::<Globals>()?;
                     let selection = Selection::of(&ctx, &globals)?;
                     let mut link = client.connect(&ctx, &globals).await?;
-                    let mut params = UnregisterParams::new(selection.name(&mut link).await?);
+                    let mut params =
+                        UnregisterParams::selected(selection.resolve(&mut link).await?);
                     if ctx.inputs.keep_state {
                         params = params.keeping_state();
                     }
@@ -241,6 +243,7 @@ fn unregister(client: Client) -> Command<Unregister, ValueResult<UnregisterRepor
                         .call_with_next_step(
                             Verb::VaultUnregister,
                             &params,
+                            None,
                             Effect::of(Verb::VaultUnregister),
                             held_guidance,
                         )
@@ -283,6 +286,7 @@ fn list(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<ListRepor
                         .call(
                             Verb::VaultList,
                             &ListParams::new(),
+                            None,
                             Effect::of(Verb::VaultList),
                         )
                         .await?;
@@ -371,12 +375,18 @@ fn set(client: Client) -> Command<Set, ValueResult<VaultSetReport>> {
                 };
                 let selection = Selection::of(&ctx, &globals)?;
                 let mut link = client.connect(&ctx, &globals).await?;
-                let params = VaultSetParams::new(selection.name(&mut link).await?)
+                let params = VaultSetParams::selected(selection.resolve(&mut link).await?)
                     .with_root(root)
                     .with_schema_source(schema_source)
                     .with_poll_backend(poll_backend);
                 let report: VaultSetReport = link
-                    .call_with_next_step(Verb::VaultSet, &params, Effect::of(Verb::VaultSet), held_guidance)
+                    .call_with_next_step(
+                        Verb::VaultSet,
+                        &params,
+                        None,
+                        Effect::of(Verb::VaultSet),
+                        held_guidance,
+                    )
                     .await?;
                 ctx.out.results(report).await?;
                 client.finish(&ctx, 0).await?;
@@ -426,6 +436,7 @@ fn resolve(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<Resolu
                         .call(
                             Verb::VaultResolve,
                             &ResolveParams::new(directory.clone()),
+                            None,
                             Effect::of(Verb::VaultResolve),
                         )
                         .await?;
@@ -484,7 +495,12 @@ fn status(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<StatusR
                     };
                     let mut link = client.connect(&ctx, &globals).await?;
                     let report: StatusReport = link
-                        .call(Verb::VaultStatus, &params, Effect::of(Verb::VaultStatus))
+                        .call(
+                            Verb::VaultStatus,
+                            &params,
+                            params.vault.as_ref(),
+                            Effect::of(Verb::VaultStatus),
+                        )
                         .await?;
                     ctx.out.results(report).await?;
                     client.finish(&ctx, 0).await?;
@@ -570,14 +586,16 @@ fn reload(client: Client) -> Command<Reload, ValueResult<SelectedReload>> {
                 let globals = ctx.globals::<Globals>()?;
                 let selection = Selection::of(&ctx, &globals)?;
                 let mut link = client.connect(&ctx, &globals).await?;
-                let name = selection.name(&mut link).await?;
-                let address = VaultAddress::name(name.clone());
+                let address = selection.resolve(&mut link).await?.into_address();
+                let name = address.registered_name().clone();
                 let (params, effect) = if ctx.inputs.dry_run {
                     (ReloadParams::new(address).dry_run(), Effect::Reads)
                 } else {
                     (ReloadParams::new(address), Effect::of(Verb::VaultReload))
                 };
-                let report: ReloadReport = link.call(Verb::VaultReload, &params, effect).await?;
+                let report: ReloadReport = link
+                    .call(Verb::VaultReload, &params, Some(&params.vault), effect)
+                    .await?;
                 ctx.out.results(SelectedReload { name, report }).await?;
                 client.finish(&ctx, 0).await?;
                 Ok(())

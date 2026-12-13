@@ -14,8 +14,8 @@ use norn_fs::{Batch, Identity, RescanScope, WatchError};
 use norn_store::{ContentModel, StoreReading};
 use norn_wire::{
     AnswerReading, BuildStep, ErrorDetail, ErrorEnvelope, MaintainerIdentity, NotReady,
-    PlanDocument, TrustState, UntrustedReason, VaultAnswer, VaultName, VaultSetParams,
-    WarmingPhase, WatcherLossCause,
+    PlanDocument, RegistrationTarget, TrustState, UntrustedReason, VaultAddress, VaultAnswer,
+    VaultName, VaultSetParams, WarmingPhase, WatcherLossCause,
 };
 
 use crate::apply::PlanGround;
@@ -5569,6 +5569,25 @@ impl<O: EntryOps> Host<O> {
         &self.shared.ops
     }
 
+    /// Select the very handle the request will use. The registration is
+    /// immutable for its lifetime. If a change wins before admission, the
+    /// old handle's gate reports withdrawal, never the replacement's state.
+    fn selected_entry(
+        &self,
+        address: &VaultAddress,
+    ) -> Result<Arc<Entry<O::Attachment>>, ErrorEnvelope> {
+        let name = address.registered_name();
+        let entry = self
+            .shared
+            .entries
+            .get(name)
+            .ok_or_else(|| Unserved::UnknownVault.answer(name))?;
+        if !address.matches(&entry.registration) {
+            return Err(crate::refusal::registration_changed(name));
+        }
+        Ok(entry)
+    }
+
     /// Every registration this host serves at this instant, ascending by name.
     /// The serving set is what answers it, so a vault that joined after
     /// startup is listed and one that left is not.
@@ -5634,6 +5653,25 @@ impl<O: EntryOps> Host<O> {
         Ok((admitted, published))
     }
 
+    /// Both registry mutations call this under the registration lock,
+    /// before withdrawing an entry or touching any derived state.
+    fn registration_to_change(
+        &self,
+        target: &RegistrationTarget,
+    ) -> Result<Arc<Entry<O::Attachment>>, RegistrationRefusal> {
+        let entry = self
+            .shared
+            .entries
+            .get(target.registered_name())
+            .ok_or(RegistrationRefusal::UnknownVault)?;
+        if let RegistrationTarget::Resolved(expected) = target
+            && **expected != entry.registration
+        {
+            return Err(RegistrationRefusal::Changed);
+        }
+        Ok(entry)
+    }
+
     /// Take `name` out of the registry file and the serving set, retiring the
     /// derived state its vault leaves unless `keep_state` keeps it.
     ///
@@ -5663,14 +5701,13 @@ impl<O: EntryOps> Host<O> {
     /// the next attach derives again from the vault.
     pub(crate) fn unregister(
         &self,
-        name: &VaultName,
+        target: &RegistrationTarget,
         keep_state: bool,
     ) -> Result<(), RegistrationRefusal> {
         let shared = &self.shared;
         let _changing = registration_gate(shared);
-        let Some(entry) = shared.entries.get(name) else {
-            return Err(RegistrationRefusal::UnknownVault);
-        };
+        let name = target.registered_name();
+        let entry = self.registration_to_change(target)?;
         let withdrawal = Withdrawal::begin(&entry)?;
         let standing = shared.entries.registrations();
         shared
@@ -5743,10 +5780,8 @@ impl<O: EntryOps> Host<O> {
     ) -> Result<(Registration, Demand), RegistrationRefusal> {
         let shared = &self.shared;
         let _changing = registration_gate(shared);
-        let name = &edit.name;
-        let Some(entry) = shared.entries.get(name) else {
-            return Err(RegistrationRefusal::UnknownVault);
-        };
+        let name = edit.name.registered_name();
+        let entry = self.registration_to_change(&edit.name)?;
         // The entry's standing is answered before anything about the edit, so
         // a held or parked entry is refused in its own terms whether or not
         // the edit changes anything and whatever its root would be refused
@@ -6006,6 +6041,17 @@ impl<O: EntryOps> Host<O> {
         state.observe(&entry.registration)
     }
 
+    pub(crate) fn selected_observation(
+        &self,
+        address: &VaultAddress,
+    ) -> Result<Observation, ErrorEnvelope> {
+        let entry = self.selected_entry(address)?;
+        let state = entry.gate.lock().expect("entry gate poisoned");
+        state
+            .observe(&entry.registration)
+            .map_err(|refusal| refusal.answer(address.registered_name()))
+    }
+
     /// What every entry the set serves stands at, ascending by name: each
     /// one's observation, taken under one hold of its own gate, or an entry
     /// out of service observed in that hold.
@@ -6040,12 +6086,12 @@ impl<O: EntryOps> Host<O> {
     /// what the reload decided about the schema, and the fingerprints it put
     /// into service, which are the ones the entry reports as active from here.
     ///
-    /// [`Host::vault_reload`] answers the `vault reload` verb through this.
+    /// [`Host::vault_reload`] uses the same admission on its selected entry.
     /// Watcher events activate neither control file, so an edited schema
     /// reaches the store's pin only through this reload or through the fresh
     /// read an attach or a recovery leg makes for itself.
     pub fn reload(&self, name: &VaultName) -> Result<ReloadJudgment, ReloadRefusal> {
-        self.request_reload(name, Job::Reload)
+        self.request_reload(self.shared.entries.get(name), Job::Reload)
     }
 
     /// Request one judgment of the vault's reload candidate and wait for it:
@@ -6059,8 +6105,29 @@ impl<O: EntryOps> Host<O> {
     /// no retained diagnostic, and no config delivered. A runtime failure it meets — damaged
     /// derived state, a lost maintainership — is a fact about the entry, and it
     /// applies the policy a reload that met it applies.
+    #[cfg(test)]
     pub(crate) fn judge_reload(&self, name: &VaultName) -> Result<ReloadJudgment, ReloadRefusal> {
-        self.request_reload(name, Job::JudgeReload)
+        self.request_reload(self.shared.entries.get(name), Job::JudgeReload)
+    }
+
+    pub(crate) fn selected_reload(
+        &self,
+        address: &VaultAddress,
+        dry_run: bool,
+    ) -> Result<Result<ReloadJudgment, ErrorEnvelope>, HostError> {
+        let entry = match self.selected_entry(address) {
+            Ok(entry) => entry,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let job = if dry_run {
+            Job::JudgeReload
+        } else {
+            Job::Reload
+        };
+        match self.request_reload(Some(entry), job) {
+            Ok(judgment) => Ok(Ok(judgment)),
+            Err(refusal) => refusal.answer(address.registered_name()).map(Err),
+        }
     }
 
     /// Admit one reload-shaped job against `name`, send it, and wait for its
@@ -6105,12 +6172,11 @@ impl<O: EntryOps> Host<O> {
     /// a job dropped undelivered because the host is shutting down.
     fn request_reload(
         &self,
-        name: &VaultName,
+        entry: Option<Arc<Entry<O::Attachment>>>,
         job: fn(VaultName, u64, ReloadReply) -> Job,
     ) -> Result<ReloadJudgment, ReloadRefusal> {
-        let Some(entry) = self.shared.entries.get(name) else {
-            return Err(ReloadRefusal::Unavailable(Demand::UnknownVault));
-        };
+        let entry = entry.ok_or(ReloadRefusal::Unavailable(Demand::UnknownVault))?;
+        let name = &entry.registration.name;
         let (reply, answer, candidate_read) = ReloadReply::channel();
         let scheduled = {
             let mut state = entry.gate.lock().expect("entry gate poisoned");
@@ -6145,7 +6211,7 @@ impl<O: EntryOps> Host<O> {
             dispatch_pending(&self.shared, &entry).map_err(|_| ReloadRefusal::HostStopped)?;
         }
         answer.recv().unwrap_or_else(|_| {
-            Err(self.unanswered_reload(name, candidate_read.load(Ordering::SeqCst)))
+            Err(self.unanswered_reload(&entry, candidate_read.load(Ordering::SeqCst)))
         })
     }
 
@@ -6155,19 +6221,19 @@ impl<O: EntryOps> Host<O> {
     /// each spelled for whether a leg had begun reading the candidate; a
     /// vault the serving set no longer holds; or a host that is shutting
     /// down.
-    fn unanswered_reload(&self, name: &VaultName, candidate_read: bool) -> ReloadRefusal {
+    fn unanswered_reload(
+        &self,
+        entry: &Entry<O::Attachment>,
+        candidate_read: bool,
+    ) -> ReloadRefusal {
         if self.shared.shutting_down.load(Ordering::SeqCst) {
             return ReloadRefusal::HostStopped;
         }
-        match self.shared.entries.get(name) {
-            Some(entry) => entry
-                .gate
-                .lock()
-                .expect("entry gate poisoned")
-                .reload_stood_down(candidate_read),
-            None if candidate_read => ReloadRefusal::Unreported(Demand::UnknownVault),
-            None => ReloadRefusal::Unavailable(Demand::UnknownVault),
-        }
+        entry
+            .gate
+            .lock()
+            .expect("entry gate poisoned")
+            .reload_stood_down(candidate_read)
     }
 
     /// Admit one apply of `plan` against the vault `name`, and answer the
@@ -6200,9 +6266,8 @@ impl<O: EntryOps> Host<O> {
         name: &VaultName,
         plan: PlanDocument,
     ) -> Result<PendingApply, ErrorEnvelope> {
-        let Some(entry) = self.shared.entries.get(name) else {
-            return Err(ReadRefusal::NotServing(Demand::UnknownVault).answer(name));
-        };
+        let entry = self.selected_entry(plan.vault())?;
+        debug_assert_eq!(name, &entry.registration.name);
         let (reply, answer) = mpsc::sync_channel(1);
         let progress = ApplyProgress::default();
         let dispatch = {
@@ -6512,6 +6577,22 @@ impl<O: EntryOps> Host<O> {
         self.demand(name)
     }
 
+    /// Check the schema location and raise demand on the same entry. Init
+    /// never attaches a registration whose schema lives elsewhere.
+    pub(crate) fn admit_init(
+        &self,
+        vault: &VaultAddress,
+    ) -> Result<crate::init::InitAdmission<O>, ErrorEnvelope> {
+        use crate::init::InitAdmission;
+        let entry = self.selected_entry(vault)?;
+        if let Some(source) = &entry.registration.schema_source {
+            return Ok(InitAdmission::Elsewhere(source.clone()));
+        }
+        self.demand_until_ready(&entry)
+            .map(InitAdmission::Ready)
+            .map_err(|ended| ReadRefusal::NotServing(ended).answer(vault.registered_name()))
+    }
+
     /// Demand `name` and wait, with no bound, until its entry is `Ready`,
     /// answering the lease that holds it there; or answer what the entry
     /// publishes once it stands at anything else with no work under way.
@@ -6531,13 +6612,14 @@ impl<O: EntryOps> Host<O> {
     /// on the gate's signal; an entry that warms and then stands untrusted
     /// refuses reads throughout, so nothing wakes, and the wait re-reads the
     /// entry every [`SERVING_RECHECK`] instead.
-    pub(crate) fn demand_until_ready(&self, name: &VaultName) -> Result<DemandLease<O>, Demand> {
-        let Some(entry) = self.shared.entries.get(name) else {
-            return Err(Demand::UnknownVault);
-        };
+    fn demand_until_ready(
+        &self,
+        entry: &Arc<Entry<O::Attachment>>,
+    ) -> Result<DemandLease<O>, Demand> {
+        let name = &entry.registration.name;
         // The worker pool gone is the host coming down: nothing more runs
         // against the entry, so what it publishes now is the answer.
-        let Ok(lease) = self.demand_entry(name, Arc::clone(&entry)) else {
+        let Ok(lease) = self.demand_entry(name, Arc::clone(entry)) else {
             let state = entry.gate.lock().expect("entry gate poisoned");
             return Err(state.published_demand());
         };
@@ -6681,6 +6763,37 @@ impl<O: EntryOps> Host<O> {
         let Some(entry) = self.shared.entries.get(name) else {
             return Err(ReadRefusal::NotServing(Demand::UnknownVault));
         };
+        self.acquire_query_read(name, entry, need, request)
+    }
+
+    /// The wire read path, including canonical holds used by planning.
+    pub(crate) fn selected_read(
+        &self,
+        address: &VaultAddress,
+        need: norn_store::ReadNeed,
+    ) -> Result<ReadHold<O>, ErrorEnvelope> {
+        self.selected_query_read(address, need, loading::Request::Canonical)
+            .map(loading::QueryHold::into_canonical)
+    }
+
+    pub(crate) fn selected_query_read(
+        &self,
+        address: &VaultAddress,
+        need: norn_store::ReadNeed,
+        request: loading::Request<'_>,
+    ) -> Result<loading::QueryHold<O>, ErrorEnvelope> {
+        let name = address.registered_name();
+        self.acquire_query_read(name, self.selected_entry(address)?, need, request)
+            .map_err(|refusal| refusal.answer(name))
+    }
+
+    fn acquire_query_read(
+        &self,
+        name: &VaultName,
+        entry: Arc<Entry<O::Attachment>>,
+        need: norn_store::ReadNeed,
+        request: loading::Request<'_>,
+    ) -> Result<loading::QueryHold<O>, ReadRefusal> {
         // The bound on every wait this read takes runs from here, as it asks
         // for the gate the first time: the first take is a wait too.
         let deadline = settle_deadline(self.shared.read_settle_bound);
@@ -17154,7 +17267,7 @@ mod tests {
                 "the entry is still held once the coverage is back"
             );
         }
-        host.unregister(&name, true)
+        host.unregister(&RegistrationTarget::Name(name.clone()), true)
             .unwrap_or_else(|refusal| panic!("the unregistration was refused: {refusal:?}"));
 
         drop(host);
@@ -17237,9 +17350,10 @@ mod tests {
             "the {leg} leg gave the coverage back and the recovery the loss owes with it"
         );
         drop(entry);
-        host.unregister(&name, true).unwrap_or_else(|refusal| {
-            panic!("the unregistration after the {leg} leg's loss was refused: {refusal:?}")
-        });
+        host.unregister(&RegistrationTarget::Name(name.clone()), true)
+            .unwrap_or_else(|refusal| {
+                panic!("the unregistration after the {leg} leg's loss was refused: {refusal:?}")
+            });
     }
 
     /// The maintenance leg's site gives back the coverage its drain reported

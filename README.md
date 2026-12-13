@@ -31,6 +31,12 @@ schema file or watch backend, `vault reload` activates edited control files
 registration without touching its documents. `vault status` without
 `--vault` summarizes every registration.
 
+When you select a vault by directory, the command keeps the registration the
+host found, even if it reconnects. If the name now refers to a different
+registration, the command stops with `host/registration-changed` (exit 22).
+Check `norn vault resolve` in the same directory before trying again.
+An explicit `--vault NAME` selects the registration currently serving that name.
+
 ## Read documents
 
 Select a registered vault by name or run inside one. `-C DIR` selects the

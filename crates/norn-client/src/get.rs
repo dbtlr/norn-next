@@ -20,7 +20,7 @@ use norn_console::{
 };
 use norn_wire::{
     BodyText, CollectionPage, CollectionSelector, Content, DocumentRow, GetParams, GetReport,
-    VaultAddress, VaultAnswer, VaultName, Verb,
+    VaultAddress, VaultAnswer, Verb,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -44,7 +44,7 @@ pub(super) struct Get {
 }
 
 impl Get {
-    fn query(&self) -> Result<impl FnOnce(VaultName) -> GetParams + use<>, Error> {
+    fn query(&self) -> Result<impl FnOnce(VaultAddress) -> GetParams + use<>, Error> {
         let target = resolution_target(&self.target, "get")?;
         let columns = self.projection.columns()?;
         let collection = self
@@ -64,8 +64,8 @@ impl Get {
             return Err(usage("Use --col or --collection, not both."));
         }
         let PageRequest { limit, after } = self.paging.page()?;
-        Ok(move |name| {
-            let mut params = GetParams::new(VaultAddress::name(name), target).with_columns(columns);
+        Ok(move |vault| {
+            let mut params = GetParams::new(vault, target).with_columns(columns);
             if let Some(collection) = collection {
                 params = params.with_collection(collection);
             }
@@ -379,6 +379,7 @@ fn capitalized(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use norn_wire::VaultName;
     use norn_wire::{Column, ResolutionTarget};
 
     fn get(target: &str, col: &[&str], collection: Option<&str>, limit: Option<&str>) -> Get {
@@ -402,12 +403,16 @@ mod tests {
         let address = || VaultAddress::name(name.clone());
         let target = |text| ResolutionTarget::new(text).unwrap();
         assert_eq!(
-            get("-dash#Intro", &["status"], None, None).query().unwrap()(name.clone()),
+            get("-dash#Intro", &["status"], None, None).query().unwrap()(VaultAddress::name(
+                name.clone()
+            )),
             GetParams::new(address(), target("-dash#Intro"))
                 .with_columns([Column::field("status")])
         );
         assert_eq!(
-            get("plan", &[], Some("links"), Some("2")).query().unwrap()(name.clone()),
+            get("plan", &[], Some("links"), Some("2")).query().unwrap()(VaultAddress::name(
+                name.clone()
+            )),
             GetParams::new(address(), target("plan"))
                 .with_collection(CollectionSelector::Links)
                 .with_limit(2)

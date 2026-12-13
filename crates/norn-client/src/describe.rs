@@ -9,9 +9,7 @@ use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{
     Column, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
 };
-use norn_wire::{
-    DescribeParams, DescribeReport, FacetKind, VaultAddress, VaultAnswer, VaultName, Verb,
-};
+use norn_wire::{DescribeParams, DescribeReport, FacetKind, VaultAddress, VaultAnswer, Verb};
 use serde_json::Value;
 
 type Answer = VaultAnswer<DescribeReport>;
@@ -28,7 +26,7 @@ pub(super) struct Describe {
 }
 
 impl Describe {
-    fn query(&self) -> Result<impl FnOnce(VaultName) -> DescribeParams + use<>, Error> {
+    fn query(&self) -> Result<impl FnOnce(VaultAddress) -> DescribeParams + use<>, Error> {
         let facets = self
             .facets
             .iter()
@@ -43,8 +41,8 @@ impl Describe {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let PageRequest { limit, after } = self.paging.page()?;
-        Ok(move |name| {
-            let mut params = DescribeParams::new(VaultAddress::name(name)).with_facets(facets);
+        Ok(move |vault| {
+            let mut params = DescribeParams::new(vault).with_facets(facets);
             if let Some(limit) = limit {
                 params = params.with_limit(limit);
             }
@@ -143,6 +141,7 @@ fn details(row: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use norn_wire::VaultName;
 
     #[test]
     fn describe_reads_facet_kinds_and_refuses_an_unknown_one_locally() {
@@ -155,7 +154,9 @@ mod tests {
         };
         let name = VaultName::new("notes").unwrap();
         assert_eq!(
-            describe(&["declared_field", "rule"]).query().unwrap()(name.clone()),
+            describe(&["declared_field", "rule"]).query().unwrap()(VaultAddress::name(
+                name.clone()
+            )),
             DescribeParams::new(VaultAddress::name(name))
                 .with_facets([FacetKind::DeclaredField, FacetKind::Rule])
                 .with_limit(3)
