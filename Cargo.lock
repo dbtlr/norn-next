@@ -941,6 +941,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "loomcli-prompts"
+version = "0.0.0"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
+dependencies = [
+ "loomcli-core",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "loomcli-style"
 version = "0.0.0"
 source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
@@ -1056,6 +1069,7 @@ version = "0.0.0"
 dependencies = [
  "loomcli-core",
  "loomcli-plugins",
+ "loomcli-prompts",
  "serde",
  "serde_json",
 ]

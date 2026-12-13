@@ -56,7 +56,7 @@ fn folders_made<V: VaultView>(
     Ok(made.into_iter().collect())
 }
 
-/// Every folder above a removed document that the plan leaves empty: every
+/// Every existing folder above a removed document that the plan leaves empty: every
 /// entry it lists is a document the plan removes or a folder it empties, and
 /// no create lands inside it. This is what the applier's emptying after the
 /// removals takes, deepest first and upward until a folder is not empty. A
@@ -99,7 +99,9 @@ fn folders_removed<V: VaultView>(
             }
         });
         match listed {
-            Ok(()) => {}
+            // A resumed deletion may have already removed this folder.
+            Ok(false) => continue,
+            Ok(true) => {}
             // A folder the host cannot list may hold anything, so it is not
             // forecast emptied, and neither is any folder above it.
             Err(error) if V::unlistable_folder(&error).is_some() => emptied = false,

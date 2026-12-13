@@ -11,9 +11,9 @@
 //! what that lifecycle reports into a command's answer and exit.
 //!
 //! **The exit follows the request, not the verb alone.** A request that may
-//! change registrations or control state is a [`Effect::Mutates`]; one whose
+//! change documents, registrations or control state has [`Effect::Mutates`]. One whose
 //! answer never arrived ends with exit 7, because it may have taken effect. A
-//! read, and a validating reload, end unavailable (24) instead. A request that
+//! read, preview or validating reload ends unavailable (24). A request that
 //! never reached a host that could run it is unavailable whatever its effect.
 //!
 //! **Local warnings and the machine formats (NORN-q2).** A recoverable
@@ -35,8 +35,8 @@ use norn_config::machine::settings::SettingsWarning;
 use norn_config::{Channel, ConfigDirs};
 use norn_console::literal;
 use norn_wire::{
-    BuildStep, ErrorEnvelope, FaultClass, HelloFailure, NotReady, ReasonCode, VaultAddress, Verb,
-    VerbEffect, WarmingPhase,
+    ApplyMode, BuildStep, ErrorEnvelope, FaultClass, HelloFailure, NotReady, ReasonCode,
+    VaultAddress, Verb, VerbEffect, WarmingPhase,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -59,6 +59,14 @@ pub(crate) enum Effect {
 }
 
 impl Effect {
+    /// A preview of a write command only observes the vault.
+    pub(crate) const fn plan(mode: ApplyMode) -> Self {
+        match mode {
+            ApplyMode::Preview => Self::Reads,
+            ApplyMode::Apply => Self::Mutates,
+        }
+    }
+
     /// The effect of applying `verb`. A caller sending a validating request
     /// of a mutating verb (a dry-run reload) passes [`Effect::Reads`].
     pub(crate) const fn of(verb: Verb) -> Self {
@@ -138,7 +146,7 @@ impl Client {
             globals.port.and_then(NonZeroU16::new),
         )
         .map_err(|e| ctx.out.fatal(literal(&e.to_string())))?;
-        let machine = machine_view(ctx)?;
+        let machine = norn_console::machine_view(ctx)?;
         for warning in warnings {
             self.warn(&ctx.out, machine, Warning::Setting(warning))
                 .await?;
@@ -202,8 +210,16 @@ struct Guidance {
 }
 
 impl Guidance {
-    /// A registration list cannot show whether new control files took effect.
+    /// What the operator can check after losing a possible write.
     fn write_check(&self, verb: Verb, vault: Option<&VaultAddress>) -> String {
+        if verb.takes_mode()
+            && let Some(vault) = vault
+        {
+            return format!(
+                "Inspect the affected files in {} to see what changed. Do not repeat the original operations.",
+                vault.registered_name()
+            );
+        }
         if let (Verb::VaultReload, Some(vault)) = (verb, vault) {
             let name = vault.registered_name();
             return match &self.invocation {
@@ -252,13 +268,6 @@ impl Warning {
     }
 }
 
-fn machine_view<I, R>(ctx: &Context<I, R>) -> Result<bool, Error> {
-    Ok(matches!(
-        ctx.option::<Option<String>>("format")?.as_deref(),
-        Some("json" | "jsonl")
-    ))
-}
-
 /// A verified connection to the host. Every request rides it.
 pub(crate) struct Link<R> {
     connection: Connection,
@@ -269,6 +278,30 @@ pub(crate) struct Link<R> {
 }
 
 impl<R> Link<R> {
+    /// The machine preview already contains the submitted document. A human
+    /// needs a copy if an uncertain reply carries no plan of its own.
+    pub(crate) async fn recover_if_unknown(
+        &mut self,
+        error: &Error,
+        plan: &norn_wire::ResolvedPlan,
+    ) {
+        if !self.machine
+            && (error.downcast_failure::<OutcomeUnknown>().is_some()
+                || (self.client.status.get() == Some(&7) && !norn_console::has_recovery(error)))
+        {
+            // A diagnostic write cannot change an unknown outcome.
+            let _ = self.out.print("Submitted plan for inspection").await;
+            let _ = norn_console::document(&self.out, plan).await;
+        }
+    }
+
+    pub(crate) fn exclude_prompt(&mut self, began: Instant) {
+        self.connection
+            .service
+            .budget
+            .exclude(began, Instant::now());
+    }
+
     /// Send one typed request and read its typed answer. A host refusal keeps
     /// its whole envelope and sets the exit its class and `effect` decide.
     /// Pass the request's vault for progress checks, including a plan's
@@ -356,13 +389,41 @@ impl<R> Link<R> {
         };
         let class = error.fault_class();
         let _ = self.client.status.set(exit(&error, effect));
-        let message = match next_step(&error) {
+        let recovery = (!machine).then(|| super::plan::recovery(&error)).flatten();
+        let next = if machine {
+            None
+        } else if verb.takes_mode()
+            && *error.code() == ReasonCode::ServeOutcomeUnknown
+            && effect == Effect::Mutates
+        {
+            Some(self.guidance.write_check(verb, vault))
+        } else {
+            next_step(&error)
+        };
+        let mut message = match next {
             Some(step) => format!("{}. {step}", error.message().trim_end_matches('.')),
             None => error.message().to_owned(),
         };
+        if recovery.is_some() {
+            message.push_str(" Save the JSON below and inspect the files before proceeding.");
+            if let Some(command) = &self.guidance.invocation {
+                message.push_str(&format!(
+                    " Preview it with {command} apply plan.json --dry-run."
+                ));
+            }
+        }
+        #[derive(Serialize)]
+        struct Refusal<'a> {
+            error: &'a ErrorEnvelope,
+            class: FaultClass,
+        }
         Err(norn_console::refusal(
             &message,
-            json!({"error":error,"class":class}),
+            Refusal {
+                error: &error,
+                class,
+            },
+            recovery,
         ))
     }
 }
@@ -626,6 +687,25 @@ mod tests {
         assert_eq!(exit(&unknown, Effect::Reads), 24);
         let held = envelope(ErrorDetail::entry_held(VaultName::new("notes").unwrap()));
         assert_eq!(exit(&held, Effect::Mutates), 24);
+    }
+
+    #[test]
+    fn plans_classify_worker_loss_by_mode_and_not_run_by_cause() {
+        use norn_wire::{ApplyMode, UntrustedReason};
+        let lost = envelope(ErrorDetail::outcome_unknown());
+        assert_eq!(exit(&lost, Effect::plan(ApplyMode::Preview)), 24);
+        assert_eq!(exit(&lost, Effect::plan(ApplyMode::Apply)), 7);
+        for (detail, code) in [
+            (ErrorDetail::draining(), 24),
+            (ErrorDetail::registry_unwritable("read only"), 25),
+            (
+                ErrorDetail::entry_untrusted(UntrustedReason::leg_unwound("stopped")),
+                26,
+            ),
+        ] {
+            let not_run = envelope(ErrorDetail::apply_not_run(envelope(detail), None));
+            assert_eq!(exit(&not_run, Effect::plan(ApplyMode::Apply)), code);
+        }
     }
 
     #[test]

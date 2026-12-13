@@ -86,8 +86,9 @@ pub(crate) trait VaultView {
 
     /// Hand `visit` the name of every entry directly inside `folder`,
     /// whatever its kind — a document, a folder, or anything else that keeps
-    /// it from being empty — in no promised order, until it breaks. Nothing
-    /// where no folder stands. A folder at or above `folder` the host cannot
+    /// it from being empty — in no promised order, until it breaks. Return
+    /// true for an existing folder, even if empty, and false when no folder
+    /// stands. A folder at or above `folder` the host cannot
     /// list or descend answers an error naming it
     /// ([`unlistable_folder`](Self::unlistable_folder)).
     ///
@@ -97,7 +98,7 @@ pub(crate) trait VaultView {
         &self,
         folder: &NormalizedPath,
         visit: &mut dyn FnMut(&OsStr) -> ControlFlow<()>,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<bool, Self::Error>;
 
     /// Hand `visit` the name of every entry directly inside the vault root,
     /// as [`visit_folder_names`](Self::visit_folder_names) lists a folder's.
@@ -371,7 +372,7 @@ impl<V: VaultView> VaultView for Remembered<'_, V> {
         &self,
         folder: &NormalizedPath,
         visit: &mut dyn FnMut(&OsStr) -> ControlFlow<()>,
-    ) -> Result<(), V::Error> {
+    ) -> Result<bool, V::Error> {
         self.view.visit_folder_names(folder, visit)
     }
 
@@ -854,11 +855,10 @@ impl VaultView for TreeView {
         &self,
         folder: &NormalizedPath,
         visit: &mut dyn FnMut(&OsStr) -> ControlFlow<()>,
-    ) -> Result<(), TreeViewError> {
+    ) -> Result<bool, TreeViewError> {
         self.vault
             .visit_folder_names_or_unreadable(folder.as_path(), visit)
             .map_err(TreeViewError::Walk)?
-            .map(drop)
             .map_err(|fact| TreeViewError::unlistable(&self.root, &fact))
     }
 
@@ -1109,8 +1109,11 @@ pub(crate) mod memory {
             &self,
             folder: &NormalizedPath,
             visit: &mut dyn FnMut(&OsStr) -> ControlFlow<()>,
-        ) -> Result<(), Infallible> {
+        ) -> Result<bool, Infallible> {
             self.listed(&folder.as_path().to_string_lossy());
+            if !self.folder_stands(folder)? {
+                return Ok(false);
+            }
             let depth = folder.as_path().components().count();
             let names: BTreeSet<OsString> = self
                 .every_name()
@@ -1123,7 +1126,7 @@ pub(crate) mod memory {
                 })
                 .collect();
             visited(names, visit);
-            Ok(())
+            Ok(true)
         }
 
         fn visit_root_names(

@@ -501,7 +501,7 @@ impl<V: VaultView> VaultView for BeforeStates<'_, V> {
         &self,
         folder: &NormalizedPath,
         visit: &mut dyn FnMut(&std::ffi::OsStr) -> std::ops::ControlFlow<()>,
-    ) -> Result<(), Unread<V::Error>> {
+    ) -> Result<bool, Unread<V::Error>> {
         self.view
             .visit_folder_names(folder, visit)
             .map_err(Unread::View)

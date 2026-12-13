@@ -565,6 +565,11 @@ impl Connection {
         vault: Option<&VaultAddress>,
         mut notify: impl FnMut(String, NotReady) -> F,
     ) -> Result<Answer, Unanswered> {
+        // A person can spend longer considering a preview than the host
+        // keeps an idle connection. Reconnect only before the first send.
+        if self.verified.is_closed() {
+            self.verified = self.service.verified().await.map_err(Unanswered::NotSent)?;
+        }
         let pace = self.service.pace;
         let sent = Instant::now();
         let mut progress = Progress::new(sent);

@@ -923,3 +923,6 @@ mod read_cli;
 
 #[path = "serve_wire/search_cli.rs"]
 mod search_cli;
+
+#[path = "serve_wire/plan_cli.rs"]
+mod plan_cli;

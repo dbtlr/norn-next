@@ -407,7 +407,7 @@ fn listed_highest<V: VaultView>(slot: &SeqSlot, view: &V) -> Result<Result<u64, 
         // A slot's folder is a filled target's, which schema read and the
         // fill hold to a path inside the vault, so it always normalizes.
         match view.visit_folder_names(&folder, &mut visit) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(error) => match V::unlistable_folder(&error) {
                 Some(unlistable) => return Ok(Err(unlistable_slot(unlistable))),
                 None => return Err(error),

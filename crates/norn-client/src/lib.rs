@@ -20,6 +20,7 @@ use norn_config::machine::settings::{
 };
 use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 
+mod apply;
 mod connect;
 mod count;
 mod describe;
@@ -28,9 +29,11 @@ mod find;
 mod get;
 mod grammar;
 pub mod hello;
+mod plan;
 mod reads;
 mod search;
 mod select;
+mod set;
 mod validate;
 mod vault;
 mod wait;
@@ -46,7 +49,10 @@ pub struct ServeArgs {
 /// Loom validates the native word, but its normalized path would collapse
 /// `link/..` before the filesystem has followed `link`. Keep those components
 /// for the settings reader, the host's resolution and any suggested command.
-pub(crate) struct NativePath;
+pub(crate) enum NativePath {
+    FromProcess,
+    AsWritten,
+}
 
 impl Validator for NativePath {
     type Output = PathBuf;
@@ -61,7 +67,10 @@ impl Validator for NativePath {
         context: &ValidationContext,
     ) -> Result<PathBuf, Vec<Issue>> {
         path().validate_os(input, context)?;
-        Ok(context.host.cwd.join(input))
+        Ok(match self {
+            Self::FromProcess => context.host.cwd.join(input),
+            Self::AsWritten => PathBuf::from(input),
+        })
     }
 
     fn input_schema(&self) -> InputSchema {
@@ -72,7 +81,7 @@ impl Validator for NativePath {
 #[derive(Inputs)]
 pub(crate) struct Globals {
     /// Read host settings from this file instead of the channel default.
-    #[option(validate = NativePath)]
+    #[option(validate = NativePath::FromProcess)]
     config: Option<PathBuf>,
     /// Override the loopback port for this invocation (1–65535).
     #[option(validate = port())]
@@ -81,7 +90,7 @@ pub(crate) struct Globals {
     #[option]
     vault: Option<String>,
     /// Work from this directory instead of the current one.
-    #[option(short = 'C', short_only, validate = NativePath)]
+    #[option(short = 'C', short_only, validate = NativePath::FromProcess)]
     directory: Option<PathBuf>,
     /// Stop waiting for the host after this long, starting it included (for
     /// example 30s).
@@ -204,6 +213,7 @@ pub fn run(
             routing,
             norn_console::help(),
             norn_console::format(),
+            norn_console::interaction(),
             norn_console::refusals(),
         ))
         .description("Query and maintain Markdown vaults.")
@@ -216,6 +226,8 @@ pub fn run(
         .command(count::command(client()))
         .command(describe::command(client()))
         .command(validate::command(client()))
+        .command(set::command(client()))
+        .command(apply::command(client()))
         .command(vault::command(client()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

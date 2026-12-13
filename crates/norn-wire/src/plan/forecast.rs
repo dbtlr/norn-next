@@ -7,9 +7,9 @@
 //! crosses beside a resolved plan, which already names each target and its
 //! two states, so a forecast repeating them would carry every transition of
 //! a vault-wide preview twice. What the plan cannot say is left: which targets
-//! drifted, the folders the plan makes and removes, the schema violations its
-//! force lets through, the links a caller should look at, and the files a
-//! folder move leaves behind.
+//! drifted or have already landed, the folders the plan makes and removes,
+//! the schema violations its force lets through, the links a caller should
+//! look at, and the files a folder move leaves behind.
 //!
 //! **A drifted target is marked, not judged.** A fresh plan resolved after a
 //! refusal marks every target that drifted, because a hash cannot tell a file
@@ -333,11 +333,16 @@ impl LinkAdvisory {
 }
 
 /// What a resolved plan would do that the plan itself does not say: which of
-/// its targets drifted, the folders it makes and removes, what it forces, the
-/// links a caller should look at, and the files a folder move leaves behind.
+/// its targets drifted or landed, the folders it makes and removes, what it
+/// forces, the links to inspect and the files a folder move leaves behind.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct Forecast {
+    /// Targets a successful preview found at their after-states, in plan
+    /// order. The resolved plan keeps them for recovery. On a refusal the
+    /// envelope lists the original plan's landed targets separately.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landed: Vec<DocumentPath>,
     /// Each target that held neither its before-state nor its after-state
     /// when the plan was resolved afresh. A drifted target may already carry
     /// this plan's change. Empty on a preview.
@@ -372,6 +377,7 @@ impl Forecast {
         folders_removed: Vec<FolderPath>,
     ) -> Self {
         Forecast {
+            landed: Vec::new(),
             drifted,
             folders_made,
             folders_removed,

@@ -518,7 +518,7 @@ impl<V: VaultView> VaultView for Counted<'_, V> {
         &self,
         folder: &norn_fs::NormalizedPath,
         visit: &mut dyn FnMut(&std::ffi::OsStr) -> std::ops::ControlFlow<()>,
-    ) -> Result<(), V::Error> {
+    ) -> Result<bool, V::Error> {
         self.inner.visit_folder_names(folder, visit)
     }
 
