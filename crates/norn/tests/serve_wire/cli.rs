@@ -277,3 +277,51 @@ fn endpoint_overrides_only_connect_and_give_a_quoted_start_command() {
     );
     assert!(!fixture.tokens_file().exists());
 }
+
+#[test]
+fn serve_and_count_follow_the_settings_symlink_before_its_parent() {
+    let fixture = Fixture::new("cli-symlink-parent");
+    let work = fixture.sandbox.work_dir();
+    std::fs::create_dir_all(work.join("other/child")).unwrap();
+    std::os::unix::fs::symlink("other/child", work.join("link")).unwrap();
+
+    // Both paths are valid. Checking the port independently catches the case
+    // where client and host agree only because both opened the wrong file.
+    let port = free_port();
+    for (file, selected) in [
+        ("other/settings.toml", port),
+        ("settings.toml", free_port()),
+    ] {
+        std::fs::write(work.join(file), format!("[endpoint]\nport = {selected}\n")).unwrap();
+    }
+    let mut served = fixture.start(&["--config", "link/../settings.toml", "serve"]);
+    assert_eq!(served.listening_port(), port);
+    let root = a_vault(&fixture, "notes");
+    assert_eq!(
+        register(port, &fixture.default_bearer(), "notes", &root).status,
+        200
+    );
+
+    let out = Run::new(&fixture.sandbox, &fixture.binary)
+        .args([
+            "count",
+            "--config=link/../settings.toml",
+            "--vault",
+            "notes",
+            "--by",
+            "status",
+            "--eq",
+            "status:draft",
+            "--format",
+            "json",
+        ])
+        .wait()
+        .unwrap();
+    out.assert_success();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        answer["report"]["rows"],
+        json!([{"group":["draft"],"count":1}])
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

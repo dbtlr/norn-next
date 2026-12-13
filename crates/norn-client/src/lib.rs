@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! The shipped command grammar, typed requests and verified loopback client.
 
+use std::ffi::OsStr;
 use std::io;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
@@ -8,8 +9,8 @@ use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 
 use loomcli_core::{
-    Activation, Application, Command, Context, Error, FatalError, InputError, Inputs,
-    MiddlewareContext, Next, NoOptions, Plugin,
+    Activation, Application, Command, Context, Error, FatalError, InputError, InputSchema, Inputs,
+    Issue, MiddlewareContext, Next, NoOptions, Plugin, ValidationContext, Validator,
 };
 use loomcli_validators::{path, port};
 use norn_config::ConfigDirs;
@@ -30,10 +31,36 @@ pub struct ServeArgs {
     pub auto_launched: bool,
 }
 
+/// Loom validates the native word, but its normalized path would collapse
+/// `link/..` before the filesystem has followed `link`. Keep those components
+/// for the settings reader and for any suggested start command.
+struct SettingsPath;
+
+impl Validator for SettingsPath {
+    type Output = PathBuf;
+
+    fn validate(&self, input: &str, context: &ValidationContext) -> Result<PathBuf, Vec<Issue>> {
+        self.validate_os(input.as_ref(), context)
+    }
+
+    fn validate_os(
+        &self,
+        input: &OsStr,
+        context: &ValidationContext,
+    ) -> Result<PathBuf, Vec<Issue>> {
+        path().validate_os(input, context)?;
+        Ok(context.host.cwd.join(input))
+    }
+
+    fn input_schema(&self) -> InputSchema {
+        path().input_schema()
+    }
+}
+
 #[derive(Inputs)]
 struct Globals {
     /// Read host settings from this file instead of the channel default.
-    #[option(validate = path())]
+    #[option(validate = SettingsPath)]
     config: Option<PathBuf>,
     /// Override the loopback port for this invocation (1–65535).
     #[option(validate = port())]
