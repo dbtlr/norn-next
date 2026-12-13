@@ -47,6 +47,26 @@ where
     T: DeserializeOwned,
     O: Serialize + Send + Sync + 'static,
 {
+    judged(client, ctx, verb, query, |_| 0, show).await
+}
+
+/// [`answer`], with `judge` deciding a complete answer's exit from its
+/// report: a validate's 4 where errors stand. An unsatisfied part takes
+/// precedence with 3 whatever `judge` says, and the report is written
+/// either way.
+pub(crate) async fn judged<I, P, T, O>(
+    client: &Client,
+    ctx: &Context<I, ValueResult<O>>,
+    verb: Verb,
+    query: impl FnOnce(VaultName) -> P,
+    judge: impl FnOnce(&T) -> u8,
+    show: impl FnOnce(VaultAnswer<T>) -> O,
+) -> Result<(), Error>
+where
+    P: Serialize,
+    T: DeserializeOwned,
+    O: Serialize + Send + Sync + 'static,
+{
     let globals = ctx.globals::<Globals>()?;
     let selection = Selection::of(ctx, &globals)?;
     let mut link = client.connect(ctx, &globals).await?;
@@ -59,7 +79,11 @@ where
             }
         })
         .await?;
-    let code = if answer.is_complete() { 0 } else { 3 };
+    let code = if answer.is_complete() {
+        judge(&answer.report)
+    } else {
+        3
+    };
     ctx.out.results(show(answer)).await?;
     client.finish(ctx, code).await
 }

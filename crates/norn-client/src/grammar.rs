@@ -168,7 +168,7 @@ pub(crate) fn resolution_target(text: &str, option: &str) -> Result<ResolutionTa
     })
 }
 
-fn finding_kind(kind: &str) -> Result<FindingKind, Error> {
+pub(crate) fn finding_kind(kind: &str) -> Result<FindingKind, Error> {
     serde_json::from_value(Value::String(kind.to_owned())).map_err(|_| {
         usage(format!(
             "Unknown finding kind {}. Use a kind such as link/broken or document/undeclared-tag.",

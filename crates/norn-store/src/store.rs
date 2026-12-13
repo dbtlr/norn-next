@@ -138,6 +138,7 @@ pub struct SnapshotReader {
     pool: Option<crate::read_budget::Pool>,
     source: Option<std::path::PathBuf>,
     count_results: Arc<crate::count::CountResults>,
+    validation_verdicts: Arc<crate::validate::Verdicts>,
     /// The eager private reader connection, held here between reads and taken
     /// by the read that is answering.
     ///
@@ -483,6 +484,9 @@ impl ConnectionTurn {
     /// query work.
     pub fn establish(mut self) -> Result<Snapshot, StoreError> {
         let reader = Arc::clone(&self.reader);
+        // Construction can publish indexed facts without taking a write
+        // generation. Check its completion before acquiring the SQL snapshot.
+        let validation_complete = reader.validation_verdicts.construction_complete();
         let mut counters = SnapshotCounters::default();
         let database = self
             .database
@@ -499,6 +503,7 @@ impl ConnectionTurn {
             reading,
             directory_marks_present,
             relations_loading: false,
+            validation_complete,
             counters: Cell::new(counters),
         })
     }
@@ -676,6 +681,7 @@ pub(crate) fn generation_and_floor(
 /// ```
 pub struct Snapshot {
     pub(crate) relations_loading: bool,
+    validation_complete: bool,
     pub(crate) grant: RefCell<Option<crate::read_budget::Grant>>,
     pub(crate) deadline: Instant,
     reader: Arc<SnapshotReader>,
@@ -717,6 +723,11 @@ impl Snapshot {
 
     pub(crate) fn count_results(&self) -> &Arc<crate::count::CountResults> {
         &self.reader.count_results
+    }
+
+    pub(crate) fn validation_verdicts(&self) -> Option<&crate::validate::Verdicts> {
+        (self.validation_complete && !self.relations_loading)
+            .then_some(&self.reader.validation_verdicts)
     }
 
     /// The store reading this snapshot was established at: which database, and
@@ -1083,6 +1094,7 @@ impl StoreMode {
 #[derive(Debug)]
 pub struct Store {
     count_results: Arc<crate::count::CountResults>,
+    validation_verdicts: Arc<crate::validate::Verdicts>,
     pub(crate) database: Database,
     mode: StoreMode,
     order: StoredPathOrder,
@@ -1136,6 +1148,7 @@ impl Store {
             pool: Some(budget.pool(group.0.clone(), crate::read_budget::Kind::Source)),
             source: Some(self.database.path().to_path_buf()),
             count_results: Arc::clone(&self.count_results),
+            validation_verdicts: Arc::clone(&self.validation_verdicts),
             epoch: self.epoch().to_string(),
             order: self.order,
             connection: Mutex::new(None),
@@ -1213,6 +1226,7 @@ impl Store {
                 crate::CountRetentionPolicy::default(),
                 path,
             )),
+            validation_verdicts: Arc::new(crate::validate::Verdicts::new(!under_construction)),
             database,
             mode,
             order,
@@ -1375,6 +1389,7 @@ impl Store {
             .commit()
             .map_err(|e| error::sql("finishing construction", e))?;
         self.under_construction = false;
+        self.validation_verdicts.finish_construction();
         if self.steps.is_none() {
             return Ok(crate::ConstructionFinish::default());
         }
@@ -1527,6 +1542,7 @@ impl Store {
                 pool: None,
                 source: None,
                 count_results: Arc::clone(&self.count_results),
+                validation_verdicts: Arc::clone(&self.validation_verdicts),
                 epoch: database.epoch().to_string(),
                 order: self.order,
                 connection: Mutex::new(Some(database)),

@@ -4,6 +4,9 @@ use super::cli::cli;
 use super::*;
 use norn_testkit::process::{Outcome, Run, RunStatus};
 
+#[path = "read_cli/validate.rs"]
+mod validate;
+
 /// A vault with a literal `"null"`, an absent field, a list value, a
 /// leading-hyphen name, a section, a block, a body past the row ceiling and
 /// more tags than a row carries.

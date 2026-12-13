@@ -79,7 +79,22 @@ Use `--limit` to bound a page and `--cursor` to continue it. JSON includes
 the complete answer. With `--format jsonl`, each group gets one row line and
 a final metadata line completes the page, even when there are no rows. Exit 3
 means the answer includes parts of the request the host could not satisfy.
-[CLI outcomes](docs/architecture.md#cli-entry-and-grouped-count) lists the other exits.
+[CLI outcomes](docs/architecture.md#cli-entry-and-document-reads) lists the other exits.
+
+## Validate documents
+
+```sh
+norn --vault notes validate --path 'projects/**' --limit 20
+norn --vault notes validate --severity error --summary --format json
+```
+
+Each page and summary includes `has_errors` for the entire filtered result.
+An error on an earlier or later page still counts. Exit 4 means at least one
+matching error was found. If the host could only honor part of the request,
+the command exits 3 and keeps both the verdict and the unsatisfied parts in
+the report. A successful check with no matching errors exits 0.
+
+## Help and connections
 
 Run `norn -h` for a summary and `norn vault --help` to list vault commands.
 For examples, run `norn count --help` or `norn vault register --help`.

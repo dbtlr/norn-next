@@ -559,6 +559,7 @@ pub(crate) fn judge_every_link(
     use crate::counters::Counter;
     #[cfg(feature = "induced-failure")]
     let _timing = norn_db::profiling::span("store.link_health_once");
+    let finished = !store.under_construction();
     let mut pages = Pages::every();
     let mut summaries = KeySummaries::default();
     while pages.after.is_some() {
@@ -582,6 +583,11 @@ pub(crate) fn judge_every_link(
         let resolved = summaries.keys_resolved();
         let candidates = summaries.candidates_read();
         let findings = judge_links(&transaction, work, ignore, &links, &mut summaries)?;
+        if finished && discarded != 0 && findings.is_empty() {
+            // A snapshot can observe ended link findings even when there are
+            // no replacements to take a write generation.
+            norn_db::meta::next_generation(&transaction)?;
+        }
         for finding in &findings {
             request::write_finding(&transaction, finding)?;
         }

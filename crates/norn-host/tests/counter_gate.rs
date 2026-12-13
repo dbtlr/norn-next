@@ -3704,7 +3704,9 @@ const READ_SHAPES: &[ReadShape] = &[
             "validate_rows_read",
             "validate_vm_steps",
         ],
-        statements: 3,
+        // Establish the snapshot, read the schema pin, tally the findings
+        // and check for an error on the first request for this selection.
+        statements: 4,
         control: |reader| validate_summary(reader, []),
         grows: &["validate_vm_steps", "vm_steps"],
     },
@@ -3911,6 +3913,13 @@ fn validate_summary(
     assert!(
         by_kind.iter().any(|tally| tally.count > 0),
         "a summary over the planted findings tallied none"
+    );
+    assert_eq!(
+        answered.answer.report.has_errors(),
+        by_kind
+            .iter()
+            .any(|row| row.severity == norn_wire::Severity::Error),
+        "the error verdict must agree with the summary on the same snapshot"
     );
     cost(answered.work.readings(), &answered.snapshot)
 }
