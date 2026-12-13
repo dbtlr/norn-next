@@ -368,6 +368,10 @@ pub enum ReasonCode {
     /// name that was asked for.
     #[serde(rename = "host/unknown-vault")]
     HostUnknownVault,
+    /// `host/registration-changed` — the name now serves a different
+    /// registration from the one selected. The request did not run.
+    #[serde(rename = "host/registration-changed")]
+    HostRegistrationChanged,
     /// `host/already-served` — the host serves, or the registry file records,
     /// a registration under this name, so nothing was registered over it. The
     /// detail is the name and the name the host suggests instead.
@@ -634,12 +638,13 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 44] = [
+    pub const ALL: [ReasonCode; 45] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
         ReasonCode::HostMaintainerContended,
         ReasonCode::HostUnknownVault,
+        ReasonCode::HostRegistrationChanged,
         ReasonCode::HostAlreadyServed,
         ReasonCode::HostEntryHeld,
         ReasonCode::HostEntryNotReady,
@@ -831,6 +836,13 @@ pub enum ErrorDetail {
         /// name: the request named it through the grammar, and the refusal
         /// hands the same parsed value back rather than a string a reader
         /// would have to parse again.
+        name: VaultName,
+    },
+    /// The name whose registration changed since selection.
+    #[serde(rename = "host/registration-changed")]
+    #[non_exhaustive]
+    RegistrationChanged {
+        /// The registered name.
         name: VaultName,
     },
     /// The detail of `host/already-served`: the name already in service,
@@ -1205,6 +1217,11 @@ impl ErrorDetail {
         ErrorDetail::UnknownVault { name }
     }
 
+    /// The registration selected for `name` no longer stands.
+    pub const fn registration_changed(name: VaultName) -> Self {
+        ErrorDetail::RegistrationChanged { name }
+    }
+
     /// The detail of `host/already-served`, for the `name` already in
     /// service and the `suggested_name` the host offers instead.
     pub const fn already_served(name: VaultName, suggested_name: VaultName) -> Self {
@@ -1495,6 +1512,7 @@ impl ErrorDetail {
             ErrorDetail::EntryUntrusted { .. } => ReasonCode::HostEntryUntrusted,
             ErrorDetail::MaintainerContended { .. } => ReasonCode::HostMaintainerContended,
             ErrorDetail::UnknownVault { .. } => ReasonCode::HostUnknownVault,
+            ErrorDetail::RegistrationChanged { .. } => ReasonCode::HostRegistrationChanged,
             ErrorDetail::AlreadyServed { .. } => ReasonCode::HostAlreadyServed,
             ErrorDetail::EntryHeld { .. } => ReasonCode::HostEntryHeld,
             ErrorDetail::EntryNotReady { .. } => ReasonCode::HostEntryNotReady,
@@ -1686,6 +1704,7 @@ pub(crate) mod tests {
             ReasonCode::HostEntryUntrusted => "host/entry-untrusted",
             ReasonCode::HostMaintainerContended => "host/maintainer-contended",
             ReasonCode::HostUnknownVault => "host/unknown-vault",
+            ReasonCode::HostRegistrationChanged => "host/registration-changed",
             ReasonCode::HostAlreadyServed => "host/already-served",
             ReasonCode::HostEntryHeld => "host/entry-held",
             ReasonCode::HostEntryNotReady => "host/entry-not-ready",
@@ -1744,6 +1763,9 @@ pub(crate) mod tests {
             ReasonCode::HostUnknownVault => {
                 ErrorDetail::unknown_vault(VaultName::new("notes").expect("a legal vault name"))
             }
+            ReasonCode::HostRegistrationChanged => ErrorDetail::registration_changed(
+                VaultName::new("notes").expect("a legal vault name"),
+            ),
             ReasonCode::HostAlreadyServed => ErrorDetail::already_served(
                 VaultName::new("notes").expect("a legal vault name"),
                 VaultName::new("notes-2").expect("a legal vault name"),

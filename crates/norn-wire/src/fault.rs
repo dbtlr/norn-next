@@ -107,6 +107,7 @@ impl ErrorDetail {
             | ErrorDetail::UnknownRule { .. } => FaultClass::Missing,
             ErrorDetail::AmbiguousRoot { .. }
             | ErrorDetail::AmbiguousTarget { .. }
+            | ErrorDetail::RegistrationChanged { .. }
             | ErrorDetail::AlreadyServed { .. }
             | ErrorDetail::DuplicateRoot { .. }
             | ErrorDetail::SharedSchema { .. }
@@ -207,6 +208,7 @@ mod tests {
             | ReasonCode::VaultUnknownRule => Missing,
             ReasonCode::VaultAmbiguousRoot
             | ReasonCode::VaultAmbiguousTarget
+            | ReasonCode::HostRegistrationChanged
             | ReasonCode::HostAlreadyServed
             | ReasonCode::HostDuplicateRoot
             | ReasonCode::HostSharedSchema

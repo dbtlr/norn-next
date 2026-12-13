@@ -2323,6 +2323,16 @@ directory, or for `-C DIR`, on the same connection, then its own request. The cl
 sends the absolute directory as the process sees it. The host judges containment on
 canonical paths and answers the most specific registered root. Selection by directory
 costs one extra dispatch without a client registry scan or extra configuration read.
+
+The client sends the registration returned by that lookup as a precondition on
+the operation. The same selection survives host readiness retries, verified
+redials and status probes. A probe for a different registration cannot extend
+a wait or authorize a retry. Explicit names continue to select whichever
+registration serves the name at admission. The host checks the precondition
+again on every dispatch, including a retry after warming. A missing name
+returns `host/unknown-vault`. A name now serving a different registration
+returns `host/registration-changed` (conflict, exit 22) without acting on it.
+
 Outside every registered root, a vault-scoped command exits 21 with the directory,
 the suggested name and setup guidance. It never registers a directory implicitly.
 `vault resolve` itself reports that absence as a successful answer. A refused
@@ -2985,6 +2995,27 @@ shared with an untrusted local user, run the host as a service, so the port stay
 the body is that verb's params type as JSON. An answer is 200 with the verb's report as JSON,
 or a non-2xx status with an `ErrorEnvelope` as JSON.
 
+A vault address of `{"by":"name","name":"notes"}` retains its original meaning.
+The conditional form `{"by":"resolved","registration":{…}}` selects by the
+registration's name and requires equality of all four recorded fields, including
+the exact root spelling, schema source and watch backend. An identical registration
+after restart or removal and re-registration satisfies the check. This does not
+pin filesystem objects or re-evaluate containment. A plan's root identity check
+remains independent. Registry changes (`vault_set` and `vault_unregister`) take
+the same registration object in place of the bare string in `name`. Neither
+form permits lookup by root. Existing named requests and answers remain valid.
+Older hosts reject the new tag or object instead of silently dropping a condition.
+MCP derives both forms from the same schemas. Rust callers constructing registry
+changes by name can still use `new`, and the two params' `name` fields now hold
+`RegistrationTarget`.
+
+The host checks the immutable registration of the entry handle it uses for a
+read, status, reload, preview or apply. An entry withdrawn before its gate admits
+the operation refuses work. Once admitted, the usual demand, claim and job epoch
+rules apply. Registry edits and removals check under the existing registration
+lock before withdrawal or discard. No lock spans the client's two requests.
+The precondition does not change the selection used for retained count cursors.
+
 - **One route table, and no verb logic.** `norn-serve`'s `wire::dispatch` maps each verb to
   its params type and the typed `norn-host` method that answers it: parse, call, encode. A
   read crosses as its `VaultAnswer`, without the builder's work. `Verb` is
@@ -3016,7 +3047,7 @@ class. `ReasonCode::ALL` lists every code, and the class and status tests walk i
 | `Request` — the caller must change the request | 400 | `serve/bad-request`; every `request/*`; `vault/unreadable-bound` |
 | `Unauthorized` | 401 | `serve/unauthorized`; `serve/hello-refused` |
 | `Missing` — the request names something not there | 404 | `serve/unknown-verb`; `host/unknown-vault`; `vault/unknown-target`; `vault/unknown-rule` |
-| `Conflict` — state the caller can change, or must re-plan or re-choose against | 409 | `vault/ambiguous-root`; `vault/ambiguous-target`; `host/already-served`; `host/duplicate-root`; `host/shared-schema`; `vault/cursor-order-changed`; `vault/plan-refused`; `vault/root-changed`; `vault/migration-refused`; `engine/not-enabled`; `serve/drain-refused`; `host/read-failed` with `CountCursorExpired` |
+| `Conflict` — state the caller can change, or must re-plan or re-choose against | 409 | `vault/ambiguous-root`; `vault/ambiguous-target`; `host/already-served`; `host/registration-changed`; `host/duplicate-root`; `host/shared-schema`; `vault/cursor-order-changed`; `vault/plan-refused`; `vault/root-changed`; `vault/migration-refused`; `engine/not-enabled`; `serve/drain-refused`; `host/read-failed` with `CountCursorExpired` |
 | `TooLarge` | 413 | `serve/request-too-large` |
 | `Unavailable` — the same request, asked again, may succeed | 503 | `host/entry-not-ready`; `host/maintainer-contended`; `host/entry-held`; `host/reader-unavailable`; `vault/reload-busy`; `host/apply-outcome-unknown`; `vault/plan-interrupted`; `serve/outcome-unknown`; `engine/unavailable`; `serve/draining`; `serve/busy`; `host/entry-untrusted` with `WatcherOverflow`, `WatcherLost`, `StoreDamagedRebuilding` or `StoreDamagedAwaitingDemand`; `host/read-failed` with `CountResultCapacity`, `CountResultBusy`, `CountResult`, `Statement` or `UnreadableDocument` |
 | `Operator` — a setting, a file or the environment must change | 500 | `serve/token-file-unreadable`; `host/entry-untrusted` with `EnvironmentalRefusal` or `SchemaUnreadable`; `host/read-failed` with `CountResultTooLarge`; `host/registry-unwritable`; `vault/write-failed`; `vault/reload-failed` |
@@ -3211,12 +3242,14 @@ auto-launched host's idle exit, a removed lock name another start held, and a st
      shadow home only, folders are made at publication, and an apply that stands down
      removes its shadows.
    - **A synchronous mutation** (`vault register`, `vault unregister`, `vault set`, `init`
-     and `vault migrate` in apply mode, an activating `vault reload`): 503
-     `serve/outcome-unknown`, whose
-     message says what a resend answers once the first took effect — `host/already-served`
-     for a register, `host/unknown-vault` for an unregister, `already_set_up` for `init`,
-     `already_current` for `vault migrate`, the same answer for `vault set` and `vault
-     reload` — each of which is safe to resend.
+     and `vault migrate` in apply mode, an activating `vault reload`) returns 503
+     `serve/outcome-unknown`. If the first request took effect and nothing else changed,
+     a resend answers `host/already-served` for a register, `host/unknown-vault` for an
+     unregister, `already_set_up` for `init` and `already_current` for `vault migrate`.
+     A repeated `vault reload` reloads the same files. A `vault set` by name sets the
+     same values again. If a conditional `vault set` changed the registration, resending
+     the original request returns `host/registration-changed` because its precondition
+     no longer matches. Use `vault list` to check the current registration.
    - **A read**, a dry-run reload and an `init` or `vault migrate` preview among them: not
      answered; its connection closes with the process, and the drain does not wait for it.
      None of them writes anything, so a resend is safe.

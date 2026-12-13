@@ -194,9 +194,7 @@ where
                 // admitted, can leave the entry warming over their reconcile;
                 // the reload is then refused not ready with nothing of it run,
                 // and the caller's `vault reload` is what activates them.
-                if let Err(refusal) = self.reload(&name)
-                    && let Ok(refused) = refusal.answer(&name)
-                {
+                if let Ok(Err(refused)) = self.selected_reload(&params.vault, false) {
                     return Ok(MigrateReport::migrated_reload_refused(
                         applied.report,
                         refused,
@@ -219,7 +217,7 @@ where
         ladders: &Ladders<'_>,
     ) -> Result<Planned, ErrorEnvelope> {
         let mut rewrites = Vec::new();
-        for (file, read) in self.control_files(name)? {
+        for (file, read) in self.control_files(vault)? {
             let Some(standing) = read else {
                 continue;
             };
@@ -286,11 +284,10 @@ where
     /// version, which the migration refuses naming it.
     fn control_files(
         &self,
-        name: &VaultName,
+        vault: &VaultAddress,
     ) -> Result<[(ControlFile, Option<Standing>); 2], ErrorEnvelope> {
-        let hold = self
-            .begin_read(name)
-            .map_err(|refusal| refusal.answer(name))?;
+        let name = vault.registered_name();
+        let hold = self.selected_read(vault, norn_store::ReadNeed::Source)?;
         hold.reading().answer_reading(name)?;
         let ground = hold.plan_ground().ok_or_else(|| {
             ErrorEnvelope::new(

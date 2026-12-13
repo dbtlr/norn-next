@@ -311,11 +311,14 @@ mod verbs {
         let Some(branches) = holder["properties"]["vault"]["oneOf"].as_array() else {
             return false;
         };
-        !branches.is_empty()
-            && branches.iter().all(|branch| {
-                branch["additionalProperties"] == Value::Bool(false)
-                    && branch["properties"]["by"]["const"] == "name"
-            })
+        branches
+            .iter()
+            .filter_map(|branch| branch["properties"]["by"]["const"].as_str())
+            .collect::<BTreeSet<_>>()
+            == BTreeSet::from(["name", "resolved"])
+            && branches
+                .iter()
+                .all(|branch| branch["additionalProperties"] == Value::Bool(false))
     }
 
     /// The schemas a request's vault address is read off: the params themselves,
@@ -1155,6 +1158,7 @@ mod schema {
                     "host/entry-untrusted",
                     "host/maintainer-contended",
                     "host/unknown-vault",
+                    "host/registration-changed",
                     "host/already-served",
                     "host/entry-held",
                     "host/entry-not-ready",
@@ -1215,6 +1219,7 @@ mod schema {
                     "host/entry-untrusted",
                     "host/maintainer-contended",
                     "host/unknown-vault",
+                    "host/registration-changed",
                     "host/already-served",
                     "host/entry-held",
                     "host/entry-not-ready",
@@ -1517,7 +1522,10 @@ mod schema {
         // a_vault_address_advertises_its_by_tag_and_the_grammar_behind_it
         {
             let schema = schema_of::<VaultAddress>();
-            assert_eq!(sorted(tag_constants(&schema, "by")), sorted(["name"]));
+            assert_eq!(
+                sorted(tag_constants(&schema, "by")),
+                sorted(["name", "resolved"])
+            );
             let branch = branches(&schema)
                 .iter()
                 .find(|branch| tag_constant(branch, "by") == Some("name"))
@@ -2495,6 +2503,12 @@ mod schema {
                 ("a resolved plan", schema_of::<ResolvedPlan>()),
             ] {
                 let vault = &schema["properties"]["vault"];
+                let registration = &branch(vault, "by", "resolved")["properties"]["registration"];
+                assert!(refuses_unknown_keys(registration), "{what}: {registration}");
+                assert_eq!(
+                    property_names(registration),
+                    property_names(&schema_of::<Registration>())
+                );
                 let branches = branches(vault);
                 assert!(!branches.is_empty(), "{what}: {vault}");
                 for branch in branches {
@@ -2987,6 +3001,7 @@ mod round_trip {
             ReasonCode::HostEntryUntrusted,
             ReasonCode::HostMaintainerContended,
             ReasonCode::HostUnknownVault,
+            ReasonCode::HostRegistrationChanged,
             ReasonCode::HostAlreadyServed,
             ReasonCode::HostEntryHeld,
             ReasonCode::HostEntryNotReady,
@@ -3096,6 +3111,7 @@ mod round_trip {
                 1_700_000_000,
             )),
             ErrorDetail::unknown_vault(name("notes")),
+            ErrorDetail::registration_changed(name("notes")),
             ErrorDetail::already_served(name("notes"), name("notes-2")),
             ErrorDetail::entry_held(name("notes")),
             ErrorDetail::reader_unavailable("this coverage mints no read handle"),
@@ -3262,7 +3278,11 @@ mod round_trip {
 
     /// Every way a request addresses a vault.
     fn vault_addresses() -> Vec<VaultAddress> {
-        vault_names().into_iter().map(VaultAddress::name).collect()
+        vault_names()
+            .into_iter()
+            .map(VaultAddress::name)
+            .chain(registrations().into_iter().map(VaultAddress::resolved))
+            .collect()
     }
 
     /// Every verb the registry holds.
@@ -6147,6 +6167,11 @@ mod round_trip {
                 registrations().remove(3),
                 Published::state(TrustState::Ready),
             ));
+            for registration in registrations() {
+                let target = norn_wire::RegistrationTarget::resolved(registration);
+                round_trip(&VaultSetParams::selected(target.clone()));
+                round_trip(&UnregisterParams::selected(target));
+            }
             round_trip(&UnregisterParams::new(name("notes")));
             round_trip(&UnregisterParams::new(name("notes")).keeping_state());
             round_trip(&UnregisterReport::new(name("notes"), true));
@@ -9255,6 +9280,16 @@ mod round_trip {
     /// Plans refuse unknown fields at every depth (including under /vault), unknown variants, missing/mismatched plan tags, and provenance on operations plans.
     #[test]
     fn plan_unknown_field_unknown_variant_and_tag_strictness() {
+        let mut plan = a_resolved_plan();
+        plan.vault = VaultAddress::resolved(registrations().remove(3));
+        let plan = PlanDocument::resolved(plan);
+        round_trip(&plan);
+        let resolved = serde_json::to_value(&plan).unwrap();
+        for pointer in ["/vault", "/vault/registration"] {
+            assert!(
+                serde_json::from_str::<PlanDocument>(&with_surprise(&resolved, pointer)).is_err()
+            );
+        }
         // a_plan_refuses_a_field_it_does_not_know_at_every_level
         {
             let resolved = serde_json::to_value(PlanDocument::resolved(a_resolved_plan()))

@@ -192,6 +192,12 @@ the schema lists all the properties and the tool's description says which
 combination is required, for example "Give exactly one of `path` or `where`." The
 host enforces the rule when it reads the call.
 
+To use a `vault_resolve` result, pass its full `registration` in
+`"vault": {"by":"resolved","registration":{…}}`. For `vault_set` and
+`vault_unregister`, pass the registration object as `name`. If the name
+now serves a different registration, the host refuses the call with
+`host/registration-changed`. Bare names still select the current registration.
+
 A call that succeeds answers with the verb's report in two forms: as
 `structuredContent`, and as the same JSON in one text block. A call that fails
 answers with `isError: true`. Its `structuredContent` holds the error and its class:

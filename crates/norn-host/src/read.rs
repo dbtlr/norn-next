@@ -149,9 +149,7 @@ where
         build: impl FnOnce(&VaultName, &ReadHold<O>) -> Result<Built<R, W>, BuildRefused>,
     ) -> Result<Answered<R, W>, ErrorEnvelope> {
         let name = address.registered_name();
-        let hold = self
-            .begin_read_for(name, need)
-            .map_err(|refusal| refusal.answer(name))?;
+        let hold = self.selected_read(address, need)?;
         let reading = hold.reading().answer_reading(name)?;
         let built = build(name, &hold);
         // What the builder ran is the request's whether it answered or
@@ -196,9 +194,7 @@ where
         ) -> Result<Built<R, W>, BuildRefused>,
     ) -> Result<Answered<R, W>, ErrorEnvelope> {
         let name = address.registered_name();
-        let hold = self
-            .begin_query_read(name, norn_store::ReadNeed::Source, request)
-            .map_err(|refusal| refusal.answer(name))?;
+        let hold = self.selected_query_read(address, norn_store::ReadNeed::Source, request)?;
         let reading = hold.reading().answer_reading(name)?;
         #[cfg(feature = "induced-failure")]
         hold.query_boundary(self, false);
@@ -271,8 +267,17 @@ where
         } else {
             norn_store::ReadNeed::Source
         };
-        self.answer_read_on_hold_for(&params.vault, need, |_, hold| {
-            Ok(hold.snapshot().count(params, hold.content_model())?.into())
+        self.answer_read_on_hold_for(&params.vault, need, |name, hold| {
+            // A retained count binds its cursor to the serialized selection.
+            // Admission has checked the precondition. Keep the original name
+            // in that binding so either spelling can continue the same page.
+            let mut query = std::borrow::Cow::Borrowed(params);
+            if params.by.len() > 1
+                && matches!(params.vault, norn_wire::VaultAddress::Resolved { .. })
+            {
+                query.to_mut().vault = norn_wire::VaultAddress::name(name.clone());
+            }
+            Ok(hold.snapshot().count(&query, hold.content_model())?.into())
         })
     }
 

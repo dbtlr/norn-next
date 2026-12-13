@@ -168,24 +168,17 @@ impl<O: EntryOps> Host<O> {
         &self,
         params: &ReloadParams,
     ) -> Result<Result<ReloadReport, ErrorEnvelope>, HostError> {
-        let name = params.vault.registered_name();
-        let judged = if params.dry_run {
-            self.judge_reload(name)
-        } else {
-            self.reload(name)
-        };
-        match judged {
-            Ok(judgment) => {
+        Ok(self
+            .selected_reload(&params.vault, params.dry_run)?
+            .map(|judgment| {
                 let report =
                     ReloadReport::new(judgment.outcome.into(), judgment.fingerprints.into());
-                Ok(Ok(if params.dry_run {
+                if params.dry_run {
                     report.validated()
                 } else {
                     report
-                }))
-            }
-            Err(refusal) => refusal.answer(name).map(Err),
-        }
+                }
+            }))
     }
 }
 

@@ -190,6 +190,18 @@ fn unknown_vault(name: &VaultName) -> ErrorEnvelope {
     )
 }
 
+/// A directory selection went stale. Never suggest retrying the same
+/// invocation blindly when it could change a different registration.
+pub(crate) fn registration_changed(name: &VaultName) -> ErrorEnvelope {
+    ErrorEnvelope::new(
+        format!(
+            "the registration for `{name}` changed after selection. \
+             Check which vault contains the directory before trying again."
+        ),
+        ErrorDetail::registration_changed(name.clone()),
+    )
+}
+
 impl RegistrationRefusal {
     /// This refusal in the wire vocabulary, for the vault `name` the change
     /// was asked for under.
@@ -220,6 +232,7 @@ impl RegistrationRefusal {
             ),
             RegistrationRefusal::Parked(park) => park.answer(),
             RegistrationRefusal::UnknownVault => unknown_vault(name),
+            RegistrationRefusal::Changed => registration_changed(name),
             RegistrationRefusal::AlreadyRecorded(suggested) => ErrorEnvelope::new(
                 format!(
                     "the registry file already records a vault under the name `{name}`, and a \

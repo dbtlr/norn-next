@@ -181,11 +181,21 @@ fn registry_commands_round_trip_and_keep_name_refusals_typed() {
         &fixture,
         port,
         &[
-            "--vault", "notes", "vault", "set", "--watch", "poll", "--format", "json",
+            "-C", "notes", "vault", "set", "--watch", "poll", "--format", "json",
         ],
         0,
     ));
     assert_eq!(set["registration"]["poll_backend"], "poll");
+    // A change to the registration with its name and root unchanged also
+    // invalidates the old precondition, including through the MCP route.
+    let stale = read_cli::mcp(
+        port,
+        &bearer,
+        "vault_unregister",
+        &json!({"name":registered["registration"],"keep_state":true}),
+    );
+    assert_eq!(stale["error"]["code"], "host/registration-changed");
+    assert_eq!(stale["class"], "conflict");
     let cleared = json_out(&cli(
         &fixture,
         port,
@@ -203,7 +213,7 @@ fn registry_commands_round_trip_and_keep_name_refusals_typed() {
         &[
             "vault",
             "unregister",
-            "--vault",
+            "-C",
             "notes",
             "--keep-state",
             "--format",
@@ -774,5 +784,205 @@ fn named_status_explains_why_the_vault_is_untrusted() {
         human.contains("schema unreadable") && human.contains(reason["detail"].as_str().unwrap()),
         "{human}"
     );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// Complete the name handoff between the two requests, so a stale selection
+/// always meets a live replacement under the same name.
+#[test]
+fn a_directory_selection_cannot_follow_a_reassigned_name() {
+    let (fixture, served, port, bearer) = host("cli-reassigned", "");
+    let root = a_vault(&fixture, "original");
+    let other = a_vault(&fixture, "other");
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let resolved = json_out(&cli(
+        &fixture,
+        port,
+        &[
+            "-C",
+            path_arg(&root),
+            "vault",
+            "resolve",
+            "--format",
+            "json",
+        ],
+        0,
+    ));
+    cli(
+        &fixture,
+        port,
+        &["--vault", "notes", "vault", "unregister", "--keep-state"],
+        0,
+    );
+    assert_eq!(register(port, &bearer, "notes", &other).status, 200);
+    let selected = json!({"by":"resolved","registration":resolved["registration"]});
+    let refused = |verb: Verb, body: Value| {
+        let reply = exchange(
+            port,
+            "POST",
+            &format!("/v1/wire/{}", verb.as_str()),
+            Some(&bearer),
+            &serde_json::to_vec(&body).unwrap(),
+        );
+        assert_eq!(
+            reply.code(),
+            "host/registration-changed",
+            "{verb}: {}",
+            reply.body_text()
+        );
+        assert_eq!(reply.status, 409);
+    };
+    refused(
+        Verb::Count,
+        json!({"vault":selected,"by":[{"by":"field","key":"status"}],
+        "predicates":[],"limit":null,"after":null}),
+    );
+    refused(Verb::VaultStatus, json!({"vault":selected}));
+    refused(
+        Verb::VaultSet,
+        json!({"name":resolved["registration"],"root":{"change":"keep"},
+        "schema_source":{"change":"keep"},"poll_backend":{"change":"set","value":"poll"}}),
+    );
+    refused(
+        Verb::VaultUnregister,
+        json!({"name":resolved["registration"],"keep_state":false}),
+    );
+    for verb in [Verb::Init, Verb::VaultMigrate] {
+        refused(verb, json!({"vault":selected, "mode":"preview"}));
+    }
+    let status = json_out(&cli(
+        &fixture,
+        port,
+        &["--vault", "notes", "vault", "status", "--format", "json"],
+        0,
+    ));
+    assert_eq!(
+        status["status"]["published"]["state"]["state"],
+        "unattached"
+    );
+    assert_eq!(
+        status["status"]["registration"]["root"],
+        json!(other.canonicalize().unwrap())
+    );
+    assert!(status["status"]["registration"]["poll_backend"].is_null());
+
+    await_ready(port, &bearer, "notes");
+    // Even a plan that would otherwise apply to this root must meet the
+    // selection precondition, both at preview and at queue admission.
+    let change = |vault: &Value| {
+        json!({"vault":vault, "mode":"preview", "path":"beta.md",
+        "changes":[{"change":"set","field":"status","value":"done"}]})
+    };
+    refused(Verb::Set, change(&selected));
+    let current = json!({"by":"resolved","registration":status["status"]["registration"]});
+    let preview = call::<SetParams>(port, &bearer, Verb::Set, &change(&current));
+    let mut plan = resolved_plan(&json_of(&preview)).expect("the current selection previews");
+    assert_eq!(plan["vault"], current);
+    plan["vault"] = selected.clone();
+    refused(Verb::Apply, json!({"mode":"apply", "plan":plan}));
+    assert_eq!(
+        std::fs::read_to_string(other.join("beta.md")).unwrap(),
+        "# Beta\n\nbeta body\n"
+    );
+    // A redirected reload would activate the replacement's new schema.
+    std::fs::create_dir_all(other.join(".norn")).unwrap();
+    std::fs::write(
+        other.join(".norn/schema.yaml"),
+        "version: 1\ntags:\n  declared: [new]\n",
+    )
+    .unwrap();
+    for dry_run in [true, false] {
+        refused(
+            Verb::VaultReload,
+            json!({"vault":selected,"dry_run":dry_run}),
+        );
+    }
+    let activated = json_out(&cli(
+        &fixture,
+        port,
+        &["--vault", "notes", "vault", "reload", "--format", "json"],
+        0,
+    ));
+    assert_eq!(activated["outcome"], "schema_changed");
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// Interleave real commands at the resolution reply, with a fresh name
+/// for each command so the reads cannot keep a registry edit from running.
+#[cfg(feature = "induced-failure")]
+#[test]
+fn a_cli_command_preserves_the_directory_registration_between_requests() {
+    use std::io::Write;
+
+    let fixture = Fixture::new("cli-selection");
+    let port = free_port();
+    let gate = support::bind_unissued();
+    gate.set_nonblocking(true).unwrap();
+    let mut served = fixture.start_with(&["serve", "--port", &port.to_string()], |command| {
+        command.env(
+            "NORN_TEST_RESOLVED_PORT",
+            gate.local_addr().unwrap().port().to_string(),
+        );
+    });
+    assert_eq!(served.listening_port(), port);
+    let bearer = fixture.default_bearer();
+    for (name, command) in [
+        ("count", &["count", "--by", "status"][..]),
+        ("find", &["find"]),
+        ("get", &["get", "beta"]),
+        ("describe", &["describe"]),
+        ("search", &["search", "alpha"]),
+        ("validate", &["validate"]),
+        ("change", &["vault", "set", "--watch", "poll"]),
+        ("remove", &["vault", "unregister", "--keep-state"]),
+        ("reload", &["vault", "reload"]),
+    ] {
+        let root = a_vault(&fixture, name);
+        let other = a_vault(&fixture, &format!("{name}-other"));
+        std::fs::write(other.join("alpha.md"), "---\nstatus: replacement\n---\n").unwrap();
+        assert_eq!(register(port, &bearer, name, &root).status, 200);
+        let args = [&["-C", path_arg(&root), "--format", "json"][..], command].concat();
+        let out = std::thread::scope(|scope| {
+            let pending = scope.spawn(|| cli(&fixture, port, &args, 22));
+            let mut release = None;
+            support::eventually("host to resolve the original registration", || {
+                release = gate.accept().ok();
+                release.is_some()
+            });
+            if name == "find" {
+                cli(
+                    &fixture,
+                    port,
+                    &["--vault", name, "vault", "set", "--root", path_arg(&other)],
+                    0,
+                );
+            } else {
+                cli(
+                    &fixture,
+                    port,
+                    &["--vault", name, "vault", "unregister", "--keep-state"],
+                    0,
+                );
+                assert_eq!(register(port, &bearer, name, &other).status, 200);
+            }
+            if name == "reload" {
+                await_ready(port, &bearer, name);
+            }
+            release.unwrap().0.write_all(&[1]).unwrap();
+            pending.join().unwrap()
+        });
+        assert_eq!(json_err(&out)["error"]["code"], "host/registration-changed");
+        let status = json_out(&cli(
+            &fixture,
+            port,
+            &["--vault", name, "vault", "status", "--format", "json"],
+            0,
+        ));
+        assert_eq!(
+            status["status"]["registration"]["root"],
+            json!(other.canonicalize().unwrap())
+        );
+        assert!(status["status"]["registration"]["poll_backend"].is_null());
+    }
     assert_eq!(served.terminate().0.code(), Some(0));
 }

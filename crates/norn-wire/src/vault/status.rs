@@ -21,7 +21,8 @@
 //! reports its park, an unattached entry reports that it is unattached, and
 //! neither is a refusal: asking where a vault stands never attaches one. The
 //! refusals are `host/unknown-vault`, for a name this host serves no vault under,
-//! and `host/entry-held`, for an entry a registration change holds.
+//! `host/registration-changed` for a stale selection, and `host/entry-held`
+//! for an entry a registration change holds.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

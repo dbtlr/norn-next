@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use loomcli_core::{Context, Error, Failure, FatalError};
 use norn_console::literal;
-use norn_wire::{Directory, ResolveParams, ResolveReport, VaultName, Verb};
+use norn_wire::{Directory, RegistrationTarget, ResolveParams, ResolveReport, VaultName, Verb};
 
 use super::dispatch::{Effect, Link, shell_word, unavailable};
 use super::{Globals, usage};
@@ -35,18 +35,21 @@ impl<'a> Selection<'a> {
         }
     }
 
-    /// The selected registration's name, resolving a directory on `link`.
-    pub(crate) async fn name<R>(self, link: &mut Link<R>) -> Result<VaultName, Error> {
+    /// Keep the host's complete answer for every request in the invocation,
+    /// including a retry or an approval sent on another connection.
+    pub(crate) async fn resolve<R>(self, link: &mut Link<R>) -> Result<RegistrationTarget, Error> {
         let (directory, globals) = match self {
-            Selection::Named(name) => return Ok(name),
+            Selection::Named(name) => return Ok(RegistrationTarget::Name(name)),
             Selection::Directory(directory, globals) => (directory, globals),
         };
         let params = ResolveParams::new(directory.clone());
         match link
-            .call::<_, ResolveReport>(Verb::VaultResolve, &params, Effect::Reads)
+            .call::<_, ResolveReport>(Verb::VaultResolve, &params, None, Effect::Reads)
             .await?
         {
-            ResolveReport::Registered { registration, .. } => Ok(registration.name),
+            ResolveReport::Registered { registration, .. } => {
+                Ok(RegistrationTarget::resolved(registration))
+            }
             ResolveReport::None { suggested_name, .. } => {
                 Err(unregistered(&directory, &suggested_name, globals))
             }

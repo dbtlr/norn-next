@@ -192,6 +192,10 @@ pub(crate) fn mutation_vault(verb: Verb, body: &[u8]) -> Result<VaultName, Strin
         name: VaultName,
     }
     #[derive(Deserialize)]
+    struct Changing {
+        name: norn_wire::RegistrationTarget,
+    }
+    #[derive(Deserialize)]
     struct Registered {
         registration: Named,
     }
@@ -205,7 +209,9 @@ pub(crate) fn mutation_vault(verb: Verb, body: &[u8]) -> Result<VaultName, Strin
         Verb::VaultRegister => {
             read::<Registered>(body).map(|registered| registered.registration.name)
         }
-        Verb::VaultUnregister | Verb::VaultSet => read::<Named>(body).map(|named| named.name),
+        Verb::VaultUnregister | Verb::VaultSet => {
+            read::<Changing>(body).map(|target| target.name.registered_name().clone())
+        }
         _ => read::<Addressed>(body).map(|addressed| addressed.vault.registered_name().clone()),
     }
 }
@@ -254,7 +260,10 @@ pub(crate) fn dispatch(
             encoded(host.vault_set(&params))
         }),
         Verb::VaultResolve => call(body, |params: ResolveParams| {
-            encoded(host.vault_resolve(&params))
+            let answer = host.vault_resolve(&params);
+            #[cfg(feature = "induced-failure")]
+            pause_after_resolution();
+            encoded(answer)
         }),
         Verb::VaultStatus => call(body, |params: StatusParams| {
             encoded(host.vault_status(&params))
@@ -275,6 +284,21 @@ pub(crate) fn dispatch(
             norn_wire::ErrorDetail::unknown_verb(),
         )),
     }
+}
+
+/// The process suite can finish a registration change while the old
+/// resolution is in hand. The rendezvous carries no request or credential.
+#[cfg(feature = "induced-failure")]
+fn pause_after_resolution() {
+    use std::io::Read;
+    let Ok(port) = std::env::var("NORN_TEST_RESOLVED_PORT") else {
+        return;
+    };
+    let address = (std::net::Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap()).into();
+    let timeout = std::time::Duration::from_secs(30);
+    let mut gate = std::net::TcpStream::connect_timeout(&address, timeout).unwrap();
+    gate.set_read_timeout(Some(timeout)).unwrap();
+    gate.read_exact(&mut [0]).unwrap();
 }
 
 /// Parse `body` as `P`, then answer it with `answer`.

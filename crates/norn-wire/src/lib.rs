@@ -630,8 +630,8 @@ mod verb;
 mod write;
 
 pub use address::{
-    Directory, IllegalPath, PollBackend, SchemaSource, UnknownPollBackend, VaultAddress, VaultRoot,
-    absolute_path,
+    Directory, IllegalPath, PollBackend, RegistrationTarget, SchemaSource, UnknownPollBackend,
+    VaultAddress, VaultRoot, absolute_path,
 };
 pub use apply::{
     AppliedTarget, ApplyMode, ApplyParams, ApplyReport, ChangesetOutcome, TargetResult,

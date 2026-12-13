@@ -271,13 +271,16 @@ pub(crate) struct Link<R> {
 impl<R> Link<R> {
     /// Send one typed request and read its typed answer. A host refusal keeps
     /// its whole envelope and sets the exit its class and `effect` decide.
+    /// Pass the request's vault for progress checks, including a plan's
+    /// address for apply. Registry operations have no vault to probe.
     pub(crate) async fn call<P: Serialize, T: DeserializeOwned>(
         &mut self,
         verb: Verb,
         params: &P,
+        vault: Option<&VaultAddress>,
         effect: Effect,
     ) -> Result<T, Error> {
-        self.call_with_next_step(verb, params, effect, |_| None)
+        self.call_with_next_step(verb, params, vault, effect, |_| None)
             .await
     }
 
@@ -288,21 +291,16 @@ impl<R> Link<R> {
         &mut self,
         verb: Verb,
         params: &P,
+        vault: Option<&VaultAddress>,
         effect: Effect,
         next_step: impl FnOnce(&ErrorEnvelope) -> Option<String>,
     ) -> Result<T, Error> {
         let name = verb.as_str();
-        let params = serde_json::to_value(params).expect("typed params serialize");
-        // The vault a pending request's progress is checked on: every
-        // vault-scoped wire request names it in its `vault` field.
-        let vault = params
-            .get("vault")
-            .and_then(|vault| serde_json::from_value::<VaultAddress>(vault.clone()).ok());
-        let body = Bytes::from(serde_json::to_vec(&params).expect("typed params serialize"));
+        let body = Bytes::from(serde_json::to_vec(params).expect("typed params serialize"));
         let lost = |what: String| match effect {
             Effect::Reads => unavailable(what),
             Effect::Mutates => {
-                let check = self.guidance.write_check(verb, vault.as_ref());
+                let check = self.guidance.write_check(verb, vault);
                 outcome_unknown(format!("{what} The change may have taken effect. {check}"))
             }
         };
@@ -316,10 +314,7 @@ impl<R> Link<R> {
                     .await;
             }
         };
-        let result = self
-            .connection
-            .exchange(verb, body, vault.as_ref(), notify)
-            .await;
+        let result = self.connection.exchange(verb, body, vault, notify).await;
         // A retry after a draining refusal may have launched a host.
         for (path, message) in std::mem::take(&mut self.connection.service.notes) {
             self.client

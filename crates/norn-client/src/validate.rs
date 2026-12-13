@@ -13,7 +13,7 @@ use norn_console::{
 };
 use norn_wire::{
     FindingRow, KindTally, Severity, ValidateParams, ValidateReport, VaultAddress, VaultAnswer,
-    VaultName, Verb,
+    Verb,
 };
 use serde_json::json;
 
@@ -43,7 +43,7 @@ pub(super) struct Validate {
 impl Validate {
     /// Check every input locally, before any connection, and return the
     /// params for whichever vault the selection names.
-    fn query(&self) -> Result<impl FnOnce(VaultName) -> ValidateParams + use<>, Error> {
+    fn query(&self) -> Result<impl FnOnce(VaultAddress) -> ValidateParams + use<>, Error> {
         let kinds = self
             .kind
             .iter()
@@ -73,8 +73,8 @@ impl Validate {
         let predicates = self.filters.predicates()?;
         let PageRequest { limit, after } = self.paging.page()?;
         let (rule, summary) = (self.rule.clone(), self.summary);
-        Ok(move |name| {
-            let mut params = ValidateParams::new(VaultAddress::name(name))
+        Ok(move |vault| {
+            let mut params = ValidateParams::new(vault)
                 .with_predicates(predicates)
                 .with_kinds(kinds);
             if let Some(severity) = severity {
@@ -203,6 +203,7 @@ fn human(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
 mod tests {
     use super::*;
     use crate::grammar::tests::{message, no_filters};
+    use norn_wire::VaultName;
     use norn_wire::{FindingKind, Predicate};
 
     fn validate() -> Validate {
@@ -237,7 +238,7 @@ mod tests {
             ..validate()
         };
         assert_eq!(
-            asked.query().unwrap()(name.clone()),
+            asked.query().unwrap()(VaultAddress::name(name.clone())),
             ValidateParams::new(VaultAddress::name(name.clone()))
                 .with_predicates([Predicate::path("projects/**")])
                 .with_kinds([FindingKind::Broken, FindingKind::UndeclaredTag])
@@ -250,7 +251,7 @@ mod tests {
             ..validate()
         };
         assert_eq!(
-            summary.query().unwrap()(name.clone()),
+            summary.query().unwrap()(VaultAddress::name(name.clone())),
             ValidateParams::new(VaultAddress::name(name)).summarized()
         );
     }

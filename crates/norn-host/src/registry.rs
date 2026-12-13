@@ -238,12 +238,10 @@ impl<O: EntryOps> Host<O> {
         &self,
         params: &UnregisterParams,
     ) -> Result<UnregisterReport, ErrorEnvelope> {
+        let name = params.name.registered_name();
         self.unregister(&params.name, params.keep_state)
-            .map_err(|refusal| refusal.answer(&params.name))?;
-        Ok(UnregisterReport::new(
-            params.name.clone(),
-            !params.keep_state,
-        ))
+            .map_err(|refusal| refusal.answer(name))?;
+        Ok(UnregisterReport::new(name.clone(), !params.keep_state))
     }
 
     /// Answer `doctor`'s registry half: the roll-up `vault status` computes,
@@ -352,7 +350,7 @@ impl<O: EntryOps> Host<O> {
     /// attachments recorded, so `vault status` reports its engine section
     /// undelivered and its advisories empty until that attach publishes them.
     pub fn vault_set(&self, params: &VaultSetParams) -> Result<VaultSetReport, ErrorEnvelope> {
-        let name = &params.name;
+        let name = params.name.registered_name();
         let (registration, published) = self
             .amend_registration(params)
             .map_err(|refusal| refusal.answer(name))?;
@@ -615,6 +613,8 @@ pub(crate) enum RegistrationRefusal {
     Parked(StandingPark),
     /// The set serves no entry under the name.
     UnknownVault,
+    /// The name no longer serves the registration selected by the request.
+    Changed,
     /// The registry file already records the name, and the host suggests
     /// registering under this name instead.
     AlreadyRecorded(VaultName),

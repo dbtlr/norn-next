@@ -38,10 +38,9 @@
 //! root, and typing it as a root would say the client had named one.
 //!
 //! **A vault address names a registration.** Every operation over a vault
-//! names one this installation holds (ADR 0033), so a name is the one way an
-//! address is spelled. The address stays a tagged object, `by` naming how it
-//! addresses, so the wire shape every request carries its vault in does not
-//! change if a second way is ever ruled in.
+//! names one this installation holds (ADR 0033). An explicit name selects
+//! the registration serving it at admission. A resolved address also requires
+//! that the registration still equals the one selected by directory.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -51,6 +50,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::name::VaultName;
+use crate::status::Registration;
 
 /// What a path refused for not being text is told.
 const NOT_TEXT: &str =
@@ -414,10 +414,49 @@ impl TryFrom<&str> for PollBackend {
     }
 }
 
+/// The subject of an edit or removal in the registry. An explicit name
+/// stays a string. Passing the resolution itself makes the change conditional
+/// and prevents an older host from silently ignoring the precondition.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged)]
+#[non_exhaustive]
+pub enum RegistrationTarget {
+    /// The current registration for a name.
+    Name(VaultName),
+    /// Only this registration.
+    Resolved(Box<Registration>),
+}
+
+impl RegistrationTarget {
+    /// Require the registration returned by a directory lookup.
+    pub fn resolved(registration: Registration) -> Self {
+        Self::Resolved(Box::new(registration))
+    }
+
+    /// The registry key in either form.
+    pub const fn registered_name(&self) -> &VaultName {
+        match self {
+            Self::Name(name) => name,
+            Self::Resolved(registration) => &registration.name,
+        }
+    }
+
+    /// Select the same registration for a vault-scoped operation.
+    pub fn into_address(self) -> VaultAddress {
+        match self {
+            Self::Name(name) => VaultAddress::name(name),
+            Self::Resolved(registration) => VaultAddress::Resolved { registration },
+        }
+    }
+}
+
 /// How a request addresses the vault it is about.
 ///
 /// On the wire an address is an object tagged `by`:
-/// `{"by":"name","name":"notes"}`.
+/// `{"by":"name","name":"notes"}` selects the current registration by name.
+/// `{"by":"resolved","registration":{…}}` requires that the named
+/// registration still matches the one returned by `vault resolve`. A host
+/// that predates the precondition rejects the unknown tag.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -428,14 +467,31 @@ pub enum VaultAddress {
         /// The registered name.
         name: VaultName,
     },
+    /// A registered name conditional on its registration still matching.
+    #[non_exhaustive]
+    Resolved {
+        /// The registration returned by the host.
+        registration: Box<Registration>,
+    },
 }
 
 /// A vault address as a plan writes it: its tag and its
 /// keys and no other.
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(tag = "by", rename_all = "snake_case", deny_unknown_fields)]
 enum PlanVaultAddress {
     Name { name: VaultName },
+    Resolved { registration: PlanRegistration },
+}
+
+/// Plans reject extra keys even inside a precondition. A registration
+/// read in a report still ignores additions from later hosts.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+struct PlanRegistration {
+    #[serde(flatten)]
+    registration: Registration,
 }
 
 /// A vault address read as a plan reads one: an unknown
@@ -446,6 +502,9 @@ where
 {
     match PlanVaultAddress::deserialize(deserializer)? {
         PlanVaultAddress::Name { name } => Ok(VaultAddress::name(name)),
+        PlanVaultAddress::Resolved { registration } => {
+            Ok(VaultAddress::resolved(registration.registration))
+        }
     }
 }
 
@@ -453,17 +512,7 @@ where
 /// answer's, with each branch closed. Written inline because a closed `$ref`
 /// target would close the address for the answers too.
 pub(crate) fn plan_vault_address_schema(generator: &mut SchemaGenerator) -> Schema {
-    let mut schema = VaultAddress::json_schema(generator);
-    for key in ["oneOf", "anyOf"] {
-        if let Some(branches) = schema.get_mut(key).and_then(|b| b.as_array_mut()) {
-            for branch in branches {
-                if let Some(object) = branch.as_object_mut() {
-                    object.insert("additionalProperties".to_string(), false.into());
-                }
-            }
-        }
-    }
-    schema
+    PlanVaultAddress::json_schema(generator)
 }
 
 impl VaultAddress {
@@ -472,10 +521,26 @@ impl VaultAddress {
         VaultAddress::Name { name }
     }
 
+    /// Address the registration a directory resolved to.
+    pub fn resolved(registration: Registration) -> Self {
+        Self::Resolved {
+            registration: Box::new(registration),
+        }
+    }
+
+    /// Whether `current` satisfies this address, including its precondition.
+    pub fn matches(&self, current: &Registration) -> bool {
+        match self {
+            Self::Name { name } => name == &current.name,
+            Self::Resolved { registration } => registration.as_ref() == current,
+        }
+    }
+
     /// The registered name this address names.
     pub const fn registered_name(&self) -> &VaultName {
         match self {
             VaultAddress::Name { name } => name,
+            VaultAddress::Resolved { registration } => &registration.name,
         }
     }
 }

@@ -12,9 +12,7 @@ use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{
     Column as View, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
 };
-use norn_wire::{
-    Column, Content, DocumentRow, FindParams, FindReport, VaultAddress, VaultName, Verb,
-};
+use norn_wire::{Column, Content, DocumentRow, FindParams, FindReport, VaultAddress, Verb};
 use serde::Serialize;
 
 #[derive(Inputs)]
@@ -30,15 +28,17 @@ pub(super) struct Find {
 }
 
 impl Find {
-    fn query(&self) -> Result<(impl FnOnce(VaultName) -> FindParams + use<>, Vec<Column>), Error> {
+    fn query(
+        &self,
+    ) -> Result<(impl FnOnce(VaultAddress) -> FindParams + use<>, Vec<Column>), Error> {
         let predicates = self.filters.predicates()?;
         let columns = self.projection.columns()?;
         let sort = self.order.sort()?;
         let PageRequest { limit, after } = self.paging.page()?;
         let shown = columns.clone();
         Ok((
-            move |name| {
-                let mut params = FindParams::new(VaultAddress::name(name))
+            move |vault| {
+                let mut params = FindParams::new(vault)
                     .with_predicates(predicates)
                     .with_columns(columns);
                 if let Some(sort) = sort {
@@ -206,6 +206,7 @@ fn human(shown: &Shown<FindReport>, ctx: &ViewContext) -> Result<String, Error> 
 mod tests {
     use super::*;
     use crate::grammar::tests::no_filters;
+    use norn_wire::VaultName;
     use norn_wire::{Direction, Predicate, Sort, SortKey};
 
     #[test]
@@ -232,7 +233,7 @@ mod tests {
         let name = VaultName::new("notes").unwrap();
         let (query, columns) = find.query().unwrap();
         assert_eq!(
-            query(name.clone()),
+            query(VaultAddress::name(name.clone())),
             FindParams::new(VaultAddress::name(name))
                 .with_predicates([
                     Predicate::equal_to("status", "draft"),
