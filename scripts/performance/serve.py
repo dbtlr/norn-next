@@ -5,14 +5,12 @@ import hmac
 import http.client
 import json
 import os
-import queue
 import random
 import secrets
 import select
 import signal
 import subprocess
 import sys
-import threading
 import time
 import tomllib
 from pathlib import Path
@@ -282,10 +280,35 @@ def launch_command(binary):
     return [str(binary), "serve", "--auto-launched"]
 
 
+# The compiled development channel's private host log, under the run root's
+# XDG state base: where an auto-launched host writes its lifecycle lines.
+HOST_LOG = Path("state") / "norn-dev" / "serve.log"
+
+
+def wait_listening(log, process, deadline, poll=0.001):
+    """Return once `log` holds the host's `listening:` line.
+
+    The log is polled every millisecond, so the launch boundary is read
+    within a millisecond of the line landing.
+    """
+    while True:
+        try:
+            if any(line.startswith("listening:") for line in log.read_text().splitlines()):
+                return
+        except FileNotFoundError:
+            pass
+        if process.poll() is not None:
+            raise RuntimeError(f"serve exited before listening; inspect {log} and worker.stderr.log")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"serve did not log listening within 30 s; inspect {log}")
+        time.sleep(poll)
+
+
 class Serve:
-    def __init__(self, binary, root):
+    def __init__(self, binary, root, *, explicit=False):
         token = issue_root(root)
         env = environment(root, token)
+        self.env = env
         # The compiled development channel's directories are private to this run.
         config = root / "config/norn-dev"
         config.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -306,29 +329,17 @@ class Serve:
         self.mcp_initialized = False
         self.channel = CHANNEL
         self.first_use = []
-        lines = queue.Queue()
         began = time.perf_counter_ns()
-        self.process = subprocess.Popen(launch_command(binary), cwd=root,
-                                        env=env, stdout=self.stdout, stderr=subprocess.PIPE,
+        # An auto-launched host logs to the channel's private log, not stderr;
+        # its stderr carries only a log it could not open.
+        command = [str(binary), "serve"] if explicit else launch_command(binary)
+        self.process = subprocess.Popen(command, cwd=root,
+                                        env=env, stdout=self.stdout, stderr=self.stderr,
                                         text=True, start_new_session=True)
-        def read_lines():
-            for line in self.process.stderr:
-                self.stderr.write(line)
-                self.stderr.flush()
-                lines.put(line)
-            lines.put(None)
         self.note = root / SUBJECT_NOTE
-        self.reader = threading.Thread(target=read_lines, daemon=True)
-        self.reader.start()
         try:
             note_subject(self.note, self.process.pid)
-            deadline = time.monotonic() + 30
-            while True:
-                line = lines.get(timeout=max(0.001, deadline - time.monotonic()))
-                if line is None:
-                    raise RuntimeError("serve exited before listening; inspect worker.stderr.log")
-                if line.startswith("listening:"):
-                    break
+            wait_listening(root / ("worker.stderr.log" if explicit else HOST_LOG), self.process, time.monotonic() + 30)
             self.first_use.append({"boundary": "launch_to_listening", "elapsed_ns": time.perf_counter_ns() - began,
                                    "registrations": registrations, "derived_directories": 0, "hellos": 0, "connection_attempts": 0, "token_lookups": 0})
             files = list((root / "config").rglob("tokens.toml"))
@@ -340,8 +351,12 @@ class Serve:
             self.secret = bytes.fromhex(self.bearer)
             # The first answer's clock includes this verified hello, as it always did.
             self.connect()
-            first = self.boundary("first_answer_after_auto_launch", since=began)
-            self.wait_state("ready", 180)
+            # The CLI comparison starts its own count to attach the vault.
+            # It measures no auto-launch boundary and needs no probe documents.
+            first = None
+            if not explicit:
+                first = self.boundary("first_answer_after_auto_launch", since=began)
+                self.wait_state("ready", 180)
             # Match T3's settled-file bar: the production fingerprint is
             # trusted after 3 s, with 200 ms for the filesystem clock tick.
             while True:
@@ -535,7 +550,5 @@ class Serve:
         self.close_connection()
         stop_process(self.process)
         self.note.unlink(missing_ok=True)
-        self.reader.join(timeout=5)
-        self.process.stderr.close()
         self.stdout.close()
         self.stderr.close()

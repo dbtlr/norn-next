@@ -41,12 +41,13 @@
 //! takeover dial; `norn-client`'s hello dialer runs on them too, and the rule
 //! holds there the same way.
 //!
-//! **The server log is stderr**, one plain-text line per lifecycle event
-//! (the private `log` module). It is a diagnostic stream, not rendered output.
+//! **The server log is stderr for a foreground host**, one plain-text line
+//! per lifecycle event (the private `log` module), and the channel's private
+//! `serve.log` for an auto-launched one, which its launching client hands no
+//! stream. It is a diagnostic stream, not rendered output.
 //!
-//! **`unsafe` lives in one module**, `sys.rs`: the signal mask, `sigwait`, a
-//! signal's inherited disposition and `_exit`, which the standard library
-//! does not name. Every other module is denied it.
+//! **`unsafe` lives in one module**, `sys.rs`, for signal handling, descriptor
+//! inheritance and `_exit`. Every other module is denied it.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -183,11 +184,21 @@ pub fn run(
         Err(error) => return refused(&Refusal::new(format!("blocking signals failed: {error}"))),
     };
     let inherited = mask.inherited;
-    let arguments = match route(Box::new(move || sys::restore(&inherited))) {
+    let arguments = match route(Box::new(move || {
+        sys::restore(&inherited)?;
+        sys::isolate_streams()
+    })) {
         Ok(arguments) => arguments,
         Err(exit) => return exit,
     };
-    if let Err(error) = log::start() {
+    // An auto-launched host was handed no stream by the client that started
+    // it, so it logs in the channel's private log; a foreground host keeps
+    // stderr (`log.rs`).
+    let sink = match arguments.launch {
+        Launch::Auto => log::Sink::Private,
+        Launch::Explicit => log::Sink::Stderr,
+    };
+    if let Err(error) = log::start(sink) {
         return refused(&Refusal::new(format!(
             "starting the log thread failed: {error}"
         )));

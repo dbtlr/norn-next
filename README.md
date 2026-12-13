@@ -13,8 +13,10 @@ one vault without drift.
 
 ## Register a vault
 
-Start the host with `norn serve`. In another terminal, register a vault
-directory under a name and check its status.
+Register a vault directory under a name and check its status. A command
+starts this channel's host in the background when none is running, and the
+host exits after 30 minutes without requests. To keep a host in a terminal
+instead, run `norn serve` first.
 
 ```sh
 norn vault register ~/notes --name notes
@@ -55,10 +57,20 @@ a final metadata line completes the page, even when there are no rows. Exit 3
 means the answer includes parts of the request the host could not satisfy.
 [CLI outcomes](docs/architecture.md#cli-entry-and-grouped-count) lists the other exits.
 
-Run `norn -h` for a summary, or `norn count --help` and `norn vault --help`
-for examples. Supply `--config` and `--port` before or after the command to
-override the endpoint.
+Run `norn -h` for a summary and `norn vault --help` to list vault commands.
+For examples, run `norn count --help` or `norn vault register --help`.
+Supply `--config` and `--port` before or after the command to
+override the endpoint. A command given either option only connects: when no
+host answers there, it prints the `norn serve` command that starts one.
 Attach filenames beginning with a hyphen, as in `--config=-settings.toml`.
+
+While the host builds or checks a vault, the CLI reports progress on stderr
+in human mode. It stops waiting after 60 seconds without progress. `--timeout 30s` caps the whole wait,
+starting the host included. A host started in the background logs to
+`$XDG_STATE_HOME/norn/serve.log` (by default `~/.local/state/norn/serve.log`),
+which rotates at 5 MiB and keeps one previous file. Development builds use
+the `norn-dev` directory under the same state base. A host started with
+`norn serve` logs to its terminal.
 
 ## Development process recovery
 

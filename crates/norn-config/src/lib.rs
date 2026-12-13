@@ -5,8 +5,8 @@
 //! per-vault control files: the optional config envelope, and the vault schema
 //! whose content model says what the vault declares about itself. The host
 //! supplies the bytes to both parsers.
-//! Machine-local state includes the config and data directories, the registry,
-//! bearer tokens, the weights directory, and each vault's derived-state path.
+//! Machine-local state includes the config, data and state directories, the
+//! registry, bearer tokens, private host logs, weights and derived-state paths.
 //!
 //! **One write protocol, and it is in this crate.** The registry file and the
 //! token file are opened by one module — locking, replacement and mode are
@@ -23,9 +23,8 @@
 //!
 //! # Where to start
 //!
-//! - [`ConfigDirs`] — the injected value every other entry point is pure over,
-//!   and [`ConfigDirs::from_environment`], the one place the environment is
-//!   read.
+//! - [`ConfigDirs`] and [`StateDir`] resolve the channel's machine-local
+//!   paths. Their `from_environment` constructors read the XDG settings.
 //! - [`registry`] — the registry file: the vaults a host serves, and the
 //!   locked read-modify-write that changes them.
 //! - [`machine`] — the surface both sides of the client/host seam share: the
@@ -319,6 +318,76 @@ impl ConfigDirs {
     }
 }
 
+/// Where this channel keeps private runtime state: the auto-launched host's
+/// log ([`machine::host_log`]).
+///
+/// **A third base, kept apart from [`ConfigDirs`].** Runtime state is neither
+/// configuration nor derived data, and the XDG state base is where it
+/// belongs: an absolute `XDG_STATE_HOME`, or `$HOME/.local/state`, then the
+/// channel's app directory. There is no fallback into the data directory, so a
+/// log never lands beside derived stores. Like [`ConfigDirs`], the value is
+/// pure: nothing here reaches the filesystem.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StateDir {
+    dir: PathBuf,
+}
+
+impl StateDir {
+    /// The channel's state directory under `state_home`, a base that must be
+    /// absolute and UTF-8.
+    pub fn new(state_home: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let base = absolute_path(state_home.as_ref().to_path_buf(), "state base")?;
+        Ok(StateDir {
+            dir: base.join(Channel::COMPILED.app_directory()),
+        })
+    }
+
+    /// The state directory this machine's environment names. Beside
+    /// [`ConfigDirs::from_environment`], the other place this crate reads the
+    /// environment, by the same XDG rule: an absolute value wins, an empty or
+    /// relative one is ignored, and `HOME` supplies the default.
+    pub fn from_environment() -> Result<Self, ConfigError> {
+        StateDir::new(resolve_state(
+            std::env::var_os("XDG_STATE_HOME"),
+            std::env::var_os("HOME"),
+        )?)
+    }
+
+    /// The directory itself.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// The XDG state base the given environment names.
+fn resolve_state(
+    state_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Result<PathBuf, ConfigError> {
+    if let Some(path) = state_home
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Ok(path);
+    }
+    let home = home
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or(ConfigError::Environment {
+            variable: "HOME",
+            problem: "is unset, and it is where the state directory is looked for when \
+                      XDG_STATE_HOME is not named absolutely",
+        })?;
+    if !home.is_absolute() {
+        return Err(ConfigError::Environment {
+            variable: "HOME",
+            problem: "is not an absolute path",
+        });
+    }
+    Ok(home.join(".local").join("state"))
+}
+
 /// The three names one derived store is keyed by: the data base it lives under,
 /// the channel this build is pinned to, and the registered vault name.
 ///
@@ -504,6 +573,34 @@ mod tests {
             resolve(some("/xdg/config"), None, None).unwrap_err(),
             ConfigError::Environment { .. }
         ));
+    }
+
+    #[test]
+    fn the_state_directory_follows_xdg_then_home_and_never_the_data_base() {
+        assert_eq!(
+            resolve_state(some("/xdg/state"), some("/home/person")).unwrap(),
+            PathBuf::from("/xdg/state")
+        );
+        for ignored in [None, some(""), some("relative/state")] {
+            assert_eq!(
+                resolve_state(ignored, some("/home/person")).unwrap(),
+                PathBuf::from("/home/person/.local/state")
+            );
+        }
+        assert!(matches!(
+            resolve_state(None, None).unwrap_err(),
+            ConfigError::Environment {
+                variable: "HOME",
+                ..
+            }
+        ));
+        assert!(resolve_state(None, some("relative")).is_err());
+        let state = StateDir::new("/xdg/state").unwrap();
+        assert_eq!(
+            state.dir(),
+            Path::new("/xdg/state").join(Channel::COMPILED.app_directory())
+        );
+        assert!(StateDir::new("relative").is_err());
     }
 
     #[test]

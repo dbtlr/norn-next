@@ -167,7 +167,7 @@ impl fmt::Display for ConfigError {
             ),
             ConfigError::InsecurePermissions { path, mode } => write!(
                 f,
-                "{} guards secrets and its mode is {mode:04o}, which reaches beyond its owner",
+                "{} must be private to its owner, and its mode {mode:04o} reaches beyond its owner",
                 path.display()
             ),
             ConfigError::DuplicateLabel { label } => {

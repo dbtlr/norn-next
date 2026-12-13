@@ -6,38 +6,48 @@
 //! request on that verified connection. A command that resolves its vault
 //! first sends the resolve and its own request on the same connection, so
 //! selection by working directory costs one more dispatch and no second hello.
+//! The connection lifecycle under it — launch, re-dial, progress checks, the
+//! stall interval and the `--timeout` — is `connect.rs`'s; this module turns
+//! what that lifecycle reports into a command's answer and exit.
 //!
 //! **The exit follows the request, not the verb alone.** A request that may
 //! change registrations or control state is a [`Effect::Mutates`]; one whose
 //! answer never arrived ends with exit 7, because it may have taken effect. A
-//! read, and a validating reload, end unavailable (24) instead. The Layer 6.3
-//! connection lifecycle (NORN-592) extends this seam with launch, progress
-//! waits and logs; nothing else opens a connection to the host.
+//! read, and a validating reload, end unavailable (24) instead. A request that
+//! never reached a host that could run it is unavailable whatever its effect.
+//!
+//! **Local warnings and the machine formats (NORN-q2).** A recoverable
+//! settings warning, or a host log a launch cannot write, is shown at once in
+//! the human view. JSON and JSON Lines hold them until the command has written
+//! its report, then write one `{"type":"warning","warning":…}` line each on
+//! stderr, so stdout stays exactly the host's report and a failure stays one
+//! stderr line.
 
+use std::net::SocketAddr;
 use std::num::NonZeroU16;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use http_body_util::Full;
-use hyper::{Request, body::Bytes, header::CONTENT_TYPE};
-use loomcli_core::{Context, Error, Failure, FatalError};
-use norn_config::{Channel, ConfigDirs, machine::tokens};
+use hyper::body::Bytes;
+use loomcli_core::{Context, Error, Failure, FatalError, Out};
+use norn_config::machine::settings::SettingsWarning;
+use norn_config::{Channel, ConfigDirs};
 use norn_console::literal;
 use norn_wire::{
-    BuildIdentity, ErrorEnvelope, FaultClass, HelloFailure, HelloState, ReasonCode, Verb,
-    VerbEffect,
+    BuildStep, ErrorEnvelope, FaultClass, HelloFailure, NotReady, ReasonCode, VaultAddress, Verb,
+    VerbEffect, WarmingPhase,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
-use tokio::time::timeout;
+use serde_json::{Value, json};
 
-use super::{Globals, hello, resolve_endpoint};
-
-/// The combined connect-and-verify bound (Q34).
-const VERIFY_WITHIN: Duration = Duration::from_secs(1);
-/// How long one request waits for its answer.
-const ANSWER_WITHIN: Duration = Duration::from_secs(60);
+use super::connect::{
+    Answer, Connection, Counters, Cut, LaunchFailure, Launcher, LogState, ProcessLauncher, Reach,
+    Service, Unanswered, Unreached,
+};
+use super::wait::{Budget, Pace};
+use super::{Globals, resolve_endpoint};
 
 /// What a request may do, which decides the exit of an answer that never came.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,30 +69,67 @@ impl Effect {
     }
 }
 
-/// What every host-bound command shares: the build it must match and the
-/// exit a finished command reports to the composition root.
+/// What every host-bound command shares: the build it must match, the exit
+/// a finished command reports to the composition root, the warnings a
+/// machine format holds until success, and the dialing counters.
 #[derive(Clone)]
 pub(crate) struct Client {
     build: &'static str,
     status: Arc<OnceLock<u8>>,
+    held: Arc<Mutex<Vec<Value>>>,
+    counters: Arc<Mutex<Counters>>,
+    launcher: Arc<dyn Launcher>,
+    pace: Pace,
 }
 
 impl Client {
-    pub(crate) fn new(build: &'static str, status: Arc<OnceLock<u8>>) -> Self {
-        Client { build, status }
+    pub(crate) fn new(
+        build: &'static str,
+        status: Arc<OnceLock<u8>>,
+        counters: Arc<Mutex<Counters>>,
+    ) -> Self {
+        Client {
+            build,
+            status,
+            held: Arc::default(),
+            counters,
+            launcher: Arc::new(ProcessLauncher),
+            pace: Pace::CHANNEL,
+        }
     }
 
-    /// Record the exit of a command that answered.
-    pub(crate) fn finish(&self, code: u8) {
+    /// Record the exit of a command that wrote its report, then write the
+    /// warnings a machine format held until now.
+    pub(crate) async fn finish<I, R>(&self, ctx: &Context<I, R>, code: u8) -> Result<(), Error> {
         let _ = self.status.set(code);
+        let held = std::mem::take(&mut *self.held.lock().unwrap_or_else(|e| e.into_inner()));
+        for warning in held {
+            norn_console::json_line(&ctx.out, &warning).await?;
+        }
+        Ok(())
     }
 
-    /// Read the settings and token, then dial and verify the channel's host.
+    /// Show `warning` now in the human view; hold it for a machine format.
+    async fn warn<R>(&self, out: &Out<R>, machine: bool, warning: Warning) -> Result<(), Error> {
+        if machine {
+            self.held
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(warning.tagged());
+            Ok(())
+        } else {
+            out.warn(literal(&warning.human())).await
+        }
+    }
+
+    /// Read the settings, then dial and verify the channel's host, launching
+    /// one where this invocation may (`connect.rs`).
     pub(crate) async fn connect<I, R>(
         &self,
         ctx: &Context<I, R>,
         globals: &Globals,
-    ) -> Result<Link, Error> {
+    ) -> Result<Link<R>, Error> {
+        let began = Instant::now();
         let dirs =
             ConfigDirs::from_environment().map_err(|e| ctx.out.fatal(literal(&e.to_string())))?;
         let (endpoint, warnings) = resolve_endpoint(
@@ -91,51 +138,137 @@ impl Client {
             globals.port.and_then(NonZeroU16::new),
         )
         .map_err(|e| ctx.out.fatal(literal(&e.to_string())))?;
-        if !matches!(
-            ctx.option::<Option<String>>("format")?.as_deref(),
-            Some("json" | "jsonl")
-        ) {
-            for warning in warnings {
-                ctx.out
-                    .warn(literal(&format!("{}: {}", warning.key, warning.message)))
-                    .await?;
-            }
+        let machine = machine_view(ctx)?;
+        for warning in warnings {
+            self.warn(&ctx.out, machine, Warning::Setting(warning))
+                .await?;
         }
-        let tokens = tokens::read(&dirs).map_err(|e| ctx.out.fatal(literal(&e.to_string())))?;
-        let verified = timeout(
-            VERIFY_WITHIN,
-            hello::dial(endpoint.address(), Channel::COMPILED.into(), &tokens),
-        )
-        .await
-        .map_err(|_| unavailable("The host did not complete verification within one second."))?
-        .map_err(|error| connection_failure(error, globals))?;
-        let facts = verified.answer().facts();
-        if !facts.is_build(BuildIdentity::new(self.build)) {
-            return Err(unavailable(
-                "The running host is a different build. Restart it with this version of norn.",
-            ));
-        }
-        if facts.state() == HelloState::Draining {
-            return Err(unavailable(
-                "The host is draining. Try again after it stops.",
-            ));
-        }
-        Ok(Link {
-            verified,
-            status: self.status.clone(),
+        // Q35: an endpoint named for this invocation is connected to, never
+        // launched at.
+        let reach = if globals.config.is_some() || globals.port.is_some() {
+            Reach::ConnectOnly
+        } else {
+            Reach::Launch
+        };
+        let service = Service::new(
+            endpoint.address(),
+            dirs,
+            Channel::COMPILED.into(),
+            self.build,
+            reach,
+            Arc::clone(&self.launcher),
+            self.pace,
+            Budget::new(began, globals.timeout),
+            Arc::clone(&self.counters),
+        );
+        let guidance = Guidance {
             invocation: globals.invocation(),
-        })
+            timeout: globals.timeout,
+        };
+        let mut opened = Connection::open(service).await;
+        let notes = match &mut opened {
+            Ok(connection) => &mut connection.service.notes,
+            Err((service, _)) => &mut service.notes,
+        };
+        for (path, message) in std::mem::take(notes) {
+            self.warn(&ctx.out, machine, Warning::HostLog { path, message })
+                .await?;
+        }
+        match opened {
+            Ok(connection) => Ok(Link {
+                connection,
+                client: self.clone(),
+                out: ctx.out.clone(),
+                machine,
+                guidance,
+            }),
+            Err((service, unreached)) => Err(unreachable(
+                &unreached,
+                &guidance,
+                &service.log,
+                service.endpoint,
+                self.build,
+            )),
+        }
     }
 }
 
-/// A verified connection to the host. Every request rides it.
-pub(crate) struct Link {
-    verified: hello::Verified,
-    status: Arc<OnceLock<u8>>,
+/// What a message tells a person to do next: the same endpoint options, and
+/// the `--timeout` an expiry names.
+#[derive(Clone)]
+struct Guidance {
     invocation: Option<String>,
+    timeout: Option<Duration>,
 }
 
-impl Link {
+impl Guidance {
+    /// A registration list cannot show whether new control files took effect.
+    fn write_check(&self, verb: Verb, vault: Option<&VaultAddress>) -> String {
+        if let (Verb::VaultReload, Some(vault)) = (verb, vault) {
+            let name = vault.registered_name();
+            return match &self.invocation {
+                Some(command) => {
+                    format!("Check with {command} vault status --vault {name} before asking again.")
+                }
+                None => {
+                    format!("Check the status of \"{name}\" on the same host before asking again.")
+                }
+            };
+        }
+        match &self.invocation {
+            Some(command) => format!("Check with {command} vault list before asking again."),
+            None => "Check the registration on the same host before asking again.".to_owned(),
+        }
+    }
+}
+
+/// A local warning, as the human view says it and as a machine format tags it.
+enum Warning {
+    Setting(SettingsWarning),
+    HostLog {
+        path: Option<PathBuf>,
+        message: String,
+    },
+}
+
+impl Warning {
+    fn human(&self) -> String {
+        match self {
+            Warning::Setting(warning) => format!("{}: {}", warning.key, warning.message),
+            Warning::HostLog { message, .. } => {
+                format!("The started host cannot write its log: {message}. It runs without one.")
+            }
+        }
+    }
+
+    fn tagged(&self) -> Value {
+        match self {
+            Warning::Setting(warning) => json!({"type":"warning","warning":{
+                "source":"settings","key":warning.key,"message":warning.message}}),
+            Warning::HostLog { path, message } => json!({"type":"warning","warning":{
+                "source":"host_log","path":path.as_deref().map(Path::to_string_lossy),
+                "message":message}}),
+        }
+    }
+}
+
+fn machine_view<I, R>(ctx: &Context<I, R>) -> Result<bool, Error> {
+    Ok(matches!(
+        ctx.option::<Option<String>>("format")?.as_deref(),
+        Some("json" | "jsonl")
+    ))
+}
+
+/// A verified connection to the host. Every request rides it.
+pub(crate) struct Link<R> {
+    connection: Connection,
+    client: Client,
+    out: Out<R>,
+    machine: bool,
+    guidance: Guidance,
+}
+
+impl<R> Link<R> {
     /// Send one typed request and read its typed answer. A host refusal keeps
     /// its whole envelope and sets the exit its class and `effect` decide.
     pub(crate) async fn call<P: Serialize, T: DeserializeOwned>(
@@ -159,39 +292,77 @@ impl Link {
         next_step: impl FnOnce(&ErrorEnvelope) -> Option<String>,
     ) -> Result<T, Error> {
         let name = verb.as_str();
-        let request = Request::post(format!("/v1/wire/{name}"))
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(
-                serde_json::to_vec(params).expect("typed params serialize"),
-            )))
-            .expect("a fixed wire request");
+        let params = serde_json::to_value(params).expect("typed params serialize");
+        // The vault a pending request's progress is checked on: every
+        // vault-scoped wire request names it in its `vault` field.
+        let vault = params
+            .get("vault")
+            .and_then(|vault| serde_json::from_value::<VaultAddress>(vault.clone()).ok());
+        let body = Bytes::from(serde_json::to_vec(&params).expect("typed params serialize"));
         let lost = |what: String| match effect {
             Effect::Reads => unavailable(what),
             Effect::Mutates => {
-                let check = match &self.invocation {
-                    Some(command) => {
-                        format!("Check with {command} vault list before asking again.")
-                    }
-                    None => {
-                        "Check the registration on the same host before asking again.".to_owned()
-                    }
-                };
+                let check = self.guidance.write_check(verb, vault.as_ref());
                 outcome_unknown(format!("{what} The change may have taken effect. {check}"))
             }
         };
-        let reply = timeout(ANSWER_WITHIN, self.verified.send(request))
-            .await
-            .map_err(|_| lost(format!("The host did not answer {name} within 60 seconds.")))?
-            .map_err(|e| lost(format!("The {name} answer was lost: {e}.")))?;
-        let malformed = |_| lost(format!("The host returned an invalid {name} answer."));
-        if reply.status().is_success() {
-            return serde_json::from_slice(reply.body()).map_err(malformed);
+        let out = &self.out;
+        let machine = self.machine;
+        let notify = |vault: String, reading: NotReady| async move {
+            if !machine {
+                // Reporting is best effort. The primary answer always wins.
+                let _ = out
+                    .info(literal(&format!("{vault}: {}", standing(&reading, false))))
+                    .await;
+            }
+        };
+        let result = self
+            .connection
+            .exchange(verb, body, vault.as_ref(), notify)
+            .await;
+        // A retry after a draining refusal may have launched a host.
+        for (path, message) in std::mem::take(&mut self.connection.service.notes) {
+            self.client
+                .warn(out, machine, Warning::HostLog { path, message })
+                .await?;
         }
-        let error: ErrorEnvelope = serde_json::from_slice(reply.body()).map_err(malformed)?;
+        let answer = match result {
+            Ok(answer) => answer,
+            Err(Unanswered::NotSent(unreached)) => {
+                let service = &self.connection.service;
+                return Err(unreachable(
+                    &unreached,
+                    &self.guidance,
+                    &service.log,
+                    service.endpoint,
+                    "",
+                ));
+            }
+            Err(Unanswered::InFlight(cut, reading)) => {
+                let known = last_known(reading.as_ref());
+                return Err(lost(match cut {
+                    Cut::Lost(error) => format!("The {name} answer was lost: {error}.{known}"),
+                    Cut::Stalled => format!(
+                        "The host showed no progress on {name} for {} seconds.{known}",
+                        self.connection.service.pace.stall.as_secs()
+                    ),
+                    Cut::Deadline => format!(
+                        "The --timeout of {} ended before the host answered {name}.{known}",
+                        seconds(self.guidance.timeout)
+                    ),
+                    Cut::Malformed => format!("The host returned an invalid {name} answer."),
+                }));
+            }
+        };
+        let malformed = |_| lost(format!("The host returned an invalid {name} answer."));
+        let error = match answer {
+            Answer::Report(body) => return serde_json::from_slice(&body).map_err(malformed),
+            Answer::Refused(error) => error,
+        };
         let class = error.fault_class();
-        let _ = self.status.set(exit(&error, effect));
+        let _ = self.client.status.set(exit(&error, effect));
         let message = match next_step(&error) {
-            Some(step) => format!("{} {step}", error.message()),
+            Some(step) => format!("{}. {step}", error.message().trim_end_matches('.')),
             None => error.message().to_owned(),
         };
         Err(norn_console::refusal(
@@ -199,6 +370,132 @@ impl Link {
             json!({"error":error,"class":class}),
         ))
     }
+}
+
+fn last_known(reading: Option<&NotReady>) -> String {
+    reading
+        .map(|reading| format!(" {}", standing(reading, true)))
+        .unwrap_or_default()
+}
+
+/// Where a warming vault stood, for a message that reports what is known.
+fn standing(reading: &NotReady, past: bool) -> String {
+    match reading {
+        NotReady::Warming {
+            phase,
+            step,
+            healed,
+            total_estimate,
+            ..
+        } => {
+            let tense = if past { "was" } else { "is" };
+            let work = match (phase, step) {
+                (WarmingPhase::InstallingCoverage, _) => "preparing to index".to_owned(),
+                (WarmingPhase::ReleasingCoverage, _) => "releasing its index".to_owned(),
+                (_, Some(step)) => format!("building {}", step_name(*step)),
+                (_, None) => "checking documents".to_owned(),
+            };
+            match total_estimate {
+                Some(total) => format!("The vault {tense} {work}: {healed} of about {total} done."),
+                None => format!("The vault {tense} {work}: {healed} done."),
+            }
+        }
+        _ => "The vault was not attached.".to_owned(),
+    }
+}
+
+fn step_name(step: BuildStep) -> &'static str {
+    match step {
+        BuildStep::Names => "names",
+        BuildStep::Content => "content",
+        BuildStep::Structure => "structure",
+        BuildStep::LinkHealth => "link health",
+        BuildStep::FullText => "full text",
+        _ => "the index",
+    }
+}
+
+fn seconds(timeout: Option<Duration>) -> String {
+    match timeout {
+        Some(timeout) if timeout.subsec_millis() == 0 => format!("{}s", timeout.as_secs()),
+        Some(timeout) => format!("{}ms", timeout.as_millis()),
+        None => "this command".to_owned(),
+    }
+}
+
+/// The failure for a host this invocation could not reach (Q35: a named
+/// endpoint with no host is a start command; a verification failure stays
+/// one).
+fn unreachable(
+    unreached: &Unreached,
+    guidance: &Guidance,
+    log: &LogState,
+    endpoint: SocketAddr,
+    build: &str,
+) -> Error {
+    let see_log = match log {
+        LogState::At(path) => format!(" See the host log at {}.", literal_path(path)),
+        LogState::Unwritable(reason) => format!(" The host could write no log: {reason}."),
+        LogState::Unknown => String::new(),
+    };
+    match unreached {
+        Unreached::Absent(failure) => connection_failure(failure, guidance),
+        Unreached::Failed(failure) => unavailable(failure.to_string()),
+        Unreached::VerifyTimeout => {
+            unavailable("The host did not complete verification within one second.")
+        }
+        Unreached::Tokens(error) => {
+            Error::from_failure(FatalError::new(literal(&error.to_string())))
+        }
+        Unreached::Mismatch {
+            build: theirs,
+            explicit,
+        } => {
+            let mut message = format!("The running host is a different build ({theirs}");
+            if !build.is_empty() {
+                message.push_str(&format!("; this norn is {build}"));
+            }
+            message.push_str(if *explicit {
+                "). It was started explicitly, so norn does not replace it. Restart it with \
+                 this version of norn."
+            } else {
+                "). Restart it with this version of norn."
+            });
+            unavailable(message)
+        }
+        Unreached::Draining => unavailable("The host is draining. Try again after it stops."),
+        Unreached::Stalled(reading) => unavailable(format!(
+            "The wait for progress expired before the request could be retried.{} Try again.",
+            last_known(reading.as_ref())
+        )),
+        Unreached::Deadline => unavailable(format!(
+            "The --timeout of {} ended before a verified host answered at {endpoint}.{see_log}",
+            seconds(guidance.timeout)
+        )),
+        Unreached::Launch(failure) => unavailable(match failure {
+            LaunchFailure::Spawn(error) => {
+                format!("This norn could not start a host: {error}. Start one with norn serve.")
+            }
+            LaunchFailure::Refused(Some(status)) => {
+                format!("The host this command started exited with status {status}.{see_log}")
+            }
+            LaunchFailure::Refused(None) => {
+                format!("The host this command started was stopped by a signal.{see_log}")
+            }
+            LaunchFailure::ChannelHeld => format!(
+                "Another norn host holds this channel, and no verified host answers at \
+                 {endpoint}.{see_log}"
+            ),
+            LaunchFailure::NotListening => format!(
+                "The host this command started did not answer at {endpoint} in time.{see_log}"
+            ),
+        }),
+    }
+}
+
+/// A path as a message names it: shown as text, never as markup.
+fn literal_path(path: &Path) -> String {
+    literal(&path.to_string_lossy())
 }
 
 /// The exit for a refusal of a request with `effect` (Q23). Write outcomes
@@ -256,13 +553,8 @@ pub(crate) fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-fn connection_failure(error: HelloFailure, globals: &Globals) -> Error {
-    if !matches!(&error, HelloFailure::NoToken)
-        && !matches!(&error, HelloFailure::Connect {error,..} if error.kind()==std::io::ErrorKind::ConnectionRefused)
-    {
-        return unavailable(error.to_string());
-    }
-    match globals.invocation() {
+fn connection_failure(error: &HelloFailure, guidance: &Guidance) -> Error {
+    match &guidance.invocation {
         Some(command) => unavailable(format!("{error}. Start the host with {command} serve.")),
         None => unavailable(format!(
             "{error}. Start norn serve with the same settings path."
@@ -296,6 +588,30 @@ mod tests {
 
     fn envelope(detail: ErrorDetail) -> ErrorEnvelope {
         ErrorEnvelope::new("refused", detail)
+    }
+
+    #[test]
+    fn reload_recovery_checks_the_selected_vault_on_the_same_host() {
+        let mut guidance = Guidance {
+            invocation: Some("norn --config '/test/my settings.toml' --port 47001".into()),
+            timeout: None,
+        };
+        let vault = VaultAddress::name(VaultName::new("inner").unwrap());
+        let advice = guidance.write_check(Verb::VaultReload, Some(&vault));
+        assert!(
+            advice.contains(
+                "norn --config '/test/my settings.toml' --port 47001 vault status --vault inner"
+            ),
+            "{advice}"
+        );
+        assert!(!advice.contains("vault list"));
+        guidance.invocation = None;
+        let advice = guidance.write_check(Verb::VaultReload, Some(&vault));
+        assert!(
+            advice.contains("inner") && advice.contains("same host"),
+            "{advice}"
+        );
+        assert!(!advice.contains("norn "));
     }
 
     #[test]

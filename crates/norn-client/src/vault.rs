@@ -148,7 +148,7 @@ fn register(client: Client) -> Command<Register, ValueResult<RegisterReport>> {
                     )
                     .await?;
                 ctx.out.results(report).await?;
-                client.finish(0);
+                client.finish(&ctx, 0).await?;
                 Ok(())
             }
         })
@@ -204,12 +204,21 @@ struct Unregister {
     keep_state: bool,
 }
 
+fn held_guidance(error: &ErrorEnvelope) -> Option<String> {
+    matches!(error.detail(), ErrorDetail::EntryHeld { .. }).then(|| {
+        "Wait for current work to finish and the vault to detach, then retry. \
+         Each new request can restart the host's idle_after timer."
+            .to_owned()
+    })
+}
+
 fn unregister(client: Client) -> Command<Unregister, ValueResult<UnregisterReport>> {
     Command::new("unregister")
         .description("Stop serving a vault and remove its registration.")
         .extend([HELP_COMMAND.value(help(
             "The vault's documents are never touched. Its derived state is discarded unless \
-             --keep-state keeps it. A vault in use is refused, and its registration stands.",
+             --keep-state keeps it. After a read, wait for the vault to detach before \
+             unregistering it. The host controls this delay with idle_after.",
             &[
                 "vault unregister --vault notes",
                 "vault unregister --keep-state",
@@ -229,14 +238,15 @@ fn unregister(client: Client) -> Command<Unregister, ValueResult<UnregisterRepor
                         params = params.keeping_state();
                     }
                     let report: UnregisterReport = link
-                        .call(
+                        .call_with_next_step(
                             Verb::VaultUnregister,
                             &params,
                             Effect::of(Verb::VaultUnregister),
+                            held_guidance,
                         )
                         .await?;
                     ctx.out.results(report).await?;
-                    client.finish(0);
+                    client.finish(&ctx, 0).await?;
                     Ok(())
                 }
             },
@@ -277,7 +287,7 @@ fn list(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<ListRepor
                         )
                         .await?;
                     ctx.out.results(report).await?;
-                    client.finish(0);
+                    client.finish(&ctx, 0).await?;
                     Ok(())
                 }
             },
@@ -332,7 +342,8 @@ fn set(client: Client) -> Command<Set, ValueResult<VaultSetReport>> {
         .description("Change a field of one registration.")
         .extend([HELP_COMMAND.value(help(
             "A field not mentioned is kept. Moving the root discards the derived state the \
-             old root left; documents are never touched. A vault in use is refused.",
+             old root left. Documents are never touched. After a read, wait for the vault \
+             to detach before editing its registration. The host controls this delay with idle_after.",
             &[
                 "vault set --vault notes --watch poll",
                 "vault set --root /srv/notes --default-schema",
@@ -365,10 +376,10 @@ fn set(client: Client) -> Command<Set, ValueResult<VaultSetReport>> {
                     .with_schema_source(schema_source)
                     .with_poll_backend(poll_backend);
                 let report: VaultSetReport = link
-                    .call(Verb::VaultSet, &params, Effect::of(Verb::VaultSet))
+                    .call_with_next_step(Verb::VaultSet, &params, Effect::of(Verb::VaultSet), held_guidance)
                     .await?;
                 ctx.out.results(report).await?;
-                client.finish(0);
+                client.finish(&ctx, 0).await?;
                 Ok(())
             }
         })
@@ -426,7 +437,7 @@ fn resolve(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<Resolu
                             report,
                         })
                         .await?;
-                    client.finish(0);
+                    client.finish(&ctx, 0).await?;
                     Ok(())
                 }
             },
@@ -476,7 +487,7 @@ fn status(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<StatusR
                         .call(Verb::VaultStatus, &params, Effect::of(Verb::VaultStatus))
                         .await?;
                     ctx.out.results(report).await?;
-                    client.finish(0);
+                    client.finish(&ctx, 0).await?;
                     Ok(())
                 }
             },
@@ -534,7 +545,14 @@ struct Reload {
     dry_run: bool,
 }
 
-fn reload(client: Client) -> Command<Reload, ValueResult<ReloadReport>> {
+/// Keep the selected name for display without adding it to the wire report.
+#[derive(Serialize)]
+struct SelectedReload {
+    name: VaultName,
+    report: ReloadReport,
+}
+
+fn reload(client: Client) -> Command<Reload, ValueResult<SelectedReload>> {
     Command::new("reload")
         .description("Re-read one vault's control files and activate what changed.")
         .extend([HELP_COMMAND.value(help(
@@ -543,28 +561,33 @@ fn reload(client: Client) -> Command<Reload, ValueResult<ReloadReport>> {
             &["vault reload --vault notes", "vault reload --dry-run"],
         ))])
         .inputs::<Reload>()
-        .result(report_views(reloaded, ReloadReport::clone))
-        .action(move |ctx: Context<Reload, ValueResult<ReloadReport>>| {
+        .result(report_views(reloaded, |selected: &SelectedReload| {
+            selected.report.clone()
+        }))
+        .action(move |ctx: Context<Reload, ValueResult<SelectedReload>>| {
             let client = client.clone();
             async move {
                 let globals = ctx.globals::<Globals>()?;
                 let selection = Selection::of(&ctx, &globals)?;
                 let mut link = client.connect(&ctx, &globals).await?;
-                let address = VaultAddress::name(selection.name(&mut link).await?);
+                let name = selection.name(&mut link).await?;
+                let address = VaultAddress::name(name.clone());
                 let (params, effect) = if ctx.inputs.dry_run {
                     (ReloadParams::new(address).dry_run(), Effect::Reads)
                 } else {
                     (ReloadParams::new(address), Effect::of(Verb::VaultReload))
                 };
                 let report: ReloadReport = link.call(Verb::VaultReload, &params, effect).await?;
-                ctx.out.results(report).await?;
-                client.finish(0);
+                ctx.out.results(SelectedReload { name, report }).await?;
+                client.finish(&ctx, 0).await?;
                 Ok(())
             }
         })
 }
 
-fn reloaded(report: &ReloadReport, _: &ViewContext) -> Result<String, Error> {
+fn reloaded(selected: &SelectedReload, _: &ViewContext) -> Result<String, Error> {
+    let name = literal(selected.name.as_str());
+    let report = &selected.report;
     let schema = match (report.outcome, report.activated) {
         (ReloadOutcome::SchemaChanged, true) => "The changed schema was activated",
         (ReloadOutcome::SchemaChanged, false) => "The schema would change",
@@ -572,9 +595,14 @@ fn reloaded(report: &ReloadReport, _: &ViewContext) -> Result<String, Error> {
         _ => "The reload finished",
     };
     Ok(if report.activated {
-        format!("Reloaded. {schema}, and the config was taken into service.\n")
+        let settings = if report.fingerprints.config.is_some() {
+            "Settings from the vault configuration file are active."
+        } else {
+            "The vault uses default settings."
+        };
+        format!("Reloaded \"{name}\". {schema}. {settings}\n")
     } else {
-        format!("Dry run. {schema}; nothing was activated.\n")
+        format!("Dry run for \"{name}\". {schema}. Nothing was activated.\n")
     })
 }
 
@@ -599,6 +627,18 @@ fn state_line(published: &Published) -> String {
     let value = json!(published);
     match published {
         Published::State { .. } => match value["state"]["state"].as_str() {
+            Some("untrusted") => {
+                let reason = &value["state"]["reason"];
+                let kind = reason["kind"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .replace('_', " ");
+                let detail = reason["detail"]
+                    .as_str()
+                    .map(|message| format!(" — {}", literal(message)))
+                    .unwrap_or_default();
+                format!("State: untrusted ({}){detail}\n", literal(&kind))
+            }
             Some(state) => format!("State: {}\n", literal(state)),
             None => format!("State: {}\n", data(&value["state"])),
         },

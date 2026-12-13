@@ -1,0 +1,467 @@
+//! The CLI's connection lifecycle on the real binary, each case in an
+//! isolated sandbox: a command with no host launches one auto-launched host
+//! from the same executable, in a separate process holding none of the
+//! caller's streams, logging privately in the channel's state directory; an
+//! endpoint named with `--config` or `--port` only connects (Q35); a log that
+//! cannot be written is reported without stopping the launch; a refused
+//! launch names its log; concurrent commands share one host; and the private
+//! log rotates under sustained requests within its bound.
+//!
+//! Every launched host is drained by the case, and any left over is killed by
+//! the pid this sandbox's binary runs under, so no case leaks a process.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)] // Harness scaffolding: settings, logs and modes a case arranges and reads.
+
+mod support;
+
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+use norn_config::machine::host_log::{HostLog, ROTATE_AT};
+use serde_json::Value;
+use support::{Fixture, eventually, exchange, free_port, hello};
+
+/// Long enough for a debug build to launch a host and answer.
+const CLIENT_WITHIN: Duration = Duration::from_secs(60);
+
+/// Run the client with its stdout and stderr on pipes, and wait for both
+/// pipes to close: a host that inherited either would hold this past its
+/// bound, since every launched host here outlives the case's commands.
+fn client(fixture: &Fixture, args: &[&str]) -> Output {
+    let child = Command::new(&fixture.binary)
+        .args(args)
+        .env_clear()
+        .envs(fixture.sandbox.environment())
+        .current_dir(fixture.sandbox.work_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("starting the client");
+    let (sender, output) = channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(child.wait_with_output());
+    });
+    output
+        .recv_timeout(CLIENT_WITHIN)
+        .expect("the client exited and every pipe it held closed")
+        .expect("reading the client's output")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// A channel whose default settings put its endpoint on `port`, with an
+/// auto-launched host that outlives every case.
+fn channel_on(fixture: &Fixture, port: u16, serve: &str) {
+    fixture.write_settings(&format!(
+        "[endpoint]\nport = {port}\n[serve]\nauto_exit_after = \"10m\"\n{serve}"
+    ));
+}
+
+/// The pids of this sandbox's auto-launched hosts, read from `/proc`.
+#[cfg(target_os = "linux")]
+fn auto_hosts(fixture: &Fixture) -> Vec<i32> {
+    let binary = fixture.binary.to_string_lossy().into_owned();
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| {
+            let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+                return false;
+            };
+            let args: Vec<_> = cmdline
+                .split(|byte| *byte == 0)
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect();
+            args.first() == Some(&binary) && args.iter().any(|arg| arg == "--auto-launched")
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn auto_hosts(_: &Fixture) -> Vec<i32> {
+    Vec::new()
+}
+
+/// Drain the auto-launched host on `port` and wait for every one of this
+/// sandbox's to exit, killing any that does not.
+fn stop_auto_hosts(fixture: &Fixture, port: u16) {
+    if let Ok(bearer) = std::panic::catch_unwind(|| fixture.default_bearer()) {
+        let _ = std::panic::catch_unwind(|| {
+            exchange(port, "POST", "/v1/control/drain", Some(&bearer), b"{}")
+        });
+    }
+    let deadline = Instant::now() + support::STOP_WITHIN;
+    while !auto_hosts(fixture).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let left = auto_hosts(fixture);
+    for pid in &left {
+        // SAFETY: a plain signal to a process this sandbox's binary runs as.
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    assert!(
+        left.is_empty(),
+        "auto-launched hosts left running: {left:?}"
+    );
+}
+
+/// A command with no host launches one: an auto-launched host of this
+/// build, a separate process holding none of the caller's streams, whose log
+/// is private and in the channel's state directory. The command's own
+/// pipes close when it exits, though the host lives on.
+#[test]
+fn a_command_with_no_host_launches_a_private_auto_host() {
+    let fixture = Fixture::new("cli-launch");
+    let port = free_port();
+    channel_on(&fixture, port, "");
+    let out = client(&fixture, &["vault", "list", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["registrations"], serde_json::json!([]), "{report}");
+
+    // The host answering is auto-launched, and still serving.
+    let answer: Value = serde_json::from_slice(&hello(port, "default").body).unwrap();
+    assert_eq!(answer["launch"], "auto", "{answer}");
+
+    // Its log is private, and holds its lifecycle and nothing secret.
+    let log = fixture.host_log();
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(log.parent().unwrap()), 0o700);
+    assert_eq!(mode(&log), 0o600);
+    eventually("the host's listening line in its log", || {
+        std::fs::read_to_string(&log).is_ok_and(|text| text.contains("listening:"))
+    });
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("auto start"), "{logged}");
+    assert!(!logged.contains(&fixture.default_bearer()), "{logged}");
+
+    #[cfg(target_os = "linux")]
+    {
+        let hosts = auto_hosts(&fixture);
+        assert_eq!(hosts.len(), 1, "{hosts:?}");
+        let pid = hosts[0];
+        for fd in 0..3 {
+            let target = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).unwrap();
+            assert_eq!(target, std::path::Path::new("/dev/null"), "fd {fd}");
+        }
+        for fd in std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap() {
+            let target = std::fs::read_link(fd.unwrap().path()).unwrap_or_default();
+            assert!(!target.to_string_lossy().starts_with("pipe:"), "{target:?}");
+        }
+        // Its own process group: the caller's terminal signals miss it.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let group: i32 = stat
+            .rsplit(')')
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(2)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(group, pid, "{stat}");
+    }
+
+    // A second command finds the host and launches nothing more.
+    let again = client(&fixture, &["vault", "list"]);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    assert_eq!(
+        auto_hosts(&fixture).len().min(1),
+        auto_hosts(&fixture).len()
+    );
+    let listening = std::fs::read_to_string(&log)
+        .unwrap()
+        .matches("listening:")
+        .count();
+    assert_eq!(listening, 1);
+    stop_auto_hosts(&fixture, port);
+}
+
+/// Commands racing to launch share one host: every one answers, one host
+/// serves, and the losing starts exit after logging why.
+#[test]
+fn concurrent_commands_with_no_host_share_one_launched_host() {
+    let fixture = Fixture::new("cli-launch-race");
+    let port = free_port();
+    channel_on(&fixture, port, "");
+    let fixture = std::sync::Arc::new(fixture);
+    let clients: Vec<_> = (0..4)
+        .map(|_| {
+            let fixture = std::sync::Arc::clone(&fixture);
+            std::thread::spawn(move || client(&fixture, &["vault", "list", "--format", "json"]))
+        })
+        .collect();
+    for client in clients {
+        let out = client.join().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    }
+    eventually("the losing starts to exit", || {
+        auto_hosts(&fixture).len() <= 1
+    });
+    let logged = std::fs::read_to_string(fixture.host_log()).unwrap();
+    assert_eq!(logged.matches("listening:").count(), 1, "{logged}");
+    assert!(std::fs::metadata(fixture.host_log()).unwrap().len() < ROTATE_AT);
+    stop_auto_hosts(&fixture, port);
+}
+
+/// Q35: an explicit `--config` connects only, in either global position. With
+/// no host it names the shell-safe start command, launches nothing and writes
+/// no host log; with a host it answers.
+#[test]
+fn an_explicit_config_connects_only_and_names_the_start_command() {
+    let fixture = Fixture::new("cli-config-only");
+    let port = free_port();
+    let settings = fixture.sandbox.work_dir().join("my settings.toml");
+    std::fs::write(&settings, format!("[endpoint]\nport = {port}\n")).unwrap();
+    let path = settings.to_str().unwrap();
+    for args in [
+        vec!["--config", path, "vault", "list", "--format", "json"],
+        vec!["vault", "list", "--config", path, "--format", "json"],
+    ] {
+        let out = client(&fixture, &args);
+        assert_eq!(out.status.code(), Some(24), "{}", text(&out.stderr));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            text(&out.stderr).lines().count(),
+            1,
+            "{}",
+            text(&out.stderr)
+        );
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!(
+                "Start the host with norn --config '{path}' serve."
+            )),
+            "{message}"
+        );
+    }
+    // The port override joins the command; nothing was launched.
+    let out = client(&fixture, &["--port", &port.to_string(), "vault", "list"]);
+    assert_eq!(out.status.code(), Some(24));
+    assert!(
+        text(&out.stderr).contains(&format!("norn --port {port} serve")),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(auto_hosts(&fixture).is_empty());
+    assert!(!fixture.host_log().exists());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+
+    // A live host at that endpoint answers both positions.
+    let mut served = fixture.start(&["serve", "--config", path]);
+    assert_eq!(served.listening_port(), port);
+    for args in [
+        vec!["--config", path, "vault", "list"],
+        vec!["vault", "list", "--config", path],
+    ] {
+        let out = client(&fixture, &args);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// A log the host cannot write is told to the caller, and the launch goes
+/// on: a warning in the human view, a tagged line after the report in JSON.
+#[test]
+fn an_unwritable_host_log_is_reported_and_the_launch_goes_on() {
+    let fixture = Fixture::new("cli-launch-no-log");
+    let port = free_port();
+    channel_on(&fixture, port, "");
+    let state = fixture.state();
+    std::fs::create_dir_all(state.dir()).unwrap();
+    std::fs::set_permissions(state.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = client(&fixture, &["vault", "list", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["registrations"].is_array(), "{report}");
+    let lines: Vec<Value> = text(&out.stderr)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{}", text(&out.stderr));
+    assert_eq!(lines[0]["type"], "warning");
+    assert_eq!(lines[0]["warning"]["source"], "host_log");
+    assert!(!fixture.host_log().exists());
+    stop_auto_hosts(&fixture, port);
+}
+
+/// A launched host that refuses to start is reported with the log that
+/// says why.
+#[test]
+fn a_refused_launch_names_its_log() {
+    let fixture = Fixture::new("cli-launch-refused");
+    let port = free_port();
+    channel_on(&fixture, port, "");
+    std::fs::write(fixture.config_dir().join("registry.toml"), "not [ toml").unwrap();
+    let out = client(&fixture, &["vault", "list"]);
+    assert_eq!(out.status.code(), Some(24), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("exited with status 1"), "{stderr}");
+    assert!(
+        stderr.contains(&fixture.host_log().display().to_string()),
+        "{stderr}"
+    );
+    let logged = std::fs::read_to_string(fixture.host_log()).unwrap();
+    assert!(logged.contains("refused:"), "{logged}");
+    assert!(auto_hosts(&fixture).is_empty());
+}
+
+/// NORN-q2: a recoverable settings warning is one tagged stderr line after a
+/// successful machine report, whose stdout stays exactly the report; on a
+/// failure stderr stays the one failure line.
+#[test]
+fn settings_warnings_follow_a_machine_report_and_never_a_failure() {
+    let fixture = Fixture::new("cli-settings-warning");
+    let port = free_port();
+    fixture.write_settings(&format!("[endpoint]\nport = {port}\nbogus = 1\n"));
+    let mut served = fixture.start(&["serve"]);
+    assert_eq!(served.listening_port(), port);
+    let native = exchange(
+        port,
+        "POST",
+        "/v1/wire/vault_list",
+        Some(&fixture.default_bearer()),
+        b"{}",
+    );
+    for format in ["json", "jsonl"] {
+        let out = client(&fixture, &["vault", "list", "--format", format]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            serde_json::from_slice::<Value>(&native.body).unwrap()
+        );
+        let warning: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(text(&out.stderr).lines().count(), 1);
+        assert_eq!(
+            warning,
+            serde_json::json!({"type":"warning","warning":{"source":"settings",
+                "key":"endpoint.bogus","message":"unknown key; ignored"}})
+        );
+        let failed = client(
+            &fixture,
+            &[
+                "count", "--vault", "missing", "--by", "status", "--format", format,
+            ],
+        );
+        assert_eq!(failed.status.code(), Some(21));
+        assert!(failed.stdout.is_empty());
+        assert_eq!(
+            text(&failed.stderr).lines().count(),
+            1,
+            "{}",
+            text(&failed.stderr)
+        );
+        let refusal: Value = serde_json::from_slice(&failed.stderr).unwrap();
+        assert_eq!(refusal["error"]["code"], "host/unknown-vault");
+    }
+    let human = client(&fixture, &["vault", "list"]);
+    assert!(
+        text(&human.stderr).contains("endpoint.bogus"),
+        "{}",
+        text(&human.stderr)
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// The private log rotates under sustained requests and stays within two
+/// files of its bound, both private.
+#[test]
+fn the_host_log_rotates_under_sustained_requests_within_its_bound() {
+    let fixture = Fixture::new("cli-log-rotation");
+    let port = free_port();
+    channel_on(&fixture, port, "request_log = true\n");
+    let state = fixture.state();
+    std::fs::create_dir_all(state.dir()).unwrap();
+    std::fs::set_permissions(state.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    // A log a few lines short of its bound, as a long-lived host leaves it.
+    let filler = "x".repeat(99) + "\n";
+    let mut text_so_far = filler.repeat(usize::try_from(ROTATE_AT / 100).unwrap() - 2);
+    text_so_far.truncate(usize::try_from(ROTATE_AT).unwrap() - 300);
+    std::fs::write(fixture.host_log(), &text_so_far).unwrap();
+    std::fs::set_permissions(fixture.host_log(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut served = fixture.start(&["serve", "--auto-launched"]);
+    assert_eq!(served.listening_port(), port);
+    let bearer = fixture.default_bearer();
+    for _ in 0..50 {
+        let reply = exchange(port, "POST", "/v1/wire/vault_list", Some(&bearer), b"{}");
+        assert_eq!(reply.status, 200);
+    }
+    let previous = HostLog::previous_path(&state);
+    eventually("the log to rotate", || previous.exists());
+    let current = std::fs::metadata(fixture.host_log()).unwrap();
+    let rotated = std::fs::metadata(&previous).unwrap();
+    assert!(rotated.len() <= ROTATE_AT && current.len() <= ROTATE_AT);
+    assert!(current.len() < 64 * 1024, "{}", current.len());
+    assert_eq!(rotated.permissions().mode() & 0o777, 0o600);
+    assert_eq!(current.permissions().mode() & 0o777, 0o600);
+    let logged = std::fs::read_to_string(fixture.host_log()).unwrap();
+    assert!(logged.contains("request: vault_list"), "{logged}");
+    assert!(!logged.contains(&bearer));
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// A caller may pass extra open streams beyond stdin, stdout and stderr.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launched_host_does_not_retain_a_callers_extra_stream() {
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::new("cli-extra-stream");
+    let port = free_port();
+    channel_on(&fixture, port, "");
+    let input = fixture.sandbox.work_dir().join("input");
+    std::fs::write(&input, "fixture").unwrap();
+    let mut cmd = Command::new(&fixture.binary);
+    cmd.args(["vault", "list"])
+        .env_clear()
+        .envs(fixture.sandbox.environment())
+        .current_dir(fixture.sandbox.work_dir())
+        .stdin(std::fs::File::open(&input).unwrap());
+    // SAFETY: only async-signal-safe fcntl runs before exec. The duplicate
+    // deliberately survives that exec to model an inherited stream.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::fcntl(0, libc::F_DUPFD, 32) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let hosts = auto_hosts(&fixture);
+    let inherited = hosts.iter().any(|pid| {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .any(|fd| std::fs::read_link(fd.unwrap().path()).is_ok_and(|p| p == input))
+    });
+    stop_auto_hosts(&fixture, port);
+    assert_eq!(hosts.len(), 1);
+    assert!(!inherited, "the host kept the caller's input open");
+}
+
+#[test]
+fn a_busy_log_writer_does_not_block_launch() {
+    let fixture = Fixture::new("cli-busy-log");
+    let port = free_port();
+    channel_on(&fixture, port, "");
+    let log = HostLog::prepare(&fixture.state()).unwrap();
+    let held = std::fs::File::open(log.with_file_name(".serve.log.lock")).unwrap();
+    held.lock().unwrap();
+    let (send, recv) = channel();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| send.send(client(&fixture, &["vault", "list"])).unwrap());
+        let outcome = recv.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        outcome
+    });
+    stop_auto_hosts(&fixture, port);
+    let out = result.expect("launch waited on the log writer");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}

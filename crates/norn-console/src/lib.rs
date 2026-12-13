@@ -8,8 +8,8 @@ pub use loomcli_plugins::help::extension::{CommandExample, HELP_COMMAND, HelpCom
 pub use loomcli_plugins::help::help;
 
 use loomcli_core::{
-    Activation, Error, Failure, FatalError, MiddlewareContext, Next, NoOptions, Outcome, Plugin,
-    ResultViews, View, ViewContext, escape, escape_control_characters,
+    Activation, Error, Failure, FatalError, MiddlewareContext, Next, NoOptions, Out, Outcome,
+    Plugin, ResultViews, View, ViewContext, escape, escape_control_characters,
 };
 use loomcli_plugins::format::{json, json_mapped, jsonl, jsonl_mapped};
 use serde::Serialize;
@@ -64,6 +64,12 @@ pub fn report_views<T: Serialize + 'static, M: Serialize + 'static>(
         .view("table", View::new(human))
         .view("json", json_mapped(machine.clone()))
         .view("jsonl", jsonl_mapped(machine))
+}
+
+/// Write `value` as one JSON line on stderr: how the machine formats carry a
+/// local warning beside a report, as they carry a failure.
+pub async fn json_line<R>(out: &Out<R>, value: &Value) -> Result<(), Error> {
+    out.draw(value, &jsonl()).await.map(drop)
 }
 
 /// A domain refusal preserves its typed payload instead of reducing it to

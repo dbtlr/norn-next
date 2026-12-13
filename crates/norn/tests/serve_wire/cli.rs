@@ -60,6 +60,38 @@ fn named_count_reads_one_page_through_the_verified_host() {
         assert_eq!(counted::delta(&before, &after, "serve.token_file_reads"), 0);
         assert_eq!(counted::delta(&before, &after, "serve.token_lookups"), 3);
         assert_eq!(counted::delta(&before, &after, "serve.ready_retries"), 0);
+        // The client's own counts of the same named Ready count: one connect,
+        // one verified hello, one dispatch, no progress check and no launch.
+        let file = fixture.sandbox.work_dir().join("client-counters.jsonl");
+        Run::new(&fixture.sandbox, &fixture.binary)
+            .env("NORN_CLIENT_COUNTERS", &file)
+            .args([
+                "--port",
+                &port.to_string(),
+                "--vault",
+                "notes",
+                "count",
+                "--by",
+                "status",
+            ])
+            .wait()
+            .unwrap()
+            .assert_success();
+        let line: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let client = &line["client"];
+        for (name, expected) in [
+            ("connection_attempts", 1),
+            ("verified_hellos", 1),
+            ("dispatches", 1),
+            ("probes", 0),
+            ("launches", 0),
+        ] {
+            assert_eq!(client[name], expected, "{name}: {line}");
+        }
+        assert!(
+            client["connect_to_verified_ns"].as_u64().unwrap() > 0,
+            "{line}"
+        );
     }
     let human = cli(
         &fixture,
@@ -71,6 +103,34 @@ fn named_count_reads_one_page_through_the_verified_host() {
     for value in ["draft", "(absent)", "\"null\""] {
         assert!(human.contains(value), "{human}");
     }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[cfg(feature = "counters")]
+#[test]
+fn client_counters_record_the_exit_of_an_incomplete_count() {
+    let (fixture, served, port, bearer) = host("cli-counter-exit", "");
+    let root = a_vault(&fixture, "notes");
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let file = fixture.sandbox.work_dir().join("exit.jsonl");
+    let output = Run::new(&fixture.sandbox, &fixture.binary)
+        .env("NORN_CLIENT_COUNTERS", &file)
+        .args([
+            "--port",
+            &port.to_string(),
+            "--vault",
+            "notes",
+            "count",
+            "--by",
+            "status",
+            "--eq",
+            "unknown:value",
+        ])
+        .wait()
+        .unwrap();
+    assert_eq!(output.status, RunStatus::Exited(3));
+    let record: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+    assert_eq!(record["exit"], 3);
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 

@@ -853,6 +853,105 @@ pub(crate) fn ephemeral_range() -> Option<(u16, u16)> {
     }
 }
 
+/// Append `bytes` to the private log at `current`, rotating it to `previous`
+/// first when the line would carry it past `rotate_at`.
+///
+/// **One lock serializes every writer of the pair** (the `.lock` file beside
+/// `current`, as every read-modify-write here takes), so concurrent hosts of
+/// one channel — a launch race, a takeover — never both rotate, and no line
+/// lands in a file after it has reached its bound. `held` is the caller's
+/// handle on the current file, opened again whenever another writer rotated
+/// the name away from it. A line never splits across the two files.
+///
+/// The directory is created owner-only and refused when it reaches beyond its
+/// owner; both files are created `0600`, refused when looser, opened without
+/// following a link at the name and without blocking on a FIFO, and kept
+/// regular. Durability is not asked for: a log is best effort.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Machine-local log seam: this crate owns the state directory.
+pub(crate) fn append_rotating(
+    current: &Path,
+    previous: &Path,
+    held: &mut Option<std::fs::File>,
+    bytes: &[u8],
+    rotate_at: u64,
+) -> Result<(), ConfigError> {
+    let _lock = lock(current, Sensitivity::Private)?;
+    let at_name = name_identity(current)?;
+    let stale = match held.as_ref() {
+        Some(file) => {
+            let identity = identity_of(
+                &file
+                    .metadata()
+                    .map_err(|error| io("reading the identity of", current, error))?,
+            );
+            at_name != Some(identity)
+        }
+        None => true,
+    };
+    if stale {
+        *held = Some(open_private_log(current)?);
+    }
+    let file = held.as_mut().expect("opened above");
+    let size = file
+        .metadata()
+        .map_err(|error| io("reading the size of", current, error))?
+        .len();
+    if size > 0 && size + bytes.len() as u64 > rotate_at {
+        std::fs::rename(current, previous).map_err(|error| io("rotating", current, error))?;
+        *held = Some(open_private_log(current)?);
+    }
+    held.as_mut()
+        .expect("opened above")
+        .write_all(bytes)
+        .map_err(|error| io("writing", current, error))
+}
+
+/// Check the log before launching without waiting on a writer. A busy writer
+/// owns any rotation in progress. The log thread checks the file again.
+pub(crate) fn prepare_private_log(current: &Path) -> Result<(), ConfigError> {
+    let Some(_lock) = lock_file_where(&lock_path(current)?, Sensitivity::Private, false, |_| {})?
+    else {
+        return Ok(());
+    };
+    open_private_log(current).map(drop)
+}
+
+/// The log file at `path`, opened to append and created `0600` if absent.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Machine-local log seam: this crate owns the state directory.
+fn open_private_log(path: &Path) -> Result<std::fs::File, ConfigError> {
+    let file = match std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(PRIVATE_MODE)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(symlink_refusal(path));
+        }
+        Err(error) => return Err(io("opening", path, error)),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| io("reading the type of", path, error))?;
+    if !metadata.is_file() {
+        return Err(io(
+            "opening",
+            path,
+            std::io::Error::other("not a regular file"),
+        ));
+    }
+    let mode = metadata.permissions().mode();
+    if mode & BEYOND_OWNER != 0 {
+        return Err(ConfigError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode: mode & 0o7777,
+        });
+    }
+    Ok(file)
+}
+
 /// The channel's exclusive lifetime lock on the regular `serve.lock` file.
 /// Drop releases the lock and closes the descriptor; the empty name stays.
 #[derive(Debug)]

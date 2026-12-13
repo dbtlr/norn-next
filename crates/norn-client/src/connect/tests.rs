@@ -1,0 +1,1046 @@
+//! The connection lifecycle against a fake host that answers the real hello
+//! (its MAC under the same token file the dialer reads) and scripts its wire
+//! answers, launched by a fake launcher, at a pace scaled from seconds to
+//! milliseconds. Every case runs on one current-thread runtime, as the CLI
+//! does, with real time.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use hmac::{Hmac, KeyInit, Mac};
+use http_body_util::BodyExt;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use norn_config::machine::tokens::TokenLabel;
+use norn_testkit::scratch::Scratch;
+use norn_wire::{
+    BuildStep, Drift, EngineSection, EngineStatus, HelloAnswer, HelloFacts, HelloRequest,
+    Registration, TrustState, VaultName, VaultRoot, VaultStatus, WarmingPhase,
+};
+use serde_json::{Value, json};
+use sha2::Sha256;
+
+use super::*;
+
+const BUILD: &str = "0.0.0+test";
+const SECRET: &[u8] = b"a secret";
+
+const PACE: Pace = Pace {
+    verify: Duration::from_millis(300),
+    poll: Duration::from_millis(5),
+    launch: Duration::from_millis(1500),
+    release: Duration::from_millis(600),
+    stall: Duration::from_millis(400),
+    probe_after: Duration::from_millis(40),
+    probe_every: Duration::from_millis(20),
+};
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: the base the token file lives under.
+fn dirs(scratch: &Scratch, secret: &[u8]) -> ConfigDirs {
+    std::fs::create_dir_all(scratch.join("config")).unwrap();
+    let dirs = ConfigDirs::new(scratch.join("config"), scratch.join("data")).unwrap();
+    tokens::mutate(&dirs, |tokens| {
+        tokens.add(&TokenLabel::default_label(), secret)
+    })
+    .unwrap();
+    dirs
+}
+
+/// A loopback address nothing listens on yet.
+fn free_address() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+/// What the fake answers one wire request with.
+enum Reply {
+    Answer(u16, Value),
+    After(Duration, u16, Value),
+    DrainAfter(Arc<tokio::sync::Notify>),
+    Hang,
+    Close,
+}
+
+type Script = dyn Fn(&str, usize) -> Reply + Send + Sync;
+
+/// A host that answers the hello as its facts say and its wire route as its
+/// script says.
+struct Fake {
+    build: &'static str,
+    launch: HelloLaunch,
+    state: Mutex<HelloState>,
+    secret: Vec<u8>,
+    script: Box<Script>,
+    calls: Mutex<HashMap<String, usize>>,
+    drains: AtomicUsize,
+    /// Stop serving this long after a drain request.
+    stop_after_drain: Option<Duration>,
+}
+
+impl Fake {
+    fn new(script: impl Fn(&str, usize) -> Reply + Send + Sync + 'static) -> Fake {
+        Fake {
+            build: BUILD,
+            launch: HelloLaunch::Auto,
+            state: Mutex::new(HelloState::Serving),
+            secret: SECRET.to_vec(),
+            script: Box::new(script),
+            calls: Mutex::default(),
+            drains: AtomicUsize::new(0),
+            stop_after_drain: None,
+        }
+    }
+
+    fn calls(&self, verb: &str) -> usize {
+        self.calls.lock().unwrap().get(verb).copied().unwrap_or(0)
+    }
+}
+
+/// A fake serving at `address` until the handle is aborted or dropped.
+struct Serving(tokio::task::JoinHandle<()>);
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn serve(fake: Arc<Fake>, address: SocketAddr) -> Serving {
+    let std = std::net::TcpListener::bind(address).unwrap();
+    std.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(std).unwrap();
+    Serving(tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        let stop = Arc::new(tokio::sync::Notify::new());
+        loop {
+            let (stream, peer) = tokio::select! {
+                accepted = listener.accept() => accepted.unwrap(),
+                () = stop.notified() => return,
+            };
+            let local = stream.local_addr().unwrap();
+            let fake = Arc::clone(&fake);
+            let stop = Arc::clone(&stop);
+            connections.spawn(async move {
+                let service = service_fn(move |request| {
+                    let fake = Arc::clone(&fake);
+                    let stop = Arc::clone(&stop);
+                    async move { answer(&fake, request, local, peer, &stop).await }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    }))
+}
+
+async fn answer(
+    fake: &Fake,
+    request: hyper::Request<hyper::body::Incoming>,
+    local: SocketAddr,
+    peer: SocketAddr,
+    stop: &tokio::sync::Notify,
+) -> Result<Response<Full<Bytes>>, std::io::Error> {
+    let path = request.uri().path().to_owned();
+    let body = request.into_body().collect().await.unwrap().to_bytes();
+    let reply = |status: u16, value: Value| {
+        Ok(Response::builder()
+            .status(status)
+            .body(Full::new(Bytes::from(value.to_string())))
+            .unwrap())
+    };
+    if path == "/v1/hello" {
+        let hello: HelloRequest = serde_json::from_slice(&body).unwrap();
+        let state = *fake.state.lock().unwrap();
+        let facts = HelloFacts::new(
+            HelloChannel::Dev,
+            BuildIdentity::new(fake.build),
+            fake.launch,
+            state,
+            local,
+            peer,
+        );
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&fake.secret).unwrap();
+        mac.update(&facts.mac_input(&hello.nonce().unwrap()));
+        let answer = HelloAnswer::new(facts, mac.finalize().into_bytes().into());
+        return reply(200, serde_json::to_value(answer).unwrap());
+    }
+    if path == DRAIN_PATH {
+        fake.drains.fetch_add(1, Ordering::SeqCst);
+        *fake.state.lock().unwrap() = HelloState::Draining;
+        if let Some(after) = fake.stop_after_drain {
+            tokio::time::sleep(after).await;
+            stop.notify_one();
+        }
+        return reply(202, json!({"version":1,"draining":true}));
+    }
+    let verb = path.trim_start_matches("/v1/wire/").to_owned();
+    let call = {
+        let mut calls = fake.calls.lock().unwrap();
+        let count = calls.entry(verb.clone()).or_default();
+        *count += 1;
+        *count
+    };
+    match (fake.script)(&verb, call) {
+        Reply::Answer(status, value) => reply(status, value),
+        Reply::After(delay, status, value) => {
+            tokio::time::sleep(delay).await;
+            reply(status, value)
+        }
+        Reply::DrainAfter(observed) => {
+            observed.notified().await;
+            *fake.state.lock().unwrap() = HelloState::Draining;
+            reply(503, draining())
+        }
+        Reply::Hang => {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            reply(500, json!({}))
+        }
+        Reply::Close => Err(std::io::Error::other("closing the connection unanswered")),
+    }
+}
+
+/// A launcher whose every launch runs `start` and hands back an exit.
+struct FakeLauncher {
+    launches: AtomicUsize,
+    start: Box<dyn Fn(usize) -> FakeLaunched + Send + Sync>,
+}
+
+impl Launcher for FakeLauncher {
+    fn launch(&self) -> io::Result<Box<dyn Launched>> {
+        let launch = self.launches.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(Box::new((self.start)(launch)))
+    }
+}
+
+/// A launched start that exits with `exit` once `after` has passed, or runs.
+struct FakeLaunched {
+    began: Instant,
+    exit: Option<(Duration, Option<i32>)>,
+    _serving: Option<Arc<Mutex<Option<Serving>>>>,
+}
+
+impl Launched for FakeLaunched {
+    fn exited(&mut self) -> Option<Option<i32>> {
+        let (after, code) = self.exit?;
+        (self.began.elapsed() >= after).then_some(code)
+    }
+}
+
+fn running() -> FakeLaunched {
+    FakeLaunched {
+        began: Instant::now(),
+        exit: None,
+        _serving: None,
+    }
+}
+
+fn exits(code: i32) -> FakeLaunched {
+    FakeLaunched {
+        began: Instant::now(),
+        exit: Some((Duration::ZERO, Some(code))),
+        _serving: None,
+    }
+}
+
+fn launcher(start: impl Fn(usize) -> FakeLaunched + Send + Sync + 'static) -> Arc<FakeLauncher> {
+    Arc::new(FakeLauncher {
+        launches: AtomicUsize::new(0),
+        start: Box::new(start),
+    })
+}
+
+fn never() -> Arc<FakeLauncher> {
+    launcher(|_| panic!("this case must not launch"))
+}
+
+struct Case {
+    scratch: Scratch,
+    dirs: ConfigDirs,
+    address: SocketAddr,
+    counters: Arc<Mutex<Counters>>,
+}
+
+impl Case {
+    fn new(label: &str) -> Case {
+        let scratch = Scratch::new(label);
+        let dirs = dirs(&scratch, SECRET);
+        Case {
+            scratch,
+            dirs,
+            address: free_address(),
+            counters: Arc::default(),
+        }
+    }
+
+    fn service(
+        &self,
+        reach: Reach,
+        launcher: Arc<dyn Launcher>,
+        timeout: Option<Duration>,
+    ) -> Service {
+        let mut service = Service::new(
+            self.address,
+            self.dirs.clone(),
+            HelloChannel::Dev,
+            BUILD,
+            reach,
+            launcher,
+            PACE,
+            Budget::new(Instant::now(), timeout),
+            Arc::clone(&self.counters),
+        );
+        // A simulated launch must never prepare a log in the caller's
+        // state directory. Process tests exercise the real private log.
+        service.log = LogState::At(self.scratch.join("serve.log"));
+        service
+    }
+
+    fn counters(&self) -> Counters {
+        self.counters.lock().unwrap().clone()
+    }
+}
+
+fn vault() -> VaultAddress {
+    VaultAddress::name(VaultName::new("notes").unwrap())
+}
+
+fn reading(run: u64, done: u64) -> NotReady {
+    NotReady::warming(
+        WarmingPhase::Healing,
+        run,
+        Some(BuildStep::Content),
+        done,
+        Some(100),
+    )
+}
+
+/// `vault_status` answering the vault warming at `run` and `done`.
+fn status(run: u64, done: u64) -> Value {
+    let registration = Registration::new(
+        VaultName::new("notes").unwrap(),
+        VaultRoot::new("/vault").unwrap(),
+    );
+    let trust = TrustState::warming(
+        WarmingPhase::Healing,
+        run,
+        Some(BuildStep::Content),
+        done,
+        Some(100),
+    );
+    serde_json::to_value(StatusReport::vault(VaultStatus::new(
+        registration,
+        Published::state(trust),
+        Drift::Inactive {},
+        EngineStatus::Off {},
+        EngineSection::Undelivered {},
+    )))
+    .unwrap()
+}
+
+fn not_ready(reading: NotReady) -> Value {
+    serde_json::to_value(ErrorEnvelope::new(
+        "The vault is not ready.",
+        ErrorDetail::entry_not_ready(reading),
+    ))
+    .unwrap()
+}
+
+fn draining() -> Value {
+    serde_json::to_value(ErrorEnvelope::new(
+        "The host is stopping.",
+        ErrorDetail::draining(),
+    ))
+    .unwrap()
+}
+
+async fn exchange(connection: &mut Connection) -> Result<Answer, Unanswered> {
+    connection
+        .exchange(
+            Verb::Count,
+            Bytes::from_static(b"{}"),
+            Some(&vault()),
+            |_, _| std::future::ready(()),
+        )
+        .await
+}
+
+#[test]
+fn a_ready_host_costs_one_dial_one_hello_one_dispatch_and_no_check() {
+    let case = Case::new("norn-connect-ready");
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::new(|_, _| Reply::Answer(200, json!({"ok":true}))));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, unreached)| unreached)
+            .unwrap();
+        assert!(matches!(
+            exchange(&mut connection).await,
+            Ok(Answer::Report(_))
+        ));
+        assert_eq!(fake.calls("count"), 1);
+        assert_eq!(fake.calls("vault_status"), 0);
+    });
+    let counters = case.counters();
+    assert_eq!(
+        (
+            counters.connection_attempts,
+            counters.verified_hellos,
+            counters.dispatches
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        (counters.probe_attempts, counters.probes, counters.launches),
+        (0, 0, 0)
+    );
+    assert!(counters.connect_to_verified_ns.is_some());
+    assert_eq!(counters.bytes_sent, 2);
+    assert_eq!(counters.bytes_received, br#"{"ok":true}"#.len() as u64);
+}
+
+/// Q35: a named endpoint with no host is absence, reported, never launched.
+#[test]
+fn connect_only_reports_absence_and_launches_nothing() {
+    let case = Case::new("norn-connect-only");
+    let outcome = runtime().block_on(Connection::open(case.service(
+        Reach::ConnectOnly,
+        never(),
+        None,
+    )));
+    let Err((_, Unreached::Absent(failure))) = outcome else {
+        panic!("not absence: {:?}", outcome.err().map(|(_, u)| u));
+    };
+    assert!(is_absence(&failure));
+    assert_eq!(case.counters().launches, 0);
+}
+
+/// A listener that fails verification is not absence: nothing launches and
+/// the failure keeps its words.
+#[test]
+fn a_verification_failure_is_reported_and_launches_nothing() {
+    let case = Case::new("norn-connect-unverified");
+    runtime().block_on(async {
+        let mut fake = Fake::new(|_, _| Reply::Answer(200, json!({})));
+        fake.secret = b"another secret".to_vec();
+        let _serving = serve(Arc::new(fake), case.address);
+        let outcome = Connection::open(case.service(Reach::Launch, never(), None)).await;
+        assert!(matches!(
+            outcome,
+            Err((_, Unreached::Failed(HelloFailure::Verification { .. })))
+        ));
+    });
+    assert_eq!(case.counters().launches, 0);
+}
+
+/// No host: one launch, dialed until it listens.
+#[test]
+fn absence_launches_once_and_dials_until_the_host_listens() {
+    let case = Case::new("norn-connect-launch");
+    let address = case.address;
+    runtime().block_on(async move {
+        let launcher = launcher(move |_| {
+            let slot = Arc::new(Mutex::new(None));
+            let held = Arc::clone(&slot);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let fake = Fake::new(|_, _| Reply::Answer(200, json!({})));
+                *held.lock().unwrap() = Some(serve(Arc::new(fake), address));
+            });
+            FakeLaunched {
+                _serving: Some(slot),
+                ..running()
+            }
+        });
+        let launched = Arc::clone(&launcher);
+        let opened = Connection::open(case.service(Reach::Launch, launched, None)).await;
+        assert!(opened.is_ok());
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+        let counters = case.counters();
+        assert!(counters.connection_attempts > 1, "{counters:?}");
+        assert_eq!(counters.verified_hellos, 1);
+        drop(opened);
+    });
+}
+
+/// A launch that loses its race (exit 10) dials the winner, launching no more.
+#[test]
+fn a_lost_launch_race_dials_the_winner_without_launching_again() {
+    let case = Case::new("norn-connect-race");
+    let address = case.address;
+    runtime().block_on(async move {
+        let winner: Arc<Mutex<Option<Serving>>> = Arc::default();
+        let held = Arc::clone(&winner);
+        let launcher = launcher(move |_| {
+            // Another client's host wins the lock and listens; this start
+            // sees it and exits 10.
+            *held.lock().unwrap() = Some(serve(
+                Arc::new(Fake::new(|_, _| Reply::Answer(200, json!({})))),
+                address,
+            ));
+            exits(HOST_SERVES)
+        });
+        let launched = Arc::clone(&launcher);
+        assert!(
+            Connection::open(case.service(Reach::Launch, launched, None))
+                .await
+                .is_ok()
+        );
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// A held channel with nothing verified (11) and a refused start report
+/// themselves; a start that never listens is bounded by the launch bound,
+/// which a lost race never renews.
+#[test]
+fn a_launch_that_fails_reports_how_within_its_bound() {
+    let rt = runtime();
+    for (code, expected) in [(CHANNEL_HELD, "held"), (1, "refused")] {
+        let case = Case::new("norn-connect-launch-fails");
+        let outcome = rt.block_on(Connection::open(case.service(
+            Reach::Launch,
+            launcher(move |_| exits(code)),
+            None,
+        )));
+        match (outcome.err().map(|(_, u)| u), expected) {
+            (Some(Unreached::Launch(LaunchFailure::ChannelHeld)), "held") => {}
+            (Some(Unreached::Launch(LaunchFailure::Refused(Some(1)))), "refused") => {}
+            (other, _) => panic!("{code}: {other:?}"),
+        }
+    }
+    // Every launch exits 0 at once and nothing listens: at most LAUNCHES.
+    let case = Case::new("norn-connect-launch-bound");
+    let launcher = launcher(|_| exits(0));
+    let launched: Arc<dyn Launcher> = Arc::clone(&launcher) as _;
+    let outcome = rt.block_on(Connection::open(case.service(
+        Reach::Launch,
+        launched,
+        None,
+    )));
+    assert!(matches!(
+        outcome,
+        Err((_, Unreached::Launch(LaunchFailure::NotListening)))
+    ));
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), LAUNCHES as usize);
+    // A start that runs and never listens ends at the launch bound.
+    let case = Case::new("norn-connect-launch-silent");
+    let began = Instant::now();
+    let outcome = rt.block_on(Connection::open(case.service(
+        Reach::Launch,
+        launcher_running(),
+        None,
+    )));
+    assert!(matches!(
+        outcome,
+        Err((_, Unreached::Launch(LaunchFailure::NotListening)))
+    ));
+    let waited = began.elapsed();
+    assert!(
+        waited >= PACE.launch && waited < PACE.launch * 2,
+        "{waited:?}"
+    );
+}
+
+fn launcher_running() -> Arc<FakeLauncher> {
+    launcher(|_| running())
+}
+
+/// The `--timeout` cuts a launch short, reported as the deadline.
+#[test]
+fn the_timeout_bounds_a_launch() {
+    let case = Case::new("norn-connect-launch-timeout");
+    let began = Instant::now();
+    let outcome = runtime().block_on(Connection::open(case.service(
+        Reach::Launch,
+        launcher_running(),
+        Some(Duration::from_millis(120)),
+    )));
+    assert!(matches!(outcome, Err((_, Unreached::Deadline))));
+    let waited = began.elapsed();
+    assert!(
+        waited >= Duration::from_millis(120) && waited < Duration::from_millis(400),
+        "{waited:?}"
+    );
+}
+
+/// A draining predecessor is waited out, then replaced by a launch.
+#[test]
+fn a_draining_host_is_waited_out_then_replaced() {
+    let case = Case::new("norn-connect-draining");
+    let address = case.address;
+    runtime().block_on(async move {
+        let old = Fake::new(|_, _| Reply::Answer(200, json!({})));
+        *old.state.lock().unwrap() = HelloState::Draining;
+        let draining = serve(Arc::new(old), address);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            drop(draining);
+        });
+        let next: Arc<Mutex<Option<Serving>>> = Arc::default();
+        let held = Arc::clone(&next);
+        let launcher = launcher(move |_| {
+            *held.lock().unwrap() = Some(serve(
+                Arc::new(Fake::new(|_, _| Reply::Answer(200, json!({})))),
+                address,
+            ));
+            running()
+        });
+        let launched = Arc::clone(&launcher);
+        assert!(
+            Connection::open(case.service(Reach::Launch, launched, None))
+                .await
+                .is_ok()
+        );
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+        // Connect-only does not wait one out.
+        let still = Fake::new(|_, _| Reply::Answer(200, json!({})));
+        *still.state.lock().unwrap() = HelloState::Draining;
+        drop(next.lock().unwrap().take());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _serving = serve(Arc::new(still), address);
+        assert!(matches!(
+            Connection::open(case.service(Reach::ConnectOnly, never(), None)).await,
+            Err((_, Unreached::Draining))
+        ));
+    });
+}
+
+/// A stale auto-launched host is asked to drain once and replaced; an
+/// explicit one of another build is never displaced.
+#[test]
+fn a_stale_auto_host_is_replaced_and_an_explicit_one_never() {
+    let case = Case::new("norn-connect-stale");
+    let address = case.address;
+    runtime().block_on(async move {
+        let mut stale = Fake::new(|_, _| Reply::Answer(200, json!({})));
+        stale.build = "0.0.0+older";
+        stale.stop_after_drain = Some(Duration::from_millis(30));
+        let stale = Arc::new(stale);
+        let _old = serve(Arc::clone(&stale), address);
+        let next: Arc<Mutex<Option<Serving>>> = Arc::default();
+        let held = Arc::clone(&next);
+        let launcher = launcher(move |_| {
+            *held.lock().unwrap() = Some(serve(
+                Arc::new(Fake::new(|_, _| Reply::Answer(200, json!({})))),
+                address,
+            ));
+            running()
+        });
+        let launched = Arc::clone(&launcher);
+        assert!(
+            Connection::open(case.service(Reach::Launch, launched, None))
+                .await
+                .is_ok()
+        );
+        assert_eq!(stale.drains.load(Ordering::SeqCst), 1);
+        assert_eq!(case.counters().drains, 1);
+    });
+
+    let case = Case::new("norn-connect-explicit");
+    runtime().block_on(async {
+        let mut explicit = Fake::new(|_, _| Reply::Answer(200, json!({})));
+        explicit.build = "0.0.0+older";
+        explicit.launch = HelloLaunch::Explicit;
+        let explicit = Arc::new(explicit);
+        let _serving = serve(Arc::clone(&explicit), case.address);
+        let outcome = Connection::open(case.service(Reach::Launch, never(), None)).await;
+        assert!(matches!(
+            outcome,
+            Err((_, Unreached::Mismatch { explicit: true, .. }))
+        ));
+        assert_eq!(explicit.drains.load(Ordering::SeqCst), 0);
+    });
+}
+
+/// `serve/draining` (an idle exit's race) is evidence nothing ran: the
+/// request goes to the next host, once.
+#[test]
+fn a_draining_refusal_sends_the_request_to_the_next_host() {
+    let case = Case::new("norn-connect-idle-exit");
+    runtime().block_on(async {
+        // One listener plays both hosts. The second hello verifies the
+        // replacement, so no timer has to guess when the refusal arrived.
+        let fake = Arc::new(Fake::new(|_, call| match call {
+            1 => Reply::Answer(503, draining()),
+            _ => Reply::Answer(200, json!({"next":true})),
+        }));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, u)| u)
+            .unwrap();
+        let answer = exchange(&mut connection).await;
+        assert!(matches!(answer, Ok(Answer::Report(_))), "{answer:?}");
+        assert_eq!(fake.calls("count"), 2);
+    });
+    let counters = case.counters();
+    assert_eq!(counters.verified_hellos, 2);
+    assert_eq!((counters.dispatches, counters.draining_redials), (2, 1));
+}
+
+/// A `Warming` refusal is sent again only after the vault progressed
+/// during that attempt.
+#[test]
+fn a_warming_refusal_is_sent_again_only_after_progress() {
+    // Progress: checks see the count advance; the second send answers.
+    let case = Case::new("norn-connect-warming-progress");
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::new(|verb, call| match verb {
+            "count" if call == 1 => {
+                Reply::After(Duration::from_millis(120), 503, not_ready(reading(1, 50)))
+            }
+            "count" => Reply::Answer(200, json!({})),
+            _ => Reply::Answer(200, status(1, 10 + call as u64)),
+        }));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, u)| u)
+            .unwrap();
+        assert!(matches!(
+            exchange(&mut connection).await,
+            Ok(Answer::Report(_))
+        ));
+        assert_eq!(fake.calls("count"), 2);
+        assert!(fake.calls("vault_status") >= 2);
+    });
+    let counters = case.counters();
+    assert_eq!((counters.dispatches, counters.warming_retries), (2, 1));
+    // Checks ride their own verified connection, counted apart.
+    assert_eq!(
+        (counters.connection_attempts, counters.verified_hellos),
+        (1, 1)
+    );
+    assert_eq!(counters.probe_hellos, 1);
+
+    // No progress: every check repeats one reading, so the refusal stands.
+    let case = Case::new("norn-connect-warming-flat");
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::new(|verb, _| match verb {
+            "count" => Reply::After(Duration::from_millis(120), 503, not_ready(reading(1, 10))),
+            _ => Reply::Answer(200, status(1, 10)),
+        }));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, u)| u)
+            .unwrap();
+        assert!(matches!(
+            exchange(&mut connection).await,
+            Ok(Answer::Refused(_))
+        ));
+        assert_eq!(fake.calls("count"), 1);
+    });
+    assert_eq!(case.counters().warming_retries, 0);
+}
+
+/// A request with no progress for the stall interval is given up as in
+/// flight; one whose vault keeps advancing outlives it.
+#[test]
+fn the_stall_interval_ends_a_flat_wait_and_progress_extends_it() {
+    let case = Case::new("norn-connect-stall");
+    let began = Instant::now();
+    let outcome = runtime().block_on(async {
+        let fake = Arc::new(Fake::new(|verb, _| match verb {
+            "count" => Reply::Hang,
+            _ => Reply::Answer(200, status(1, 10)),
+        }));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, u)| u)
+            .unwrap();
+        let outcome = exchange(&mut connection).await;
+        assert_eq!(fake.calls("count"), 1);
+        outcome
+    });
+    let waited = began.elapsed();
+    assert!(
+        matches!(outcome, Err(Unanswered::InFlight(Cut::Stalled, Some(_)))),
+        "{outcome:?}"
+    );
+    assert!(
+        waited >= PACE.stall && waited < PACE.stall * 2,
+        "{waited:?}"
+    );
+
+    let case = Case::new("norn-connect-progressing");
+    let began = Instant::now();
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::new(|verb, call| match verb {
+            "count" => Reply::After(PACE.stall * 2, 200, json!({})),
+            _ => Reply::Answer(200, status(1, call as u64)),
+        }));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, u)| u)
+            .unwrap();
+        assert!(matches!(
+            exchange(&mut connection).await,
+            Ok(Answer::Report(_))
+        ));
+    });
+    assert!(began.elapsed() >= PACE.stall * 2);
+}
+
+/// The `--timeout` is a hard deadline: progress does not extend it.
+#[test]
+fn the_timeout_ends_a_pending_request_even_while_it_progresses() {
+    let case = Case::new("norn-connect-deadline");
+    let began = Instant::now();
+    let outcome = runtime().block_on(async {
+        let fake = Arc::new(Fake::new(|verb, call| match verb {
+            "count" => Reply::Hang,
+            _ => Reply::Answer(200, status(1, call as u64)),
+        }));
+        let _serving = serve(fake, case.address);
+        let mut connection = Connection::open(case.service(
+            Reach::Launch,
+            never(),
+            Some(Duration::from_millis(150)),
+        ))
+        .await
+        .map_err(|(_, u)| u)
+        .unwrap();
+        exchange(&mut connection).await
+    });
+    assert!(
+        matches!(outcome, Err(Unanswered::InFlight(Cut::Deadline, _))),
+        "{outcome:?}"
+    );
+    let waited = began.elapsed();
+    assert!(
+        waited >= Duration::from_millis(150) && waited < Duration::from_millis(400),
+        "{waited:?}"
+    );
+}
+
+/// A connection lost with the request in flight is an unknown outcome and
+/// is never sent again.
+#[test]
+fn a_lost_connection_is_never_sent_again() {
+    let case = Case::new("norn-connect-lost");
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::new(|_, _| Reply::Close));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, u)| u)
+            .unwrap();
+        let outcome = exchange(&mut connection).await;
+        assert!(
+            matches!(outcome, Err(Unanswered::InFlight(Cut::Lost(_), _))),
+            "{outcome:?}"
+        );
+        assert_eq!(fake.calls("count"), 1);
+    });
+    assert_eq!(case.counters().dispatches, 1);
+}
+
+#[test]
+fn an_unattached_refusal_is_not_retried_even_after_a_progress_probe() {
+    let case = Case::new("norn-connect-unattached");
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::new(|verb, call| match verb {
+            "count" if call == 1 => Reply::After(
+                Duration::from_millis(140),
+                503,
+                not_ready(NotReady::unattached()),
+            ),
+            "count" => Reply::Answer(200, json!({})),
+            _ => Reply::Answer(200, status(1, call as u64)),
+        }));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, u)| u)
+            .unwrap();
+        let result = exchange(&mut connection).await;
+        assert!(fake.calls("vault_status") >= 2);
+        assert_eq!(fake.calls("count"), 1, "{result:?}");
+        assert!(matches!(result, Ok(Answer::Refused(_))));
+    });
+}
+
+#[test]
+fn an_expired_budget_sends_no_new_request_on_an_open_connection() {
+    let case = Case::new("norn-connect-expired");
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::new(|_, _| Reply::Answer(200, json!({}))));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, u)| u)
+            .unwrap();
+        connection.service.budget = Budget::new(Instant::now(), Some(Duration::ZERO));
+        let answer = exchange(&mut connection).await;
+        assert!(
+            matches!(answer, Err(Unanswered::NotSent(Unreached::Deadline))),
+            "{answer:?}"
+        );
+        assert_eq!(case.counters().dispatches, 0);
+    });
+}
+
+/// A short host window can return Warming before the first probe. Its
+/// count is only a baseline. A second observation must justify a resend.
+#[test]
+fn an_early_warming_refusal_waits_for_evidence_before_resending() {
+    for (label, next, retry) in [
+        ("advance", status(7, 11), true),
+        ("flat", status(7, 10), false),
+        ("restart", status(8, 11), false),
+        (
+            "ready",
+            {
+                let mut value = status(7, 10);
+                value["status"]["published"]["state"] = json!({"state":"ready"});
+                value
+            },
+            true,
+        ),
+    ] {
+        let case = Case::new(&format!("norn-short-window-{label}"));
+        runtime().block_on(async {
+            let fake = Arc::new(Fake::new(move |verb, call| match verb {
+                "count" if call == 1 => Reply::Answer(503, not_ready(reading(7, 10))),
+                "count" => Reply::Answer(200, json!({})),
+                _ => Reply::Answer(200, next.clone()),
+            }));
+            let _serving = serve(Arc::clone(&fake), case.address);
+            let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+                .await
+                .map_err(|(_, u)| u)
+                .unwrap();
+            let result = exchange(&mut connection).await;
+            assert!(fake.calls("vault_status") >= 1, "{label}: {result:?}");
+            assert_eq!(
+                fake.calls("count"),
+                if retry { 2 } else { 1 },
+                "{label}: {result:?}"
+            );
+            assert_eq!(
+                matches!(result, Ok(Answer::Report(_))),
+                retry,
+                "{label}: {result:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn an_early_warming_refusal_cannot_renew_the_hard_deadline() {
+    let case = Case::new("norn-short-window-budget");
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::new(|verb, _| match verb {
+            "count" => Reply::Answer(503, not_ready(reading(7, 10))),
+            _ => Reply::Answer(200, status(7, 11)),
+        }));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, u)| u)
+            .unwrap();
+        connection.service.budget = Budget::new(Instant::now(), Some(PACE.probe_after / 2));
+        let result = exchange(&mut connection).await;
+        assert!(matches!(result, Ok(Answer::Refused(_))), "{result:?}");
+        assert_eq!(fake.calls("count"), 1);
+        assert_eq!(fake.calls("vault_status"), 0);
+    });
+}
+
+#[test]
+fn a_redial_that_outlasts_the_stall_interval_never_resends() {
+    let case = Case::new("norn-connect-redial-stall");
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::new(|_, call| match call {
+            1 => Reply::Answer(503, draining()),
+            _ => Reply::Answer(200, json!({})),
+        }));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut service = case.service(Reach::Launch, never(), None);
+        service.pace.stall = Duration::from_millis(80);
+        let mut connection = Connection::open(service).await.map_err(|(_, u)| u).unwrap();
+        *fake.state.lock().unwrap() = HelloState::Draining;
+        let (answer, ()) = tokio::join!(exchange(&mut connection), async {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            *fake.state.lock().unwrap() = HelloState::Serving;
+        });
+        assert!(matches!(answer, Err(Unanswered::NotSent(_))), "{answer:?}");
+        assert_eq!(case.counters().dispatches, 1);
+    });
+}
+
+#[test]
+fn a_redial_takes_a_fresh_warming_baseline() {
+    let case = Case::new("norn-connect-new-run");
+    runtime().block_on(async {
+        // Each host refuses before its first probe. Only the subsequent
+        // advance in that host's own run licenses another attempt.
+        let fake = Arc::new(Fake::new(|verb, call| match (verb, call) {
+            ("count", 1) => Reply::Answer(503, not_ready(reading(7, 50))),
+            ("vault_status", 1) => Reply::Answer(200, status(7, 51)),
+            ("count", 2) => Reply::Answer(503, draining()),
+            ("count", 3) => Reply::Answer(503, not_ready(reading(8, 2))),
+            ("vault_status", 2) => Reply::Answer(200, status(8, 3)),
+            _ => Reply::Answer(200, json!({})),
+        }));
+        let _serving = serve(Arc::clone(&fake), case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, u)| u)
+            .unwrap();
+        let answer = exchange(&mut connection).await;
+        assert!(matches!(answer, Ok(Answer::Report(_))), "{answer:?}");
+        assert_eq!(fake.calls("vault_status"), 2);
+        assert_eq!(case.counters().warming_retries, 2);
+    });
+}
+
+#[test]
+fn a_stall_while_redialing_reports_the_last_reading() {
+    let case = Case::new("norn-connect-stalled-reading");
+    runtime().block_on(async {
+        // Hold the count until the client has seen the reading on its
+        // probe connection, regardless of which connection runs first.
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&observed);
+        let fake = Arc::new(Fake::new(move |verb, _| match verb {
+            "count" => Reply::DrainAfter(Arc::clone(&signal)),
+            "vault_status" => Reply::Answer(200, status(7, 51)),
+            _ => panic!("unexpected request: {verb}"),
+        }));
+        let _serving = serve(fake, case.address);
+        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+            .await
+            .map_err(|(_, u)| u)
+            .unwrap();
+        let answer = connection
+            .exchange(
+                Verb::Count,
+                Bytes::from_static(b"{}"),
+                Some(&vault()),
+                |_, _| {
+                    observed.notify_one();
+                    std::future::ready(())
+                },
+            )
+            .await;
+        let Err(Unanswered::NotSent(Unreached::Stalled(last))) = answer else {
+            panic!("expected a stall before resending, got {answer:?}");
+        };
+        assert_eq!(last, Some(reading(7, 51)));
+        assert_eq!(case.counters().draining_redials, 1);
+    });
+}
