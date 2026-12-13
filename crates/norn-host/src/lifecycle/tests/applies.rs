@@ -228,13 +228,13 @@ fn an_apply_handed_off_into_a_full_queue(ops: &Arc<FakeOps>, maintenance_due: bo
 fn registration_changes_refuse_as_held(host: &Host<Arc<FakeOps>>, name: &VaultName) {
     assert_eq!(
         host.unregister(name, false),
-        Err(RegistrationRefusal::Serving(ServingRefusal::Held)),
+        Err(RegistrationRefusal::Held),
         "vault unregister was not refused as held"
     );
     assert_eq!(
         host.amend_registration(&VaultSetParams::new(name.clone()))
             .map(|_| ()),
-        Err(RegistrationRefusal::Serving(ServingRefusal::Held)),
+        Err(RegistrationRefusal::Held),
         "vault set was not refused as held"
     );
 }

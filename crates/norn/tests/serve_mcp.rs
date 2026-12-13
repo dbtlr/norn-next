@@ -11,6 +11,9 @@ mod support;
 #[path = "../../norn-mcp/tests/fixtures/mod.rs"]
 mod mcp_schema;
 
+#[path = "serve_mcp/registration_name.rs"]
+mod registration_name;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;

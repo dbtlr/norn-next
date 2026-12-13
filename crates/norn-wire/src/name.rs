@@ -46,6 +46,7 @@
 //! ```
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -105,6 +106,112 @@ impl VaultName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The name to suggest registering under, for `seed` where the names in
+    /// `taken` are already in use: the one rule every surface's suggestion is.
+    ///
+    /// A seed that already spells a name is its own stem. Any other seed — a
+    /// directory's name, typically — is normalized: ASCII letters lowercased,
+    /// everything before the first letter dropped, every run of characters
+    /// outside `[a-z0-9]` written as one `-` (a lone `.` or `+` is kept), a
+    /// trailing run dropped, and the result cut to
+    /// [`VaultName::MAXIMUM_BYTES`]. A seed with no ASCII letter falls back to
+    /// the stem `vault`. So `My Notes` suggests `my-notes`.
+    ///
+    /// A free stem is the answer. A taken one counts upward from `-2` to the
+    /// first free name: `my-notes-2`, then `my-notes-3`. The stem is cut,
+    /// and a separator the cut leaves at its end dropped, to keep the suffix
+    /// inside the byte bound. **A seed that ends in such a suffix over a
+    /// taken base continues that base's count**, so a suggestion refused
+    /// because another registration took it first suggests the next number
+    /// rather than stacking a second suffix; where the base is free the
+    /// digits are part of the name and are kept.
+    ///
+    /// The answer always parses, is never in `taken`, and is the same for the
+    /// same inputs. It is found within `taken.len() + 1` candidates, because
+    /// each suffix spells a distinct name.
+    pub fn suggested(seed: &str, taken: &BTreeSet<VaultName>) -> VaultName {
+        let free = |text: &str| {
+            let name = VaultName::new(text).expect("every candidate is built inside the grammar");
+            (!taken.contains(&name)).then_some(name)
+        };
+        let stem = VaultName::new(seed).map_or_else(|_| stem_of(seed), |name| name.0);
+        if let Some(name) = free(&stem) {
+            return name;
+        }
+        let base = match counted(&stem) {
+            Some(base) if VaultName::new(base).is_ok_and(|base| taken.contains(&base)) => base,
+            _ => stem.as_str(),
+        };
+        (2u64..)
+            .find_map(|count| free(&with_count(base, count)))
+            .expect("a finite set of taken names leaves a count free")
+    }
+}
+
+/// The stem every seed with no usable character suggests.
+const FALLBACK_STEM: &str = "vault";
+
+/// `seed` normalized into the grammar, or [`FALLBACK_STEM`] where nothing of
+/// it survives: see [`VaultName::suggested`].
+fn stem_of(seed: &str) -> String {
+    let mut stem = String::new();
+    let mut run = String::new();
+    for character in seed.chars() {
+        let character = character.to_ascii_lowercase();
+        let word = character.is_ascii_lowercase() || character.is_ascii_digit();
+        if stem.is_empty() && !character.is_ascii_lowercase() {
+            continue;
+        }
+        if !word {
+            run.push(character);
+            continue;
+        }
+        match run.as_str() {
+            "" => {}
+            "." | "+" => stem.push_str(&run),
+            _ => stem.push('-'),
+        }
+        run.clear();
+        stem.push(character);
+        if stem.len() >= VaultName::MAXIMUM_BYTES {
+            break;
+        }
+    }
+    if stem.is_empty() {
+        return FALLBACK_STEM.to_string();
+    }
+    stem.truncate(VaultName::MAXIMUM_BYTES);
+    trimmed(&stem).to_string()
+}
+
+/// `text` without the separators at its end. A stem opens with a letter, so
+/// what is left is never empty.
+fn trimmed(text: &str) -> &str {
+    text.trim_end_matches(['-', '.', '+'])
+}
+
+/// The base `stem` counts from where it ends in `-N`, `N` a count this rule
+/// mints: at least 2, with no leading zero.
+fn counted(stem: &str) -> Option<&str> {
+    let (base, count) = stem.rsplit_once('-')?;
+    let minted = !base.is_empty()
+        && !count.starts_with('0')
+        && count.bytes().all(|byte| byte.is_ascii_digit())
+        && count.parse::<u64>().is_ok_and(|count| count >= 2);
+    minted.then_some(base)
+}
+
+/// `base-count`, with `base` cut to keep the whole inside the byte bound.
+fn with_count(base: &str, count: u64) -> String {
+    let suffix = format!("-{count}");
+    let room = VaultName::MAXIMUM_BYTES - suffix.len();
+    let base = if base.len() > room {
+        trimmed(&base[..room])
+    } else {
+        base
+    };
+    format!("{base}{suffix}")
 }
 
 impl fmt::Display for VaultName {
@@ -317,5 +424,144 @@ mod tests {
             .expect("an echo that was cut");
         assert!(echoed.len() <= VaultName::MAXIMUM_BYTES);
         assert!(echoed.chars().all(|character| character == 'é'));
+    }
+
+    fn taken(names: &[&str]) -> BTreeSet<VaultName> {
+        names
+            .iter()
+            .map(|name| VaultName::new(name).unwrap())
+            .collect()
+    }
+
+    fn suggested(seed: &str, names: &[&str]) -> String {
+        VaultName::suggested(seed, &taken(names)).to_string()
+    }
+
+    /// A directory's name is normalized into the grammar, and a taken name
+    /// moves to the first free numeric suffix.
+    #[test]
+    fn a_suggestion_normalizes_its_seed_and_counts_past_taken_names() {
+        for (seed, expected) in [
+            ("My Notes", "my-notes"),
+            ("notes", "notes"),
+            ("Research_Log 2026!!", "research-log-2026"),
+            ("  padded  ", "padded"),
+            ("2024 Journal", "journal"),
+            (".obsidian", "obsidian"),
+            ("notes.v2", "notes.v2"),
+            ("a+b", "a+b"),
+            ("C++ Notes", "c-notes"),
+            ("a - . b", "a-b"),
+            ("notes.", "notes."),
+            ("Notes.", "notes"),
+            ("--x--", "x"),
+            ("Café Notes", "caf-notes"),
+            ("norn+notes.2-b", "norn+notes.2-b"),
+        ] {
+            assert_eq!(suggested(seed, &[]), expected, "seed `{seed}`");
+        }
+
+        assert_eq!(suggested("My Notes", &["my-notes"]), "my-notes-2");
+        assert_eq!(
+            suggested("My Notes", &["my-notes", "my-notes-2"]),
+            "my-notes-3"
+        );
+        assert_eq!(
+            suggested("My Notes", &["my-notes", "my-notes-3"]),
+            "my-notes-2",
+            "the first free suffix, not one past the highest"
+        );
+    }
+
+    /// A seed with no usable character falls back to one stem, which counts
+    /// past its own collisions like any other.
+    #[test]
+    fn an_unusable_seed_falls_back_to_one_stem() {
+        for seed in ["", "123", "___", "日本語", "-.+", "  "] {
+            assert_eq!(suggested(seed, &[]), "vault", "seed `{seed}`");
+        }
+        assert_eq!(suggested("", &["vault"]), "vault-2");
+
+        let mut names: Vec<String> = vec!["vault".to_string()];
+        names.extend((2..=50).map(|n| format!("vault-{n}")));
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(suggested("日本語", &names), "vault-51");
+    }
+
+    /// A seed already carrying a numeric suffix continues its family where the
+    /// base is taken, so a suggestion refused in a race suggests the next one
+    /// rather than stacking a second suffix; otherwise the suffix is the
+    /// name's own.
+    #[test]
+    fn a_suffixed_seed_continues_its_family_only_where_the_base_is_taken() {
+        assert_eq!(
+            suggested("my-notes-2", &["my-notes", "my-notes-2"]),
+            "my-notes-3"
+        );
+        assert_eq!(
+            suggested("journal-2024", &["journal-2024"]),
+            "journal-2024-2",
+            "a free base means the digits are part of the name"
+        );
+        assert_eq!(suggested("a-02", &["a", "a-02"]), "a-02-2");
+        assert_eq!(suggested("a-1", &["a", "a-1"]), "a-1-2");
+        assert_eq!(suggested("a.-2", &["a.", "a.-2"]), "a.-3");
+    }
+
+    /// Every suggestion stays inside `NAME_MAX`, its suffix included, and a
+    /// cut that would leave a separator before the suffix drops it.
+    #[test]
+    fn a_suggestion_keeps_its_suffix_inside_the_byte_bound() {
+        let long = "a".repeat(300);
+        let stem = "a".repeat(VaultName::MAXIMUM_BYTES);
+        assert_eq!(suggested(&long, &[]), stem);
+        assert_eq!(
+            suggested(&long, &[stem.as_str()]),
+            format!("{}-2", "a".repeat(253))
+        );
+
+        let mut names = vec![stem.clone()];
+        names
+            .extend((2..=10).map(|n| format!("{}-{n}", "a".repeat(255 - 1 - n.to_string().len()))));
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let tenth = suggested(&long, &names);
+        assert_eq!(tenth, format!("{}-11", "a".repeat(252)));
+        assert_eq!(tenth.len(), VaultName::MAXIMUM_BYTES);
+
+        let separated = format!("{}-bb", "a".repeat(252));
+        assert_eq!(separated.len(), VaultName::MAXIMUM_BYTES);
+        assert_eq!(
+            suggested(&separated, &[separated.as_str()]),
+            format!("{}-2", "a".repeat(252)),
+            "a cut ending at a separator drops it before the suffix"
+        );
+    }
+
+    /// Whatever the seed and the taken names, a suggestion parses as a name,
+    /// is free, and is the same answer every time it is asked.
+    #[test]
+    fn every_suggestion_is_a_free_legal_name_and_deterministic() {
+        let seeds = [
+            "My Notes",
+            "",
+            "日本語",
+            "notes-2",
+            "x",
+            &"Z".repeat(1000),
+            "a.b+c-d",
+        ];
+        let mut names: Vec<String> = vec!["vault".into(), "my-notes".into(), "notes".into()];
+        names.extend((2..=40).map(|n| format!("notes-{n}")));
+        names.extend((2..=40).map(|n| format!("my-notes-{n}")));
+        names.push("z".repeat(255));
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let taken = taken(&names);
+        for seed in seeds {
+            let first = VaultName::suggested(seed, &taken);
+            assert_eq!(VaultName::new(first.as_str()).as_ref(), Ok(&first));
+            assert!(first.as_str().len() <= VaultName::MAXIMUM_BYTES);
+            assert!(!taken.contains(&first), "`{first}` is taken");
+            assert_eq!(VaultName::suggested(seed, &taken), first);
+        }
     }
 }

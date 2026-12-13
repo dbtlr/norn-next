@@ -16,7 +16,7 @@ use norn_wire::{
     UnregisterReport, VaultName, VaultSetParams, VaultSetReport,
 };
 
-use crate::lifecycle::{EntryOps, Host, ServingRefusal, StandingPark};
+use crate::lifecycle::{EntryOps, Host, StandingPark};
 
 /// Every registry name that resolves to one filesystem root.
 ///
@@ -149,6 +149,10 @@ impl<O: EntryOps> Host<O> {
     /// Answer a `vault resolve`: the registration whose root most specifically
     /// contains `params.directory`, or none where no root contains it.
     ///
+    /// When no root contains the directory, the host calls [`VaultName::suggested`]
+    /// with the directory's name and the names from the same serving-set
+    /// snapshot it used to check containment.
+    ///
     /// The directory is resolved to its [`canonical_spelling`], and a root
     /// contains it where the directory the root resolves to is that spelling
     /// or one of its ancestors: a link on either side is judged as the
@@ -159,8 +163,9 @@ impl<O: EntryOps> Host<O> {
     /// them all.
     pub fn vault_resolve(&self, params: &ResolveParams) -> Result<ResolveReport, ErrorEnvelope> {
         self.containing(params.directory.as_path())
-            .map(|registration| {
-                registration.map_or_else(ResolveReport::none, ResolveReport::registered)
+            .map(|resolution| match resolution {
+                Resolution::Registered(registration) => ResolveReport::registered(registration),
+                Resolution::Unregistered(suggested_name) => ResolveReport::none(suggested_name),
             })
             .map_err(ResolveRefusal::answer)
     }
@@ -176,8 +181,9 @@ impl<O: EntryOps> Host<O> {
     ///
     /// A name the host serves, and a name the registry file already records
     /// — another writer's registration, which the file keeps as it is — are
-    /// each refused `host/already-served`. A root a
-    /// served vault already reaches is refused `host/duplicate-root` naming
+    /// each refused `host/already-served`. The refusal carries an alternative
+    /// name chosen by [`VaultName::suggested`]. A root a served vault already
+    /// reaches is refused `host/duplicate-root` naming
     /// every such vault beside this one, before anything is written — so an
     /// incumbent serving that root goes on serving it. That read is
     /// best-effort: the classification the join runs is the authority, and
@@ -524,8 +530,8 @@ pub(crate) fn unshared_schema(
 pub enum RecordRefusal {
     /// The file already records a registration under the name. The file is
     /// the durable record, so a registration another writer put there is not
-    /// replaced.
-    AlreadyRecorded,
+    /// replaced. The names come from the same locked read as the refusal.
+    AlreadyRecorded(Vec<VaultName>),
     /// The file could not be read or written.
     Unwritable(RegistryUnwritable),
 }
@@ -600,15 +606,18 @@ impl From<RetireRefusal> for RegistrationRefusal {
 /// standing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RegistrationRefusal {
-    /// The serving set refused the change: the name is served already, or the
-    /// entry holds something or is held.
-    Serving(ServingRefusal),
+    /// The set serves the name already, and suggests registering under this
+    /// name instead.
+    AlreadyServed(VaultName),
+    /// The entry holds something, or something holds it.
+    Held,
     /// The entry stands on this park, and an edit does not withdraw one.
     Parked(StandingPark),
     /// The set serves no entry under the name.
     UnknownVault,
-    /// The registry file already records the name.
-    AlreadyRecorded,
+    /// The registry file already records the name, and the host suggests
+    /// registering under this name instead.
+    AlreadyRecorded(VaultName),
     /// Another registration already reaches the root. Every name here reaches
     /// it, the one asked for among them.
     DuplicateRoot(AliasConflict),
@@ -665,6 +674,58 @@ pub(crate) fn reaching<'a>(
     identities.remove(&identity).unwrap_or_default()
 }
 
+/// The name suggested in place of `refused`, a name a registration took:
+/// [`VaultName::suggested`] over the serving set and, when a write found a
+/// conflict on disk, the names from that read. No extra registry read is
+/// needed. The suggestion never repeats the refused name.
+pub(crate) fn suggested_instead_of(
+    refused: &VaultName,
+    names: impl IntoIterator<Item = VaultName>,
+) -> VaultName {
+    let mut taken: BTreeSet<VaultName> = names.into_iter().collect();
+    taken.insert(refused.clone());
+    VaultName::suggested(refused.as_str(), &taken)
+}
+
+/// What a resolution of a directory answers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Resolution {
+    /// The registration whose root most specifically contains it.
+    Registered(Entry),
+    /// No registration contains it, and the host suggests registering it
+    /// under this name.
+    Unregistered(VaultName),
+}
+
+/// Resolve containment and suggest a name only when no registration matches.
+///
+/// The directory's name is its last component as asked. A spelling with no
+/// last component of its own — one ending in `..`, or the filesystem root —
+/// is named by the last component of its [`canonical_spelling`], and one with
+/// none at all suggests the fallback stem. The suggestion costs nothing where
+/// the directory is contained, and at most one resolution of the directory
+/// where it is not.
+pub(crate) fn resolution(
+    registrations: &BTreeMap<VaultName, Entry>,
+    directory: &Path,
+) -> Result<Resolution, ResolveRefusal> {
+    let spelling = std::cell::LazyCell::new(|| canonical_spelling(directory));
+    if !registrations.is_empty()
+        && let Some(registration) = containing(registrations, &spelling)?
+    {
+        return Ok(Resolution::Registered(registration));
+    }
+    let seed = directory
+        .file_name()
+        .or_else(|| spelling.file_name())
+        .unwrap_or_default()
+        .to_string_lossy();
+    let taken: BTreeSet<VaultName> = registrations.keys().cloned().collect();
+    Ok(Resolution::Unregistered(VaultName::suggested(
+        &seed, &taken,
+    )))
+}
+
 /// Why a resolution names no one registration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ResolveRefusal {
@@ -684,8 +745,8 @@ pub(crate) enum ResolveRefusal {
 /// **Containment is judged on filesystem identity**, the one notion by which
 /// the host decides two roots are one: a root contains the directory when the
 /// directory's resolved spelling, or one of its ancestors, is the directory
-/// that root resolves to. The directory is resolved through
-/// [`canonical_spelling`] first, so a `..` or a link in it is taken by the
+/// that root resolves to. The caller passes the [`canonical_spelling`]
+/// of the directory, so a `..` or a link in it is taken by the
 /// filesystem and every ancestor walked is the directory it names; the
 /// deepest ancestor that is some root is the most specific root, and a
 /// sibling whose name merely begins with a root's name is a different
@@ -717,7 +778,6 @@ pub(crate) fn containing(
     if roots.is_empty() {
         return Ok(None);
     }
-    let directory = canonical_spelling(directory);
     for ancestor in directory.ancestors() {
         let Ok(Some(identity)) = path_identity(ancestor) else {
             continue;
@@ -872,9 +932,12 @@ mod tests {
     /// The name of the one registration `directory` resolves to among
     /// `registrations`, or nothing.
     fn resolved(registrations: &[Entry], directory: &Path) -> Option<String> {
-        containing(&by_name(registrations), directory)
+        match resolution(&by_name(registrations), directory)
             .expect("the resolution names one registration or none")
-            .map(|registration| registration.name.to_string())
+        {
+            Resolution::Registered(entry) => Some(entry.name.to_string()),
+            Resolution::Unregistered(_) => None,
+        }
     }
 
     /// Containment resolves to the most specific registered root (including
@@ -917,7 +980,7 @@ mod tests {
         let alias = tree.link("alias", &shared);
         let pair = [served("beta", &alias), served("alpha", &shared)];
         assert_eq!(
-            containing(&by_name(&pair), &tree.dir("shared/sub")),
+            resolution(&by_name(&pair), &tree.dir("shared/sub")),
             Err(ResolveRefusal::AmbiguousRoot(
                 AliasConflict::new([
                     VaultName::new("alpha").unwrap(),

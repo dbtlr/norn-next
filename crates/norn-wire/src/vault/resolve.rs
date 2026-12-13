@@ -8,7 +8,10 @@
 //! **Containing no registration is an outcome, not a refusal.** A directory
 //! outside every registered root is a true answer to the question asked, and a
 //! surface renders it as whatever that surface does with an unregistered
-//! directory.
+//! directory. The answer carries the name the host suggests registering the
+//! directory under, so every surface offers the same name and none reads the
+//! registry to find one: [`VaultName::suggested`] over the directory's own
+//! name and the names the host serves.
 //!
 //! **The most specific containing root answers.** Registered roots nest, so a
 //! directory is often inside more than one of them; the answer is the
@@ -23,6 +26,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::address::Directory;
+use crate::name::VaultName;
 use crate::status::Registration;
 
 /// What a `vault resolve` request carries.
@@ -45,7 +49,8 @@ impl ResolveParams {
 /// What `vault resolve` answers with.
 ///
 /// On the wire a resolution is an object tagged `outcome`:
-/// `{"outcome":"registered","registration":{…}}`, `{"outcome":"none"}`.
+/// `{"outcome":"registered","registration":{…}}`,
+/// `{"outcome":"none","suggested_name":"my-notes"}`.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -59,7 +64,14 @@ pub enum ResolveReport {
         registration: Registration,
     },
     /// No registration contains the directory.
-    None {},
+    #[non_exhaustive]
+    None {
+        /// The name the host suggests registering the directory under: free
+        /// in the serving set when it was answered. Another registration may
+        /// take it before this one is made, and a register under a name taken
+        /// by then is refused carrying the next suggestion.
+        suggested_name: VaultName,
+    },
 }
 
 impl ResolveReport {
@@ -68,8 +80,9 @@ impl ResolveReport {
         ResolveReport::Registered { registration }
     }
 
-    /// No registration contains the directory.
-    pub const fn none() -> Self {
-        ResolveReport::None {}
+    /// No registration contains the directory, which the host suggests
+    /// registering under `suggested_name`.
+    pub const fn none(suggested_name: VaultName) -> Self {
+        ResolveReport::None { suggested_name }
     }
 }

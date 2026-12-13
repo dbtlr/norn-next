@@ -2851,16 +2851,25 @@ impl EntryOps for ProductionEntryOps {
     /// file had refused. A refusal is told without the paths it names.
     #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
     fn record(&self, registration: &Registration) -> Result<(), RecordRefusal> {
+        let mut conflict = None;
         let recorded = norn_config::registry::mutate(&self.dirs, |registry| {
             if registry.get(&registration.name).is_some() {
-                return Ok(false);
+                // The same locked read that refused the write can rule out
+                // every other name recorded since this host started. Keep
+                // the refusal even if re-rendering the file fails to sync.
+                conflict = Some(RecordRefusal::AlreadyRecorded(
+                    registry.entries().map(|entry| entry.name.clone()).collect(),
+                ));
+            } else {
+                registry.insert(registration.clone());
             }
-            registry.insert(registration.clone());
-            Ok(true)
+            Ok(())
         });
+        if let Some(refusal) = conflict {
+            return Err(refusal);
+        }
         match recorded {
-            Ok(true) | Err(norn_config::ConfigError::MutationUnconfirmed { .. }) => Ok(()),
-            Ok(false) => Err(RecordRefusal::AlreadyRecorded),
+            Ok(()) | Err(norn_config::ConfigError::MutationUnconfirmed { .. }) => Ok(()),
             Err(refused) => Err(RecordRefusal::Unwritable(RegistryUnwritable::new(
                 crate::refusal::config_refusal_told(&refused),
             ))),

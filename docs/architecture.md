@@ -2349,6 +2349,15 @@ maintainer lock, before the edited registration is served. `vault status` and `d
 observe the serving set these verbs change: a vault a change holds is reported held, a vault
 an edit served is reported by the entry serving the edit alone, and that entry reports no
 delivered engine section and no advisories until its own attach publishes them.
+
+When `vault resolve` finds no matching registration, the host suggests a name
+from the directory's last component. A `host/already-served` refusal suggests
+an alternative to the requested name. Both use the same `VaultName` rule and
+return `suggested_name` over the native and MCP routes. Suggestions exclude
+the names in the serving set. A conflict found while writing the registry
+also excludes every name in that locked file snapshot. A suggestion reserves
+nothing. Registration still checks the name before writing.
+
 Every vault operation requires a registration ([ADR
 0033](decisions/0033-every-vault-operation-requires-a-registration.md)): only registered
 vaults attach, and a directory no registered vault contains is registered by `vault
