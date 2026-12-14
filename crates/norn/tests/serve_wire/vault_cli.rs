@@ -702,6 +702,48 @@ fn advice_omits_commands_when_the_terminal_rewrites_a_path() {
 }
 
 #[test]
+fn advice_never_embeds_a_settings_path_holding_a_control_character() {
+    let (fixture, served, port, _bearer) = host("cli-path-control", "");
+    assert_eq!(served.terminate().0.code(), Some(0));
+    for (label, name) in [
+        ("tab", "settings\t.toml"),
+        ("newline", "settings\n.toml"),
+        ("escape", "settings\u{1b}[31m.toml"),
+    ] {
+        let settings = fixture.sandbox.work_dir().join(name);
+        std::fs::write(&settings, "").unwrap();
+        for command in [
+            &["vault", "list"][..],
+            &["count", "--vault", "notes", "--by", "status"],
+        ] {
+            for machine in [false, true] {
+                let mut args = vec!["--config", path_arg(&settings)];
+                args.extend(command);
+                if machine {
+                    args.extend(["--format", "json"]);
+                }
+                let failed = cli(&fixture, port, &args, 24);
+                let row = format!("{label} {command:?} machine={machine}");
+                let text = if machine {
+                    json_err(&failed)["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                } else {
+                    failed.stderr_text()
+                };
+                assert!(!text.contains("norn --config"), "{row}: {text:?}");
+                assert!(!text.contains(name), "{row}: {text:?}");
+                assert!(!text.contains(path_arg(&settings)), "{row}: {text:?}");
+                if machine {
+                    assert_eq!(failed.stderr_text().lines().count(), 1, "{row}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_listed_root_is_one_literal_table_cell() {
     let (fixture, served, port, bearer) = host("cli-root-cell", "");
     let root = a_vault(&fixture, "path\u{1b}[31mred\nline");

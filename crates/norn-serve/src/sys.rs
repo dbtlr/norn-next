@@ -68,9 +68,12 @@ pub(crate) struct SignalSet(libc::sigset_t);
 impl SignalSet {
     /// The set holding exactly `signals`.
     pub(crate) fn of(signals: &[c_int]) -> SignalSet {
-        let mut set = MaybeUninit::<libc::sigset_t>::uninit();
-        // SAFETY: `sigemptyset` initialises the set it is pointed at, and
-        // `sigaddset` takes a set so initialised and a valid signal number.
+        // Zeroed, because on Linux libc's sigset_t is larger than the kernel
+        // mask and `sigemptyset` may leave the bytes beyond the mask untouched.
+        let mut set = MaybeUninit::<libc::sigset_t>::zeroed();
+        // SAFETY: the zeroed storage is a valid sigset_t, `sigemptyset` resets
+        // the mask in it, and `sigaddset` takes a set so initialised and a
+        // valid signal number.
         unsafe {
             libc::sigemptyset(set.as_mut_ptr());
             for &signal in signals {
