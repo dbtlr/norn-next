@@ -181,9 +181,14 @@ call `move_preview` with these arguments.
 ```
 
 Review the move in `structuredContent.report.plan.operations`. Each
-operation’s `cascade` lists its link rewrites. In this example, both
-rewrites appear there even though `report.forecast.links` is empty.
-That list holds link warnings.
+operation’s `cascade` lists the planned link rewrites. Check
+`structuredContent.report.forecast.links` for warnings and tell the user
+which links Norn will skip before asking for approval.
+
+In this example, the cascade lists both rewrites and the forecast has no
+link warnings. If the same wikilink also appears in frontmatter, Norn can
+rewrite the body link while leaving the frontmatter link unchanged. In
+that case, the same address appears in both lists.
 
 To apply the exact change you reviewed, pass `structuredContent.report.plan`
 intact as the `plan` argument to `apply`. Calling `move` with the original
