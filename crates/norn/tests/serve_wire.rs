@@ -929,3 +929,6 @@ mod plan_cli;
 
 #[path = "serve_wire/doctor_cli.rs"]
 mod doctor_cli;
+
+#[path = "serve_wire/alias_cli.rs"]
+mod alias_cli;

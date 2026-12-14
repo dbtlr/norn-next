@@ -20,6 +20,7 @@ use norn_config::machine::settings::{
 };
 use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 
+mod alias;
 mod apply;
 mod connect;
 mod count;
@@ -205,6 +206,8 @@ pub fn run(
             and says how to start a host there with serve. \
             A vault command uses --vault NAME, or the registered vault containing the \
             working directory; -C DIR resolves DIR instead. \
+            An alias from [client.aliases] in the channel config.toml runs the command it names, \
+            including any --yes it holds. \
             Use --help after a command for examples.",
         )
         .examples([
@@ -215,8 +218,10 @@ pub fn run(
             CommandExample::new("count --vault notes --by status"),
             CommandExample::new("vault list"),
         ]);
+    let expansion = Arc::new(alias::Expansion::default());
     let app = Application::new("norn")
         .plugins((
+            expansion.plugin(),
             routing,
             norn_console::help(),
             norn_console::format(),
@@ -248,7 +253,12 @@ pub fn run(
         .enable_all()
         .build()
         .map_err(|_| ExitCode::FAILURE)?;
-    let code = match runtime.block_on(app.run(norn_console::options())).get() {
+    // Expansion resolves the whole chain before handing Loom a built-in.
+    let mut code = runtime.block_on(app.run(norn_console::options()));
+    if let Some(argv) = expansion.next_run() {
+        code = runtime.block_on(app.run(norn_console::options_with_argv(argv)));
+    }
+    let code = match code.get() {
         0 => status.get().copied().unwrap_or(0),
         error => error,
     };
