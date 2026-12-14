@@ -14,7 +14,8 @@ use norn_wire::{
     ApplyParams, CountParams, DeleteParams, DescribeParams, DoctorRegistryParams, EditParams,
     FindParams, GetParams, InitParams, ListParams, MigrateParams, MoveParams, NewParams,
     RegisterParams, ReloadParams, RepairParams, ResolveParams, RewriteWikilinkParams, SearchParams,
-    SetParams, StatusParams, UnregisterParams, ValidateParams, VaultSetParams, Verb,
+    SetParams, StatusParams, TokenAddParams, TokenListParams, TokenRevokeParams, UnregisterParams,
+    ValidateParams, VaultSetParams, Verb,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -374,6 +375,29 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
         assert_eq!(reply.status, 404, "an unregistered vault is missing");
         assert_eq!(reply.code(), "host/unknown-vault");
     }
+
+    // The token commands, on the installation rather than a vault.
+    let reply = answered(
+        Verb::TokenAdd,
+        call::<TokenAddParams>(port, &bearer, Verb::TokenAdd, &json!({ "label": "laptop" })),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
+    let reply = answered(
+        Verb::TokenList,
+        call::<TokenListParams>(port, &bearer, Verb::TokenList, &json!({})),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
+    assert!(reply.body_text().contains("laptop"));
+    let reply = answered(
+        Verb::TokenRevoke,
+        call::<TokenRevokeParams>(
+            port,
+            &bearer,
+            Verb::TokenRevoke,
+            &json!({ "label": "laptop" }),
+        ),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
 
     let every: BTreeSet<&str> = Verb::ALL.iter().map(Verb::as_str).collect();
     assert_eq!(called, every, "every verb in the vocabulary is served");
@@ -932,3 +956,6 @@ mod doctor_cli;
 
 #[path = "serve_wire/alias_cli.rs"]
 mod alias_cli;
+
+#[path = "serve_wire/token_cli.rs"]
+mod token_cli;

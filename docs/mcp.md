@@ -64,8 +64,32 @@ The file must be mode `0600`, in a directory of mode `0700`. A file or directory
 that others can reach is refused, not repaired, because its secrets have already
 been exposed.
 
-To give one client a token of its own, add a table by hand until token commands
-arrive with the command line interface. A table needs all of its fields:
+### Give a client its own token
+
+To give one client a token of its own, ask the running host to mint one under a
+label, then read its secret from the token file:
+
+```sh
+norn token add my-client
+```
+
+The host draws 32 random bytes, stores them under `[tokens.my-client]`, and
+accepts the token from the next request on. The command reports the label, when
+the token was created and the token file's path; it never prints the secret.
+`norn token list` shows every label with its creation time, and `norn token
+revoke my-client` removes the token. The host refuses a revoked token from the
+next request on, with no restart. A label already in use is refused, and so is
+revoking the last token, because that would refuse every client, the command
+line included. Add another token first.
+
+The token commands are deliberately not MCP tools: they are absent from
+`tools/list`, and a `tools/call` that names `token_add`, `token_list` or
+`token_revoke` is refused as an unknown tool. The command line sends them over the
+host's authenticated native route. That route treats every stored token alike, so
+any client that holds a valid token can send the same requests there. Give a token
+only to a client you would trust to manage tokens.
+
+You can also add a table by hand. A table needs all of its fields:
 
 ```toml
 [tokens.my-client]
@@ -149,8 +173,9 @@ Also:
 
 ## The tools
 
-`tools/list` returns every verb the host serves as a tool, in one page. There are 34
-tools, named for the verbs. The list depends only on the build, so it is the same
+`tools/list` returns every verb the host serves as a tool, in one page, except the
+token commands (`token_add`, `token_list` and `token_revoke`), which are served only
+on the native route. There are 34 tools, named for the verbs. The list depends only on the build, so it is the same
 for every caller and changes only when the host restarts. Under 2026-07-28 it
 carries `ttlMs: 300000`, which tells a client it may reuse the list for five minutes.
 After a restart onto a new build, a client may see the old list for up to that long.

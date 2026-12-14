@@ -50,6 +50,21 @@ pub struct Tool {
     pub mode: Option<ApplyMode>,
 }
 
+/// The verbs served on the native wire route and never as MCP tools: the
+/// token commands, the named exception to the rule that every served verb is
+/// a tool.
+///
+/// Credential management is not offered to every MCP client as a tool, so
+/// these three stay on the authenticated native route the CLI uses. That is
+/// no access rule: any holder of a stored bearer can send them on that route.
+/// [`ToolList::derive`]
+/// leaves them out whatever it is handed, so they are absent from
+/// `tools/list`, and a `tools/call` naming one resolves no tool and is
+/// refused as an unknown tool. The exception is these three names, not a
+/// rule about administrative verbs: every other served verb, the registry
+/// verbs included, keeps its tool.
+pub const NATIVE_ONLY: [Verb; 3] = [Verb::TokenAdd, Verb::TokenList, Verb::TokenRevoke];
+
 /// Tool definitions derived from the served wire vocabulary at startup.
 /// Preparing result bytes does not derive these schemas again.
 #[derive(Debug)]
@@ -71,13 +86,14 @@ pub struct PreparedToolLists {
 }
 
 impl ToolList {
-    /// Derive only served verbs, retaining vocabulary order regardless of input order.
+    /// Derive only served verbs, retaining vocabulary order regardless of
+    /// input order, and never the [`NATIVE_ONLY`] verbs.
     pub fn derive(served: impl IntoIterator<Item = Verb>) -> Result<Self, SchemaError> {
         let served: std::collections::BTreeSet<_> =
             served.into_iter().map(|verb| verb.as_str()).collect();
         let mut tools = Vec::new();
         for verb in Verb::ALL {
-            if !served.contains(verb.as_str()) {
+            if !served.contains(verb.as_str()) || NATIVE_ONLY.contains(&verb) {
                 continue;
             }
             let schema = verb.params_schema().to_value();

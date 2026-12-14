@@ -82,6 +82,10 @@ pub(crate) trait Dispatch: Send + Sync + 'static {
 pub(crate) enum Lane {
     Read,
     Mutation(VaultName),
+    /// A mutation of the installation itself — a token change — on the
+    /// mutation pool. It takes no vault's turn: the token file's own lock,
+    /// held across its read and replacement, serializes token changes.
+    Installation,
 }
 
 /// What the drain does with a request still running at its bound.
@@ -254,6 +258,7 @@ impl Wire {
         let (pool, mut turn) = match &lane {
             Lane::Read => (&self.reads, None),
             Lane::Mutation(vault) => (&self.mutations, Some(self.semaphores.of(vault))),
+            Lane::Installation => (&self.mutations, None),
         };
         if let Some(turn) = turn.as_mut() {
             // The turn is waited for under the same deadline and drain as
@@ -615,6 +620,7 @@ mod tests {
         let at_bound = match lane {
             Lane::Read => AtBound::CloseWithProcess,
             Lane::Mutation(_) => AtBound::Abandon,
+            Lane::Installation => AtBound::OutcomeUnknown,
         };
         ask_at(wire, verb, lane, at_bound).await
     }

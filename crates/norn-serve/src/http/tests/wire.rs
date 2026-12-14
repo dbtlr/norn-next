@@ -274,6 +274,22 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
         (ErrorDetail::draining(), S::SERVICE_UNAVAILABLE),
         (ErrorDetail::outcome_unknown(), S::SERVICE_UNAVAILABLE),
         (ErrorDetail::drain_refused(), S::CONFLICT),
+        (
+            ErrorDetail::token_label_taken(norn_wire::TokenLabel::new("laptop").unwrap()),
+            S::CONFLICT,
+        ),
+        (
+            ErrorDetail::token_unknown_label(norn_wire::TokenLabel::new("laptop").unwrap()),
+            S::NOT_FOUND,
+        ),
+        (
+            ErrorDetail::token_last_token(norn_wire::TokenLabel::default_label()),
+            S::CONFLICT,
+        ),
+        (
+            ErrorDetail::token_file_unwritable("read-only"),
+            S::INTERNAL_SERVER_ERROR,
+        ),
     ]
 }
 

@@ -95,6 +95,7 @@ use crate::read::validate::RuleSet;
 use crate::reading::Rung;
 use crate::reload::{ControlFile, ReloadFailure};
 use crate::target::ResolutionTarget;
+use crate::token::TokenLabel;
 use crate::trust::{NotReady, UntrustedReason};
 use crate::vault::migrate::MigrationRefusal;
 
@@ -629,6 +630,25 @@ pub enum ReasonCode {
     /// serving. The detail carries nothing.
     #[serde(rename = "serve/drain-refused")]
     ServeDrainRefused,
+    /// `token/label-taken` — `token add` named a label the token file already
+    /// holds, so no token was minted. The detail is the label.
+    #[serde(rename = "token/label-taken")]
+    TokenLabelTaken,
+    /// `token/unknown-label` — `token revoke` named a label the token file
+    /// does not hold, so nothing was revoked. The detail is the label.
+    #[serde(rename = "token/unknown-label")]
+    TokenUnknownLabel,
+    /// `token/last-token` — `token revoke` named the only token the file
+    /// holds, and removing it would refuse every client, this one included,
+    /// until the host restarts and mints another. Nothing was revoked. The
+    /// detail is the label.
+    #[serde(rename = "token/last-token")]
+    TokenLastToken,
+    /// `token/file-unwritable` — the token file could not be read or
+    /// replaced, so the token change was not made. The detail is the act that
+    /// refused and what refused it, and never a secret.
+    #[serde(rename = "token/file-unwritable")]
+    TokenFileUnwritable,
 }
 
 impl ReasonCode {
@@ -638,7 +658,7 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 45] = [
+    pub const ALL: [ReasonCode; 49] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
@@ -684,6 +704,10 @@ impl ReasonCode {
         ReasonCode::ServeDraining,
         ReasonCode::ServeOutcomeUnknown,
         ReasonCode::ServeDrainRefused,
+        ReasonCode::TokenLabelTaken,
+        ReasonCode::TokenUnknownLabel,
+        ReasonCode::TokenLastToken,
+        ReasonCode::TokenFileUnwritable,
     ];
 }
 
@@ -1185,6 +1209,38 @@ pub enum ErrorDetail {
     /// The detail of `serve/drain-refused`, which carries nothing.
     #[serde(rename = "serve/drain-refused")]
     DrainRefused {},
+    /// The detail of `token/label-taken`: the label already in use.
+    #[serde(rename = "token/label-taken")]
+    #[non_exhaustive]
+    TokenLabelTaken {
+        /// The label `token add` named.
+        label: TokenLabel,
+    },
+    /// The detail of `token/unknown-label`: the label no token is stored
+    /// under.
+    #[serde(rename = "token/unknown-label")]
+    #[non_exhaustive]
+    TokenUnknownLabel {
+        /// The label `token revoke` named.
+        label: TokenLabel,
+    },
+    /// The detail of `token/last-token`: the label of the only token stored.
+    #[serde(rename = "token/last-token")]
+    #[non_exhaustive]
+    TokenLastToken {
+        /// The label `token revoke` named.
+        label: TokenLabel,
+    },
+    /// The detail of `token/file-unwritable`: why the token file could not
+    /// be read or written.
+    #[serde(rename = "token/file-unwritable")]
+    #[non_exhaustive]
+    TokenFileUnwritable {
+        /// The act that refused and what refused it, in words, for a person
+        /// reading a message or a log. It names a label, a key or a path,
+        /// never a secret. Clients never match on it.
+        detail: String,
+    },
 }
 
 impl ErrorDetail {
@@ -1504,6 +1560,29 @@ impl ErrorDetail {
         ErrorDetail::DrainRefused {}
     }
 
+    /// The detail of `token/label-taken`, for the `label` already in use.
+    pub const fn token_label_taken(label: TokenLabel) -> Self {
+        ErrorDetail::TokenLabelTaken { label }
+    }
+
+    /// The detail of `token/unknown-label`, for the `label` no token is
+    /// stored under.
+    pub const fn token_unknown_label(label: TokenLabel) -> Self {
+        ErrorDetail::TokenUnknownLabel { label }
+    }
+
+    /// The detail of `token/last-token`, for the `label` of the only token.
+    pub const fn token_last_token(label: TokenLabel) -> Self {
+        ErrorDetail::TokenLastToken { label }
+    }
+
+    /// The detail of `token/file-unwritable`, described by `detail`.
+    pub fn token_file_unwritable(detail: impl Into<String>) -> Self {
+        ErrorDetail::TokenFileUnwritable {
+            detail: detail.into(),
+        }
+    }
+
     /// The code this detail is the payload of.
     pub const fn code(&self) -> ReasonCode {
         match self {
@@ -1552,6 +1631,10 @@ impl ErrorDetail {
             ErrorDetail::Draining { .. } => ReasonCode::ServeDraining,
             ErrorDetail::OutcomeUnknown { .. } => ReasonCode::ServeOutcomeUnknown,
             ErrorDetail::DrainRefused { .. } => ReasonCode::ServeDrainRefused,
+            ErrorDetail::TokenLabelTaken { .. } => ReasonCode::TokenLabelTaken,
+            ErrorDetail::TokenUnknownLabel { .. } => ReasonCode::TokenUnknownLabel,
+            ErrorDetail::TokenLastToken { .. } => ReasonCode::TokenLastToken,
+            ErrorDetail::TokenFileUnwritable { .. } => ReasonCode::TokenFileUnwritable,
         }
     }
 }
@@ -1656,6 +1739,10 @@ pub(crate) mod tests {
         VaultName::new("notes").expect("a legal vault name")
     }
 
+    fn a_label() -> TokenLabel {
+        TokenLabel::new("laptop").expect("a legal token label")
+    }
+
     fn a_path() -> DocumentPath {
         DocumentPath::new("notes/a.md").expect("a legal document path")
     }
@@ -1744,6 +1831,10 @@ pub(crate) mod tests {
             ReasonCode::ServeDraining => "serve/draining",
             ReasonCode::ServeOutcomeUnknown => "serve/outcome-unknown",
             ReasonCode::ServeDrainRefused => "serve/drain-refused",
+            ReasonCode::TokenLabelTaken => "token/label-taken",
+            ReasonCode::TokenUnknownLabel => "token/unknown-label",
+            ReasonCode::TokenLastToken => "token/last-token",
+            ReasonCode::TokenFileUnwritable => "token/file-unwritable",
         }
     }
 
@@ -1875,6 +1966,12 @@ pub(crate) mod tests {
             ReasonCode::ServeDraining => ErrorDetail::draining(),
             ReasonCode::ServeOutcomeUnknown => ErrorDetail::outcome_unknown(),
             ReasonCode::ServeDrainRefused => ErrorDetail::drain_refused(),
+            ReasonCode::TokenLabelTaken => ErrorDetail::token_label_taken(a_label()),
+            ReasonCode::TokenUnknownLabel => ErrorDetail::token_unknown_label(a_label()),
+            ReasonCode::TokenLastToken => ErrorDetail::token_last_token(a_label()),
+            ReasonCode::TokenFileUnwritable => {
+                ErrorDetail::token_file_unwritable("the config directory is read-only")
+            }
         }
     }
 

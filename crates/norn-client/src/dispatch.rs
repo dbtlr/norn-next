@@ -312,6 +312,12 @@ impl Guidance {
                 }
             };
         }
+        if matches!(verb, Verb::TokenAdd | Verb::TokenRevoke) {
+            return match &self.invocation {
+                Some(command) => format!("Check with {command} token list before asking again."),
+                None => "Check the stored tokens on the same host before asking again.".to_owned(),
+            };
+        }
         match &self.invocation {
             Some(command) => format!("Check with {command} vault list before asking again."),
             None => "Check the registration on the same host before asking again.".to_owned(),
@@ -789,6 +795,23 @@ mod tests {
         assert!(!advice.contains("norn "));
     }
 
+    /// A lost token change points at `token list`, the read that shows
+    /// whether it landed, never at sending it again.
+    #[test]
+    fn a_lost_token_change_is_checked_with_token_list() {
+        let guidance = Guidance {
+            invocation: Some("norn --port 47001".into()),
+            timeout: None,
+        };
+        for verb in [Verb::TokenAdd, Verb::TokenRevoke] {
+            let advice = guidance.write_check(verb, None);
+            assert!(
+                advice.contains("norn --port 47001 token list before asking again"),
+                "{advice}"
+            );
+        }
+    }
+
     #[test]
     fn ordinary_refusals_follow_the_fault_class_not_the_http_status() {
         assert_eq!(
@@ -834,6 +857,8 @@ mod tests {
             Verb::VaultUnregister,
             Verb::VaultSet,
             Verb::VaultReload,
+            Verb::TokenAdd,
+            Verb::TokenRevoke,
         ] {
             assert_eq!(Effect::of(verb), Effect::Mutates, "{verb}");
         }
@@ -842,6 +867,7 @@ mod tests {
             Verb::VaultResolve,
             Verb::VaultStatus,
             Verb::Count,
+            Verb::TokenList,
         ] {
             assert_eq!(Effect::of(verb), Effect::Reads, "{verb}");
         }

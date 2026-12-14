@@ -111,79 +111,12 @@ const CREATED_KEY: &str = "created";
 
 /// The name a token is addressed by: `[a-z0-9][a-z0-9._-]*`, at most 64 bytes.
 ///
-/// A label keys a TOML table and is typed by a person at a command line, and
-/// the grammar is what both of those can carry without ambiguity: no
-/// whitespace, no quoting, no case that reads as two labels depending on who
-/// compares them. It is looser than a vault name — a label names a machine or
-/// a service rather than a directory and a URL component, so digits may open
-/// one and `_` is allowed inside — and it is bounded, because an unbounded
-/// label is a table key nothing can display.
-///
-/// **Parse, don't validate.** There is no unchecked constructor: the grammar
-/// holds at the API and at the file, so a hand-edited label outside it is
-/// refused on the way in rather than becoming a token nobody can name.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct TokenLabel(String);
-
-impl TokenLabel {
-    /// The longest a label may be.
-    pub const MAXIMUM_BYTES: usize = 64;
-
-    /// `default`: the label a host mints its first token under, and the one
-    /// a dialer presents when the set holds it ([`Tokens::dialer_token`]).
-    pub fn default_label() -> Self {
-        TokenLabel("default".to_string())
-    }
-
-    /// The label `text` spells, or the reason it spells none.
-    pub fn new(text: impl AsRef<str>) -> Result<Self, ConfigError> {
-        let text = text.as_ref();
-        let refuse = |problem: &'static str| {
-            Err(ConfigError::IllegalLabel {
-                label: text.to_string(),
-                problem,
-            })
-        };
-
-        if text.len() > TokenLabel::MAXIMUM_BYTES {
-            return refuse("a label is at most 64 bytes");
-        }
-        let mut characters = text.chars();
-        let Some(first) = characters.next() else {
-            return refuse("a label is at least one character");
-        };
-        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-            return refuse("a label opens with a lowercase ASCII letter or a digit");
-        }
-        for character in characters {
-            let legal = character.is_ascii_lowercase()
-                || character.is_ascii_digit()
-                || matches!(character, '.' | '_' | '-');
-            if !legal {
-                return refuse(
-                    "a label holds only lowercase ASCII letters, digits, `.`, `_` and `-`",
-                );
-            }
-        }
-        Ok(TokenLabel(text.to_string()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for TokenLabel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for TokenLabel {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
+/// The grammar is [`norn_wire::TokenLabel`]'s, because a label crosses the
+/// client/host seam in the token commands as well as keying a table in this
+/// file. A label outside it read from the file is refused as
+/// [`IllegalLabel`](ConfigError::IllegalLabel) rather than becoming a token
+/// nobody can name.
+pub use norn_wire::TokenLabel;
 
 /// One stored token.
 ///
@@ -338,7 +271,7 @@ impl Tokens {
         for (key, value) in &section {
             let context = format!("token `{key}`");
             let table = document::entry_table(path, &context, value)?;
-            let label = TokenLabel::new(key)?;
+            let label = TokenLabel::new(key).map_err(ConfigError::from)?;
             let secret = document::required_string(path, &context, &table, SECRET_KEY)?;
             let secret = hex::decode(&secret).ok_or_else(|| {
                 corrupt(

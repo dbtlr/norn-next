@@ -814,6 +814,10 @@ fn still_running(verb: Verb) -> &'static str {
              known; send it again, which reloads the same control files, or read the vault's \
              state back with vault status"
         }
+        Verb::TokenAdd | Verb::TokenRevoke => {
+            "the host stopped while this token change was running, so whether it took effect is \
+             not known; check the stored tokens with token list before asking again"
+        }
         _ => {
             "the host stopped while this request was running, so whether it took effect is not \
              known; read the state back, or send the request again"

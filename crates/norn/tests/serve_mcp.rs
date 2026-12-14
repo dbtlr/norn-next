@@ -194,11 +194,17 @@ fn typed_notes() -> VaultAddress {
     VaultAddress::name(VaultName::new("notes").unwrap())
 }
 
-/// The tool names the round-trip test walks: every served verb, each mode
-/// verb followed by its preview. Nothing is listed as not served today.
+/// The token commands: served on the native route, and never MCP tools.
+const NATIVE_ONLY: [&str; 3] = ["token_add", "token_list", "token_revoke"];
+
+/// The tool names the round-trip test walks: every served verb but the
+/// native-only token commands, each mode verb followed by its preview.
 fn expected_tools() -> Vec<String> {
     let mut names = Vec::new();
     for verb in Verb::ALL {
+        if NATIVE_ONLY.contains(&verb.as_str()) {
+            continue;
+        }
         names.push(verb.as_str().to_string());
         if verb.takes_mode() {
             names.push(format!("{}_preview", verb.as_str()));
@@ -431,6 +437,54 @@ fn every_served_mcp_tool_is_enrolled() {
     let (reply, value) = legacy.exchange("tools/call", None, json!({"name": "absent"}));
     assert_eq!(reply.status, 200);
     assert_eq!(value["error"]["code"], -32602);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// **The token commands are not MCP tools, at the service.** Both revisions'
+/// `tools/list` omit `token_add`, `token_list` and `token_revoke`, and a
+/// `tools/call` naming each is refused as an unknown tool (`-32602`) with no
+/// token change; the same host serves them on the native route.
+#[test]
+fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
+    let (fixture, served, port, bearer) = host("serve-mcp-token-exception");
+    let labels = || {
+        norn_config::machine::tokens::read(&fixture.dirs())
+            .unwrap()
+            .labels()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    let mut legacy = Client::legacy(port, &bearer);
+    let mut modern = Client::modern(port, &bearer);
+    for client in [&mut legacy, &mut modern] {
+        let names: Vec<String> = client
+            .tools()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect();
+        for name in NATIVE_ONLY {
+            assert!(!names.contains(&name.to_string()), "{name} is listed");
+        }
+        // Other admin tools keep their exposure.
+        assert!(names.contains(&"vault_register".to_string()));
+        for (name, arguments) in [
+            ("token_add", json!({"label": "agent"})),
+            ("token_list", json!({})),
+            ("token_revoke", json!({"label": "default"})),
+        ] {
+            let (reply, value) = client.exchange(
+                "tools/call",
+                Some(name),
+                json!({"name": name, "arguments": arguments}),
+            );
+            assert_eq!(reply.status, 200, "{name}: {value}");
+            assert_eq!(value["error"]["code"], -32602, "{name}: {value}");
+            assert!(value.get("result").is_none(), "{name}: {value}");
+        }
+    }
+    assert_eq!(labels(), ["default"], "a refused call changed the tokens");
+    let native = support::exchange(port, "POST", "/v1/wire/token_list", Some(&bearer), b"{}");
+    assert_eq!(native.status, 200, "{}", native.body_text());
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
