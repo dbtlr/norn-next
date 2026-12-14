@@ -149,6 +149,55 @@ pub fn refusal(message: &str, report: impl Serialize, recovery: Option<&impl Ser
     })
 }
 
+/// Loom's local error shape: `{"error":{code, exitCode, message, hints}}`, then
+/// `detail` inside it. Loom's own form has no detail field and its constructor
+/// is crate-private, so the shape is built here; its key order is pinned by a
+/// test against a real Loom failure line.
+#[derive(Serialize)]
+struct LocalFailure<'a, D> {
+    error: LocalFailureBody<'a, D>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalFailureBody<'a, D> {
+    code: &'a str,
+    exit_code: u8,
+    message: String,
+    hints: [&'a str; 0],
+    detail: D,
+}
+
+fn local_failure_envelope<'a, D: Serialize>(
+    code: &'a str,
+    exit_code: u8,
+    message: &str,
+    detail: D,
+) -> LocalFailure<'a, D> {
+    LocalFailure {
+        error: LocalFailureBody {
+            code,
+            exit_code,
+            // Loom's machine message escapes control characters but keeps
+            // markup characters as they are.
+            message: escape_control_characters(message),
+            hints: [],
+            detail,
+        },
+    }
+}
+
+/// A failure the machine formats print as Loom's local error fields plus a
+/// `detail` value, and the human view prints as `message`. The caller owns the
+/// process exit: this sets none.
+pub fn local_failure<D: Serialize>(code: &str, exit_code: u8, message: &str, detail: D) -> Error {
+    refusal(
+        message,
+        local_failure_envelope(code, exit_code, message, detail),
+        None::<&()>,
+    )
+}
+
 /// Whether a human refusal already includes its recovery document.
 pub fn has_recovery(error: &Error) -> bool {
     error
@@ -232,4 +281,35 @@ pub async fn ask<I, R: 'static, V: loomcli_core::Validator>(
     validator: V,
 ) -> Result<V::Output, Error> {
     loomcli_prompts::text(ctx, loomcli_prompts::TextSettings::new(question), validator).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_failure_keeps_loom_key_order_with_detail_last() {
+        let line = serde_json::to_string(&local_failure_envelope(
+            "outcome-unknown",
+            7,
+            "it \u{1b}[31m stalled\n",
+            json!({"plan": {"z": 3.0, "a": 1}}),
+        ))
+        .unwrap();
+        assert_eq!(
+            line,
+            r#"{"error":{"code":"outcome-unknown","exitCode":7,"message":"it \\u001b[31m stalled\\u000a","hints":[],"detail":{"plan":{"z":3.0,"a":1}}}}"#
+        );
+    }
+
+    #[test]
+    fn local_failure_message_escapes_controls_and_keeps_markup() {
+        let line =
+            serde_json::to_value(local_failure_envelope("c", 1, "a\u{7}<b>[x]", ())).unwrap();
+        assert_eq!(
+            line["error"]["message"],
+            escape_control_characters("a\u{7}<b>[x]")
+        );
+        assert!(!line["error"]["message"].as_str().unwrap().contains('\u{7}'));
+    }
 }

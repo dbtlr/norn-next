@@ -387,34 +387,8 @@ impl<R> Link<R> {
         };
         // The refusal view ends the run normally, so the exit rides the status.
         let _ = self.client.status.set(7);
-        #[derive(Serialize)]
-        struct Report<'a> {
-            error: Local<'a>,
-        }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Local<'a> {
-            code: &'static str,
-            exit_code: u8,
-            message: &'a str,
-            hints: [&'a str; 0],
-            detail: Detail<'a>,
-        }
-        #[derive(Serialize)]
-        struct Detail<'a> {
-            plan: &'a norn_wire::ResolvedPlan,
-        }
-        let message = unknown.text.as_str();
-        let report = Report {
-            error: Local {
-                code: "outcome-unknown",
-                exit_code: 7,
-                message,
-                hints: [],
-                detail: Detail { plan },
-            },
-        };
-        norn_console::refusal(message, report, None::<&()>)
+        let detail = std::collections::BTreeMap::from([("plan", plan)]);
+        norn_console::local_failure("outcome-unknown", 7, &unknown.text, detail)
     }
 
     /// What the verified host said of itself in its hello.

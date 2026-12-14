@@ -384,6 +384,33 @@ mod machine_recovery {
                 .collect::<Vec<_>>(),
             ["code", "exitCode", "message", "hints", "detail"]
         );
+        // The envelope matches a real Loom failure line from this binary: the
+        // same leading keys in the same order, with the detail after them.
+        let loom = cli(
+            &fixture,
+            port,
+            &["find", "--bad\u{1b}[1m", "--format", format],
+            2,
+        );
+        let loom = plan_error(&loom, "unknown-option");
+        let loom_keys: Vec<_> = loom["error"].as_object().unwrap().keys().collect();
+        assert_eq!(loom_keys[..4], ["code", "exitCode", "message", "hints"]);
+        assert_eq!(
+            error["error"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .take(4)
+                .collect::<Vec<_>>(),
+            loom_keys[..4]
+        );
+        // Control characters read as Loom's literal escapes them.
+        assert!(
+            loom["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("\\u001b")
+        );
         // The submitted text is carried verbatim: types and map order intact.
         let line = output.stderr_text();
         assert!(
