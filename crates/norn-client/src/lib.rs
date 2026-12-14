@@ -25,6 +25,7 @@ mod connect;
 mod count;
 mod describe;
 mod dispatch;
+mod doctor;
 mod edit;
 mod find;
 mod get;
@@ -199,8 +200,9 @@ pub fn run(
     let client = || dispatch::Client::new(build, status.clone(), Arc::clone(&counters));
     let root_help = HelpCommandFacts::new()
         .details(
-            "A command starts this channel's host when none answers. With --config or \
-            --port it only connects, and says how to start a host there with serve. \
+            "Vault commands start this channel's host when none answers. The doctor command \
+            never starts a host. With --config or --port the client only connects, \
+            and says how to start a host there with serve. \
             A vault command uses --vault NAME, or the registered vault containing the \
             working directory; -C DIR resolves DIR instead. \
             Use --help after a command for examples.",
@@ -240,6 +242,7 @@ pub fn run(
         .command(repair::command(client()))
         .command(apply::command(client()))
         .command(init::command(client()))
+        .command(doctor::command(client()))
         .command(vault::command(client()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

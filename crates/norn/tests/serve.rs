@@ -227,7 +227,7 @@ fn bare_and_explicit_help_need_no_settings_or_host() {
     };
     let bare = help(&[]);
     assert!(bare.contains("serve") && bare.contains("count"), "{bare}");
-    for command in [vec![], vec!["serve"], vec!["count"]] {
+    for command in [vec![], vec!["serve"], vec!["count"], vec!["doctor"]] {
         let mut args = command;
         args.push("-h");
         let short = help(&args);

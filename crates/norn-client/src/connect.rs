@@ -53,9 +53,9 @@ use norn_config::machine::host_log::HostLog;
 use norn_config::machine::tokens;
 use norn_config::{ConfigDirs, ConfigError, StateDir};
 use norn_wire::{
-    BuildIdentity, DrainRequest, ErrorDetail, ErrorEnvelope, HelloChannel, HelloFailure,
-    HelloLaunch, HelloState, NotReady, Published, ReasonCode, StatusParams, StatusReport,
-    TrustState, VaultAddress, Verb,
+    BuildIdentity, DrainRequest, ErrorDetail, ErrorEnvelope, HelloChannel, HelloFacts,
+    HelloFailure, HelloLaunch, HelloState, NotReady, Published, ReasonCode, StatusParams,
+    StatusReport, TrustState, VaultAddress, Verb,
 };
 use serde::Serialize;
 use tokio::time::timeout;
@@ -554,6 +554,11 @@ impl Connection {
             Ok(verified) => Ok(Connection { service, verified }),
             Err(unreached) => Err((service, unreached)),
         }
+    }
+
+    /// What the verified host said of itself in its hello.
+    pub(crate) fn facts(&self) -> &HelloFacts {
+        self.verified.answer().facts()
     }
 
     /// Send one wire request and carry it to its answer. `vault` is the

@@ -465,3 +465,150 @@ fn a_busy_log_writer_does_not_block_launch() {
     let out = result.expect("launch waited on the log writer");
     assert!(out.status.success(), "{}", text(&out.stderr));
 }
+
+/// Fail when `fixture` has an auto-launched host, killing any first, so a
+/// command that should never launch cannot leave one running past the case.
+fn assert_launched_nothing(fixture: &Fixture) {
+    let launched = auto_hosts(fixture);
+    for pid in &launched {
+        // SAFETY: a plain signal to a process this sandbox's binary runs as.
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    assert!(launched.is_empty(), "doctor launched hosts: {launched:?}");
+}
+
+/// `doctor` with no host answers its installation half and says why the
+/// registry half is unavailable, in both formats, and never starts a host:
+/// not on a fresh machine with nothing installed, and not where a stopped
+/// host left its token and every other command would launch one. Nothing it
+/// reads is created or changed.
+#[test]
+fn doctor_without_a_host_reports_the_installation_and_launches_nothing() {
+    // A fresh machine: no config directory, so no token to dial with.
+    let fresh = Fixture::new("cli-doctor-fresh");
+    let config_dir = fresh.dirs().config_dir().to_path_buf();
+    let port = free_port().to_string();
+    let out = client(&fresh, &["--port", &port, "doctor", "--format", "json"]);
+    assert_launched_nothing(&fresh);
+    assert_eq!(out.status.code(), Some(24), "{}", text(&out.stderr));
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let installation = &report["installation"];
+    assert_eq!(installation["config_directory"]["state"], "absent");
+    assert_eq!(
+        installation["config_directory"]["path"],
+        config_dir.to_str().unwrap()
+    );
+    assert_eq!(installation["token_file"]["state"], "absent");
+    assert_eq!(installation["endpoint"]["state"], "unavailable");
+    assert!(installation["endpoint"]["reason"].is_string(), "{report}");
+    assert_eq!(report["registry"]["state"], "unavailable");
+    assert!(report["registry"]["reason"].is_string(), "{report}");
+    assert!(!config_dir.exists(), "doctor created the config directory");
+    assert!(!fresh.host_log().exists());
+
+    // A settings file that does not read leaves no endpoint to ask, and the
+    // installation half still answers.
+    let missing = fresh.sandbox.work_dir().join("missing.toml");
+    let out = client(
+        &fresh,
+        &[
+            "--config",
+            missing.to_str().unwrap(),
+            "--port",
+            &port,
+            "doctor",
+            "--format",
+            "json",
+        ],
+    );
+    assert_launched_nothing(&fresh);
+    assert_eq!(out.status.code(), Some(24), "{}", text(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["installation"]["endpoint"]["state"], "unresolved");
+    assert!(
+        report["installation"]["endpoint"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("missing.toml")),
+        "{report}"
+    );
+    assert_eq!(report["installation"]["token_file"]["state"], "absent");
+    assert_eq!(report["registry"]["state"], "unavailable");
+    assert_eq!(
+        report["registry"]["reason"],
+        "The settings could not be read, so no host was asked."
+    );
+
+    let invalid = fresh.sandbox.work_dir().join("invalid.toml");
+    std::fs::write(&invalid, "[endpoint]\nport = \"nope\"\n").unwrap();
+    let out = client(&fresh, &["--config", invalid.to_str().unwrap(), "doctor"]);
+    assert_eq!(out.status.code(), Some(24), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("The settings could not be read"),
+        "{}",
+        text(&out.stdout)
+    );
+
+    // A stopped host left its token behind: a refused connect that any other
+    // command would answer with a launch.
+    let fixture = Fixture::new("cli-doctor-offline");
+    let port = free_port();
+    channel_on(&fixture, port, "");
+    let mut served = fixture.start(&["serve"]);
+    assert_eq!(served.listening_port(), port);
+    assert_eq!(served.terminate().0.code(), Some(0));
+    let tokens = std::fs::read(fixture.tokens_file()).unwrap();
+    let settings = std::fs::read(fixture.config_dir().join("config.toml")).unwrap();
+
+    let out = client(&fixture, &["doctor", "--format", "json"]);
+    assert_launched_nothing(&fixture);
+    assert_eq!(out.status.code(), Some(24), "{}", text(&out.stderr));
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let installation = &report["installation"];
+    assert_eq!(installation["config_directory"]["state"], "present");
+    assert_eq!(installation["token_file"]["state"], "ready");
+    assert_eq!(installation["endpoint"]["state"], "unavailable");
+    assert_eq!(
+        installation["endpoint"]["address"],
+        format!("127.0.0.1:{port}")
+    );
+    let reason = installation["endpoint"]["reason"].as_str().unwrap();
+    assert!(reason.contains("norn serve"), "{reason}");
+    assert_eq!(report["registry"]["state"], "unavailable");
+
+    // The human view says the same, and names the start command.
+    let out = client(&fixture, &["doctor"]);
+    assert_launched_nothing(&fixture);
+    assert_eq!(out.status.code(), Some(24), "{}", text(&out.stderr));
+    let human = text(&out.stdout);
+    for expected in [
+        "Installation",
+        "Config directory",
+        "Token file",
+        "Endpoint",
+        "Registry",
+        "unavailable",
+        "norn serve",
+    ] {
+        assert!(human.contains(expected), "{expected}: {human}");
+    }
+
+    // Nothing was started, and nothing doctor read changed.
+    assert!(!fixture.host_log().exists());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert_eq!(std::fs::read(fixture.tokens_file()).unwrap(), tokens);
+    assert_eq!(
+        std::fs::read(fixture.config_dir().join("config.toml")).unwrap(),
+        settings
+    );
+    assert!(!fixture.config_dir().join("registry.toml").exists());
+
+    // An ordinary command in the same state does launch, so the case above
+    // is one where a launch was possible.
+    let out = client(&fixture, &["vault", "list", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let answer: Value = serde_json::from_slice(&hello(port, "default").body).unwrap();
+    stop_auto_hosts(&fixture, port);
+    assert_eq!(answer["launch"], "auto", "{answer}");
+}

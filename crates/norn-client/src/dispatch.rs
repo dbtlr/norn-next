@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use hyper::body::Bytes;
 use loomcli_core::{Context, Error, Failure, FatalError, Out};
-use norn_config::machine::settings::SettingsWarning;
+use norn_config::machine::settings::{SettingsError, SettingsWarning};
 use norn_config::{Channel, ConfigDirs};
 use norn_console::literal;
 use norn_wire::{
@@ -138,19 +138,11 @@ impl Client {
         globals: &Globals,
     ) -> Result<Link<R>, Error> {
         let began = Instant::now();
-        let dirs =
-            ConfigDirs::from_environment().map_err(|e| ctx.out.fatal(literal(&e.to_string())))?;
-        let (endpoint, warnings) = resolve_endpoint(
-            &dirs,
-            globals.config.as_deref(),
-            globals.port.and_then(NonZeroU16::new),
-        )
-        .map_err(|e| ctx.out.fatal(literal(&e.to_string())))?;
-        let machine = norn_console::machine_view(ctx)?;
-        for warning in warnings {
-            self.warn(&ctx.out, machine, Warning::Setting(warning))
-                .await?;
-        }
+        let dirs = Self::dirs(ctx)?;
+        let endpoint = self
+            .endpoint(ctx, globals, &dirs)
+            .await?
+            .map_err(|e| ctx.out.fatal(literal(&e.to_string())))?;
         // Q35: an endpoint named for this invocation is connected to, never
         // launched at.
         let reach = if globals.config.is_some() || globals.port.is_some() {
@@ -158,8 +150,55 @@ impl Client {
         } else {
             Reach::Launch
         };
+        self.open(ctx, globals, began, dirs, endpoint, reach)
+            .await
+            .map_err(Unreachable::into_error)
+    }
+
+    /// The machine directories this environment names.
+    pub(crate) fn dirs<I, R>(ctx: &Context<I, R>) -> Result<ConfigDirs, Error> {
+        ConfigDirs::from_environment().map_err(|e| ctx.out.fatal(literal(&e.to_string())))
+    }
+
+    /// The endpoint the settings select, with each recoverable settings
+    /// warning shown or held. A refused settings file is the inner error, so
+    /// a caller that reports rather than fails can keep it as data.
+    pub(crate) async fn endpoint<I, R>(
+        &self,
+        ctx: &Context<I, R>,
+        globals: &Globals,
+        dirs: &ConfigDirs,
+    ) -> Result<Result<SocketAddr, SettingsError>, Error> {
+        let (endpoint, warnings) = match resolve_endpoint(
+            dirs,
+            globals.config.as_deref(),
+            globals.port.and_then(NonZeroU16::new),
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => return Ok(Err(error)),
+        };
+        let machine = norn_console::machine_view(ctx)?;
+        for warning in warnings {
+            self.warn(&ctx.out, machine, Warning::Setting(warning))
+                .await?;
+        }
+        Ok(Ok(endpoint.address()))
+    }
+
+    /// Dial and verify the host at `endpoint` under `reach`. Why no verified
+    /// host answered stays data until the caller decides it is a failure.
+    pub(crate) async fn open<I, R>(
+        &self,
+        ctx: &Context<I, R>,
+        globals: &Globals,
+        began: Instant,
+        dirs: ConfigDirs,
+        endpoint: SocketAddr,
+        reach: Reach,
+    ) -> Result<Link<R>, Unreachable> {
+        let machine = norn_console::machine_view(ctx).map_err(Unreachable::Local)?;
         let service = Service::new(
-            endpoint.address(),
+            endpoint,
             dirs,
             Channel::COMPILED.into(),
             self.build,
@@ -180,7 +219,8 @@ impl Client {
         };
         for (path, message) in std::mem::take(notes) {
             self.warn(&ctx.out, machine, Warning::HostLog { path, message })
-                .await?;
+                .await
+                .map_err(Unreachable::Local)?;
         }
         match opened {
             Ok(connection) => Ok(Link {
@@ -190,13 +230,54 @@ impl Client {
                 machine,
                 guidance,
             }),
-            Err((service, unreached)) => Err(unreachable(
+            Err((service, unreached)) => Err(Unreachable::Host(unreachable_reason(
                 &unreached,
                 &guidance,
                 &service.log,
                 service.endpoint,
                 self.build,
-            )),
+            ))),
+        }
+    }
+}
+
+/// Why [`Client::open`] has no link.
+pub(crate) enum Unreachable {
+    /// No verified host of this build answered, for this reason.
+    Host(Reason),
+    /// Writing a local warning failed.
+    Local(Error),
+}
+
+impl Unreachable {
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Unreachable::Host(reason) => reason.into_error(),
+            Unreachable::Local(error) => error,
+        }
+    }
+}
+
+/// Why no verified host is reachable, in words, and whether the cause is
+/// local (an unreadable token file) rather than the host's.
+pub(crate) struct Reason {
+    pub(crate) message: String,
+    local: bool,
+}
+
+impl Reason {
+    fn host(message: impl Into<String>) -> Self {
+        Reason {
+            message: message.into(),
+            local: false,
+        }
+    }
+
+    fn into_error(self) -> Error {
+        if self.local {
+            Error::from_failure(FatalError::new(literal(&self.message)))
+        } else {
+            unavailable(self.message)
         }
     }
 }
@@ -293,6 +374,11 @@ impl<R> Link<R> {
             let _ = self.out.print("Submitted plan for inspection").await;
             let _ = norn_console::document(&self.out, plan).await;
         }
+    }
+
+    /// What the verified host said of itself in its hello.
+    pub(crate) fn facts(&self) -> &norn_wire::HelloFacts {
+        self.connection.facts()
     }
 
     pub(crate) fn exclude_prompt(&mut self, began: Instant) {
@@ -501,9 +587,7 @@ fn seconds(timeout: Option<Duration>) -> String {
     }
 }
 
-/// The failure for a host this invocation could not reach (Q35: a named
-/// endpoint with no host is a start command; a verification failure stays
-/// one).
+/// The failure for a host this invocation could not reach.
 fn unreachable(
     unreached: &Unreached,
     guidance: &Guidance,
@@ -511,6 +595,18 @@ fn unreachable(
     endpoint: SocketAddr,
     build: &str,
 ) -> Error {
+    unreachable_reason(unreached, guidance, log, endpoint, build).into_error()
+}
+
+/// Why this invocation could not reach a host (Q35: a named endpoint with no
+/// host is a start command; a verification failure stays one).
+fn unreachable_reason(
+    unreached: &Unreached,
+    guidance: &Guidance,
+    log: &LogState,
+    endpoint: SocketAddr,
+    build: &str,
+) -> Reason {
     let see_log = match log {
         LogState::At(path) => format!(" See the host log at {}.", literal_path(path)),
         LogState::Unwritable(reason) => format!(" The host could write no log: {reason}."),
@@ -518,13 +614,14 @@ fn unreachable(
     };
     match unreached {
         Unreached::Absent(failure) => connection_failure(failure, guidance),
-        Unreached::Failed(failure) => unavailable(failure.to_string()),
+        Unreached::Failed(failure) => Reason::host(failure.to_string()),
         Unreached::VerifyTimeout => {
-            unavailable("The host did not complete verification within one second.")
+            Reason::host("The host did not complete verification within one second.")
         }
-        Unreached::Tokens(error) => {
-            Error::from_failure(FatalError::new(literal(&error.to_string())))
-        }
+        Unreached::Tokens(error) => Reason {
+            message: error.to_string(),
+            local: true,
+        },
         Unreached::Mismatch {
             build: theirs,
             explicit,
@@ -539,18 +636,18 @@ fn unreachable(
             } else {
                 "). Restart it with this version of norn."
             });
-            unavailable(message)
+            Reason::host(message)
         }
-        Unreached::Draining => unavailable("The host is draining. Try again after it stops."),
-        Unreached::Stalled(reading) => unavailable(format!(
+        Unreached::Draining => Reason::host("The host is draining. Try again after it stops."),
+        Unreached::Stalled(reading) => Reason::host(format!(
             "The wait for progress expired before the request could be retried.{} Try again.",
             last_known(reading.as_ref())
         )),
-        Unreached::Deadline => unavailable(format!(
+        Unreached::Deadline => Reason::host(format!(
             "The --timeout of {} ended before a verified host answered at {endpoint}.{see_log}",
             seconds(guidance.timeout)
         )),
-        Unreached::Launch(failure) => unavailable(match failure {
+        Unreached::Launch(failure) => Reason::host(match failure {
             LaunchFailure::Spawn(error) => {
                 format!("This norn could not start a host: {error}. Start one with norn serve.")
             }
@@ -602,7 +699,7 @@ fn class_exit(class: FaultClass) -> u8 {
 
 #[derive(Debug, Failure)]
 #[failure(code = "unavailable", exit_code = 24)]
-struct Unavailable {
+pub(super) struct Unavailable {
     #[failure(base)]
     base: FatalError,
 }
@@ -631,10 +728,10 @@ pub(crate) fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-fn connection_failure(error: &HelloFailure, guidance: &Guidance) -> Error {
+fn connection_failure(error: &HelloFailure, guidance: &Guidance) -> Reason {
     match &guidance.invocation {
-        Some(command) => unavailable(format!("{error}. Start the host with {command} serve.")),
-        None => unavailable(format!(
+        Some(command) => Reason::host(format!("{error}. Start the host with {command} serve.")),
+        None => Reason::host(format!(
             "{error}. Start norn serve with the same settings path."
         )),
     }

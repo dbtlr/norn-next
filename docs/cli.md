@@ -5,7 +5,7 @@ For agent tools and connection settings, see the [MCP guide](mcp.md).
 
 ## Register a vault
 
-Register a vault directory under a name and check its status. A command
+Register a vault directory under a name and check its status. A vault command
 starts this channel's host in the background when none is running, and the
 host exits after 30 minutes without requests. To keep a host in a terminal
 instead, run `norn serve` first.
@@ -322,6 +322,26 @@ change. Even a resolved plan can reapply a change someone has since undone.
 For a migration, a previewed plan sits at `report.plan` inside the
 `migrated` result. If you recover control files with `apply`, run
 `vault reload` separately to activate them.
+
+## Check the installation
+
+`norn doctor` reports on this machine's installation and the
+registry's health as the running host sees it. The installation half checks
+that the config directory and the token file are present and that a verified
+host answers at the endpoint. The registry half shows registration problems,
+such as a missing root or two names sharing one root, each vault's state, and
+each vault's search engine.
+
+```sh
+norn doctor
+norn doctor --format json
+```
+
+`doctor` never starts a host, changes nothing and takes no `--vault`. With no
+host running, it still reports the installation, says why the registry report
+is unavailable and exits 24. A lost connection after verification keeps the
+installation results and reports why the registry check failed. A reported
+registry exits 0 even when it names problems.
 
 ## Help and connections
 

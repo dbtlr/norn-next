@@ -458,3 +458,66 @@ fn debug_and_parse_errors_never_leak_secrets() {
         assert!(error.to_string().contains(needle), "{case}: `{error}`");
     }
 }
+
+/// What `doctor` reports of the installation: whether the config directory
+/// stands and whether the token file carries a token a dialer could present.
+/// Each check only looks: nothing is created, and a refusal is the one a read
+/// gives.
+#[test]
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: planting what the checks report on.
+fn installation_checks_report_presence_and_create_nothing() {
+    use norn_config::machine::{ConfigDirectory, config_directory};
+    use tokens::Presence;
+
+    let scratch = Scratch::new("installation-presence");
+    let dirs = scratch.dirs();
+    assert_eq!(config_directory(dirs).unwrap(), ConfigDirectory::Absent);
+    assert_eq!(tokens::presence(dirs).unwrap(), Presence::Absent);
+    assert_eq!(
+        scratch.names_in(&scratch.config_base()),
+        Vec::<String>::new(),
+        "a check creates nothing"
+    );
+
+    scratch.make_config_dir();
+    assert_eq!(config_directory(dirs).unwrap(), ConfigDirectory::Present);
+    assert_eq!(tokens::presence(dirs).unwrap(), Presence::Absent);
+    assert_eq!(
+        scratch.names_in(dirs.config_dir()),
+        Vec::<String>::new(),
+        "a check creates no token file"
+    );
+
+    scratch.place_private(&scratch.tokens_file(), "version = 1\n");
+    assert_eq!(tokens::presence(dirs).unwrap(), Presence::Empty);
+    tokens::mutate(dirs, |t| t.add(&label("laptop"), b"secret")).unwrap();
+    assert_eq!(tokens::presence(dirs).unwrap(), Presence::Ready);
+
+    // A token file the group can read is refused as a read refuses it.
+    set_mode(&scratch.tokens_file(), 0o644);
+    assert!(matches!(
+        tokens::presence(dirs),
+        Err(ConfigError::InsecurePermissions { .. })
+    ));
+
+    // Something other than a directory at the config directory's name.
+    let file = Scratch::new("installation-not-directory");
+    file.place(file.dirs().config_dir(), "not a directory\n");
+    assert_eq!(
+        config_directory(file.dirs()).unwrap(),
+        ConfigDirectory::NotADirectory
+    );
+
+    // A link at the name that points at nothing is state that moved, not a
+    // first run.
+    let dangling = Scratch::new("installation-dangling");
+    std::os::unix::fs::symlink(
+        dangling.config_base().join("gone"),
+        dangling.dirs().config_dir(),
+    )
+    .unwrap();
+    assert!(matches!(
+        config_directory(dangling.dirs()),
+        Err(ConfigError::DanglingSymlink { .. })
+    ));
+}
