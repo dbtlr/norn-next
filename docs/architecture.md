@@ -2455,7 +2455,8 @@ connection. Its JSON is the host's report exactly as native and MCP callers read
 
 `doctor` always uses the connect-only policy. A refused connect, a token file with no
 token, a draining host and a mismatched build are each reported, never answered with a
-launch, a drain or a wait. It changes no registration, token or vault, and it refuses
+launch, a drain or a wait. With no token and something already listening at the endpoint,
+the token file line does not say a host would write the first token. `doctor` changes no registration, token or vault, and it refuses
 `--vault` (exit 2). With no verified host, the installation half still answers, the
 endpoint carries the reason no host was reached, and the registry half is
 `{"state":"unavailable","reason":…}`. Unreadable settings leave the endpoint
@@ -2594,7 +2595,15 @@ is a separate caller decision under [ADR 0037](decisions/0037-a-plan-refuses-exa
 `--port N`, in either global position, connects only. When nothing answers there it exits
 24 with the shell-safe start command for that endpoint, `norn --config PATH --port N
 serve` with only the options supplied; a path a terminal would not show faithfully gets no
-copyable command. [`doctor`](#cli-doctor) always connects only, even without
+copyable command. When its token file holds no token, it first makes one bare connect to
+the endpoint, bounded like a dial, and closes it without sending a byte. A refused connect
+is absence and keeps the start command. An accepted or unfinished one means something
+holds the port that this installation cannot verify. The client reports that, without the
+start command: if another installation's host listens there, run the command as that
+installation, with its user and config directory, since `--config` names the settings file
+and not the token file; otherwise use another `--port`. The connect verifies nothing, claims nothing
+about the listener and leads to no bearer.
+[`doctor`](#cli-doctor) always connects only, even without
 either option. It reports an unavailable host without starting one. Other
 client commands without either option dial the channel's endpoint and, where
 the connection is refused or the token file holds no token yet, launch this same

@@ -53,6 +53,11 @@ struct Installation {
     config_directory: DirectoryCheck,
     token_file: TokenCheck,
     endpoint: EndpointCheck,
+    /// Something holds the endpoint that no token here can verify, so no
+    /// host this installation starts would get the port. Its words are in
+    /// the endpoint's reason.
+    #[serde(skip)]
+    held_unverified: bool,
 }
 
 /// The channel's config directory and what stands at its name.
@@ -205,17 +210,21 @@ async fn diagnose<I, R>(
     let dirs = Client::dirs(ctx)?;
     let config_directory = DirectoryCheck::of(&dirs);
     let token_file = TokenCheck::of(&dirs);
-    let installation = |endpoint| Installation {
+    let installation = |endpoint, held_unverified| Installation {
         config_directory,
         token_file,
         endpoint,
+        held_unverified,
     };
     let address = match client.endpoint(ctx, globals, &dirs).await? {
         Ok(address) => address,
         Err(settings) => {
-            return Ok(installation(EndpointCheck::Unresolved {
-                reason: settings.to_string(),
-            })
+            return Ok(installation(
+                EndpointCheck::Unresolved {
+                    reason: settings.to_string(),
+                },
+                false,
+            )
             .unavailable(UNRESOLVED));
         }
     };
@@ -226,19 +235,25 @@ async fn diagnose<I, R>(
         Ok(link) => link,
         Err(Unreachable::Local(error)) => return Err(error),
         Err(Unreachable::Host(reason, _)) => {
-            return Ok(installation(EndpointCheck::Unavailable {
-                address: address.to_string(),
-                reason: reason.message,
-            })
+            return Ok(installation(
+                EndpointCheck::Unavailable {
+                    address: address.to_string(),
+                    reason: reason.message,
+                },
+                reason.unverifiable,
+            )
             .unavailable(UNREACHED));
         }
     };
     let facts = link.facts();
-    let verified = installation(EndpointCheck::Verified {
-        address: address.to_string(),
-        build: facts.build().to_owned(),
-        launch: facts.launch(),
-    });
+    let verified = installation(
+        EndpointCheck::Verified {
+            address: address.to_string(),
+            build: facts.build().to_owned(),
+            launch: facts.launch(),
+        },
+        false,
+    );
     verified.with_registry(
         link.answer(
             Verb::DoctorRegistry,
@@ -308,7 +323,10 @@ fn diagnosed(doctor: &Doctor, ctx: &ViewContext) -> Result<String, Error> {
                 directory_words(&directory.state)
             ),
         ),
-        ("Token file", token_words(&installation.token_file)),
+        (
+            "Token file",
+            token_words(&installation.token_file, installation.held_unverified),
+        ),
         ("Endpoint", endpoint_words(&installation.endpoint)),
     ];
     let mut text = String::from("Installation\n");
@@ -327,8 +345,12 @@ fn directory_words(state: &DirectoryState) -> String {
     }
 }
 
-fn token_words(check: &TokenCheck) -> String {
+/// The token file in words. Where something else already holds the
+/// endpoint, a host this installation starts would not get the port, so the
+/// words do not promise that one writes the first token.
+fn token_words(check: &TokenCheck, held_unverified: bool) -> String {
     match check {
+        TokenCheck::Absent if held_unverified => "absent".to_owned(),
         TokenCheck::Absent => {
             "absent: the host writes the first token when it first starts".to_owned()
         }
@@ -458,6 +480,7 @@ mod tests {
                     address: "127.0.0.1:47001".to_owned(),
                     reason: "no host is listening".to_owned(),
                 },
+                held_unverified: false,
             },
             registry: RegistryHalf::unavailable(UNREACHED),
         }
@@ -505,6 +528,14 @@ mod tests {
             report["registry"]["reason"],
             "The doctor_registry answer was lost."
         );
+    }
+
+    /// A token file with no token promises a first token only where a host
+    /// this installation starts could get the port.
+    #[test]
+    fn an_absent_token_promises_nothing_where_the_endpoint_is_held() {
+        assert_eq!(token_words(&TokenCheck::Absent, true), "absent");
+        assert!(token_words(&TokenCheck::Absent, false).contains("first token"));
     }
 
     #[test]

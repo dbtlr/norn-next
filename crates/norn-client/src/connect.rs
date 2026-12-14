@@ -10,7 +10,13 @@
 //!
 //! **Who may launch.** An invocation naming its endpoint with `--config` or
 //! `--port` connects only ([`Reach::ConnectOnly`]): a host that does not
-//! answer is reported with the command that starts one there. Otherwise a
+//! answer is reported with the command that starts one there. With no token
+//! to verify with, it first knocks: one bare connect that sends nothing
+//! ([`hello::knock`]). A refused knock is absence as before; an accepted one
+//! is a listener this installation cannot verify ([`Unreached::Unverifiable`]),
+//! reported without the start command, because starting a host there would
+//! find the port held. The knock proves nothing about the listener and makes
+//! no later dial more willing to send a bearer. Otherwise a
 //! refused connection, or a token file holding no token yet, launches this
 //! same executable as `norn serve --auto-launched` in a separate process
 //! ([`ProcessLauncher`]): its own process group, no stream of the caller's,
@@ -159,6 +165,9 @@ pub(crate) struct Counters {
     pub(crate) bytes_sent: u64,
     /// Answer bodies received, in bytes.
     pub(crate) bytes_received: u64,
+    /// Bare connects attempted, with no token to verify with, by a
+    /// connect-only dial: each one sends nothing.
+    pub(crate) knocks: u64,
     /// Connects attempted for progress checks.
     pub(crate) probe_attempts: u64,
     /// Those whose hello verified.
@@ -186,6 +195,10 @@ pub(crate) enum Unreached {
     /// A listener answered and failed verification, or the dial failed other
     /// than by refusal.
     Failed(HelloFailure),
+    /// The token file holds no token, and a bare connect to the endpoint
+    /// was accepted or did not finish within the bound: something holds the
+    /// port, and this installation cannot verify what. Nothing was sent.
+    Unverifiable,
     /// Connect and verify did not finish within their bound.
     VerifyTimeout,
     /// The token file did not read.
@@ -362,6 +375,9 @@ impl Service {
                     self.launch_by = None;
                     return Ok(*verified);
                 }
+                Dialed::Absent(HelloFailure::NoToken) if self.reach == Reach::ConnectOnly => {
+                    return Err(self.knock(now + bound).await);
+                }
                 Dialed::Absent(failure) => {
                     if self.reach == Reach::ConnectOnly {
                         return Err(Unreached::Absent(failure));
@@ -418,6 +434,23 @@ impl Service {
                 Err(_) => Dialed::TimedOut,
             },
         )
+    }
+
+    /// With no token to verify with, one bare connect by `by`: whether
+    /// anything holds the endpoint. Only a connect-only dial knocks; a reach
+    /// that may launch launches instead, as it always has.
+    async fn knock(&self, by: Instant) -> Unreached {
+        self.count(|c| c.knocks += 1);
+        match tokio::time::timeout_at(by.into(), hello::knock(self.endpoint)).await {
+            Ok(Ok(())) => Unreached::Unverifiable,
+            // Refused, reset, or failed some other way: nothing was found
+            // holding the port, so absence and its start command stand.
+            Ok(Err(_)) => Unreached::Absent(HelloFailure::NoToken),
+            Err(_) if self.budget.expired(Instant::now()) => Unreached::Deadline,
+            // On loopback a refusal is immediate: a connect still pending is
+            // a listener whose queue is full.
+            Err(_) => Unreached::Unverifiable,
+        }
     }
 
     /// Launch where nothing launched is still starting, check on what is, and

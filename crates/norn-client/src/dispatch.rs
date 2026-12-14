@@ -262,6 +262,9 @@ impl Unreachable {
 pub(crate) struct Reason {
     pub(crate) message: String,
     local: bool,
+    /// Something holds the endpoint, and this installation holds no token to
+    /// verify what: no host this installation starts would get the port.
+    pub(crate) unverifiable: bool,
 }
 
 impl Reason {
@@ -269,6 +272,7 @@ impl Reason {
         Reason {
             message: message.into(),
             local: false,
+            unverifiable: false,
         }
     }
 
@@ -691,7 +695,8 @@ fn unreachable(
 }
 
 /// Why this invocation could not reach a host (Q35: a named endpoint with no
-/// host is a start command; a verification failure stays one).
+/// host is a start command; a verification failure stays one; a listener
+/// there that no token can verify is never a start command).
 fn unreachable_reason(
     unreached: &Unreached,
     guidance: &Guidance,
@@ -710,9 +715,14 @@ fn unreachable_reason(
         Unreached::VerifyTimeout => {
             Reason::host("The host did not complete verification within one second.")
         }
+        Unreached::Unverifiable => Reason {
+            unverifiable: true,
+            ..Reason::host(unverifiable(endpoint))
+        },
         Unreached::Tokens(error) => Reason {
             message: error.to_string(),
             local: true,
+            unverifiable: false,
         },
         Unreached::Mismatch {
             build: theirs,
@@ -821,6 +831,18 @@ fn outcome_unknown(message: impl AsRef<str>) -> Error {
 /// One shell word, quoted so a shell passes it through unchanged.
 pub(crate) fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// Something holds `endpoint`, and there is no token to verify it with. It
+/// may be another installation's host or no norn at all, so the words claim
+/// neither, and never advise starting a host there: the port is held.
+fn unverifiable(endpoint: SocketAddr) -> String {
+    format!(
+        "Something is listening at {endpoint}, and this installation holds no token to \
+         verify what it is, so nothing was sent to it. If it is the norn host of another \
+         installation, run the command as that installation, with its user and config \
+         directory; otherwise use another --port."
+    )
 }
 
 fn connection_failure(error: &HelloFailure, guidance: &Guidance) -> Reason {
