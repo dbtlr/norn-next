@@ -60,7 +60,7 @@ use norn_wire::{
 };
 
 use crate::lifecycle::{Demand, HostError, JobFailure, ReadRefusal, StandingPark, Unserved};
-use crate::registry::{AliasConflict, RegistrationRefusal, ResolveRefusal};
+use crate::registry::{AliasConflict, HeldBy, RegistrationRefusal, ResolveRefusal};
 use crate::reload::{ReloadError, ReloadFile, ReloadRefusal, ReloadStage};
 
 impl Demand {
@@ -230,11 +230,21 @@ impl RegistrationRefusal {
                 },
                 ErrorDetail::already_served(name.clone(), suggested),
             ),
-            RegistrationRefusal::Held => ErrorEnvelope::new(
-                format!(
-                    "the entry serving `{name}` is holding something, or something is holding \
-                     it, so it stays in service"
-                ),
+            RegistrationRefusal::Held(held_by) => ErrorEnvelope::new(
+                match held_by {
+                    HeldBy::Request => format!(
+                        "a request in flight holds `{name}`, so its registration stands; ask \
+                         again once that request has finished"
+                    ),
+                    HeldBy::Work => format!(
+                        "the host's own work on `{name}` is in flight, so its registration \
+                         stands; ask again once that work has finished"
+                    ),
+                    HeldBy::Detach => format!(
+                        "`{name}` did not finish detaching in time, so the change did not run \
+                         and its registration stands; ask again"
+                    ),
+                },
                 ErrorDetail::entry_held(name.clone()),
             ),
             RegistrationRefusal::Parked(park) => park.answer(),
@@ -1194,7 +1204,7 @@ mod tests {
 mod registration_tests {
     use norn_wire::{ErrorDetail, VaultName};
 
-    use crate::registry::RegistrationRefusal;
+    use crate::registry::{HeldBy, RegistrationRefusal};
 
     fn name(text: &str) -> VaultName {
         VaultName::new(text).expect("a legal vault name")
@@ -1218,7 +1228,17 @@ mod registration_tests {
                 &["notes", "notes-2"][..],
             ),
             (
-                RegistrationRefusal::Held,
+                RegistrationRefusal::Held(HeldBy::Request),
+                ErrorDetail::entry_held(name("notes")),
+                &["notes"][..],
+            ),
+            (
+                RegistrationRefusal::Held(HeldBy::Work),
+                ErrorDetail::entry_held(name("notes")),
+                &["notes"][..],
+            ),
+            (
+                RegistrationRefusal::Held(HeldBy::Detach),
                 ErrorDetail::entry_held(name("notes")),
                 &["notes"][..],
             ),

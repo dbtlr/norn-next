@@ -23,6 +23,17 @@ schema file or watch backend, `vault reload` activates edited control files
 registration without touching its documents. `vault status` without
 `--vault` summarizes every registration.
 
+`vault set` and `vault unregister` work on a vault that a read left attached:
+the host detaches it first. Routine work the host does on its own, such as a
+watcher poll, a maintenance pass or taking in an edit, does not stop them:
+they wait up to five seconds for it to end. They stop with `host/entry-held`
+(exit 24) while a request is in flight, while a job such as an attach, a
+rebuild, a recovery, an apply or a reload runs on the vault, when routine work
+is still running after five seconds, or when an idle detach the host had
+already begun does not finish within five seconds. The message names which.
+Retry once that work has finished, or once more after routine work or a
+detach that did not finish.
+
 When you select a vault by directory, the command keeps the registration the
 host found, even if it reconnects. If the name now refers to a different
 registration, the command stops with `host/registration-changed` (exit 22).

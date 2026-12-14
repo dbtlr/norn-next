@@ -610,6 +610,27 @@ impl From<RetireRefusal> for RegistrationRefusal {
     }
 }
 
+/// What holds an entry a registration change is refused over.
+///
+/// An entry held only by its own attachment is not refused: the change
+/// detaches it first. Nor is one held by the host's own work that ends by
+/// itself, such as a watcher poll: the change waits it out, bounded. These
+/// are the holds the change does not end or outwait, and the one way the
+/// detach it begins can fail to end in time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HeldBy {
+    /// A request in flight: a demand lease, or a read's pin.
+    Request,
+    /// The host's own work in flight against the entry: a job waiting or
+    /// running, a leg holding its coverage, or a release that work began;
+    /// or work that ends by itself, such as a watcher poll or a maintenance
+    /// leg, still holding the entry when the change's bound passed.
+    Work,
+    /// The detach the change began did not end within its bound, so the
+    /// change did not run.
+    Detach,
+}
+
 /// Why a registration change left the registration that stood before it
 /// standing.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -617,8 +638,9 @@ pub(crate) enum RegistrationRefusal {
     /// The set serves the name already, and suggests registering under this
     /// name instead, unless the request repeats the root the name serves.
     AlreadyServed(Option<VaultName>),
-    /// The entry holds something, or something holds it.
-    Held,
+    /// Something beyond the entry's own attachment holds it, or the detach
+    /// that releases that attachment did not end in time.
+    Held(HeldBy),
     /// The entry stands on this park, and an edit does not withdraw one.
     Parked(StandingPark),
     /// The set serves no entry under the name.

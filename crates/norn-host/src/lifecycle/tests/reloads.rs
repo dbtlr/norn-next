@@ -789,7 +789,7 @@ fn waiting_reload_handles_shutdown_and_blocks_unregistration() {
 
         let refused = host.unregister(&RegistrationTarget::Name(name.clone()), true);
         assert!(
-            matches!(refused, Err(RegistrationRefusal::Held)),
+            matches!(refused, Err(RegistrationRefusal::Held(HeldBy::Request))),
             "the unregistration answered {refused:?}"
         );
 

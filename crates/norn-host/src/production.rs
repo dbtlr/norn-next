@@ -25364,6 +25364,48 @@ mod tests {
             wait_state(host, &notes(), norn_wire::TrustState::Unattached);
         }
 
+        /// A vault read once and left attached is edited and then
+        /// unregistered at once, each change asked for once: the change
+        /// detaches the attached entry itself rather than waiting out the
+        /// idle interval, a minute away here, and the unregistration still
+        /// discards the derived state the attach opened.
+        #[test]
+        fn an_attached_vault_with_no_request_in_flight_is_edited_and_unregistered_at_once() {
+            let f = Fixture::new("unregister-attached");
+            fs::write(f.vault().join("a.md"), "# A\n").unwrap();
+            norn_fs::watch::settle_prior_changes(f.root.root(), lifecycle_budget().work()).unwrap();
+            let (host, dirs) = empty_host(&f);
+            register(&host, &f.vault()).expect("the vault is registered");
+            let lease = host.demand(&notes()).unwrap();
+            wait_state(&host, &notes(), norn_wire::TrustState::Ready);
+            drop(lease);
+
+            let edited = host
+                .vault_set(
+                    &VaultSetParams::new(notes())
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                )
+                .expect("the attached vault is edited");
+            assert_eq!(edited.registration.poll_backend, Some(PollBackend::Poll));
+            assert_eq!(
+                recorded(&dirs, &notes()).map(|recorded| recorded.poll_backend),
+                Some(Some(PollBackend::Poll))
+            );
+
+            let lease = host.demand(&notes()).unwrap();
+            wait_state(&host, &notes(), norn_wire::TrustState::Ready);
+            drop(lease);
+            let derived = dirs.derived_dir(&notes());
+            assert!(fs::metadata(derived.join("store.sqlite3")).is_ok());
+            let report = host
+                .vault_unregister(&UnregisterParams::new(notes()))
+                .expect("the attached vault is unregistered");
+            assert_eq!(report, UnregisterReport::new(notes(), true));
+            assert!(fs::metadata(derived.join("store.sqlite3")).is_err());
+            assert_eq!(recorded(&dirs, &notes()), None);
+            assert!(listed(&host).is_empty());
+        }
+
         /// Unregister, asking again while the release that idled the entry out
         /// still holds it — which is what an operator told the entry is held
         /// does.

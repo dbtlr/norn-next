@@ -2848,7 +2848,31 @@ The host's serving set is seeded from the registry file at startup, and the regi
 verbs — `vault register`, `vault unregister` and `vault set` — change both, the file first.
 After startup the serving set is authoritative: a hand edit of the file takes effect at the
 next start, and an edit writes the registration served, as edited, over it. An unregistration and an edit hold the vault out of service from the moment they find it
-idle until they commit or are refused; an edit refuses a vault standing on a park, and an
+idle until they commit or are refused. **A vault is idle to a registration change when only
+its own attachment holds it**: no request in flight, no job queued or running, no leg and no
+release another leg began. The change takes such a vault out of service in the hold that
+finds it idle, so no request attaches it again, schedules the idle detach that `idle_after`
+would otherwise schedule, runs it on its own thread outside every lock but the registration
+lock, and then makes the change, so a vault read once is unregistered or edited as soon as
+its own detach ends rather than an hour later. The change runs the detach itself rather than
+sending it to the worker pool, where it would wait behind every other vault's work while the
+vault refused its reads, and never under the serving set's lock, which a teardown there would
+hold across every leg standing against the entry. An idle detach the reap scheduled and no
+worker has begun is withdrawn and replaced by the change's own. One a worker is already
+running is waited for, bounded, at five seconds: a detach still running at the bound refuses
+the change as held, puts the vault back in service and writes nothing. **The host's own work
+that ends by itself is waited out rather than refused**: a watcher poll, bounded by its one
+drain; a maintenance leg, bounded by the background turn budget plus one unit; a reconcile
+turn, bounded by the facts it took; and a job leg that has published its verdict and given
+its claim back, and has only its end left. The host polls every attached vault every few
+dozen milliseconds, so a change that refused such work would be refused for nothing its caller
+can see. The change waits holding neither the vault's gate nor the serving set's lock, with
+the vault still in service and its reads served, and admits it again once that work ends;
+work still running at the same five-second bound refuses the change as held by work and leaves
+everything as it stood. Background-lane units hold no claim and do not hold the vault. A
+request in flight, and a job that does not end by itself — an attach or a from-zero build, a
+recovery, a rebuild, a reload or an apply — refuse the change at once as held, in a message
+naming which, because ending that work is no registration change's to do. An edit refuses a vault standing on a park, and an
 edit that moves the root discards the derived state the old root left, under the vault's
 maintainer lock, before the edited registration is served. `vault status` and `doctor`
 observe the serving set these verbs change: a vault a change holds is reported held, a vault

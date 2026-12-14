@@ -876,32 +876,35 @@ fn a_lost_write_directs_the_check_to_the_same_endpoint() {
     });
 }
 
+/// A vault a read left attached, with nothing in flight, is edited and then
+/// unregistered at once: the host detaches it for each change rather than
+/// holding the change until the vault idles out.
 #[test]
-fn a_held_registration_explains_when_to_retry_without_changing_the_envelope() {
+fn a_vault_read_once_is_edited_and_unregistered_at_once() {
     let (fixture, served, port, bearer) = host("cli-attached", "");
     let root = a_vault(&fixture, "notes");
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
     await_ready(port, &bearer, "notes");
-    for args in [
-        &["vault", "unregister", "--vault", "notes", "--keep-state"][..],
+    cli(
+        &fixture,
+        port,
         &["vault", "set", "--vault", "notes", "--watch", "poll"],
-    ] {
-        let message = cli(&fixture, port, args, 24).stderr_text();
-        assert!(
-            message.contains("idle_after") && message.contains("detach"),
-            "{message}"
-        );
-        let mut machine = args.to_vec();
-        machine.extend(["--format", "json"]);
-        let refused = json_err(&cli(&fixture, port, &machine, 24));
-        assert_eq!(refused["error"]["code"], "host/entry-held");
-        assert!(
-            !refused["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("idle_after")
-        );
-    }
+        0,
+    );
+    await_ready(port, &bearer, "notes");
+    cli(
+        &fixture,
+        port,
+        &["vault", "unregister", "--vault", "notes", "--keep-state"],
+        0,
+    );
+    let listed = json_out(&cli(
+        &fixture,
+        port,
+        &["vault", "list", "--format", "json"],
+        0,
+    ));
+    assert_eq!(listed["registrations"], json!([]));
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 

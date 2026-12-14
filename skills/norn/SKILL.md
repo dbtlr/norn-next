@@ -201,7 +201,7 @@ norn vault unregister --vault scratch --keep-state
 
 `vault register [ROOT] --name NAME` (root defaults to the working directory; `--schema FILE` reads the schema from another file). `vault set` changes only the fields you pass: `--root`, `--schema FILE`, `--default-schema`, `--watch native|poll`. `vault reload` activates edited control files without asking; `--dry-run` validates them. `vault migrate` follows the plan flow above and reports "already current" when nothing is outdated. `vault status` without `--vault` is the roll-up. Unregistering never touches documents.
 
-`vault set` and `vault unregister` exit 24 while the host still holds the vault attached, which lasts until the vault has gone unused for the host's `idle_after` (one hour by default). A request that reads or changes the vault's documents restarts the wait (`vault status` does not), so do not retry in a loop and do not read the vault in between. Make registry changes before reading a vault, or tell the user the change must wait until the vault has been idle.
+`vault set` and `vault unregister` detach an attached vault themselves, so they work right after a read. The host's routine work on the vault, such as a watcher poll, does not stop them: they wait up to five seconds for it. They stop with `host/entry-held` (exit 24) while a request is in flight, while a job such as an attach, a rebuild, an apply or a reload runs on the vault, or when routine work or an idle detach the host had already begun does not finish within five seconds; the message names which. Retry once that work has finished, or once more after work or a detach that did not finish; do not retry in a tight loop.
 
 `vault reload` is the opposite: it needs an attached vault. On a vault nothing has read yet it exits 24 ("not ready"), and asking again does not help. Read the vault once, as the `find` line above does, then reload.
 
@@ -253,7 +253,7 @@ Tokens are named by label: lowercase letters, digits, `.`, `_` and `-`, starting
 | 21 | Missing | Unknown vault, a directory outside every registration, or a token label that is not stored. Run the setup command printed, or fix the name. |
 | 22 | Conflict | The current state refuses the request: in a vault, a taken path, backlinks, a drifted target or an unresolved operation, so re-preview and choose again; for tokens, a label already taken or an attempt to revoke the last token. |
 | 23 | Too large | Narrow with filters, `--limit` or `--col`. |
-| 24 | Unavailable | Read the message. Usually the same request succeeds later; `doctor` shows why. A timed-out read or preview is 24. For `vault set` and `vault unregister` on a vault in use, retrying does not help until the vault has been idle (see Manage registrations). |
+| 24 | Unavailable | Read the message. Usually the same request succeeds later; `doctor` shows why. A timed-out read or preview is 24. For `vault set` and `vault unregister`, the message names what holds the vault; retry once that has finished (see Manage registrations). |
 | 25 | Operator action needed | A setting, file or permission must change, such as a token file the host cannot write or a registered vault whose root directory is missing; asking again will not help. Report it to the user. |
 | 26 | Host defect | Report it. |
 

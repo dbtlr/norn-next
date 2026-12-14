@@ -214,8 +214,11 @@ struct Unregister {
 
 fn held_guidance(error: &ErrorEnvelope) -> Option<String> {
     matches!(error.detail(), ErrorDetail::EntryHeld { .. }).then(|| {
-        "Wait for current work to finish and the vault to detach, then retry. \
-         Each new request can restart the host's idle_after timer."
+        "If a request or the host's own work holds the vault, retry once it has \
+         finished; the host already waits up to five seconds for routine work \
+         such as a watcher poll. If that work or the vault's detach did not \
+         finish within those five seconds, nothing changed and asking again \
+         may succeed."
             .to_owned()
     })
 }
@@ -225,8 +228,8 @@ fn unregister(client: Client) -> Command<Unregister, ValueResult<UnregisterRepor
         .description("Stop serving a vault and remove its registration.")
         .extend([HELP_COMMAND.value(help(
             "The vault's documents are never touched. Its derived state is discarded unless \
-             --keep-state keeps it. After a read, wait for the vault to detach before \
-             unregistering it. The host controls this delay with idle_after.",
+             --keep-state keeps it. The host detaches an attached vault first, and refuses \
+             while a request or its own work on the vault is in flight.",
             &[
                 "vault unregister --vault notes",
                 "vault unregister --keep-state",
@@ -353,8 +356,8 @@ fn set(client: Client) -> Command<Set, ValueResult<VaultSetReport>> {
         .description("Change a field of one registration.")
         .extend([HELP_COMMAND.value(help(
             "A field not mentioned is kept. Moving the root discards the derived state the \
-             old root left. Documents are never touched. After a read, wait for the vault \
-             to detach before editing its registration. The host controls this delay with idle_after.",
+             old root left. Documents are never touched. The host detaches an attached vault \
+             first, and refuses while a request or its own work on the vault is in flight.",
             &[
                 "vault set --vault notes --watch poll",
                 "vault set --root /srv/notes --default-schema",
