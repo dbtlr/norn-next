@@ -26,7 +26,9 @@ http-body-util = "0.1.5"
 # CLI routing and bounds the verified connection and the read; `macros` races a
 # pending request against its progress checks and deadlines (`connect.rs`).
 # File I/O reads an explicitly supplied plan relative to the command directory.
-tokio = { version = "1.52", features = ["fs", "macros", "net", "rt", "time"] }
+# `sync`: the channel `norn mcp`'s stdin thread hands frames to the runtime on,
+# so a blocked read of stdin never holds the runtime or its shutdown.
+tokio = { version = "1.52", features = ["fs", "macros", "net", "rt", "sync", "time"] }
 # The operating system's random source the hello's nonce is drawn from.
 getrandom = "0.4"
 # HMAC-SHA256: the hello answer's MAC, verified in constant time under the

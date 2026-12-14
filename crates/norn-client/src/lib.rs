@@ -34,6 +34,7 @@ mod grammar;
 pub mod hello;
 mod init;
 mod links;
+mod mcp;
 mod new;
 mod plan;
 mod reads;
@@ -250,7 +251,8 @@ pub fn run(
         .command(init::command(client()))
         .command(doctor::command(client()))
         .command(vault::command(client()))
-        .command(token::command(client()));
+        .command(token::command(client()))
+        .command(mcp::command(client()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

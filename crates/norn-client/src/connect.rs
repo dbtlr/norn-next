@@ -120,7 +120,7 @@ impl Launcher for ProcessLauncher {
     }
 }
 
-/// A launched child, reaped as soon as it has exited.
+/// A launched child, reaped when its owner next checks it after it has exited.
 struct Child(std::process::Child);
 
 impl Launched for Child {
@@ -263,7 +263,7 @@ pub(crate) struct Service {
     pub(crate) budget: Budget,
     counters: Arc<Mutex<Counters>>,
     first_dial: Option<Instant>,
-    launched: Option<Box<dyn Launched>>,
+    pub(crate) launched: Option<Box<dyn Launched>>,
     launches: u32,
     launch_by: Option<Instant>,
     drained_stale: bool,
@@ -559,6 +559,13 @@ impl Connection {
     /// What the verified host said of itself in its hello.
     pub(crate) fn facts(&self) -> &HelloFacts {
         self.verified.answer().facts()
+    }
+
+    /// The verified connection, without the service that re-dials it, and
+    /// the host the service launched, if any, for the caller to reap once it
+    /// has exited.
+    pub(crate) fn into_verified(self) -> (Verified, Option<Box<dyn Launched>>) {
+        (self.verified, self.service.launched)
     }
 
     /// Send one wire request and carry it to its answer. `vault` is the

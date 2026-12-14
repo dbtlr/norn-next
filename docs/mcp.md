@@ -146,6 +146,59 @@ export NORN_TOKEN="$(python3 -c 'import os, tomllib; base = os.environ.get("XDG_
 Other clients that take a URL and custom headers work the same way. Keep the secret
 out of files you share or commit.
 
+## Bridge a stdio client with `norn mcp`
+
+Some MCP clients start each server as a command and talk to it over stdin and stdout.
+For those, run `norn mcp`. It forwards each message to the host's `/mcp` endpoint and
+writes the host's answer back, so the tools, their answers and their errors are the same
+as over HTTP. For example, with Claude Code, put this in the project's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "norn": {
+      "command": "norn",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+The bridge has these advantages over the HTTP entry above:
+
+- **No token in the client's configuration.** The bridge reads the channel's token file
+  itself. It always presents the `default` token, or the first label in order when there
+  is no `default`, so a stdio client has no token of its own to revoke.
+- **The host is verified first.** Like every norn command, the bridge runs the hello
+  before it sends the bearer, on every connection it opens.
+- **A host starts when none answers.** Like other commands, the bridge starts this
+  channel's host if no host answers. With `--port` or `--config`, it only connects, for
+  example `"args": ["--port", "4100", "mcp"]`.
+
+The bridge reads one JSON-RPC message per line and writes one per line. It writes nothing
+else on stdout; diagnostics go to stderr. It serves both protocol revisions: it sends the
+headers each message needs, including the version a 2025-11-25 `initialize` negotiated.
+
+What the bridge answers itself:
+
+- **A lost connection.** If the connection to the host is lost after a message was sent,
+  or no answer comes within `--timeout` (60 seconds without it), the bridge answers that
+  request with error `-32603`. The error's `data` holds a `serve/outcome-unknown` envelope
+  and its class: the call may have run. The bridge never sends the message again. It opens
+  a new, verified connection for the next message. Check the vault before you repeat a
+  call that changes it.
+- **No host.** A message that could not be sent gets `-32603` with no `data`. With
+  `--port` or `--config`, if no host answers when the bridge starts, it exits with status
+  24 and says why on stderr. Without them, it starts the channel's host first.
+- **A refusal before the host reads the message**, such as `503` when the host is busy or
+  draining: `-32603`, with the host's envelope and its class in `data`.
+- **A message over 256 MiB**: `-32600` with no `id`. The bridge does not hold the message
+  in memory.
+
+`--timeout` limits each message, not the time between messages. The bridge forwards one
+message at a time, in order. When stdin ends, the bridge writes every pending answer and
+exits with status 0.
+
 ## Protocol revisions
 
 `/mcp` serves two revisions, and it tells them apart message by message:
@@ -299,7 +352,9 @@ Tools declare no `outputSchema`.
   ([ADR 0054](decisions/0054-a-client-verifies-the-host-before-it-sends-a-bearer.md)
   declares this). Running the host as a service narrows the port-squatting window
   but does not remove it: while the service is stopped or restarting, another local
-  user can bind the port first and collect a bearer from an external MCP client.
+  user can bind the port first and collect a bearer from an external MCP client. A
+  client that starts servers as commands can use [`norn mcp`](#bridge-a-stdio-client-with-norn-mcp),
+  which runs the hello on every connection.
 - **A started call is not cancelled.** If a client disconnects, a call that has not
   started is dropped. A call that has started runs to its end and its answer is
   discarded. `notifications/cancelled` is accepted and ignored.

@@ -179,8 +179,13 @@ async fn render_refusal(context: MiddlewareContext<NoOptions>, next: Next) -> Ou
     Ok(())
 }
 
-/// Whether the command selected a machine-readable result.
+/// Whether the command selected a machine-readable result. A command that
+/// declares no result, such as the stdio bridge, has no `--format` and so no
+/// machine view.
 pub fn machine_view<I, R>(ctx: &Context<I, R>) -> Result<bool, Error> {
+    if ctx.command.result.is_none() {
+        return Ok(false);
+    }
     Ok(matches!(
         ctx.option::<Option<String>>("format")?.as_deref(),
         Some("json" | "jsonl")
