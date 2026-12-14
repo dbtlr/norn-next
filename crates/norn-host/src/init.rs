@@ -14,15 +14,21 @@
 //! neither rests on the starter building and a re-run pays no describe or
 //! count.
 //!
-//! **An apply plans the starter afresh and sends its own resolved plan.** An
-//! init sent to apply takes no preview from its caller: within the one call it
-//! plans the starter as a preview does, then sends that resolved plan, not its
-//! operations, to the applier. The plan's before-state is the absence planning
-//! read, so a schema another writer creates in between refuses the apply by
-//! create exclusivity, and init answers the vault already set up — never the
-//! refusal's fresh plan, which would replace that schema. A writer that left
-//! exactly the starter's bytes leaves the create landed, reported found, as
-//! any target already at its after-state is.
+//! **An apply sends a resolved plan, never operations.** A direct apply plans
+//! the starter as a preview does, within the one call, then sends that
+//! resolved plan to the applier. A confirmation carries the plan its preview
+//! answered as `expected`: the host plans the starter again only to verify the
+//! supplied plan whole — the registration it pins, its root, its content and
+//! its before-state — and sends the supplied plan itself, so an approval never
+//! lands a starter planned afresh. A plan that differs refuses; one whose
+//! schema now stands answers already set up. Every plan pins the registration
+//! whose hold supplied its fields, even for a name selection, so a registration
+//! changed since cannot redirect a confirmed starter. The plan's before-state
+//! is the absence planning read, so a schema another writer creates in between
+//! refuses the apply by create exclusivity, and init answers the vault already
+//! set up — never the refusal's fresh plan, which would replace that schema. A
+//! writer that left exactly the starter's bytes leaves the create landed,
+//! reported found, as any target already at its after-state is.
 //!
 //! **The vault is reloaded under what landed.** The watcher's control-file
 //! facts are discarded by design, and attach and an explicit reload are the
@@ -66,8 +72,8 @@ use norn_store::{ContentModel, PageRefusal, Snapshot};
 use norn_wire::{
     ApplyMode, ApplyReport, AuthoredPlan, ContainerKind, ControlFile, CountParams, DescribeParams,
     DocumentPath, ErrorDetail, ErrorEnvelope, Facet, FacetKind, FileState, Forecast, InitParams,
-    InitReport, Operation, OperationKind, PlanDocument, Predicate, ResolvedPlan, VaultAddress,
-    VaultName,
+    InitReport, Operation, OperationKind, PlanDocument, PlanFault, Predicate, ResolvedPlan,
+    VaultAddress, VaultName,
 };
 
 use crate::apply::{PlanGround, unreadable};
@@ -238,6 +244,28 @@ fn schema_written_since(refused: &ErrorEnvelope) -> Option<DocumentPath> {
         .map(|transition| transition.path.clone())
 }
 
+fn not_init() -> ErrorEnvelope {
+    ErrorEnvelope::new(
+        "the supplied plan does not match this vault's starter schema. Preview init again",
+        ErrorDetail::plan_invalid(PlanFault::NotInit {}),
+    )
+}
+
+/// The submitted plan is a precondition, never authority to supply arbitrary
+/// schema text: it must equal the starter the host plans now, whole.
+fn verify_expected(expected: &ResolvedPlan, planned: &ResolvedPlan) -> Result<(), ErrorEnvelope> {
+    if expected == planned {
+        return Ok(());
+    }
+    if expected.root != planned.root {
+        return Err(ErrorEnvelope::new(
+            "the plan was resolved against another vault root",
+            ErrorDetail::root_changed(expected.root.clone(), planned.root.clone()),
+        ));
+    }
+    Err(not_init())
+}
+
 /// What planning the starter came to: its preview — the resolved plan and its
 /// forecast — or a schema already standing where it would be written.
 enum Starter {
@@ -275,20 +303,38 @@ where
     /// standing schema cannot be read is untrusted, so init answers the
     /// entry's untrusted refusal, as a read of it does, not `already_set_up`.
     pub fn init(&self, params: &InitParams) -> Result<InitReport, ErrorEnvelope> {
-        let name = params.vault.registered_name().clone();
-        let _serving = match self.admit_init(&params.vault)? {
+        // A caller can repeat its original name selection. The plan's
+        // stronger precondition must still govern the very first read.
+        let vault = match params.expected.as_deref() {
+            None => &params.vault,
+            Some(plan) => match &plan.vault {
+                VaultAddress::Resolved { registration, .. }
+                    if params.vault.matches(registration) =>
+                {
+                    &plan.vault
+                }
+                _ => return Err(not_init()),
+            },
+        };
+        let name = vault.registered_name().clone();
+        let _serving = match self.admit_init(vault)? {
             InitAdmission::Elsewhere(source) => return Ok(InitReport::schema_elsewhere(source)),
             InitAdmission::Ready(lease) => lease,
         };
-        let (plan, forecast) = match self.plan_starter(&name, &params.vault)? {
+        let (plan, forecast) = match self.plan_starter(&name, vault)? {
             Starter::AlreadySetUp(schema) => return Ok(InitReport::already_set_up(schema)),
             Starter::Planned(plan, forecast) => (*plan, forecast),
         };
+        if let Some(expected) = params.expected.as_deref() {
+            verify_expected(expected, &plan)?;
+        }
         match params.mode {
             ApplyMode::Preview => Ok(InitReport::scaffolded(ApplyReport::previewed(
                 plan, forecast,
             ))),
             ApplyMode::Apply => {
+                let plan = params.expected.as_deref().cloned().unwrap_or(plan);
+                let vault = plan.vault.clone();
                 let applied = match self
                     .admit_apply(&name, PlanDocument::resolved(plan))?
                     .wait()
@@ -309,7 +355,7 @@ where
                 // admitted, can leave the entry warming over its reconcile;
                 // the reload is then refused not ready with nothing of it run,
                 // and the caller's `vault reload` is what activates the schema.
-                if let Ok(Err(refused)) = self.selected_reload(&params.vault, false) {
+                if let Ok(Err(refused)) = self.selected_reload(&vault, false) {
                     return Ok(InitReport::scaffolded_reload_refused(
                         applied.report,
                         refused,
@@ -340,11 +386,10 @@ where
                     .map_err(BuildRefused::Answered)?
                 {
                     Some(schema) => Err(schema),
-                    None => Ok(observed_fields(
-                        vault,
-                        hold.snapshot(),
-                        hold.content_model(),
-                    )?),
+                    None => Ok((
+                        VaultAddress::resolved(hold.registration().clone()),
+                        observed_fields(vault, hold.snapshot(), hold.content_model())?,
+                    )),
                 };
                 Ok(Built {
                     unsatisfied: Vec::new(),
@@ -355,12 +400,14 @@ where
             })?
             .answer
             .report;
-        let observed = match observed {
+        let (bound, observed) = match observed {
             Ok(observed) => observed,
             Err(schema) => return Ok(Starter::AlreadySetUp(schema)),
         };
+        // The starter pins the registration whose hold supplied its fields,
+        // so a confirmation cannot land it under a registration changed since.
         let authored = AuthoredPlan::new(
-            vault.clone(),
+            bound,
             vec![Operation::new(OperationKind::write_control_file(
                 ControlFile::Schema,
                 starter_schema(&observed),

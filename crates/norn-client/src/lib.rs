@@ -30,6 +30,7 @@ mod find;
 mod get;
 mod grammar;
 pub mod hello;
+mod init;
 mod links;
 mod new;
 mod plan;
@@ -238,6 +239,7 @@ pub fn run(
         .command(links::rewrite_wikilink(client()))
         .command(repair::command(client()))
         .command(apply::command(client()))
+        .command(init::command(client()))
         .command(vault::command(client()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

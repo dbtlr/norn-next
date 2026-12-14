@@ -460,6 +460,9 @@ pub enum PlanFault {
     /// A plan offered as a migration is not the host's exact migration
     /// for the selected registration and control files.
     NotMigration {},
+    /// A plan offered as an init is not the host's exact starter for the
+    /// selected registration and the vault's observed fields.
+    NotInit {},
     /// More than one operation carries one identifier.
     #[non_exhaustive]
     DuplicateId {

@@ -217,3 +217,14 @@ pub async fn confirm<I, R: 'static>(ctx: &Context<I, R>, question: &str) -> Resu
     )
     .await
 }
+
+/// Ask for one line of text, checked by `validator` before it is accepted.
+/// The question has no default: an empty answer reaches the validator, which
+/// decides what it means.
+pub async fn ask<I, R: 'static, V: loomcli_core::Validator>(
+    ctx: &Context<I, R>,
+    question: &str,
+    validator: V,
+) -> Result<V::Output, Error> {
+    loomcli_prompts::text(ctx, loomcli_prompts::TextSettings::new(question), validator).await
+}

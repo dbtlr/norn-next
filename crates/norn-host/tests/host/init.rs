@@ -489,3 +489,100 @@ fn reload_refusal_and_deleted_schema_recovery() {
         "{after:?}"
     );
 }
+
+/// Confirmation applies only the previewed starter of the registration that
+/// was previewed: a stale registration, another root, or any edit to the plan
+/// refuses without writing, even when the vault is selected by name; the exact
+/// plan lands and reloads; a confirmation after the schema stands answers
+/// already set up and writes nothing.
+#[test]
+fn confirmation_applies_only_the_previewed_starter_for_its_registration() {
+    let (_sandbox, vault) = a_vault("host-init-confirm", FILES);
+    let host = vault.host();
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let plan = previewed(
+        host.init(&params(&vault, ApplyMode::Preview))
+            .expect("an init preview answers"),
+    );
+    assert!(
+        matches!(&plan.vault, VaultAddress::Resolved { registration, .. }
+            if registration.name == *vault.name()),
+        "{:?}",
+        plan.vault
+    );
+    let guarded =
+        |mode, expected: ResolvedPlan| host.init(&params(&vault, mode).with_expected(expected));
+    assert_eq!(
+        previewed(guarded(ApplyMode::Preview, plan.clone()).expect("a guarded preview")),
+        plan
+    );
+
+    let mut stale = plan.clone();
+    let VaultAddress::Resolved { registration, .. } = &mut stale.vault else {
+        unreachable!()
+    };
+    registration.poll_backend = Some(norn_wire::PollBackend::Poll);
+    assert_eq!(
+        guarded(ApplyMode::Apply, stale).unwrap_err().code(),
+        &ReasonCode::HostRegistrationChanged
+    );
+    let mut stale_root = plan.clone();
+    stale_root.root = norn_wire::RootIdentity::from_device_and_inode(1, 2);
+    assert_eq!(
+        guarded(ApplyMode::Apply, stale_root).unwrap_err().code(),
+        &ReasonCode::VaultRootChanged
+    );
+    for altered in [
+        {
+            let mut p = plan.clone();
+            p.force = true;
+            p
+        },
+        {
+            let mut p = plan.clone();
+            p.vault = VaultAddress::name(vault.name().clone());
+            p
+        },
+        {
+            let mut p = plan.clone();
+            p.operations[0].kind =
+                OperationKind::write_control_file(ControlFile::Schema, "version: 1\nfields: {}\n");
+            p
+        },
+        {
+            let mut p = plan.clone();
+            p.transitions.clear();
+            p
+        },
+    ] {
+        let refused = guarded(ApplyMode::Apply, altered).expect_err("an altered plan refuses");
+        assert_eq!(
+            refused.code(),
+            &ReasonCode::RequestPlanInvalid,
+            "{refused:?}"
+        );
+        assert!(!vault.path().join(SCHEMA).exists(), "an altered plan wrote");
+    }
+
+    let InitReport::Scaffolded {
+        report,
+        reload_refused,
+        ..
+    } = guarded(ApplyMode::Apply, plan.clone()).expect("the exact plan applies")
+    else {
+        panic!("a confirmed init answered another outcome");
+    };
+    assert!(matches!(*report, ApplyReport::Applied { plan: ref landed, .. } if *landed == plan));
+    assert_eq!(
+        attach::reload_refusal_once_settled(&host, vault.name(), reload_refused),
+        None
+    );
+    assert_eq!(
+        std::fs::read_to_string(vault.path().join(SCHEMA)).expect("the starter landed"),
+        starter_of(&plan)
+    );
+    assert_eq!(
+        guarded(ApplyMode::Apply, plan).expect("a repeated confirmation answers"),
+        InitReport::already_set_up(schema())
+    );
+}

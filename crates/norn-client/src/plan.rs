@@ -93,6 +93,14 @@ impl Approval {
         })
     }
 
+    pub(super) fn dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    pub(super) fn yes(&self) -> bool {
+        self.yes
+    }
+
     pub(super) fn mode(&self) -> ApplyMode {
         if self.yes {
             ApplyMode::Apply

@@ -2054,7 +2054,7 @@ membership rule binds.
 | `norn-config` | Config-directory bytes, and the whole protocol around them: the registry file and the token file, the `0700` creation of the config directory, the `.lock` file each data file is guarded by, the temporary file every write lands in and the sweep that clears a dead writer's, and the directory fsync that makes a rename durable. Beside them, in the same directory: `config.toml`, read only — nothing in the API writes it — and the channel lock file a host holds for its lifetime, taken without blocking and recording nothing. Settings validation also reads the platform ephemeral port range (`/proc/sys/net/ipv4/ip_local_port_range` on Linux, with its default if unreadable; elsewhere, macOS included, the IANA dynamic range 49152–65535, not read live). Its suites carry allows for what they arrange outside that protocol: modes the API never writes, links planted at a name, and residue a dead writer left |
 | `norn-embed` | *Reserved.* The opt-in weight fetch and load, which is not built; the crate reaches no filesystem today |
 | `norn-host` | Its suites' scaffolding, which is the whole of the crate's contact today: generated trees, subprocess probes, and fixtures impersonating external editors and retargets. *Reserved* beside it: the one-shot legacy-cache janitor, which is not built |
-| `norn-client` | *Reserved.* Machine-local effects only: self-update binary replacement and service-unit install |
+| `norn-client` | Machine-local inputs include reading an explicit plan file and checking that an unregistered working directory exists before offering setup. The host owns vault admission and all schema access. Self-update binary replacement and service-unit install remain reserved. |
 | `norn-fixtures`, `norn-testkit` (dev) | Temp trees and harness scaffolding: generated and scratch trees, the Obsidian link probe installed into a vault a person names on the command line or into a scratch tree, the sandbox a process case runs in and the artifact installed into it, this crate's own cross-process lease file, one owner-only process-registry file per supervised run, the process reaper's lock and append-only audit file, the run's output files and the job-summary file a workflow names, and the workspace's own files a gate is the reader of — `clippy.toml`, this document, the regression registry and the corpus data, Cargo configuration files inside the workspace and outside it (workspace ancestors and Cargo home) read by the build-subject guard, and the workspace's own files the suite-manifest digest closes over — the lane, toolchain and lockfile bytes, the certification suites, the recorded baselines and the qualification rules — plus the case probe a qualification record's platform facts are read from, and kernel state under `/proc` (process identity and boot id, recovery counts, cleanup's group-member scan, this process's own executable and descriptor listing, and the host's processor ticks) |
 
 Two notes on that table:
@@ -2417,6 +2417,36 @@ retain the resolved plan's citations, confidence, skipped findings, planning
 conditions, advisory state and continuation. Approval sends that resolved
 plan to `apply` without selecting findings again.
 
+`init` sends `InitParams` for a registered vault, selected by `--vault` or by
+resolving the working directory. `already_set_up` and `schema_elsewhere` need
+no approval. A `scaffolded` preview shares the document commands' approval
+flow, and confirmation sends the same verb again with the previewed plan as
+`expected`, so the host lands that starter or refuses.
+
+When resolution finds no registration, the client checks that the working
+directory exists before offering setup. A dry run or an unflagged run without
+interaction returns a `setup_preview` (exit 0). It includes the directory,
+the host's suggestion, the name to use, the schema marked `not_evaluated`
+and the command to proceed. Nothing is registered. With `--yes`, the client
+registers under the explicit `--name` or the host's current suggestion.
+Interactive setup confirms an explicit name with a default of No. Otherwise
+the operator types a name, checked locally with the `VaultName` grammar.
+An empty answer declines (exit 5). Only a name typed at the prompt is
+offered again after a conflict. An explicit name is never replaced.
+
+The client submits `init` with the resolved registration it just made.
+`set_up` carries the `register` and `init` reports. If the second request
+fails, `registered` keeps the registration on stdout. A host refusal adds
+`init_refused`. A definite refusal can supply a retry command that retains
+an explicit `--yes`. If the host reports a changed or missing registration,
+the original registration report remains a record of the completed step.
+The CLI omits the named retry and directs the operator to resolve the
+original directory again. A lost reply leaves the failure diagnostic on stderr
+and calls for inspection before retrying. Init is never resent automatically.
+Human previews and completed setups suggest turning the schema's commented
+hints into declarations. A declined registration or incomplete setup ends
+with the decline or recovery guidance instead.
+
 `vault migrate` sends `MigrateParams`. An `already_current` report needs no
 approval. A `migrated` report carries a nested `ApplyReport` that shares
 the document commands' preview, default-No prompt and recovery handling.
@@ -2674,7 +2704,7 @@ nothing. Registration still checks the name before writing.
 Every vault operation requires a registration ([ADR
 0033](decisions/0033-every-vault-operation-requires-a-registration.md)): only registered
 vaults attach, and a directory no registered vault contains is registered by `vault
-register`. The planned `init` command will also register a directory during setup. Lazy attach bounds
+register` or by `init`, which registers an unregistered directory before setting it up. Lazy attach bounds
 file-descriptor and watch usage against a measured budget, not an assumed one.
 
 ```mermaid
@@ -4553,10 +4583,16 @@ are read. Otherwise the starter — `version: 1` and one comment per field the v
 carry, with how many carry it and the shapes its values take, read through the describe and
 count builders in process on one held snapshot — is previewed as one `write_control_file`. The
 starter is a pure function of the observed keys, so two previews of an unchanged vault write
-the same bytes. An apply takes no preview from its caller: within the one call it plans the
-starter afresh and sends its own resolved plan to the applier, so a schema another writer
-creates between that planning and the apply refuses it by create exclusivity, and `init`
-answers `already_set_up` rather than a fresh plan that would replace that schema. Once the
+the same bytes. The plan pins the registration whose hold supplied the observed fields, even
+for a name selection. A direct apply plans the starter within the one call and sends its own
+resolved plan to the applier. An optional `expected` carries a complete resolved plan as a
+precondition in either mode: the host plans the starter again only to compare the whole plan,
+then sends the supplied plan itself. A stale registration returns
+`host/registration-changed`, another root identity `vault/root-changed`, and any other
+difference, such as a starter whose observed fields changed, `request/plan-invalid`
+(`not_init`). A schema another writer creates between that planning and the apply refuses it
+by create exclusivity, and `init` answers `already_set_up` rather than a fresh plan that would
+replace that schema; a schema standing before a confirmation is answered the same way. Once the
 write lands, `init` reloads the vault as `vault reload` does, since the watcher's control-file
 facts are discarded and init is the caller's explicit act on the schema; a reload that refuses
 is answered beside the landing, so the caller still learns the write landed. The starter
