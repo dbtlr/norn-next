@@ -1,4 +1,4 @@
-# Connecting an MCP client to norn
+# <img src="../icons/app.svg" width="40" alt=""> Connect an MCP client to Norn
 
 `norn serve` hosts your registered vaults on a loopback port. Besides its own
 wire route, it serves the Model Context Protocol (MCP) at `POST /mcp`. Any
@@ -166,6 +166,41 @@ Ten verbs change a vault or the registry, and each has two tools:
 The verbs are `apply`, `set`, `edit`, `new`, `move`, `delete`, `rewrite_wikilink`,
 `repair`, `init` and `vault_migrate`. The tool's name decides the mode, so the tools
 take no `mode` argument. A call that supplies one is refused.
+
+### Preview a move and apply the reviewed plan
+
+For the [reading list example](../README.md#what-else-changes-when-i-move-an-article),
+call `move_preview` with these arguments.
+
+```json
+{
+  "vault": {"by": "name", "name": "notes"},
+  "from": "articles/night-trains.md",
+  "to": "archive/night-trains.md"
+}
+```
+
+Review the move in `structuredContent.report.plan.operations`. Each
+operation’s `cascade` lists the planned link rewrites. Before asking for
+approval, report every warning in `structuredContent.report.forecast.links`.
+Use each warning’s `link` to identify the document and address, and its
+`advisory` to explain the effect.
+
+| Advisory | What to tell the user |
+| --- | --- |
+| `skipped_*` | Norn will leave a link unchanged. Explain why it skipped the rewrite. |
+| `made_ambiguous` | The link will match several documents. |
+| `retargeted` | The link text stays the same. Its possible destinations may change, and the link may remain ambiguous. Verify the matches before reporting a specific change. |
+| `left_broken` | The link will have no target after the change. |
+
+In this example, the cascade lists both rewrites and the forecast has no
+link warnings. If the same wikilink also appears in frontmatter, Norn can
+rewrite the body link while leaving the frontmatter link unchanged. In
+that case, the same address appears in both lists.
+
+To apply the exact change you reviewed, pass `structuredContent.report.plan`
+intact as the `plan` argument to `apply`. Calling `move` with the original
+arguments plans a new move and writes it immediately.
 
 ### Groups and hints
 

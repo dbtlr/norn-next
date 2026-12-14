@@ -1,5 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72" fill="none">
-  <rect width="72" height="72" rx="14" fill="#0F1419"/>
-  <path d="M23 55 L23 31 Q23 18 36 18 Q49 18 49 31" stroke="#E8E4DC" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M49 31 L49 55" stroke="#5B8CB8" stroke-width="10" stroke-linecap="round"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" stroke-linecap="round" stroke-linejoin="round" width="32" height="32" role="img" aria-label="Norn"><rect width="16" height="16" rx="3" fill="#faf7e9"></rect><path d="M5.622 2.1H7.722L6.534 8.7H4.434Z" fill="#493488"/><path d="M3.894 11.7H5.994L5.598 13.9H3.498Z" fill="#493488"/><path d="M10.478 2.9H12.578L12.326 4.3H10.226Z" fill="#493488"/><path d="M9.686 7.3H11.786L10.598 13.9H8.498Z" fill="#493488"/><path d="M1.718 4.9H4.518L4.194 6.7H1.394Z" fill="#11674f"/><path d="M7.818 4.9H14.318L13.994 6.7H7.494Z" fill="#11674f"/><path d="M1.826 9.3H8.726L8.402 11.1H1.502Z" fill="#11674f"/><path d="M12.026 9.3H14.226L13.902 11.1H11.702Z" fill="#11674f"/><path d="M10.7 1.5L13.1 2.1L12.5 3.6L10.1 3Z" fill="#d94129"/></svg>
