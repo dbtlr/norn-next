@@ -92,8 +92,8 @@ sleeper trains. Hybrid search combines that ranking with full-text results.
 
 The current `norn serve` build provides full-text search only. The default
 [hybrid mode](docs/cli.md#search-documents) uses whichever methods are
-available. Requesting `--mode semantic` on this build reports that the
-vector engine is unavailable.
+available. Requesting `--mode semantic` returns `engine/not-enabled` because
+this build has no semantic engine.
 
 ## What else changes when I move an article?
 

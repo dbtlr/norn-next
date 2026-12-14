@@ -180,10 +180,14 @@ call `move_preview` with these arguments.
 }
 ```
 
-Review the proposed move and link rewrites in the forecast. To apply the
-exact change you reviewed, pass `structuredContent.report.plan` intact as
-the `plan` argument to `apply`. Calling `move` with the original arguments
-instead plans a new move and writes it immediately.
+Review the move in `structuredContent.report.plan.operations`. Each
+operation’s `cascade` lists its link rewrites. In this example, both
+rewrites appear there even though `report.forecast.links` is empty.
+That list holds link warnings.
+
+To apply the exact change you reviewed, pass `structuredContent.report.plan`
+intact as the `plan` argument to `apply`. Calling `move` with the original
+arguments plans a new move and writes it immediately.
 
 ### Groups and hints
 
