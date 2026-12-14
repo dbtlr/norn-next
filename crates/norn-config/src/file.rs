@@ -198,6 +198,16 @@ impl<S> Stored<S> {
         (self.load)(&self.path, bytes.as_deref(), self.sensitivity)
     }
 
+    /// The value the file holds, or `None` when nothing is at its name: what
+    /// [`read`](Self::read) folds into the value a first run starts from.
+    /// Never writes, and refuses what a read refuses.
+    pub(crate) fn read_present(&self) -> Result<Option<S>, ConfigError> {
+        let Some(bytes) = read(&self.path, self.sensitivity, self.capped)? else {
+            return Ok(None);
+        };
+        (self.load)(&self.path, Some(&bytes), self.sensitivity).map(Some)
+    }
+
     /// Read the file, hand the reading to `apply`, and write back what `apply`
     /// leaves behind — all under one exclusive lock.
     ///

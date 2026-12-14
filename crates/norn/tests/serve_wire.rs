@@ -926,3 +926,6 @@ mod search_cli;
 
 #[path = "serve_wire/plan_cli.rs"]
 mod plan_cli;
+
+#[path = "serve_wire/doctor_cli.rs"]
+mod doctor_cli;

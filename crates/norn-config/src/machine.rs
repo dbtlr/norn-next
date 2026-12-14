@@ -32,7 +32,44 @@ pub mod tokens;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use crate::Channel;
+use crate::error::{ConfigError, io};
+use crate::{Channel, ConfigDirs};
+
+/// Whether the channel's config directory stands, as `doctor` reports the
+/// installation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigDirectory {
+    /// A directory is at the name, or a link that resolves to one.
+    Present,
+    /// Nothing is at the name.
+    Absent,
+    /// Something other than a directory is at the name.
+    NotADirectory,
+}
+
+/// The config directory's state. Looks only: creates nothing. A link at the
+/// name that points at nothing is refused as state that moved rather than
+/// read as a first run.
+#[allow(clippy::disallowed_methods)] // Config-directory state: this crate owns it.
+pub fn config_directory(dirs: &ConfigDirs) -> Result<ConfigDirectory, ConfigError> {
+    let path = dirs.config_dir();
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(ConfigDirectory::Present),
+        Ok(_) => Ok(ConfigDirectory::NotADirectory),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => Err(ConfigError::DanglingSymlink {
+                    path: path.to_path_buf(),
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(ConfigDirectory::Absent)
+                }
+                Err(error) => Err(io("checking the config directory at", path, error)),
+            }
+        }
+        Err(error) => Err(io("reading the type of", path, error)),
+    }
+}
 
 /// The port a released host listens on by default.
 ///

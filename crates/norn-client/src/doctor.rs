@@ -1,0 +1,534 @@
+//! `norn doctor`: the installation half this client checks on its own
+//! machine surface, beside the registry half the host answers.
+//!
+//! **Read only, and never a launch.** `doctor` looks at the channel's config
+//! directory and token file without creating either, then dials the
+//! endpoint connect-only ([`Reach::ConnectOnly`]) whatever the options: a
+//! host that is not running is a finding, not something to start so that the
+//! check passes. A verified connection carries one `doctor_registry`
+//! request, a read. Nothing here changes a registration, a token or a vault,
+//! and `doctor` takes no `--vault`.
+//!
+//! **Two reports.** The JSON answer is
+//! `{"installation":{…},"registry":{…}}`. The registry half is either
+//! `{"state":"reported","report":…}`, holding the host's report exactly as
+//! native and MCP callers read it, or `{"state":"unavailable","reason":…}`
+//! saying why it was not read. A host refusal keeps its envelope and class
+//! beside the reason.
+//!
+//! **The exit follows the registry half.** A reported registry exits 0,
+//! whatever problems it names: the operator asked what stands and was told.
+//! An unreachable host or an unresolved endpoint exits 24 with the whole
+//! report on stdout, and a host refusal exits as its class does. Model and
+//! weight checks belong with the real-model runtime, not here.
+
+use std::time::Instant;
+
+use loomcli_core::{Command, Context, Error, FailureFacts, NoInputs, ValueResult, ViewContext};
+use norn_config::ConfigDirs;
+use norn_config::machine::tokens::{self, Presence};
+use norn_config::machine::{ConfigDirectory, config_directory};
+use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, record, report_views};
+use norn_wire::{
+    DoctorRegistryParams, DoctorRegistryReport, ErrorEnvelope, FaultClass, HelloLaunch,
+    RegistryProblem, RegistrySanity, Verb,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::connect::Reach;
+use super::dispatch::{self, Client, Effect, Unreachable};
+use super::vault::{data, roll_up_lines};
+use super::{Globals, usage};
+
+/// The composite answer: what this machine holds, and what the host said.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Doctor {
+    installation: Installation,
+    registry: RegistryHalf,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Installation {
+    config_directory: DirectoryCheck,
+    token_file: TokenCheck,
+    endpoint: EndpointCheck,
+}
+
+/// The channel's config directory and what stands at its name.
+#[derive(Clone, Debug, Serialize)]
+struct DirectoryCheck {
+    path: String,
+    #[serde(flatten)]
+    state: DirectoryState,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum DirectoryState {
+    Present,
+    Absent,
+    NotADirectory,
+    Refused { reason: String },
+}
+
+/// Whether the token file carries a token to dial with. Never a secret.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum TokenCheck {
+    Absent,
+    Empty,
+    Ready,
+    Refused { reason: String },
+}
+
+/// Whether a verified host of this build answers at the endpoint.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum EndpointCheck {
+    Verified {
+        address: String,
+        build: String,
+        launch: HelloLaunch,
+    },
+    Unavailable {
+        address: String,
+        reason: String,
+    },
+    /// The settings could not be read, so no endpoint is known.
+    Unresolved {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum RegistryHalf {
+    Reported {
+        report: DoctorRegistryReport,
+    },
+    Unavailable {
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<ErrorEnvelope>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        class: Option<FaultClass>,
+    },
+}
+
+impl RegistryHalf {
+    fn unavailable(reason: impl Into<String>) -> Self {
+        RegistryHalf::Unavailable {
+            reason: reason.into(),
+            error: None,
+            class: None,
+        }
+    }
+}
+
+const UNREACHED: &str = "The registry is read from a running host, and no verified host \
+    answered. doctor never starts one.";
+const UNRESOLVED: &str = "The settings could not be read, so no host was asked.";
+
+impl DirectoryCheck {
+    fn of(dirs: &ConfigDirs) -> Self {
+        DirectoryCheck {
+            path: dirs.config_dir().to_string_lossy().into_owned(),
+            state: match config_directory(dirs) {
+                Ok(ConfigDirectory::Present) => DirectoryState::Present,
+                Ok(ConfigDirectory::Absent) => DirectoryState::Absent,
+                Ok(ConfigDirectory::NotADirectory) => DirectoryState::NotADirectory,
+                Err(error) => DirectoryState::Refused {
+                    reason: error.to_string(),
+                },
+            },
+        }
+    }
+}
+
+impl TokenCheck {
+    fn of(dirs: &ConfigDirs) -> Self {
+        match tokens::presence(dirs) {
+            Ok(Presence::Absent) => TokenCheck::Absent,
+            Ok(Presence::Empty) => TokenCheck::Empty,
+            Ok(Presence::Ready) => TokenCheck::Ready,
+            Err(error) => TokenCheck::Refused {
+                reason: error.to_string(),
+            },
+        }
+    }
+}
+
+pub(super) fn command(client: Client) -> Command<NoInputs, ValueResult<Doctor>> {
+    Command::new("doctor")
+        .description("Check this installation and report the registry's health.")
+        .extend([HELP_COMMAND.value(
+            HelpCommandFacts::new()
+                .details(
+                    "Checks the config directory, the token file and whether a verified \
+                     host answers at the endpoint, then shows the host's registry report. \
+                     With no host running, the installation checks still answer and the \
+                     registry report says why it is unavailable (exit 24). doctor never \
+                     starts a host, changes nothing and takes no --vault. \
+                     See norn --help for global options.",
+                )
+                .examples([
+                    CommandExample::new("doctor"),
+                    CommandExample::new("doctor --format json"),
+                ]),
+        )])
+        .result(report_views(diagnosed, Doctor::clone))
+        .action(move |ctx: Context<NoInputs, ValueResult<Doctor>>| {
+            let client = client.clone();
+            async move {
+                let globals = ctx.globals::<Globals>()?;
+                if globals.vault.is_some() {
+                    return Err(usage(
+                        "doctor reads the whole installation and takes no vault. Remove --vault.",
+                    ));
+                }
+                let (doctor, code) = diagnose(&client, &ctx, &globals).await?;
+                ctx.out.results(doctor).await?;
+                client.finish(&ctx, code).await?;
+                Ok(())
+            }
+        })
+}
+
+/// Run every check, then ask a verified host for the registry half.
+async fn diagnose<I, R>(
+    client: &Client,
+    ctx: &Context<I, R>,
+    globals: &Globals,
+) -> Result<(Doctor, u8), Error> {
+    let began = Instant::now();
+    let dirs = Client::dirs(ctx)?;
+    let config_directory = DirectoryCheck::of(&dirs);
+    let token_file = TokenCheck::of(&dirs);
+    let installation = |endpoint| Installation {
+        config_directory,
+        token_file,
+        endpoint,
+    };
+    let address = match client.endpoint(ctx, globals, &dirs).await? {
+        Ok(address) => address,
+        Err(settings) => {
+            return Ok(installation(EndpointCheck::Unresolved {
+                reason: settings.to_string(),
+            })
+            .unavailable(UNRESOLVED));
+        }
+    };
+    let mut link = match client
+        .open(ctx, globals, began, dirs, address, Reach::ConnectOnly)
+        .await
+    {
+        Ok(link) => link,
+        Err(Unreachable::Local(error)) => return Err(error),
+        Err(Unreachable::Host(reason)) => {
+            return Ok(installation(EndpointCheck::Unavailable {
+                address: address.to_string(),
+                reason: reason.message,
+            })
+            .unavailable(UNREACHED));
+        }
+    };
+    let facts = link.facts();
+    let verified = installation(EndpointCheck::Verified {
+        address: address.to_string(),
+        build: facts.build().to_owned(),
+        launch: facts.launch(),
+    });
+    verified.with_registry(
+        link.answer(
+            Verb::DoctorRegistry,
+            &DoctorRegistryParams::new(),
+            None,
+            Effect::Reads,
+        )
+        .await,
+    )
+}
+
+impl Installation {
+    fn unavailable(self, reason: &str) -> (Doctor, u8) {
+        (
+            Doctor {
+                installation: self,
+                registry: RegistryHalf::unavailable(reason),
+            },
+            24,
+        )
+    }
+
+    // A lost registry reply does not undo the completed endpoint check.
+    fn with_registry(
+        self,
+        answer: Result<Result<DoctorRegistryReport, ErrorEnvelope>, Error>,
+    ) -> Result<(Doctor, u8), Error> {
+        let (registry, code) = match answer {
+            Ok(Ok(report)) => (RegistryHalf::Reported { report }, 0),
+            Ok(Err(error)) => {
+                let code = dispatch::exit(&error, Effect::Reads);
+                let registry = RegistryHalf::Unavailable {
+                    reason: error.message().to_owned(),
+                    class: Some(error.fault_class()),
+                    error: Some(error),
+                };
+                (registry, code)
+            }
+            Err(error) => {
+                let Some(failure) = error.downcast_failure::<dispatch::Unavailable>() else {
+                    return Err(error);
+                };
+                return Ok(self.unavailable(failure.message()));
+            }
+        };
+        Ok((
+            Doctor {
+                installation: self,
+                registry,
+            },
+            code,
+        ))
+    }
+}
+
+// ---- human view ---------------------------------------------------------
+
+fn diagnosed(doctor: &Doctor, ctx: &ViewContext) -> Result<String, Error> {
+    let installation = &doctor.installation;
+    let directory = &installation.config_directory;
+    let entries = [
+        (
+            "Config directory",
+            format!(
+                "{} ({})",
+                literal(&directory.path),
+                directory_words(&directory.state)
+            ),
+        ),
+        ("Token file", token_words(&installation.token_file)),
+        ("Endpoint", endpoint_words(&installation.endpoint)),
+    ];
+    let mut text = String::from("Installation\n");
+    text.push_str(&record("Config directory", &entries, ctx)?);
+    text.push_str("\nRegistry\n");
+    text.push_str(&registry_lines(&doctor.registry));
+    Ok(text)
+}
+
+fn directory_words(state: &DirectoryState) -> String {
+    match state {
+        DirectoryState::Present => "present".to_owned(),
+        DirectoryState::Absent => "absent".to_owned(),
+        DirectoryState::NotADirectory => "not a directory".to_owned(),
+        DirectoryState::Refused { reason } => format!("refused: {}", literal(reason)),
+    }
+}
+
+fn token_words(check: &TokenCheck) -> String {
+    match check {
+        TokenCheck::Absent => {
+            "absent: the host writes the first token when it first starts".to_owned()
+        }
+        TokenCheck::Empty => "present, holding no token".to_owned(),
+        TokenCheck::Ready => "present, holding a token to connect with".to_owned(),
+        TokenCheck::Refused { reason } => format!("refused: {}", literal(reason)),
+    }
+}
+
+fn endpoint_words(check: &EndpointCheck) -> String {
+    match check {
+        EndpointCheck::Verified {
+            address,
+            build,
+            launch,
+        } => {
+            let started = match launch {
+                HelloLaunch::Explicit => "started explicitly",
+                HelloLaunch::Auto => "started automatically",
+            };
+            format!(
+                "{} answers: a verified host, {started}, build {}",
+                literal(address),
+                literal(build)
+            )
+        }
+        EndpointCheck::Unavailable { address, reason } => {
+            format!("{} unavailable: {}", literal(address), literal(reason))
+        }
+        EndpointCheck::Unresolved { reason } => {
+            format!("unresolved: {}", literal(reason))
+        }
+    }
+}
+
+fn registry_lines(registry: &RegistryHalf) -> String {
+    let report = match registry {
+        RegistryHalf::Reported { report } => report,
+        RegistryHalf::Unavailable { reason, class, .. } => {
+            let class = class
+                .map(|class| format!(" ({})", json!(class).as_str().unwrap_or_default()))
+                .unwrap_or_default();
+            return format!("Report unavailable{class}: {}\n", literal(reason));
+        }
+    };
+    let value = json!(report);
+    let mut text = roll_up_lines(&value["roll_up"]);
+    match &report.registry {
+        RegistrySanity::Sound { .. } => text.push_str("Registry: sound\n"),
+        RegistrySanity::Problems { problems, .. } => {
+            for problem in problems {
+                text.push_str(&problem_line(problem));
+            }
+        }
+        _ => text.push_str(&format!("Registry: {}\n", data(&value["registry"]))),
+    }
+    for engine in value["engines"].as_array().into_iter().flatten() {
+        text.push_str(&engine_line(engine));
+    }
+    text
+}
+
+fn problem_line(problem: &RegistryProblem) -> String {
+    let names = |aliases: &norn_wire::NameSet| {
+        aliases
+            .names()
+            .iter()
+            .map(|name| literal(name.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match problem {
+        RegistryProblem::DuplicateRoot { aliases, .. } => {
+            format!("Problem: duplicate root: {}\n", names(aliases))
+        }
+        RegistryProblem::SharedSchema { aliases, .. } => {
+            format!("Problem: shared schema: {}\n", names(aliases))
+        }
+        RegistryProblem::RootUnreadable { name, detail, .. } => format!(
+            "Problem: root unreadable: {}: {}\n",
+            literal(name.as_str()),
+            literal(detail)
+        ),
+        RegistryProblem::RootMissing { name, .. } => {
+            format!("Problem: root missing: {}\n", literal(name.as_str()))
+        }
+        other => format!("Problem: {}\n", data(&json!(other))),
+    }
+}
+
+/// One vault's engine: the delivered section and the slot's state, each with
+/// any detail it carries shown as data.
+fn engine_line(engine: &Value) -> String {
+    let words = |value: &Value| {
+        let mut fields = value.clone();
+        let state = fields
+            .as_object_mut()
+            .and_then(|fields| fields.remove("state"))
+            .and_then(|state| state.as_str().map(|s| literal(&s.replace('_', " "))))
+            .unwrap_or_default();
+        match fields.as_object() {
+            Some(rest) if !rest.is_empty() => format!("{state} {}", data(&fields)),
+            _ => state,
+        }
+    };
+    format!(
+        "Engine: {}: section {}, engine {}\n",
+        literal(engine["name"].as_str().unwrap_or_default()),
+        words(&engine["section"]),
+        words(&engine["engine"])
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unreached() -> Doctor {
+        Doctor {
+            installation: Installation {
+                config_directory: DirectoryCheck {
+                    path: "/test/config/norn\u{1b}[31m".to_owned(),
+                    state: DirectoryState::Absent,
+                },
+                token_file: TokenCheck::Absent,
+                endpoint: EndpointCheck::Unavailable {
+                    address: "127.0.0.1:47001".to_owned(),
+                    reason: "no host is listening".to_owned(),
+                },
+            },
+            registry: RegistryHalf::unavailable(UNREACHED),
+        }
+    }
+
+    /// The machine shape: two halves, each tagged by state, with no field a
+    /// reachable host would fill.
+    #[test]
+    fn an_unreached_host_is_two_tagged_halves() {
+        let value = serde_json::to_value(unreached()).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "installation": {
+                    "config_directory": {"path": "/test/config/norn\u{1b}[31m", "state": "absent"},
+                    "token_file": {"state": "absent"},
+                    "endpoint": {
+                        "state": "unavailable",
+                        "address": "127.0.0.1:47001",
+                        "reason": "no host is listening",
+                    },
+                },
+                "registry": {"state": "unavailable", "reason": UNREACHED},
+            })
+        );
+    }
+
+    #[test]
+    fn losing_the_registry_reply_preserves_the_completed_installation_checks() {
+        let installation = Installation {
+            endpoint: EndpointCheck::Verified {
+                address: "127.0.0.1:47001".to_owned(),
+                build: "local".to_owned(),
+                launch: HelloLaunch::Explicit,
+            },
+            ..unreached().installation
+        };
+        let lost = dispatch::unavailable("The doctor_registry answer was lost.");
+        let (doctor, code) = installation.with_registry(Err(lost)).unwrap();
+        let report = json!(doctor);
+        assert_eq!(code, 24);
+        assert_eq!(report["installation"]["endpoint"]["state"], "verified");
+        assert_eq!(report["registry"]["state"], "unavailable");
+        assert_eq!(
+            report["registry"]["reason"],
+            "The doctor_registry answer was lost."
+        );
+    }
+
+    #[test]
+    fn problems_and_engines_render_as_data() {
+        let name = |text: &str| norn_wire::VaultName::new(text).unwrap();
+        let missing = problem_line(&RegistryProblem::root_missing(name("notes")));
+        assert_eq!(missing, "Problem: root missing: notes\n");
+        let unreadable = problem_line(&RegistryProblem::root_unreadable(
+            name("notes"),
+            "denied\u{1b}[2J",
+        ));
+        assert!(!unreadable.contains('\u{1b}'), "{unreadable:?}");
+        let line = engine_line(&json!({
+            "name": "notes",
+            "section": {"state": "malformed", "detail": "bad"},
+            "engine": {"state": "self_disabled", "detail": "gone"},
+        }));
+        assert_eq!(
+            line,
+            format!(
+                "Engine: notes: section malformed {}, engine self disabled {}\n",
+                data(&json!({"detail": "bad"})),
+                data(&json!({"detail": "gone"}))
+            )
+        );
+    }
+}

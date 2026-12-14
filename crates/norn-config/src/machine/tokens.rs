@@ -431,6 +431,30 @@ pub fn read(dirs: &ConfigDirs) -> Result<Tokens, ConfigError> {
     stored(dirs).read()
 }
 
+/// Whether the token file is there and carries a token a dialer presents,
+/// as `doctor` reports the installation. Carries no secret.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Presence {
+    /// Nothing is at the file's name. The host mints the first token at its
+    /// first start.
+    Absent,
+    /// The file is there and holds no token.
+    Empty,
+    /// The file holds a token a dialer presents.
+    Ready,
+}
+
+/// The token file's [`Presence`]. Never writes, and refuses what [`read`]
+/// refuses: a file or directory the group or the world can reach, a link at
+/// the name, a file that does not read.
+pub fn presence(dirs: &ConfigDirs) -> Result<Presence, ConfigError> {
+    Ok(match stored(dirs).read_present()? {
+        None => Presence::Absent,
+        Some(tokens) if tokens.dialer_token().is_some() => Presence::Ready,
+        Some(_) => Presence::Empty,
+    })
+}
+
 /// Read the token file, hand it to `apply`, and write back what `apply`
 /// leaves.
 ///

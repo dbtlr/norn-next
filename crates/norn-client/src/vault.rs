@@ -534,25 +534,29 @@ fn standing(report: &StatusReport, _: &ViewContext) -> Result<String, Error> {
                 text.push_str(&format!("Warning: {}\n", data(advisory)));
             }
         }
-        StatusReport::RollUp { .. } => {
-            let roll_up = &value["roll_up"];
-            let count = |key: &str| roll_up[key].as_u64().unwrap_or_default();
-            text.push_str(&format!(
-                "Vaults: {} (ready {}, warming {}, untrusted {}, parked {}, unattached {})\n",
-                count("vaults"),
-                count("ready"),
-                count("warming"),
-                count("untrusted"),
-                count("parked"),
-                count("unattached"),
-            ));
-            for attention in roll_up["attention"].as_array().into_iter().flatten() {
-                text.push_str(&attention_line(attention));
-            }
-        }
+        StatusReport::RollUp { .. } => text.push_str(&roll_up_lines(&value["roll_up"])),
         _ => text.push_str(&format!("{}\n", data(&value))),
     }
     Ok(text)
+}
+
+/// The registry roll-up's counts and attention reasons, as `vault status`
+/// and `doctor` show it. `roll_up` is the roll-up as JSON.
+pub(super) fn roll_up_lines(roll_up: &Value) -> String {
+    let count = |key: &str| roll_up[key].as_u64().unwrap_or_default();
+    let mut text = format!(
+        "Vaults: {} (ready {}, warming {}, untrusted {}, parked {}, unattached {})\n",
+        count("vaults"),
+        count("ready"),
+        count("warming"),
+        count("untrusted"),
+        count("parked"),
+        count("unattached"),
+    );
+    for attention in roll_up["attention"].as_array().into_iter().flatten() {
+        text.push_str(&attention_line(attention));
+    }
+    text
 }
 
 // ---- reload ------------------------------------------------------------
@@ -693,6 +697,6 @@ fn attention_line(attention: &Value) -> String {
 }
 
 /// A nested report value as data: JSON text, quoted for the terminal.
-fn data(value: &Value) -> String {
+pub(super) fn data(value: &Value) -> String {
     literal(&value.to_string())
 }
