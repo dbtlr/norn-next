@@ -17,6 +17,7 @@
 //! derived stores' projections. [`churn`] drives seeded filesystem workloads.
 //! [`attestation`] reads induced-failure arm records across process death.
 //! [`invalidation`] checks watcher invalidation-root reachability.
+//! [`memory_plan`] is the planning workload both memory lanes run.
 //!
 //! Measurement helpers live in [`counters`], [`heap`], [`image`], [`explain`],
 //! [`work`], [`scale`], [`process`], [`readings`], and [`build_subject`].
@@ -37,6 +38,7 @@ pub mod image;
 pub mod invalidation;
 pub mod invariants;
 pub mod isolation;
+pub mod memory_plan;
 pub mod obsidian_probe;
 mod poll;
 #[cfg(unix)]

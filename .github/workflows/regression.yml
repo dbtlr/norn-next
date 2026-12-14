@@ -437,52 +437,55 @@ jobs:
   # A real gate. Resident-set subjects run as children under the testkit's
   # process harness, which reads the peak the kernel accounted to each child.
   # A peak read off the test process would include cargo's runner and every
-  # case beside it. The fixture, walker and host subjects face a checked-in
-  # ceiling at the ~2k-document realistic profile and a ratio, at profiles under
-  # 5k documents. A subject whose cost could grow with the vault is paired
-  # across the 300-document and ~2k-document profiles; a read is paired with the
-  # attach-only peak at the same profile, which cancels the attach and leaves
-  # the read. The ratio is the sharp instrument — a ceiling passes anything
-  # that fits under it, and a ratio fails the moment its two readings stop
-  # moving together. Their readings are in each crate's tests/baselines/mod.rs.
-  # The store's retained-count RSS case instead pairs 512 and 4096 documents
-  # with a ceiling and an absolute growth bound, also in its crate's tests/baselines/mod.rs.
-  # Every bar is authored and moves only by a reviewed edit.
+  # case beside it. The fixture and walker subjects face a checked-in ceiling
+  # at the ~2k-document realistic profile and a ratio, at profiles under 5k
+  # documents. A subject whose cost could grow with the vault is paired across
+  # the 300-document and ~2k-document profiles. The ratio is the sharp
+  # instrument — a ceiling passes anything that fits under it, and a ratio
+  # fails the moment its two readings stop moving together. The store's
+  # retained-count RSS case instead pairs 512 and 4096 documents with a ceiling
+  # and an absolute growth bound. Readings are in each crate's
+  # tests/baselines/mod.rs, or beside the serving suite's own bars. Every bar is
+  # authored and moves only by a reviewed edit.
   #
   # These cases live in this full-regression job alone. They are `#[ignore]`d
   # with a `memory-lane case:` reason so the build job's workspace suite does not run
   # them: a measurement running beside every other test measures those tests
-  # too, and "build and test" stays free of measurement. The step asks the
-  # target for its ignored cases wholesale, which is why the >=5k cases are a
-  # separate target (`memory_soak`) rather than a second reason in this one —
-  # otherwise this lane would run certify.yml's wall-clock assertion. The script
-  # is what makes that wholesale run fail when it ran nothing.
+  # too, and "build and test" stays free of measurement. Each step asks its
+  # target for its ignored cases wholesale, and the script is what makes that
+  # wholesale run fail when it ran nothing.
   #
-  # The subjects include the fixture generator, the norn-fs streaming walk,
-  # the store's retained counts and link-health heap, and a host attaching a
-  # generated vault — the first subject that measures a
-  # whole vault's worth of work, where the generator and the walk each measure
-  # one pass over a tree — and a host running the read mix over the vault it
-  # attached. The read mix is one child that runs eight shapes through the
-  # host's read verbs, each under its own live hold: a find under a predicate,
-  # sorted and paged, a count by field, a get with suffix resolve, links-to,
-  # backlinks, a validate narrowed by a path part, lexical search and
-  # describe. The kernel reports one peak per child, so the read's resident-set
-  # bars hold the highest peak any shape reached, over the attach beneath
-  # them. The store's link-health heap bar instead compares five hub-link shapes
-  # at 5k and 50k links in its own allocator-isolated binary. The read's heap bar
-  # is the child's own count: the test binary's
-  # global allocator counts the live heap, the child marks it once the attach
-  # is ready, and a child at each bounded memory profile reports the most the shapes
-  # raised it. The bar bounds in bytes how far the ~2k reading may exceed the
-  # 300-document one, so an eight-byte id kept for every document fails it,
-  # where a whole-process peak absorbs whole rows. The reading is a
-  # high-water, so a retention built after the find's pages are gone shows
-  # only once it climbs past them. A child that attaches adopts a tree its
+  # The serving step measures a real `norn serve` attaching, reading and
+  # planning over a generated vault, each server's peak above the least of
+  # three null servers of the same binary that listen without a registration.
+  # Each is held to a ceiling at both profiles, the attach is paired across them
+  # in bytes and as a ratio, and the read mix is held as a ratio over the attach
+  # at ~2k. Every server is held to the work it did: the attachment to every
+  # document its tree holds, the read mix to the rows each of its eight shapes
+  # answers (a find under a predicate, sorted and paged, a count by field, a get
+  # with suffix resolve, links-to, backlinks, a validate narrowed by a path
+  # part, lexical search and describe), and the planning workload to the
+  # targets each write lands (repair, set, move and delete, previewed and
+  # applied). The kernel reports one peak per server, so the read's and the
+  # plan's bars hold the highest peak any request reached, over the attach.
+  #
+  # The host step keeps what a process cannot show from outside. Its children
+  # run the same eight read shapes, against their own targets, and the same
+  # planning workload in a host, and the test binary's
+  # global allocator counts the live heap: a child marks it once the attach is
+  # ready, and a child at each profile reports the most its workload raised it.
+  # Those bars bound in bytes how far the ~2k reading may exceed the
+  # 300-document one, so an eight-byte id kept for every document fails the
+  # read's, where a whole-process peak absorbs whole rows. The readings are
+  # high-waters, so a retention built after the find's pages are gone shows
+  # only once it climbs past them. The host step also bars the fixed cost of a
+  # host with an empty attach over its executable, which a listening server
+  # without a registration does not measure, plus the hub write's heap, the
+  # plan's document-size pairs and dense derivation. The store's link-health
+  # heap bar compares five hub-link shapes at 5k and 50k links in its own
+  # allocator-isolated binary. A child or server that attaches adopts a tree its
   # parent generated, so what the kernel accounts to it is the attachment and
   # not the generation.
-  # The >=5k scale and the recorded peak-memory readings stay in certify.yml,
-  # where a clock is legal to read.
   memory:
     name: full memory invariant
     runs-on: ubuntu-latest

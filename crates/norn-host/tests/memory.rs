@@ -1,25 +1,24 @@
-//! The full-regression memory bars for attachment and for a read: what attaching a
-//! vault costs, and what reading it through a live hold adds, measured rather
-//! than asserted, at the bounded memory profiles.
+//! The full-regression in-process memory bars: what a host attaching a vault,
+//! reading it and planning over it holds on the heap, and what an empty attach
+//! costs a process, measured rather than asserted, at the bounded memory
+//! profiles.
 //!
-//! Peak memory is a function of the working set, not of vault size. Attachment
-//! is the first subject in this workspace that statement can be measured
-//! against over a whole vault, and it holds it for a reason that is in its own
-//! code: the heal walks the tree in a stream and commits what it derives in
-//! bounded changesets, so what stays resident is one changeset rather than the
-//! vault's facts.
+//! Peak memory is a function of the working set, not of vault size. The heal
+//! walks the tree in a stream and commits what it derives in bounded
+//! changesets, so what stays resident is one changeset rather than the vault's
+//! facts, and a read or a plan holds a page's rows or its operations rather
+//! than the vault's.
 //!
-//! Two instruments, both counts and neither a clock. A **ceiling** holds how
-//! far the ~2k-document `realistic` profile's attach raises its child's peak
-//! above the null child's under a checked-in number. A **flatness pair** holds
-//! the 300-document `ambiguous` profile's peak and `realistic`'s two ways: in
-//! bytes, by how far the larger may exceed the smaller, and as a ratio. The
-//! pair is the sharper instrument: a ceiling passes anything that fits under
-//! it, and a pair fails the moment two scales stop moving together. Both
-//! profiles are under 5k documents, so both are this lane's work under ADR
-//! 0004's by-kind split.
+//! **The resident-set ceilings for attach, read and plan are not here.** They
+//! run on a real `norn serve` in `norn`'s `serve_memory` suite, over the same
+//! profiles, the same eight read shapes against its own targets and pinned
+//! answers, and the same planning workload
+//! ([`memory_plan`]), beside the attach flatness pair and the read-over-attach
+//! ratio. What stays here is what that process cannot read: the live heap a
+//! read or a plan raises, counted by this binary's allocator, and the fixed
+//! cost of a host with an empty attach.
 //!
-//! **A read is held four ways, over one read mix.** A child attaches a
+//! **A read is held two ways, over one read mix.** A child attaches a
 //! profile, keeps it attached, and runs the mix's eight shapes through the
 //! host's read verbs, each verb taking its own live hold: a find under a
 //! predicate, paged newest first, with each row carrying its fields, its tags
@@ -29,41 +28,35 @@
 //! path part; a lexical search page; and a describe page of facets. Every
 //! shape answers a page, a single target or what a narrowing part admits, so
 //! what a read adds to a process that attached is a page's rows rather than
-//! the vault's.
+//! the vault's. **The first is the heap.** This binary's global allocator
+//! counts the live heap, and the reading child marks it once the attachment is
+//! ready and before the first shape runs, then reports the most the shapes
+//! raised it above that mark. A child at `ambiguous` and one at `realistic`
+//! each report it, and a bar bounds how many bytes the `realistic` reading may
+//! exceed the `ambiguous` one by. The reading repeats to within eight bytes,
+//! so the bound is a few KiB, and an id of eight bytes kept for each of the
+//! 1,700 documents between the two profiles fails it. A whole-process peak can
+//! absorb a vault's rows inside the headroom the attach left, and the heap
+//! count cannot, because it counts what the code holds rather than what the
+//! kernel mapped. **The heap reading is a high-water**, the highest the heap
+//! stood and not the sum of what each shape held, so a retention a shape
+//! builds after the find's pages are gone shows only once it climbs past them.
+//! The second is a byte bar on how far the same `realistic` child's peak
+//! resident set may exceed the `ambiguous` one's.
 //!
-//! Three of the four are read off whole-process peaks: a ceiling on how far
-//! the reading child's peak at `realistic` stands above the null child's, a
-//! ratio of that peak to the peak of an attach-only child of the same tree,
-//! and a byte bar on how far the reading child's peak at `realistic` may
-//! exceed its peak at `ambiguous`. The kernel reports one peak per child, so
-//! the mix is one child, and what those bars bound is the highest any shape
-//! reached, over the attach under all of them. **The fourth is the heap.** This binary's
-//! global allocator counts the live heap, and the reading child marks it once
-//! the attachment is ready and before the first shape runs, then reports the
-//! most the shapes raised it above that mark. A child at `ambiguous` and one
-//! at `realistic` each report it, and a bar bounds how many bytes the
-//! `realistic` reading may exceed the `ambiguous` one by. The reading repeats
-//! to within eight bytes, so the bound is a few KiB, and an id of eight bytes
-//! kept for each of the 1,700 documents between the two profiles fails it. A
-//! whole-process peak can absorb a vault's rows inside the headroom the attach
-//! left, and the heap count cannot, because it counts what the code holds
-//! rather than what the kernel mapped. **The heap reading is a high-water**,
-//! the highest the heap stood and not the sum of what each shape held, so a
-//! retention a shape builds after the find's pages are gone shows only once it
-//! climbs past them.
-//!
-//! **A plan is held three ways, over one planning child.** The child
-//! previews a `set --where`, a hub move with its cascade and a delete, and
-//! applies each as previewed. A ceiling holds how far its peak at `realistic`
-//! stands above the null child's, and two heap pairs hold, across the two profiles, what the
-//! previews alone raised the heap by and what the whole mix with its applies
-//! did, because a plan's memory is its operations and a fixed record per
-//! target, never the vault. The previews' pair is held at the read pair's
-//! resolution, so an eight-byte id kept for every document while planning
-//! fails it; the mix's is coarser, because an apply through a live host moves
-//! its reading by about 31 KB. Both readings are high-waters, so neither sees
-//! what planning builds and frees under its own peak: work proportional to the
-//! vault while planning is the counter lane's to refuse.
+//! **A plan is held two ways, over one planning child.** The child runs the
+//! planning workload of [`memory_plan`]: it previews a repair, a `set
+//! --where`, a hub move with its cascade and a delete, applies the last three
+//! as previewed, and then applies the repair. Two heap pairs hold, across the
+//! two profiles, what the previews and their applies raised the heap by and
+//! what the repair's apply did, because a plan's memory is its operations and
+//! a fixed record per target, never the vault. The child also reports what
+//! the previews alone raised, which the lane records and no bar reads. Both
+//! barred readings are coarser than the read pair's, because an apply through
+//! a live host moves its reading by about 31 KB. Both readings are
+//! high-waters, so neither sees what planning builds and frees under its own
+//! peak: work proportional to the vault while planning is the counter lane's
+//! to refuse.
 //!
 //! **What a plan holds for a document's size is held four ways, over a
 //! second child of its own.** The size child previews a move of a 4 KiB
@@ -74,11 +67,11 @@
 //! against the small one's in the same child, each under its own mark, so
 //! nothing it measures needs the planning child's. It is a child of its own
 //! because the 4 MiB documents' freed allocations stay resident at the
-//! allocator's discretion: they would set the planning child's peak, and that
-//! ceiling would then be sized on the allocator rather than on the plans. The
-//! size child carries no ceiling of its own for the same reason, which
-//! [`PLAN_PEAK_RSS_OVER_NULL_CEILING_BYTES`](baselines::PLAN_PEAK_RSS_OVER_NULL_CEILING_BYTES)
-//! records with the readings that show it.
+//! allocator's discretion, so a resident-set reading of it is a reading of
+//! the allocator rather than of the plans: by default its peak read in modes
+//! about 57, 65 and 82 MiB that no heap reading shares, and 48.4–48.7 MiB with
+//! glibc's mmap threshold fixed (2026-10-04). It carries no resident-set bar
+//! for that reason, and every stretch it measures is barred in heap bytes.
 //!
 //! - The large byte-identical move's preview may raise the heap above its
 //!   mark by no more than the small one's and one chunk of the streamed hash,
@@ -108,43 +101,35 @@
 //! harness, whose peak resident set the kernel accounts and the harness reads.
 //! The child is this test binary re-executed in a harness mode an environment
 //! variable selects: it adopts a tree already on disk, attaches it, waits for
-//! ready, and then either detaches and reports what it derived or runs the
-//! read mix and reports the rows each shape answered and its heap reading.
-//! **Generation happens in the parent**, so the child's peak is the
-//! attachment's and not the generator's, and a peak read off the test process
-//! itself would include cargo's runner and every case running beside it.
+//! ready, and then runs its workload and reports what the workload answered,
+//! landed or derived and its heap readings. **Generation happens in the
+//! parent**, so the child's peak is the attachment's and not the generator's,
+//! and a peak read off the test process itself would include cargo's runner
+//! and every case running beside it.
 //!
-//! **Every child prefaults its code, and the three ceilings subtract a null
-//! child.** At harness entry, before anything it is measured for, every child
-//! makes its executable segment wholly resident and, on Linux, reports that
-//! segment's residency, so every child carries the whole segment rather than
-//! whatever fault-around reached. The null child is this binary re-executed
-//! in a harness mode of its own, through the same `child_run`. It builds a
-//! production host, registers and attaches a vault with no documents, waits
-//! for ready, detaches, and reports zero documents derived. Its peak is the
-//! fixed addend every child of this binary carries: the code, the runtime,
-//! the host's threads and the allocator's floor. The attach, read and plan
-//! ceilings bound a measured child's peak minus the minimum of three null
-//! peaks taken in the same test process. The null child's own case bars the
-//! fixed cost beyond the code: the null baseline minus its executable
-//! residency. The two pairs' byte bars subtract `ambiguous` from `realistic`.
-//! A difference below zero fails as a broken instrument, naming every reading
-//! it subtracted. The ratios still divide whole-process peaks, and the heap
-//! bars still count bytes. The rule is in `baselines`, under *The null child
-//! and the differential ceilings*: why it takes the minimum, what each bar
-//! catches, and what the differences stop seeing.
+//! **Every child prefaults its code.** At harness entry, before anything it is
+//! measured for, every child makes its executable segment wholly resident
+//! and, on Linux, reports that segment's residency, so every child carries the
+//! whole segment rather than whatever fault-around reached. The null child is
+//! this binary re-executed in a harness mode of its own, through the same
+//! `child_run`. It builds a production host, registers and attaches a vault
+//! with no documents, waits for ready, detaches, and reports zero documents
+//! derived. Its case bars the fixed cost beyond the code: the least of three
+//! null peaks minus the executable residency the same child reported. The
+//! read pair's byte bar subtracts `ambiguous` from `realistic`, and the heap
+//! bars count bytes. The rule is in `baselines`, under *The null child and
+//! the fixed cost*.
 //!
-//! [`the_gate_profile_attaches_inside_its_memory_bar`],
-//! [`the_gate_profile_reads_inside_its_memory_bar`] and the null child's case,
-//! `an_empty_vault_attaches_inside_its_fixed_cost_bar`, are each both a bar and a
-//! harness entry point — the child re-executes one of them by name, the name
-//! is what says whether it attaches, reads or attaches an empty vault, and the environment variable is
-//! what tells it to do that instead of to measure. One case doing both is what
-//! keeps this suite from carrying a case that passes trivially in the lane
-//! whenever nothing spawned it. **The variable alone does
-//! not select the harness**: it is paired with a token the parent issued beside
-//! the tree, so a variable leaked into the lane's own environment fails loudly
-//! here instead of turning every bar into a harness run.
+//! The null child's case, `an_empty_vault_attaches_inside_its_fixed_cost_bar`,
+//! and each heap case whose child it spawns are both a bar and a harness entry
+//! point — the child re-executes one of them by name, the name is what says
+//! which workload it runs, and the environment variable is what tells it to do
+//! that instead of to measure. One case doing both is what keeps this suite
+//! from carrying a case that passes trivially in the lane whenever nothing
+//! spawned it. **The variable alone does not select the harness**: it is
+//! paired with a token the parent issued beside the tree, so a variable leaked
+//! into the lane's own environment fails loudly here instead of turning every
+//! bar into a harness run.
 //!
 //! **Every measurement case here is `#[ignore]`d into the `memory-lane`
 //! lane**, and the CI `memory invariant` job is the only thing that runs them.
@@ -167,15 +152,15 @@ use norn_store::{
 };
 use norn_testkit::heap;
 use norn_testkit::image::{self, ResidencyReport};
+use norn_testkit::memory_plan;
 use norn_testkit::process::{Run, Sandbox};
 use norn_wire::{
-    ApplyMode, ApplyParams, ApplyReport, AuthoredValue, ChangesetOutcome, Column, Confidence,
-    CountParams, CountReport, DeleteParams, DescribeParams, DescribeReport, DocumentPath,
-    DocumentRow, ErrorEnvelope, FieldChange, FindParams, FindReport, GetParams, GetReport,
-    GroupKey, LinkFamily, LinkHealth, MoveParams, MoveSubject, OperationKind, PlanDocument,
-    Predicate, RepairAdvisories, RepairParams, ResolutionTarget, ResolvedPlan, SearchParams,
-    SearchReport, SetParams, TargetResult, ValidateParams, ValidateReport, VaultAddress,
-    WriteTarget,
+    ApplyMode, ApplyParams, ApplyReport, AuthoredValue, Column, Confidence, CountParams,
+    CountReport, DeleteParams, DescribeParams, DescribeReport, DocumentPath, DocumentRow,
+    ErrorEnvelope, FieldChange, FindParams, FindReport, GetParams, GetReport, GroupKey, LinkFamily,
+    LinkHealth, MoveParams, MoveSubject, PlanDocument, Predicate, RepairParams, ResolutionTarget,
+    ResolvedPlan, SearchParams, SearchReport, SetParams, ValidateParams, ValidateReport,
+    VaultAddress, WriteTarget,
 };
 
 /// Every allocation this binary makes goes through the counting allocator, so
@@ -196,13 +181,10 @@ const HARNESS_ENV: &str = "NORN_HOST_ATTACH_HARNESS";
 /// says a parent in this run issued the harness.
 const HARNESS_TOKEN_ENV: &str = "NORN_HOST_ATTACH_HARNESS_TOKEN";
 
-/// The case an attaching child re-executes, which is the one that reads this
-/// constant.
-const HARNESS_CASE: &str = "the_gate_profile_attaches_inside_its_memory_bar";
-
 /// The case a reading child re-executes, which is the one that reads this
 /// constant.
-const READ_HARNESS_CASE: &str = "the_gate_profile_reads_inside_its_memory_bar";
+const READ_HARNESS_CASE: &str =
+    "the_read_mix_heap_grows_inside_its_allowance_from_the_ambiguity_profile_to_the_gate_profile";
 
 /// How many pages the reading child's find reads through its cursor.
 const READ_PAGES: u64 = 8;
@@ -264,30 +246,6 @@ const SEARCH_QUERY: &str = "baseline";
 /// ended and reported here; a run where every child hangs is the job
 /// timeout's to end.
 const ATTACH_DEADLINE: Duration = Duration::from_secs(300);
-
-/// **The ceiling**, and the harness the pair spawns.
-///
-/// The two roles are one case because the child selects it by name: with
-/// [`HARNESS_ENV`] and its token set this process is the child, and it attaches
-/// the tree the variable names instead of measuring anything.
-#[test]
-#[ignore = "memory-lane case: runs in the ci memory job, not the workspace suite"]
-fn the_gate_profile_attaches_inside_its_memory_bar() {
-    if let Some(root) = std::env::var_os(HARNESS_ENV) {
-        harness(&root, attach_and_report);
-        return;
-    }
-
-    let null = null_baseline();
-    let peak = attach_peak("attach-gate", "realistic");
-    hold_over_null(
-        null,
-        "gate profile attachment",
-        "attaching `realistic`",
-        peak,
-        baselines::ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES,
-    );
-}
 
 /// **The fixed cost**, and the harness the null child runs.
 ///
@@ -399,24 +357,6 @@ impl NullBaseline {
             .join(", ")
     }
 
-    /// How far `subject`'s peak stands above the baseline.
-    ///
-    /// **A peak below the baseline is a failed instrument**, not a free
-    /// subject: no measured child of this binary does less than attach an
-    /// empty vault. So it fails, naming every reading it would subtract.
-    fn over(&self, subject: u64) -> Result<u64, String> {
-        let least = self.least().peak_rss;
-        subject.checked_sub(least).ok_or_else(|| {
-            format!(
-                "peaked at {} MiB, below the null baseline of {} MiB (null peaks {} MiB): a child \
-                 below an empty attach of the same binary is a failed instrument",
-                baselines::mebibytes(subject),
-                baselines::mebibytes(least),
-                self.peaks()
-            )
-        })
-    }
-
     /// The baseline less the executable the same null child held resident,
     /// or `None` where residency is not reported.
     ///
@@ -475,43 +415,6 @@ fn null_reading(label: &str) -> NullReading {
     }
 }
 
-/// Hold `peak` above `null` under `ceiling`, recording both peaks, every null
-/// peak, the difference and the ceiling under `title`, and naming `subject` in
-/// a failure.
-fn hold_over_null(null: &NullBaseline, title: &str, subject: &str, peak: u64, ceiling: u64) {
-    let over = null.over(peak);
-    baselines::record(
-        title,
-        &[
-            ("peak resident set (MiB)", baselines::mebibytes(peak)),
-            ("null peaks (MiB)", null.peaks()),
-            (
-                "null baseline, the least (MiB)",
-                baselines::mebibytes(null.least().peak_rss),
-            ),
-            (
-                "peak over the null baseline (MiB)",
-                over.as_ref().map_or_else(
-                    |_| "below zero".to_string(),
-                    |over| baselines::mebibytes(*over),
-                ),
-            ),
-            ("ceiling (MiB)", baselines::mebibytes(ceiling)),
-        ],
-    );
-    let over = over.unwrap_or_else(|problem| panic!("{subject} {problem}"));
-    assert!(
-        baselines::fits(over, ceiling),
-        "{subject} peaked at {} MiB, {} MiB over the null baseline of {} MiB (null peaks {} MiB), \
-         against a {} MiB bar",
-        baselines::mebibytes(peak),
-        baselines::mebibytes(over),
-        baselines::mebibytes(null.least().peak_rss),
-        null.peaks(),
-        baselines::mebibytes(ceiling)
-    );
-}
-
 /// How far a pair's `realistic` peak stands above its `ambiguous` one, with a
 /// difference below zero compared as zero.
 ///
@@ -558,59 +461,6 @@ fn hold_pair_growth(title: &str, ambiguous: u64, realistic: u64, ceiling: u64) {
         baselines::mebibytes(ceiling),
         baselines::mebibytes(ambiguous),
         baselines::mebibytes(realistic)
-    );
-}
-
-/// The memory invariant as a slope rather than a point, at per-PR scale.
-///
-/// `ambiguous` and `realistic` are both under 5k documents and span 6.7x in
-/// documents. An attachment whose cost were the vault would show that spread in
-/// its peak; this one shows a fraction of it, because the only thing that grows
-/// with the vault is how many bounded changesets the heal commits.
-#[test]
-#[ignore = "memory-lane case: runs in the ci memory job, not the workspace suite"]
-fn peak_memory_holds_flat_from_the_ambiguity_profile_to_the_gate_profile() {
-    let small = attach_peak("attach-pair-ambiguous", "ambiguous");
-    let large = attach_peak("attach-pair-realistic", "realistic");
-    let observed = baselines::per_mille(large, small);
-
-    baselines::record(
-        "peak memory across the two per-PR attach scales",
-        &[
-            (
-                "ambiguous, 300 documents (MiB)",
-                baselines::mebibytes(small),
-            ),
-            (
-                "realistic, 2000 documents (MiB)",
-                baselines::mebibytes(large),
-            ),
-            ("observed ratio", baselines::multiple(observed)),
-            (
-                "ratio bar",
-                baselines::multiple(baselines::ATTACH_PAIR_PEAK_RSS_PER_MILLE),
-            ),
-        ],
-    );
-
-    assert!(
-        small > 0 && large > 0,
-        "an attachment reported no peak at all, so the pair compares nothing"
-    );
-    assert!(
-        baselines::fits(observed, baselines::ATTACH_PAIR_PEAK_RSS_PER_MILLE),
-        "going from `ambiguous` (300 documents) to `realistic` (2000 documents) moved the attach \
-         peak by {}x, past the {}x bar: `ambiguous` peaked at {} MiB and `realistic` at {} MiB",
-        baselines::multiple(observed),
-        baselines::multiple(baselines::ATTACH_PAIR_PEAK_RSS_PER_MILLE),
-        baselines::mebibytes(small),
-        baselines::mebibytes(large)
-    );
-    hold_pair_growth(
-        "attach peak growth across the two per-PR scales",
-        small,
-        large,
-        baselines::ATTACH_PAIR_PEAK_RSS_GROWTH_CEILING_BYTES,
     );
 }
 
@@ -786,32 +636,6 @@ fn hub_write_and_report(root: &Path) {
     println!("hub write heap peak {peak}");
 }
 
-/// **The read ceiling**, and the harness a reading child runs.
-///
-/// With [`HARNESS_ENV`] and its token set this process is the child: it
-/// attaches the tree the variable names, keeps it attached, and runs every
-/// shape of [`READ_SHAPES`] through the host's read verbs instead of
-/// measuring anything. The peak this bars is the highest the process reached
-/// across the attach and all eight shapes.
-#[test]
-#[ignore = "memory-lane case: runs in the ci memory job, not the workspace suite"]
-fn the_gate_profile_reads_inside_its_memory_bar() {
-    if let Some(root) = std::env::var_os(HARNESS_ENV) {
-        harness(&root, read_and_report);
-        return;
-    }
-
-    let null = null_baseline();
-    let peak = read_child("read-gate", "realistic").peak_rss;
-    hold_over_null(
-        null,
-        "gate profile read",
-        "attaching and reading `realistic`",
-        peak,
-        baselines::READ_PEAK_RSS_OVER_NULL_CEILING_BYTES,
-    );
-}
-
 /// **What the read shapes hold on the heap, as a difference across two
 /// scales.**
 ///
@@ -828,6 +652,11 @@ fn the_gate_profile_reads_inside_its_memory_bar() {
 #[test]
 #[ignore = "memory-lane case: runs in the ci memory job, not the workspace suite"]
 fn the_read_mix_heap_grows_inside_its_allowance_from_the_ambiguity_profile_to_the_gate_profile() {
+    if let Some(root) = std::env::var_os(HARNESS_ENV) {
+        harness(&root, read_and_report);
+        return;
+    }
+
     let small_child = read_child("read-heap-ambiguous", "ambiguous");
     let large_child = read_child("read-heap-realistic", "realistic");
     let (small, large) = (small_child.heap_peak, large_child.heap_peak);
@@ -870,80 +699,13 @@ fn the_read_mix_heap_grows_inside_its_allowance_from_the_ambiguity_profile_to_th
 
 /// The case a planning child re-executes, which is the one that reads this
 /// constant.
-const PLAN_HARNESS_CASE: &str = "the_gate_profile_plans_inside_its_memory_bar";
+const PLAN_HARNESS_CASE: &str =
+    "the_plan_mix_heap_grows_inside_its_allowance_from_the_ambiguity_profile_to_the_gate_profile";
 
 /// The case a size child re-executes, which is the one that reads this
 /// constant.
 const SIZE_HARNESS_CASE: &str =
     "previewing_a_move_holds_no_more_heap_for_a_large_document_than_for_a_small_one";
-
-/// The frontmatter field the plan mix's `set --where` matches and rewrites.
-/// No generated document carries it, so the documents it matches are the
-/// planted ones alone, at both profiles.
-const PLAN_SET_FIELD: &str = "memory_plan_wave";
-
-/// How many documents the plan mix's `set --where` matches, fixed at both
-/// per-PR scales.
-const PLAN_SET_MATCHES: usize = 10;
-
-/// The stem of the hub the plan mix moves, the folder its in-links stand
-/// under, and the stem it is moved to. No generated document shares either
-/// stem.
-const PLAN_HUB_STEM: &str = "memory-plan-hub";
-const PLAN_HUB_LINKS_DIR: &str = "memory-plan-hub-links";
-const PLAN_MOVED_HUB_STEM: &str = "memory-plan-moved-hub";
-
-/// How many documents link the plan mix's hub by its bare stem, so its move
-/// plans a cascade of as many rewrites, fixed at both per-PR scales.
-const PLAN_HUB_IN_LINKS: usize = 20;
-
-/// The vault schema the planning child is attached under. Its rules read the
-/// repair workload's documents alone, by the `memory_plan_kind` they carry,
-/// which no generated document does: one repairs a document's
-/// `memory_plan_state` by a synonym and its missing `memory_plan_owner` by a
-/// default, one answers a `memory_plan_choice` outside its `one_of` by its
-/// closest member, and one routes a misplaced document into
-/// `0-memory-plan-repair/routed/`. The declared `regression` tag makes every
-/// undeclared tag a finding, the generated documents' too, which sort after
-/// the workload and so stand outside the repair's batch. No rule reads the
-/// set, hub or delete subjects, so the schema leaves those plans as they were.
-const PLAN_SCHEMA: &str = "version: 1
-tags: { declared: [regression], undeclared: report }
-rules:
-  memory-plan-fields:
-    match: { frontmatter: { memory_plan_kind: fixable } }
-    one_of:
-      memory_plan_state: { values: [open, closed], synonyms: { complete: closed } }
-    required:
-      memory_plan_owner: { default: me }
-  memory-plan-near:
-    match: { frontmatter: { memory_plan_kind: near } }
-    one_of:
-      memory_plan_choice: { values: [azure, teal] }
-  memory-plan-route:
-    match: { frontmatter: { memory_plan_kind: routed } }
-    allowed_paths: { paths: ['0-memory-plan-repair/routed/**'], route: '0-memory-plan-repair/routed/' }
-";
-
-/// The repair workload, fixed at both per-PR scales so only the vault's size
-/// varies: [`REPAIR_FIELD_DOCS`] documents, each breaching the synonym rule
-/// and the default rule (two findings each), one misplaced document the route
-/// moves, linked by its path from [`REPAIR_ROUTE_IN_LINKS`] documents (a move
-/// keeps a bare stem valid, so only a path link is rewritten). One more holder
-/// needs move-following, similarity, closest-heading, one_of and tag fixes;
-/// three targets supply its evidence. The unnarrowed first batch takes all
-/// planted findings and computes advisories.
-const REPAIR_FIELD_DOCS: usize = 5;
-const REPAIR_ROUTE_IN_LINKS: usize = 20;
-const REPAIR_LIMIT: u32 = 2 * REPAIR_FIELD_DOCS as u32 + 1 + 5;
-
-/// The stem of the document the repair's route moves, and the folder its
-/// in-links stand under, before every generated path.
-const REPAIR_ROUTED_STEM: &str = "memory-plan-repair-routed";
-const REPAIR_LINKS_DIR: &str = "0-memory-plan-repair/links";
-
-/// The document the plan mix deletes, which no link names.
-const PLAN_DELETED: &str = "memory-plan-delete/memory-plan-lonely.md";
 
 /// How many bytes the large and the small document of the size pair carry. A
 /// move that changes no bytes renames, so what its plan holds for either is
@@ -1005,36 +767,8 @@ rules:
   everywhere: { match: { path: '**' }, forbidden: { memory_plan_never: } }
 ";
 
-/// What each planned write of the planning child writes, as the apply
-/// answers its targets: the set's matches, the hub with its in-links' rewrites
-/// and its new place, and the deleted document.
-const PLAN_WRITES: [(&str, usize); 3] = [
-    ("set", PLAN_SET_MATCHES),
-    ("move", PLAN_HUB_IN_LINKS + 2),
-    ("delete", 1),
-];
-
-/// What the repair write of the planning child writes, as its apply answers
-/// its targets: each field document, the routed document's two places, and
-/// each in-link's rewrite, and the holder carrying every 5C fix.
-const REPAIR_WRITE: (&str, usize) = ("repair", REPAIR_FIELD_DOCS + 2 + REPAIR_ROUTE_IN_LINKS + 1);
-
-/// Every write the planning child lands: the plan mix's and the repair's.
-const PLAN_AND_REPAIR_WRITES: [(&str, usize); 4] =
-    [PLAN_WRITES[0], PLAN_WRITES[1], PLAN_WRITES[2], REPAIR_WRITE];
-
 /// The heap stretches the planning child measures.
 const PLAN_STRETCHES: [&str; 4] = ["previews", "mix", "repair-previews", "repair-apply"];
-
-/// How many documents the planning workload plants, including the four 5C subjects.
-const PLAN_PLANTED: usize = PLAN_SET_MATCHES
-    + 1
-    + PLAN_HUB_IN_LINKS
-    + 1
-    + REPAIR_FIELD_DOCS
-    + 1
-    + REPAIR_ROUTE_IN_LINKS
-    + 4;
 
 /// What each planned write of the size child writes, as the apply answers its
 /// targets: each moved or relinked document's two places.
@@ -1080,9 +814,9 @@ struct PlanChild {
 const PLANNING: PlanChild = PlanChild {
     case: PLAN_HARNESS_CASE,
     plant: plant_plan_subjects,
-    writes: &PLAN_AND_REPAIR_WRITES,
+    writes: &memory_plan::WRITES_AND_REPAIR,
     stretches: &PLAN_STRETCHES,
-    added: PLAN_PLANTED - 1,
+    added: memory_plan::ADDED_ONCE_LANDED,
 };
 
 /// The size child: the byte-identical and relinking move pairs and the
@@ -1104,58 +838,10 @@ fn plant(vault: &attach::Vault, at: &str, content: &[u8]) {
     std::fs::write(&path, content).expect("writing a planted document");
 }
 
-/// Plant the planning child's subjects into `vault`'s tree, before anything
-/// attaches it: [`PLAN_SET_MATCHES`] documents carrying [`PLAN_SET_FIELD`],
-/// the hub with [`PLAN_HUB_IN_LINKS`] documents linking it by its bare stem,
-/// the document the mix deletes, [`PLAN_SCHEMA`], and the repair workload's
-/// documents, including its five-fix holder and three targets.
+/// Plant the planning workload of [`memory_plan`] into `vault`'s tree, before
+/// anything attaches it.
 fn plant_plan_subjects(vault: &attach::Vault) {
-    let plant = |at: &str, content: &[u8]| plant(vault, at, content);
-    for at in 0..PLAN_SET_MATCHES {
-        plant(
-            &format!("memory-plan-set/{at:04}.md"),
-            format!("---\n{PLAN_SET_FIELD}: flip\n---\na matched document\n").as_bytes(),
-        );
-    }
-    plant(&format!("memory-plan-hub/{PLAN_HUB_STEM}.md"), b"the hub\n");
-    for at in 0..PLAN_HUB_IN_LINKS {
-        plant(
-            &format!("{PLAN_HUB_LINKS_DIR}/{at:04}.md"),
-            format!("See [[{PLAN_HUB_STEM}]].\n").as_bytes(),
-        );
-    }
-    plant(PLAN_DELETED, b"no link names me\n");
-    std::fs::write(vault.path().join(".norn/schema.yaml"), PLAN_SCHEMA)
-        .expect("writing the planning child's schema");
-    for at in 0..REPAIR_FIELD_DOCS {
-        plant(
-            &format!("0-memory-plan-repair/fields/{at:04}.md"),
-            b"---\nmemory_plan_kind: fixable\nmemory_plan_state: complete\n---\na repairable document\n",
-        );
-    }
-    plant(
-        &format!("0-memory-plan-repair/loose/{REPAIR_ROUTED_STEM}.md"),
-        b"---\nmemory_plan_kind: routed\n---\na misplaced document\n",
-    );
-    for at in 0..REPAIR_ROUTE_IN_LINKS {
-        plant(
-            &format!("{REPAIR_LINKS_DIR}/{at:04}.md"),
-            format!("See [[0-memory-plan-repair/loose/{REPAIR_ROUTED_STEM}]].\n").as_bytes(),
-        );
-    }
-    plant(
-        "0-memory-plan-repair/old-move.md",
-        b"# Unique memory followed document\n",
-    );
-    plant(
-        "0-memory-plan-repair/qzxvbnjkpl.md",
-        b"# Rare similarity target\n",
-    );
-    plant(
-        "0-memory-plan-repair/heading-target.md",
-        b"# Important Heading\n",
-    );
-    plant("0-memory-plan-repair/zz-holder.md", b"---\nmemory_plan_kind: near\nmemory_plan_choice: azur\n---\n#regressiom [[old-move]] [[qzxvbnjkpx]] [[heading-target#Important Headinh]]\n");
+    memory_plan::plant(vault.path()).expect("planting the planning workload");
 }
 
 /// Plant the size child's subjects into `vault`'s tree, before anything
@@ -1235,41 +921,13 @@ fn unlinked_body(bytes: usize) -> Vec<u8> {
     content
 }
 
-/// **The plan ceiling**, and the harness a planning child runs.
-///
-/// With [`HARNESS_ENV`] and its token set this process is the child: it
-/// attaches the tree the variable names with the plan subjects planted beside
-/// it, keeps it attached, and previews and applies every write of
-/// [`PLAN_WRITES`] through the host's write verbs instead of measuring
-/// anything. The peak this bars is the highest the process reached across the
-/// attach and every plan.
-#[test]
-#[ignore = "memory-lane case: runs in the ci memory job, not the workspace suite"]
-fn the_gate_profile_plans_inside_its_memory_bar() {
-    if let Some(root) = std::env::var_os(HARNESS_ENV) {
-        harness(&root, plan_and_report);
-        return;
-    }
-
-    let null = null_baseline();
-    let peak = plan_child("plan-gate", "realistic", &PLANNING).peak_rss;
-    hold_over_null(
-        null,
-        "gate profile plans",
-        "attaching `realistic` and planning over it",
-        peak,
-        baselines::PLAN_PEAK_RSS_OVER_NULL_CEILING_BYTES,
-    );
-}
-
 /// **A plan applied through a live host holds its operations and a fixed
 /// record per target, never the vault**, as a difference in heap bytes across
 /// the two per-PR scales.
 ///
-/// The same planning child as
-/// [`the_plan_previews_heap_grows_inside_its_allowance_from_the_ambiguity_profile_to_the_gate_profile`]
-/// goes on to apply each plan exactly as previewed, and reports the most the
-/// six requests raised the live heap above the same mark. An apply's
+/// The planning child previews the set, the move and the delete under one
+/// mark, applies each plan exactly as previewed, and reports the most the six
+/// requests raised the live heap above that mark. An apply's
 /// publications reach the watcher's threads while it commits, which moves
 /// this reading between two states about 31 KB apart, so its allowance is
 /// coarser than the previews': it fails a retention of about 24 bytes a
@@ -1290,6 +948,11 @@ fn the_gate_profile_plans_inside_its_memory_bar() {
 #[test]
 #[ignore = "memory-lane case: runs in the ci memory job, not the workspace suite"]
 fn the_plan_mix_heap_grows_inside_its_allowance_from_the_ambiguity_profile_to_the_gate_profile() {
+    if let Some(root) = std::env::var_os(HARNESS_ENV) {
+        harness(&root, plan_and_report);
+        return;
+    }
+
     let small = plan_child("plan-heap-ambiguous", "ambiguous", &PLANNING).heap("mix");
     let large = plan_child("plan-heap-realistic", "realistic", &PLANNING).heap("mix");
     hold_plan_pair(
@@ -1304,9 +967,8 @@ fn the_plan_mix_heap_grows_inside_its_allowance_from_the_ambiguity_profile_to_th
 /// record per fix, never the vault**, as a difference in heap bytes across the
 /// two per-PR scales, read as the apply answers.
 ///
-/// The same workload as
-/// [`the_repair_previews_heap_grows_inside_its_allowance_from_the_ambiguity_profile_to_the_gate_profile`],
-/// including every 5C family and computed advisories, applied through
+/// The planning workload's repair, including every fix family and computed
+/// advisories, applied through
 /// `Host::repair` in apply mode after every other write has
 /// landed and the heap has settled. The watcher's echo of its publications is
 /// inside the window, so it is held at the plan mix's allowance, which is
@@ -1482,9 +1144,9 @@ fn plan_child(label: &str, profile: &str, child: &PlanChild) -> PlanReading {
 }
 
 /// The planning harness: adopt the tree at `root`, attach it, keep it
-/// attached, and preview then apply each write of [`PLAN_WRITES`] through the
-/// host's write verbs, each apply landing exactly the plan its preview
-/// answered.
+/// attached, and preview then apply each write of the planning workload
+/// ([`memory_plan`]) through the host's write verbs, each apply landing
+/// exactly the plan its preview answered.
 ///
 /// **The mark is set on a settled heap** ([`settle_heap`]), once the
 /// attachment is ready, and every preview runs before the first apply. An
@@ -1505,8 +1167,8 @@ fn plan_and_report(root: &Path) {
     let address = || VaultAddress::name(vault.name().clone());
     let document = |at: &str| DocumentPath::new(at).expect("a document path");
     std::fs::rename(
-        vault.path().join("0-memory-plan-repair/old-move.md"),
-        vault.path().join("0-memory-plan-repair/moved-live.md"),
+        vault.path().join(memory_plan::MOVED_AWAY),
+        vault.path().join(memory_plan::MOVED_LIVE),
     )
     .expect("move outside norn");
     norn_testkit::wait::wait_until(
@@ -1516,14 +1178,10 @@ fn plan_and_report(root: &Path) {
             let mut store = vault.store();
             let snapshot = store.begin_request();
             let dead = snapshot
-                .stored_tombstone(
-                    &StorePath::new("0-memory-plan-repair/old-move.md").expect("path"),
-                )
+                .stored_tombstone(&StorePath::new(memory_plan::MOVED_AWAY).expect("path"))
                 .expect("death");
             let live = snapshot
-                .stored_document(
-                    &StorePath::new("0-memory-plan-repair/moved-live.md").expect("path"),
-                )
+                .stored_document(&StorePath::new(memory_plan::MOVED_LIVE).expect("path"))
                 .expect("live document");
             if dead.is_some() && live.is_some() {
                 norn_testkit::wait::Observed::Met(())
@@ -1533,7 +1191,7 @@ fn plan_and_report(root: &Path) {
         },
     )
     .expect("the move settles");
-    let mut lines = Vec::with_capacity(PLAN_WRITES.len());
+    let mut lines = Vec::with_capacity(memory_plan::WRITES_AND_REPAIR.len());
     let mut landed = |write: &str, plan: ResolvedPlan| {
         let targets = applied_plan(write, &host, plan);
         lines.push(format!("plan {write} wrote {targets}"));
@@ -1541,88 +1199,14 @@ fn plan_and_report(root: &Path) {
 
     let repair_request = |mode| {
         RepairParams::new(address(), mode)
-            .with_limit(REPAIR_LIMIT)
+            .with_limit(memory_plan::REPAIR_LIMIT)
             .with_threshold(Confidence::Suggested)
     };
     settle_heap();
     let repair_mark = heap::Mark::set();
     let repaired = previewed_plan("repair", host.repair(repair_request(ApplyMode::Preview)));
     let repair_previews = repair_mark.peak_above();
-    let repair_fixes = repaired.operations.len();
-    let rewrites: usize = repaired
-        .operations
-        .iter()
-        .map(|operation| operation.cascade.len())
-        .sum();
-    assert_eq!(
-        (repair_fixes, rewrites),
-        (2 * REPAIR_FIELD_DOCS + 1 + 5, REPAIR_ROUTE_IN_LINKS),
-        "the repair planned other than the field fixes, route cascade and five 5C fixes"
-    );
-    let held = document("0-memory-plan-repair/zz-holder.md");
-    for kind in [
-        OperationKind::rewrite_link(held.clone(), LinkFamily::Wikilink, "old-move", "moved-live"),
-        OperationKind::rewrite_link(
-            held.clone(),
-            LinkFamily::Wikilink,
-            "qzxvbnjkpx",
-            "qzxvbnjkpl",
-        ),
-        OperationKind::rewrite_anchor(
-            held.clone(),
-            LinkFamily::Wikilink,
-            "heading-target",
-            "Important Headinh",
-            "Important Heading",
-        ),
-        OperationKind::set_frontmatter(
-            WriteTarget::path(held.clone()),
-            "memory_plan_choice",
-            AuthoredValue::string("azure"),
-        ),
-        OperationKind::rewrite_tag(held, "regressiom", "regression"),
-    ] {
-        assert!(
-            repaired
-                .operations
-                .iter()
-                .any(|operation| operation.kind == kind),
-            "missing {kind:?}"
-        );
-    }
-    for operation in &repaired.operations {
-        let paths: Vec<&DocumentPath> = match &operation.kind {
-            OperationKind::SetFrontmatter { target, .. } => {
-                vec![target.as_path().expect("a planted path")]
-            }
-            OperationKind::MoveDocument { from, to } => vec![from, to],
-            OperationKind::RewriteLink { path, .. }
-            | OperationKind::RewriteAnchor { path, .. }
-            | OperationKind::RewriteTag { path, .. } => vec![path],
-            other => panic!("unexpected repair operation: {other:?}"),
-        };
-        assert!(
-            paths
-                .iter()
-                .all(|path| path.as_str().starts_with("0-memory-plan-repair/"))
-        );
-        assert!(
-            operation
-                .cascade
-                .iter()
-                .all(|rewrite| rewrite.path.as_str().starts_with("0-memory-plan-repair/"))
-        );
-    }
-    let provenance = repaired.provenance.as_ref().expect("repair provenance");
-    assert!(matches!(
-        provenance.advisories,
-        Some(RepairAdvisories::Computed(_))
-    ));
-    assert!(
-        provenance.skipped.is_empty(),
-        "every planted finding has a fix: {:?}",
-        provenance.skipped
-    );
+    memory_plan::check_repair_preview(&repaired).unwrap_or_else(|problem| panic!("{problem}"));
     drop(repaired);
 
     settle_heap();
@@ -1632,10 +1216,13 @@ fn plan_and_report(root: &Path) {
         host.set(SetParams::new(
             address(),
             ApplyMode::Preview,
-            WriteTarget::matching([Predicate::equal_to(PLAN_SET_FIELD, "flip")]),
+            WriteTarget::matching([Predicate::equal_to(
+                memory_plan::SET_FIELD,
+                memory_plan::SET_FROM,
+            )]),
             vec![FieldChange::set(
-                PLAN_SET_FIELD,
-                AuthoredValue::string("flipped"),
+                memory_plan::SET_FIELD,
+                AuthoredValue::string(memory_plan::SET_TO),
             )],
         )),
     );
@@ -1645,14 +1232,14 @@ fn plan_and_report(root: &Path) {
             address(),
             ApplyMode::Preview,
             MoveSubject::document(
-                document(&format!("memory-plan-hub/{PLAN_HUB_STEM}.md")),
-                document(&format!("memory-plan-moved/{PLAN_MOVED_HUB_STEM}.md")),
+                document(memory_plan::HUB_FROM),
+                document(memory_plan::HUB_TO),
             ),
         )),
     );
     assert_eq!(
         hub.operations[0].cascade.len(),
-        PLAN_HUB_IN_LINKS,
+        memory_plan::HUB_IN_LINKS,
         "the hub's move planned a cascade other than one rewrite per in-link"
     );
     let deleted = previewed_plan(
@@ -1660,7 +1247,7 @@ fn plan_and_report(root: &Path) {
         host.delete(DeleteParams::new(
             address(),
             ApplyMode::Preview,
-            document(PLAN_DELETED),
+            document(memory_plan::DELETED),
         )),
     );
     let previews = mark.peak_above();
@@ -1912,23 +1499,12 @@ fn previewed_plan(
     write: &str,
     answered: Result<norn_host::PendingApply, ErrorEnvelope>,
 ) -> ResolvedPlan {
-    let answered = answered
-        .unwrap_or_else(|refusal| panic!("the {write} preview was refused: {refusal:?}"))
-        .wait()
-        .unwrap_or_else(|refusal| panic!("the {write} preview was refused: {refusal:?}"));
-    let ApplyReport::Previewed { plan, .. } = answered.report else {
-        panic!("the {write} preview answered {:?}", answered.report);
-    };
-    plan
+    memory_plan::previewed(write, answered_report(write, "preview", answered))
+        .unwrap_or_else(|problem| panic!("{problem}"))
 }
 
 /// Apply `plan` through `host`, exactly as previewed, and hand back how many
-/// targets it wrote.
-///
-/// **Every target must come back as written.** An apply answers a target
-/// that already stood at its after-state as found rather than written, and
-/// such a target cost the apply no write; counting it would let a plan that
-/// landed nothing pass as one that landed its targets.
+/// targets it wrote, held as [`memory_plan::landed`] holds an apply.
 fn applied_plan(write: &str, host: &attach::ServingHost, plan: ResolvedPlan) -> usize {
     applied_pending(
         write,
@@ -1941,30 +1517,21 @@ fn applied_plan(write: &str, host: &attach::ServingHost, plan: ResolvedPlan) -> 
 
 /// What an apply answered, as [`applied_plan`] holds it.
 fn applied_pending(write: &str, pending: Result<norn_host::PendingApply, ErrorEnvelope>) -> usize {
-    let answered = pending
-        .unwrap_or_else(|refusal| panic!("the {write} apply was refused: {refusal:?}"))
+    memory_plan::landed(write, answered_report(write, "apply", pending))
+        .unwrap_or_else(|problem| panic!("{problem}"))
+}
+
+/// The report a write verb's pending `stage` was answered with.
+fn answered_report(
+    write: &str,
+    stage: &str,
+    pending: Result<norn_host::PendingApply, ErrorEnvelope>,
+) -> ApplyReport {
+    pending
+        .unwrap_or_else(|refusal| panic!("the {write} {stage} was refused: {refusal:?}"))
         .wait()
-        .unwrap_or_else(|refusal| panic!("the {write} apply was refused: {refusal:?}"));
-    let ApplyReport::Applied {
-        changeset, targets, ..
-    } = answered.report
-    else {
-        panic!("the {write} apply answered {:?}", answered.report);
-    };
-    assert_eq!(
-        changeset,
-        ChangesetOutcome::Committed,
-        "the {write} apply committed no changeset"
-    );
-    let unwritten: Vec<_> = targets
-        .iter()
-        .filter(|target| target.result != TargetResult::Wrote)
-        .collect();
-    assert!(
-        unwritten.is_empty(),
-        "the {write} apply came back with targets it did not write: {unwritten:?}"
-    );
-    targets.len()
+        .unwrap_or_else(|refusal| panic!("the {write} {stage} was refused: {refusal:?}"))
+        .report
 }
 
 /// What a planning or size child reports: how many targets each of its
@@ -2121,30 +1688,6 @@ fn a_plan_reading_stands_only_on_a_report_of_every_write_landing_as_pinned() {
     )
     .expect_err("the planning child's report read as the size child's");
     assert!(crossed.contains("where it runs"), "{crossed}");
-}
-
-/// Generate `profile`'s tree under the minimal schema, attach it in a child,
-/// and hand back the peak resident set the kernel accounted to that child.
-fn attach_peak(label: &str, profile: &str) -> u64 {
-    attach_peak_under(label, profile, attach::SCHEMA)
-}
-
-/// Generate `profile`'s tree under `schema`, attach it in a child, and hand
-/// back the peak resident set the kernel accounted to that child.
-fn attach_peak_under(label: &str, profile: &str, schema: &[u8]) -> u64 {
-    let documents = norn_fixtures::Profile::by_name(profile)
-        .unwrap_or_else(|| panic!("no profile named `{profile}`"))
-        .docs;
-    let (peak, reported) = child_peak(label, profile, schema, HARNESS_CASE);
-
-    // A bar is only a statement about an attachment that happened. The child
-    // reports what it found derived, so an attach that converged over nothing
-    // does not read as cheap.
-    assert!(
-        reported.contains(&report_line(documents)),
-        "`{profile}` holds {documents} documents and the harness reported: {reported}"
-    );
-    peak
 }
 
 /// What a reading child's run comes to: the peak resident set the kernel

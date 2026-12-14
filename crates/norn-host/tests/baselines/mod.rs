@@ -14,10 +14,10 @@
 //! # Where the readings come from
 //!
 //! Every band below is the pinned toolchain's unoptimized build. The
-//! attachment and read bands are the peak resident set the kernel accounted to
-//! the child process that attached, or attached and read, read with no cargo
-//! feature named, and the read heap band is the difference between two
-//! reading children's own counts of the live heap their read shapes raised;
+//! attachment and read resident-set bands are the peak resident set the kernel
+//! accounted to the child process that attached, or attached and read, read
+//! with no cargo feature named, and the heap bands are differences between
+//! children's own counts of the live heap their workload raised;
 //! the soak bands are
 //! that child's own samples of itself over a long mixed load, read with
 //! `induced-failure` on, which is what arms the recovery that load is required
@@ -25,12 +25,14 @@
 //! [`assert_the_profile_the_bars_were_authored_on`]. Repeated local readings
 //! cover **macos-arm64** natively; those macOS readings predate NORN-443.
 //!
-//! **Six resident-set bars bound a difference, not a peak.** The three
-//! process ceilings bound a measured child's peak minus a null child's peak,
-//! a fixed-cost bar bounds the null child's peak minus its code, and two pair
-//! bars bound a `realistic` peak minus an `ambiguous` one, as
-//! [the null child](#the-null-child-and-the-differential-ceilings) sets out.
-//! The ratios and the soak bands are still whole-process readings.
+//! **Two resident-set bars bound a difference, not a peak.** A fixed-cost bar
+//! bounds the null child's peak minus its code, and a pair bar bounds a
+//! `realistic` reading child's peak minus an `ambiguous` one's, as
+//! [the null child](#the-null-child-and-the-fixed-cost) sets out. The soak
+//! bands are still whole-process readings. The attach, read and plan
+//! ceilings over a null, the attach flatness pair and the read-over-attach
+//! ratio are not in this file: they bound a real `norn serve` and live beside
+//! that suite, `norn`'s `tests/serve_memory.rs`.
 //!
 //! **The platform that gates is `ubuntu-latest` x86_64-glibc.** Every authored
 //! band below carries its hosted readings beside the local ones, the same way
@@ -50,26 +52,10 @@
 //! **Four bands here can spell a calibration state, and none of them is in
 //! one.** [`SOAK_PEAK_RSS_CEILING_BYTES`], [`SOAK_HIGH_WATER_RSS_CEILING_BYTES`],
 //! [`SOAK_SETTLE_CEILING`] and [`SOAK_QUIESCENT_FD_RETENTION`] are `Option`s:
-//! `Some` bars the run, and `None` records the reading, bars nothing, and
-//! stamps its own runs non-qualifying
-//! through the ledger's exit-bar registry
-//! (`norn_testkit::certification::ledger::NAMED_EXIT_BARS`, held to these
-//! constants by a test in `settle.rs`) — so a calibration window never counts
-//! toward lockdown's five.
-//!
-//! **Every constant in this file is in that registry, and so is every constant
-//! in the other crates' baselines files.** A value here is a value a
-//! measurement suite asserts a reading against, which is what an exit bar is,
-//! and the registry's sweep reads every crate's baselines file and refuses a
-//! constant it does not name — so a bar cannot escape the roll by being
-//! always-authored. **The second escape is closed by a rule, not by the
-//! sweep.** A threshold declared in a suite file rather than in a baselines
-//! file sits where the sweep does not read, and what keeps one out of there is
-//! the rule that a bar lives in a baselines file — held by review, not by a
-//! test. An always-authored value such as [`FD_BUDGET`] carries
-//! `armed: true` and is held to it; what the registry is for is the roll of
-//! what the exit contract measures, and a roll that listed only the bars
-//! mid-calibration would be a roll of the exceptions.
+//! `Some` bars the run, and `None` records the reading and bars nothing.
+//! The exit-bar registry that once stamped a `None` run non-qualifying and
+//! swept every crate's baselines file for unnamed constants is retired, so
+//! nothing audits these constants against a roll today.
 //!
 //! # Platform scope
 //!
@@ -88,17 +74,19 @@
 //! That lane's record therefore carries a watcher-backend answer and no
 //! reading, and nothing in it should be read as a measurement of the candidate.
 //!
-//! # The null child and the differential ceilings
+//! # The null child and the fixed cost
 //!
 //! Ruled on 2026-11-08 under Mimir task NORN-501, and revised the same day
-//! after a design review and a delta review. Before then, the attach, read and plan ceilings
-//! bounded each child's whole-process peak. Those peaks rose from about 17 to
-//! about 40 MiB between September and November 2026, and nearly all of the
-//! rise was the debug `memory` test binary's code. In `full memory invariant`
-//! run 42515170305, an attach child at its ready point held 25.1 MiB of the
-//! binary's 27.4 MiB executable segment and 7.3 MiB of anonymous memory.
-//! [`ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES`] records how that rise tracked
-//! the segment's size, commit by commit.
+//! after a design review and a delta review. Before then, this file's attach,
+//! read and plan ceilings bounded each child's whole-process peak. Those peaks
+//! rose from about 17 to about 40 MiB between September and November 2026,
+//! and nearly all of the rise was the debug `memory` test binary's code. In
+//! `full memory invariant` run 42515170305, an attach child at its ready point
+//! held 25.1 MiB of the binary's 27.4 MiB executable segment and 7.3 MiB of
+//! anonymous memory. From then until NORN-602 those ceilings bounded a child's
+//! peak minus a null child's; NORN-602 moved them, with the attach pair, to a
+//! real `norn serve`, which subtracts a null server of its own by the same
+//! minimum-of-three rule.
 //!
 //! **Every child prefaults its executable.** Fault-around maps cached pages
 //! only in a window around the pages a child touches, so two children that
@@ -130,100 +118,63 @@
 //! measured child. So the same process harness and measuring launcher start
 //! it, and the same unoptimized-build guard,
 //! [`assert_the_profile_the_bars_were_authored_on`], covers it. It prefaults its
-//! code, builds a production host the way the attach child does, registers a
+//! code, builds a production host the way a measured child does, registers a
 //! vault that holds a configuration and the minimal schema and no documents,
 //! attaches it, waits for ready, detaches, and reports that it derived zero
-//! documents. The parent holds it to that report, the same way the attach
-//! child is held to its document count, so a null child that never attached
-//! is not read as a cheap floor.
+//! documents. The parent holds it to that report, so a null child that never
+//! attached is not read as a cheap floor.
 //!
-//! **Why the null child shares everything with a measured child.** A child's
-//! peak carries a fixed addend that has nothing to do with the vault: the code
-//! pages, the runtime and test harness, the host's threads, and what the
-//! allocator keeps. Page size, the allocator and the binary's layout set that
-//! addend. Each child, null or measured, runs its own freshly written copy of
-//! the same binary, so the copies share their layout and each one's pages are
-//! already cached. Every child runs on the same runner, under the same
-//! environment and allocator, so the null child carries the same addend, and
-//! the difference cancels it. A null child built from a different binary, or
-//! run on another machine, would cancel a different addend.
+//! **What each bar bounds.** These bars are measured in the `full memory
+//! invariant` job of `.github/workflows/regression.yml`, in its `Host memory
+//! bars` step. Every peak is the kernel's `ru_maxrss` for one child, read by
+//! the measuring launcher through `wait4`, in bytes; the lane prints MiB.
+//! Every bar below is a byte ceiling authored by the rule further down.
 //!
-//! **What each ceiling bounds.** All of these bars are measured in the
-//! `full memory invariant` job of `.github/workflows/regression.yml`, in its
-//! `Host memory bars` step. Every peak is the kernel's `ru_maxrss` for one
-//! child, read by the measuring launcher through `wait4`, in bytes; the lane
-//! prints MiB. Every bar below is a byte ceiling authored by the rule further
-//! down.
-//!
-//! - [`ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES`],
-//!   [`READ_PEAK_RSS_OVER_NULL_CEILING_BYTES`] and
-//!   [`PLAN_PEAK_RSS_OVER_NULL_CEILING_BYTES`] bound the peak of the `realistic`
-//!   attach child, reading child and planning child, each minus the null
-//!   baseline.
 //! - [`ATTACH_NULL_PEAK_RSS_OVER_CODE_CEILING_BYTES`] bounds the fixed
-//!   non-code cost. That is the null baseline minus the resident size of every
-//!   executable-file mapping, which the null child that gave the baseline
-//!   reported. Subtracting the measured residency rather than the mapped size
-//!   keeps a short prefault from reading as fixed cost; the child already
-//!   fails when the two differ. The case that runs the null child carries this
-//!   bar, so the null entry point is a bar, as the suite's convention requires.
-//! - [`ATTACH_PAIR_PEAK_RSS_GROWTH_CEILING_BYTES`] and
-//!   [`READ_PAIR_PEAK_RSS_GROWTH_CEILING_BYTES`] bound the `realistic` peak
-//!   minus the `ambiguous` peak. One pair is the attach flatness pair's two
-//!   children. The other is the two reading children of the read heap pair.
-//!   The two children of a pair prefault the same executable and run the same
+//!   non-code cost. That is the null baseline, the least of three null peaks,
+//!   minus the resident size of every executable-file mapping, which the null
+//!   child that gave the baseline reported. Subtracting the measured residency
+//!   rather than the mapped size keeps a short prefault from reading as fixed
+//!   cost; the child already fails when the two differ. The case that runs the
+//!   null child carries this bar, so the null entry point is a bar, as the
+//!   suite's convention requires. A listening server without a registration,
+//!   the null the real-process suite subtracts, is not an empty attach, so
+//!   this bar stays here.
+//! - [`READ_PAIR_PEAK_RSS_GROWTH_CEILING_BYTES`] bounds the `realistic` peak
+//!   minus the `ambiguous` peak of the two reading children of the read heap
+//!   pair. The two children prefault the same executable and run the same
 //!   code paths over trees of 300 and 2,000 documents. So their difference
 //!   cancels code and fixed cost by construction, with no null child. It does
 //!   not cancel noise: each peak is one draw, and the two draws' spread stays
 //!   in the difference.
 //!
-//! **Every bar is in the exit-bar registry.** The six constants are named in
-//! `norn_testkit::certification::ledger::NAMED_EXIT_BARS`, each `armed: true`:
-//! `attach-peak-rss-over-null-ceiling`, `read-peak-rss-over-null-ceiling`,
-//! `plan-peak-rss-over-null-ceiling`, `attach-null-peak-rss-over-code-ceiling`,
-//! `attach-pair-peak-rss-growth-ceiling` and `read-pair-peak-rss-growth-ceiling`.
-//! Each has an `always_authored` arm in `settle.rs`, which holds the registry
-//! to the constants.
+//! The lane prints, for every bar, each child's peak, every null peak and the
+//! ceiling.
 //!
-//! The lane prints, for every bar, each child's peak, every null peak, the
-//! difference and the ceiling.
-//!
-//! **A negative difference over the null child fails.** If a measured peak is
-//! below the null baseline, or the null baseline is below its own executable
-//! residency, the instrument failed. It did not find a free subject. The bar
-//! fails and names every reading it subtracted, the three null peaks included.
-//! This matches the suite's refusal of vacuous readings.
+//! **A null baseline below its own executable residency fails.** The
+//! instrument failed; it did not find a free subject. The bar fails and names
+//! every reading it subtracted, the three null peaks included. This matches
+//! the suite's refusal of vacuous readings.
 //!
 //! **A negative pair difference compares as zero.** A `realistic` peak below
 //! its `ambiguous` peak is noise around a flat subject, not a broken
 //! instrument: the two scales cost about the same, and either draw can land
-//! higher. So the pair bars compare `realistic` minus `ambiguous` saturated at
-//! zero, as [`READ_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`] already does, and print
+//! higher. So the pair bar compares `realistic` minus `ambiguous` saturated at
+//! zero, as [`READ_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`] already does, and prints
 //! the signed difference.
 //!
 //! **Noise between children.** The null baseline is the *minimum* of three
-//! null-child peaks taken in the same test process, before the first measured
-//! child that needs it. Each measured child is still read once. The minimum
-//! does not make the difference safe. The measured child's own addend is a
-//! single draw from the same spread, and it can fall below the lowest of three
-//! nulls. Then the difference understates the subject's cost by that gap. What
-//! the minimum does is bias the difference upward on average. Noise in a peak
-//! comes from timing, such as how far the allocator's arenas grew, and the
-//! lowest of three is the draw least lifted by it. **So each of the three
-//! over-null ceilings is more likely to fail on noise than to pass on it.**
-//! The bias runs the other way for the fixed-cost bar: its reading *is* the
-//! minimum, less its residency, so taking the lowest of three biases it toward
-//! passing. The pair bars use no null and carry no such bias. A median of
-//! three would also ignore one outlier. The minimum is chosen for the over-null
-//! ceilings' upward bias, not because it alone resists outliers. The 1.61x
-//! headroom absorbs what is left of the noise in both directions.
+//! null-child peaks taken in the same test process. Taking the lowest of three
+//! biases the fixed-cost reading toward passing: its reading *is* the minimum,
+//! less its residency. The pair bar uses no null and carries no such bias.
+//! The 1.61x headroom absorbs what is left of the noise in both directions.
 //!
 //! **How the ceilings are authored.** Each ceiling is 1.61x the highest
 //! reading of its bar, rounded up to a whole MiB. That is the proportion the
 //! attach ceiling was first authored with. **The readings are hosted Linux
 //! readings only**, from at least three `full memory invariant` runs of the
-//! branch that adds the null child. That is a deliberate change from "local or
-//! hosted", the rule the earlier ceilings took their highest reading under.
+//! branch that added the null child. That is a deliberate change from "local
+//! or hosted", the rule the earlier ceilings took their highest reading under.
 //! A local reading comes from another page size, allocator and binary, so it
 //! is a reading of another subject. Each bar's doc records every reading it was
 //! derived from, with its run id and, for a difference, the readings it
@@ -231,37 +182,26 @@
 //!
 //! **Which regressions each bar catches.**
 //!
-//! - **The differential ceilings** catch the absolute cost of attaching,
-//!   reading or planning over the 2,000-document profile, beyond what an empty
-//!   attach costs. That covers a working set that grew, a bigger SQLite cache,
-//!   and a stack or buffer a non-empty attach allocates. They see neither code
-//!   nor fixed cost. A cost that grows with the vault shows here only once it
-//!   is large at 2,000 documents.
 //! - **The null fixed-cost bar** catches what a process with a host and an
 //!   empty attach holds beyond its code: more threads or deeper stacks, SQLite
 //!   connections and caches opened whatever the vault holds, preallocated pools
 //!   and buffers, engines or tables built eagerly at host construction, the
 //!   runtime's statics, and allocator retention. Every difference cancels this
 //!   class, and so do the heap pairs, so this bar is the only one that sees it.
-//! - **The pair byte bars** catch what grows between 300 and 2,000 documents,
-//!   in bytes: a cost that scales with the vault, at the profiles the suite
-//!   runs. They cancel code and fixed cost by construction, but not the noise
-//!   between their two children. A cost the same at both scales passes them.
-//! - **The ratios**, [`ATTACH_PAIR_PEAK_RSS_PER_MILLE`] and
-//!   `READ_OVER_ATTACH_PEAK_RSS_PER_MILLE`, catch the same growth as a share
-//!   of the whole-process peak. They divide whole-process peaks, so the code
-//!   and fixed addend *dilutes* them rather than cancelling: the larger the
-//!   addend, the closer to 1 the same growth reads. They are kept as a
-//!   scale-free cross-check, and the byte bars are the sharper instrument.
+//! - **The pair byte bar** catches what grows between 300 and 2,000 documents
+//!   while reading, in bytes: a cost that scales with the vault, at the
+//!   profiles the suite runs. It cancels code and fixed cost by construction,
+//!   but not the noise between its two children. A cost the same at both
+//!   scales passes it.
 //! - **The heap allowances** catch the Rust-heap bytes a read or a plan holds
 //!   per document, at byte resolution, counted by the allocator wrapper. Page
 //!   size, allocator retention and SQLite's own `malloc` do not move them, and
 //!   they do not see them either.
 //!
 //! **What the differences deliberately no longer catch** is growth in the
-//! binary's code. Every child holds every executable-file mapping whole, so new code in the
-//! product or the suite no longer moves the differential ceilings or the pair
-//! bars. **The soak ceilings stay exposed to it.**
+//! binary's code. Every child holds every executable-file mapping whole, so
+//! new code in the product or the suite no longer moves the fixed-cost bar or
+//! the pair bar. **The soak ceilings stay exposed to it.**
 //! [`SOAK_PEAK_RSS_CEILING_BYTES`] and [`SOAK_HIGH_WATER_RSS_CEILING_BYTES`]
 //! are still whole-process peaks of the soak binary, outside this rule, and
 //! that binary's code growth moves them.
@@ -286,115 +226,11 @@
 
 use std::time::Duration;
 
-/// How far attaching the `realistic` profile may raise a child's peak
-/// resident set above the null child's.
-///
-/// The subject is a child process that adopts a tree the parent generated,
-/// attaches it through a production host, waits for the attachment to become
-/// ready, and detaches — so the reading is the attach's cost plus the test
-/// binary that carried it, and generation is charged to nobody.
-///
-/// Observed on macos-arm64 on 2026-09-26: **23.78–24.87 MiB**, this host's
-/// readings of this lane's attaches at this profile across five runs: 23.78
-/// to 24.73 from this case, 24.17 to 24.71 from the pair's `realistic` child,
-/// and 23.79 to 24.87 from the attach-only child of
-/// `READ_OVER_ATTACH_PEAK_RSS_PER_MILLE`. On 2026-09-23 the same host read
-/// **22.40–23.39 MiB** over eight runs. An indicative band, not a fixed
-/// measurement, so a rerun lands near an edge rather than the middle. On
-/// `ubuntu-latest` x86_64-glibc the earlier hosted readings of this lane's attaches at
-/// this profile span **16.73–24.24 MiB** over nineteen readings: 17.69 and
-/// 18.26 at the first hosted run, 16.73 and 17.00 in the Layer 1 acceptance
-/// pass, 17.73/18.30, 17.96/18.18, 18.82/18.37 and 17.95/17.91 across four
-/// consecutive `memory invariant` runs, then 21.40 from this case and 21.53
-/// from the attach-only child of `READ_OVER_ATTACH_PEAK_RSS_PER_MILLE` in
-/// `memory invariant` run 35858094556, 23.95 from this case, 24.13 from the
-/// pair's `realistic` child and 24.24 from that attach-only child in run
-/// 36215052561, and 24.22 from this case and 24.19 from that attach-only child
-/// in run 36218303281. Every hosted reading before run 36215052561 sits below
-/// the local band of its day, as 4 KiB pages against 16 KiB predict; the
-/// readings of that run and the one after it, 23.95–24.24, sit inside the
-/// local band above.
-///
-/// **At that stage, the hosted spread was 7.5 MiB wide, and it had risen twice.**
-/// The first twelve readings sit inside 16.73–18.82, where one run's two attaches differ by
-/// as much as 0.57 MiB; the next run reads about 2.7 MiB above that, and the
-/// one after it about 2.7 MiB above that again, where the run after that
-/// stays. The local band rose by the same order between its two days. The rise
-/// is recorded for the trend this file keeps, and the number that bounds the
-/// readings is the top one.
-///
-/// On `ubuntu-latest` x86_64-glibc, `full memory invariant` runs 41323116407,
-/// 41324737076 and 41329840687 at PR #423 head 5dd80988b read this case at
-/// **38.52, 39.50 and 39.36 MiB**, the pair's `realistic` child at 39.57,
-/// 39.49 and 39.44, and the read pair's attach-only child at 39.41, 39.60
-/// and 39.44 MiB, respectively.
-/// These are the child's own peaks (NORN-443), within 1 MiB of main's
-/// old-harness readings (runs 41292371209 and 41184528420), so the hosted
-/// Linux bars were not floor-masked.
-///
-/// The ceiling was authored at 40 MiB, which was 1.61x the highest reading,
-/// local or hosted, 24.87 MiB, and 1.65x the highest hosted one, 24.24 MiB.
-/// The readings it holds are whole-process peaks, so each carries the child
-/// binary and its runtime as a
-/// fixed addend that a page-size or allocator change moves without the
-/// attachment costing more — and a bar that flakes teaches people to rerun
-/// rather than to look. What a vault-shaped cost would read here is multiples
-/// of that band, not the then-observed 2 MiB of spread between platforms.
-/// Hosted readings have since risen to 39.60 MiB, so 40 MiB is below the
-/// 1.61x rule (64 MiB rounded up) and is kept rather than loosened.
-/// Whether the rise is a cost to cut or the bar should be re-authored is
-/// Mimir task NORN-501.
-///
-/// **The rise is the child binary's code, not the attachment.** A probe of
-/// `/proc/self/smaps` in the attach children of `full memory invariant` run
-/// 42515170305 (main at 4b55ca48 plus the probe) read, at the attachment's
-/// ready point, **25.1 MiB resident in the debug `memory` binary's 27.4 MiB
-/// executable segment** and 7.3 MiB anonymous, of a 38.4–39.4 MiB peak:
-/// fault-around maps nearly every code page of a binary the harness has just
-/// copied, so the fixed addend is about the segment's size. Rust's heap peaked
-/// 2 MiB above the child's start. On Linux arm64 the segment grew from 11.1
-/// MiB at 3832ba88 (2026-09-22) to 23.0, 27.6, 29.4 and 29.7 MiB at
-/// 503f3f3e, d8e9c7cf, 03d9a92d and 966c4276, while the hosted `ambiguous`
-/// attach read 16.65, 30.24, 35.14, 36.73 and 37.70 MiB at the same commits:
-/// the reading tracks the segment almost one to one, spread across the
-/// product's own code and its monomorphizations rather than one commit or crate.
-///
-/// **From 2026-11-08 this ceiling bounds a difference.** It bounds the attach
-/// child's peak minus the null baseline, both children having prefaulted
-/// every executable-file mapping, by the rule in
-/// [the null child](self#the-null-child-and-the-differential-ceilings). Every
-/// reading above is a whole-process peak, taken without the prefault, and
-/// stays as the record of how the trend got here.
-///
-/// On `ubuntu-latest` x86_64-glibc, `full memory invariant` runs 42520083097, 42521526249 and 42523022587, all at 866a02f1, read the attach
-/// child at **6.63, 6.69 and 6.67 MiB over the null baseline**, from
-/// whole-process peaks of 47.24, 47.26 and 47.21 MiB.
-/// The null peaks those runs subtracted were 40.69, 40.84 and 40.60 MiB,
-/// 40.66, 40.70 and 40.57, and 40.73, 40.54 and 40.62, so the baselines were
-/// 40.60, 40.57 and 40.54 MiB.
-/// Every child of those runs, null and measured, held its executable-file
-/// mappings wholly resident after the prefault and at its end: 37.28 of 37.28
-/// MiB in every reading.
-///
-/// The ceiling is **11 MiB**: 1.61x the highest reading, 6.69 MiB, is 10.77,
-/// rounded up to a whole MiB. It replaces the 40 MiB whole-process ceiling.
-///
-/// **Platform scope: the Linux measurement lane.** The full-regression `memory
-/// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates; the
-/// macos-arm64 band above is what a developer running the same case sees, and
-/// no scheduled lane evaluates it on that platform.
-///
-/// What it forbids is an attachment whose cost is the vault. The heal walks the
-/// tree and commits it in bounded changesets, so what stays resident is one
-/// changeset's documents rather than the vault's — an attachment that held its
-/// walk would carry all 2000 documents' facts at once instead.
-pub const ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES: u64 = 11 * 1024 * 1024;
-
 /// How far the null child's peak may stand above the executable it held
 /// resident: the fixed cost of a process with a host and an empty attach.
 ///
 /// The subject is the null child of
-/// [the null child](self#the-null-child-and-the-differential-ceilings): this
+/// [the null child](self#the-null-child-and-the-fixed-cost): this
 /// binary prefaulting every executable-file mapping, building a production
 /// host, and attaching a vault with the minimal schema and no documents. The
 /// reading is the null baseline, the least of three null peaks, less the
@@ -419,160 +255,12 @@ pub const ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES: u64 = 11 * 1024 * 1024;
 /// prefaulted, and judges nothing.
 pub const ATTACH_NULL_PEAK_RSS_OVER_CODE_CEILING_BYTES: u64 = 6 * 1024 * 1024;
 
-/// How much of the `ambiguous` profile's attach peak the `realistic` profile's
-/// attach peak may reach, per mille.
-///
-/// **The flatness invariant in full regression.** Both scales are under 5k
-/// documents; the
-/// pair is what a ceiling cannot be: a ceiling passes anything that fits under
-/// it, and a ratio fails the moment the two scales stop moving together.
-///
-/// `ambiguous` emits 300 documents and `realistic` 2000 — a 6.7x spread in the
-/// documents a vault-shaped cost would be a function of. Attachment's peak is
-/// not that: the walk streams, the store commits in changesets bounded well
-/// below either profile, and what is left growing with the vault is how many
-/// of those changesets are committed. The observed ratios on 2026-09-26 are
-/// **1.08–1.10 on macos-arm64** over five runs, against attach peaks of
-/// 22.12–22.50 MiB at `ambiguous` and 24.17–24.71 MiB at `realistic`, and on
-/// 2026-09-23 read 1.09–1.15 against 20.31–20.64 and 22.40–23.39 MiB; the
-/// earlier hosted band on `ubuntu-latest` x86_64-glibc was **1.10–1.26** over seven
-/// runs — 1.21 (14.60 against 17.69 MiB) at the first, then 1.19, 1.17, 1.26
-/// and 1.13 across four consecutive `memory invariant` runs, against bases of
-/// 14.83–15.82 MiB, 1.12 (21.54 against 24.13 MiB) in run 36215052561, and
-/// 1.10 in run 36218303281. A
-/// lower base and a wider ratio band, the shape a smaller page size predicts:
-/// the fixed addend both readings carry shrinks, so the same difference between
-/// the two scales is a larger multiple of it.
-///
-/// The newest hosted readings on `ubuntu-latest` x86_64-glibc in
-/// `full memory invariant` runs 41323116407, 41324737076 and 41329840687
-/// are **1.06, 1.06 and 1.09**:
-/// 37.16 against 39.57 MiB, 37.08 against 39.49, and 36.12 against 39.44.
-///
-/// With every child prefaulting its executable (2026-11-08), `full memory
-/// invariant` runs 42520083097, 42521526249 and 42523022587 read **1.05, 1.05
-/// and 1.05**: 44.77 against 47.02 MiB, 44.47 against 47.08, and 44.64 against
-/// 46.92. The prefault adds the whole executable to both peaks, so the same
-/// growth reads closer to 1 than before.
-///
-/// The bar is 1.6, which leaves a quarter of headroom over the highest reading
-/// while staying far below the 6.7x a vault-shaped cost would show.
-///
-/// **Platform scope: the Linux measurement lane**, the same one
-/// [`ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES`] gates in. A ratio between two
-/// whole-process readings does not cancel the fixed addend they both carry; it
-/// dilutes it, so the larger the addend, the closer to 1 the same growth reads.
-/// `ATTACH_PAIR_PEAK_RSS_GROWTH_CEILING_BYTES` bounds the same two children's
-/// difference in bytes, which cancels the addend.
-pub const ATTACH_PAIR_PEAK_RSS_PER_MILLE: u64 = 1_600;
-
-/// How many bytes the `realistic` attach peak may stand above the `ambiguous`
-/// one.
-///
-/// The subject is the two children of the flatness pair
-/// [`ATTACH_PAIR_PEAK_RSS_PER_MILLE`] reads. Both prefault the same executable
-/// and run the same code over 300 and 2,000 documents, so their difference
-/// cancels code and fixed cost by construction and leaves what grows with the
-/// vault, plus the noise between two draws. A difference below zero compares
-/// as zero.
-///
-/// On `ubuntu-latest` x86_64-glibc, `full memory invariant` runs 42520083097, 42521526249 and 42523022587, all at 866a02f1, read **2.25,
-/// 2.61 and 2.28 MiB**: 44.77 against 47.02 MiB, 44.47 against 47.08, and
-/// 44.64 against 46.92.
-///
-/// The ceiling is **5 MiB**: 1.61x the highest reading, 2.61 MiB, is 4.20,
-/// rounded up to a whole MiB.
-///
-/// **Platform scope: the Linux measurement lane.**
-pub const ATTACH_PAIR_PEAK_RSS_GROWTH_CEILING_BYTES: u64 = 5 * 1024 * 1024;
-
-/// How far attaching the `realistic` profile and running the read mix over it
-/// may raise a child's peak resident set above the null child's.
-///
-/// The subject is a child process that adopts a tree the parent generated
-/// under a schema whose tag vocabulary leaves two of the generated tags out
-/// and reports them, attaches it through a production host, keeps it
-/// attached, and runs the read mix through the host's read verbs, each shape
-/// under its own live hold: a find narrowed to the documents whose `type` is
-/// not `meeting`, eight pages of 25 rows newest `created` first, each row
-/// carrying its fields, its tags and its links; a count grouped by `type`; a
-/// get of a bare stem resolved as a suffix, answered as its whole record; a
-/// links-to count and a backlinks find narrowed to the documents linking to
-/// that stem; a validate page of findings narrowed by a path part to one
-/// top-level directory; a lexical search page of 25 hits; and a describe page
-/// of facets. So the reading is the attach's cost, the live host's, and the
-/// highest any shape reached, plus the test binary that carried them. The
-/// kernel reports one peak per child, which is why the shapes share one.
-///
-/// Observed on macos-arm64 on 2026-09-26: **27.56–29.04 MiB** over ten
-/// readings, five from this bar's own case and five from the reading child of
-/// the ratio beside it, across five runs of the lane. **The local band is
-/// indicative, not a fixed measurement**: the same subject with an unfiltered
-/// find and a validate over the whole vault read 28.43–28.95 MiB over four
-/// runs on 2026-09-25 and 29.28 MiB in a fifth, the highest read reading on
-/// either platform at the time. On `ubuntu-latest` x86_64-glibc the
-/// `memory invariant` run 36218303281 read the mix at **26.59 MiB** from
-/// this case and 26.67 from
-/// the ratio's reading child, and run 36215052561 read the unfiltered subject
-/// at 26.06 and 26.12. Trend: a find-only read, one child reading eight pages
-/// and no other shape, read 25.10–25.85 MiB over twelve local readings
-/// through 2026-09-23, and 21.83 and 21.67 MiB hosted in run 35858094556.
-///
-/// On `ubuntu-latest` x86_64-glibc, `full memory invariant` runs
-/// 41323116407, 41324737076 and 41329840687 read this case at **42.84,
-/// 42.82 and 42.66 MiB**, and the ratio's reading child at 42.82, 42.10
-/// and 42.66 MiB, respectively.
-///
-/// **This ceiling bounded the process.** It was authored at 48 MiB, by the
-/// rule that it kept the proportion [`ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES`] kept
-/// over its highest reading at the time: that ceiling was 1.61x the highest
-/// attach reading, local or hosted, 24.87 MiB, and the highest read reading,
-/// local or hosted, was 29.28
-/// MiB, which at 1.61x is 47.14 MiB, rounded up to a whole MiB. The local
-/// readings it was scaled from sat above the hosted ones; from those hosted
-/// readings alone the rule gave 45 MiB (26.67 at 1.65x is 44.01). It was
-/// 1.80x the highest hosted reading. The readings are whole-process peaks
-/// carrying the child binary and its runtime as a fixed addend, and a bar
-/// that flakes teaches people to rerun rather than to look.
-/// Hosted readings have since risen to 42.84 MiB, so 48 MiB is below the
-/// 1.61x rule (69 MiB rounded up) and is kept rather than loosened.
-/// Whether the rise is a cost to cut or the bar should be re-authored is
-/// Mimir task NORN-501.
-///
-/// **From 2026-11-08 this ceiling bounds a difference.** It bounds the
-/// reading child's peak minus the null baseline, by the rule in
-/// [the null child](self#the-null-child-and-the-differential-ceilings), for
-/// the reason [`ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES`] records: the rise
-/// was the binary's code. The readings above stay as the whole-process
-/// record.
-///
-/// On `ubuntu-latest` x86_64-glibc, `full memory invariant` runs 42520083097, 42521526249 and 42523022587, all at 866a02f1, read the reading
-/// child at **9.54, 9.23 and 9.67 MiB over the null baseline**, from
-/// whole-process peaks of 50.14, 49.80 and 50.21 MiB.
-/// The null peaks those runs subtracted were 40.69, 40.84 and 40.60 MiB,
-/// 40.66, 40.70 and 40.57, and 40.73, 40.54 and 40.62, so the baselines were
-/// 40.60, 40.57 and 40.54 MiB.
-///
-/// The ceiling is **16 MiB**: 1.61x the highest reading, 9.67 MiB, is 15.57,
-/// rounded up to a whole MiB. It replaces the 48 MiB whole-process ceiling.
-///
-/// **It is not what refuses a read whose cost is the vault.** Every shape
-/// answers a page, a single target or what a narrowing part admits, so what
-/// a read adds to a process that attached is a page's rows. A read that held
-/// the vault's rows with their bodies is refused by the ratio below, and one
-/// that held them without is refused only by [`READ_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`];
-/// both pass under this ceiling.
-///
-/// **Platform scope: the Linux measurement lane.** The full-regression `memory
-/// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates.
-pub const READ_PEAK_RSS_OVER_NULL_CEILING_BYTES: u64 = 16 * 1024 * 1024;
-
 /// How many more bytes of heap the read mix may hold over the `realistic`
 /// profile than over the `ambiguous` profile.
 ///
 /// **The bar that sees the rows a read holds.** Each child of the pair
-/// attaches its profile under the read schema and runs the read mix
-/// [`READ_PEAK_RSS_OVER_NULL_CEILING_BYTES`] names, and a counting global allocator in
+/// attaches its profile under the read schema and runs the read mix the
+/// `memory` suite's module documentation names, and a counting global allocator in
 /// the child reads the most the shapes raised the live heap above the mark it
 /// set once the attachment was ready. The reading counts the bytes the code
 /// asked the allocator for: page size, allocator slack and what the attach
@@ -635,15 +323,14 @@ pub const READ_PEAK_RSS_OVER_NULL_CEILING_BYTES: u64 = 16 * 1024 * 1024;
 ///   with its fields and its tags, 25 rows a page, and keeps every page alive
 ///   reads 1,193,975 bytes at `ambiguous` and 2,734,799 at `realistic` in both
 ///   runs, a difference of **1,540,824 bytes**, which fails. The whole-process
-///   bars absorb the same find, as `READ_OVER_ATTACH_PEAK_RSS_PER_MILLE`
-///   records.
+///   bars absorb the same find, as `READ_OVER_ATTACH_PER_MILLE` in `norn`'s
+///   `serve_memory` suite records.
 /// - A `Vec<u64>` holding one id for every document, allocated at the vault's
 ///   exact count right after the mark and kept to the end, reads 1,196,375
 ///   bytes at `ambiguous` and 1,201,220 at `realistic` in both runs, a
 ///   difference of **4,845 bytes**, which fails by 749 bytes.
 ///
-/// **Platform scope: the Linux measurement lane**, the same one
-/// [`READ_PEAK_RSS_OVER_NULL_CEILING_BYTES`] gates in. One hosted run stands beside the
+/// **Platform scope: the Linux measurement lane.** One hosted run stands beside the
 /// local readings, and no negative control has been read there.
 pub const READ_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 4 * 1024;
 
@@ -681,7 +368,7 @@ pub const READ_PAIR_PEAK_RSS_GROWTH_CEILING_BYTES: u64 = 4 * 1024 * 1024;
 /// re-decision that held every link of the vault in a `Vec` until it returned
 /// — about 0.5 KiB per link — moved the `realistic` attach-and-write peak from
 /// 25.9 to 32.4 MiB and the ratio over `ambiguous` from 1.05 to 1.31, both
-/// under the 1.6x [`ATTACH_PAIR_PEAK_RSS_PER_MILLE`] bar. The heap mark is
+/// under the 1.6x attach pair ratio this file then held. The heap mark is
 /// taken after the attach and before the write, so it never sees the heal's
 /// own allocations, and it is a difference in bytes rather than a ratio for
 /// the same reason [`READ_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`] is: the reading
@@ -710,101 +397,6 @@ pub const READ_PAIR_PEAK_RSS_GROWTH_CEILING_BYTES: u64 = 4 * 1024 * 1024;
 /// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates; no
 /// hosted reading stands beside the local ones yet.
 pub const HUB_WRITE_HEAP_GROWTH_ALLOWANCE_BYTES: u64 = 4 * 1024;
-
-/// How far attaching the `realistic` profile with the plan subjects planted
-/// beside it and running every plan of the planning child may raise a child's
-/// peak resident set above the null child's.
-///
-/// The subject is a child process that adopts a tree the parent generated with
-/// the plan subjects planted beside it, attaches it through a production
-/// host, keeps it attached, and previews then applies, each apply landing the
-/// plan its preview answered: a `set --where` matching ten planted documents,
-/// a move of a planted hub whose twenty in-links its cascade rewrites, and a
-/// delete of a document no link names. So the reading is the attach's cost,
-/// the live host's, and the highest any plan reached, plus the test binary
-/// that carried them; the kernel reports one peak per child, which is why the
-/// plans share one.
-///
-/// Observed on x86_64-linux-glibc locally on 2026-10-04: **31.67–32.18 MiB**
-/// over eighteen readings of the planning child at `realistic` across six runs
-/// of the lane, six from this bar's own case and six from each heap pair's
-/// `realistic` child; the `ambiguous` children read 29.45–29.91 MiB.
-/// Five earlier runs of the same mix read 31.03–31.52 MiB over fifteen
-/// readings. The same runs read the attach ceiling's child at 29.00–30.36
-/// MiB, so the plans and the live host add about 2 MiB over the attach. On
-/// `ubuntu-latest` x86_64-glibc the `memory invariant` jobs 111331931343 and
-/// 111384985926 (runs 37166270607 and 37185003929) read the same mix at
-/// **32.31–32.46 MiB** over six `realistic` readings and 30.00–30.20 over four
-/// `ambiguous` ones.
-///
-/// **The readings are the plans', not the allocator's.** With glibc's mmap
-/// threshold fixed at 512 KiB (`GLIBC_TUNABLES=glibc.malloc.mmap_threshold=524288`
-/// passed to every child, one run of the lane on 2026-10-04) the planning
-/// children read 31.62–31.88 MiB at `realistic` and 29.50–29.59 at
-/// `ambiguous`, inside the default band, and every heap reading was
-/// unchanged. The size subjects are kept out of this child for that reason:
-/// while they shared it, its 4 MiB documents set its peak at 56–83 MiB by
-/// default, 64.06–82.76 in the hosted run 37201706982, and a review's run of
-/// that shared child with the threshold fixed read 47.6–48.7 MiB at both
-/// profiles with the same heap readings, so what set the peak was how many of
-/// their freed allocations glibc's dynamic threshold kept resident, and a
-/// ceiling sized over it was sized on the allocator. The size child carries
-/// no ceiling of its own, for the same reason: its readings span **56.98–82.69
-/// MiB** by default over twenty-four readings across those six runs, in modes
-/// about 57, 65 and 82 MiB that no heap reading shares, and 48.39–48.66 MiB
-/// over four with the threshold fixed. Every stretch it measures is barred in
-/// heap bytes instead, by
-/// [`PLAN_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`],
-/// `PLAN_MOVE_APPLY_OVER_DERIVATION_HEAP_ALLOWANCE_BYTES`,
-/// `DERIVATION_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES` and
-/// `PLAN_RELINKING_MOVE_PREVIEW_SIZE_HEAP_GROWTH_ALLOWANCE_BYTES`, which
-/// count what the code holds and not what the allocator keeps.
-///
-/// **Re-read under the current workload, on 2026-10-12**, with the repair
-/// subjects planted, one run of the lane read the plan gate child's peak resident set at 36.26
-/// MiB and every other planning child's at 33.82 to 36.32, under the ceiling,
-/// which was not changed.
-///
-/// On `ubuntu-latest` x86_64-glibc, `full memory invariant` runs
-/// 41323116407, 41324737076 and 41329840687 read the plan gate child at
-/// **44.23, 44.04 and 44.10 MiB**, respectively.
-///
-/// **This ceiling bounded the process.** It was authored at 53 MiB, by the rule
-/// [`READ_PEAK_RSS_OVER_NULL_CEILING_BYTES`] was authored under: the proportion
-/// [`ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES`] kept over its highest reading, 1.61x,
-/// over the then-highest plan reading, local or hosted, 32.46 MiB, which is 52.26
-/// MiB, rounded up to a whole MiB. From the local readings alone the rule
-/// gave 52 MiB (32.18 at 1.61x is 51.81).
-/// Hosted readings have since risen to 44.23 MiB, so 53 MiB is below the
-/// 1.61x rule (72 MiB rounded up) and is kept rather than loosened.
-/// Whether the rise is a cost to cut or the bar should be re-authored is
-/// Mimir task NORN-501.
-///
-/// **From 2026-11-08 this ceiling bounds a difference.** It bounds the
-/// planning child's peak minus the null baseline, by the rule in
-/// [the null child](self#the-null-child-and-the-differential-ceilings), for
-/// the reason [`ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES`] records. The
-/// readings above stay as the whole-process record. The size child still
-/// carries no ceiling, so it needs no null baseline, but it prefaults its
-/// executable like every child.
-///
-/// On `ubuntu-latest` x86_64-glibc, `full memory invariant` runs 42520083097, 42521526249 and 42523022587, all at 866a02f1, read the plan gate
-/// child at **9.78, 9.80 and 9.66 MiB over the null baseline**, from
-/// whole-process peaks of 50.38, 50.37 and 50.21 MiB.
-/// The null peaks those runs subtracted were 40.69, 40.84 and 40.60 MiB,
-/// 40.66, 40.70 and 40.57, and 40.73, 40.54 and 40.62, so the baselines were
-/// 40.60, 40.57 and 40.54 MiB.
-///
-/// The ceiling is **16 MiB**: 1.61x the highest reading, 9.80 MiB, is 15.78,
-/// rounded up to a whole MiB. It replaces the 53 MiB whole-process ceiling.
-///
-/// It is the coarse backstop: what refuses a plan whose memory is the vault is
-/// `PLAN_PREVIEW_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES` and
-/// [`PLAN_PAIR_HEAP_GROWTH_ALLOWANCE_BYTES`].
-///
-/// **Platform scope: the Linux measurement lane.** The full-regression `memory
-/// invariant` job on `ubuntu-latest` x86_64-glibc is where this gates.
-pub const PLAN_PEAK_RSS_OVER_NULL_CEILING_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How many more bytes of heap the plan mix may hold above the attach over
 /// the `realistic` profile than over the `ambiguous` profile.
@@ -1168,8 +760,8 @@ pub const SOAK_RSS_SLOPE_PER_MILLE: u64 = 1_150;
 /// outside every reading taken here. The deliberate recovery's re-attach is
 /// inside them: it re-walks and content-hash heals the same tree while the
 /// series is being sampled, so that walk's own high-water mark is a candidate
-/// for this maximum on every run. [`ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES`] bars the
-/// first-attach phase at the 2k profile, and at ≥5k that phase is
+/// for this maximum on every run. The attach ceiling of `norn`'s `serve_memory`
+/// bars the first-attach phase at the 2k profile, and at ≥5k that phase is
 /// [`SOAK_HIGH_WATER_RSS_CEILING_BYTES`]'s: the kernel's mark for the whole
 /// run, which survives the phase rather than sampling it. The two are read as
 /// a pair.
@@ -1206,7 +798,7 @@ pub const SOAK_RSS_SLOPE_PER_MILLE: u64 = 1_150;
 ///
 /// The ceiling is 40 MiB, read against the feature-on series above: 2.02x its
 /// highest hosted reading and 1.72x the highest local one, the stance
-/// [`ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES`] takes and for the same reason. The
+/// the attach ceiling then took, and for the same reason. The
 /// readings are whole-process peaks, so each carries the binary and its
 /// runtime as a fixed addend that a runner image, a page size or an allocator
 /// moves without the load costing more — the sixteen-run series has already
@@ -1234,7 +826,7 @@ pub const SOAK_PEAK_RSS_CEILING_BYTES: Option<u64> = Some(40 * 1024 * 1024);
 /// ≥5k tree finishes before its first sample and a cost paid there and released
 /// is outside it. This band is the kernel's own high-water mark for that same
 /// process, read once at the end of the run, so what it covers is the phase the
-/// series cannot. [`ATTACH_PEAK_RSS_OVER_NULL_CEILING_BYTES`] bars that phase at 2k, and
+/// series cannot. The attach ceiling of `norn`'s `serve_memory` bars that phase at 2k, and
 /// the reading this band judges covers it at the profile the soak lane runs —
 /// barred here once a value is authored, and recorded meanwhile.
 ///
