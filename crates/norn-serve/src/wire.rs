@@ -7,10 +7,13 @@
 //!
 //! **One route table, and no verb logic.** [`dispatch`] maps each verb to its
 //! params type and the typed `norn-host` method that answers it: parse, call,
-//! encode. [`lane`] says which pool a verb runs on — reads on the read pool,
-//! and mutations (every write verb, the registration verbs, `init`,
-//! `vault migrate` and `vault reload`) on the mutation pool, keyed by the
-//! vault whose turn they take. Because [`Verb`] is `#[non_exhaustive]` to this
+//! encode. The token commands are the exception to `norn-host`: they are
+//! answered from the channel's token file by `token_verbs`, since the host
+//! process is the mint site and `norn-host` holds no credential. [`lane`]
+//! says which pool a verb runs on — reads on the read pool, and mutations
+//! (every write verb, the registration verbs, `init`, `vault migrate` and
+//! `vault reload`) on the mutation pool, keyed by the vault whose turn they
+//! take; a token change runs on the mutation pool under no vault's turn. Because [`Verb`] is `#[non_exhaustive]` to this
 //! crate, each match over it needs a wildcard arm, so a new verb is caught by
 //! a test rather than the compiler: the route table's test walks [`Verb::ALL`]
 //! and holds each verb to being routed or on [`NOT_SERVED`], whose verbs answer
@@ -46,24 +49,27 @@ use std::time::Instant;
 
 use norn_host::{Host, HostError, PendingApply, ProductionEntryOps};
 use norn_wire::{
-    ApplyMode, ApplyParams, CountParams, DeleteParams, DescribeParams, DoctorRegistryParams,
-    EditParams, ErrorEnvelope, FindParams, GetParams, InitParams, ListParams, MigrateParams,
-    MoveParams, NewParams, RegisterParams, ReloadParams, RepairParams, ResolveParams,
-    RewriteWikilinkParams, SearchParams, SetParams, StatusParams, UnregisterParams, ValidateParams,
-    VaultAddress, VaultName, VaultSetParams, Verb,
+    Addressing, ApplyMode, ApplyParams, CountParams, DeleteParams, DescribeParams,
+    DoctorRegistryParams, EditParams, ErrorEnvelope, FindParams, GetParams, InitParams, ListParams,
+    MigrateParams, MoveParams, NewParams, RegisterParams, ReloadParams, RepairParams,
+    ResolveParams, RewriteWikilinkParams, SearchParams, SetParams, StatusParams, TokenAddParams,
+    TokenListParams, TokenRevokeParams, UnregisterParams, ValidateParams, VaultAddress, VaultName,
+    VaultSetParams, Verb,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use norn_config::ConfigDirs;
+
 use crate::bounds::APPLY_WAIT_SLICE;
 use crate::drain::Drain;
 use crate::request::{AtBound, Dispatch, Dispatched, Lane};
+use crate::token_verbs;
 
-/// The verbs the wire route does not serve in this phase: the
-/// installation-scoped verbs (the token commands, `service`, `self-update`,
-/// `completions`, `manpage`), which land with their own phase. None is in
-/// the vocabulary yet; each joins this list when it is, until its phase
-/// routes it.
+/// The verbs the wire route does not serve in this phase. The token commands
+/// are served; the later installation-scoped verbs (`service`,
+/// `self-update`, `completions`, `manpage`) are not in the vocabulary yet,
+/// and each joins this list when it is, until its phase routes it.
 pub(crate) const NOT_SERVED: &[Verb] = &[];
 
 /// Which pool a routed verb runs on.
@@ -77,6 +83,11 @@ impl Runs {
     pub(crate) fn request_lane(self, verb: Verb, body: &[u8]) -> Result<Lane, String> {
         match self {
             Runs::Read => Ok(Lane::Read),
+            // A token change mutates the installation, not a vault, and
+            // takes no vault's turn.
+            Runs::Mutation if verb.addressing() == Addressing::Installation => {
+                Ok(Lane::Installation)
+            }
             Runs::Mutation => mutation_vault(verb, body).map(Lane::Mutation),
         }
     }
@@ -97,7 +108,8 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
         | Verb::VaultList
         | Verb::VaultResolve
         | Verb::VaultStatus
-        | Verb::DoctorRegistry => Some(Runs::Read),
+        | Verb::DoctorRegistry
+        | Verb::TokenList => Some(Runs::Read),
         Verb::Apply
         | Verb::Set
         | Verb::Edit
@@ -111,7 +123,9 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
         | Verb::VaultUnregister
         | Verb::VaultSet
         | Verb::VaultReload
-        | Verb::VaultMigrate => Some(Runs::Mutation),
+        | Verb::VaultMigrate
+        | Verb::TokenAdd
+        | Verb::TokenRevoke => Some(Runs::Mutation),
         // A verb minted after this table; its test fails until it is routed
         // or listed as not served.
         _ => None,
@@ -120,8 +134,9 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
 
 /// What the drain does with `verb` still running at its bound: a read's
 /// connection closes with the process, an apply is abandoned, and a
-/// synchronous mutation — the registration verbs, `init`, `vault migrate`
-/// and an activating `vault reload` — is answered `serve/outcome-unknown`. A
+/// synchronous mutation — the registration verbs, the token changes, `init`,
+/// `vault migrate` and an activating `vault reload` — is answered
+/// `serve/outcome-unknown`. A
 /// dry-run reload and a `init` or `vault migrate` preview change nothing, so
 /// each is cut off as a read is.
 pub(crate) fn at_bound(verb: Verb, body: &[u8]) -> AtBound {
@@ -158,7 +173,11 @@ pub(crate) fn at_bound_as(verb: Verb, body: &[u8], mode: Option<ApplyMode>) -> A
                     AtBound::OutcomeUnknown
                 }
             }
-            Verb::VaultRegister | Verb::VaultUnregister | Verb::VaultSet => AtBound::OutcomeUnknown,
+            Verb::VaultRegister
+            | Verb::VaultUnregister
+            | Verb::VaultSet
+            | Verb::TokenAdd
+            | Verb::TokenRevoke => AtBound::OutcomeUnknown,
             Verb::VaultReload => {
                 if serde_json::from_slice::<DryRun>(body).is_ok_and(|reload| reload.dry_run) {
                     AtBound::CloseWithProcess
@@ -217,9 +236,12 @@ pub(crate) fn mutation_vault(verb: Verb, body: &[u8]) -> Result<VaultName, Strin
 }
 
 /// **The route table**: parse `body` as `verb`'s params, call the host method
-/// that answers it, and encode what it answered.
+/// that answers it, and encode what it answered. The token commands are
+/// answered from `dirs`, the channel's config directory, by `token_verbs`:
+/// the host process mints, and `norn-host` holds no credential.
 pub(crate) fn dispatch(
     host: &Host<ProductionEntryOps>,
+    dirs: &ConfigDirs,
     verb: Verb,
     body: &[u8],
     drain: &Drain,
@@ -285,6 +307,15 @@ pub(crate) fn dispatch(
         }),
         Verb::DoctorRegistry => call(body, |params: DoctorRegistryParams| {
             encoded(Ok(host.doctor_registry(&params)))
+        }),
+        Verb::TokenAdd => call(body, |params: TokenAddParams| {
+            encoded(token_verbs::add(dirs, &params))
+        }),
+        Verb::TokenList => call(body, |params: TokenListParams| {
+            encoded(token_verbs::list(dirs, &params))
+        }),
+        Verb::TokenRevoke => call(body, |params: TokenRevokeParams| {
+            encoded(token_verbs::revoke(dirs, &params))
         }),
         // Not routed: `lane` refuses it before any dispatch, so nothing
         // reaches here but a verb minted after this table.
@@ -377,6 +408,9 @@ fn host_answered<R: serde::Serialize>(
 /// The production dispatcher: the route table over this process's host.
 pub(crate) struct HostRoute {
     pub(crate) host: Host<ProductionEntryOps>,
+    /// The channel's config directory, whose token file the token commands
+    /// change.
+    pub(crate) dirs: ConfigDirs,
     /// The drain whose deadline an apply's wait reads.
     pub(crate) drain: std::sync::Arc<Drain>,
 }
@@ -388,10 +422,10 @@ impl Dispatch for HostRoute {
         #[cfg(feature = "counters")]
         return self
             .host
-            .tallied(|| dispatch(&self.host, verb, body, &self.drain))
+            .tallied(|| dispatch(&self.host, &self.dirs, verb, body, &self.drain))
             .0;
         #[cfg(not(feature = "counters"))]
-        dispatch(&self.host, verb, body, &self.drain)
+        dispatch(&self.host, &self.dirs, verb, body, &self.drain)
     }
 }
 
@@ -414,8 +448,8 @@ mod tests {
     }
 
     /// The mutations are exactly the verbs that change something: every
-    /// write verb, the registration verbs, `init`, `vault migrate` and
-    /// `vault reload`.
+    /// write verb, the registration verbs, `init`, `vault migrate`,
+    /// `vault reload` and the token changes.
     #[test]
     fn the_mutation_pool_takes_exactly_the_verbs_that_change_something() {
         let mutations: Vec<Verb> = Verb::ALL
@@ -439,6 +473,8 @@ mod tests {
                 Verb::VaultSet,
                 Verb::VaultReload,
                 Verb::VaultMigrate,
+                Verb::TokenAdd,
+                Verb::TokenRevoke,
             ]
         );
     }
@@ -457,7 +493,9 @@ mod tests {
                 | Verb::VaultUnregister
                 | Verb::VaultSet
                 | Verb::VaultMigrate
-                | Verb::VaultReload => AtBound::OutcomeUnknown,
+                | Verb::VaultReload
+                | Verb::TokenAdd
+                | Verb::TokenRevoke => AtBound::OutcomeUnknown,
                 Verb::Apply
                 | Verb::Set
                 | Verb::Edit
@@ -600,7 +638,7 @@ mod report_tests {
     use schemars::{JsonSchema, Schema, schema_for};
     use serde_json::{Value, json};
 
-    use super::{NOT_SERVED, within_the_drain};
+    use super::{NOT_SERVED, token_verbs, within_the_drain};
 
     type ServedHost = Host<ProductionEntryOps>;
 
@@ -630,6 +668,13 @@ mod report_tests {
 
     /// A report the method always answers.
     fn infallible<P, R: JsonSchema>(_: impl Fn(&ServedHost, &P) -> R) -> Schema {
+        schema_for!(R)
+    }
+
+    /// A token command's report, answered from the config directory.
+    fn token<P, R: JsonSchema>(
+        _: impl Fn(&norn_config::ConfigDirs, &P) -> Result<R, ErrorEnvelope>,
+    ) -> Schema {
         schema_for!(R)
     }
 
@@ -670,6 +715,9 @@ mod report_tests {
             Verb::VaultReload => behind_host_death(ServedHost::vault_reload),
             Verb::VaultMigrate => encoded(ServedHost::vault_migrate),
             Verb::DoctorRegistry => infallible(ServedHost::doctor_registry),
+            Verb::TokenAdd => token(token_verbs::add),
+            Verb::TokenList => token(token_verbs::list),
+            Verb::TokenRevoke => token(token_verbs::revoke),
             _ => panic!("`{verb}` is served, and its report is not listed here"),
         }
     }

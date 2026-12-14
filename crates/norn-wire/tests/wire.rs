@@ -4,8 +4,8 @@ mod verbs {
     use norn_wire::{
         Addressing, ApplyReport, CountReport, DescribeReport, DoctorRegistryReport, FindReport,
         GetReport, InitReport, ListReport, MigrateReport, RegisterReport, ReloadReport,
-        ResolveReport, SearchReport, StatusReport, UnregisterReport, ValidateReport,
-        VaultSetReport, Verb,
+        ResolveReport, SearchReport, StatusReport, TokenAddReport, TokenListReport,
+        TokenRevokeReport, UnregisterReport, ValidateReport, VaultSetReport, Verb,
     };
     use serde_json::Value;
     use std::collections::BTreeSet;
@@ -269,6 +269,33 @@ mod verbs {
                 params: serde_json::to_value(Verb::DoctorRegistry.params_schema()).unwrap(),
                 report: schema_of::<DoctorRegistryReport>(),
             },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::TokenAdd,
+                params_type: "TokenAddParams",
+                report_type: "TokenAddReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::TokenAdd.params_schema()).unwrap(),
+                report: schema_of::<TokenAddReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::TokenList,
+                params_type: "TokenListParams",
+                report_type: "TokenListReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::TokenList.params_schema()).unwrap(),
+                report: schema_of::<TokenListReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::TokenRevoke,
+                params_type: "TokenRevokeParams",
+                report_type: "TokenRevokeReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::TokenRevoke.params_schema()).unwrap(),
+                report: schema_of::<TokenRevokeReport>(),
+            },
         ]
     }
 
@@ -469,6 +496,13 @@ mod verbs {
                         spelling.verb
                     );
                 }
+                Addressing::Installation => {
+                    assert!(
+                        !properties.contains("vault"),
+                        "{} acts on the installation and its params address a vault",
+                        spelling.verb
+                    );
+                }
                 // `Addressing` is `#[non_exhaustive]`, so a suite outside the
                 // crate cannot match it without an arm for what it does not know.
                 // An addressing minted without a rule here fails rather than
@@ -485,7 +519,7 @@ mod verbs {
     fn every_verb_that_carries_a_vault_names_it_by_the_one_vault_address() {
         for spelling in verb_table() {
             let expected = match spelling.verb.addressing() {
-                Addressing::None => None,
+                Addressing::None | Addressing::Installation => None,
                 _ => Some("#/$defs/VaultAddress"),
             };
             for holder in vault_holders(&spelling) {
@@ -1198,6 +1232,10 @@ mod schema {
                     "serve/draining",
                     "serve/outcome-unknown",
                     "serve/drain-refused",
+                    "token/label-taken",
+                    "token/unknown-label",
+                    "token/last-token",
+                    "token/file-unwritable",
                 ])
             );
         }
@@ -1259,6 +1297,10 @@ mod schema {
                     "serve/draining",
                     "serve/outcome-unknown",
                     "serve/drain-refused",
+                    "token/label-taken",
+                    "token/unknown-label",
+                    "token/last-token",
+                    "token/file-unwritable",
                 ])
             );
         }
@@ -3041,6 +3083,10 @@ mod round_trip {
             ReasonCode::ServeDraining,
             ReasonCode::ServeOutcomeUnknown,
             ReasonCode::ServeDrainRefused,
+            ReasonCode::TokenLabelTaken,
+            ReasonCode::TokenUnknownLabel,
+            ReasonCode::TokenLastToken,
+            ReasonCode::TokenFileUnwritable,
         ]
     }
 
@@ -3209,6 +3255,10 @@ mod round_trip {
             ErrorDetail::draining(),
             ErrorDetail::outcome_unknown(),
             ErrorDetail::drain_refused(),
+            ErrorDetail::token_label_taken(norn_wire::TokenLabel::new("laptop").unwrap()),
+            ErrorDetail::token_unknown_label(norn_wire::TokenLabel::new("laptop").unwrap()),
+            ErrorDetail::token_last_token(norn_wire::TokenLabel::default_label()),
+            ErrorDetail::token_file_unwritable("the config directory is read-only"),
         ]);
         details.extend(migration_refusals().into_iter().flat_map(|reason| {
             [ControlFile::Schema, ControlFile::Config]
@@ -5803,6 +5853,10 @@ mod round_trip {
                     RequestScope::Vault
                 );
                 assert_eq!(Addressing::None.scope_with(carried), RequestScope::Registry);
+                assert_eq!(
+                    Addressing::Installation.scope_with(carried),
+                    RequestScope::Installation
+                );
             }
         }
         // the_not_ready_reading_is_the_two_states_a_poll_walks_out_of
@@ -11700,7 +11754,7 @@ mod round_trip {
             assert_eq!(kind.default_severity(), Severity::Error);
             round_trip(&kind);
         }
-        // every_code_sits_in_one_of_the_five_namespaces
+        // every_code_sits_in_one_of_the_six_namespaces
         {
             let namespaces: BTreeSet<String> = reason_codes()
                 .iter()
@@ -11714,7 +11768,7 @@ mod round_trip {
                 .collect();
             assert_eq!(
                 namespaces,
-                ["host", "vault", "engine", "request", "serve"]
+                ["host", "vault", "engine", "request", "serve", "token"]
                     .map(str::to_string)
                     .into_iter()
                     .collect()

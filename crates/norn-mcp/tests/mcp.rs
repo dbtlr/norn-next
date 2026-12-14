@@ -113,7 +113,7 @@ mod messages {
         assert!(value.get("id") != Some(&Value::Null), "{value}");
         // A JSON-RPC error never carries a wire code.
         let text = value.to_string();
-        for namespace in ["serve/", "host/", "vault/", "engine/", "request/"] {
+        for namespace in ["serve/", "host/", "vault/", "engine/", "request/", "token/"] {
             assert!(!text.contains(namespace), "{value}");
         }
         for revision in revisions {
@@ -413,6 +413,47 @@ mod messages {
             &modern("tools/list", json!({"cursor": "x"})),
         );
         assert_error(&answer, 200, -32602, Some(json!(1)), &[MODERN]);
+    }
+
+    /// **The token commands are never tools.** The named exception to the
+    /// served-verb rule is exactly `token_add`, `token_list` and
+    /// `token_revoke`: derived from every verb, the list holds every other
+    /// verb's tool and none of theirs, and a call naming one is refused as an
+    /// unknown tool in both revisions, with no wire code in the answer.
+    #[test]
+    fn the_token_commands_are_left_out_of_the_tools_and_refused_as_unknown() {
+        let token_verbs = ["token_add", "token_list", "token_revoke"];
+        assert_eq!(norn_mcp::NATIVE_ONLY.map(|verb| verb.as_str()), token_verbs);
+        let named: std::collections::BTreeSet<&str> = prepared()
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        for verb in Verb::ALL {
+            let native_only = token_verbs.contains(&verb.as_str());
+            assert_eq!(named.contains(verb.as_str()), !native_only, "{verb}");
+        }
+        for name in token_verbs {
+            assert!(
+                !String::from_utf8_lossy(&prepared().legacy_body).contains(name),
+                "{name} is listed"
+            );
+            assert!(
+                !String::from_utf8_lossy(&prepared().modern_body).contains(name),
+                "{name} is listed"
+            );
+            let params = json!({"name": name, "arguments": {"label": "laptop"}});
+            let answer = answered(
+                legacy_headers(),
+                &request(json!(8), "tools/call", params.clone()),
+            );
+            assert_error(&answer, 200, -32602, Some(json!(8)), &[LEGACY]);
+            let answer = answered(
+                modern_headers("tools/call", Some(name)),
+                &modern_request("tools/call", params),
+            );
+            assert_error(&answer, 200, -32602, Some(json!(1)), &[MODERN]);
+        }
     }
 
     #[test]

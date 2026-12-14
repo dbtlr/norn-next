@@ -51,7 +51,8 @@ fn vault_names_and_token_labels_grammar_and_bounds() {
         ("laptop/2", "holds only"),
         ("laptøp", "holds only"),
     ] {
-        let ConfigError::IllegalLabel { label, problem } = TokenLabel::new(text).unwrap_err()
+        let ConfigError::IllegalLabel { label, problem } =
+            ConfigError::from(TokenLabel::new(text).unwrap_err())
         else {
             panic!("`{text}` not refused as IllegalLabel");
         };
@@ -60,7 +61,7 @@ fn vault_names_and_token_labels_grammar_and_bounds() {
     }
     assert!(TokenLabel::new("x".repeat(TokenLabel::MAXIMUM_BYTES)).is_ok());
     let ConfigError::IllegalLabel { problem, .. } =
-        TokenLabel::new("x".repeat(TokenLabel::MAXIMUM_BYTES + 1)).unwrap_err()
+        ConfigError::from(TokenLabel::new("x".repeat(TokenLabel::MAXIMUM_BYTES + 1)).unwrap_err())
     else {
         panic!("expected IllegalLabel");
     };

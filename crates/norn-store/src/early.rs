@@ -236,6 +236,9 @@ fn every_shape_has_one_step() {
         (Verb::VaultReload, Boundary::Ready),
         (Verb::VaultMigrate, Boundary::Ready),
         (Verb::DoctorRegistry, Boundary::Ready),
+        (Verb::TokenAdd, Boundary::Ready),
+        (Verb::TokenList, Boundary::Ready),
+        (Verb::TokenRevoke, Boundary::Ready),
     ];
     assert_eq!(verbs.len(), Verb::ALL.len());
     for (value, expected) in verbs {

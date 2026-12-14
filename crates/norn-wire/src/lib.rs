@@ -106,6 +106,12 @@
 //! raises, and the [`VaultStatus`] that holds all of them — with the [`RollUp`]
 //! those statuses add up to and the [`Attention`] it names them for.
 //!
+//! The three token commands, the installation's own requests, are spelled the
+//! same way, each naming a token by its [`TokenLabel`] and never carrying a
+//! secret: [`TokenAddParams`] answering [`TokenAddReport`],
+//! [`TokenListParams`] answering [`TokenListReport`] of [`TokenEntry`]s, and
+//! [`TokenRevokeParams`] answering [`TokenRevokeReport`].
+//!
 //! The eight write verbs are spelled the same way, and all eight answer
 //! [`ApplyReport`]. `apply` carries [`ApplyParams`] — an [`ApplyMode`] and a
 //! [`PlanDocument`]. A plan
@@ -182,7 +188,7 @@
 //!   and variant names on the wire — except the code registries, whose members
 //!   are renamed to the `namespace/what-happened` grammar below. A grammar's
 //!   read path is written by hand where the read is the constructor —
-//!   [`VaultName`], [`VaultRoot`], [`SchemaSource`], [`DocumentPath`],
+//!   [`VaultName`], [`TokenLabel`], [`VaultRoot`], [`SchemaSource`], [`DocumentPath`],
 //!   [`FolderPath`], [`ResolutionTarget`], [`Directory`], [`ContentHash`],
 //!   [`RootIdentity`], [`OperationId`] and [`Score`] refuse a string outside
 //!   their grammar, [`FiniteFloat`] refuses `NaN` and an infinity,
@@ -231,7 +237,7 @@
 //! - [`schemars::JsonSchema`], which reads the same serde attributes, so the
 //!   advertised schema and the emitted bytes are one description. It too is
 //!   written by hand where a derive would advertise a shape the reader does
-//!   not accept. These types do: the grammars [`VaultName`], [`VaultRoot`],
+//!   not accept. These types do: the grammars [`VaultName`], [`TokenLabel`], [`VaultRoot`],
 //!   [`SchemaSource`], [`Directory`], [`DocumentPath`], [`FolderPath`],
 //!   [`FilePath`], [`ResolutionTarget`], [`ContentHash`], [`RootIdentity`] and
 //!   [`OperationId`] advertise the pattern or floor their constructors
@@ -520,7 +526,7 @@
 //! [`ReasonCode`] for what was refused, and [`FindingKind`] for what a finding
 //! is filed under (`document/…`).
 //!
-//! [`ReasonCode`] holds five namespaces, and which one a code sits in is
+//! [`ReasonCode`] holds six namespaces, and which one a code sits in is
 //! decided by what the fact is about. `host/…` is a fact about the host's
 //! serving of an entry: a name it does not hold, a name it already serves, an
 //! entry that is held, warming, untrusted, or serving with its read seam
@@ -550,6 +556,9 @@
 //! request it could not take up in time or refused because it is stopping, a
 //! request whose outcome it can no longer report, and a drain an explicit host
 //! refuses.
+//! `token/…` is a fact about the installation's stored bearer tokens, as a
+//! token command found them: a label already taken, a label no token is stored
+//! under, the last token, or a token file that could not be read or written.
 //!
 //! **Every refusal has one [`FaultClass`]**, decided by
 //! [`ErrorEnvelope::fault_class`] from its code and, where the class depends
@@ -623,6 +632,7 @@ mod reload;
 mod status;
 mod tag;
 mod target;
+mod token;
 mod trust;
 mod vault;
 mod vault_path;
@@ -722,6 +732,10 @@ pub use status::{
 };
 pub use tag::fold_tag;
 pub use target::{Anchor, IllegalTarget, ResolutionTarget};
+pub use token::{
+    IllegalTokenLabel, TokenAddParams, TokenAddReport, TokenEntry, TokenLabel, TokenListParams,
+    TokenListReport, TokenRevokeParams, TokenRevokeReport,
+};
 pub use trust::{BuildStep, NotReady, TrustState, UntrustedReason, WarmingPhase, WatcherLossCause};
 pub use vault::list::{ListParams, ListReport};
 pub use vault::migrate::{MigrateParams, MigrateReport, MigrationRefusal};

@@ -14,14 +14,12 @@
 //! says what may be carried, the request says what was, and the scope follows
 //! from the pair.
 //!
-//! **`Installation` is in the vocabulary before a verb carries it.** Phase 6.3
-//! lands token commands; phase 6.4 lands self-update, service install,
-//! completions and manpage. They extend this same registry and are the
-//! requests that name no vault, carry no
-//! answer reading, and are permitted to reach the external network. The scope
-//! is spelled here so the partition a surface reads is the whole partition
-//! rather than the part that happens to be inhabited, and so the verbs that
-//! arrive extend the list rather than the vocabulary under it.
+//! **`Installation` is the token commands' scope.** `token_add`, `token_list`
+//! and `token_revoke` act on the channel's token file, so their addressing is
+//! [`Addressing::Installation`]: they name no vault and carry no answer
+//! reading. Phase 6.4's self-update, service install, completions and manpage
+//! extend this same registry under the same scope, which is also the only one
+//! permitted to reach the external network.
 //!
 //! **A verb's addressing is answered where the verbs are written.** The match
 //! carries no wildcard, so a verb minted without an addressing does not
@@ -103,7 +101,7 @@ impl TryFrom<&str> for RequestScope {
 /// Whether a verb's request carries a vault address.
 ///
 /// On the wire an addressing is the flat string itself: `"required"`,
-/// `"none"`, `"optional"`.
+/// `"none"`, `"optional"`, `"installation"`.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -118,11 +116,19 @@ pub enum Addressing {
     /// that vault's entry; without one it is answered from the serving set and
     /// the registry.
     Optional,
+    /// The request carries no vault address and acts on the installation
+    /// itself rather than on the serving set or the registry.
+    Installation,
 }
 
 impl Addressing {
     /// Every addressing the vocabulary holds, in declaration order.
-    pub const ALL: [Addressing; 3] = [Addressing::Required, Addressing::None, Addressing::Optional];
+    pub const ALL: [Addressing; 4] = [
+        Addressing::Required,
+        Addressing::None,
+        Addressing::Optional,
+        Addressing::Installation,
+    ];
 
     /// The addressing as the string it is on the wire.
     pub const fn as_str(&self) -> &'static str {
@@ -130,6 +136,7 @@ impl Addressing {
             Addressing::Required => "required",
             Addressing::None => "none",
             Addressing::Optional => "optional",
+            Addressing::Installation => "installation",
         }
     }
 
@@ -138,9 +145,9 @@ impl Addressing {
     ///
     /// The match carries no wildcard, so an addressing minted without an
     /// answer here does not compile. `address_present` decides the scope of an
-    /// optional addressing and is ignored by the other two, which have already
+    /// optional addressing and is ignored by the other three, which have already
     /// settled the question: a surface that hands `Required` no address, or
-    /// `None` one, has built a request the verb does not describe, and the
+    /// `None` or `Installation` one, has built a request the verb does not describe, and the
     /// scope this reports is the verb's rather than a reading of that mistake.
     pub const fn scope_with(&self, address_present: bool) -> RequestScope {
         match self {
@@ -153,6 +160,7 @@ impl Addressing {
                     RequestScope::Registry
                 }
             }
+            Addressing::Installation => RequestScope::Installation,
         }
     }
 }
@@ -249,6 +257,12 @@ pub enum Verb {
     VaultMigrate,
     /// The findings standing over the registry itself.
     DoctorRegistry,
+    /// Mint a bearer token under a label and store it in the token file.
+    TokenAdd,
+    /// Every stored bearer token, by label.
+    TokenList,
+    /// Remove the bearer token stored under a label.
+    TokenRevoke,
 }
 
 /// What applying a verb changes.
@@ -290,6 +304,9 @@ impl Verb {
             Self::VaultReload => VerbEffect::Administers { destructive: false },
             Self::VaultMigrate => VerbEffect::Administers { destructive: true },
             Self::DoctorRegistry => VerbEffect::Reads,
+            Self::TokenAdd => VerbEffect::Administers { destructive: false },
+            Self::TokenList => VerbEffect::Reads,
+            Self::TokenRevoke => VerbEffect::Administers { destructive: true },
         }
     }
 
@@ -320,6 +337,9 @@ impl Verb {
             Self::VaultReload => false,
             Self::VaultMigrate => true,
             Self::DoctorRegistry => false,
+            Self::TokenAdd => false,
+            Self::TokenList => false,
+            Self::TokenRevoke => false,
         }
     }
 
@@ -362,6 +382,9 @@ impl Verb {
                 "Bring one vault's control files up to the versions this build reads."
             }
             Self::DoctorRegistry => "The findings standing over the registry itself.",
+            Self::TokenAdd => "Mint a bearer token under a label and store it in the token file.",
+            Self::TokenList => "Every stored bearer token, by label.",
+            Self::TokenRevoke => "Remove the bearer token stored under a label.",
         }
     }
 
@@ -392,6 +415,9 @@ impl Verb {
             Self::VaultReload => schemars::schema_for!(crate::ReloadParams),
             Self::VaultMigrate => schemars::schema_for!(crate::MigrateParams),
             Self::DoctorRegistry => schemars::schema_for!(crate::DoctorRegistryParams),
+            Self::TokenAdd => schemars::schema_for!(crate::TokenAddParams),
+            Self::TokenList => schemars::schema_for!(crate::TokenListParams),
+            Self::TokenRevoke => schemars::schema_for!(crate::TokenRevokeParams),
         }
     }
 
@@ -400,7 +426,7 @@ impl Verb {
     /// Reading a verb back and enumerating the registry both walk this list,
     /// so a variant absent here is unreadable and unadvertisable — the schema
     /// suite holds this list equal to the enum itself.
-    pub const ALL: [Verb; 24] = [
+    pub const ALL: [Verb; 27] = [
         Verb::Find,
         Verb::Search,
         Verb::Get,
@@ -425,6 +451,9 @@ impl Verb {
         Verb::VaultReload,
         Verb::VaultMigrate,
         Verb::DoctorRegistry,
+        Verb::TokenAdd,
+        Verb::TokenList,
+        Verb::TokenRevoke,
     ];
 
     /// The verb as the string it is on the wire.
@@ -454,6 +483,9 @@ impl Verb {
             Verb::VaultReload => "vault_reload",
             Verb::VaultMigrate => "vault_migrate",
             Verb::DoctorRegistry => "doctor_registry",
+            Verb::TokenAdd => "token_add",
+            Verb::TokenList => "token_list",
+            Verb::TokenRevoke => "token_revoke",
         }
     }
 
@@ -497,6 +529,9 @@ impl Verb {
             // One vault's standing, or every entry's. Naming a vault reports
             // that entry; naming none reports the serving set.
             Verb::VaultStatus => Addressing::Optional,
+            // No vault address is carried, and the request acts on the
+            // installation itself: the token file, not the serving set.
+            Verb::TokenAdd | Verb::TokenList | Verb::TokenRevoke => Addressing::Installation,
         }
     }
 }

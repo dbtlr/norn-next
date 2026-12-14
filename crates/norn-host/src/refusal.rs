@@ -883,6 +883,8 @@ pub(crate) fn config_refusal_told(error: &norn_config::ConfigError) -> String {
         // None of these names a path: each is told as it renders.
         ConfigError::Environment { .. }
         | ConfigError::DuplicateLabel { .. }
+        | ConfigError::UnknownLabel { .. }
+        | ConfigError::LastToken { .. }
         | ConfigError::EmptySecret { .. }
         | ConfigError::ClockBeforeEpoch
         | ConfigError::IllegalName { .. }

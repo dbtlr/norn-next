@@ -41,6 +41,7 @@ mod repair;
 mod search;
 mod select;
 mod set;
+mod token;
 mod validate;
 mod vault;
 mod wait;
@@ -248,7 +249,8 @@ pub fn run(
         .command(apply::command(client()))
         .command(init::command(client()))
         .command(doctor::command(client()))
-        .command(vault::command(client()));
+        .command(vault::command(client()))
+        .command(token::command(client()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -81,6 +81,11 @@ pub enum ConfigError {
     /// for removal, so a second entry under one label is a token nobody can
     /// address.
     DuplicateLabel { label: String },
+    /// A token label no stored token carries, named for removal.
+    UnknownLabel { label: String },
+    /// A removal of the only stored token. A file with no token refuses
+    /// every request, the one that would add another included.
+    LastToken { label: String },
     /// A token with no secret in it. An empty credential matches an empty
     /// presentation, which is every request that carries no credential at all.
     EmptySecret { label: String },
@@ -173,6 +178,12 @@ impl fmt::Display for ConfigError {
             ConfigError::DuplicateLabel { label } => {
                 write!(f, "a token is already labelled `{label}`")
             }
+            ConfigError::UnknownLabel { label } => {
+                write!(f, "no token is labelled `{label}`")
+            }
+            ConfigError::LastToken { label } => {
+                write!(f, "the token labelled `{label}` is the only one stored")
+            }
             ConfigError::EmptySecret { label } => {
                 write!(f, "the token labelled `{label}` carries no secret")
             }
@@ -200,6 +211,17 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+impl From<norn_wire::IllegalTokenLabel> for ConfigError {
+    /// A label the grammar refused, read as this crate's refusal, on the same
+    /// terms as a vault name.
+    fn from(refusal: norn_wire::IllegalTokenLabel) -> Self {
+        ConfigError::IllegalLabel {
+            label: refusal.label().to_string(),
+            problem: refusal.problem(),
+        }
+    }
+}
 
 impl From<norn_wire::IllegalVaultName> for ConfigError {
     /// A name the grammar refused, read as this crate's refusal. The account

@@ -82,6 +82,7 @@ mod signals;
 mod start;
 mod stop;
 mod sys;
+mod token_verbs;
 mod wire;
 
 use exit::HardExit;
@@ -376,6 +377,7 @@ async fn serve_on_runtime(
 
     let route = Arc::new(wire::HostRoute {
         host,
+        dirs: dirs.clone(),
         drain: Arc::clone(&lifecycle.drain),
     });
     let stopper = Arc::new(stop::Stopper::default());

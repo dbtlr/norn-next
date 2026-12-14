@@ -104,7 +104,8 @@ impl ErrorDetail {
             ErrorDetail::UnknownVerb {}
             | ErrorDetail::UnknownVault { .. }
             | ErrorDetail::UnknownTarget { .. }
-            | ErrorDetail::UnknownRule { .. } => FaultClass::Missing,
+            | ErrorDetail::UnknownRule { .. }
+            | ErrorDetail::TokenUnknownLabel { .. } => FaultClass::Missing,
             ErrorDetail::AmbiguousRoot { .. }
             | ErrorDetail::AmbiguousTarget { .. }
             | ErrorDetail::RegistrationChanged { .. }
@@ -116,7 +117,9 @@ impl ErrorDetail {
             | ErrorDetail::RootChanged { .. }
             | ErrorDetail::MigrationRefused { .. }
             | ErrorDetail::EngineNotEnabled { .. }
-            | ErrorDetail::DrainRefused {} => FaultClass::Conflict,
+            | ErrorDetail::DrainRefused {}
+            | ErrorDetail::TokenLabelTaken { .. }
+            | ErrorDetail::TokenLastToken { .. } => FaultClass::Conflict,
             ErrorDetail::RequestTooLarge {} => FaultClass::TooLarge,
             ErrorDetail::EntryNotReady { .. }
             | ErrorDetail::MaintainerContended { .. }
@@ -136,6 +139,7 @@ impl ErrorDetail {
             | ErrorDetail::Busy {} => FaultClass::Unavailable,
             ErrorDetail::TokenFileUnreadable {}
             | ErrorDetail::RegistryUnwritable { .. }
+            | ErrorDetail::TokenFileUnwritable { .. }
             | ErrorDetail::WriteFailed { .. }
             | ErrorDetail::ReloadFailed { .. } => FaultClass::Operator,
             ErrorDetail::EngineFailed { .. } => FaultClass::Defect,
@@ -205,7 +209,8 @@ mod tests {
             ReasonCode::ServeUnknownVerb
             | ReasonCode::HostUnknownVault
             | ReasonCode::VaultUnknownTarget
-            | ReasonCode::VaultUnknownRule => Missing,
+            | ReasonCode::VaultUnknownRule
+            | ReasonCode::TokenUnknownLabel => Missing,
             ReasonCode::VaultAmbiguousRoot
             | ReasonCode::VaultAmbiguousTarget
             | ReasonCode::HostRegistrationChanged
@@ -217,7 +222,9 @@ mod tests {
             | ReasonCode::VaultRootChanged
             | ReasonCode::VaultMigrationRefused
             | ReasonCode::EngineNotEnabled
-            | ReasonCode::ServeDrainRefused => Conflict,
+            | ReasonCode::ServeDrainRefused
+            | ReasonCode::TokenLabelTaken
+            | ReasonCode::TokenLastToken => Conflict,
             ReasonCode::ServeRequestTooLarge => TooLarge,
             ReasonCode::HostEntryNotReady
             | ReasonCode::HostMaintainerContended
@@ -232,6 +239,7 @@ mod tests {
             | ReasonCode::ServeBusy => Unavailable,
             ReasonCode::ServeTokenFileUnreadable
             | ReasonCode::HostRegistryUnwritable
+            | ReasonCode::TokenFileUnwritable
             | ReasonCode::VaultWriteFailed
             | ReasonCode::VaultReloadFailed => Operator,
             ReasonCode::EngineFailed => Defect,
