@@ -251,19 +251,15 @@ async fn registered(
 }
 
 async fn request(link: &mut Link<Output>, params: InitParams) -> Result<InitReport, Error> {
-    let result = link
-        .call_with_next_step(
-            Verb::Init,
-            &params,
-            Some(&params.vault),
-            Effect::plan(params.mode),
-            |error| plan::refusal(Verb::Init, error),
-        )
-        .await;
-    if let (Err(error), Some(plan)) = (&result, &params.expected) {
-        link.recover_if_unknown(error, plan).await;
-    }
-    result
+    link.call_submitting(
+        Verb::Init,
+        &params,
+        Some(&params.vault),
+        Effect::plan(params.mode),
+        params.expected.as_deref(),
+        |error| plan::refusal(Verb::Init, error),
+    )
+    .await
 }
 
 /// Activation may fail after the starter landed. Keep the whole report and

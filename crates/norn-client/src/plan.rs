@@ -171,19 +171,19 @@ pub(super) async fn apply(
     mode: ApplyMode,
 ) -> Result<Answer, Error> {
     let params = ApplyParams::new(mode, plan);
-    let result = link
-        .call_with_next_step(
-            Verb::Apply,
-            &params,
-            Some(params.plan.vault()),
-            Effect::plan(mode),
-            |error| refusal(Verb::Apply, error),
-        )
-        .await;
-    if let (Err(error), PlanDocument::Resolved(plan)) = (&result, &params.plan) {
-        link.recover_if_unknown(error, plan).await;
-    }
-    result
+    let resolved = match &params.plan {
+        PlanDocument::Resolved(plan) => Some(plan),
+        _ => None,
+    };
+    link.call_submitting(
+        Verb::Apply,
+        &params,
+        Some(params.plan.vault()),
+        Effect::plan(mode),
+        resolved,
+        |error| refusal(Verb::Apply, error),
+    )
+    .await
 }
 
 /// A standalone Loom stdin declaration advertises a bare pipe as input.

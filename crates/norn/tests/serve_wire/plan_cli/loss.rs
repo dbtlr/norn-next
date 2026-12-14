@@ -294,3 +294,192 @@ fn a_timed_out_resolved_apply_keeps_the_exact_plan_in_the_human_diagnostic() {
     });
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// The machine error of an unknown outcome carries the submitted plan, so a
+/// pipeline that fed the plan through stdin still has a copy to recover from.
+#[cfg(target_os = "linux")]
+mod machine_recovery {
+    use super::*;
+    use norn_testkit::process::{Outcome, Run};
+    use std::time::Duration;
+
+    /// A resolved preview of every document with a float and a map whose keys are
+    /// out of alphabetical order, as the exact text the host returned.
+    fn preview_text(fixture: &Fixture, port: u16) -> String {
+        let preview = cli(
+            fixture,
+            port,
+            &[
+                "set",
+                "--vault",
+                "notes",
+                "--path",
+                "*.md",
+                "--set-json",
+                r#"map={"z":3.0,"a":9007199254740993}"#,
+                "--dry-run",
+                "--format",
+                "json",
+            ],
+            0,
+        );
+        let answer: norn_wire::VaultAnswer<norn_wire::ApplyReport> =
+            serde_json::from_slice(&preview.stdout).unwrap();
+        let norn_wire::ApplyReport::Previewed { plan, .. } = answer.report else {
+            panic!("expected a preview")
+        };
+        assert_eq!(plan.transitions.len(), 3);
+        let text = serde_json::to_string(&plan).unwrap();
+        assert!(text.contains(r#"{"z":3.0,"a":9007199254740993}"#), "{text}");
+        text
+    }
+
+    /// Pipe `plan` into `apply - --yes --timeout 1s` and return its outcome.
+    fn piped_apply(fixture: &Fixture, port: u16, plan: &str, format: &str) -> Outcome {
+        Run::new(&fixture.sandbox, "/bin/sh")
+            .env(
+                "NORN_CLIENT_COUNTERS",
+                fixture.sandbox.work_dir().join("counts"),
+            )
+            .args([
+                "-c",
+                r#"input=$1; shift; printf '%s' "$input" | "$@""#,
+                "sh",
+                plan,
+            ])
+            .arg(&fixture.binary)
+            .args(["--port", &port.to_string()])
+            .args(["apply", "-", "--yes", "--timeout", "1s", "--format", format])
+            .deadline(Duration::from_secs(12))
+            .wait()
+            .unwrap()
+    }
+
+    fn landed(root: &Path, name: &str) -> bool {
+        std::fs::read_to_string(root.join(name))
+            .unwrap()
+            .contains("map")
+    }
+
+    fn timed_out(format: &str) {
+        let (fixture, served, port, root) = armed("cli-unknown-machine", "swap@2=hold");
+        let gate = support::hold_file_lock(&fixture.sandbox.work_dir().join("hold"));
+        let text = preview_text(&fixture, port);
+        let output = piped_apply(&fixture, port, &text, format);
+        assert_eq!(output.status, norn_testkit::process::RunStatus::Exited(7));
+        let error = plan_error(&output, "outcome-unknown");
+        assert_eq!(error["error"]["exitCode"], 7);
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--timeout")
+        );
+        assert_eq!(error["error"]["hints"], json!([]));
+        assert_eq!(
+            error["error"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["code", "exitCode", "message", "hints", "detail"]
+        );
+        // The submitted text is carried verbatim: types and map order intact.
+        let line = output.stderr_text();
+        assert!(
+            line.contains(&format!(r#""detail":{{"plan":{text}}}"#)),
+            "{line}"
+        );
+        // The first edit landed while the second was held.
+        assert!(landed(&root, "alpha.md") && !landed(&root, "delta.md"));
+        #[cfg(feature = "counters")]
+        {
+            let counts = std::fs::read(fixture.sandbox.work_dir().join("counts")).unwrap();
+            let counts: Value = serde_json::from_slice(&counts).unwrap();
+            assert_eq!(counts["client"]["dispatches"], 1, "{counts}");
+        }
+        drop(gate);
+        support::eventually("the held publication", || landed(&root, "delta.md"));
+        // An explicit caller step: extract the plan, preview it, then apply it.
+        let recovered = error["error"]["detail"]["plan"].to_string();
+        std::fs::write(fixture.sandbox.work_dir().join("recovered.json"), recovered).unwrap();
+        let preview = cli(
+            &fixture,
+            port,
+            &["apply", "recovered.json", "--dry-run", "--format", "json"],
+            0,
+        );
+        let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+        assert_eq!(
+            preview["report"]["forecast"]["landed"],
+            json!(["alpha.md", "beta.md", "delta.md"])
+        );
+        cli(&fixture, port, &["apply", "recovered.json", "--yes"], 0);
+        assert_eq!(served.terminate().0.code(), Some(0));
+    }
+
+    #[test]
+    fn a_timed_out_plan_apply_carries_the_exact_plan_in_json() {
+        timed_out("json");
+    }
+
+    #[test]
+    fn a_timed_out_plan_apply_carries_the_exact_plan_in_jsonl() {
+        timed_out("jsonl");
+    }
+
+    #[test]
+    fn a_direct_write_timeout_and_an_unread_plan_carry_no_plan() {
+        let (fixture, served, port, root) = armed("cli-unknown-no-plan", "swap@1=hold");
+        let gate = support::hold_file_lock(&fixture.sandbox.work_dir().join("hold"));
+        let output = cli(
+            &fixture,
+            port,
+            &[
+                "set",
+                "alpha.md",
+                "--vault",
+                "notes",
+                "--set",
+                "status=done",
+                "--yes",
+                "--timeout",
+                "1s",
+                "--format",
+                "json",
+            ],
+            7,
+        );
+        let error = plan_error(&output, "outcome-unknown");
+        assert!(error["error"].get("detail").is_none(), "{error}");
+        drop(gate);
+        support::eventually("publication after timeout", || {
+            std::fs::read_to_string(root.join("alpha.md"))
+                .unwrap()
+                .contains("done")
+        });
+        // A plan that never parsed is refused before any submission.
+        let bad = Run::new(&fixture.sandbox, "/bin/sh")
+            .args(["-c", r#"printf '%s' '{' | "$@""#, "sh"])
+            .arg(&fixture.binary)
+            .args([
+                "--port",
+                &port.to_string(),
+                "apply",
+                "-",
+                "--yes",
+                "--format",
+                "json",
+            ])
+            .wait()
+            .unwrap();
+        assert!(
+            bad.stderr_text().lines().count() == 1,
+            "{}",
+            bad.stderr_text()
+        );
+        let value: Value = serde_json::from_slice(&bad.stderr).unwrap();
+        assert!(value["error"].get("detail").is_none(), "{value}");
+        assert_eq!(served.terminate().0.code(), Some(0));
+    }
+}
