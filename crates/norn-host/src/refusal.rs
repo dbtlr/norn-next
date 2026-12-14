@@ -336,6 +336,15 @@ impl ResolveRefusal {
                     ErrorDetail::ambiguous_root(candidates),
                 )
             }
+            ResolveRefusal::RootUnavailable(registration) => ErrorEnvelope::new(
+                format!(
+                    "the registered root of `{}`, `{}`, cannot be read, so this directory is not \
+                     answered as unregistered",
+                    registration.name,
+                    registration.root.as_path().display()
+                ),
+                ErrorDetail::root_unavailable(registration.name, registration.root),
+            ),
         }
     }
 }

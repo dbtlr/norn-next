@@ -21,6 +21,14 @@
 //! neither root is under the other — so that is the refusal
 //! `vault/ambiguous-root`, carrying the names, because it names no one vault
 //! to answer about.
+//!
+//! **A root the host cannot stat is never answered as no registration.** A
+//! directory that is, or lies under by spelling, the recorded root of a
+//! registration whose root is missing or cannot be reached is the refusal
+//! `vault/root-unavailable`, carrying the registration's name and root. The
+//! host cannot say what that directory contains, so it neither answers `none`
+//! nor suggests a name for it. A directory no recorded root reaches still
+//! answers `none`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

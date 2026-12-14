@@ -29397,6 +29397,41 @@ mod tests {
             }
         }
 
+        /// A directory under a registered root the host cannot read is
+        /// refused `vault/root-unavailable` naming the registration and its
+        /// root, with no suggested name; a directory outside it is none.
+        #[test]
+        fn vault_resolve_refuses_a_directory_under_an_unreadable_registered_root() {
+            let scratch = temp_base("resolve-unavailable");
+            // A registration records its root at the canonical spelling, and a
+            // temporary directory is reached through a link on some hosts.
+            let base = norn_fs::canonical_spelling(scratch.root());
+            let root = base.join("gone");
+            let elsewhere = base.join("elsewhere");
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            let host = host_serving(vec![registration("gone", &root)]);
+            std::fs::remove_dir_all(&root).unwrap();
+
+            for directory in [root.clone(), root.join("sub")] {
+                let envelope = host
+                    .vault_resolve(&ResolveParams::new(Directory::new(&directory).unwrap()))
+                    .expect_err("a directory under a missing root resolved");
+                assert_eq!(
+                    envelope.detail(),
+                    &ErrorDetail::root_unavailable(
+                        VaultName::new("gone").unwrap(),
+                        VaultRoot::new(&root).unwrap()
+                    )
+                );
+                assert_eq!(envelope.fault_class(), norn_wire::FaultClass::Operator);
+            }
+            assert_eq!(
+                host.vault_resolve(&ResolveParams::new(Directory::new(&elsewhere).unwrap())),
+                Ok(ResolveReport::none(VaultName::new("elsewhere").unwrap()))
+            );
+        }
+
         /// `vault_list` answers empty on an empty host, orders live
         /// registrations ascending by name across joins/removals, and spends no
         /// classification.

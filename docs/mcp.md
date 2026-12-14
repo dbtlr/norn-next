@@ -323,6 +323,10 @@ source returns `schema_elsewhere`. Both `already_set_up` and `schema_elsewhere`
 can precede the plan comparison, so neither confirms that the preview still
 matches.
 
+`vault_resolve` refuses a directory at or under the recorded root of a
+registration whose root is missing or cannot be reached with `vault/root-unavailable` (class
+`operator`), naming the registration and root, rather than answering `none`.
+
 To use a `vault_resolve` result, pass its full `registration` in
 `"vault": {"by":"resolved","registration":{…}}`. For `vault_set` and
 `vault_unregister`, pass the registration object as `name`. If the name

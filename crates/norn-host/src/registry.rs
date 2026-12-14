@@ -158,9 +158,12 @@ impl<O: EntryOps> Host<O> {
     /// or one of its ancestors: a link on either side is judged as the
     /// directory it reaches, and a directory that does not exist is judged on
     /// its spelling beneath what does. Every registration the set serves when
-    /// asked is a candidate. The one refusal is a most specific root that more
+    /// asked is a candidate. A refusal is a most specific root that more
     /// than one registration reaches, which is `vault/ambiguous-root` naming
-    /// them all.
+    /// them all. The other is `vault/root-unavailable`, naming the registration
+    /// whose recorded root the host cannot read, where the directory is that
+    /// root or lies under it by spelling: such a directory is never answered
+    /// as unregistered, and no name is suggested for it.
     pub fn vault_resolve(&self, params: &ResolveParams) -> Result<ResolveReport, ErrorEnvelope> {
         self.containing(params.directory.as_path())
             .map(|resolution| match resolution {
@@ -725,9 +728,7 @@ pub(crate) fn resolution(
     directory: &Path,
 ) -> Result<Resolution, ResolveRefusal> {
     let spelling = std::cell::LazyCell::new(|| canonical_spelling(directory));
-    if !registrations.is_empty()
-        && let Some(registration) = containing(registrations, &spelling)?
-    {
+    if let Some(registration) = containing(registrations, &spelling)? {
         return Ok(Resolution::Registered(registration));
     }
     let seed = directory
@@ -748,6 +749,12 @@ pub(crate) enum ResolveRefusal {
     /// than one registration, and every name here reaches it. Neither root is
     /// under the other, so neither is more specific.
     AmbiguousRoot(AliasConflict),
+    /// The directory is, or lies under by spelling, the recorded root of this
+    /// registration, and the host cannot stat that root: it is missing,
+    /// removed, or beneath a directory the host may not search. A root that
+    /// stats and cannot be listed is not this refusal. The directory is not
+    /// unregistered, and no name is suggested for it.
+    RootUnavailable(Entry),
 }
 
 /// The registration among `registrations` whose root most specifically
@@ -773,9 +780,17 @@ pub(crate) enum ResolveRefusal {
 /// A directory that does not exist is judged on the spelling
 /// [`canonical_spelling`] gives it: its components past what resolves have no
 /// identity and contain nothing, and the ancestors that do resolve are walked
-/// like any other. A root or an ancestor the filesystem answers for with
-/// nothing, or refuses to answer for, is no root here, which is how a recheck
-/// classifies a root too.
+/// like any other. An ancestor the filesystem answers for with nothing, or
+/// refuses to answer for, is no root here.
+///
+/// **A registered root the filesystem answers for with nothing, or refuses
+/// to answer for, still holds the directories beneath its recorded path.**
+/// Such a root has no identity to match, so the recorded spelling is matched
+/// against the directory's [`canonical_spelling`] by whole components, and
+/// where it is a prefix the answer is [`ResolveRefusal::RootUnavailable`],
+/// unless a readable root found for the directory is more specific. A
+/// directory no recorded root reaches is none, as ADR 0033's absence rule has
+/// it.
 ///
 /// The cost is one stat per registered root, one resolution of the directory,
 /// and one stat per ancestor walked until one is a root — none of them taken
@@ -790,26 +805,83 @@ pub(crate) fn containing(
             .map(|(name, registration)| (name, registration.root.as_path())),
         |_, _| Ok::<(), Infallible>(()),
     );
-    if roots.is_empty() {
+    if registrations.is_empty() {
         return Ok(None);
     }
-    for ancestor in directory.ancestors() {
+    let readable: BTreeSet<&VaultName> = roots.values().flatten().collect();
+    let unavailable = unavailable_root(
+        registrations
+            .iter()
+            .filter(|(name, _)| !readable.contains(name))
+            .map(|(_, registration)| registration),
+        directory,
+    );
+    let mut found = None;
+    // With no readable root there is nothing to walk the ancestors against.
+    let walked = !roots.is_empty();
+    for ancestor in directory.ancestors().filter(|_| walked) {
         let Ok(Some(identity)) = path_identity(ancestor) else {
             continue;
         };
         let Some(reaching) = roots.remove(&identity) else {
             continue;
         };
-        return match AliasConflict::new(reaching.iter().cloned()) {
-            Ok(conflict) => Err(ResolveRefusal::AmbiguousRoot(conflict)),
+        found = match AliasConflict::new(reaching.iter().cloned()) {
+            Ok(conflict) => return Err(ResolveRefusal::AmbiguousRoot(conflict)),
             // One name reaches the root, so its registration is the answer.
-            Err(_) => Ok(reaching
+            Err(_) => reaching
                 .first()
                 .and_then(|name| registrations.get(name))
-                .cloned()),
+                .cloned(),
         };
+        break;
     }
-    Ok(None)
+    match (found, unavailable) {
+        // A root the host cannot read is at least as specific as the one
+        // found, so what lies beneath it is not the found root's to answer.
+        (Some(found), Some(unavailable))
+            if unavailable.root.as_path().components().count()
+                > found.root.as_path().components().count() =>
+        {
+            Err(ResolveRefusal::RootUnavailable(unavailable))
+        }
+        (None, Some(unavailable)) => Err(ResolveRefusal::RootUnavailable(unavailable)),
+        (found, _) => Ok(found),
+    }
+}
+
+/// The most specific of the `unreadable` registrations whose recorded root
+/// `directory` is, or lies under, by spelling: the root's path is a prefix of
+/// the directory's, compared component by component and never as a string, so
+/// a sibling whose name merely begins with the root's is not under it. The
+/// longest root wins, and the first by name among equals.
+///
+/// A root the host cannot stat has no identity to match, so the only thing
+/// to judge the directory against is the spelling the registry recorded.
+///
+/// The directory is judged at its [`canonical_spelling`] and at the spelling
+/// its dangling links lead to. A root registered through a link is recorded
+/// at the link's target, and once that target is gone the link dangles and
+/// the canonical spelling keeps it as spelled. The second spelling is
+/// resolved only when some registration is unreadable.
+fn unavailable_root<'a>(
+    unreadable: impl IntoIterator<Item = &'a Entry>,
+    directory: &Path,
+) -> Option<Entry> {
+    let through_links = std::cell::LazyCell::new(|| canonical_spelling_through_links(directory));
+    unreadable
+        .into_iter()
+        .filter(|registration| {
+            let root = registration.root.as_path();
+            directory.starts_with(root) || through_links.starts_with(root)
+        })
+        .max_by_key(|registration| {
+            (
+                registration.root.as_path().components().count(),
+                std::cmp::Reverse(registration.name.clone()),
+            )
+        })
+        .cloned()
 }
 
 /// The served `roots` grouped by the filesystem identity each resolves to,
@@ -912,23 +984,31 @@ mod tests {
             Tree(Scratch::new(&format!("norn-host-resolve-{label}")))
         }
 
+        /// The tree's root at its canonical spelling, which is how a
+        /// registration records a root. A temporary directory is reached
+        /// through a link on some hosts, and a root recorded as spelled there
+        /// would match no directory by spelling.
+        fn base(&self) -> std::path::PathBuf {
+            canonical_spelling(self.0.root())
+        }
+
         /// `relative` under the tree, created as a directory.
         fn dir(&self, relative: &str) -> std::path::PathBuf {
-            let path = self.0.join(relative);
+            let path = self.base().join(relative);
             std::fs::create_dir_all(&path).unwrap();
             path
         }
 
         /// `relative` under the tree, created as a link to `target`.
         fn link(&self, relative: &str, target: &Path) -> std::path::PathBuf {
-            let path = self.0.join(relative);
+            let path = self.base().join(relative);
             std::os::unix::fs::symlink(target, &path).unwrap();
             path
         }
 
         /// `relative` under the tree, created as nothing.
         fn path(&self, relative: &str) -> std::path::PathBuf {
-            self.0.join(relative)
+            self.base().join(relative)
         }
     }
 
@@ -1068,9 +1148,9 @@ mod tests {
         assert_eq!(resolved(&registrations, &root.join("notyet/../out")), None);
     }
 
-    /// Ancestors or registered roots the filesystem refuses to stat (names
-    /// beneath a regular file, symlink loops) are passed over while healthy
-    /// roots still answer.
+    /// Ancestors the filesystem refuses to stat (names beneath a regular
+    /// file, symlink loops) are passed over while healthy roots still answer,
+    /// and a directory under a registered root it refuses to stat is refused.
     #[test]
     fn containing_skips_unstatable_ancestors_and_roots() {
         let tree = Tree::new("refused");
@@ -1096,10 +1176,107 @@ mod tests {
             resolved(&registrations, &tree.dir("vault/sub")),
             Some("notes".to_owned())
         );
+        // A root the filesystem refuses to stat still holds what lies beneath
+        // its recorded path: that is not an unregistered directory.
         assert_eq!(
-            resolved(&registrations, &tree.path("broken-loop/sub")),
-            None
+            unavailable(&registrations, &tree.path("broken-loop/sub")),
+            Some("broken".to_owned())
         );
+    }
+
+    /// The name of the registration whose unreadable root `directory` is
+    /// under, when the resolution refuses with one.
+    fn unavailable(registrations: &[Entry], directory: &Path) -> Option<String> {
+        match resolution(&by_name(registrations), directory) {
+            Err(ResolveRefusal::RootUnavailable(entry)) => Some(entry.name.to_string()),
+            _ => None,
+        }
+    }
+
+    /// **A directory at or under the recorded root of a registration whose
+    /// root is missing is refused, by whole components; one no recorded root
+    /// reaches is none; a more specific readable root still answers.**
+    #[test]
+    fn containing_refuses_directories_under_a_missing_registered_root() {
+        let tree = Tree::new("unavailable");
+        let gone = tree.dir("gone");
+        let sibling = tree.dir("gone-too");
+        let outer = tree.dir("outer");
+        let inner = tree.dir("outer/inner");
+        let deep = tree.dir("outer/inner/deep");
+        std::fs::remove_dir_all(&gone).unwrap();
+        std::fs::remove_dir_all(&inner).unwrap();
+        let readable_inner = tree.dir("outer/kept");
+        let registrations = [
+            served("gone", &gone),
+            served("sibling", &sibling),
+            served("outer", &outer),
+            served("inner", &inner),
+            served("kept", &readable_inner),
+        ];
+        for directory in [
+            gone.clone(),
+            gone.join("sub/dir"),
+            deep.clone(),
+            inner.clone(),
+        ] {
+            let expected = if directory.starts_with(&gone) {
+                "gone"
+            } else {
+                "inner"
+            };
+            assert_eq!(
+                unavailable(&registrations, &directory),
+                Some(expected.to_owned()),
+                "{}",
+                directory.display()
+            );
+        }
+        // Not under it by component, though its spelling begins with the name.
+        assert_eq!(resolved(&registrations, &tree.dir("gone2")), None);
+        assert_eq!(unavailable(&registrations, &tree.path("gone2")), None);
+        assert_eq!(
+            resolved(&registrations, &readable_inner),
+            Some("kept".to_owned())
+        );
+        assert_eq!(
+            resolved(&registrations, &outer.join("other")),
+            Some("outer".to_owned())
+        );
+        // Nothing but an unreadable root registered: the directory under it
+        // is still refused, and one outside it is none.
+        let only = [served("gone", &gone)];
+        assert_eq!(unavailable(&only, &gone.join("x")), Some("gone".to_owned()));
+        assert_eq!(resolved(&only, &tree.dir("elsewhere")), None);
+    }
+
+    /// **A directory reached through a link that dangles, because the
+    /// registered root it pointed at is gone, is refused like one spelled
+    /// under that root.** The registry records the link's target, and the
+    /// directory's canonical spelling keeps a dangling link as spelled.
+    #[test]
+    fn containing_refuses_a_directory_reached_through_a_link_to_a_missing_registered_root() {
+        let tree = Tree::new("unavailable-link");
+        let target = tree.dir("target");
+        let link = tree.link("link", &target);
+        let registrations = [served("linked", &canonical_spelling(&target))];
+        assert_eq!(
+            resolved(&registrations, &link.join("sub")),
+            Some("linked".to_owned())
+        );
+        std::fs::remove_dir_all(&target).unwrap();
+        for directory in [link.clone(), link.join("sub"), target.join("sub")] {
+            assert_eq!(
+                unavailable(&registrations, &directory),
+                Some("linked".to_owned()),
+                "{}",
+                directory.display()
+            );
+        }
+        // A link that dangles toward a path no registration records is none.
+        let stray = tree.link("stray", &tree.path("nowhere"));
+        assert_eq!(resolved(&registrations, &stray.join("sub")), None);
+        assert_eq!(unavailable(&registrations, &stray.join("sub")), None);
     }
 
     /// The registry's sanity over `registrations`, as a doctor reads it.

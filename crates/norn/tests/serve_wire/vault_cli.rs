@@ -457,7 +457,82 @@ fn a_failed_resolution_is_a_refusal_not_an_unregistered_directory() {
         &["-C", path_arg(&shared), "count", "--by", "status"],
         24,
     );
-    assert!(!out.stderr_text().contains("init"), "{}", out.stderr_text());
+    // The text can name paths under the checkout, so the setup advice is
+    // recognized by its own words, not by `init`.
+    let text = out.stderr_text();
+    assert!(!text.contains("No registered vault"), "{text}");
+}
+
+/// A registered root that has been removed still holds the directories
+/// beneath its recorded path: they are refused as an unavailable root, never
+/// answered as unregistered with setup advice or a suggested name.
+#[test]
+fn a_directory_under_a_removed_registered_root_is_refused_not_unregistered() {
+    let (fixture, served, port, _bearer) = host("cli-root-unavailable", "");
+    let root = a_vault(&fixture, "notes");
+    cli(
+        &fixture,
+        port,
+        &["vault", "register", path_arg(&root), "--name", "notes"],
+        0,
+    );
+    let under = root.join("sub");
+    std::fs::remove_dir_all(&root).unwrap();
+    for command in [&["vault", "resolve"][..], &["count", "--by", "status"]] {
+        let mut args = vec!["-C", path_arg(&under)];
+        args.extend_from_slice(command);
+        let out = cli(&fixture, port, &args, 25);
+        assert!(out.stdout.is_empty());
+        let text = out.stderr_text();
+        assert!(
+            text.contains("`notes`") && text.contains("cannot be read"),
+            "{command:?}: {text}"
+        );
+        // The text names the root's path, so the setup advice is recognized
+        // by words no path holds, not by `init`.
+        assert!(
+            !text.contains("No registered vault")
+                && !text.contains("Suggested")
+                && !text.contains("--name"),
+            "{command:?}: {text}"
+        );
+        args.extend(["--format", "json"]);
+        let refusal = json_err(&cli(&fixture, port, &args, 25));
+        assert_eq!(refusal["class"], "operator", "{refusal}");
+        assert_eq!(refusal["error"]["code"], "vault/root-unavailable");
+        assert_eq!(refusal["error"]["detail"]["name"], "notes", "{refusal}");
+        assert!(find_key(&refusal, "suggested_name").is_none(), "{refusal}");
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// A vault registered through a link is recorded at the link's target. When
+/// the target goes away the link dangles, and a directory reached through it
+/// is still that registration's, not an unregistered one.
+#[test]
+fn a_directory_reached_through_a_link_to_a_removed_registered_root_is_refused() {
+    let (fixture, served, port, _bearer) = host("cli-root-unavailable-link", "");
+    let target = a_vault(&fixture, "target");
+    let link = fixture.sandbox.work_dir().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    cli(
+        &fixture,
+        port,
+        &["vault", "register", path_arg(&link), "--name", "linked"],
+        0,
+    );
+    std::fs::remove_dir_all(&target).unwrap();
+    for directory in [link.clone(), link.join("sub")] {
+        for command in [&["vault", "resolve"][..], &["count", "--by", "status"]] {
+            let mut args = vec!["-C", path_arg(&directory), "--format", "json"];
+            args.extend_from_slice(command);
+            let refusal = json_err(&cli(&fixture, port, &args, 25));
+            assert_eq!(refusal["error"]["code"], "vault/root-unavailable");
+            assert_eq!(refusal["error"]["detail"]["name"], "linked", "{refusal}");
+            assert!(find_key(&refusal, "suggested_name").is_none(), "{refusal}");
+        }
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
 }
 
 #[test]

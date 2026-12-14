@@ -133,6 +133,13 @@ Values such as `001` and `true` pass to the host as text.
 
 When no vault contains the selected directory, `count` exits 21 and prints
 setup guidance. The `vault resolve` lookup itself succeeds and suggests a name.
+A directory at or under the recorded root of a registration whose root cannot
+be found (missing, removed, or beneath a directory the host may not search) is
+not unregistered: the command and
+`vault resolve` exit 25 with `vault/root-unavailable`, name the registration
+and its root, and give no setup guidance or suggested name. A root that exists
+but cannot be listed still resolves as registered; `norn doctor` reports what is
+wrong with it.
 
 The default table quotes text. The `(absent)` group includes documents with
 no scalar value for the field and those whose value cannot be read as the
