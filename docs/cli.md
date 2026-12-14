@@ -351,8 +351,9 @@ For a migration, a previewed plan sits at `report.plan` inside the
 
 `norn doctor` reports on this machine's installation and the
 registry's health as the running host sees it. The installation half checks
-that the config directory and the token file are present and that a verified
-host answers at the endpoint. The registry report counts vaults in each
+that the config directory and the token file are present, whether the private
+host log of an auto-launched host could be opened, and that a verified host
+answers at the endpoint. The registry report counts vaults in each
 state, lists vaults needing attention, and shows each vault's search engine
 health. It also flags problems such as a missing root or two names sharing
 one root.
@@ -361,6 +362,13 @@ one root.
 norn doctor
 norn doctor --format json
 ```
+
+The host log check names the log's path and is `usable`, `not_created_yet`
+(no state directory or log yet, as on a first run, and no fault) or
+`unusable` with the reason, such as a state directory open to the group or
+world, or one a launch could not create a file in. A launch that cannot open its log warns on a successful command; after
+a failed machine command stderr stays the one failure line, so run `norn doctor`
+to see an unusable log.
 
 `doctor` never starts a host, changes nothing and takes no `--vault`. With no
 host running, it still reports the installation, says why the registry report

@@ -292,6 +292,135 @@ fn an_unwritable_host_log_is_reported_and_the_launch_goes_on() {
     stop_auto_hosts(&fixture, port);
 }
 
+/// NORN-q2 and the one-line failure: a launch whose log cannot be opened and
+/// whose command then fails prints only the failure line, so `doctor` is
+/// where the log is told, and it tells it without making anything.
+#[test]
+fn a_failed_launch_with_an_unusable_log_stays_one_line_and_doctor_reports_the_log() {
+    let fixture = Fixture::new("cli-launch-no-log-fails");
+    let port = free_port();
+    channel_on(&fixture, port, "");
+    let state = fixture.state();
+    std::fs::create_dir_all(state.dir()).unwrap();
+    std::fs::set_permissions(state.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let failed = client(
+        &fixture,
+        &[
+            "count", "--vault", "nosuch", "--by", "status", "--format", "json",
+        ],
+    );
+    assert_eq!(failed.status.code(), Some(21), "{}", text(&failed.stderr));
+    assert!(failed.stdout.is_empty());
+    assert_eq!(
+        text(&failed.stderr).lines().count(),
+        1,
+        "{}",
+        text(&failed.stderr)
+    );
+
+    let out = client(&fixture, &["doctor", "--format", "json"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let log = &report["installation"]["host_log"];
+    assert_eq!(log["state"], "unusable", "{report}");
+    assert_eq!(log["path"], fixture.host_log().to_str().unwrap());
+    assert!(
+        log["reason"]
+            .as_str()
+            .unwrap()
+            .contains(state.dir().to_str().unwrap()),
+        "{log}"
+    );
+    let human = client(&fixture, &["doctor"]);
+    let human = text(&human.stdout);
+    assert!(
+        human.contains("Host log") && human.contains("unusable"),
+        "{human}"
+    );
+    assert!(!fixture.host_log().exists());
+    assert_eq!(
+        std::fs::read_dir(state.dir()).unwrap().count(),
+        0,
+        "doctor made something"
+    );
+    stop_auto_hosts(&fixture, port);
+}
+
+/// A state base no directory can be made in: the launch runs without its
+/// log, and doctor says the log is unusable and why, instead of calling it
+/// not created yet.
+#[test]
+fn doctor_reports_a_log_a_launch_cannot_create_as_unusable() {
+    let fixture = Fixture::new("cli-doctor-log-uncreatable");
+    let port = free_port();
+    channel_on(&fixture, port, "");
+    let state = fixture.state();
+    let base = state.dir().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let failed = client(
+        &fixture,
+        &[
+            "count", "--vault", "nosuch", "--by", "status", "--format", "json",
+        ],
+    );
+    let out = client(&fixture, &["doctor", "--format", "json"]);
+    let human = client(&fixture, &["doctor"]);
+    stop_auto_hosts(&fixture, port);
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(failed.status.code(), Some(21), "{}", text(&failed.stderr));
+    assert_eq!(
+        text(&failed.stderr).lines().count(),
+        1,
+        "{}",
+        text(&failed.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let log = &report["installation"]["host_log"];
+    assert_eq!(log["state"], "unusable", "{report}");
+    assert!(
+        log["reason"]
+            .as_str()
+            .unwrap()
+            .contains(state.dir().to_str().unwrap()),
+        "{log}"
+    );
+    let human = text(&human.stdout);
+    assert!(
+        human.contains("Host log") && human.contains("unusable"),
+        "{human}"
+    );
+    assert!(!state.dir().exists(), "doctor made the state directory");
+}
+
+/// A first run has no state directory: that is no fault, doctor makes
+/// nothing, and once a launch has made the log it reads as usable.
+#[test]
+fn doctor_reports_a_usable_log_and_creates_nothing_on_a_first_run() {
+    let fixture = Fixture::new("cli-doctor-log-usable");
+    let port = free_port();
+    channel_on(&fixture, port, "");
+    let state = fixture.state();
+    let first = client(&fixture, &["doctor", "--format", "json"]);
+    let report: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(
+        report["installation"]["host_log"]["state"], "not_created_yet",
+        "{report}"
+    );
+    assert!(!state.dir().exists(), "doctor made the state directory");
+    assert_launched_nothing(&fixture);
+
+    let out = client(&fixture, &["vault", "list", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let out = client(&fixture, &["doctor", "--format", "json"]);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let log = &report["installation"]["host_log"];
+    assert_eq!(log["state"], "usable", "{report}");
+    assert_eq!(log["path"], fixture.host_log().to_str().unwrap());
+    stop_auto_hosts(&fixture, port);
+}
+
 /// A launched host that refuses to start is reported with the log that
 /// says why.
 #[test]

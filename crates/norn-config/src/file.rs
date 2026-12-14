@@ -926,17 +926,70 @@ pub(crate) fn prepare_private_log(current: &Path) -> Result<(), ConfigError> {
     open_private_log(current).map(drop)
 }
 
+/// Ask [`prepare_private_log`]'s question and change nothing: no directory,
+/// lock or log file is created. `Ok(false)` is a state directory or a log not
+/// made yet, which a first launch creates, so it is no fault; `Ok(true)` is a
+/// log that stands and could be opened to append. The directory's mode, the
+/// name's type and the file's mode are judged by the code a launch runs.
+///
+/// What a launch would create is asked for and not tried: a missing state
+/// directory needs its nearest standing ancestor to take a new name, and a
+/// missing lock or log needs the state directory to. Where it cannot, the
+/// refusal is the one the launch would meet, named for the same path.
+#[allow(clippy::disallowed_methods)] // Machine-local log seam: this crate owns the state directory.
+pub(crate) fn inspect_private_log(current: &Path) -> Result<bool, ConfigError> {
+    let directory = parent_of(current)?;
+    dangling_ancestor(current)?;
+    demand_owner_only(directory)?;
+    match std::fs::metadata(directory) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let standing = directory
+                .ancestors()
+                .find(|ancestor| ancestor.exists())
+                .unwrap_or(directory);
+            takes_a_new_name(standing).map_err(|error| io("creating", directory, error))?;
+            return Ok(false);
+        }
+        Err(error) => return Err(io("reading the type of", directory, error)),
+    }
+    let lock = lock_path(current)?;
+    let made = open_private_log_where(current, false)?.is_some();
+    for name in [lock.as_path(), current] {
+        if std::fs::symlink_metadata(name).is_err() {
+            takes_a_new_name(directory).map_err(|error| io("opening", name, error))?;
+        }
+    }
+    Ok(made)
+}
+
+/// Whether this process may create a name in `directory`: write and search
+/// access, asked of the filesystem, so a read-only mount answers as a mode does.
+fn takes_a_new_name(directory: &Path) -> std::io::Result<()> {
+    use rustix::fs::{Access, access};
+    Ok(access(directory, Access::WRITE_OK | Access::EXEC_OK)?)
+}
+
 /// The log file at `path`, opened to append and created `0600` if absent.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Machine-local log seam: this crate owns the state directory.
+#[allow(clippy::disallowed_types)] // Machine-local log seam: this crate owns the state directory.
 fn open_private_log(path: &Path) -> Result<std::fs::File, ConfigError> {
+    Ok(open_private_log_where(path, true)?.expect("created when absent"))
+}
+
+/// [`open_private_log`], or with `create` off, `None` where the name is absent.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Machine-local log seam: this crate owns the state directory.
+fn open_private_log_where(path: &Path, create: bool) -> Result<Option<std::fs::File>, ConfigError> {
     let file = match std::fs::OpenOptions::new()
         .append(true)
-        .create(true)
+        .create(create)
         .mode(PRIVATE_MODE)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
     {
         Ok(file) => file,
+        Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
             return Err(symlink_refusal(path));
         }
@@ -959,7 +1012,7 @@ fn open_private_log(path: &Path) -> Result<std::fs::File, ConfigError> {
             mode: mode & 0o7777,
         });
     }
-    Ok(file)
+    Ok(Some(file))
 }
 
 /// The channel's exclusive lifetime lock on the regular `serve.lock` file.

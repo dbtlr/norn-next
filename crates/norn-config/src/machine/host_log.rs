@@ -32,6 +32,15 @@ pub const LINE_CAP: usize = 4096;
 const CURRENT: &str = "serve.log";
 const PREVIOUS: &str = "serve.log.1";
 
+/// What [`HostLog::inspect`] found of a log that can be opened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogPresence {
+    /// The log file stands, private and openable to append.
+    Present,
+    /// The directory or the file is not made yet; a launch makes it.
+    NotMadeYet,
+}
+
 /// An open writer of the channel's host log.
 #[derive(Debug)]
 pub struct HostLog {
@@ -59,6 +68,17 @@ impl HostLog {
         let path = HostLog::path(state);
         file::prepare_private_log(&path)?;
         Ok(path)
+    }
+
+    /// [`prepare`](Self::prepare)'s verdict without its writes: creates no
+    /// directory, lock or file. A state directory or log not made yet is
+    /// `Ok`, because a launch makes them.
+    pub fn inspect(state: &StateDir) -> Result<LogPresence, ConfigError> {
+        Ok(if file::inspect_private_log(&HostLog::path(state))? {
+            LogPresence::Present
+        } else {
+            LogPresence::NotMadeYet
+        })
     }
 
     /// A writer of the log, opened and checked now.
@@ -245,6 +265,102 @@ mod tests {
         assert!(made.success());
         // A FIFO is refused at once rather than waited on for a reader.
         assert!(HostLog::prepare(&state).is_err());
+    }
+
+    /// Inspecting asks what a launch would, and writes nothing.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Arranging and listing a state directory.
+    fn inspecting_judges_as_prepare_does_and_creates_nothing() {
+        let scratch = Scratch::new("norn-host-log-inspect");
+        let state = state(&scratch);
+        assert_eq!(HostLog::inspect(&state).unwrap(), LogPresence::NotMadeYet);
+        assert!(!state.dir().exists());
+        std::fs::create_dir_all(state.dir()).unwrap();
+        std::fs::set_permissions(state.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(HostLog::inspect(&state).unwrap(), LogPresence::NotMadeYet);
+        assert_eq!(std::fs::read_dir(state.dir()).unwrap().count(), 0);
+        std::fs::set_permissions(state.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            HostLog::inspect(&state),
+            Err(ConfigError::InsecurePermissions { .. })
+        ));
+        std::fs::set_permissions(state.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        HostLog::prepare(&state).unwrap();
+        assert_eq!(HostLog::inspect(&state).unwrap(), LogPresence::Present);
+        std::fs::set_permissions(
+            HostLog::path(&state),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(matches!(
+            HostLog::inspect(&state),
+            Err(ConfigError::InsecurePermissions { .. })
+        ));
+        std::fs::remove_file(HostLog::path(&state)).unwrap();
+        std::os::unix::fs::symlink("/dev/null", HostLog::path(&state)).unwrap();
+        assert!(HostLog::inspect(&state).is_err());
+    }
+
+    /// **A log a launch could not make is unusable, not "not made yet".** A
+    /// launch creates the state directory, the lock and the log, so each needs
+    /// a directory it may write in; inspecting says so and still makes nothing.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Arranging state directories a launch cannot write in.
+    fn inspecting_refuses_a_log_a_launch_could_not_create() {
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // The state directory is absent and its base takes no new name.
+        let scratch = Scratch::new("norn-host-log-inspect-base");
+        let state = state(&scratch);
+        let base = state.dir().parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&base).unwrap();
+        mode(&base, 0o500);
+        let refused = HostLog::inspect(&state);
+        let prepared = HostLog::prepare(&state);
+        mode(&base, 0o700);
+        assert!(
+            matches!(&refused, Err(ConfigError::Io { path, .. }) if path == state.dir()),
+            "{refused:?}"
+        );
+        assert!(
+            prepared.is_err(),
+            "a launch made a log doctor called unusable"
+        );
+        assert!(!state.dir().exists());
+
+        // The state directory stands, private, and takes no new name.
+        std::fs::create_dir_all(state.dir()).unwrap();
+        mode(state.dir(), 0o500);
+        let empty = HostLog::inspect(&state);
+        let prepared = HostLog::prepare(&state);
+        mode(state.dir(), 0o700);
+        assert!(matches!(&empty, Err(ConfigError::Io { .. })), "{empty:?}");
+        assert!(prepared.is_err());
+        assert_eq!(std::fs::read_dir(state.dir()).unwrap().count(), 0);
+
+        // The log stands but the lock a launch takes first cannot be made.
+        HostLog::prepare(&state).unwrap();
+        std::fs::remove_file(state.dir().join(format!(".{CURRENT}.lock"))).unwrap();
+        mode(state.dir(), 0o500);
+        let unlocked = HostLog::inspect(&state);
+        let prepared = HostLog::prepare(&state);
+        mode(state.dir(), 0o700);
+        assert!(
+            matches!(&unlocked, Err(ConfigError::Io { .. })),
+            "{unlocked:?}"
+        );
+        assert!(prepared.is_err());
+
+        // With the lock and the log both standing, a launch opens them in a
+        // directory it cannot write in, and inspecting agrees.
+        HostLog::prepare(&state).unwrap();
+        mode(state.dir(), 0o500);
+        let standing = HostLog::inspect(&state);
+        let prepared = HostLog::prepare(&state);
+        mode(state.dir(), 0o700);
+        assert_eq!(standing.unwrap(), LogPresence::Present);
+        prepared.unwrap();
     }
 
     #[test]
