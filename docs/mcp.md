@@ -190,7 +190,7 @@ Use each warning’s `link` to identify the document and address, and its
 | --- | --- |
 | `skipped_*` | Norn will leave a link unchanged. Explain why it skipped the rewrite. |
 | `made_ambiguous` | The link will match several documents. |
-| `retargeted` | The link text stays the same, but its destination or set of possible destinations changes. |
+| `retargeted` | The link text stays the same. Its possible destinations may change, and the link may remain ambiguous. Verify the matches before reporting a specific change. |
 | `left_broken` | The link will have no target after the change. |
 
 In this example, the cascade lists both rewrites and the forecast has no
