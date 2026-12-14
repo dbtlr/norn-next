@@ -206,7 +206,7 @@ pub fn run(
         .details(
             "Vault commands start this channel's host when none answers. The doctor command \
             never starts a host. With --config or --port the client only connects, \
-            and says how to start a host there with serve. \
+            and when nothing listens there it says how to start a host with serve. \
             A vault command uses --vault NAME, or the registered vault containing the \
             working directory; -C DIR resolves DIR instead. \
             An alias from [client.aliases] in the channel config.toml runs the command it names, \

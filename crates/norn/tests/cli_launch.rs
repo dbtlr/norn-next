@@ -612,3 +612,82 @@ fn doctor_without_a_host_reports_the_installation_and_launches_nothing() {
     stop_auto_hosts(&fixture, port);
     assert_eq!(answer["launch"], "auto", "{answer}");
 }
+
+/// Another installation's host holds the port, and this one holds no token:
+/// a connect-only command makes one bare connect, sends nothing, and says
+/// that something it cannot verify listens there, never that starting a host
+/// would help. Nothing is launched or created on this side.
+#[test]
+fn a_held_port_with_no_token_is_reported_without_start_advice() {
+    let other = Fixture::new("cli-held-other");
+    let port = free_port();
+    channel_on(&other, port, "");
+    let mut served = other.start(&["serve"]);
+    assert_eq!(served.listening_port(), port);
+
+    let fresh = Fixture::new("cli-held-fresh");
+    let config_dir = fresh.dirs().config_dir().to_path_buf();
+    let port_arg = port.to_string();
+    let advice_is_truthful = |reason: &str| {
+        assert!(
+            reason.contains(&format!("Something is listening at 127.0.0.1:{port}")),
+            "{reason}"
+        );
+        assert!(reason.contains("holds no token"), "{reason}");
+        // `--config` names the settings file and does not choose the token
+        // file, so it is never the remedy offered.
+        assert!(
+            reason.contains("run the command as that installation") && reason.contains("--port"),
+            "{reason}"
+        );
+        assert!(!reason.contains("--config"), "{reason}");
+        assert!(!reason.contains("serve"), "{reason}");
+        assert!(!reason.contains("Start"), "{reason}");
+    };
+
+    let out = client(&fresh, &["--port", &port_arg, "doctor", "--format", "json"]);
+    assert_launched_nothing(&fresh);
+    assert_eq!(out.status.code(), Some(24), "{}", text(&out.stderr));
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let installation = &report["installation"];
+    assert_eq!(installation["token_file"]["state"], "absent");
+    assert_eq!(installation["endpoint"]["state"], "unavailable");
+    advice_is_truthful(installation["endpoint"]["reason"].as_str().unwrap());
+    assert_eq!(report["registry"]["state"], "unavailable");
+
+    // The human token line makes no promise that a host would mint a token.
+    let out = client(&fresh, &["--port", &port_arg, "doctor"]);
+    assert_eq!(out.status.code(), Some(24), "{}", text(&out.stderr));
+    let human = text(&out.stdout);
+    assert!(!human.contains("first token"), "{human}");
+    assert!(!human.contains("norn serve"), "{human}");
+
+    // An ordinary connect-only command fails with the same advice on one
+    // stderr line.
+    let out = client(
+        &fresh,
+        &["--port", &port_arg, "vault", "list", "--format", "json"],
+    );
+    assert_launched_nothing(&fresh);
+    assert_eq!(out.status.code(), Some(24), "{}", text(&out.stderr));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        text(&out.stderr).lines().count(),
+        1,
+        "{}",
+        text(&out.stderr)
+    );
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    advice_is_truthful(error["error"]["message"].as_str().unwrap());
+
+    assert!(
+        !config_dir.exists(),
+        "the fresh side created its config directory"
+    );
+    assert!(!fresh.host_log().exists());
+    // The other installation's host still serves.
+    let answer: Value = serde_json::from_slice(&hello(port, "default").body).unwrap();
+    assert_eq!(answer["launch"], "explicit", "{answer}");
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

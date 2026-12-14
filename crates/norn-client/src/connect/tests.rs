@@ -44,9 +44,13 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 #[allow(clippy::disallowed_methods)] // Harness scaffolding: the base the token file lives under.
-fn dirs(scratch: &Scratch, secret: &[u8]) -> ConfigDirs {
+fn tokenless_dirs(scratch: &Scratch) -> ConfigDirs {
     std::fs::create_dir_all(scratch.join("config")).unwrap();
-    let dirs = ConfigDirs::new(scratch.join("config"), scratch.join("data")).unwrap();
+    ConfigDirs::new(scratch.join("config"), scratch.join("data")).unwrap()
+}
+
+fn dirs(scratch: &Scratch, secret: &[u8]) -> ConfigDirs {
+    let dirs = tokenless_dirs(scratch);
     tokens::mutate(&dirs, |tokens| {
         tokens.add(&TokenLabel::default_label(), secret)
     })
@@ -284,6 +288,18 @@ impl Case {
         }
     }
 
+    /// A case whose token file holds no token.
+    fn without_token(label: &str) -> Case {
+        let scratch = Scratch::new(label);
+        let dirs = tokenless_dirs(&scratch);
+        Case {
+            scratch,
+            dirs,
+            address: free_address(),
+            counters: Arc::default(),
+        }
+    }
+
     fn service(
         &self,
         reach: Reach,
@@ -425,6 +441,118 @@ fn connect_only_reports_absence_and_launches_nothing() {
     };
     assert!(is_absence(&failure));
     assert_eq!(case.counters().launches, 0);
+}
+
+/// A listener that is no norn host: it accepts every connection, never
+/// answers, and reports each one's byte count once its dialer closes it.
+fn squat(address: SocketAddr) -> (Serving, tokio::sync::mpsc::UnboundedReceiver<usize>) {
+    use tokio::io::AsyncReadExt;
+    let std = std::net::TcpListener::bind(address).unwrap();
+    std.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(std).unwrap();
+    let (closed, report) = tokio::sync::mpsc::unbounded_channel();
+    let serving = Serving(tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let closed = closed.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let _ = stream.read_to_end(&mut seen).await;
+                let _ = closed.send(seen.len());
+            });
+        }
+    }));
+    (serving, report)
+}
+
+/// With no token, a connect-only dial that something accepts knocks once,
+/// sends nothing on that connection, and reports a listener it cannot
+/// verify: not absence, and never a launch.
+#[test]
+fn no_token_with_a_held_listener_knocks_once_and_sends_nothing() {
+    let case = Case::without_token("norn-connect-no-token-held");
+    runtime().block_on(async {
+        let (_squatting, mut closed) = squat(case.address);
+        let outcome = Connection::open(case.service(Reach::ConnectOnly, never(), None)).await;
+        let Err((_, Unreached::Unverifiable)) = outcome else {
+            panic!("not unverifiable: {:?}", outcome.err().map(|(_, u)| u));
+        };
+        let sent = tokio::time::timeout(Duration::from_secs(5), closed.recv())
+            .await
+            .expect("the knock's connection closes");
+        assert_eq!(sent, Some(0), "the knock sent bytes");
+    });
+    let counters = case.counters();
+    assert_eq!(counters.knocks, 1);
+    assert_eq!(
+        (
+            counters.connection_attempts,
+            counters.verified_hellos,
+            counters.launches
+        ),
+        (0, 0, 0)
+    );
+}
+
+/// A listener that never accepts or answers still ends the knock at its
+/// connect, inside the connect-and-verify bound.
+#[test]
+fn no_token_with_a_silent_listener_ends_inside_the_verify_bound() {
+    let case = Case::without_token("norn-connect-no-token-silent");
+    // Bound and never accepted: the kernel completes the connect alone.
+    let _silent = std::net::TcpListener::bind(case.address).unwrap();
+    let began = Instant::now();
+    let outcome = runtime().block_on(Connection::open(case.service(
+        Reach::ConnectOnly,
+        never(),
+        None,
+    )));
+    let waited = began.elapsed();
+    assert!(
+        matches!(outcome, Err((_, Unreached::Unverifiable))),
+        "{:?}",
+        outcome.err().map(|(_, u)| u)
+    );
+    assert!(waited < PACE.verify, "{waited:?}");
+    assert_eq!(case.counters().knocks, 1);
+}
+
+/// With no token and nothing listening, the knock is refused and the
+/// outcome stays absence, with no host to verify.
+#[test]
+fn no_token_with_nothing_listening_stays_absence() {
+    let case = Case::without_token("norn-connect-no-token-refused");
+    let outcome = runtime().block_on(Connection::open(case.service(
+        Reach::ConnectOnly,
+        never(),
+        None,
+    )));
+    assert!(
+        matches!(outcome, Err((_, Unreached::Absent(HelloFailure::NoToken)))),
+        "{:?}",
+        outcome.err().map(|(_, u)| u)
+    );
+    let counters = case.counters();
+    assert_eq!((counters.knocks, counters.launches), (1, 0));
+}
+
+/// A reach that may launch never knocks: with no token it launches, as
+/// before, even where something holds the port.
+#[test]
+fn a_launching_reach_with_no_token_launches_without_knocking() {
+    let case = Case::without_token("norn-connect-no-token-launch");
+    runtime().block_on(async {
+        let (_squatting, _closed) = squat(case.address);
+        let outcome =
+            Connection::open(case.service(Reach::Launch, launcher(|_| exits(CHANNEL_HELD)), None))
+                .await;
+        assert!(matches!(
+            outcome,
+            Err((_, Unreached::Launch(LaunchFailure::ChannelHeld)))
+        ));
+    });
+    let counters = case.counters();
+    assert_eq!((counters.knocks, counters.launches), (0, 1));
 }
 
 /// A listener that fails verification is not absence: nothing launches and

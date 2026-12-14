@@ -385,7 +385,12 @@ Run `norn -h` for a summary and `norn vault --help` to list vault commands.
 For examples, run `norn count --help` or `norn vault register --help`.
 Supply `--config` and `--port` before or after the command to
 override the endpoint. A command given either option only connects: when no
-host answers there, it prints the `norn serve` command that starts one.
+host answers there, it prints the `norn serve` command that starts one. When
+this installation holds no token yet and something already listens on the
+port, the command sends it nothing and reports the listener instead of a
+start command. If another installation's host listens there, run the command as
+that installation, with its user and config directory, because `--config` does
+not choose the token file; otherwise choose another `--port`.
 Attach filenames beginning with a hyphen, as in `--config=-settings.toml`.
 
 While the host builds or checks a vault, the CLI reports progress on stderr

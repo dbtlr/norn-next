@@ -95,6 +95,30 @@ pub async fn dial(
     dial_over(address, channel, tokens, new_socket).await
 }
 
+/// Connect to `address` and close the connection at once, sending nothing
+/// on it: for a dialer whose token file holds no token, whether anything
+/// accepts a connection there. An accepted connect verifies nothing, so it
+/// never leads to a bearer or any other byte being sent. Like [`dial`] it
+/// connects only to a loopback address and has no timeout of its own.
+pub(crate) async fn knock(address: SocketAddr) -> Result<(), HelloFailure> {
+    if !is_dialable(address) {
+        return Err(HelloFailure::NotLoopback(address));
+    }
+    connect(address, new_socket).await.map(drop)
+}
+
+/// One connection to `address` over the socket `open` makes, its option set
+/// before it connects.
+async fn connect<S: DialerSocket>(
+    address: SocketAddr,
+    open: impl FnOnce(SocketAddr) -> io::Result<S>,
+) -> Result<TcpStream, HelloFailure> {
+    let connect = |error| HelloFailure::Connect { address, error };
+    let socket = open(address).map_err(connect)?;
+    set_options(&socket).map_err(connect)?;
+    socket.connect(address).await.map_err(connect)
+}
+
 /// [`dial`], over the socket `open` makes: the dial path's one seam, so a
 /// suite sees what the path itself does to each connection's socket.
 async fn dial_over<S: DialerSocket>(
@@ -107,11 +131,10 @@ async fn dial_over<S: DialerSocket>(
         return Err(HelloFailure::NotLoopback(address));
     }
     let token = tokens.dialer_token().ok_or(HelloFailure::NoToken)?;
-    let connect = |error| HelloFailure::Connect { address, error };
-    let socket = open(address).map_err(connect)?;
-    set_options(&socket).map_err(connect)?;
-    let stream = socket.connect(address).await.map_err(connect)?;
-    let local = stream.local_addr().map_err(connect)?;
+    let stream = connect(address, open).await?;
+    let local = stream
+        .local_addr()
+        .map_err(|error| HelloFailure::Connect { address, error })?;
     let exchange = |error: hyper::Error| HelloFailure::Exchange {
         address,
         error: error.to_string(),
