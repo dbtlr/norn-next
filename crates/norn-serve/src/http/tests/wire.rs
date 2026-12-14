@@ -161,6 +161,13 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
         ),
         (ErrorDetail::ambiguous_root(names()), S::CONFLICT),
         (
+            ErrorDetail::root_unavailable(
+                name(),
+                norn_wire::VaultRoot::new("/vaults/notes").unwrap(),
+            ),
+            S::INTERNAL_SERVER_ERROR,
+        ),
+        (
             ErrorDetail::ambiguous_target(
                 target(),
                 CandidateHead::new(

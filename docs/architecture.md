@@ -2338,6 +2338,15 @@ the suggested name and setup guidance. It never registers a directory implicitly
 `vault resolve` itself reports that absence as a successful answer. A refused
 resolution, such as `vault/ambiguous-root`, and an unreachable host keep
 their own exits and are never reported as an unregistered directory.
+A directory that is, or lies by spelling under, the recorded root of a
+registration whose root the host cannot stat (missing, removed, or beneath a
+directory it may not search) is
+refused `vault/root-unavailable` naming that registration and root, with no
+suggested name and no setup guidance; its class is `Operator`. The recorded
+spelling is compared with the directory's canonical spelling, and with the
+spelling its dangling links lead to, by whole path
+components, and a readable root more specific than the unreadable one still
+answers. A directory no recorded root reaches is still absent.
 
 `vault register`, `unregister`, `list`, `set`, `resolve`, `status` and `reload`
 each send their one wire verb. `vault migrate` sends `vault_migrate` once for
@@ -3350,7 +3359,7 @@ class. `ReasonCode::ALL` lists every code, and the class and status tests walk i
 | `Conflict` — state the caller can change, or must re-plan or re-choose against | 409 | `vault/ambiguous-root`; `vault/ambiguous-target`; `host/already-served`; `host/registration-changed`; `host/duplicate-root`; `host/shared-schema`; `vault/cursor-order-changed`; `vault/plan-refused`; `vault/root-changed`; `vault/migration-refused`; `engine/not-enabled`; `serve/drain-refused`; `host/read-failed` with `CountCursorExpired`; `token/label-taken`; `token/last-token` |
 | `TooLarge` | 413 | `serve/request-too-large` |
 | `Unavailable` — the same request, asked again, may succeed | 503 | `host/entry-not-ready`; `host/maintainer-contended`; `host/entry-held`; `host/reader-unavailable`; `vault/reload-busy`; `host/apply-outcome-unknown`; `vault/plan-interrupted`; `serve/outcome-unknown`; `engine/unavailable`; `serve/draining`; `serve/busy`; `host/entry-untrusted` with `WatcherOverflow`, `WatcherLost`, `StoreDamagedRebuilding` or `StoreDamagedAwaitingDemand`; `host/read-failed` with `CountResultCapacity`, `CountResultBusy`, `CountResult`, `Statement` or `UnreadableDocument` |
-| `Operator` — a setting, a file or the environment must change | 500 | `serve/token-file-unreadable`; `host/entry-untrusted` with `EnvironmentalRefusal` or `SchemaUnreadable`; `host/read-failed` with `CountResultTooLarge`; `host/registry-unwritable`; `vault/write-failed`; `vault/reload-failed`; `token/file-unwritable` |
+| `Operator` — a setting, a file or the environment must change | 500 | `serve/token-file-unreadable`; `host/entry-untrusted` with `EnvironmentalRefusal` or `SchemaUnreadable`; `host/read-failed` with `CountResultTooLarge`; `host/registry-unwritable`; `vault/write-failed`; `vault/reload-failed`; `vault/root-unavailable`; `token/file-unwritable` |
 | `Defect` — a host defect | 500 | `host/entry-untrusted` with `LegUnwound`; `host/read-failed` with `DeclarationNotPinned`; `engine/failed` |
 
 `host/apply-not-run` takes its cause's class: the apply is worth resending exactly when what

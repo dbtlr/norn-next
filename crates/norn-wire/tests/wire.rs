@@ -1202,6 +1202,7 @@ mod schema {
                     "host/apply-not-run",
                     "host/apply-outcome-unknown",
                     "vault/ambiguous-root",
+                    "vault/root-unavailable",
                     "vault/ambiguous-target",
                     "vault/unknown-target",
                     "vault/unknown-rule",
@@ -1267,6 +1268,7 @@ mod schema {
                     "host/apply-not-run",
                     "host/apply-outcome-unknown",
                     "vault/ambiguous-root",
+                    "vault/root-unavailable",
                     "vault/ambiguous-target",
                     "vault/unknown-target",
                     "vault/unknown-rule",
@@ -3053,6 +3055,7 @@ mod round_trip {
             ReasonCode::HostApplyNotRun,
             ReasonCode::HostApplyOutcomeUnknown,
             ReasonCode::VaultAmbiguousRoot,
+            ReasonCode::VaultRootUnavailable,
             ReasonCode::VaultAmbiguousTarget,
             ReasonCode::VaultUnknownTarget,
             ReasonCode::VaultUnknownRule,
@@ -3176,6 +3179,10 @@ mod round_trip {
                 "the declaration was read from no schema, and the snapshot pins the schema `fp-2`",
             ),
             ErrorDetail::ambiguous_root(names([name("notes"), name("vault")])),
+            ErrorDetail::root_unavailable(
+                name("notes"),
+                VaultRoot::new("/vaults/notes").expect("a legal root"),
+            ),
             ErrorDetail::ambiguous_target(
                 target("glossary"),
                 head(
@@ -6973,6 +6980,18 @@ mod round_trip {
                 ]))),
                 r#"{"code":"vault/ambiguous-root","candidates":["archive","notes","vault"]}"#
             );
+        }
+        // root_unavailable_names_the_registration_and_its_recorded_root
+        {
+            let detail = ErrorDetail::root_unavailable(
+                name("notes"),
+                VaultRoot::new("/vaults/notes").expect("a legal root"),
+            );
+            assert_eq!(
+                wire(&detail),
+                r#"{"code":"vault/root-unavailable","name":"notes","root":"/vaults/notes"}"#
+            );
+            assert_eq!(detail.fault_class(), norn_wire::FaultClass::Operator);
         }
         // a_collision_refuses_a_list_that_names_fewer_than_two_vaults
         {

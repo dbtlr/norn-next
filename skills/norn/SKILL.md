@@ -15,7 +15,7 @@ Work in this order: select the vault, read with the filters you need, preview a 
 - `--vault NAME` selects a registered vault by name.
 - Without it, the command resolves the working directory against the registrations; `-C DIR` resolves `DIR` instead.
 - Outside every registration, a vault command exits 21 and prints the exact `norn init` command that sets the directory up. Run that command, or `norn vault register DIR --name NAME`.
-- `norn vault resolve` answers "which vault holds this directory" and succeeds either way. An unregistered directory comes back with the name the host suggests.
+- `norn vault resolve` answers "which vault holds this directory". It succeeds for a registered directory and for an unregistered one, which comes back with the name the host suggests. It exits 25 when the directory is under a registered vault whose root directory is missing, and 22 when two registrations reach the same root.
 - A vault command starts this channel's host when none answers. `--config PATH` or `--port N` makes the client connect only; with no host there, it prints the `norn serve` command that starts one.
 - Global options work before or after the command name: `--vault`, `-C`, `--config`, `--port`, `--timeout` (a hard cap on the whole wait, such as `30s`) and `--no-input`.
 
@@ -254,7 +254,7 @@ Tokens are named by label: lowercase letters, digits, `.`, `_` and `-`, starting
 | 22 | Conflict | The current state refuses the request: in a vault, a taken path, backlinks, a drifted target or an unresolved operation, so re-preview and choose again; for tokens, a label already taken or an attempt to revoke the last token. |
 | 23 | Too large | Narrow with filters, `--limit` or `--col`. |
 | 24 | Unavailable | Read the message. Usually the same request succeeds later; `doctor` shows why. A timed-out read or preview is 24. For `vault set` and `vault unregister` on a vault in use, retrying does not help until the vault has been idle (see Manage registrations). |
-| 25 | Operator action needed | A setting, file or permission must change, such as a token file the host cannot write; asking again will not help. Report it to the user. |
+| 25 | Operator action needed | A setting, file or permission must change, such as a token file the host cannot write or a registered vault whose root directory is missing; asking again will not help. Report it to the user. |
 | 26 | Host defect | Report it. |
 
 Exits 6 and 7 outrank the general fault classes. After a document write that exits 7, never rerun the original command; re-applying a resolved plan can redo a change someone has since undone, so inspect first. A token or registration change is checked with its list command instead, as the table says.

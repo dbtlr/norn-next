@@ -141,7 +141,8 @@ impl ErrorDetail {
             | ErrorDetail::RegistryUnwritable { .. }
             | ErrorDetail::TokenFileUnwritable { .. }
             | ErrorDetail::WriteFailed { .. }
-            | ErrorDetail::ReloadFailed { .. } => FaultClass::Operator,
+            | ErrorDetail::ReloadFailed { .. }
+            | ErrorDetail::RootUnavailable { .. } => FaultClass::Operator,
             ErrorDetail::EngineFailed { .. } => FaultClass::Defect,
             ErrorDetail::EntryUntrusted { reason } => untrusted_class(reason),
             ErrorDetail::ReadFailed { failure, .. } => read_failure_class(failure),
@@ -241,7 +242,8 @@ mod tests {
             | ReasonCode::HostRegistryUnwritable
             | ReasonCode::TokenFileUnwritable
             | ReasonCode::VaultWriteFailed
-            | ReasonCode::VaultReloadFailed => Operator,
+            | ReasonCode::VaultReloadFailed
+            | ReasonCode::VaultRootUnavailable => Operator,
             ReasonCode::EngineFailed => Defect,
             ReasonCode::HostEntryUntrusted
             | ReasonCode::HostReadFailed

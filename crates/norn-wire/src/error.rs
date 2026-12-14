@@ -28,7 +28,9 @@
 //! set handlers.
 //! `vault/ambiguous-root`, which answers a `vault resolve` ask over a
 //! directory whose most specific containing root more than one registration
-//! reaches, is raised by the resolve handler. Both are spelled here because
+//! reaches, is raised by the resolve handler. `vault/root-unavailable`
+//! answers the same ask over a directory a registered root the host cannot
+//! read is, or contains by spelling. All three are spelled here because
 //! the vocabulary a refusal is spelled in is not a surface's to choose: a
 //! handler renders one of these rather than minting a string of its own.
 //!
@@ -80,6 +82,7 @@ use std::fmt;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
+use crate::address::VaultRoot;
 use crate::cursor::{CursorOrderChanged, PagedRows};
 use crate::document::DocumentPath;
 use crate::finding_row::{CandidateHead, Hint};
@@ -434,6 +437,15 @@ pub enum ReasonCode {
     /// The detail is every registered name that reaches that one root.
     #[serde(rename = "vault/ambiguous-root")]
     VaultAmbiguousRoot,
+    /// `vault/root-unavailable` — a registered root the host cannot stat
+    /// (missing, removed, or beneath a directory it may not search) is
+    /// the root the directory that was asked about is, or lies under, by
+    /// spelling. The host cannot say what the directory contains, so it is
+    /// never answered as unregistered, and no name is suggested for it. It
+    /// answers a resolution of a directory, like `vault/ambiguous-root`. The
+    /// detail is the registration's name and its recorded root.
+    #[serde(rename = "vault/root-unavailable")]
+    VaultRootUnavailable,
     /// `vault/ambiguous-target` — the target the request named resolves to
     /// more than one document, so there is no one document to answer about.
     /// The detail is the target, the bounded head of what it resolves to, and
@@ -659,7 +671,7 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 49] = [
+    pub const ALL: [ReasonCode; 50] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
@@ -675,6 +687,7 @@ impl ReasonCode {
         ReasonCode::HostApplyNotRun,
         ReasonCode::HostApplyOutcomeUnknown,
         ReasonCode::VaultAmbiguousRoot,
+        ReasonCode::VaultRootUnavailable,
         ReasonCode::VaultAmbiguousTarget,
         ReasonCode::VaultUnknownTarget,
         ReasonCode::VaultUnknownRule,
@@ -965,6 +978,18 @@ pub enum ErrorDetail {
         /// The candidate names, at least two, each echoed back as the typed
         /// name. They arrive ascending and each named once.
         candidates: NameSet,
+    },
+    /// The detail of `vault/root-unavailable`: the registration whose root the
+    /// host cannot stat, and the root as recorded. No entry is involved; the
+    /// ask is a resolution of a directory.
+    #[serde(rename = "vault/root-unavailable")]
+    #[non_exhaustive]
+    RootUnavailable {
+        /// The registration's name, echoed back as the typed name.
+        name: VaultName,
+        /// The root the registration records, which is the one that cannot be
+        /// read.
+        root: VaultRoot,
     },
     /// The detail of `vault/ambiguous-target`: the target, the head of the
     /// documents it resolves to, and the request that enumerates the rest. It
@@ -1347,6 +1372,12 @@ impl ErrorDetail {
         ErrorDetail::AmbiguousRoot { candidates }
     }
 
+    /// The detail of `vault/root-unavailable`, for the registration `name`
+    /// whose recorded `root` the host cannot stat.
+    pub const fn root_unavailable(name: VaultName, root: VaultRoot) -> Self {
+        ErrorDetail::RootUnavailable { name, root }
+    }
+
     /// The detail of `vault/ambiguous-target`, for the `target` that resolves
     /// to the documents `head` heads.
     ///
@@ -1608,6 +1639,7 @@ impl ErrorDetail {
             ErrorDetail::ApplyNotRun { .. } => ReasonCode::HostApplyNotRun,
             ErrorDetail::ApplyOutcomeUnknown { .. } => ReasonCode::HostApplyOutcomeUnknown,
             ErrorDetail::AmbiguousRoot { .. } => ReasonCode::VaultAmbiguousRoot,
+            ErrorDetail::RootUnavailable { .. } => ReasonCode::VaultRootUnavailable,
             ErrorDetail::AmbiguousTarget { .. } => ReasonCode::VaultAmbiguousTarget,
             ErrorDetail::UnknownTarget { .. } => ReasonCode::VaultUnknownTarget,
             ErrorDetail::UnknownRule { .. } => ReasonCode::VaultUnknownRule,
@@ -1808,6 +1840,7 @@ pub(crate) mod tests {
             ReasonCode::HostApplyNotRun => "host/apply-not-run",
             ReasonCode::HostApplyOutcomeUnknown => "host/apply-outcome-unknown",
             ReasonCode::VaultAmbiguousRoot => "vault/ambiguous-root",
+            ReasonCode::VaultRootUnavailable => "vault/root-unavailable",
             ReasonCode::VaultAmbiguousTarget => "vault/ambiguous-target",
             ReasonCode::VaultUnknownTarget => "vault/unknown-target",
             ReasonCode::VaultUnknownRule => "vault/unknown-rule",
@@ -1887,6 +1920,10 @@ pub(crate) mod tests {
             ),
             ReasonCode::HostApplyOutcomeUnknown => ErrorDetail::apply_outcome_unknown(a_plan()),
             ReasonCode::VaultAmbiguousRoot => ErrorDetail::ambiguous_root(two_names()),
+            ReasonCode::VaultRootUnavailable => ErrorDetail::root_unavailable(
+                a_name(),
+                VaultRoot::new("/vaults/notes").expect("a legal root"),
+            ),
             ReasonCode::VaultAmbiguousTarget => ErrorDetail::ambiguous_target(
                 a_target(),
                 CandidateHead::new(
