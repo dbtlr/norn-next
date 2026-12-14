@@ -2374,6 +2374,14 @@ registrations, tokens, control state or documents — a registration change, a t
 change, an activating reload or applying a plan — and 24 for a read, a preview or a
 dry-run reload.
 `host/apply-not-run` follows the fault class of its cause.
+Every exit 7 error of a submitted resolved plan carries that exact plan at
+`error.detail.plan` in the JSON and JSON Lines forms, so a pipeline that piped
+the plan in keeps a copy. `host/apply-outcome-unknown` already holds it there.
+For a local unknown outcome, Loom's error fields stay and `detail.plan` is added.
+For `serve/outcome-unknown` answered to a resolved plan, the client adds `plan` to
+the envelope's `detail`, so that printed error is a superset of the host's refusal;
+the class stays. A failure before a plan exists and a submission of raw operations
+add no `detail`, and the client never resubmits a plan.
 A request that never reached a host that
 could run it is 24 whatever it would have done. Host lifecycle and signal exits are
 separate.

@@ -99,19 +99,15 @@ pub(super) fn command(client: Client) -> Command<Migrate, Output> {
 }
 
 async fn request(link: &mut Link<Output>, params: MigrateParams) -> Result<MigrateReport, Error> {
-    let result = link
-        .call_with_next_step(
-            Verb::VaultMigrate,
-            &params,
-            Some(&params.vault),
-            Effect::plan(params.mode),
-            refusal,
-        )
-        .await;
-    if let (Err(error), Some(plan)) = (&result, &params.expected) {
-        link.recover_if_unknown(error, plan).await;
-    }
-    result
+    link.call_submitting(
+        Verb::VaultMigrate,
+        &params,
+        Some(&params.vault),
+        Effect::plan(params.mode),
+        params.expected.as_deref(),
+        refusal,
+    )
+    .await
 }
 
 fn refusal(error: &ErrorEnvelope) -> Option<String> {

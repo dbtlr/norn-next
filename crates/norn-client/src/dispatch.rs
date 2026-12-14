@@ -365,13 +365,10 @@ pub(crate) struct Link<R> {
 }
 
 impl<R> Link<R> {
-    /// The machine preview already contains the submitted document. A human
-    /// needs a copy if an uncertain reply carries no plan of its own.
-    pub(crate) async fn recover_if_unknown(
-        &mut self,
-        error: &Error,
-        plan: &norn_wire::ResolvedPlan,
-    ) {
+    /// The human view prints the submitted plan when the outcome is unknown
+    /// and the reply carries no plan of its own. The machine views carry it
+    /// at `error.detail.plan` instead.
+    async fn recover_if_unknown(&mut self, error: &Error, plan: &norn_wire::ResolvedPlan) {
         if !self.machine
             && (error.downcast_failure::<OutcomeUnknown>().is_some()
                 || (self.client.status.get() == Some(&7) && !norn_console::has_recovery(error)))
@@ -380,6 +377,45 @@ impl<R> Link<R> {
             let _ = self.out.print("Submitted plan for inspection").await;
             let _ = norn_console::document(&self.out, plan).await;
         }
+    }
+
+    /// A local unknown outcome of a submitted plan, as the machine formats
+    /// print it: Loom's own error fields plus the plan at `detail.plan`, so a
+    /// pipeline that lost its copy recovers it from the one stderr line.
+    fn local_unknown_with_plan(&self, error: Error, plan: &norn_wire::ResolvedPlan) -> Error {
+        let Some(unknown) = error.downcast_failure::<OutcomeUnknown>() else {
+            return error;
+        };
+        // The refusal view ends the run normally, so the exit rides the status.
+        let _ = self.client.status.set(7);
+        #[derive(Serialize)]
+        struct Report<'a> {
+            error: Local<'a>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Local<'a> {
+            code: &'static str,
+            exit_code: u8,
+            message: &'a str,
+            hints: [&'a str; 0],
+            detail: Detail<'a>,
+        }
+        #[derive(Serialize)]
+        struct Detail<'a> {
+            plan: &'a norn_wire::ResolvedPlan,
+        }
+        let message = unknown.text.as_str();
+        let report = Report {
+            error: Local {
+                code: "outcome-unknown",
+                exit_code: 7,
+                message,
+                hints: [],
+                detail: Detail { plan },
+            },
+        };
+        norn_console::refusal(message, report, None::<&()>)
     }
 
     /// What the verified host said of itself in its hello.
@@ -420,10 +456,38 @@ impl<R> Link<R> {
         effect: Effect,
         next_step: impl FnOnce(&ErrorEnvelope) -> Option<String>,
     ) -> Result<T, Error> {
-        match self.answer(verb, params, vault, effect).await? {
-            Ok(report) => Ok(report),
-            Err(error) => Err(self.refused(verb, vault, effect, &error, next_step)),
-        }
+        self.call_submitting(verb, params, vault, effect, None, next_step)
+            .await
+    }
+
+    /// [`call_with_next_step`](Self::call_with_next_step) for a request that
+    /// may submit a resolved plan. When the outcome is unknown, the human view
+    /// prints `plan` and the machine views carry it at `error.detail.plan`.
+    /// The plan is never sent again. With no `plan`, nothing is added.
+    pub(crate) async fn call_submitting<P: Serialize, T: DeserializeOwned>(
+        &mut self,
+        verb: Verb,
+        params: &P,
+        vault: Option<&VaultAddress>,
+        effect: Effect,
+        plan: Option<&norn_wire::ResolvedPlan>,
+        next_step: impl FnOnce(&ErrorEnvelope) -> Option<String>,
+    ) -> Result<T, Error> {
+        let error = match self.answer(verb, params, vault, effect).await {
+            Ok(Ok(report)) => return Ok(report),
+            Ok(Err(envelope)) => self.refusal_of(verb, vault, effect, &envelope, plan, next_step),
+            Err(error) => error,
+        };
+        let Some(plan) = plan else {
+            return Err(error);
+        };
+        let error = if self.machine {
+            self.local_unknown_with_plan(error, plan)
+        } else {
+            error
+        };
+        self.recover_if_unknown(&error, plan).await;
+        Err(error)
     }
 
     /// Send one typed request and keep a host refusal as its envelope, for a
@@ -507,6 +571,19 @@ impl<R> Link<R> {
         error: &ErrorEnvelope,
         next_step: impl FnOnce(&ErrorEnvelope) -> Option<String>,
     ) -> Error {
+        self.refusal_of(verb, vault, effect, error, None, next_step)
+    }
+
+    /// [`refused`](Self::refused), for a request that submitted `plan`.
+    fn refusal_of(
+        &self,
+        verb: Verb,
+        vault: Option<&VaultAddress>,
+        effect: Effect,
+        error: &ErrorEnvelope,
+        plan: Option<&norn_wire::ResolvedPlan>,
+        next_step: impl FnOnce(&ErrorEnvelope) -> Option<String>,
+    ) -> Error {
         let machine = self.machine;
         let class = error.fault_class();
         let _ = self.client.status.set(exit(error, effect));
@@ -534,9 +611,38 @@ impl<R> Link<R> {
             }
         }
         #[derive(Serialize)]
-        struct Refusal<'a> {
-            error: &'a ErrorEnvelope,
+        struct Refusal<E> {
+            error: E,
             class: FaultClass,
+        }
+        // The host's `serve/outcome-unknown` to a submitted plan says nothing
+        // of the plan, yet a pipeline needs it at the `error.detail.plan` that
+        // `host/apply-outcome-unknown` already uses. In this one case the
+        // printed error is a superset of the host's refusal.
+        #[derive(Serialize)]
+        struct WithPlan<'a> {
+            code: &'a ReasonCode,
+            message: &'a str,
+            detail: PlanDetail<'a>,
+        }
+        #[derive(Serialize)]
+        struct PlanDetail<'a> {
+            #[serde(flatten)]
+            host: &'a norn_wire::ErrorDetail,
+            plan: &'a norn_wire::ResolvedPlan,
+        }
+        if let (true, Some(plan), ReasonCode::ServeOutcomeUnknown, Effect::Mutates) =
+            (machine, plan, error.code(), effect)
+        {
+            let error = WithPlan {
+                code: error.code(),
+                message: error.message(),
+                detail: PlanDetail {
+                    host: error.detail(),
+                    plan,
+                },
+            };
+            return norn_console::refusal(&message, Refusal { error, class }, recovery);
         }
         norn_console::refusal(&message, Refusal { error, class }, recovery)
     }
@@ -721,11 +827,14 @@ pub(crate) fn unavailable(message: impl AsRef<str>) -> Error {
 struct OutcomeUnknown {
     #[failure(base)]
     base: FatalError,
+    /// The message before it is made literal, for the machine error.
+    text: String,
 }
 
 fn outcome_unknown(message: impl AsRef<str>) -> Error {
     Error::from_failure(OutcomeUnknown {
         base: FatalError::new(literal(message.as_ref())),
+        text: message.as_ref().to_owned(),
     })
 }
 

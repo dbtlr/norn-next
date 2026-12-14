@@ -316,8 +316,14 @@ If a check fails, the host publishes nothing. A fresh plan in a refusal
 needs separate review. Exit 6 means publication was interrupted after some
 changes landed. Inspect `error.detail.landed` and `error.detail.cause`, then
 save `error.detail.plan` to preview what remains. Exit 7 means the write
-outcome is unknown. Inspect the affected files before deciding whether to
-apply a recovered plan. Repeating the original operations requests a new
+outcome is unknown. When the command submitted a resolved plan, the JSON and
+JSON Lines error carries that exact plan at `error.detail.plan`, so a pipeline
+keeps a copy: extract it, run `norn apply plan.json --dry-run`, then
+`norn apply plan.json --yes` once the affected files are inspected. The CLI
+never resubmits the plan itself. When the command submitted raw operations, the
+CLI adds nothing: a local failure has no `detail`, and a host refusal keeps the
+host's own `detail`, which for `host/apply-outcome-unknown` holds the plan the
+host resolved. Repeating the original operations requests a new
 change. Even a resolved plan can reapply a change someone has since undone.
 For a migration, a previewed plan sits at `report.plan` inside the
 `migrated` result. If you recover control files with `apply`, run

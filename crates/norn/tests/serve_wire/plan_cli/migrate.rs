@@ -366,6 +366,11 @@ mod rewrites {
             message.contains("vault status") && !message.contains("send it again"),
             "{message}"
         );
+        // A direct submission carries no resolved plan, so none is invented.
+        assert_eq!(
+            failure["error"]["detail"],
+            json!({"code":"serve/outcome-unknown"})
+        );
         assert_eq!(
             served
                 .wait_within(std::time::Duration::from_secs(10))
@@ -373,5 +378,51 @@ mod rewrites {
                 .code(),
             Some(0)
         );
+    }
+
+    /// A confirmed migration submits the previewed plan. When the host reports
+    /// the outcome unknown, the machine error keeps the host's envelope and
+    /// class and adds that plan where every exit-7 error carries it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_draining_confirmed_migration_carries_its_plan_in_the_host_envelope() {
+        let (fixture, mut served, port, _) = start("cli-migrate-drain-plan", Some("swap@1=hold"));
+        let lock = fixture.sandbox.work_dir().join("hold");
+        let gate = support::hold_file_lock(&lock);
+        let args = [ARGS, &["--format", "jsonl"]].concat();
+        let (_, text) = std::thread::scope(|scope| {
+            let run = scope
+                .spawn(|| terminal::terminal(&fixture, port, &args, false, 7, Some("y\r"), |_| {}));
+            support::wait_for_file_lock(&served, &lock);
+            served.send(libc::SIGTERM);
+            run.join().unwrap()
+        });
+        drop(gate);
+        let lines: Vec<Value> = text
+            .lines()
+            // The terminal's control codes can precede a line's JSON.
+            .filter_map(|line| serde_json::from_str(&line[line.find('{')?..]).ok())
+            .collect();
+        let preview = lines.iter().find(|line| line["report"]["plan"].is_object());
+        let failure = lines
+            .iter()
+            .find(|line| line["error"].is_object())
+            .unwrap_or_else(|| panic!("no error in {text}"));
+        assert_eq!(failure["class"], "unavailable", "{text}");
+        let error = failure["error"].as_object().unwrap();
+        assert_eq!(
+            error.keys().collect::<Vec<_>>(),
+            ["code", "message", "detail"]
+        );
+        assert_eq!(error["code"], "serve/outcome-unknown");
+        let detail = error["detail"].as_object().unwrap();
+        assert_eq!(detail["code"], "serve/outcome-unknown");
+        assert_eq!(detail.len(), 2, "{text}");
+        assert_eq!(detail["plan"]["vault"]["by"], "resolved");
+        assert_eq!(detail["plan"]["transitions"][0]["path"], SCHEMA);
+        if let Some(preview) = preview {
+            assert_eq!(detail["plan"], preview["report"]["plan"]);
+        }
+        served.wait_within(std::time::Duration::from_secs(10));
     }
 }
