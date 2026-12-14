@@ -43,6 +43,13 @@ publish.workspace = true
 # the lock name is refused rather than followed, and spelling the flag's value
 # per platform by hand is a portability bug waiting for its target.
 #
+# `rustix` is here for one question the standard library cannot ask without
+# trying: whether this process may create a name in a directory. `doctor`'s
+# host-log check must say what a launch would meet and create nothing, and a
+# mode read from metadata does not answer for a read-only mount or for a
+# directory another user owns. `rustix` asks the filesystem through a safe
+# call, so the crate keeps `forbid(unsafe_code)`.
+#
 # `unicode-normalization` is what `|slug` reads text through: canonical
 # composition first, so an accent written as its own mark slugs as the accented
 # letter does, and the combining-mark property, so a mark stays in the word it
@@ -51,6 +58,7 @@ publish.workspace = true
 libc = { workspace = true }
 norn-text = { path = "../norn-text" }
 norn-wire = { path = "../norn-wire" }
+rustix = { workspace = true }
 serde_yaml = { workspace = true }
 toml = { workspace = true }
 unicode-normalization = { workspace = true }

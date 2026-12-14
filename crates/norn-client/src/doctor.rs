@@ -2,7 +2,9 @@
 //! machine surface, beside the registry half the host answers.
 //!
 //! **Read only, and never a launch.** `doctor` looks at the channel's config
-//! directory and token file without creating either, then dials the
+//! directory, token file and host log without creating any of them (the log
+//! check is where a log-open failure is told after a failed machine command,
+//! which prints one stderr line), then dials the
 //! endpoint connect-only ([`Reach::ConnectOnly`]) whatever the options: a
 //! host that is not running is a finding, not something to start so that the
 //! check passes. A verified connection carries one `doctor_registry`
@@ -25,9 +27,10 @@
 use std::time::Instant;
 
 use loomcli_core::{Command, Context, Error, FailureFacts, NoInputs, ValueResult, ViewContext};
-use norn_config::ConfigDirs;
+use norn_config::machine::host_log::{HostLog, LogPresence};
 use norn_config::machine::tokens::{self, Presence};
 use norn_config::machine::{ConfigDirectory, config_directory};
+use norn_config::{ConfigDirs, StateDir};
 use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, record, report_views};
 use norn_wire::{
     DoctorRegistryParams, DoctorRegistryReport, ErrorEnvelope, FaultClass, HelloLaunch,
@@ -52,6 +55,7 @@ pub(crate) struct Doctor {
 struct Installation {
     config_directory: DirectoryCheck,
     token_file: TokenCheck,
+    host_log: LogCheck,
     endpoint: EndpointCheck,
     /// Something holds the endpoint that no token here can verify, so no
     /// host this installation starts would get the port. Its words are in
@@ -85,6 +89,27 @@ enum TokenCheck {
     Empty,
     Ready,
     Refused { reason: String },
+}
+
+/// Whether the private log an auto-launched host writes could be opened. It
+/// is where a log-open failure stays discoverable after a machine command
+/// that launched a host failed, since that failure prints one stderr line.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum LogCheck {
+    Usable {
+        path: String,
+    },
+    /// The state directory or the log is not made yet, and a launch could
+    /// make it: a first run, and no fault.
+    NotCreatedYet {
+        path: String,
+    },
+    Unusable {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        reason: String,
+    },
 }
 
 /// Whether a verified host of this build answers at the endpoint.
@@ -164,13 +189,36 @@ impl TokenCheck {
     }
 }
 
+impl LogCheck {
+    /// Asks what a launch would, creating nothing ([`HostLog::inspect`]).
+    fn of_environment() -> Self {
+        match StateDir::from_environment() {
+            Ok(state) => {
+                let path = HostLog::path(&state).to_string_lossy().into_owned();
+                match HostLog::inspect(&state) {
+                    Ok(LogPresence::Present) => LogCheck::Usable { path },
+                    Ok(LogPresence::NotMadeYet) => LogCheck::NotCreatedYet { path },
+                    Err(error) => LogCheck::Unusable {
+                        path: Some(path),
+                        reason: error.to_string(),
+                    },
+                }
+            }
+            Err(error) => LogCheck::Unusable {
+                path: None,
+                reason: error.to_string(),
+            },
+        }
+    }
+}
+
 pub(super) fn command(client: Client) -> Command<NoInputs, ValueResult<Doctor>> {
     Command::new("doctor")
         .description("Check this installation and report the registry's health.")
         .extend([HELP_COMMAND.value(
             HelpCommandFacts::new()
                 .details(
-                    "Checks the config directory, the token file and whether a verified \
+                    "Checks the config directory, the token file, the host log and whether a verified \
                      host answers at the endpoint, then shows the host's registry report. \
                      With no host running, the installation checks still answer and the \
                      registry report says why it is unavailable (exit 24). doctor never \
@@ -210,9 +258,11 @@ async fn diagnose<I, R>(
     let dirs = Client::dirs(ctx)?;
     let config_directory = DirectoryCheck::of(&dirs);
     let token_file = TokenCheck::of(&dirs);
+    let host_log = LogCheck::of_environment();
     let installation = |endpoint, held_unverified| Installation {
         config_directory,
         token_file,
+        host_log,
         endpoint,
         held_unverified,
     };
@@ -327,6 +377,7 @@ fn diagnosed(doctor: &Doctor, ctx: &ViewContext) -> Result<String, Error> {
             "Token file",
             token_words(&installation.token_file, installation.held_unverified),
         ),
+        ("Host log", log_words(&installation.host_log)),
         ("Endpoint", endpoint_words(&installation.endpoint)),
     ];
     let mut text = String::from("Installation\n");
@@ -357,6 +408,23 @@ fn token_words(check: &TokenCheck, held_unverified: bool) -> String {
         TokenCheck::Empty => "present, holding no token".to_owned(),
         TokenCheck::Ready => "present, holding a token to connect with".to_owned(),
         TokenCheck::Refused { reason } => format!("refused: {}", literal(reason)),
+    }
+}
+
+fn log_words(check: &LogCheck) -> String {
+    match check {
+        LogCheck::Usable { path } => format!("{} (usable)", literal(path)),
+        LogCheck::NotCreatedYet { path } => {
+            format!(
+                "{} (not created yet: the first launch makes it)",
+                literal(path)
+            )
+        }
+        LogCheck::Unusable {
+            path: Some(path),
+            reason,
+        } => format!("{} (unusable: {})", literal(path), literal(reason)),
+        LogCheck::Unusable { path: None, reason } => format!("unusable: {}", literal(reason)),
     }
 }
 
@@ -476,6 +544,9 @@ mod tests {
                     state: DirectoryState::Absent,
                 },
                 token_file: TokenCheck::Absent,
+                host_log: LogCheck::NotCreatedYet {
+                    path: "/test/state/norn/serve.log".to_owned(),
+                },
                 endpoint: EndpointCheck::Unavailable {
                     address: "127.0.0.1:47001".to_owned(),
                     reason: "no host is listening".to_owned(),
@@ -497,6 +568,7 @@ mod tests {
                 "installation": {
                     "config_directory": {"path": "/test/config/norn\u{1b}[31m", "state": "absent"},
                     "token_file": {"state": "absent"},
+                    "host_log": {"state": "not_created_yet", "path": "/test/state/norn/serve.log"},
                     "endpoint": {
                         "state": "unavailable",
                         "address": "127.0.0.1:47001",
@@ -536,6 +608,20 @@ mod tests {
     fn an_absent_token_promises_nothing_where_the_endpoint_is_held() {
         assert_eq!(token_words(&TokenCheck::Absent, true), "absent");
         assert!(token_words(&TokenCheck::Absent, false).contains("first token"));
+    }
+
+    #[test]
+    fn an_unusable_log_names_its_path_and_reason_in_both_reports() {
+        let check = LogCheck::Unusable {
+            path: Some("/state/norn/serve.log".to_owned()),
+            reason: "too open".to_owned(),
+        };
+        assert_eq!(
+            json!(check),
+            json!({"state": "unusable", "path": "/state/norn/serve.log", "reason": "too open"})
+        );
+        let words = log_words(&check);
+        assert!(words.contains("/state/norn/serve.log") && words.contains("too open"));
     }
 
     #[test]

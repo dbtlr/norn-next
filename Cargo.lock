@@ -1059,6 +1059,7 @@ dependencies = [
  "norn-testkit",
  "norn-text",
  "norn-wire",
+ "rustix",
  "serde_yaml",
  "toml",
  "unicode-normalization",

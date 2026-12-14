@@ -33,6 +33,9 @@ fn doctor_reports_the_installation_beside_the_hosts_registry_report() {
         fixture.dirs().config_dir().to_str().unwrap()
     );
     assert_eq!(installation["token_file"]["state"], "ready");
+    // The host here is explicit, so it wrote no log; doctor makes none.
+    assert_eq!(installation["host_log"]["state"], "not_created_yet");
+    assert!(!fixture.host_log().exists());
     let endpoint = &installation["endpoint"];
     assert_eq!(endpoint["state"], "verified", "{report}");
     assert_eq!(endpoint["address"], format!("127.0.0.1:{port}"));
