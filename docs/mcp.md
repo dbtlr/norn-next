@@ -181,9 +181,17 @@ call `move_preview` with these arguments.
 ```
 
 Review the move in `structuredContent.report.plan.operations`. Each
-operation’s `cascade` lists the planned link rewrites. Check
-`structuredContent.report.forecast.links` for warnings and tell the user
-which links Norn will skip before asking for approval.
+operation’s `cascade` lists the planned link rewrites. Before asking for
+approval, report every warning in `structuredContent.report.forecast.links`.
+Use each warning’s `link` to identify the document and address, and its
+`advisory` to explain the effect.
+
+| Advisory | What to tell the user |
+| --- | --- |
+| `skipped_*` | Norn will leave a link unchanged. Explain why it skipped the rewrite. |
+| `made_ambiguous` | The link will match several documents. |
+| `retargeted` | The link will resolve to a different destination without a change to its text. |
+| `left_broken` | The link will have no target after the change. |
 
 In this example, the cascade lists both rewrites and the forecast has no
 link warnings. If the same wikilink also appears in frontmatter, Norn can
