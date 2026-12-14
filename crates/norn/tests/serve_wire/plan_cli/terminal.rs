@@ -26,6 +26,25 @@ pub(super) fn terminal(
     reply: Option<&str>,
     at_prompt: impl FnOnce(&str),
 ) -> (String, String) {
+    let replies: Vec<(&str, &str)> = reply
+        .map(|reply| vec![("Apply this plan?", reply)])
+        .unwrap_or_default();
+    answering(fixture, port, args, ci, exit, &replies, at_prompt)
+}
+
+/// Run `args` at a terminal, answering each `(prompt, reply)` in order once
+/// its prompt text appears after the previous answer. `at_prompt` sees the
+/// terminal text when the first prompt appears. A prompt with no reply left
+/// fails the case.
+pub(super) fn answering(
+    fixture: &Fixture,
+    port: u16,
+    args: &[&str],
+    ci: bool,
+    exit: i32,
+    replies: &[(&str, &str)],
+    at_prompt: impl FnOnce(&str),
+) -> (String, String) {
     let mut master = -1;
     let mut slave = -1;
     let mut size = libc::winsize {
@@ -72,18 +91,29 @@ pub(super) fn terminal(
     let mut buffer = [0_u8; 4096];
     let mut captured = Vec::new();
     let mut prompt = Some(at_prompt);
+    let mut pending = replies.iter();
+    let mut next = pending.next();
+    // Only text after the last answer can show the next prompt.
+    let mut answered_at = 0;
     loop {
         let read = terminal.read(&mut buffer);
         match read {
             Ok(n) if n > 0 => {
                 captured.extend_from_slice(&buffer[..n]);
                 let text = String::from_utf8_lossy(&captured);
-                if text.contains("Apply this plan?")
-                    && let Some(check) = prompt.take()
+                let fresh = &text[answered_at.min(text.len())..];
+                if replies.is_empty() && fresh.contains("Apply this plan?") {
+                    panic!("unexpected prompt: {text}");
+                }
+                if let Some((marker, reply)) = next
+                    && fresh.contains(marker)
                 {
-                    let reply = reply.unwrap_or_else(|| panic!("unexpected prompt: {text}"));
-                    check(&text);
+                    if let Some(check) = prompt.take() {
+                        check(&text);
+                    }
                     terminal.write_all(reply.as_bytes()).unwrap();
+                    answered_at = text.len();
+                    next = pending.next();
                 }
             }
             Err(e)
@@ -100,7 +130,8 @@ pub(super) fn terminal(
                     }
                     let text = String::from_utf8(captured).unwrap();
                     assert_eq!(status.code(), Some(exit), "{args:?}: {text}");
-                    assert_eq!(prompt.is_none(), reply.is_some(), "{text}");
+                    assert_eq!(prompt.is_none(), !replies.is_empty(), "{text}");
+                    assert!(next.is_none(), "a prompt was never shown: {text}");
                     return (std::fs::read_to_string(result).unwrap(), text);
                 }
                 std::thread::sleep(Duration::from_millis(5));

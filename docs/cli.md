@@ -29,6 +29,47 @@ registration, the command stops with `host/registration-changed` (exit 22).
 Check `norn vault resolve` in the same directory before trying again.
 An explicit `--vault NAME` selects the registration currently serving that name.
 
+## Set up a vault
+
+`norn init` gives a vault a starter schema at `.norn/schema.yaml`. The starter
+declares nothing and lists each frontmatter field the documents carry as a
+comment. Next, have your agent turn those commented hints into declarations.
+An existing schema, or a schema file named at registration, is never written.
+
+```sh
+norn -C ~/notes init --dry-run
+norn -C ~/notes init --yes --name notes
+norn --vault notes init
+```
+
+In a directory no registration contains, `init --dry-run`, or `init` without
+a terminal, prints a setup preview and exits 0. It shows the directory, the
+suggested name and the exact command to run, and states that the schema has
+not been evaluated. Nothing is registered or written. `--yes` registers the
+directory under `--name`, exactly, or under the suggested name, then creates
+the starter and reports the name used. At a terminal, `init` asks once for
+the name after explaining that accepting registers the directory and creates
+the starter if none stands. An empty answer declines with exit 5 and changes
+nothing. The directory must already exist.
+
+If setup fails after registration, the result keeps the original registration
+report. If the host says that registration changed or disappeared, run
+`norn vault resolve` in the original directory to check what it belongs to.
+The CLI omits the retry command in that case. Other definite refusals can
+include a retry command that preserves an explicit `--yes`.
+The command targets the current registration by name. If that name may
+have moved, check the root with `norn vault list` before retrying.
+If the reply is lost, the original write can still finish. Check
+`.norn/schema.yaml` before deciding whether to try again. In JSON and JSON
+Lines modes, stdout retains the completed registration and stderr carries
+the single error diagnostic.
+
+For a registered vault, `init` follows the preview and approval rules below.
+Confirming applies the starter shown. If the documents' fields or the
+registration changed meanwhile, the host refuses instead of writing a new
+starter. After writing, the host reloads the vault; a refused reload is
+reported beside the written schema, with the `vault reload` command.
+
 ## Read documents
 
 Select a registered vault by name or run inside one. `-C DIR` selects the
@@ -120,8 +161,8 @@ the report. A successful check with no matching errors exits 0.
 
 ## Preview and approve changes
 
-`new`, `set`, `edit`, `move`, `delete`, `rewrite-wikilink`, `repair`, `apply` and
-`vault migrate` preview without writing under `--dry-run` and apply directly
+`new`, `set`, `edit`, `move`, `delete`, `rewrite-wikilink`, `repair`, `apply`,
+`init` and `vault migrate` preview without writing under `--dry-run` and apply directly
 under `--yes`. Choose at most one. Otherwise, when stdin and stderr are
 terminals, the CLI previews on stderr and asks whether to apply that exact
 plan. Enter declines with exit 5. Redirecting stdout or choosing JSON keeps

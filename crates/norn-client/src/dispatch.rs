@@ -328,6 +328,22 @@ impl<R> Link<R> {
         effect: Effect,
         next_step: impl FnOnce(&ErrorEnvelope) -> Option<String>,
     ) -> Result<T, Error> {
+        match self.answer(verb, params, vault, effect).await? {
+            Ok(report) => Ok(report),
+            Err(error) => Err(self.refused(verb, vault, effect, &error, next_step)),
+        }
+    }
+
+    /// Send one typed request and keep a host refusal as its envelope, for a
+    /// command whose later stage must not erase an earlier success. A request
+    /// that never got an answer is still the command's failure.
+    pub(crate) async fn answer<P: Serialize, T: DeserializeOwned>(
+        &mut self,
+        verb: Verb,
+        params: &P,
+        vault: Option<&VaultAddress>,
+        effect: Effect,
+    ) -> Result<Result<T, ErrorEnvelope>, Error> {
         let name = verb.as_str();
         let body = Bytes::from(serde_json::to_vec(params).expect("typed params serialize"));
         let lost = |what: String| match effect {
@@ -383,13 +399,26 @@ impl<R> Link<R> {
             }
         };
         let malformed = |_| lost(format!("The host returned an invalid {name} answer."));
-        let error = match answer {
-            Answer::Report(body) => return serde_json::from_slice(&body).map_err(malformed),
-            Answer::Refused(error) => error,
-        };
+        match answer {
+            Answer::Report(body) => serde_json::from_slice(&body).map(Ok).map_err(malformed),
+            Answer::Refused(error) => Ok(Err(error)),
+        }
+    }
+
+    /// The command's failure for a host refusal: its exit follows the class
+    /// and `effect`, and the human view appends `next_step`.
+    pub(crate) fn refused(
+        &self,
+        verb: Verb,
+        vault: Option<&VaultAddress>,
+        effect: Effect,
+        error: &ErrorEnvelope,
+        next_step: impl FnOnce(&ErrorEnvelope) -> Option<String>,
+    ) -> Error {
+        let machine = self.machine;
         let class = error.fault_class();
-        let _ = self.client.status.set(exit(&error, effect));
-        let recovery = (!machine).then(|| super::plan::recovery(&error)).flatten();
+        let _ = self.client.status.set(exit(error, effect));
+        let recovery = (!machine).then(|| super::plan::recovery(error)).flatten();
         let next = if machine {
             None
         } else if verb.takes_mode()
@@ -398,7 +427,7 @@ impl<R> Link<R> {
         {
             Some(self.guidance.write_check(verb, vault))
         } else {
-            next_step(&error)
+            next_step(error)
         };
         let mut message = match next {
             Some(step) => format!("{}. {step}", error.message().trim_end_matches('.')),
@@ -417,14 +446,7 @@ impl<R> Link<R> {
             error: &'a ErrorEnvelope,
             class: FaultClass,
         }
-        Err(norn_console::refusal(
-            &message,
-            Refusal {
-                error: &error,
-                class,
-            },
-            recovery,
-        ))
+        norn_console::refusal(&message, Refusal { error, class }, recovery)
     }
 }
 

@@ -681,3 +681,6 @@ mod repair;
 
 #[path = "plan_cli/migrate.rs"]
 mod migrate;
+
+#[path = "plan_cli/init.rs"]
+mod init;

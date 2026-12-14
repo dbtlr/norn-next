@@ -234,6 +234,17 @@ changed. Omitting `expected` asks for a new migration. Check
 `reload_refused` beside an applied report before assuming activation.
 An `already_current` answer needs no confirmation.
 
+To confirm an `init_preview` that returns `scaffolded`, pass its
+`report.plan` intact as `expected` to `init`, with the plan's `vault` or the
+same vault name as the request's `vault`. A changed registration causes a
+refusal. If the vault still needs a starter, the host compares the plan and
+refuses a mismatch. If the host finds a readable default schema,
+`already_set_up` reports that nothing was written. If the host cannot read
+that schema, it refuses the request. A registration with a separate schema
+source returns `schema_elsewhere`. Both `already_set_up` and `schema_elsewhere`
+can precede the plan comparison, so neither confirms that the preview still
+matches.
+
 To use a `vault_resolve` result, pass its full `registration` in
 `"vault": {"by":"resolved","registration":{…}}`. For `vault_set` and
 `vault_unregister`, pass the registration object as `name`. If the name

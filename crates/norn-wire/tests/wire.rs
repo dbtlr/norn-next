@@ -4941,6 +4941,7 @@ mod round_trip {
     fn plan_faults() -> Vec<PlanFault> {
         vec![
             PlanFault::NotMigration {},
+            PlanFault::NotInit {},
             PlanFault::duplicate_id(operation_id("edit-a"), vec![0, 3]),
             PlanFault::unknown_requirement(2, operation_id("make-z")),
             PlanFault::requires_cycle(vec![1, 2]),
@@ -6399,6 +6400,27 @@ mod round_trip {
                     serde_json::from_str::<InitParams>(refused).is_err(),
                     "{refused} read as an init request"
                 );
+            }
+            // The optional guard is a complete resolved plan. A null guard
+            // must not turn a confirmation into a direct apply.
+            let request = |expected| {
+                serde_json::json!({
+                    "vault":{"by":"name","name":"notes"}, "mode":"apply", "expected":expected
+                })
+            };
+            let guarded = request(serde_json::to_value(a_bare_resolved_plan()).unwrap());
+            let params: InitParams = serde_json::from_value(guarded.clone()).unwrap();
+            assert_eq!(
+                params,
+                InitParams::new(VaultAddress::name(name("notes")), ApplyMode::Apply)
+                    .with_expected(a_bare_resolved_plan())
+            );
+            assert_eq!(serde_json::to_value(params).unwrap(), guarded);
+            for invalid in [
+                serde_json::Value::Null,
+                serde_json::to_value(an_authored_plan()).unwrap(),
+            ] {
+                assert!(serde_json::from_value::<InitParams>(request(invalid)).is_err());
             }
         }
         // an_init_report_is_one_of_three_outcomes

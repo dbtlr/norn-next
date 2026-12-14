@@ -84,12 +84,34 @@ pub(crate) fn directory<I, R>(ctx: &Context<I, R>, globals: &Globals) -> Result<
 
 /// Only offer a copyable command when the paths survive terminal rendering.
 pub(crate) fn setup(directory: &Directory, globals: &Globals) -> String {
-    if let Some(command) = globals.invocation()
-        && norn_console::copyable(directory.as_str())
-    {
-        return format!("Run {command} -C {} init", shell_word(directory.as_str()));
+    match setup_command(directory, globals, &[], None) {
+        Some(command) => format!("Run {command}"),
+        None => "Run init from that directory with the same endpoint options.".to_owned(),
     }
-    "Run init from that directory with the same endpoint options.".to_owned()
+}
+
+/// The exact `init` command for `directory` on the same endpoint, with
+/// `flags` and an explicit `--name`, or `None` where the terminal could not
+/// show it to copy.
+pub(crate) fn setup_command(
+    directory: &Directory,
+    globals: &Globals,
+    flags: &[&str],
+    name: Option<&VaultName>,
+) -> Option<String> {
+    let command = globals.invocation()?;
+    if !norn_console::copyable(directory.as_str()) {
+        return None;
+    }
+    let mut command = format!("{command} -C {} init", shell_word(directory.as_str()));
+    for flag in flags {
+        command.push(' ');
+        command.push_str(flag);
+    }
+    if let Some(name) = name {
+        command.push_str(&format!(" --name {}", shell_word(name.as_str())));
+    }
+    Some(command)
 }
 
 #[derive(Debug, Failure)]
