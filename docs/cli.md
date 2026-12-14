@@ -1,0 +1,327 @@
+# Norn CLI guide
+
+[Build Norn](../README.md#try-it-on-your-vault) before you start.
+For agent tools and connection settings, see the [MCP guide](mcp.md).
+
+## Register a vault
+
+Register a vault directory under a name and check its status. A command
+starts this channel's host in the background when none is running, and the
+host exits after 30 minutes without requests. To keep a host in a terminal
+instead, run `norn serve` first.
+
+```sh
+norn vault register ~/notes --name notes
+norn vault list
+norn vault status --vault notes
+```
+
+`vault resolve` shows which registration contains the working directory, or
+the name the host suggests for it. `vault set` changes a registration's root,
+schema file or watch backend, `vault reload` activates edited control files
+(`--dry-run` only validates them), and `vault unregister` removes a
+registration without touching its documents. `vault status` without
+`--vault` summarizes every registration.
+
+When you select a vault by directory, the command keeps the registration the
+host found, even if it reconnects. If the name now refers to a different
+registration, the command stops with `host/registration-changed` (exit 22).
+Check `norn vault resolve` in the same directory before trying again.
+An explicit `--vault NAME` selects the registration currently serving that name.
+
+## Read documents
+
+Select a registered vault by name or run inside one. `-C DIR` selects the
+vault containing `DIR`. Use `describe` to inspect the available fields,
+`find` to list matching documents, and `get` to read a document or section.
+
+```sh
+norn --vault notes describe --facets observed_field
+norn --vault notes find --eq type:note --col status --limit 20
+norn --vault notes get 'projects/plan#Next steps'
+norn --vault notes get projects/plan --collection links --limit 10
+```
+
+Use `--col field:body` for a frontmatter field named `body`. The built-in
+`--col body` selects document text. When a body or nested collection is
+truncated, the human view shows its full size.
+
+## Search documents
+
+`search` ranks documents by relevance to a plain-text query. A bare search
+uses every available ranking method, just like `--mode hybrid`. The current
+`norn serve` build provides full-text search (`--mode lexical`). Requesting
+`--mode semantic` requires a host with a vector engine. If the engine is
+unavailable, the command reports the refusal.
+
+Use `--no-lexical` or `--no-vector` to exclude a method from the default
+selection. Omit `--mode` when using either flag. Search supports the column
+options and filters from `find` except `--resolves`. Use `find --resolves` to
+list the documents a target names. Passing `--resolves` to `search` returns
+the ranked results with an unsatisfied filter and exit 3.
+
+```sh
+norn --vault notes search 'release plan' --tag work --col status
+norn --vault notes search plan --mode lexical --explain
+norn --vault notes search -- -draft
+```
+
+Use `--min-score` to set a score threshold, `--limit` to bound the page and
+`--cursor` to continue. With `--explain`, a single ranking shows the scoring
+method and native score. A combined ranking shows each method's rank and
+contribution to the score. Scores, order and cursors stay the same. Over
+MCP, set `explain` to `true` in the `search` arguments.
+
+## Count documents
+
+Omit `--by` to count matching documents. Repeat it to group by multiple
+keys. Use `--by tag` for vault tags and `--by field:tag` for a frontmatter
+field named `tag`.
+
+```sh
+norn --vault notes count --by status
+norn -C ~/notes count --by status --eq type:article --format json
+```
+
+Repeat `--where KEY=VALUE` to require every filter. Use a nonempty,
+comma-separated list to match any listed value, as in `--where 'status=[draft,review]'`.
+Bare list items are trimmed. Double quotes preserve spaces and commas, as in
+`--where 'title=["Smith, J.","Jones, A."]'`. Double-quote the whole value for
+literal brackets (`--where 'status="[draft]"'`), or use `--eq 'status:[draft]'`.
+Values such as `001` and `true` pass to the host as text.
+
+When no vault contains the selected directory, `count` exits 21 and prints
+setup guidance. The `vault resolve` lookup itself succeeds and suggests a name.
+
+The default table quotes text. The `(absent)` group includes documents with
+no scalar value for the field and those whose value cannot be read as the
+type the vault uses to order that field. A document with several values can
+appear in several groups, so adding the counts can overstate the number of
+documents.
+
+Use `--limit` to bound a page and `--cursor` to continue it. JSON includes
+the complete answer. With `--format jsonl`, each group gets one row line and
+a final metadata line completes the page, even when there are no rows. Exit 3
+means the answer includes parts of the request the host could not satisfy.
+[CLI outcomes](architecture.md#cli-entry-and-document-reads) lists the other exits.
+
+## Validate documents
+
+```sh
+norn --vault notes validate --path 'projects/**' --limit 20
+norn --vault notes validate --severity error --summary --format json
+```
+
+Each page and summary includes `has_errors` for the entire filtered result.
+An error on an earlier or later page still counts. Exit 4 means at least one
+matching error was found. If the host could only honor part of the request,
+the command exits 3 and keeps both the verdict and the unsatisfied parts in
+the report. A successful check with no matching errors exits 0.
+
+## Preview and approve changes
+
+`new`, `set`, `edit`, `move`, `delete`, `rewrite-wikilink`, `repair`, `apply` and
+`vault migrate` preview without writing under `--dry-run` and apply directly
+under `--yes`. Choose at most one. Otherwise, when stdin and stderr are
+terminals, the CLI previews on stderr and asks whether to apply that exact
+plan. Enter declines with exit 5. Redirecting stdout or choosing JSON keeps
+this behavior. In CI, with `--no-input`, or without both terminals, the
+default is a preview.
+A successful preview exits 0. A plan with nothing left to change needs no
+confirmation.
+
+Document changes accept repeated `--condition` options, each a JSON author
+condition. `--force` allows and reports new schema violations. It
+grants no approval and leaves all other checks in place. For `apply`, these
+settings come from the plan. The host supplies the conditions for `repair`
+and `vault migrate`. Neither command accepts `--force` or `--condition`.
+
+## Create documents
+
+Give `new` a vault-relative path and the full document text. The host fills
+required defaults and refuses to overwrite an existing file. Omit the path
+to use a creation rule with `--as`, or omit both to capture in the inbox.
+These forms depend on the vault schema and take text as an optional body.
+
+```sh
+norn --vault notes new projects/plan.md --content '# Plan' --dry-run
+norn --vault notes new --as task --var project=docs --set status=draft
+printf '%s\n' 'Call Sam' | norn --vault notes new --stdin
+```
+
+For rule and inbox fields, repeat `--set FIELD=TEXT` or
+`--set-json FIELD=JSON` in field order. Use one spelling per invocation.
+For a mix of types, use `--set-json` throughout, for example
+`--set-json 'code="001"' --set-json done=false`. Each field and each rule
+variable can appear once.
+
+For both `new` and `edit`, `--content` takes literal text, even a single
+`-`. Only `--stdin` reads piped UTF-8. Attach an option-like value with
+`=` and put option-like paths after `--`, as in
+`norn --vault notes new --content=-draft -- -note.md`.
+
+## Change frontmatter
+
+`set` takes one vault-relative document path or a set of filters. The host
+expands filters when it plans the change. A filter that finds no documents
+leaves the operation unresolved and the host refuses the plan.
+
+```sh
+norn --vault notes set projects/plan.md --set status=done --dry-run
+norn --vault notes set --where 'status=[draft,review]' --set-json checked=true
+norn -C ~/notes set projects/plan.md --push 'tags="work"' --yes
+```
+
+`--set FIELD=TEXT` preserves literal text such as `001`. Use
+`--set-json FIELD=JSON` to write a typed value. `--push FIELD=JSON` appends one
+list element, `--pop FIELD=JSON` removes all equal elements and `--remove FIELD`
+deletes a field. Use one kind of change per field. Repeating the same
+option preserves order. For example, two `--push` options append values in
+the order given. To combine different operations on one field, put them
+in an authored plan and use `norn apply`.
+
+## Edit text
+
+`--replace OLD` requires exactly one occurrence. `--replace-body` keeps the
+frontmatter. To edit a section, give its heading to `--replace-section`,
+`--append-to-section`, `--insert-before-heading` or `--insert-after-heading`.
+Body and section edits use the document's line endings. `--delete-section`
+removes the heading and section and takes no content.
+
+```sh
+norn --vault notes edit projects/plan.md --replace draft --content final
+norn --vault notes edit projects/plan.md --append-to-section Notes --stdin < update.txt
+norn --vault notes edit projects/plan.md \
+  --edit '{"edit":"str_replace","old_str":"Next","new_str":"Done"}' \
+  --edit '{"edit":"append_to_section","heading":"Done","content":"Published\n"}'
+```
+
+Choose one edit option. To compose several, repeat `--edit` with one native
+JSON edit per occurrence, as in the last example. The host applies each
+edit to the previous result and refuses ambiguous or missing matches.
+
+## Move, delete and retarget links
+
+```sh
+norn --vault notes move projects/plan.md archive/summary.md --dry-run
+norn --vault notes move drafts archive/drafts --dry-run
+norn --vault notes delete obsolete.md --rewrite-to projects/current --dry-run
+norn --vault notes rewrite-wikilink 'Old name' 'New name' --dry-run
+```
+
+`move` takes two document paths or two folder paths. A folder move takes
+the documents beneath it. The preview lists other files left behind, link
+rewrites and warnings. `delete` refuses a document with backlinks unless
+you redirect them with `--rewrite-to TARGET` or explicitly leave them as
+written with `--allow-broken-links`.
+
+Moves and redirecting deletes update both Markdown links and wikilinks.
+`rewrite-wikilink OLD NEW` changes only wikilinks, including those in
+frontmatter. A missing OLD selects broken wikilinks to that path. Give
+whole document targets without anchors. The destination must resolve to
+one document. Each rewritten link keeps its own anchor, title and embed marker.
+
+## Repair findings
+
+`repair` plans one batch of fixes. Narrow the selection with the same
+document filters, `--kind`, `--severity` and `--rule` as `validate`. The
+host refuses an unsupported selection before planning any changes.
+
+```sh
+norn --vault notes repair --rule tasks --threshold declared --limit 20 --dry-run
+norn --vault notes repair --kind link/broken --threshold suggested --dry-run
+```
+
+The default threshold, `derived`, includes fixes declared in the schema
+and fixes with a unique answer. Use `declared` for schema fixes alone.
+Review guesses carefully before approving a batch with `suggested`.
+The report explains skipped fixes and lists any schema advisories separately.
+An advisory never changes a file.
+
+`--limit` counts findings. A batch includes every selected finding in its
+last document, even if that exceeds the limit. Repeat the selection with
+`--cursor` and the value from `report.plan.provenance.cursor` to continue
+after that document. Approving the preview applies only the plan shown.
+
+## Migrate control files
+
+`norn --vault notes vault migrate --dry-run` checks the registered schema
+and vault configuration. Missing files stay absent. Both formats are
+current in this build, so an attached vault with readable, current files
+answers `already_current` without a prompt.
+
+When a migration is available, confirmation applies the exact preview.
+A changed registration, different rewrite or changed target set stops
+the migration. The host reloads the vault after a successful write. If
+activation fails, the report keeps both the applied change and
+`reload_refused`. The exit code reflects the refusal. Check the files and
+use `norn --vault notes vault reload` to activate them.
+
+## Apply a saved plan
+
+Save the `report.plan` object from a JSON preview intact, preserving map
+order and number types. Keep plan files private as they can include document
+content. `apply` accepts one native JSON plan from a file or piped stdin.
+With `-C DIR`, relative plan paths start at `DIR`. The plan names its
+vault even when the file lives elsewhere. An optional `--vault` must match.
+
+```sh
+norn apply plan.json --dry-run
+norn apply - --dry-run < plan.json
+norn apply plan.json --yes
+```
+
+If a check fails, the host publishes nothing. A fresh plan in a refusal
+needs separate review. Exit 6 means publication was interrupted after some
+changes landed. Inspect `error.detail.landed` and `error.detail.cause`, then
+save `error.detail.plan` to preview what remains. Exit 7 means the write
+outcome is unknown. Inspect the affected files before deciding whether to
+apply a recovered plan. Repeating the original operations requests a new
+change. Even a resolved plan can reapply a change someone has since undone.
+For a migration, a previewed plan sits at `report.plan` inside the
+`migrated` result. If you recover control files with `apply`, run
+`vault reload` separately to activate them.
+
+## Help and connections
+
+Run `norn -h` for a summary and `norn vault --help` to list vault commands.
+For examples, run `norn count --help` or `norn vault register --help`.
+Supply `--config` and `--port` before or after the command to
+override the endpoint. A command given either option only connects: when no
+host answers there, it prints the `norn serve` command that starts one.
+Attach filenames beginning with a hyphen, as in `--config=-settings.toml`.
+
+While the host builds or checks a vault, the CLI reports progress on stderr
+in human mode. It stops waiting after 60 seconds without progress. `--timeout 30s` caps the whole wait,
+starting the host included. A host started in the background logs to
+`$XDG_STATE_HOME/norn/serve.log` (by default `~/.local/state/norn/serve.log`),
+which rotates at 5 MiB and keeps one previous file. Development builds use
+the `norn-dev` directory under the same state base. A host started with
+`norn serve` logs to its terminal.
+
+## Development process recovery
+
+`scripts/norn-process` runs Norn's non-shipping process-supervision tool. The
+launcher finds the repository from its own path, so callers can use it from any
+working directory. It uses `CARGO` when nonempty, otherwise `cargo`.
+
+```sh
+./scripts/norn-process reap
+./scripts/norn-process report --since-unix-ms 1787266800000
+```
+
+`reap` writes one JSON object to stdout. The object contains `found`, `cleaned`,
+`refused`, and `errors` counts, plus one entry for each stale registration. A
+completed operation exits with status 0, including an operation that cleans or
+refuses a group. A group-level error stays in the JSON and produces a nonzero
+status. A command-boundary error produces a nonzero status and writes a
+diagnostic to stderr.
+
+`report` writes the durable audit events. Without `--since-unix-ms`, the report
+contains all events and sets `since_unix_ms` to `null`. With the option, the
+report contains events at or after the supplied Unix time in milliseconds and
+echoes that value in `since_unix_ms`.
+
+Automation owns the schedule, the report cutoff, and any message produced from
+the JSON. The launcher and the `norn-process` binary do not enter Norn release
+packages.

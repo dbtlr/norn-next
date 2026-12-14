@@ -1,4 +1,4 @@
-# Connecting an MCP client to norn
+# <img src="../icons/app.svg" width="40" alt=""> Connect an MCP client to Norn
 
 `norn serve` hosts your registered vaults on a loopback port. Besides its own
 wire route, it serves the Model Context Protocol (MCP) at `POST /mcp`. Any
@@ -166,6 +166,24 @@ Ten verbs change a vault or the registry, and each has two tools:
 The verbs are `apply`, `set`, `edit`, `new`, `move`, `delete`, `rewrite_wikilink`,
 `repair`, `init` and `vault_migrate`. The tool's name decides the mode, so the tools
 take no `mode` argument. A call that supplies one is refused.
+
+### Preview a move and apply the reviewed plan
+
+For the [reading list example](../README.md#what-else-changes-when-i-move-an-article),
+call `move_preview` with these arguments.
+
+```json
+{
+  "vault": {"by": "name", "name": "notes"},
+  "from": "articles/night-trains.md",
+  "to": "archive/night-trains.md"
+}
+```
+
+Review the proposed move and link rewrites in the forecast. To apply the
+exact change you reviewed, pass `structuredContent.report.plan` intact as
+the `plan` argument to `apply`. Calling `move` with the original arguments
+instead plans a new move and writes it immediately.
 
 ### Groups and hints
 
