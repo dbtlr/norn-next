@@ -1020,6 +1020,7 @@ dependencies = [
  "norn-config",
  "norn-fixtures",
  "norn-host",
+ "norn-mcp",
  "norn-serve",
  "norn-testkit",
  "norn-wire",

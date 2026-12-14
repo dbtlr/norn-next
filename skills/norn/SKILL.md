@@ -1,0 +1,282 @@
+---
+name: norn
+description: Use when the task reads, searches, validates or changes a Markdown vault (folders of notes with YAML frontmatter and wikilinks), when the user names `norn`, or when a directory is a registered norn vault. Teaches the `norn` CLI's 29 commands, filters, the preview-then-apply plan flow, output formats and exit statuses.
+license: MIT
+---
+
+# norn
+
+`norn` queries and maintains Markdown vaults through one background host. Every vault command asks that host, so answers carry the host's own checks: frontmatter fields, tags, links, findings and schema rules. Prefer it to `grep`, `sed` or hand edits for anything a vault understands (fields, links, headings, moves), because a plan updates every link a change touches and refuses a stale target.
+
+Work in this order: select the vault, read with the filters you need, preview a change, apply the plan you previewed, then read the exit status.
+
+## Select the vault
+
+- `--vault NAME` selects a registered vault by name.
+- Without it, the command resolves the working directory against the registrations; `-C DIR` resolves `DIR` instead.
+- Outside every registration, a vault command exits 21 and prints the exact `norn init` command that sets the directory up. Run that command, or `norn vault register DIR --name NAME`.
+- `norn vault resolve` answers "which vault holds this directory" and succeeds either way. An unregistered directory comes back with the name the host suggests.
+- A vault command starts this channel's host when none answers. `--config PATH` or `--port N` makes the client connect only; with no host there, it prints the `norn serve` command that starts one.
+- Global options work before or after the command name: `--vault`, `-C`, `--config`, `--port`, `--timeout` (a hard cap on the whole wait, such as `30s`) and `--no-input`.
+
+## Commands
+
+Each command has its own `-h` (options) and `--help` (constraints and examples). Help is static and reads no vault.
+
+| Command | Job |
+| --- | --- |
+| `find` | Read: list documents matching filters. |
+| `search` | Read: rank documents against a text query. |
+| `get` | Read: one document, section, block or collection page. |
+| `count` | Read: count documents, grouped by fields or tags. |
+| `validate` | Read: list findings and decide whether matching errors exist. |
+| `describe` | Read: what the vault declares and what its documents carry. |
+| `new` | Change: create a document by path, creation rule or inbox. |
+| `set` | Change: edit frontmatter on one document or every match. |
+| `edit` | Change: edit the text of one document. |
+| `move` | Change: move a document or folder and update links. |
+| `delete` | Change: remove a document and decide what its backlinks become. |
+| `rewrite-wikilink` | Change: retarget wikilinks to another document. |
+| `repair` | Change: plan fixes for one batch of findings. |
+| `apply` | Change: preview or apply a saved JSON plan. |
+| `init` | Set up: give a vault a starter schema, registering it first if needed. |
+| `doctor` | Diagnose: check the installation and the registry. |
+| `vault register` | Registry: serve a directory under a name. |
+| `vault unregister` | Registry: stop serving a vault; its documents stay. |
+| `vault list` | Registry: list every registration. |
+| `vault set` | Registry: change a registration's root, schema file or watch backend. |
+| `vault resolve` | Registry: which vault holds the working directory. |
+| `vault status` | Registry: where one vault stands, or every vault. |
+| `vault reload` | Registry: re-read control files and activate what changed. |
+| `vault migrate` | Registry: bring schema and configuration files up to date. |
+| `serve` | Host: run this channel's host in the foreground. |
+| `mcp` | Host: bridge a stdio MCP client to the host. |
+| `token add` | Credentials: mint a bearer token under a label. |
+| `token list` | Credentials: list stored tokens by label. |
+| `token revoke` | Credentials: revoke a token by label. |
+
+## Read
+
+```sh
+norn find --vault notes --eq status:draft --col due --sort due
+norn search --vault notes 'release plan' --tag work --explain
+norn get --vault notes projects/plan
+norn get --vault notes 'projects/plan#Next steps'
+norn get --vault notes projects/plan --collection links --limit 20
+norn count --vault notes --by status
+norn validate --vault notes --summary
+norn describe --vault notes --facets declared_field --facets rule
+```
+
+- `find` returns paths. Add columns with `--col` (`path`, `fields`, `body`, `links`, `headings`, `blocks`, `tags`, `findings`, or a frontmatter field name); `--all-cols` adds all of them. Order with `--sort path|FIELD` and `--desc`.
+- `search` ranks with every rung the vault enables. `--mode lexical` ranks by full text, `--mode semantic` by vectors, `--mode hybrid` by every enabled rung. `--no-lexical` and `--no-vector` drop a rung from the enabled set; they never combine with `--mode` (exit 2). `--min-score=-2` attaches a negative score. `--explain` shows how each hit's score was reached without changing scores, order or cursors. A mode the host cannot serve (for example `semantic` without a vector engine) is refused by the host, not treated as an empty answer.
+- `get` reads a structured record (fields, links, headings, tags, findings) and a body that can be truncated; it is not a byte-exact export of the file. Targets read as links do: `note`, `folder/note`, `note#Heading`, `note#^block`. An ambiguous target is refused with its candidates. `--col` limits what comes back; `--collection links|headings|blocks|tags|findings` pages one nested list.
+- `count --by KEY` groups by a frontmatter field; repeat `--by` for one group per combination. A document with several values appears in several groups, so group counts do not add up to a document total. Omit `--by` for the total.
+- `validate` lists findings (`--kind link/broken`, `--severity error`, `--rule NAME`) or totals them (`--summary`). Exit 4 means at least one matching error exists anywhere in the filtered set, on any page.
+- `describe` answers facet by facet (`declared_field`, `observed_field`, `declared_tag`, `path_rule`, `tag_pattern`, `undeclared_tags`, `creation_rule`, `inbox`, `rule`). Run it first in an unfamiliar vault to learn the fields.
+
+### Filters
+
+`find`, `search`, `count`, `validate`, `repair` and `set` share one filter grammar. Repeating filters requires every one (a conjunction).
+
+| Filter | Meaning |
+| --- | --- |
+| `--eq FIELD:VALUE` | Literal equality. Split at the first colon, so `url:http://x` works. |
+| `--not-eq FIELD:VALUE` | Exclude documents whose field holds the value. |
+| `--where KEY=VALUE` | Equality, or membership when the value is a bracketed list. |
+| `--has FIELD`, `--missing FIELD` | Presence and absence of a field. |
+| `--before FIELD:VALUE`, `--after FIELD:VALUE` | Comparison under the field's declared type. |
+| `--matches QUERY` | Full-text match. |
+| `--path GLOB` | Path glob, such as `'projects/**'`. |
+| `--tag NAME` | A vault tag, written without `#`. |
+| `--links-to TARGET` | Documents holding a link that resolves to the one document `TARGET` names. |
+| `--resolves TARGET` | The document `TARGET` resolves to. `find` and `set` honor it. `count`, `validate` and `search` report it as unsatisfied (exit 3), and `repair` refuses it (exit 2). |
+| `--has-finding KIND` | Documents carrying a finding such as `link/broken`. |
+
+Write every field test as `--eq FIELD:VALUE` (`--eq type:note`). Other `--word value` forms are unknown options and exit 2.
+
+`--where` lists: `--where 'status=[draft,review]'` matches either value, and a one-item list is still membership. Bare items lose surrounding spaces. Double quotes keep spaces and commas: `--where 'title=["Smith, J.","Jones, A."]'`. Quote the whole bracketed value for literal brackets: `--where 'status="[draft]"'`. All items are text, so `001` and `true` stay text. Empty lists, nested lists and missing items exit 2 before any request.
+
+Text beginning with a hyphen: attach it with `=` (`--min-score=-2`, `--content=-draft`), put a positional after `--` (`norn search --vault notes -- -draft`), and keep double quotes inside a full-text term (`--matches='"-draft"'`).
+
+### Vault tags and a field named `tag`
+
+`--tag NAME` and `--by tag` use the vault's tags. To group by a frontmatter field that happens to be called `tag`, write `--by field:tag`. In `--col` and `--sort`, `tag` already names that field; the reserved word there is `tags`, the vault's tags, so a frontmatter field called `tags` needs `--col field:tags` or `--sort field:tags`. The same prefix reaches fields called `body`, `path` and `links`. `--eq tag:x` already means the field, because `--eq` takes a field name.
+
+### Pages and projection
+
+One invocation returns one page; the output says when more rows exist and prints the opaque continuation. Pass it back unchanged:
+
+```sh
+norn find --vault notes --path 'projects/**' --limit 50
+```
+
+The next page repeats the command with `--cursor` set to the printed value. Change nothing else in the command.
+
+`--limit` takes a positive integer. In `repair`, `--limit` counts findings and finishes the last document. A cursor from a changed vault is reported as moved; read the report before trusting continuation. `--col` is the only projection option.
+
+## Change documents
+
+Every change is a plan, previewed before it is written.
+
+| You pass | Result |
+| --- | --- |
+| `--dry-run` | Preview. Writes nothing, never prompts. |
+| `--yes` | Plan and apply directly. |
+| neither, no terminal (an agent's usual case), CI or `--no-input` | Preview. A preview exits 0 and says "Preview … Nothing written." |
+| neither, terminal on stdin and stderr | Preview on stderr, then ask whether to apply that exact plan. Default is No, which exits 5. |
+| both | Exit 2. |
+
+Output format never grants consent: `--format json` previews exactly as the table does. An approved plan is the exact plan shown; a changed target between preview and approval is refused and nothing is replanned.
+
+Recipe that applies exactly what you reviewed:
+
+```sh
+norn set --vault notes projects/plan.md --set status=done --dry-run --format json > preview.json
+jq .report.plan preview.json > plan.json
+norn apply plan.json --dry-run
+norn apply plan.json --yes
+```
+
+`--dry-run` on the first line keeps it a preview even at a terminal, where the command would otherwise ask whether to apply. The second line saves the plan from this preview as `plan.json`, replacing any older file of that name; any tool that copies `.report.plan` intact works. Read the dry run before you run `--yes`. `--yes` on a direct command plans and applies in one step; use it once a preview looked right. JSON previews carry `report.outcome: "previewed"` and a `forecast` object; applied reports have no forecast. A forecast is a prediction, so label it that way when you relay it.
+
+```sh
+norn new --vault notes projects/ideas.md --content '# Ideas' --dry-run
+norn new --vault notes --as task --var project=docs --set status=draft
+printf '%s\n' 'Call Sam' | norn --vault notes new --stdin
+norn set --vault notes projects/plan.md --set status=done --dry-run
+norn set --vault notes --where 'status=[draft,review]' --set-json checked=true --dry-run
+norn set --vault notes projects/plan.md --push 'tags="work"' --yes
+norn edit --vault notes projects/plan.md --append-to-section 'Next steps' --content 'Review on Friday' --dry-run
+norn edit --vault notes projects/plan.md --replace draft --content final --dry-run
+norn edit --vault notes projects/plan.md --append-to-section Notes --stdin < update.txt
+norn move --vault notes projects/plan.md archive/plan.md --dry-run
+norn move --vault notes drafts archive/drafts --dry-run
+norn delete --vault notes obsolete.md --rewrite-to projects/current --dry-run
+norn rewrite-wikilink --vault notes old-plan projects/plan --dry-run
+norn rewrite-wikilink --vault notes 'Old name' 'New name' --dry-run
+norn repair --vault notes --kind link/broken --threshold suggested --dry-run
+norn apply plan.json --dry-run
+```
+
+- `new`: with a path, supply the full text (`--content` or `--stdin`); the host fills required defaults and refuses an occupied path. Without a path, `--as RULE` uses a creation rule and no rule means the inbox, where text becomes the body. Fill fields with repeated `--set FIELD=TEXT` or `--set-json FIELD=JSON`, one spelling per invocation.
+- `set`: name one path or filters. `--set FIELD=TEXT` stores literal text (`001` stays text); `--set-json FIELD=JSON` stores a typed value; `--push` appends one list element; `--pop` removes every equal element; `--remove FIELD` deletes a field. Use one kind of change per field; mix kinds in an authored plan for `apply`.
+- `edit`: choose one edit: `--replace OLD` (must occur exactly once), `--replace-body`, `--replace-section H`, `--append-to-section H`, `--delete-section H`, `--insert-before-heading H`, `--insert-after-heading H`, or repeated `--edit JSON` objects applied in order. `--content` is literal text; `--stdin` reads piped UTF-8 unchanged.
+- `move`: two document paths or two folder paths. The preview lists link rewrites, skipped links and files left behind.
+- `delete`: backlinks block deletion. Choose `--rewrite-to TARGET` to retarget them or `--allow-broken-links` to leave them; never both.
+- `rewrite-wikilink OLD NEW`: retargets wikilinks vault-wide and keeps anchors, titles and embed markers. An old target that no longer exists selects broken wikilinks to that path.
+- `repair`: selects findings with the `validate` filters, plus `--threshold declared|derived|suggested` for how bold the fixes may be (default `derived`). Review `suggested` fixes before applying.
+- `apply`: takes one JSON plan from a file, or `-` for stdin. Authored operations or a resolved plan both work: `{"plan":"operations","vault":{"by":"name","name":"notes"},"operations":[...]}`. The plan names its vault; `--vault` must agree. Applying authored operations twice makes a second change; applying a resolved plan twice reports the targets as already landed.
+- `--condition JSON` (content hash or expected value) and `--force` exist on the document commands. `--force` allows new schema violations, reports them and still needs approval.
+
+An alias or direct command with `--yes` writes without asking. Do not add `--yes` until the preview reads as intended.
+
+## Set up and diagnose
+
+```sh
+norn -C notes init --dry-run
+norn -C notes init --yes --name notes
+norn init --vault notes --yes
+norn doctor
+```
+
+- `init` before registration: a preview (always for `--dry-run`, or with no terminal) exits 0, names the directory and suggested name, prints the exact next command and says the schema is not evaluated yet. Nothing is registered or written. `--yes` registers the directory under `--name` exactly, or the suggested name, then writes the starter and reports the name used. At a terminal it asks once; an empty answer exits 5 and changes nothing. The directory must exist.
+- `init` after registration: writes `.norn/schema.yaml` when none stands, from a plan you can preview. It never overwrites a schema. Next, turn the starter's commented field hints into declarations.
+- `doctor` checks the config directory, the token file and whether a verified host answers, then adds the registry report. It works with no host running, never starts one, takes no `--vault`, and exits 24 with the installation results plus the reason when the registry is unreachable.
+
+## Manage registrations
+
+```sh
+norn vault register ./notes --name notes
+norn vault list
+norn vault status --vault notes
+norn vault status
+norn vault resolve -C notes
+norn vault set --vault notes --watch poll
+norn find --vault notes --limit 1
+norn vault reload --vault notes --dry-run
+norn vault migrate --vault notes --dry-run
+norn vault unregister --vault scratch --keep-state
+```
+
+`vault register [ROOT] --name NAME` (root defaults to the working directory; `--schema FILE` reads the schema from another file). `vault set` changes only the fields you pass: `--root`, `--schema FILE`, `--default-schema`, `--watch native|poll`. `vault reload` activates edited control files without asking; `--dry-run` validates them. `vault migrate` follows the plan flow above and reports "already current" when nothing is outdated. `vault status` without `--vault` is the roll-up. Unregistering never touches documents.
+
+`vault set` and `vault unregister` exit 24 while the host still holds the vault attached, which lasts until the vault has gone unused for the host's `idle_after` (one hour by default). A request that reads or changes the vault's documents restarts the wait (`vault status` does not), so do not retry in a loop and do not read the vault in between. Make registry changes before reading a vault, or tell the user the change must wait until the vault has been idle.
+
+`vault reload` is the opposite: it needs an attached vault. On a vault nothing has read yet it exits 24 ("not ready"), and asking again does not help. Read the vault once, as the `find` line above does, then reload.
+
+## Run the host and bridge MCP
+
+```sh
+norn serve --port 4100
+norn --port 4100 mcp
+```
+
+- `serve` runs this channel's host in the foreground; it takes no `--vault`. Stop it with Ctrl-C to drain active requests. A background host starts by itself when a vault command finds none, so most work never needs `serve`.
+- `mcp` bridges an MCP client that launches servers as commands (stdin and stdout, one JSON-RPC message per line) to the host's `/mcp` endpoint. Stdout carries protocol frames only; diagnostics go to stderr. Name the vault in each tool call's arguments; the host owns the tools. A message lost with its connection is answered with an error and never resent. `--timeout` bounds each message, not the gap between messages.
+
+## Manage credentials
+
+```sh
+norn token add laptop
+norn token list
+norn token revoke laptop
+```
+
+Tokens are named by label: lowercase letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 64 bytes. The host mints and stores each token in the channel's token file; no command prints a secret. Read a new secret from the token file and hand it to a client through an environment variable. Revocation applies from the next request. The last remaining token cannot be revoked. These commands run on the native route only: MCP clients neither list nor call them, and any holder of a token can call them on the native route.
+
+## Output
+
+- Default: human text (`--format table`), the same on terminals, pipes and files. `--format json` is one report object (the host's report as MCP returns it as structured content). `--format jsonl` depends on the report. A paged read (`find`, `search`, `count`, `validate` and the other row-listing reads) prints one `{"type":"row",...}` line per row, then exactly one `{"type":"meta",...}` line holding the rest (continuation, advisories, unsatisfied parts); a stream of rows with no meta line is incomplete, so do not trust it. Every other report (a token or registry listing, `doctor`, a plan preview or result) is one JSON object on one line with no meta line, and is complete as printed.
+- A successful report that needs attention keeps its report on stdout and signals through the exit status (3 or 4).
+- Warnings (such as an ignored local setting) go to stderr, one per setting: human text, or `{"type":"warning",...}` lines in machine formats. stdout stays the report.
+- A failed machine command writes one JSON line to stderr, in one of two shapes (`doctor` is the exception, below). Tell them apart by `class`, which only a host refusal has.
+  - A host refusal: `{"error":{"code":...,"message":...,"detail":...},"class":...}`. It keeps the host's full error.
+  - A local failure (a usage error, a `--timeout` that ran out, a lost connection): `{"error":{"code":...,"exitCode":...,"message":...,"hints":[...]}}`, with no `class`. It has no `detail`, except on exit 7 after a resolved plan was submitted, where `detail.plan` holds that plan.
+- A failed command leaves stdout empty, with one exception: a command with two stages keeps a completed first stage there. When `init` registers a directory and then fails, stdout holds the registration and stderr the error.
+- `doctor` reports on stdout even when it fails: with the registry unreachable it exits 24, prints its installation report on stdout in every format, and writes nothing to stderr. Read stdout.
+- Absent values and the literal text `null` display differently in human output; trust the typed JSON when it matters.
+
+## Exit statuses
+
+| Exit | Meaning | Next step |
+| --- | --- | --- |
+| 0 | Complete success, zero matches, or a preview | Continue. A preview needs `--yes` or `apply` to write. |
+| 1 | Local runtime or output failure | Read stderr; fix the environment and retry. |
+| 2 | Invalid request, found locally or by the host | Fix the command. Nothing was changed. |
+| 3 | Answer with unsatisfied parts | The report is valid. Read `unsatisfied` (for example an unknown field), then correct the request. Distinct from an empty answer, which exits 0. |
+| 4 | `validate` found matching errors | Read the findings; the report is complete. |
+| 5 | Declined | Nothing was written. |
+| 6 | Write interrupted; some changes landed | Read `error.detail.landed` and `.cause`; save `error.detail.plan`, preview it with `norn apply FILE --dry-run`, then finish with `--yes`. |
+| 7 | Write outcome unknown | For a document write, never repeat the operation. Recover the plan from `.error.detail.plan` (JSON or JSONL stderr), inspect the targets, then `norn apply FILE --dry-run` and `norn apply FILE --yes`. A resolved plan you submitted is always there. After raw operations (a direct `set --yes`, for example) a local failure carries no plan, so inspect the vault first; a host refusal `host/apply-outcome-unknown` carries the plan the host resolved. For `token add`, `token revoke` and a registration change there is no plan: check with `norn token list` or `norn vault list`, and ask again only if the change is absent. |
+| 20 | Unauthorized | The token file or `--config` does not match the host. Run `norn doctor`. |
+| 21 | Missing | Unknown vault, a directory outside every registration, or a token label that is not stored. Run the setup command printed, or fix the name. |
+| 22 | Conflict | The current state refuses the request: in a vault, a taken path, backlinks, a drifted target or an unresolved operation, so re-preview and choose again; for tokens, a label already taken or an attempt to revoke the last token. |
+| 23 | Too large | Narrow with filters, `--limit` or `--col`. |
+| 24 | Unavailable | Read the message. Usually the same request succeeds later; `doctor` shows why. A timed-out read or preview is 24. For `vault set` and `vault unregister` on a vault in use, retrying does not help until the vault has been idle (see Manage registrations). |
+| 25 | Operator action needed | A setting, file or permission must change, such as a token file the host cannot write; asking again will not help. Report it to the user. |
+| 26 | Host defect | Report it. |
+
+Exits 6 and 7 outrank the general fault classes. After a document write that exits 7, never rerun the original command; re-applying a resolved plan can redo a change someone has since undone, so inspect first. A token or registration change is checked with its list command instead, as the table says.
+
+## Aliases
+
+An alias is a TOML array of strings in the channel's `config.toml` (`$XDG_CONFIG_HOME/norn/config.toml`; development builds use `norn-dev`):
+
+```toml
+[client.aliases]
+tasks = ["find", "--eq", "type:task", "--eq", "project:$1"]
+mark = ["set", "$1", "--set", "status=done"]
+finish = ["mark", "$1", "--yes"]
+```
+
+```sh
+norn tasks "Release notes" --limit 5
+norn mark projects/plan.md
+```
+
+`norn tasks "Release notes" --limit 5` passes `project:Release notes` as one argument, then `--limit 5`. `$1` through `$9` fill from the following arguments without splitting; the highest position used decides how many are consumed, and chains expand (`finish` runs `mark` then the built-in `set`). Built-in names are reserved, loops are rejected before any request, and a bad alias leaves the built-ins working. An alias containing `--yes` writes without prompting, exactly as on the command line. The alias table comes from the channel's `config.toml` and does not follow `--config`.
+
+## Help
+
+`norn -h` and `norn <command> -h` give orientation and the option list; `--help` adds constraints, how options combine and short examples. A bare `norn` shows the full root help. Reach for `--help` when an option's combination rules matter.

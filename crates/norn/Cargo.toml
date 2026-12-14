@@ -35,6 +35,8 @@ tokio = { version = "1.52", features = ["net", "rt"] }
 libc = { workspace = true }
 # The serving suite resolves the client's endpoint from the file the host read.
 norn-config = { path = "../norn-config" }
+# The parity suite reads the tools `norn-mcp` leaves off the MCP surface.
+norn-mcp = { path = "../norn-mcp" }
 norn-testkit = { path = "../norn-testkit" }
 norn-wire = { path = "../norn-wire" }
 # The wire suite reads each body it sends as that verb's params first, so a

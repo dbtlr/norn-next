@@ -72,7 +72,9 @@ pub(crate) struct Filters {
     /// Require a link resolving to the one document TARGET names.
     #[option(name = "links-to")]
     pub(crate) links_to: Vec<String>,
-    /// Require the document TARGET resolves to (find and set).
+    /// Require the document TARGET resolves to. Only find and set answer it;
+    /// count, validate and search report it as unsatisfied, and repair
+    /// refuses it.
     #[option]
     pub(crate) resolves: Vec<String>,
     /// Require a finding of KIND, such as link/broken.

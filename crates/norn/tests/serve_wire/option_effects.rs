@@ -1,0 +1,948 @@
+//! What each option of the command graph does, one spelling per identity, one
+//! display source, and the labels a preview carries.
+//!
+//! **`every_option_names_a_test_that_exercises_it` is the map.** It reads every
+//! option the binary's help lists, global or a command's own, and holds each to
+//! a named test whose body passes that option. A new option with no entry
+//! fails; an entry whose test no longer exists, or no longer passes the option,
+//! fails. The tests the map names are earlier tasks' where one already shows
+//! the option changing the request or the output, and this file's where none
+//! did.
+use std::collections::BTreeMap;
+
+use super::cli::cli;
+use super::*;
+use crate::support::cli_graph::Graph;
+use norn_testkit::process::Outcome;
+
+fn json_out(out: &Outcome) -> Value {
+    assert!(out.stderr.is_empty(), "{}", out.stderr_text());
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("not JSON: {}", out.stdout_text()))
+}
+
+/// Four documents under `lab/`: two drafts and a finished one, one without
+/// frontmatter, a link that resolves and one that does not.
+fn lab_vault(fixture: &Fixture) -> PathBuf {
+    let root = fixture.sandbox.work_dir().join("lab");
+    for (path, text) in [
+        (
+            "projects/alpha.md",
+            "---\nstatus: draft\ndue: 2026-01-10\ntags: [work]\n---\n# Alpha\n\nrelease plan, see [[beta]] and [[gone]]\n",
+        ),
+        (
+            "projects/beta.md",
+            "---\nstatus: done\ndue: 2026-03-01\ntags: [home]\n---\n# Beta\n\nretro notes\n",
+        ),
+        (
+            "archive/gamma.md",
+            "---\nstatus: draft\n---\n# Gamma\n\nplain draft text\n",
+        ),
+        ("delta.md", "# Delta\n\nno frontmatter\n"),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    root
+}
+
+/// A host serving `lab`, registered and Ready.
+fn lab_host(label: &str) -> (Fixture, Served, u16, String) {
+    let (fixture, served, port, bearer) = host(label, "");
+    let root = lab_vault(&fixture);
+    assert_eq!(register(port, &bearer, "lab", &root).status, 200);
+    let body = json!({"vault":address("lab"),"by":[],"predicates":[],"limit":null,"after":null});
+    support::eventually("lab to reach Ready", || {
+        json_of(&call::<CountParams>(port, &bearer, Verb::Count, &body))["reading"]["trust"]["state"]
+            == "ready"
+    });
+    (fixture, served, port, bearer)
+}
+
+/// The rows' paths of a `find` page.
+fn found(report: &Value) -> Vec<String> {
+    report["report"]["page"]["rows"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .map(|row| row["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn with_lab<'a>(command: &'a str, args: &'a [&'a str], tail: &'a [&'a str]) -> Vec<&'a str> {
+    let mut all = vec![command, "--vault", "lab"];
+    all.extend(args);
+    all.extend(tail);
+    all
+}
+
+/// **Each shared filter option narrows the answer, the same way everywhere.**
+/// Every filter, on its own, gives `find` exactly the documents it should and
+/// `count` the same number. `--resolves` is `find`'s alone: elsewhere it is a
+/// valid request the host cannot satisfy, which is exit 3 and not an empty
+/// answer. The same conjunction then narrows `validate` and `search`, and a
+/// filter that matches nothing is an empty answer, exit 0.
+#[test]
+fn every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared() {
+    let (fixture, served, port, _bearer) = lab_host("opt-filters");
+    let cases: [(&[&str], &[&str]); 13] = [
+        (
+            &["--eq", "status:draft"],
+            &["archive/gamma.md", "projects/alpha.md"],
+        ),
+        (
+            &["--not-eq", "status:draft"],
+            &["delta.md", "projects/beta.md"],
+        ),
+        (
+            &["--where", "status=[draft,done]"],
+            &["archive/gamma.md", "projects/alpha.md", "projects/beta.md"],
+        ),
+        (
+            &["--has", "due"],
+            &["projects/alpha.md", "projects/beta.md"],
+        ),
+        (&["--missing", "due"], &["archive/gamma.md", "delta.md"]),
+        (&["--before", "due:2026-02-01"], &["projects/alpha.md"]),
+        (&["--after", "due:2026-02-01"], &["projects/beta.md"]),
+        (&["--matches", "release"], &["projects/alpha.md"]),
+        (&["--path", "archive/**"], &["archive/gamma.md"]),
+        (&["--tag", "work"], &["projects/alpha.md"]),
+        (&["--links-to", "beta"], &["projects/alpha.md"]),
+        (&["--resolves", "beta"], &["projects/beta.md"]),
+        (&["--has-finding", "link/broken"], &["projects/alpha.md"]),
+    ];
+    let all = found(&json_out(&cli(
+        &fixture,
+        port,
+        &with_lab("find", &[], &["--format", "json"]),
+        0,
+    )));
+    assert_eq!(all.len(), 4);
+    for (filter, expected) in cases {
+        let answer = json_out(&cli(
+            &fixture,
+            port,
+            &with_lab("find", filter, &["--format", "json"]),
+            0,
+        ));
+        assert_eq!(found(&answer), expected, "find {filter:?}");
+        assert_ne!(found(&answer), all, "{filter:?} filtered nothing");
+        if filter[0] == "--resolves" {
+            // Valid, and not answerable by `count`: unsatisfied, with the
+            // total still reported.
+            for command in ["count", "validate", "search"] {
+                let args: &[&str] = if command == "search" {
+                    &["release", "--resolves", "beta"]
+                } else {
+                    &["--resolves", "beta"]
+                };
+                let out = cli(
+                    &fixture,
+                    port,
+                    &with_lab(command, args, &["--format", "json"]),
+                    3,
+                );
+                let report = json_out(&out);
+                assert!(
+                    !report["unsatisfied"].as_array().unwrap().is_empty(),
+                    "{command}: {report}"
+                );
+            }
+            continue;
+        }
+        let counted = json_out(&cli(
+            &fixture,
+            port,
+            &with_lab("count", filter, &["--format", "json"]),
+            0,
+        ));
+        assert_eq!(
+            counted["report"]["rows"][0]["count"],
+            expected.len(),
+            "count {filter:?}"
+        );
+    }
+
+    // The same conjunction narrows validate and search.
+    let narrowed = cli(
+        &fixture,
+        port,
+        &with_lab(
+            "validate",
+            &["--path", "projects/**", "--tag", "home"],
+            &["--format", "json"],
+        ),
+        0,
+    );
+    assert!(
+        !narrowed.stdout_text().contains("link/broken"),
+        "{}",
+        narrowed.stdout_text()
+    );
+    let wider = cli(
+        &fixture,
+        port,
+        &with_lab(
+            "validate",
+            &["--path", "projects/**", "--tag", "work"],
+            &["--format", "json"],
+        ),
+        0,
+    );
+    assert!(wider.stdout_text().contains("link/broken"));
+    let hit = cli(
+        &fixture,
+        port,
+        &with_lab(
+            "search",
+            &["release", "--tag", "work"],
+            &["--format", "json"],
+        ),
+        0,
+    );
+    assert!(hit.stdout_text().contains("projects/alpha.md"));
+    let none = cli(
+        &fixture,
+        port,
+        &with_lab(
+            "search",
+            &["release", "--tag", "home"],
+            &["--format", "json"],
+        ),
+        0,
+    );
+    assert!(!none.stdout_text().contains("projects/alpha.md"));
+    let empty = json_out(&none);
+    assert_eq!(
+        empty["unsatisfied"],
+        json!([]),
+        "an empty answer is not unsatisfied"
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// **Projection, order and page options shape the output.** `--col` and
+/// `--all-cols` add what a row carries (`field:` reaches a field named like a
+/// built-in); `--sort` and `--desc` order rows; `--limit` bounds the page and
+/// the printed cursor, passed back unchanged, continues it with no row twice.
+#[test]
+fn projection_order_and_page_options_shape_the_rows() {
+    let (fixture, served, port, _bearer) = lab_host("opt-shape");
+    let rows = |args: &[&str]| -> Vec<Value> {
+        let answer = json_out(&cli(
+            &fixture,
+            port,
+            &with_lab("find", args, &["--format", "json"]),
+            0,
+        ));
+        answer["report"]["page"]["rows"].as_array().unwrap().clone()
+    };
+    let keys = |row: &Value| -> Vec<String> { row.as_object().unwrap().keys().cloned().collect() };
+
+    assert_eq!(keys(&rows(&[])[0]), ["path"]);
+    let with_status = &rows(&["--col", "status"])[0];
+    assert_eq!(with_status["fields"]["value"]["status"]["raw"], "draft");
+    assert!(with_status["fields"]["value"].get("tags").is_none());
+    let both = &rows(&["--col", "status", "--col", "field:tags"])[0];
+    assert!(both["fields"]["value"].get("tags").is_some(), "{both}");
+    let every = rows(&["--all-cols", "--limit", "1"]);
+    for column in [
+        "fields", "body", "links", "headings", "blocks", "tags", "findings",
+    ] {
+        assert!(every[0].get(column).is_some(), "--all-cols lacks {column}");
+    }
+
+    let paths = |args: &[&str]| -> Vec<String> {
+        rows(args)
+            .iter()
+            .map(|row| row["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        paths(&["--desc"]),
+        [
+            "projects/beta.md",
+            "projects/alpha.md",
+            "delta.md",
+            "archive/gamma.md"
+        ]
+    );
+    assert_eq!(
+        paths(&["--has", "due", "--sort", "due"]),
+        ["projects/alpha.md", "projects/beta.md"]
+    );
+    assert_eq!(
+        paths(&["--has", "due", "--sort", "due", "--desc"]),
+        ["projects/beta.md", "projects/alpha.md"]
+    );
+
+    // One page, then the continuation the human output prints.
+    let first = cli(&fixture, port, &with_lab("find", &["--limit", "3"], &[]), 0).stdout_text();
+    let cursor = first
+        .lines()
+        .find_map(|line| line.strip_prefix("More rows. Continue with --cursor '"))
+        .and_then(|rest| rest.strip_suffix('\''))
+        .unwrap_or_else(|| panic!("no continuation: {first}"))
+        .to_owned();
+    let rest = paths(&["--limit", "3", "--cursor", &cursor]);
+    let page = paths(&["--limit", "3"]);
+    assert_eq!(page.len(), 3);
+    assert_eq!(rest, ["projects/beta.md"], "the last row, once");
+    assert!(!page.contains(&rest[0]));
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// **The registration options change the registration.** `--schema`,
+/// `--watch` and `--root` on `vault register` and `vault set`, and
+/// `--default-schema` returning the schema to the vault's own file; each
+/// change is what `vault list` then reports.
+#[test]
+fn registration_options_change_what_the_registry_reports() {
+    let (fixture, served, port, _bearer) = host("opt-registry", "");
+    let work = fixture.sandbox.work_dir();
+    for directory in ["a", "moved"] {
+        std::fs::create_dir_all(work.join(directory)).unwrap();
+    }
+    std::fs::write(work.join("ext.yaml"), "version: 1\n").unwrap();
+    let registration = |out: Outcome| json_out(&out)["registration"].clone();
+
+    let made = registration(cli(
+        &fixture,
+        port,
+        &[
+            "vault", "register", "a", "--name", "a", "--schema", "ext.yaml", "--watch", "poll",
+            "--format", "json",
+        ],
+        0,
+    ));
+    assert!(
+        made["schema_source"]
+            .as_str()
+            .unwrap()
+            .ends_with("ext.yaml"),
+        "{made}"
+    );
+    assert_eq!(made["poll_backend"], "poll");
+
+    let set = |args: &[&str]| {
+        let mut all = vec!["vault", "set", "--vault", "a"];
+        all.extend(args);
+        all.extend(["--format", "json"]);
+        registration(cli(&fixture, port, &all, 0))
+    };
+    assert_eq!(set(&["--default-schema"])["schema_source"], Value::Null);
+    assert!(
+        set(&["--schema", "ext.yaml"])["schema_source"]
+            .as_str()
+            .unwrap()
+            .ends_with("ext.yaml")
+    );
+    // `native` is the default backend, which a registration reports as none.
+    assert_eq!(set(&["--watch", "native"])["poll_backend"], Value::Null);
+    let moved = set(&["--root", "moved"]);
+    assert!(
+        moved["root"].as_str().unwrap().ends_with("/moved"),
+        "{moved}"
+    );
+
+    let listed = json_out(&cli(
+        &fixture,
+        port,
+        &["vault", "list", "--format", "json"],
+        0,
+    ));
+    assert_eq!(
+        listed["registrations"],
+        json!([moved]),
+        "list shows what set last left"
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// The text of a preview, and its machine form, for each command that writes.
+const PREVIEWS: [(&str, &[&str]); 8] = [
+    ("new", &["new", "fresh.md", "--content", "# Fresh"]),
+    ("set", &["set", "projects/alpha.md", "--set", "status=done"]),
+    (
+        "edit",
+        &[
+            "edit",
+            "projects/alpha.md",
+            "--append-to-section",
+            "Alpha",
+            "--content",
+            "more",
+        ],
+    ),
+    ("move", &["move", "projects/beta.md", "archive/beta.md"]),
+    ("delete", &["delete", "archive/gamma.md"]),
+    (
+        "rewrite-wikilink",
+        &["rewrite-wikilink", "gone", "projects/beta"],
+    ),
+    ("repair", &["repair"]),
+    ("init", &["init"]),
+];
+
+/// **A preview says it is one, in both channels, and an applied write carries
+/// no forecast.** Under `--dry-run` each write command's human output says
+/// "Preview" and "Nothing written"; its JSON report's outcome is `previewed`
+/// and holds the `forecast`; no file changes. The same change under `--yes`
+/// says "Applied", reports `applied` and holds no forecast.
+#[test]
+fn every_dry_run_labels_its_forecast_and_an_applied_write_carries_none() {
+    let (fixture, served, port, _bearer) = lab_host("opt-forecast");
+    let root = fixture.sandbox.work_dir().join("lab");
+    let before = std::fs::read(root.join("projects/alpha.md")).unwrap();
+    for (command, words) in PREVIEWS {
+        let mut human = vec![words[0], "--vault", "lab"];
+        human.extend(&words[1..]);
+        human.push("--dry-run");
+        let said = cli(&fixture, port, &human, 0).stdout_text();
+        assert!(
+            said.contains("Preview") && said.contains("Nothing written"),
+            "{command}: {said}"
+        );
+        human.extend(["--format", "json"]);
+        let report = json_out(&cli(&fixture, port, &human, 0));
+        assert_eq!(report["report"]["outcome"], "previewed", "{command}");
+        assert!(
+            report["report"].get("forecast").is_some(),
+            "{command}: {report}"
+        );
+    }
+    // An apply of a saved plan labels itself the same way.
+    let saved = json_out(&cli(
+        &fixture,
+        port,
+        &[
+            "set",
+            "--vault",
+            "lab",
+            "projects/alpha.md",
+            "--set",
+            "status=done",
+            "--dry-run",
+            "--format",
+            "json",
+        ],
+        0,
+    ));
+    let plan = fixture.sandbox.work_dir().join("plan.json");
+    std::fs::write(&plan, serde_json::to_vec(&saved["report"]["plan"]).unwrap()).unwrap();
+    let said = cli(&fixture, port, &["apply", "plan.json", "--dry-run"], 0).stdout_text();
+    assert!(
+        said.contains("Preview") && said.contains("Nothing written"),
+        "{said}"
+    );
+    let migrating = cli(
+        &fixture,
+        port,
+        &["vault", "migrate", "--vault", "lab", "--dry-run"],
+        0,
+    );
+    assert!(
+        migrating.stdout_text().contains("Nothing written"),
+        "{}",
+        migrating.stdout_text()
+    );
+    assert_eq!(
+        std::fs::read(root.join("projects/alpha.md")).unwrap(),
+        before
+    );
+
+    let said = cli(
+        &fixture,
+        port,
+        &[
+            "set",
+            "--vault",
+            "lab",
+            "projects/alpha.md",
+            "--set",
+            "status=done",
+            "--yes",
+        ],
+        0,
+    )
+    .stdout_text();
+    assert!(
+        said.contains("Applied") && !said.contains("Nothing written"),
+        "{said}"
+    );
+    let applied = json_out(&cli(
+        &fixture,
+        port,
+        &[
+            "set",
+            "--vault",
+            "lab",
+            "projects/beta.md",
+            "--set",
+            "status=draft",
+            "--yes",
+            "--format",
+            "json",
+        ],
+        0,
+    ));
+    assert_eq!(applied["report"]["outcome"], "applied");
+    assert!(!applied.to_string().contains("forecast"), "{applied}");
+    assert_ne!(
+        std::fs::read(root.join("projects/alpha.md")).unwrap(),
+        before
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// **One spelling per identity.** In machine output the same registration is
+/// one object from `vault list`, `vault resolve` and `vault status`; a
+/// document's path is the one vault-relative string in a `find` row, a `get`
+/// record, a `validate` finding, a `search` hit and a `set` plan; a field is
+/// spelled alike in `count`, `find --col`, `get --col` and the `describe`
+/// facet; a finding's kind is the word `--kind` and `--has-finding` accept.
+#[test]
+fn a_vault_a_path_a_field_and_a_kind_are_spelled_one_way_in_every_command() {
+    let (fixture, served, port, _bearer) = lab_host("opt-spelling");
+    let run = |args: &[&str]| json_out(&cli(&fixture, port, args, 0));
+
+    let registration =
+        run(&["vault", "resolve", "-C", "lab", "--format", "json"])["registration"].clone();
+    assert_eq!(registration["name"], "lab");
+    assert_eq!(
+        run(&["vault", "list", "--format", "json"])["registrations"][0],
+        registration
+    );
+    assert_eq!(
+        run(&["vault", "status", "--vault", "lab", "--format", "json"])["status"]["registration"],
+        registration
+    );
+
+    let path = "projects/alpha.md";
+    let find = run(&[
+        "find",
+        "--vault",
+        "lab",
+        "--eq",
+        "status:draft",
+        "--format",
+        "json",
+    ]);
+    assert!(found(&find).contains(&path.to_owned()));
+    let get = run(&[
+        "get",
+        "--vault",
+        "lab",
+        "projects/alpha",
+        "--col",
+        "status",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(get["report"]["document"]["path"], path);
+    let finding = run(&[
+        "validate",
+        "--vault",
+        "lab",
+        "--kind",
+        "link/broken",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(finding["report"]["page"]["rows"][0]["path"], path);
+    assert_eq!(finding["report"]["page"]["rows"][0]["kind"], "link/broken");
+    let linked = run(&[
+        "find",
+        "--vault",
+        "lab",
+        "--has-finding",
+        "link/broken",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(found(&linked), [path]);
+    let hits = run(&["search", "--vault", "lab", "release", "--format", "json"]).to_string();
+    assert!(hits.contains(path), "{hits}");
+    let plan = run(&[
+        "set",
+        "--vault",
+        "lab",
+        path,
+        "--set",
+        "status=done",
+        "--dry-run",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        plan["report"]["plan"]["operations"][0]["fields"]["path"],
+        path
+    );
+    assert_eq!(
+        plan["report"]["plan"]["operations"][0]["fields"]["field"],
+        "status"
+    );
+
+    let groups = run(&[
+        "count", "--vault", "lab", "--by", "status", "--format", "json",
+    ]);
+    assert!(groups["report"]["rows"].to_string().contains("draft"));
+    assert_eq!(
+        get["report"]["document"]["fields"]["value"]["status"]["raw"],
+        "draft"
+    );
+    let described = run(&[
+        "describe",
+        "--vault",
+        "lab",
+        "--facets",
+        "observed_field",
+        "--format",
+        "json",
+    ]);
+    let facet_keys: Vec<&str> = described["report"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["key"].as_str().unwrap())
+        .collect();
+    assert!(
+        facet_keys.contains(&"status") && facet_keys.contains(&"due"),
+        "{facet_keys:?}"
+    );
+
+    let human = cli(
+        &fixture,
+        port,
+        &[
+            "set",
+            "--vault",
+            "lab",
+            path,
+            "--set",
+            "status=done",
+            "--dry-run",
+        ],
+        0,
+    )
+    .stdout_text();
+    assert!(
+        human.contains(&format!("\"{path}\"")) && human.contains("\"status\""),
+        "{human}"
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// Every option description that two commands give must be the same words:
+/// the same option is spelled one way in help. The named exceptions are
+/// options whose meaning differs by command.
+const DESCRIBED_DIFFERENTLY: [&str; 5] = [
+    "dry-run", // `vault reload` validates; the others preview.
+    "set",     // `new` fills a rule's field; `set` assigns.
+    "set-json", "name",   // `init` registers under it; `vault register` names the vault.
+    "schema", // `vault register` reads a file instead of the default; `vault set` reads this file.
+];
+
+/// **Help spells one thing one way.** Short and long help of every command
+/// are printed with no host (they run before any host exists), list the same
+/// options, and the short help points to the long; an option shared by
+/// commands has one description in all of them.
+#[test]
+fn help_lists_the_same_options_short_and_long_and_describes_a_shared_option_once() {
+    let fixture = Fixture::new("opt-help");
+    let graph = Graph::read(&fixture);
+    let mut seen: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for (path, facts) in &graph.commands {
+        let short_options: Vec<String> = facts
+            .short_help
+            .lines()
+            .skip_while(|line| *line != "OPTIONS")
+            .skip(1)
+            .take_while(|line| !line.trim().is_empty())
+            .filter_map(|line| {
+                line.split_whitespace()
+                    .find_map(|word| word.strip_prefix("--"))
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(
+            short_options, facts.options,
+            "`{path}` -h and --help list different options"
+        );
+        assert!(
+            facts
+                .short_help
+                .contains(&format!("Run norn {path} --help")),
+            "`{path}` -h does not point to --help"
+        );
+        assert!(
+            facts.long_help.starts_with(&format!("norn {path} · ")),
+            "`{path}`"
+        );
+        for (option, description) in &facts.described {
+            if DESCRIBED_DIFFERENTLY.contains(&option.as_str()) {
+                continue;
+            }
+            match seen.insert(option, (path, description)) {
+                Some((first, text)) if text != description => panic!(
+                    "--{option} is described differently by `{first}` ({text}) and `{path}` ({description})"
+                ),
+                _ => {}
+            }
+        }
+    }
+    // Options that do not exist are not in help.
+    for stale in ["fields", "paths", "type"] {
+        assert!(
+            !graph
+                .commands
+                .values()
+                .any(|c| c.options.iter().any(|o| o == stale)),
+            "--{stale}"
+        );
+        assert!(!graph.globals.iter().any(|o| o == stale));
+    }
+}
+
+/// A read's arguments, the JSON pointer to its rows array, and how a row
+/// names itself in the human output.
+type Read<'a> = (&'a [&'a str], &'a str, fn(&Value) -> String);
+
+/// **The human view and the machine formats are one report.** For each read
+/// the JSON Lines rows are the JSON's rows and its meta line is the JSON less
+/// those rows, and every row's identity (path, group, label, name) appears in
+/// the human output, which holds no row the report lacks.
+#[test]
+fn the_human_and_machine_formats_render_one_report() {
+    let (fixture, served, port, _bearer) = lab_host("opt-one-source");
+    cli(&fixture, port, &["token", "add", "laptop"], 0);
+    // (args, JSON pointer to the rows array, how a row names itself)
+    let reads: [Read; 5] = [
+        (
+            &["find", "--vault", "lab", "--limit", "3"],
+            "/report/page/rows",
+            |row| row["path"].as_str().unwrap().to_owned(),
+        ),
+        (
+            &["count", "--vault", "lab", "--by", "status"],
+            "/report/rows",
+            |row| row["group"][0].as_str().unwrap_or("(absent)").to_owned(),
+        ),
+        (
+            &["validate", "--vault", "lab"],
+            "/report/page/rows",
+            |row| row["path"].as_str().unwrap().to_owned(),
+        ),
+        (&["vault", "list"], "/registrations", |row| {
+            row["name"].as_str().unwrap().to_owned()
+        }),
+        (&["token", "list"], "/tokens", |row| {
+            row["label"].as_str().unwrap().to_owned()
+        }),
+    ];
+    for (args, rows_at, identity) in reads {
+        let with = |format: &str| {
+            let mut all = args.to_vec();
+            all.extend(["--format", format]);
+            cli(&fixture, port, &all, 0)
+        };
+        let whole = json_out(&with("json"));
+        let rows = whole.pointer(rows_at).unwrap().as_array().unwrap().clone();
+        assert!(!rows.is_empty(), "{args:?}");
+
+        let lines: Vec<Value> = with("jsonl")
+            .stdout_text()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if lines.last().is_some_and(|last| last["type"] == "meta") {
+            let streamed: Vec<Value> = lines[..lines.len() - 1]
+                .iter()
+                .map(|l| l["row"].clone())
+                .collect();
+            assert_eq!(streamed, rows, "{args:?}: jsonl rows");
+            // The meta line is the report with its row array left out.
+            let (parent, key) = rows_at.rsplit_once('/').unwrap();
+            let mut meta = whole.clone();
+            meta.pointer_mut(parent)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            assert_eq!(lines.last().unwrap()["meta"], meta, "{args:?}: jsonl meta");
+        } else {
+            assert_eq!(
+                lines,
+                std::slice::from_ref(&whole),
+                "{args:?}: a nonpaged report is one line"
+            );
+        }
+
+        let shown = with("table").stdout_text();
+        for row in &rows {
+            assert!(
+                shown.contains(&identity(row)),
+                "{args:?}: human output lacks {row}\n{shown}"
+            );
+        }
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// The option map: each option the graph lists, and the tests whose bodies
+/// pass it. See the module documentation.
+#[rustfmt::skip]
+const OPTION_TESTS: &[(&str, &[&str])] = &[
+    ("config", &["endpoint_overrides_only_connect_and_give_a_quoted_start_command"]),
+    ("port", &["endpoint_overrides_only_connect_and_give_a_quoted_start_command"]),
+    ("vault", &["named_count_reads_one_page_through_the_verified_host"]),
+    ("C", &["the_working_directory_selects_the_most_specific_registration"]),
+    ("timeout", &["a_token_change_past_its_deadline_exits_7_and_is_not_replayed"]),
+    ("no-input", &["explicit_modes_ci_and_no_input_never_prompt_and_a_no_op_needs_no_approval"]),
+    ("help", &["bad_read_syntax_exits_two_before_any_dispatch_and_help_needs_no_host"]),
+    ("eq", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("not-eq", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("where", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("has", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("missing", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("before", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("after", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("matches", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("path", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("tag", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("links-to", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("resolves", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("has-finding", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("col", &["projection_order_and_page_options_shape_the_rows"]),
+    ("all-cols", &["projection_order_and_page_options_shape_the_rows"]),
+    ("sort", &["projection_order_and_page_options_shape_the_rows"]),
+    ("desc", &["projection_order_and_page_options_shape_the_rows"]),
+    ("limit", &["projection_order_and_page_options_shape_the_rows"]),
+    ("cursor", &["projection_order_and_page_options_shape_the_rows"]),
+    ("format", &["the_human_and_machine_formats_render_one_report"]),
+    ("by", &["named_count_reads_one_page_through_the_verified_host"]),
+    ("collection", &["pages_carry_complete_metadata_and_report_a_moved_continuation"]),
+    ("facets", &["find_get_describe_and_count_match_the_native_and_mcp_answers"]),
+    ("mode", &["search_pages_end_with_metadata_and_report_unsatisfied_parts_and_refusals"]),
+    ("no-lexical", &["search_pages_end_with_metadata_and_report_unsatisfied_parts_and_refusals"]),
+    ("no-vector", &["search_matches_the_native_and_mcp_answers_and_explains_only_on_request"]),
+    ("min-score", &["search_matches_the_native_and_mcp_answers_and_explains_only_on_request"]),
+    ("explain", &["search_matches_the_native_and_mcp_answers_and_explains_only_on_request"]),
+    ("kind", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
+    ("severity", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
+    ("rule", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
+    ("summary", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
+    ("dry-run", &["explicit_modes_ci_and_no_input_never_prompt_and_a_no_op_needs_no_approval", "every_dry_run_labels_its_forecast_and_an_applied_write_carries_none"]),
+    ("yes", &["explicit_modes_ci_and_no_input_never_prompt_and_a_no_op_needs_no_approval", "every_dry_run_labels_its_forecast_and_an_applied_write_carries_none"]),
+    ("condition", &["author_conditions_are_host_checks_and_bad_input_stops_before_dispatch"]),
+    ("force", &["a_refusal_keeps_the_native_checks_and_a_force_preview_warns_without_writing"]),
+    ("content", &["piped_new_is_explicit_and_preserves_document_bytes"]),
+    ("stdin", &["piped_new_is_explicit_and_preserves_document_bytes"]),
+    ("as", &["new_leaves_rule_expansion_and_inbox_capture_to_the_host"]),
+    ("var", &["new_leaves_rule_expansion_and_inbox_capture_to_the_host"]),
+    ("set", &["direct_set_sends_one_write_and_keeps_text_and_json_distinct"]),
+    ("set-json", &["direct_set_sends_one_write_and_keeps_text_and_json_distinct"]),
+    ("push", &["direct_set_sends_one_write_and_keeps_text_and_json_distinct"]),
+    ("pop", &["direct_set_sends_one_write_and_keeps_text_and_json_distinct"]),
+    ("remove", &["direct_set_sends_one_write_and_keeps_text_and_json_distinct"]),
+    ("replace", &["single_edit_flags_match_native_edits_and_stdin_keeps_the_frontmatter"]),
+    ("replace-body", &["single_edit_flags_match_native_edits_and_stdin_keeps_the_frontmatter"]),
+    ("replace-section", &["single_edit_flags_match_native_edits_and_stdin_keeps_the_frontmatter"]),
+    ("append-to-section", &["single_edit_flags_match_native_edits_and_stdin_keeps_the_frontmatter"]),
+    ("delete-section", &["single_edit_flags_match_native_edits_and_stdin_keeps_the_frontmatter"]),
+    ("insert-before-heading", &["single_edit_flags_match_native_edits_and_stdin_keeps_the_frontmatter"]),
+    ("insert-after-heading", &["single_edit_flags_match_native_edits_and_stdin_keeps_the_frontmatter"]),
+    ("edit", &["edit_composes_in_order_and_shows_each_operation_before_approval"]),
+    ("rewrite-to", &["delete_refuses_backlinks_until_the_caller_chooses_their_fate"]),
+    ("allow-broken-links", &["delete_refuses_backlinks_until_the_caller_chooses_their_fate"]),
+    ("threshold", &["one_repair_batch_keeps_whole_documents_and_the_native_continuation"]),
+    ("name", &["yes_registers_the_suggestion_or_the_exact_name_then_initializes_it", "registry_commands_round_trip_and_keep_name_refusals_typed"]),
+    ("keep-state", &["registry_commands_round_trip_and_keep_name_refusals_typed"]),
+    ("schema", &["registration_options_change_what_the_registry_reports"]),
+    ("default-schema", &["registration_options_change_what_the_registry_reports"]),
+    ("watch", &["registration_options_change_what_the_registry_reports"]),
+    ("root", &["registration_options_change_what_the_registry_reports"]),
+];
+
+/// Every `.rs` file under `dir`, with its text.
+fn sources_under(dir: &Path, into: &mut Vec<String>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            sources_under(&path, into);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            into.push(std::fs::read_to_string(&path).unwrap());
+        }
+    }
+}
+
+/// The text of the function `name`, from its signature to its closing brace.
+fn body_of<'a>(sources: &'a [String], name: &str) -> Option<&'a str> {
+    let signature = format!("fn {name}(");
+    sources.iter().find_map(|source| {
+        let start = source.find(&signature)?;
+        let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+        let indent = &source[line_start..start]
+            .chars()
+            .take_while(|c| *c == ' ')
+            .collect::<String>();
+        let rest = &source[start..];
+        let end = rest.find(&format!("\n{indent}}}\n")).unwrap_or(rest.len());
+        Some(&rest[..end])
+    })
+}
+
+/// Whether `body` passes `option` as a word of its own: `--eq`, `--eq=x`, and
+/// not `--eq-more`; a short option as `"-C"`.
+fn passes(body: &str, option: &str) -> bool {
+    if option.len() == 1 {
+        return body.contains(&format!("\"-{option}\""));
+    }
+    let flag = format!("--{option}");
+    body.match_indices(&flag).any(|(at, _)| {
+        !body[at + flag.len()..]
+            .chars()
+            .next()
+            .is_some_and(|next| next.is_ascii_alphanumeric() || next == '-' || next == '_')
+    })
+}
+
+/// **Every option name has a test that passes it.** The options the binary's
+/// help lists are exactly the option names the map holds, and each named test
+/// exists and passes its option. The map is by name, not by command: an
+/// option that means something else on one command, as `--dry-run` does on
+/// `vault reload` and `--limit` on `repair`, is not mapped a second time.
+#[test]
+fn every_option_names_a_test_that_exercises_it() {
+    let fixture = Fixture::new("opt-map");
+    let graph = Graph::read(&fixture);
+    let mut listed: Vec<String> = graph.globals.clone();
+    for facts in graph.commands.values() {
+        listed.extend(facts.options.iter().cloned());
+    }
+    listed.sort();
+    listed.dedup();
+    let mut mapped: Vec<String> = OPTION_TESTS
+        .iter()
+        .map(|(option, _)| (*option).to_owned())
+        .collect();
+    mapped.sort();
+    assert_eq!(listed, mapped, "an option has no test, or a test no option");
+
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut sources = Vec::new();
+    sources_under(&tests, &mut sources);
+    sources_under(&tests.join("../../norn-client/src"), &mut sources);
+    for (option, names) in OPTION_TESTS {
+        for name in *names {
+            let body = body_of(&sources, name)
+                .unwrap_or_else(|| panic!("--{option}: there is no test `{name}`"));
+            assert!(
+                passes(body, option),
+                "--{option}: `{name}` does not pass it"
+            );
+        }
+    }
+}

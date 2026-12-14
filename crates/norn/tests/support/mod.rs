@@ -23,6 +23,8 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
+pub mod cli_graph;
+
 use norn_config::machine::host_log::HostLog;
 use norn_config::machine::tokens::{self, TokenLabel};
 use norn_config::{ConfigDirs, StateDir};

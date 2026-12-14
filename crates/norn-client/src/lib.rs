@@ -136,7 +136,8 @@ fn resolve_endpoint(
 }
 
 const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach an option-like \
-    path with --config=-settings.toml. Stop with Ctrl-C to drain active requests. \
+    path with --config=-settings.toml. The host serves every registration, so serve takes no \
+    --vault. Stop with Ctrl-C to drain active requests. \
     See norn --help for global options.";
 
 fn serve_command(result: Arc<OnceLock<ServeArgs>>) -> Command<HostOptions> {
@@ -233,13 +234,12 @@ pub fn run(
         .description("Query and maintain Markdown vaults.")
         .extend([HELP_COMMAND.value(root_help)])
         .globals::<Globals>()
-        .command(serve_command(host.clone()))
         .command(find::command(client()))
         .command(search::command(client()))
         .command(get::command(client()))
         .command(count::command(client()))
-        .command(describe::command(client()))
         .command(validate::command(client()))
+        .command(describe::command(client()))
         .command(new::command(client()))
         .command(set::command(client()))
         .command(edit::command(client()))
@@ -251,8 +251,9 @@ pub fn run(
         .command(init::command(client()))
         .command(doctor::command(client()))
         .command(vault::command(client()))
-        .command(token::command(client()))
-        .command(mcp::command(client()));
+        .command(serve_command(host.clone()))
+        .command(mcp::command(client()))
+        .command(token::command(client()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

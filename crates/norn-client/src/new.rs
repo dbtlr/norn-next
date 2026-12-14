@@ -12,7 +12,7 @@ use super::usage;
 #[derive(Inputs)]
 #[inputs(requires("var", "as"), exclusive("set", "set-json"))]
 pub(super) struct New {
-    /// New vault-relative document path, including the extension. Put a leading hyphen after --.
+    /// New vault-relative document path, including its extension. Put a leading hyphen after --.
     #[argument]
     document: Option<String>,
     /// Use this creation rule instead of the inbox.

@@ -147,7 +147,7 @@ pub(super) fn command(client: Client) -> Command<Search, ValueResult<Shown<Searc
             "{SELECT_HELP} A bare search ranks with every rung the vault enables. --mode \
             lexical ranks by full text, --mode semantic by vectors, and --mode hybrid by \
             every enabled rung. --no-lexical and --no-vector leave a rung out of the \
-            enabled rungs; use them without --mode. {FILTER_HELP} --col adds a column \
+            enabled rungs; combining either with --mode exits 2. {FILTER_HELP} --col adds a column \
             to each hit. --explain shows how each returned hit's score was reached, \
             without changing any score, order or cursor. One invocation returns one \
             page. Use --cursor for the next."
