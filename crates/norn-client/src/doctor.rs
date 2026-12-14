@@ -225,7 +225,7 @@ async fn diagnose<I, R>(
     {
         Ok(link) => link,
         Err(Unreachable::Local(error)) => return Err(error),
-        Err(Unreachable::Host(reason)) => {
+        Err(Unreachable::Host(reason, _)) => {
             return Ok(installation(EndpointCheck::Unavailable {
                 address: address.to_string(),
                 reason: reason.message,

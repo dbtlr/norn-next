@@ -43,9 +43,10 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::connect::{
-    Answer, Connection, Counters, Cut, LaunchFailure, Launcher, LogState, ProcessLauncher, Reach,
-    Service, Unanswered, Unreached,
+    Answer, Connection, Counters, Cut, LaunchFailure, Launched, Launcher, LogState,
+    ProcessLauncher, Reach, Service, Unanswered, Unreached,
 };
+use super::hello::Verified;
 use super::wait::{Budget, Pace};
 use super::{Globals, resolve_endpoint};
 
@@ -143,14 +144,7 @@ impl Client {
             .endpoint(ctx, globals, &dirs)
             .await?
             .map_err(|e| ctx.out.fatal(literal(&e.to_string())))?;
-        // Q35: an endpoint named for this invocation is connected to, never
-        // launched at.
-        let reach = if globals.config.is_some() || globals.port.is_some() {
-            Reach::ConnectOnly
-        } else {
-            Reach::Launch
-        };
-        self.open(ctx, globals, began, dirs, endpoint, reach)
+        self.open(ctx, globals, began, dirs, endpoint, globals.reach())
             .await
             .map_err(Unreachable::into_error)
     }
@@ -230,21 +224,26 @@ impl Client {
                 machine,
                 guidance,
             }),
-            Err((service, unreached)) => Err(Unreachable::Host(unreachable_reason(
-                &unreached,
-                &guidance,
-                &service.log,
-                service.endpoint,
-                self.build,
-            ))),
+            Err((service, unreached)) => Err(Unreachable::Host(
+                unreachable_reason(
+                    &unreached,
+                    &guidance,
+                    &service.log,
+                    service.endpoint,
+                    self.build,
+                ),
+                service.launched,
+            )),
         }
     }
 }
 
 /// Why [`Client::open`] has no link.
 pub(crate) enum Unreachable {
-    /// No verified host of this build answered, for this reason.
-    Host(Reason),
+    /// No verified host of this build answered, for this reason. A host
+    /// this attempt launched may still be starting: its handle, for a caller
+    /// that outlives it to reap once it has exited.
+    Host(Reason, Option<Box<dyn Launched>>),
     /// Writing a local warning failed.
     Local(Error),
 }
@@ -252,7 +251,7 @@ pub(crate) enum Unreachable {
 impl Unreachable {
     pub(crate) fn into_error(self) -> Error {
         match self {
-            Unreachable::Host(reason) => reason.into_error(),
+            Unreachable::Host(reason, _) => reason.into_error(),
             Unreachable::Local(error) => error,
         }
     }
@@ -421,6 +420,13 @@ impl<R> Link<R> {
     /// What the verified host said of itself in its hello.
     pub(crate) fn facts(&self) -> &norn_wire::HelloFacts {
         self.connection.facts()
+    }
+
+    /// The verified connection alone, for the stdio bridge, which forwards
+    /// MCP messages on it rather than typed requests, and the host it
+    /// launched, which the bridge outlives and so must reap.
+    pub(crate) fn into_verified(self) -> (Verified, Option<Box<dyn Launched>>) {
+        self.connection.into_verified()
     }
 
     pub(crate) fn exclude_prompt(&mut self, began: Instant) {
@@ -853,6 +859,16 @@ fn connection_failure(error: &HelloFailure, guidance: &Guidance) -> Reason {
 }
 
 impl Globals {
+    /// Q35: an endpoint named for this invocation is connected to, never
+    /// launched at.
+    pub(crate) fn reach(&self) -> Reach {
+        if self.config.is_some() || self.port.is_some() {
+            Reach::ConnectOnly
+        } else {
+            Reach::Launch
+        }
+    }
+
     /// Start a follow-up command on the same endpoint. A path the display
     /// would rewrite must never turn into a command for a different host.
     pub(crate) fn invocation(&self) -> Option<String> {

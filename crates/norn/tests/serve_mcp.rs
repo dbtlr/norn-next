@@ -14,6 +14,9 @@ mod mcp_schema;
 #[path = "serve_mcp/registration_name.rs"]
 mod registration_name;
 
+#[path = "serve_mcp/stdio.rs"]
+mod stdio;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
