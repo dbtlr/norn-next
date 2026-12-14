@@ -17,6 +17,9 @@ mod registration_name;
 #[path = "serve_mcp/stdio.rs"]
 mod stdio;
 
+#[path = "serve_mcp/surfaces.rs"]
+mod surfaces;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;

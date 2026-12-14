@@ -72,11 +72,11 @@ pub(super) fn command(client: Client) -> Command<NoInputs> {
                     "For an MCP client that starts its servers as commands. Reads one JSON-RPC \
                      message per line on stdin, sends each to the host's /mcp endpoint, and \
                      writes the host's answer as one line on stdout. The host serves the tools; \
-                     name a vault in each tool call's arguments. Stdout carries protocol \
-                     messages only; diagnostics go to stderr. A message lost with the host \
-                     connection is answered with an error and never sent again. --timeout \
-                     bounds each message, not the time between them. End of input stops the \
-                     bridge. See norn --help for global options.",
+                     name a vault in each tool call's arguments, since mcp takes no --vault. \
+                     Stdout carries protocol messages only; diagnostics go to stderr. A \
+                     message lost with the host connection is answered with an error and never \
+                     sent again. --timeout bounds each message, not the time between them. End \
+                     of input stops the bridge. See norn --help for global options.",
                 )
                 .examples([
                     CommandExample::new("mcp"),

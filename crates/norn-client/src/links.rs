@@ -13,10 +13,10 @@ use super::usage;
 
 #[derive(Inputs)]
 pub(super) struct Move {
-    /// Vault-relative source document or folder.
+    /// Vault-relative source: a document path with its extension, or a folder.
     #[argument]
     from: String,
-    /// Destination path of the same kind.
+    /// Vault-relative destination of the same kind.
     #[argument]
     to: String,
     #[inputs(flatten)]
@@ -79,7 +79,7 @@ fn document_target(word: &str) -> Result<ResolutionTarget, Error> {
 #[derive(Inputs)]
 #[inputs(exclusive("rewrite-to", "allow-broken-links"))]
 pub(super) struct Delete {
-    /// Vault-relative document path with extension. Put a leading hyphen after --.
+    /// Vault-relative document path, including its extension. Put a leading hyphen after --.
     #[argument]
     document: String,
     /// Retarget backlinks to this document, named without an anchor.

@@ -959,3 +959,9 @@ mod alias_cli;
 
 #[path = "serve_wire/token_cli.rs"]
 mod token_cli;
+
+#[path = "serve_wire/skill_cli.rs"]
+mod skill_cli;
+
+#[path = "serve_wire/option_effects.rs"]
+mod option_effects;

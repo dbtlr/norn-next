@@ -1,0 +1,372 @@
+//! The command graph the shipped binary declares, read from its own help, and
+//! the command lines a Markdown document teaches.
+//!
+//! Help is rendered from the graph, so reading it back is reading the graph:
+//! a command or option the grammar declares appears in it and one it does not
+//! declare cannot. Help reads no vault and starts no host, so none of this
+//! needs one.
+
+use std::collections::BTreeMap;
+
+use norn_testkit::process::{Run, RunStatus};
+use norn_wire::Verb;
+
+use super::Fixture;
+
+/// One command of the graph, as its two help renderings show it.
+pub struct CommandFacts {
+    /// What `norn PATH --help` prints.
+    pub long_help: String,
+    /// What `norn PATH -h` prints.
+    pub short_help: String,
+    /// The long names of its own options, without `--`: the options its
+    /// OPTIONS section lists, and not the global ones.
+    pub options: Vec<String>,
+    /// Each of those options' help text, as the OPTIONS section prints it.
+    pub described: BTreeMap<String, String>,
+}
+
+/// Every command that runs something, by path: `find`, `vault register`.
+pub struct Graph {
+    pub commands: BTreeMap<String, CommandFacts>,
+    /// The root's command list in the order the root help prints it, with a
+    /// group (`vault`, `token`) as its own name.
+    pub root_order: Vec<String>,
+    /// The root's long help.
+    pub root_long_help: String,
+    /// The global options the root help lists, by name.
+    pub globals: Vec<String>,
+}
+
+/// The text a help request printed, which must have been a success.
+fn help_of(fixture: &Fixture, path: &[&str], flag: &str) -> String {
+    let outcome = Run::new(&fixture.sandbox, &fixture.binary)
+        .args(path)
+        .arg(flag)
+        .wait()
+        .expect("running norn for help");
+    assert_eq!(
+        outcome.status,
+        RunStatus::Exited(0),
+        "norn {path:?} {flag}: {}",
+        outcome.stderr_text()
+    );
+    assert!(
+        outcome.stderr.is_empty(),
+        "help wrote to stderr: {}",
+        outcome.stderr_text()
+    );
+    outcome.stdout_text()
+}
+
+/// The lines of the section a help text opens with `title` on a line of its
+/// own, up to the first blank line.
+fn section<'a>(help: &'a str, title: &str) -> Vec<&'a str> {
+    help.lines()
+        .skip_while(|line| *line != title)
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .collect()
+}
+
+/// The `(name, is a group)` of each entry in a COMMANDS section.
+fn listed_commands(help: &str) -> Vec<(String, bool)> {
+    section(help, "COMMANDS")
+        .into_iter()
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            let name = words.next().expect("a command line names a command");
+            (name.to_owned(), words.next() == Some("<command>"))
+        })
+        .collect()
+}
+
+/// The `(name, description)` of each option in the section titled `title`:
+/// the long name without `--`, or for a short-only option its letter.
+fn options_in(help: &str, title: &str) -> Vec<(String, String)> {
+    section(help, title)
+        .into_iter()
+        .filter_map(|line| {
+            let (flags, description) = line.trim_start().split_once("  ")?;
+            let name = flags
+                .split_whitespace()
+                .map(|word| word.trim_end_matches(','))
+                .find_map(|word| word.strip_prefix("--"))
+                .or_else(|| {
+                    flags
+                        .split_whitespace()
+                        .find_map(|word| word.strip_prefix('-'))
+                })?;
+            Some((name.to_owned(), description.trim().to_owned()))
+        })
+        .collect()
+}
+
+impl Graph {
+    pub fn read(fixture: &Fixture) -> Graph {
+        let root_long_help = help_of(fixture, &[], "--help");
+        let root = listed_commands(&root_long_help);
+        let mut commands = BTreeMap::new();
+        let mut add = |path: Vec<&str>| {
+            let long_help = help_of(fixture, &path, "--help");
+            let short_help = help_of(fixture, &path, "-h");
+            let listed = options_in(&long_help, "OPTIONS");
+            commands.insert(
+                path.join(" "),
+                CommandFacts {
+                    long_help,
+                    short_help,
+                    options: listed.iter().map(|(name, _)| name.clone()).collect(),
+                    described: listed.into_iter().collect(),
+                },
+            );
+        };
+        for (name, group) in &root {
+            if !group {
+                add(vec![name]);
+                continue;
+            }
+            let group_help = help_of(fixture, &[name], "--help");
+            for (child, nested) in listed_commands(&group_help) {
+                assert!(!nested, "`{name} {child}` nests another group");
+                add(vec![name, &child]);
+            }
+        }
+        let globals = options_in(&root_long_help, "GLOBAL OPTIONS")
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        Graph {
+            commands,
+            root_order: root.into_iter().map(|(name, _)| name).collect(),
+            root_long_help,
+            globals,
+        }
+    }
+
+    /// The command paths, sorted.
+    pub fn paths(&self) -> Vec<String> {
+        self.commands.keys().cloned().collect()
+    }
+}
+
+/// One command line a document teaches: where it stands and what it says.
+pub struct Example {
+    /// 1-based line of the line's first physical line.
+    pub line: usize,
+    /// The words after `norn`, shell-split, with redirections removed.
+    pub args: Vec<String>,
+    /// The whole logical line, for messages.
+    pub text: String,
+    /// The file a `< FILE` redirection reads as stdin.
+    pub stdin_file: Option<String>,
+    /// The file a `> FILE` redirection receives stdout in.
+    pub stdout_file: Option<String>,
+    /// Whether another command's output is piped in.
+    pub piped: bool,
+}
+
+/// Every `norn …` line in the document's `sh` fences, line continuations
+/// joined, a `producer | norn …` pipeline reduced to its `norn` end, and
+/// redirections dropped.
+pub fn examples(markdown: &str) -> Vec<Example> {
+    let mut found = Vec::new();
+    let mut in_sh = false;
+    let mut in_other = false;
+    let mut pending: Option<(usize, String)> = None;
+    for (index, line) in markdown.lines().enumerate() {
+        let number = index + 1;
+        if let Some(info) = line.strip_prefix("```") {
+            if in_sh || in_other {
+                in_sh = false;
+                in_other = false;
+            } else if matches!(info.trim(), "sh" | "bash" | "shell") {
+                in_sh = true;
+            } else {
+                in_other = true;
+            }
+            continue;
+        }
+        if !in_sh {
+            continue;
+        }
+        let (start, mut text) = pending.take().unwrap_or((number, String::new()));
+        if let Some(continued) = line.strip_suffix('\\') {
+            text.push_str(continued);
+            pending = Some((start, text));
+            continue;
+        }
+        text.push_str(line);
+        if let Some(example) = example_of(start, &text) {
+            found.push(example);
+        }
+    }
+    found
+}
+
+fn example_of(line: usize, text: &str) -> Option<Example> {
+    let words = shell_words(text);
+    let pipe = words.iter().rposition(|word| word == "|");
+    let words = &words[pipe.map_or(0, |i| i + 1)..];
+    if words.first().map(String::as_str) != Some("norn") {
+        return None;
+    }
+    let mut args = Vec::new();
+    let (mut stdin_file, mut stdout_file) = (None, None);
+    let mut rest = words[1..].iter();
+    while let Some(word) = rest.next() {
+        match word.as_str() {
+            "<" => stdin_file = rest.next().cloned(),
+            ">" | ">>" => stdout_file = rest.next().cloned(),
+            "2>" => {
+                rest.next();
+            }
+            _ => args.push(word.clone()),
+        }
+    }
+    Some(Example {
+        line,
+        args,
+        text: text.trim().to_owned(),
+        stdin_file,
+        stdout_file,
+        piped: pipe.is_some(),
+    })
+}
+
+/// POSIX-shell word splitting for the quoting a document's examples use:
+/// single quotes, double quotes with backslash escapes, and a backslash
+/// outside quotes. `|` and the redirection operators stand as words.
+fn shell_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut open = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                open = true;
+                for inner in chars.by_ref() {
+                    if inner == '\'' {
+                        break;
+                    }
+                    word.push(inner);
+                }
+            }
+            '"' => {
+                open = true;
+                while let Some(inner) = chars.next() {
+                    match inner {
+                        '"' => break,
+                        '\\' => match chars.next() {
+                            Some(escaped @ ('"' | '\\' | '$' | '`')) => word.push(escaped),
+                            Some(other) => {
+                                word.push('\\');
+                                word.push(other);
+                            }
+                            None => word.push('\\'),
+                        },
+                        other => word.push(other),
+                    }
+                }
+            }
+            '\\' => {
+                open = true;
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if open || !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                    open = false;
+                }
+            }
+            '|' | '<' | '>' if !open && word.is_empty() => {
+                let mut operator = c.to_string();
+                if c == '>' && chars.peek() == Some(&'>') {
+                    operator.push(chars.next().unwrap());
+                }
+                words.push(operator);
+            }
+            other => {
+                open = true;
+                word.push(other);
+            }
+        }
+    }
+    if open || !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// The text of every ```toml fence in the document, one after the other.
+pub fn toml_fences(markdown: &str) -> String {
+    let mut text = String::new();
+    let mut inside = false;
+    for line in markdown.lines() {
+        if let Some(info) = line.strip_prefix("```") {
+            inside = !inside && info.trim() == "toml";
+            continue;
+        }
+        if inside {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// The command path an example's words name: the words that are not options
+/// or option values, up to the command's own name. Global options and their
+/// values are skipped; the path is the leading command word, plus its
+/// subcommand for a group.
+pub fn command_path(args: &[String], graph: &Graph) -> Option<String> {
+    const GLOBAL_WITH_VALUE: [&str; 5] = ["--config", "--port", "--vault", "-C", "--timeout"];
+    let mut words = args.iter().peekable();
+    let mut path: Vec<&str> = Vec::new();
+    while let Some(word) = words.next() {
+        if GLOBAL_WITH_VALUE.contains(&word.as_str()) {
+            words.next();
+            continue;
+        }
+        if word.starts_with('-') {
+            continue;
+        }
+        path.push(word);
+        let joined = path.join(" ");
+        if graph.commands.contains_key(&joined) {
+            return Some(joined);
+        }
+        if path.len() == 2 {
+            return None;
+        }
+    }
+    None
+}
+
+/// The command path the CLI answers to a served verb: `vault_register` is
+/// `vault register`, `rewrite_wikilink` is `rewrite-wikilink`, and the
+/// registry half of the `doctor` composite is `doctor`.
+pub fn cli_path_of(verb: Verb) -> String {
+    let name = verb.as_str();
+    if verb == Verb::DoctorRegistry {
+        return "doctor".to_owned();
+    }
+    for group in ["vault", "token"] {
+        if let Some(child) = name.strip_prefix(&format!("{group}_")) {
+            return format!("{group} {child}");
+        }
+    }
+    name.replace('_', "-")
+}
+
+/// The commands the CLI must have: one per served verb, and the two that run
+/// locally. `help` is not a command; a bare `norn` and `--help` serve it.
+pub fn expected_cli_paths() -> Vec<String> {
+    let mut paths: Vec<String> = Verb::ALL.into_iter().map(cli_path_of).collect();
+    paths.extend(["serve".to_owned(), "mcp".to_owned()]);
+    paths.sort();
+    paths
+}

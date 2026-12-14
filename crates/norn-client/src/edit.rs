@@ -20,7 +20,7 @@ use super::usage;
     "edit"
 ))]
 pub(super) struct Edit {
-    /// Vault-relative document path with extension. Put a leading hyphen after --.
+    /// Vault-relative document path, including its extension. Put a leading hyphen after --.
     #[argument]
     document: String,
     /// Replace this exact text. It must occur once.
