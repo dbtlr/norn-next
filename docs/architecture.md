@@ -2377,6 +2377,54 @@ A request that never reached a host that
 could run it is 24 whatever it would have done. Host lifecycle and signal exits are
 separate.
 
+### CLI aliases
+
+An alias is a TOML array of strings under `[client.aliases]` in the channel's
+`config.toml`, one element per argument. Its first element names a command or
+another alias. Expansion never invokes a shell.
+
+```toml
+[client.aliases]
+tasks = ["find", "--eq", "type:task", "--eq", "project:$1"]
+```
+
+`norn tasks "Release notes" --limit 5` runs `find --eq type:task --eq "project:Release notes" --limit 5`.
+
+- **Positions.** `$1` to `$9` inside an element take the arguments immediately after
+  the alias, word for word, whatever they look like. The highest position an alias
+  uses is how many it consumes. Every lower position must appear, and a position may
+  repeat. `$$` writes a literal `$`, and any other `$` is itself. Substitution is one
+  pass over the definition and never reads the inserted text, so a value keeps its
+  spaces and its own `$`. The arguments after the consumed ones follow the alias's
+  elements in their typed order.
+- **Chains.** An alias may name another alias, which expands against the arguments
+  the first one produced, by the same rules. A chain that returns to an alias it
+  passed is reported with the chain in order. Expansion allows at most 32
+  aliases per invocation and 4 MiB of argument bytes per step.
+- **Built-ins win.** A built-in command skips alias lookup. A malformed alias
+  entry affects only expansions that reach it.
+- **Host settings.** The client always looks up aliases in its channel.
+  `--config PATH` selects host settings in either position. Switching that
+  path cannot change an alias's definition or supply approval.
+- **The same invocation.** The expanded words go through the one Loom grammar and
+  the command's own validation as if typed. `--yes` in a definition is the typed
+  flag. **Such an alias applies a plan without prompting.** Neither the alias nor
+  an output format grants approval otherwise, and `--dry-run` beside an alias's
+  `--yes` is the usage error the typed pair is.
+- **Local failures.** A missing argument, a gap in the positions, a definition that
+  is not an array of strings or does not start with a command or alias name, a loop
+  and exceeding either limit each exit 2 before any host is contacted.
+  When the alias table is valid or absent, a word with no matching alias
+  gets Loom's usual unknown-command diagnostic. A malformed table gives
+  every unknown root word the table diagnostic (exit 2). If the channel
+  settings file cannot be read or parsed, lookup reports that failure
+  instead (exit 1).
+
+Loom hands an unknown root word and its arguments to the alias middleware.
+If it names an alias, the middleware expands the whole chain. The same
+application then parses the result with the original leading options.
+Only this final run dispatches.
+
 ### CLI doctor
 
 `doctor` reports on the installation and the registry. For the installation, the
@@ -3520,6 +3568,8 @@ defaults:
 | `[serve]` | `request_log` | off | Whether the server log carries request lines |
 
 `norn serve` reads every key at start; until the first release a key may still be renamed without a migration.
+The client reads `[client.aliases]` when looking up an unknown root command,
+as [CLI aliases](#cli-aliases) describes. The host ignores `[client]`.
 
 - **The host reads the file and never writes it**, so a person's comments and layout
   survive. No verb rewrites it.

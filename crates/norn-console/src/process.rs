@@ -22,6 +22,14 @@ pub fn options() -> RunOptions {
     RunOptions::new().process(Arc::new(Embedded(process_handle(fields))))
 }
 
+/// The real process with `argv` in place of its own words, for a run whose
+/// words an earlier run of the same grammar arranged.
+pub fn options_with_argv(argv: Vec<OsString>) -> RunOptions {
+    RunOptions::new().process(Arc::new(Embedded(process_handle(
+        ProcessFields::new().argv(argv),
+    ))))
+}
+
 struct Embedded(Arc<dyn ProcessHandle>);
 struct ExternalSignals;
 

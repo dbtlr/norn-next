@@ -328,9 +328,10 @@ For a migration, a previewed plan sits at `report.plan` inside the
 `norn doctor` reports on this machine's installation and the
 registry's health as the running host sees it. The installation half checks
 that the config directory and the token file are present and that a verified
-host answers at the endpoint. The registry half shows registration problems,
-such as a missing root or two names sharing one root, each vault's state, and
-each vault's search engine.
+host answers at the endpoint. The registry report counts vaults in each
+state, lists vaults needing attention, and shows each vault's search engine
+health. It also flags problems such as a missing root or two names sharing
+one root.
 
 ```sh
 norn doctor
@@ -342,6 +343,28 @@ host running, it still reports the installation, says why the registry report
 is unavailable and exits 24. A lost connection after verification keeps the
 installation results and reports why the registry check failed. A reported
 registry exits 0 even when it names problems.
+
+## Command aliases
+
+Define shortcuts in the channel's `config.toml`. Each array element is one
+argument. The first names a built-in command or another alias.
+
+```toml
+[client.aliases]
+tasks = ["find", "--eq", "type:task", "--eq", "project:$1"]
+mark = ["set", "$1", "--set", "status=done"]
+finish = ["mark", "$1", "--yes"]
+```
+
+`norn tasks "Release notes" --limit 5` keeps the project name together and
+forwards `--limit 5`. Use `$1` through `$9` without gaps and `$$` for a literal
+dollar sign. Each link in a chain uses its own arguments. Built-in names take
+precedence. The CLI reports loops before contacting the host.
+
+**An alias that includes `--yes` can write without prompting.** Here,
+`norn finish notes.md` applies the change directly. `norn mark notes.md`
+uses the normal preview and approval rules. Changing host settings with
+`--config` leaves the channel's alias definitions unchanged.
 
 ## Help and connections
 

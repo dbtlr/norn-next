@@ -6,6 +6,9 @@ use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod aliases;
+pub use aliases::{AliasEntry, ClientAliases};
+
 /// Resolved endpoint and serving resource limits, with recoverable knobs defaulted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServingSettings {
@@ -106,28 +109,45 @@ impl ServingSettings {
         source: SettingsSource<'_>,
         port: Option<NonZeroU16>,
     ) -> Result<(Self, Vec<SettingsWarning>), SettingsError> {
-        let default = dirs.config_dir().join("config.toml");
-        let (path, optional) = match source {
-            SettingsSource::ChannelDefault => (default.as_path(), true),
-            SettingsSource::Explicit(path) => (path, false),
-        };
-        let bytes = crate::file::read_settings(path, optional).map_err(|e| {
-            refusal(
-                path,
-                None,
-                format!("{e}; provide a readable regular settings file of at most 1 MiB"),
-            )
-        })?;
-        let ephemeral = crate::file::ephemeral_range();
-        // An absent file is every default, and the resolved port is still
-        // judged against the ephemeral range, the same as a file's would be.
-        let Some(bytes) = bytes else {
-            return parse_with("", path, port, ephemeral);
-        };
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| refusal(path, None, "save the settings file as UTF-8 TOML"))?;
-        parse_with(text, path, port, ephemeral)
+        let (path, text) = settings_text(dirs, source)?;
+        parse_with(&text, &path, port, crate::file::ephemeral_range())
     }
+}
+
+/// The text of the settings file `source` selects, and its path. An absent
+/// channel default reads as empty text, every default.
+fn settings_text(
+    dirs: &ConfigDirs,
+    source: SettingsSource<'_>,
+) -> Result<(PathBuf, String), SettingsError> {
+    let default = dirs.config_dir().join("config.toml");
+    let (path, optional) = match source {
+        SettingsSource::ChannelDefault => (default.as_path(), true),
+        SettingsSource::Explicit(path) => (path, false),
+    };
+    let bytes = crate::file::read_settings(path, optional).map_err(|e| {
+        refusal(
+            path,
+            None,
+            format!("{e}; provide a readable regular settings file of at most 1 MiB"),
+        )
+    })?;
+    let Some(bytes) = bytes else {
+        return Ok((path.to_path_buf(), String::new()));
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| refusal(path, None, "save the settings file as UTF-8 TOML"))?;
+    Ok((path.to_path_buf(), text))
+}
+
+/// `text` as a TOML table, or the refusal naming the line that does not parse.
+fn parse_table(text: &str, path: &Path) -> Result<toml::Table, SettingsError> {
+    text.parse::<toml::Table>().map_err(|e| {
+        let line = e
+            .span()
+            .map(|s| text[..s.start].bytes().filter(|b| *b == b'\n').count() + 1);
+        refusal(path, line, format!("repair the TOML syntax: {e}"))
+    })
 }
 
 fn duration(text: &str) -> Option<Duration> {
@@ -177,12 +197,7 @@ fn parse_with(
     port: Option<NonZeroU16>,
     ephemeral: Option<(u16, u16)>,
 ) -> Result<(ServingSettings, Vec<SettingsWarning>), SettingsError> {
-    let table = text.parse::<toml::Table>().map_err(|e| {
-        let line = e
-            .span()
-            .map(|s| text[..s.start].bytes().filter(|b| *b == b'\n').count() + 1);
-        refusal(path, line, format!("repair the TOML syntax: {e}"))
-    })?;
+    let table = parse_table(text, path)?;
     let mut settings = ServingSettings::default();
     let mut warnings = Vec::new();
     for (name, value) in table {

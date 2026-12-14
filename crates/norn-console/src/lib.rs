@@ -2,7 +2,7 @@
 //! Presentation policy shared by commands. All output goes through Loom.
 
 mod process;
-pub use process::options;
+pub use process::{options, options_with_argv};
 
 pub use loomcli_plugins::help::extension::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 pub use loomcli_plugins::help::help;
