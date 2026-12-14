@@ -359,7 +359,10 @@ impl Setting<'_> {
                     // explicit or suggested name under --yes is never replaced.
                     if consent == Consent::Prompted
                         && self.explicit.is_none()
-                        && let ErrorDetail::AlreadyServed { suggested_name, .. } = error.detail()
+                        && let ErrorDetail::AlreadyServed {
+                            suggested_name: Some(suggested_name),
+                            ..
+                        } = error.detail()
                     {
                         self.ctx.out.warn(literal(error.message())).await?;
                         match self.choose(link, suggested_name).await? {
@@ -486,7 +489,11 @@ impl Setting<'_> {
 
     /// The exact command registering under the host's next suggestion.
     fn taken(&self, error: &ErrorEnvelope) -> Option<String> {
-        let ErrorDetail::AlreadyServed { suggested_name, .. } = error.detail() else {
+        let ErrorDetail::AlreadyServed {
+            suggested_name: Some(suggested_name),
+            ..
+        } = error.detail()
+        else {
             return None;
         };
         let command = select::setup_command(

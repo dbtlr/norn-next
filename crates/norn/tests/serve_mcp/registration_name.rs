@@ -33,9 +33,27 @@ fn refused_with(envelope: Value) -> VaultName {
     let envelope: ErrorEnvelope = serde_json::from_value(envelope.clone())
         .unwrap_or_else(|error| panic!("not an envelope: {error}: {envelope}"));
     match envelope.detail() {
-        ErrorDetail::AlreadyServed { suggested_name, .. } => suggested_name.clone(),
+        ErrorDetail::AlreadyServed { suggested_name, .. } => suggested_name
+            .clone()
+            .expect("a different root keeps its suggestion"),
         other => panic!("refused with {other:?}"),
     }
+}
+
+/// Whether an envelope is `host/already-served` carrying no suggestion.
+fn repeat_without_suggestion(envelope: &Value) -> bool {
+    let envelope: ErrorEnvelope = serde_json::from_value(envelope.clone()).unwrap();
+    matches!(
+        envelope.detail(),
+        ErrorDetail::AlreadyServed {
+            suggested_name: None,
+            ..
+        }
+    ) && !envelope_text(&envelope).contains("suggested_name")
+}
+
+fn envelope_text(envelope: &ErrorEnvelope) -> String {
+    serde_json::to_string(envelope).unwrap()
 }
 
 /// An unregistered directory's resolution and a register refused over a taken
@@ -87,5 +105,17 @@ fn native_wire_and_mcp_clients_read_one_suggestion_from_the_host() {
         refused_with(over_mcp["structuredContent"]["error"].clone()),
         wire_suggestion,
         "the conflict suggests what the resolution did, on both surfaces"
+    );
+
+    // An exact repeat is the same refusal with no suggestion, on both surfaces.
+    let repeat = json!({"registration": {"name": "my-notes", "root": taken}});
+    let (status, refused) = native("vault_register", repeat.clone());
+    assert_eq!(status, 409, "{refused}");
+    assert!(repeat_without_suggestion(&refused), "{refused}");
+    let over_mcp = mcp.call("vault_register", repeat);
+    assert_eq!(over_mcp["isError"], true, "{over_mcp}");
+    assert!(
+        repeat_without_suggestion(&over_mcp["structuredContent"]["error"]),
+        "{over_mcp}"
     );
 }

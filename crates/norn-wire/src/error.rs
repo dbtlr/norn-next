@@ -375,7 +375,8 @@ pub enum ReasonCode {
     HostRegistrationChanged,
     /// `host/already-served` — the host serves, or the registry file records,
     /// a registration under this name, so nothing was registered over it. The
-    /// detail is the name and the name the host suggests instead.
+    /// detail is the name and, unless the request repeats that registration's
+    /// root, the name the host suggests instead.
     #[serde(rename = "host/already-served")]
     HostAlreadyServed,
     /// `host/entry-held` — the entry is holding something, or something is
@@ -870,7 +871,8 @@ pub enum ErrorDetail {
         name: VaultName,
     },
     /// The detail of `host/already-served`: the name already in service,
-    /// and the one the host suggests registering under instead.
+    /// and, unless the request repeats the registration that name already
+    /// stands for, the one the host suggests registering under instead.
     #[serde(rename = "host/already-served")]
     #[non_exhaustive]
     AlreadyServed {
@@ -880,8 +882,12 @@ pub enum ErrorDetail {
         /// the refusal was made, and never the refused name itself. It
         /// follows the rule a `vault resolve` of an unregistered directory
         /// suggests by, so a suggestion another registration took first is
-        /// refused carrying the next one.
-        suggested_name: VaultName,
+        /// refused carrying the next one. Absent when the request names the
+        /// root the name already serves or the registry file records under
+        /// it, judged by filesystem identity and not by spelling: that is a
+        /// repeat of the registration, which needs no second name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggested_name: Option<VaultName>,
     },
     /// The detail of `host/entry-held`: the name whose entry is held.
     #[serde(rename = "host/entry-held")]
@@ -1279,8 +1285,9 @@ impl ErrorDetail {
     }
 
     /// The detail of `host/already-served`, for the `name` already in
-    /// service and the `suggested_name` the host offers instead.
-    pub const fn already_served(name: VaultName, suggested_name: VaultName) -> Self {
+    /// service and the `suggested_name` the host offers instead, none for an
+    /// exact repeat of the registration.
+    pub const fn already_served(name: VaultName, suggested_name: Option<VaultName>) -> Self {
         ErrorDetail::AlreadyServed {
             name,
             suggested_name,
@@ -1859,7 +1866,7 @@ pub(crate) mod tests {
             ),
             ReasonCode::HostAlreadyServed => ErrorDetail::already_served(
                 VaultName::new("notes").expect("a legal vault name"),
-                VaultName::new("notes-2").expect("a legal vault name"),
+                Some(VaultName::new("notes-2").expect("a legal vault name")),
             ),
             ReasonCode::HostEntryHeld => {
                 ErrorDetail::entry_held(VaultName::new("notes").expect("a legal vault name"))

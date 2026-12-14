@@ -261,3 +261,22 @@ fn read_head(stream: &mut std::net::TcpStream) -> String {
     }
     String::from_utf8(head).unwrap()
 }
+
+/// **The message for a registration still running at the bound claims only
+/// what a resend proves.** `host/already-served` without a suggested name
+/// says the name and root are registered, which an earlier registration with
+/// other settings also answers, so the message sends the caller to
+/// `vault list` for the settings and does not say the request took effect.
+#[test]
+fn the_registration_outcome_message_claims_only_what_a_resend_proves() {
+    let message = still_running(Verb::VaultRegister);
+    assert!(
+        message.contains("name and root are registered"),
+        "{message}"
+    );
+    assert!(message.contains("vault list"), "{message}");
+    assert!(
+        !message.contains("the earlier one took effect"),
+        "{message}"
+    );
+}
