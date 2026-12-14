@@ -144,6 +144,37 @@ fn registry_commands_round_trip_and_keep_name_refusals_typed() {
         "{text}"
     );
 
+    // A repeat of the registration answers the same refusal with no
+    // alternative to offer.
+    let out = cli(
+        &fixture,
+        port,
+        &["vault", "register", path_arg(&root), "--name", "notes"],
+        22,
+    );
+    let text = out.stderr_text();
+    assert!(
+        text.contains("already serves this directory") && !text.contains("--name '"),
+        "{text}"
+    );
+    let out = cli(
+        &fixture,
+        port,
+        &[
+            "vault",
+            "register",
+            path_arg(&root),
+            "--name",
+            "notes",
+            "--format",
+            "json",
+        ],
+        22,
+    );
+    let refusal = json_err(&out);
+    assert_eq!(refusal["error"]["code"], "host/already-served");
+    assert!(find_key(&refusal, "suggested_name").is_none(), "{refusal}");
+
     // The suggestion registers as offered.
     let out = cli(
         &fixture,

@@ -182,7 +182,8 @@ impl<O: EntryOps> Host<O> {
     /// A name the host serves, and a name the registry file already records
     /// — another writer's registration, which the file keeps as it is — are
     /// each refused `host/already-served`. The refusal carries an alternative
-    /// name chosen by [`VaultName::suggested`]. A root a served vault already
+    /// name chosen by [`VaultName::suggested`], unless the request repeats the
+    /// root that name serves or the file records under it. A root a served vault already
     /// reaches is refused `host/duplicate-root` naming
     /// every such vault beside this one, before anything is written — so an
     /// incumbent serving that root goes on serving it. That read is
@@ -528,8 +529,14 @@ pub(crate) fn unshared_schema(
 pub enum RecordRefusal {
     /// The file already records a registration under the name. The file is
     /// the durable record, so a registration another writer put there is not
-    /// replaced. The names come from the same locked read as the refusal.
-    AlreadyRecorded(Vec<VaultName>),
+    /// replaced. The names and the root the file records under the name come
+    /// from the same locked read as the refusal.
+    AlreadyRecorded {
+        /// Every name the file records.
+        names: Vec<VaultName>,
+        /// The root the file records under the refused name.
+        root: VaultRoot,
+    },
     /// The file could not be read or written.
     Unwritable(RegistryUnwritable),
 }
@@ -605,8 +612,8 @@ impl From<RetireRefusal> for RegistrationRefusal {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RegistrationRefusal {
     /// The set serves the name already, and suggests registering under this
-    /// name instead.
-    AlreadyServed(VaultName),
+    /// name instead, unless the request repeats the root the name serves.
+    AlreadyServed(Option<VaultName>),
     /// The entry holds something, or something holds it.
     Held,
     /// The entry stands on this park, and an edit does not withdraw one.
@@ -616,8 +623,9 @@ pub(crate) enum RegistrationRefusal {
     /// The name no longer serves the registration selected by the request.
     Changed,
     /// The registry file already records the name, and the host suggests
-    /// registering under this name instead.
-    AlreadyRecorded(VaultName),
+    /// registering under this name instead, unless the request repeats the
+    /// root the file records.
+    AlreadyRecorded(Option<VaultName>),
     /// Another registration already reaches the root. Every name here reaches
     /// it, the one asked for among them.
     DuplicateRoot(AliasConflict),
@@ -672,6 +680,13 @@ pub(crate) fn reaching<'a>(
 ) -> BTreeSet<VaultName> {
     let Ok(mut identities) = roots_by_identity(roots, |_, _| Ok::<(), Infallible>(()));
     identities.remove(&identity).unwrap_or_default()
+}
+
+/// Whether `requested` is a root that `standing` already names, by the
+/// identity of the directory each reaches and not by spelling. A standing root
+/// the filesystem cannot answer for repeats nothing.
+pub(crate) fn repeats_root(requested: Identity, standing: &VaultRoot) -> bool {
+    readable_root(standing).is_ok_and(|identity| identity == requested)
 }
 
 /// The name suggested in place of `refused`, a name a registration took:

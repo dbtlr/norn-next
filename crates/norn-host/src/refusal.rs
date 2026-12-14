@@ -218,9 +218,16 @@ impl RegistrationRefusal {
     pub(crate) fn answer(self, name: &VaultName) -> ErrorEnvelope {
         match self {
             RegistrationRefusal::AlreadyServed(suggested) => ErrorEnvelope::new(
-                format!(
-                    "this host already serves a vault under the name `{name}`. Try `{suggested}`."
-                ),
+                match &suggested {
+                    Some(suggested) => format!(
+                        "this host already serves a vault under the name `{name}`. Try \
+                         `{suggested}`."
+                    ),
+                    None => format!(
+                        "this host already serves this directory as a vault under the name \
+                         `{name}`."
+                    ),
+                },
                 ErrorDetail::already_served(name.clone(), suggested),
             ),
             RegistrationRefusal::Held => ErrorEnvelope::new(
@@ -234,10 +241,16 @@ impl RegistrationRefusal {
             RegistrationRefusal::UnknownVault => unknown_vault(name),
             RegistrationRefusal::Changed => registration_changed(name),
             RegistrationRefusal::AlreadyRecorded(suggested) => ErrorEnvelope::new(
-                format!(
-                    "the registry file already records a vault under the name `{name}`, and a \
-                     registration is not written over it. Try `{suggested}`."
-                ),
+                match &suggested {
+                    Some(suggested) => format!(
+                        "the registry file already records a vault under the name `{name}`, and \
+                         a registration is not written over it. Try `{suggested}`."
+                    ),
+                    None => format!(
+                        "the registry file already records this directory as a vault under the \
+                         name `{name}`."
+                    ),
+                },
                 ErrorDetail::already_served(name.clone(), suggested),
             ),
             RegistrationRefusal::DuplicateRoot(conflict) => duplicate_registration(name, &conflict),
@@ -1186,13 +1199,13 @@ mod registration_tests {
     fn a_taken_name_refuses_carrying_its_suggestion_and_a_held_entry_refuses_as_held() {
         for (refusal, expected, mentions) in [
             (
-                RegistrationRefusal::AlreadyServed(name("notes-2")),
-                ErrorDetail::already_served(name("notes"), name("notes-2")),
+                RegistrationRefusal::AlreadyServed(Some(name("notes-2"))),
+                ErrorDetail::already_served(name("notes"), Some(name("notes-2"))),
                 &["notes", "notes-2"][..],
             ),
             (
-                RegistrationRefusal::AlreadyRecorded(name("notes-2")),
-                ErrorDetail::already_served(name("notes"), name("notes-2")),
+                RegistrationRefusal::AlreadyRecorded(Some(name("notes-2"))),
+                ErrorDetail::already_served(name("notes"), Some(name("notes-2"))),
                 &["notes", "notes-2"][..],
             ),
             (

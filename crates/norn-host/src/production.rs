@@ -2853,13 +2853,14 @@ impl EntryOps for ProductionEntryOps {
     fn record(&self, registration: &Registration) -> Result<(), RecordRefusal> {
         let mut conflict = None;
         let recorded = norn_config::registry::mutate(&self.dirs, |registry| {
-            if registry.get(&registration.name).is_some() {
+            if let Some(recorded) = registry.get(&registration.name) {
                 // The same locked read that refused the write can rule out
                 // every other name recorded since this host started. Keep
                 // the refusal even if re-rendering the file fails to sync.
-                conflict = Some(RecordRefusal::AlreadyRecorded(
-                    registry.entries().map(|entry| entry.name.clone()).collect(),
-                ));
+                conflict = Some(RecordRefusal::AlreadyRecorded {
+                    names: registry.entries().map(|entry| entry.name.clone()).collect(),
+                    root: recorded.root.clone(),
+                });
             } else {
                 registry.insert(registration.clone());
             }

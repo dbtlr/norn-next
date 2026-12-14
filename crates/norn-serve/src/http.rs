@@ -782,13 +782,17 @@ fn outcome_unknown_envelope() -> ErrorEnvelope {
 
 /// The `serve/outcome-unknown` message for a synchronous mutation still
 /// running when the drain reached its bound: whether it took effect is not
-/// known, and what a resend answers says which it was, or a read-back does.
+/// known, and the message says what a resend's answer proves and what to
+/// read back. A resent registration proves only that its name and root are
+/// registered, which a registration made before with other settings also
+/// answers.
 fn still_running(verb: Verb) -> &'static str {
     match verb {
         Verb::VaultRegister => {
             "the host stopped while this registration was running, so whether it took effect is \
-             not known; send it again — a resend answering host/already-served means the \
-             earlier one took effect — or read it back with vault list"
+             not known; send it again — a resend answering host/already-served without a \
+             suggested name means that name and root are registered, by this request or one \
+             before it — and read the registration's settings back with vault list"
         }
         Verb::VaultUnregister => {
             "the host stopped while this unregistration was running, so whether it took effect \

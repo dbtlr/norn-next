@@ -164,7 +164,11 @@ fn suggestion(
     registration: &Registration,
     globals: &Globals,
 ) -> Option<String> {
-    let ErrorDetail::AlreadyServed { suggested_name, .. } = error.detail() else {
+    let ErrorDetail::AlreadyServed {
+        suggested_name: Some(suggested_name),
+        ..
+    } = error.detail()
+    else {
         return None;
     };
     if !norn_console::copyable(registration.root.as_str())

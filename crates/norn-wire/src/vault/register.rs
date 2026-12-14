@@ -6,8 +6,10 @@
 //! second to know whether the vault it just registered is serving yet.
 //!
 //! The refusals are the host's: `host/already-served` where the name is
-//! already registered, `host/duplicate-root` where another registration
-//! already reaches that root, `host/shared-schema` where the schema file the
+//! already registered (with a suggested name, unless the request repeats the
+//! root the name already serves or the registry file records under it, which
+//! carries none), `host/duplicate-root` where another registration already
+//! reaches that root, `host/shared-schema` where the schema file the
 //! registration would be served under is the file another registration uses,
 //! `host/registry-unwritable` where the registry
 //! file could not be read or replaced, and `host/entry-untrusted` where the root

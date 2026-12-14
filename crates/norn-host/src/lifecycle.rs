@@ -5618,7 +5618,8 @@ impl<O: EntryOps> Host<O> {
     /// schema file already in use is refused naming every registration that
     /// uses it. Write the file unless it already records the name, then
     /// change the set. Both name conflicts suggest an alternative under the
-    /// same lock. A refusal leaves the registry file and the serving set
+    /// same lock, unless the request repeats the root the name serves or the
+    /// file records under it. A refusal leaves the registry file and the serving set
     /// unchanged. Two registrations of one root cannot both find it unserved.
     /// The read of the served roots is best-effort — the classification the
     /// join runs is the authority, and what it finds is in the demand this answers.
@@ -5635,8 +5636,17 @@ impl<O: EntryOps> Host<O> {
                 shared.entries.names().into_iter().chain(recorded),
             )
         };
-        if shared.entries.get(&name).is_some() {
-            return Err(RegistrationRefusal::AlreadyServed(instead(Vec::new())));
+        // A repeat of the registration a name already stands for is answered
+        // without a suggestion: another name for the same root would be
+        // refused as a duplicate. A request whose root cannot be admitted
+        // repeats nothing.
+        let repeats = |standing: &norn_config::registry::VaultRoot| {
+            crate::registry::admitted(registration.clone())
+                .is_ok_and(|(_, identity)| crate::registry::repeats_root(identity, standing))
+        };
+        if let Some(serving) = shared.entries.get(&name) {
+            let suggestion = (!repeats(&serving.registration.root)).then(|| instead(Vec::new()));
+            return Err(RegistrationRefusal::AlreadyServed(suggestion));
         }
         let (admitted, identity) = crate::registry::admitted(registration)?;
         unclaimed_by_another(shared, &name, identity)?;
@@ -5645,8 +5655,10 @@ impl<O: EntryOps> Host<O> {
             .ops
             .record(&admitted)
             .map_err(|refused| match refused {
-                RecordRefusal::AlreadyRecorded(names) => {
-                    RegistrationRefusal::AlreadyRecorded(instead(names))
+                RecordRefusal::AlreadyRecorded { names, root } => {
+                    RegistrationRefusal::AlreadyRecorded(
+                        (!crate::registry::repeats_root(identity, &root)).then(|| instead(names)),
+                    )
                 }
                 RecordRefusal::Unwritable(unwritable) => {
                     RegistrationRefusal::RegistryUnwritable(unwritable)
@@ -12250,10 +12262,11 @@ mod tests {
                 )));
             }
             let mut registry = self.registry.lock().expect("registry poisoned");
-            if registry.contains_key(&registration.name) {
-                return Err(RecordRefusal::AlreadyRecorded(
-                    registry.keys().cloned().collect(),
-                ));
+            if let Some(recorded) = registry.get(&registration.name) {
+                return Err(RecordRefusal::AlreadyRecorded {
+                    names: registry.keys().cloned().collect(),
+                    root: recorded.root.clone(),
+                });
             }
             registry.insert(registration.name.clone(), registration.clone());
             Ok(())
@@ -29648,7 +29661,10 @@ mod tests {
                     .expect_err("a served name was registered over");
                 assert_eq!(
                     refusal.detail(),
-                    &ErrorDetail::already_served(name.clone(), VaultName::new("notes-2").unwrap())
+                    &ErrorDetail::already_served(
+                        name.clone(),
+                        Some(VaultName::new("notes-2").unwrap())
+                    )
                 );
                 assert_eq!(recorded(&ops, &name), None);
                 assert!(Arc::ptr_eq(
@@ -29676,7 +29692,10 @@ mod tests {
                     .expect_err("a recorded name was registered over");
                 assert_eq!(
                     refusal.detail(),
-                    &ErrorDetail::already_served(name.clone(), VaultName::new("joined-2").unwrap())
+                    &ErrorDetail::already_served(
+                        name.clone(),
+                        Some(VaultName::new("joined-2").unwrap())
+                    )
                 );
                 assert_eq!(recorded(&ops, &name), Some(theirs));
                 assert_eq!(listed(&host), Vec::<VaultName>::new());

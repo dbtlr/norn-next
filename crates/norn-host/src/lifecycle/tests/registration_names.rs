@@ -34,9 +34,9 @@ fn suggested_for(host: &Host<Arc<FakeOps>>, directory: &std::path::Path) -> Vaul
     }
 }
 
-/// The suggestion a refusal of `name` carries, which must be the taken-name
-/// refusal echoing `name`.
-fn refused_with(refusal: &ErrorEnvelope, refused: &VaultName) -> VaultName {
+/// The suggestion a refusal of `name` carries, none for an exact repeat, which
+/// must be the taken-name refusal echoing `name`.
+fn suggestion_of(refusal: &ErrorEnvelope, refused: &VaultName) -> Option<VaultName> {
     match refusal.detail() {
         ErrorDetail::AlreadyServed {
             name,
@@ -45,6 +45,50 @@ fn refused_with(refusal: &ErrorEnvelope, refused: &VaultName) -> VaultName {
         } if name == refused => suggested_name.clone(),
         other => panic!("`{refused}` was refused with {other:?}"),
     }
+}
+
+fn refused_with(refusal: &ErrorEnvelope, refused: &VaultName) -> VaultName {
+    suggestion_of(refusal, refused).expect("a different root keeps its suggestion")
+}
+
+/// The same name over the same directory, spelled two ways, is a repeat and
+/// carries no suggestion; the same name over another root keeps one. The file
+/// recording the name without the set serving it follows the same rule.
+#[test]
+fn an_exact_repeat_carries_no_suggestion_and_a_different_root_keeps_one() {
+    let ops = Arc::new(FakeOps::default());
+    let scratch = temp_base("registration-names-repeat");
+    let dir = |relative: &str| {
+        let path = scratch.root().join(relative);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
+    let root = dir("notes");
+    register(&host, &name("notes"), &root).unwrap();
+
+    let repeat = register(&host, &name("notes"), &root).expect_err("a repeat");
+    assert_eq!(suggestion_of(&repeat, &name("notes")), None);
+    let respelled =
+        register(&host, &name("notes"), &root.join("../notes/.")).expect_err("a repeat");
+    assert_eq!(
+        suggestion_of(&respelled, &name("notes")),
+        None,
+        "identity, not spelling"
+    );
+    let other = register(&host, &name("notes"), &dir("other")).expect_err("another root");
+    assert_eq!(suggestion_of(&other, &name("notes")), Some(name("notes-2")));
+
+    // Recorded by another writer, not served: the file's root decides.
+    let recorded = dir("recorded");
+    ops.registry.lock().unwrap().insert(
+        name("filed"),
+        RegistryEntry::new(name("filed"), VaultRoot::new(&recorded).unwrap()),
+    );
+    let repeat = register(&host, &name("filed"), &recorded).expect_err("recorded repeat");
+    assert_eq!(suggestion_of(&repeat, &name("filed")), None);
+    let other = register(&host, &name("filed"), &dir("elsewhere")).expect_err("recorded other");
+    assert!(suggestion_of(&other, &name("filed")).is_some());
 }
 
 /// An unregistered `My Notes` and a register refused over `my-notes` suggest

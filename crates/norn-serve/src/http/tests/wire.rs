@@ -87,7 +87,7 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
         (ErrorDetail::unknown_vault(name()), S::NOT_FOUND),
         (ErrorDetail::registration_changed(name()), S::CONFLICT),
         (
-            ErrorDetail::already_served(name(), VaultName::new("notes-2").unwrap()),
+            ErrorDetail::already_served(name(), Some(VaultName::new("notes-2").unwrap())),
             S::CONFLICT,
         ),
         (ErrorDetail::entry_held(name()), S::SERVICE_UNAVAILABLE),

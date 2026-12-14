@@ -429,9 +429,15 @@ fn a_resend_of_each_synchronous_mutation_answers_what_its_message_says() {
         let resent = (second.status, second.code(), json_of(&second));
         match verb {
             // A registration already made: the resend is refused as
-            // already served, which says the first took effect.
+            // already served with no suggested name, which says the name
+            // and root are registered.
             "vault_register" => {
                 assert_eq!((resent.0, resent.1.as_str()), (409, "host/already-served"));
+                assert!(
+                    resent.2["error"]["detail"].get("suggested_name").is_none(),
+                    "{}",
+                    resent.2
+                );
             }
             // An unregistration already made: the vault is unknown, which
             // says the first took effect.
