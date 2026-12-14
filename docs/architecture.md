@@ -43,16 +43,16 @@ Nothing streams a whole vault through RAM — not a walk, not a query, not a mut
 The invariant is *measured*, not asserted:
 
 - Full nightly/manual regression asserts peak memory at a realistic ~2k-document profile, alongside
-  size-independence pairs expressed as counts rather than clocks. Every child of the memory
-  lane first makes every mapping of its executable file wholly resident. Its attach, read and
-  plan ceilings then bound a child's peak minus the peak of a null child: the same binary
-  attaching a vault with no documents. Both children then hold the same executable pages,
-  which grow with the codebase rather than the vault, and the same runtime, so the difference
-  leaves them out. Each child reports its executable mappings' residency, and a child whose
-  mappings are not wholly resident fails. A separate bar holds the null child's peak above
-  its code, the fixed cost of a host and an empty attach, and the attach and read pairs carry
-  a byte bar on the larger profile's peak above the smaller's. The soak lane's ceilings are
-  still whole-process peaks.
+  size-independence pairs expressed as counts rather than clocks. Every measured process of
+  the memory lane first makes every mapping of its executable file wholly resident. The
+  attach, read and plan ceilings run on a real `norn serve` and bound its peak minus the
+  peak of a null server: the same binary listening without a registration. Both then hold
+  the same executable pages, which grow with the codebase rather than the vault, and the
+  same runtime, so the difference leaves them out. Each reports its executable mappings'
+  residency, and one whose mappings are not wholly resident fails. In-process, a separate
+  bar holds a null child's peak above its code, the fixed cost of a host and an empty
+  attach. The attach and read pairs carry a byte bar on the larger profile's peak above
+  the smaller's. The soak lane's ceilings are still whole-process peaks.
 - The scheduled soak lane records three peak-memory readings each run, and they
   are separate gates with separate ceilings. One is what generating the ≥5k
   profile's tree costs, and its ceiling is authored. The second is the host's
@@ -1508,12 +1508,13 @@ apply reads each file it touches the per-target read budget for what its plan do
 file and no other file, commits one changeset, and mints at most one reader; a `set --where`'s
 selector costs the same at 300 documents as at 2000; and a mass delete through the host holds
 the Layer 3 per-key limit the store's own bar holds. In the memory lane, four `read-` bars
-hold one process that attached a bounded memory profile and ran the read mix through the host's
+hold a process that attached a bounded memory profile and ran the read mix through the host's
 read verbs: a find under a predicate, sorted and paged; a count by field; a get with suffix
 resolve; links-to and backlinks; a validate narrowed by a path part, which is
-findings-for-path; lexical search; and describe. Three bars hold whole-process peaks: the
-~2k-document profile's process to a ceiling on its peak above the null child's and to a ratio
-over the peak of the same attach without the reads, and the reading process at the
+findings-for-path; lexical search; and describe. Three bars hold whole-process peaks: a real
+serving process at both profiles to a ceiling on its peak above a null server's and, at the
+~2k-document profile, to a ratio over the peak of the same attach without the reads, and a
+`norn-host` test child at the
 ~2k-document profile to a byte bar over its peak at the 300-document profile. The kernel
 reports one peak per process, so they hold the highest peak any shape reached rather than
 each shape's own. The fourth reads the most the shapes raised the live heap above the attached host,
@@ -1522,16 +1523,15 @@ bounds in bytes how far the second reading may exceed the first: a shape that ke
 eight-byte id for every document while the find's pages are held fails it, even where the
 whole-process peak absorbs whole rows. The reading is a high-water, so a retention that
 stays under the find's pages is not seen. No query shape carries a timing bar. Three `plan-`
-bars hold one process that previews a `set --where`, a hub move with its cascade and a
-delete, and then applies each as previewed, because a plan's memory is its operations and a
-fixed record per target, never the vault. The heap the previews raise above the attached
-host, read before the first apply, is bounded in bytes across the two profiles at the read
-bar's resolution, so planning that keeps an eight-byte id for every document fails it. The
-heap the whole mix raises with its applies is bounded the same way but more coarsely, because
+bars hold one planning workload that previews a repair, a `set --where`, a hub move with its
+cascade and a delete, applies the last three as previewed and then applies the repair,
+because a plan's memory is its operations and a fixed record per target, never the vault.
+The heap the set, move and delete raise with their applies is bounded in bytes across the
+two profiles, as is the heap the repair's apply raises, more coarsely than the read bar, because
 an apply's publications reach the watcher's threads while it commits and move that reading by
 about 31 KB: it fails a retention from about 24 bytes a document, or about 43 where that
-excursion lands on the 300-document profile alone. The ~2k-document profile's process carries
-a ceiling on its peak above the null child's. Both heap readings are high-waters: memory planning builds and frees
+excursion lands on the 300-document profile alone. A real serving process running the same
+workload carries a ceiling on its peak above a null server's. Both heap readings are high-waters: memory planning builds and frees
 under its own peak, about 171 KB at these profiles, is not seen, and work proportional to the
 vault while planning is the counter lane's to refuse, which holds a `set --where`'s steps flat
 across the two scales. NORN-131 watches the high-water limit, as it does the read bar's.
@@ -1540,7 +1540,7 @@ across the two scales. NORN-131 watches the high-water limit, as it does the rea
 a second process of their own. Each compares a 4 MiB document's stretch with a 4 KiB one's in
 the same process, each under its own mark, so it needs nothing from the planning process; it
 is a separate process because the 4 MiB documents' freed allocations stay resident at the
-allocator's discretion and would set the planning process's peak, so its ceiling would measure
+allocator's discretion, so a resident-set reading of a process that held them would measure
 the allocator rather than the plans. **A move that changes no bytes holds no copy of its
 document once the vault has indexed it**: the heap the 4 MiB move's preview raises above its
 mark may exceed the 4 KiB move's by no more than one 64 KiB chunk of the streamed hash, and a
@@ -3202,7 +3202,9 @@ retire, so there is no keep-alive to wait out. The wire suite retains the
 readiness-retry, no-walk, transport and unchanged re-attach evidence.
 `serve_memory` measures attach, read and plan peaks through the measuring
 launcher, subtracting the minimum of three null servers of the same binary,
-listening without registrations. Once each server, null or measured, first
+listening without registrations. Each server is held to its work: every document
+of its tree attached, the read mix's eight pinned answers, and the targets each
+write of the shared planning workload (repair, set, move and delete) lands. Once each server, null or measured, first
 answers, the suite makes its executable wholly resident through
 `/proc/<pid>/mem`, and it checks that the executable is wholly resident at two
 sampled points, after that prefault and before SIGTERM. The code term is then
@@ -3212,7 +3214,9 @@ resident throughout the run: under memory pressure, pages reclaimed and faulted
 back between the samples could lower the recorded peak. Its 300- and 2,000-document pairs hold attach
 growth beside authored ceilings, and its ratios (the attach pair, and reads over
 attach) divide whole-process peaks, so the null's noise reaches neither term. Full regression's memory
-job adopts these cases and retains the in-process heap pairs.
+job adopts these cases. `norn-host`'s in-process memory suite keeps the heap pairs
+over the same read mix and planning workload, and the fixed cost of a host with an
+empty attach, which a server without a registration does not measure.
 
 **External MCP clients read the token file and cannot verify the host.** An HTTP MCP
 client reads the secret from the channel's token file, whose path and format are a

@@ -1,52 +1,215 @@
 //! Real serving-process peaks: the measuring launcher reaps the server,
 //! while the parent generates the fixture and drives the HTTP workload.
+//!
+//! **These are the resident-set bars for attach, read and plan.** Each subject
+//! is a real `norn serve` the parent drives over the wire, and each bar reads
+//! the server's own peak through testkit's measuring launcher. The in-process
+//! heap pairs that hold what a read or a plan keeps per document stay in
+//! `norn-host`'s `memory` suite, as does the fixed cost of an empty attach,
+//! which a listening server without a registration does not measure.
+//!
+//! **A reading is only a statement about work that happened.** Every measured
+//! server is held to a nonempty attachment of the documents its tree holds,
+//! the read mix to the rows each of its eight shapes answers, and the
+//! planning workload to the targets each of its writes lands, so a workload
+//! that was skipped, answered nothing or landed nothing fails rather than
+//! reading as a cheap one.
 #![allow(clippy::disallowed_methods)] // Generated trees and isolated child state.
 
 mod support;
 
+use norn_testkit::memory_plan;
 use norn_testkit::process::Run;
+use norn_wire::{
+    ApplyMode, ApplyParams, ApplyReport, AuthoredValue, Column, Confidence, CountParams,
+    CountReport, DeleteParams, DescribeParams, DescribeReport, Direction, DocumentPath,
+    FieldChange, FindParams, FindReport, GetParams, GetReport, GroupKey, MoveParams, MoveSubject,
+    PlanDocument, Predicate, RepairParams, ResolutionTarget, ResolvedPlan, SearchParams,
+    SearchReport, SetParams, Sort, SortKey, ValidateParams, ValidateReport, VaultAddress,
+    VaultAnswer, WriteTarget,
+};
 use serde_json::json;
+use std::path::Path;
 use std::time::Duration;
-use support::{Fixture, exchange, free_port};
+use support::{Fixture, exchange_within, free_port};
 
-fn call(port: u16, bearer: &str, verb: &str, body: serde_json::Value) -> serde_json::Value {
-    let reply = exchange(
+/// The seed every subject's tree is generated from, as `norn-host`'s memory
+/// suite generates its own.
+const SEED: u64 = 7;
+
+/// The schema the attach and read subjects attach under: the minimal schema
+/// and a tag vocabulary that leaves two of the generated tags out and reports
+/// them, so the validate shape has findings to page over.
+const READ_SCHEMA: &str = "version: 1\ntags:\n  declared: [research, writing, infra, reading, personal, planning, review, reference]\n  undeclared: report\n";
+
+/// The document the parent's first request names, which starts the attach,
+/// and the one document linking it by its bare stem. Both stand at the root
+/// of every subject's tree, beside the generated documents.
+const PROBE: &str = "memory-gate-probe.md";
+const PROBE_STEM: &str = "memory-gate-probe";
+const REFERRER: &str = "memory-gate-referrer.md";
+const PROBED: usize = 2;
+
+/// How long one request may take to answer: a runaway bound, far above any
+/// answer at these profiles.
+const ANSWER_WITHIN: Duration = Duration::from_secs(60);
+
+/// What a measured server does once it first answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Workload {
+    /// Nothing: no vault is registered.
+    Null,
+    /// Attach the tree and wait for Ready.
+    Attach,
+    /// Attach, then run the read mix.
+    Read,
+    /// Attach the tree with the planning workload planted, then preview and
+    /// apply every write of it.
+    Plan,
+}
+
+impl Workload {
+    fn name(self) -> &'static str {
+        match self {
+            Workload::Null => "null",
+            Workload::Attach => "attach",
+            Workload::Read => "read",
+            Workload::Plan => "plan",
+        }
+    }
+}
+
+/// How many pages the read mix's find reads through its cursor, and the page
+/// every shape is bounded at.
+const READ_PAGES: usize = 8;
+const PAGE: u32 = 25;
+
+/// What each shape of the read mix answers, in the order it runs, at either
+/// profile: rows for a page, the documents a links-to count tallies, one for a
+/// record. The trees are generated from [`SEED`] and the requests are fixed,
+/// so every answer is a known number, and a shape skipped, swapped for a
+/// cheaper one or answered short reports a number other than its own. The
+/// count groups the six generated types and the probe and referrer, which
+/// carry none, as a seventh.
+const READ_ANSWERS: [(&str, usize); 8] = [
+    ("find", READ_PAGES * PAGE as usize),
+    ("count", 7),
+    ("get", 1),
+    ("links-to", 1),
+    ("backlinks", 1),
+    ("validate", PAGE as usize),
+    ("search", PAGE as usize),
+    ("describe", 15),
+];
+
+/// One wire request, held to a 200 answer.
+fn call(port: u16, bearer: &str, verb: &str, body: &impl serde::Serialize) -> serde_json::Value {
+    let reply = exchange_within(
         port,
         "POST",
         &format!("/v1/wire/{verb}"),
         Some(bearer),
-        &serde_json::to_vec(&body).unwrap(),
+        &serde_json::to_vec(body).unwrap(),
+        ANSWER_WITHIN,
     );
     assert_eq!(reply.status, 200, "{verb}: {}", reply.body_text());
     serde_json::from_slice(&reply.body).unwrap()
 }
 
+/// A read verb's report, held to every part of the request applied: a part
+/// it could not apply is answered unsatisfied rather than refused, so an
+/// answer with one is a shape that did not run as asked.
+fn read<R: serde::de::DeserializeOwned>(
+    port: u16,
+    bearer: &str,
+    shape: &str,
+    verb: &str,
+    params: &impl serde::Serialize,
+) -> R {
+    let answer: VaultAnswer<R> = serde_json::from_value(call(port, bearer, verb, params))
+        .unwrap_or_else(|problem| panic!("the {shape} shape's answer: {problem}"));
+    assert!(
+        answer.unsatisfied.is_empty(),
+        "the {shape} shape left parts unapplied: {:?}",
+        answer.unsatisfied
+    );
+    answer.report
+}
+
+/// A write verb's report.
+fn write(port: u16, bearer: &str, verb: &str, params: &impl serde::Serialize) -> ApplyReport {
+    let answer = call(port, bearer, verb, params);
+    serde_json::from_value(answer["report"].clone())
+        .unwrap_or_else(|problem| panic!("the {verb} answer {answer}: {problem}"))
+}
+
+/// The plan a write verb's preview answered.
+fn previewed(port: u16, bearer: &str, verb: &str, params: &impl serde::Serialize) -> ResolvedPlan {
+    memory_plan::previewed(verb, write(port, bearer, verb, params))
+        .unwrap_or_else(|problem| panic!("{problem}"))
+}
+
+/// How many documents the vault derives that `predicates` admit.
+fn documents(
+    port: u16,
+    bearer: &str,
+    address: &VaultAddress,
+    predicates: impl IntoIterator<Item = Predicate>,
+) -> usize {
+    let tallies: CountReport = read(
+        port,
+        bearer,
+        "document count",
+        "count",
+        &CountParams::new(address.clone()).with_predicates(predicates),
+    );
+    tallied(&tallies)
+}
+
+/// The documents a count's rows tally.
+fn tallied(report: &CountReport) -> usize {
+    let tallied: u64 = report.rows.iter().map(|tally| tally.count).sum();
+    usize::try_from(tallied).unwrap()
+}
+
+/// Lay `workload`'s tree for `profile` at `root`, and hand back how many
+/// documents it holds.
+fn lay_out(root: &Path, profile: &str, workload: Workload) -> usize {
+    let generated = norn_fixtures::Profile::by_name(profile).unwrap();
+    norn_fixtures::generate(&generated, SEED, root).unwrap();
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    std::fs::write(root.join(PROBE), "---\nstatus: draft\n---\n# Probe\nbody\n").unwrap();
+    std::fs::write(
+        root.join(REFERRER),
+        format!("# Referrer\n[[{PROBE_STEM}]]\n"),
+    )
+    .unwrap();
+    if workload == Workload::Plan {
+        memory_plan::plant(root).unwrap();
+        generated.docs + PROBED + memory_plan::PLANTED
+    } else {
+        std::fs::write(root.join(".norn/schema.yaml"), READ_SCHEMA).unwrap();
+        generated.docs + PROBED
+    }
+}
+
 /// Generation, installation and HTTP-client allocations belong to the parent,
 /// never to the measured child. A null child uses exactly the same executable
 /// and launcher and reaches listening without registering any vault.
-fn peak(profile: Option<&str>, workload: &str) -> u64 {
+///
+/// **The bars hold only for the build they were authored on**: the guard
+/// refuses an optimized build or a profile override before anything runs, as
+/// it does for every memory lane's children.
+fn peak(profile: Option<&str>, workload: Workload) -> u64 {
+    norn_testkit::build_subject::check_current_unoptimized()
+        .unwrap_or_else(|message| panic!("{message}"));
+    assert_eq!(profile.is_none(), workload == Workload::Null);
     let fixture = Fixture::new("serve-memory");
     let root = fixture.sandbox.work_dir().join("vault");
-    if let Some(profile) = profile {
-        norn_fixtures::generate(&norn_fixtures::Profile::by_name(profile).unwrap(), 7, &root)
-            .unwrap();
-        std::fs::create_dir_all(root.join(".norn")).unwrap();
-        std::fs::write(root.join(".norn/schema.yaml"), "version: 1\ntags:\n  declared: [research, writing, infra, reading, personal, planning, review, reference]\n  undeclared: report\n").unwrap();
-        std::fs::write(
-            root.join("memory-gate-probe.md"),
-            "---\nstatus: draft\n---\n# Probe\nbody\n",
-        )
-        .unwrap();
-    }
-    if profile.is_some() {
-        std::fs::write(
-            root.join("memory-gate-referrer.md"),
-            "# Referrer\n[[memory-gate-probe]]\n",
-        )
-        .unwrap();
-    }
+    let laid = profile.map(|profile| lay_out(&root, profile, workload));
     let port = free_port();
     let mut resident = None;
+    let mut failed = None;
     let result = Run::new(&fixture.sandbox, &fixture.binary)
         .args(["serve", "--port", &port.to_string()])
         .deadline(Duration::from_secs(240))
@@ -55,101 +218,358 @@ fn peak(profile: Option<&str>, workload: &str) -> u64 {
             // is before the host leaves its start, and a SIGTERM in that window
             // ends the start with exit 1. Only an answered request proves the
             // host is serving; an unauthenticated one costs it the least.
-            support::eventually("serve listening", || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
-            assert_eq!(exchange(port, "GET", "/", None, b"").status, 401, "the host answers before it is measured");
+            support::eventually("serve listening", || {
+                std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+            });
+            assert_eq!(
+                support::exchange(port, "GET", "/", None, b"").status,
+                401,
+                "the host answers before it is measured"
+            );
             let prefaulted = prefault_the_server(group);
+            // A failed workload is kept as its payload and raised once the
+            // server is stopped: a panic here would unwind before SIGTERM, and
+            // the launcher's waiter would hold the still-listening server until
+            // its deadline. The same holds for a prefault or final-reading
+            // failure, kept as a result below.
             let bearer = fixture.default_bearer();
-            if profile.is_some() {
-                call(port, &bearer, "vault_register", json!({"registration":{"name":"notes", "root":root}}));
-                let address = norn_wire::VaultAddress::name(norn_wire::VaultName::new("notes").unwrap());
-                let get = norn_wire::GetParams::new(address.clone(), norn_wire::ResolutionTarget::new("memory-gate-probe.md").unwrap());
-                call(port, &bearer, "get", serde_json::to_value(&get).unwrap());
-                let until = std::time::Instant::now() + Duration::from_secs(180);
-                loop {
-                    let status = call(port, &bearer, "vault_status", json!({"vault":address}));
-                    if status["status"]["published"]["state"]["state"] == "ready" { break; }
-                    assert!(std::time::Instant::now() < until, "attachment did not reach Ready: {status}");
-                    std::thread::sleep(Duration::from_millis(20));
+            failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(laid) = laid {
+                    run(port, &bearer, &root, laid, workload);
                 }
-                if workload == "read" {
-                    use norn_wire::{Column, Direction, FindParams, Predicate, ResolutionTarget, Sort, SortKey};
-                    let find = FindParams::new(address.clone())
-                        .with_predicates([Predicate::not_equal_to("type", "meeting")])
-                        .with_columns([Column::fields(), Column::tags(), Column::links()])
-                        .with_sort(Sort::new(SortKey::field("created"), Direction::Descending))
-                        .with_limit(25);
-                    let mut after = None;
-                    let mut found = 0;
-                    for _ in 0..8 {
-                        let mut page = find.clone();
-                        if let Some(cursor) = after.take() { page = page.with_after(cursor); }
-                        let answer = call(port, &bearer, "find", serde_json::to_value(page).unwrap());
-                        assert!(answer["unsatisfied"].as_array().is_none_or(Vec::is_empty), "{answer}");
-                        found += answer["report"]["page"]["rows"].as_array().unwrap().len();
-                        after = serde_json::from_value(answer["report"]["page"]["next"].clone()).unwrap();
-                        if after.is_none() { break; }
-                    }
-                    assert_eq!(found, 200, "eight full find pages ran");
-                    let target = || ResolutionTarget::new("memory-gate-probe.md").unwrap();
-                    for (shape, verb, params) in [
-                        ("count", "count", serde_json::to_value(norn_wire::CountParams::new(address.clone()).with_by([norn_wire::GroupKey::field("type")]).with_limit(25)).unwrap()),
-                        ("get", "get", serde_json::to_value(&get).unwrap()),
-                        ("links-to", "count", serde_json::to_value(norn_wire::CountParams::new(address.clone()).with_predicates([Predicate::links_to(target())])).unwrap()),
-                        ("backlinks", "find", serde_json::to_value(FindParams::new(address.clone()).with_predicates([Predicate::links_to(target())]).with_limit(25)).unwrap()),
-                        ("validate", "validate", serde_json::to_value(norn_wire::ValidateParams::new(address.clone()).with_limit(25)).unwrap()),
-                        ("search", "search", serde_json::to_value(norn_wire::SearchParams::new(address.clone(), "baseline").with_limit(25)).unwrap()),
-                        ("describe", "describe", serde_json::to_value(norn_wire::DescribeParams::new(address.clone()).with_limit(25)).unwrap()),
-                    ] {
-                        let answer = call(port, &bearer, verb, params);
-                        assert!(answer["unsatisfied"].as_array().is_none_or(Vec::is_empty), "{shape}: {answer}");
-                        if shape == "links-to" {
-                            let counted: u64 = answer["report"]["rows"].as_array().unwrap().iter().map(|row| row["count"].as_u64().unwrap()).sum();
-                            assert_eq!(counted, 1, "the planted link is counted");
-                        } else if shape == "backlinks" {
-                            let rows = answer["report"]["page"]["rows"].as_array().unwrap();
-                            assert_eq!(rows.len(), 1);
-                            assert_eq!(rows[0]["path"], "memory-gate-referrer.md");
-                        } else if shape == "get" {
-                            assert_eq!(answer["report"]["document"]["path"], "memory-gate-probe.md");
-                        } else if shape == "count" {
-                            assert!(answer["report"]["rows"].as_array().unwrap().len() >= 6, "all six generated document types are grouped");
-                        } else if shape == "search" || shape == "validate" {
-                            assert_eq!(answer["report"]["page"]["rows"].as_array().unwrap().len(), 25, "{shape} filled its page");
-                        } else if shape == "describe" {
-                            assert_eq!(answer["report"]["rows"].as_array().unwrap().len(), 15, "all fixture facets answered");
-                        }
-                    }
-                } else if workload == "plan" {
-                    let answer = call(port, &bearer, "set", json!({"vault":address, "mode":"preview", "path":"memory-gate-probe.md", "changes":[{"change":"set", "field":"status", "value":"done"}]}));
-                    assert!(answer.to_string().contains("resolved"), "a plan was actually built: {answer}");
-                }
-            }
-            // Keep a prefault or final-reading failure as a result: a panic
-            // here would unwind before SIGTERM, and the launcher's waiter
-            // would then hold the still-listening server until its deadline.
+            }))
+            .err();
             let measured = prefaulted.map(|prefaulted| {
                 let (server, after_prefault) = prefaulted?;
                 let at_end = norn_testkit::image::residency_of(server)
                     .map_err(|error| format!("reading the final residency: {error}"))?
                     .ok_or_else(|| "the final residency is not reported".to_owned())?;
-                norn_testkit::image::ResidencyReport { after_prefault, at_end }
-                    .wholly_resident()
+                norn_testkit::image::ResidencyReport {
+                    after_prefault,
+                    at_end,
+                }
+                .wholly_resident()
             });
             // SAFETY: this is the owned, still-running measuring group. Its
             // launcher shields SIGTERM and accounts for the server it reaps.
             assert_eq!(unsafe { libc::kill(-group, libc::SIGTERM) }, 0);
             resident = measured;
-        }).unwrap();
+        })
+        .unwrap();
+    if let Some(payload) = failed {
+        std::panic::resume_unwind(payload);
+    }
     result.assert_success();
+    let name = workload.name();
     if let Some(Err(problem)) = &resident {
-        panic!("serve {profile:?} {workload}: {problem}");
+        panic!("serve {profile:?} {name}: {problem}");
     }
     let resident = resident.and_then(Result::ok);
     eprintln!(
-        "serve {profile:?} {workload}: {} peak RSS bytes, executable {resident:?} bytes resident",
+        "serve {profile:?} {name}: {} peak RSS bytes, executable {resident:?} bytes resident",
         result.peak_rss_bytes
     );
     result.peak_rss_bytes
+}
+
+/// Register the tree at `root`, which holds `laid` documents, attach it, and
+/// run `workload` over it.
+///
+/// **The attachment is held to every document the tree holds**, counted once
+/// it is Ready, so a server that attached nothing, or a part of the tree, is
+/// not read as a cheap attach.
+fn run(port: u16, bearer: &str, root: &Path, laid: usize, workload: Workload) {
+    call(
+        port,
+        bearer,
+        "vault_register",
+        &json!({"registration":{"name":"notes", "root":root}}),
+    );
+    let address = VaultAddress::name(norn_wire::VaultName::new("notes").unwrap());
+    call(
+        port,
+        bearer,
+        "get",
+        &GetParams::new(address.clone(), ResolutionTarget::new(PROBE).unwrap()),
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(180);
+    loop {
+        let status = call(port, bearer, "vault_status", &json!({"vault":address}));
+        if status["status"]["published"]["state"]["state"] == "ready" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "attachment did not reach Ready: {status}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let attached = documents(port, bearer, &address, []);
+    assert_eq!(
+        attached, laid,
+        "the server attached {attached} of the tree's {laid} documents"
+    );
+    match workload {
+        Workload::Null | Workload::Attach => {}
+        Workload::Read => {
+            let answered = read_mix(port, bearer, &address);
+            assert_eq!(
+                answered, READ_ANSWERS,
+                "the read mix answered other than as pinned, so the peak is not a peak over the mix"
+            );
+        }
+        Workload::Plan => {
+            let landed = plan_mix(port, bearer, root, &address);
+            memory_plan::landed_as_pinned(&landed).unwrap_or_else(|problem| panic!("{problem}"));
+            let standing = documents(port, bearer, &address, []);
+            assert_eq!(
+                standing,
+                laid - 1,
+                "every planted document stands once the plans land, less the one deleted"
+            );
+        }
+    }
+}
+
+/// Run the read mix's eight shapes, each through its own wire request, and
+/// hand back the rows each answered, in [`READ_ANSWERS`] order.
+///
+/// The shapes are `norn-host`'s read mix: a find under a predicate, newest
+/// `created` first, paged through its cursor with each row carrying its
+/// fields, tags and links; a count grouped by `type`; a get of a bare stem,
+/// resolved as a suffix; a links-to count and a backlinks find narrowed to the
+/// documents linking that stem; a validate page narrowed by the path part of
+/// the first top-level directory the find read; a lexical search page; and a
+/// describe page of facets.
+fn read_mix(port: u16, bearer: &str, address: &VaultAddress) -> Vec<(&'static str, usize)> {
+    let mut answered = Vec::with_capacity(READ_ANSWERS.len());
+    let find = FindParams::new(address.clone())
+        .with_predicates([Predicate::not_equal_to("type", "meeting")])
+        .with_columns([Column::fields(), Column::tags(), Column::links()])
+        .with_sort(Sort::new(SortKey::field("created"), Direction::Descending))
+        .with_limit(PAGE);
+    let mut after = None;
+    let mut found = 0;
+    let mut directory = None;
+    for _ in 0..READ_PAGES {
+        let mut page = find.clone();
+        if let Some(cursor) = after.take() {
+            page = page.with_after(cursor);
+        }
+        let report: FindReport = read(port, bearer, "find", "find", &page);
+        found += report.page.rows.len();
+        directory = directory.or_else(|| {
+            report
+                .page
+                .rows
+                .iter()
+                .find_map(|row| row.path.as_str().split_once('/'))
+                .map(|(directory, _)| directory.to_string())
+        });
+        after = report.page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    answered.push(("find", found));
+
+    let tallies: CountReport = read(
+        port,
+        bearer,
+        "count",
+        "count",
+        &CountParams::new(address.clone())
+            .with_by([GroupKey::field("type")])
+            .with_limit(PAGE),
+    );
+    answered.push(("count", tallies.rows.len()));
+
+    let target = || ResolutionTarget::new(PROBE_STEM).unwrap();
+    let got: GetReport = read(
+        port,
+        bearer,
+        "get",
+        "get",
+        &GetParams::new(address.clone(), target()),
+    );
+    let GetReport::Record { document, .. } = &got else {
+        panic!("a get of the bare stem `{PROBE_STEM}` answered no record: {got:?}");
+    };
+    assert_eq!(
+        document.path.as_str(),
+        PROBE,
+        "the bare stem resolved to another document"
+    );
+    answered.push(("get", 1));
+
+    let linking: CountReport = read(
+        port,
+        bearer,
+        "links-to",
+        "count",
+        &CountParams::new(address.clone()).with_predicates([Predicate::links_to(target())]),
+    );
+    answered.push(("links-to", tallied(&linking)));
+
+    let backlinks: FindReport = read(
+        port,
+        bearer,
+        "backlinks",
+        "find",
+        &FindParams::new(address.clone())
+            .with_predicates([Predicate::links_to(target())])
+            .with_limit(PAGE),
+    );
+    assert!(
+        backlinks
+            .page
+            .rows
+            .iter()
+            .any(|row| row.path.as_str() == REFERRER),
+        "the backlinks of `{PROBE_STEM}` leave out `{REFERRER}`, whose link names it"
+    );
+    // Both shapes narrow by the one links-to part, so where the backlinks fit
+    // one page the count tallies exactly the documents the page lists.
+    if backlinks.page.next.is_none() {
+        assert_eq!(
+            tallied(&linking),
+            backlinks.page.rows.len(),
+            "the links-to count and the backlinks page disagree on who links the probe"
+        );
+    }
+    answered.push(("backlinks", backlinks.page.rows.len()));
+
+    let directory = directory.expect("a row the find read sits in a directory");
+    let findings: ValidateReport = read(
+        port,
+        bearer,
+        "validate",
+        "validate",
+        &ValidateParams::new(address.clone())
+            .with_predicates([Predicate::path(format!("{directory}/**"))])
+            .with_limit(PAGE),
+    );
+    let ValidateReport::Findings { page, .. } = &findings else {
+        panic!("a validate asking for findings answered {findings:?}");
+    };
+    answered.push(("validate", page.rows.len()));
+
+    let hits: SearchReport = read(
+        port,
+        bearer,
+        "search",
+        "search",
+        &SearchParams::new(address.clone(), "baseline").with_limit(PAGE),
+    );
+    answered.push(("search", hits.page.rows.len()));
+
+    let facets: DescribeReport = read(
+        port,
+        bearer,
+        "describe",
+        "describe",
+        &DescribeParams::new(address.clone()).with_limit(PAGE),
+    );
+    answered.push(("describe", facets.rows.len()));
+    answered
+}
+
+/// Run the planning workload of [`memory_plan`] through the wire and hand
+/// back the targets each write landed, in the order it landed them.
+///
+/// The order is `norn-host`'s planning child's: the outside move the repair
+/// follows, derived before anything is planned; the repair's preview, held to
+/// the fixes the workload plants; the set, move and delete previews; their
+/// applies, each sending back exactly the plan its preview answered; and last
+/// the repair, applied by its own verb once every other write has landed.
+fn plan_mix(
+    port: u16,
+    bearer: &str,
+    root: &Path,
+    address: &VaultAddress,
+) -> Vec<(&'static str, usize)> {
+    std::fs::rename(
+        root.join(memory_plan::MOVED_AWAY),
+        root.join(memory_plan::MOVED_LIVE),
+    )
+    .expect("moving a document outside norn");
+    let at = |path: &str| documents(port, bearer, address, [Predicate::path(path)]);
+    support::eventually("the outside move is derived", || {
+        at(memory_plan::MOVED_LIVE) == 1 && at(memory_plan::MOVED_AWAY) == 0
+    });
+    let document = |at: &str| DocumentPath::new(at).unwrap();
+    let repair = |mode| {
+        RepairParams::new(address.clone(), mode)
+            .with_limit(memory_plan::REPAIR_LIMIT)
+            .with_threshold(Confidence::Suggested)
+    };
+
+    let repaired = previewed(port, bearer, "repair", &repair(ApplyMode::Preview));
+    memory_plan::check_repair_preview(&repaired).unwrap_or_else(|problem| panic!("{problem}"));
+    drop(repaired);
+    let set = previewed(
+        port,
+        bearer,
+        "set",
+        &SetParams::new(
+            address.clone(),
+            ApplyMode::Preview,
+            WriteTarget::matching([Predicate::equal_to(
+                memory_plan::SET_FIELD,
+                memory_plan::SET_FROM,
+            )]),
+            vec![FieldChange::set(
+                memory_plan::SET_FIELD,
+                AuthoredValue::string(memory_plan::SET_TO),
+            )],
+        ),
+    );
+    let hub = previewed(
+        port,
+        bearer,
+        "move",
+        &MoveParams::new(
+            address.clone(),
+            ApplyMode::Preview,
+            MoveSubject::document(
+                document(memory_plan::HUB_FROM),
+                document(memory_plan::HUB_TO),
+            ),
+        ),
+    );
+    assert_eq!(
+        hub.operations[0].cascade.len(),
+        memory_plan::HUB_IN_LINKS,
+        "the hub's move planned a cascade other than one rewrite per in-link"
+    );
+    let deleted = previewed(
+        port,
+        bearer,
+        "delete",
+        &DeleteParams::new(
+            address.clone(),
+            ApplyMode::Preview,
+            document(memory_plan::DELETED),
+        ),
+    );
+
+    let mut landed = Vec::with_capacity(memory_plan::WRITES_AND_REPAIR.len());
+    for (verb, plan) in [("set", set), ("move", hub), ("delete", deleted)] {
+        let applied = write(
+            port,
+            bearer,
+            "apply",
+            &ApplyParams::new(ApplyMode::Apply, PlanDocument::resolved(plan)),
+        );
+        let targets =
+            memory_plan::landed(verb, applied).unwrap_or_else(|problem| panic!("{problem}"));
+        landed.push((verb, targets));
+    }
+    let repaired = write(port, bearer, "repair", &repair(ApplyMode::Apply));
+    let targets =
+        memory_plan::landed("repair", repaired).unwrap_or_else(|problem| panic!("{problem}"));
+    landed.push(("repair", targets));
+    landed
 }
 
 /// Make the server's executable wholly resident, as every `norn-host` memory
@@ -228,7 +648,10 @@ fn server_in(group: libc::pid_t) -> libc::pid_t {
 
 /// How far attach, read and plan may raise the server's peak above the null
 /// server's, in bytes, at either profile. Read runs the eight-shape mix,
-/// including eight rich find pages and report encoding.
+/// including eight rich find pages and report encoding. Plan runs the whole
+/// planning workload of [`memory_plan`]: previews of a repair, a `set
+/// --where`, a hub move and a delete, the last three applied as previewed and
+/// the repair applied by its own verb.
 ///
 /// **Every server holds its executable wholly resident** (see
 /// [`prefault_the_server`]), so the code term cancels and these bound what
@@ -249,9 +672,30 @@ fn server_in(group: libc::pid_t) -> libc::pid_t {
 /// - **Read: 31 MiB.** 16,470,016–17,072,128 and 19,001,344–19,714,048; the
 ///   highest is in run 44275119129, job 3, over 53,616,640. 1.61x is 30.27 MiB.
 ///   It leaves 12.79 MB (65%).
-/// - **Plan: 12 MiB.** 5,304,320–5,955,584 and 7,122,944–7,639,040; the highest
-///   is in run 44275100312, job 4, over 53,530,624. 1.61x is 11.73 MiB. It
-///   leaves 4.94 MB (65%).
+/// - **Plan: 24 MiB, from local readings** (NORN-602). The hosted readings
+///   below are of the earlier plan subject, one `set` preview, which read
+///   5,304,320–5,955,584 and 7,122,944–7,639,040 under a 12 MiB ceiling. The
+///   whole planning workload read 9,625,600–10,280,960 bytes at 300 documents
+///   and 14,471,168–14,987,264 at 2,000 over five local runs on
+///   x86_64-linux-glibc on 2026-12-14, against nulls of 90,484,736–90,726,400
+///   with a debug executable of 78,761,984 bytes resident; the highest is
+///   14,987,264, and 1.61x is 23.01 MiB. It leaves 10.18 MB (68%) of headroom.
+///   Three runs of the earlier workloads on the same machine read the earlier
+///   plan subject at 5,128,192–5,472,256 and 7,229,440–7,450,624, inside the
+///   hosted band, so a local reading of this subject stands near a hosted one.
+///   Three hosted runs on `ubuntu-latest` agree (49304885661, 49309808809
+///   and 49339996780): 10,375,168–10,498,048 at 300 documents and
+///   14,479,360–14,995,456 at 2,000, over nulls of 91,779,072–92,225,536.
+///   The highest is in run 49304885661, and 1.61x of it is 23.02 MiB, so the
+///   bound stands by the hosted rule as well.
+///
+/// The attach and read readings are of the subjects before NORN-602 added the
+/// attachment's document count, the read mix's bare-stem get and its
+/// path-narrowed validate. Those changes moved neither on the local machine:
+/// three runs before them read attach at 4,718,592–5,111,808 and
+/// 7,069,696–7,438,336 and read at 16,334,848–16,433,152 and
+/// 19,099,648–19,603,456, and five runs after them 4,677,632–5,431,296 and
+/// 7,114,752–7,593,984, and 16,322,560–16,732,160 and 19,197,952–19,841,024.
 ///
 /// They were 24, 40 and 28 MiB over a null whose text residency was left to
 /// fault-around. That definition also carried the code each work path touched
@@ -259,7 +703,8 @@ fn server_in(group: libc::pid_t) -> libc::pid_t {
 /// than the rest (NORN-577), which left the attach ceiling 2.55 MB of headroom
 /// over the highest of 73 hosted readings.
 ///
-/// Readings in KiB: the job's null, then each subject above it.
+/// Readings in KiB: the job's null, then each subject above it, the plan being
+/// the earlier single `set` preview.
 ///
 /// | run, job | null | 300: attach, read, plan | 2,000: attach, read, plan |
 /// | --- | --- | --- | --- |
@@ -308,7 +753,7 @@ fn server_in(group: libc::pid_t) -> libc::pid_t {
 /// | 44275128386, 13 | 52,352 | 5,344, 16,404, 5,420 | 7,260, 19,012, 7,436 |
 /// | 44275128386, 14 | 52,240 | 5,252, 16,364, 5,484 | 7,272, 18,896, 7,440 |
 /// | 44275128386, 15 | 52,264 | 5,208, 16,324, 5,568 | 7,292, 19,080, 7,316 |
-const CEILINGS: [u64; 3] = [12 * 1024 * 1024, 31 * 1024 * 1024, 12 * 1024 * 1024];
+const CEILINGS: [u64; 3] = [12 * 1024 * 1024, 31 * 1024 * 1024, 24 * 1024 * 1024];
 
 /// How far the 2,000-document attach may raise the peak over the 300-document
 /// attach, in bytes, so a high small-profile peak cannot hide large-profile
@@ -381,9 +826,9 @@ impl Readings {
 fn readings() -> &'static Readings {
     static READINGS: std::sync::OnceLock<Readings> = std::sync::OnceLock::new();
     READINGS.get_or_init(|| {
-        let null = (0..3).map(|_| peak(None, "null")).min().unwrap();
+        let null = (0..3).map(|_| peak(None, Workload::Null)).min().unwrap();
         let peaks = ["ambiguous", "realistic"].map(|profile| {
-            ["attach", "read", "plan"].map(|workload| {
+            [Workload::Attach, Workload::Read, Workload::Plan].map(|workload| {
                 peak(Some(profile), workload)
                     .checked_sub(null)
                     .expect("subject exceeds null")
@@ -400,11 +845,16 @@ fn readings() -> &'static Readings {
 #[test]
 #[ignore = "memory-lane case: runs alone in the memory job"]
 fn real_serving_attach_read_and_plan_stay_under_their_peak_rss_ceilings() {
-    for peaks in &readings().above_null {
-        for (bytes, ceiling) in peaks.iter().zip(CEILINGS) {
+    for (profile, peaks) in ["ambiguous", "realistic"]
+        .iter()
+        .zip(&readings().above_null)
+    {
+        for ((bytes, ceiling), workload) in
+            peaks.iter().zip(CEILINGS).zip(["attach", "read", "plan"])
+        {
             assert!(
                 *bytes > 0 && *bytes <= ceiling,
-                "{bytes} peak above null exceeds {ceiling}"
+                "the {profile} {workload} peak stands {bytes} bytes above null, past {ceiling}"
             );
         }
     }
