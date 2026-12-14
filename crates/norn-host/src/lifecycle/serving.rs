@@ -62,11 +62,33 @@ pub(crate) enum ServingRefusal {
     /// would strand whatever that entry holds under a name nothing reaches it
     /// by any more.
     AlreadyServed,
-    /// The entry holds something, or something holds the entry. Removal is
-    /// refused rather than made to wait or to tear down, because a teardown
+    /// The entry holds something, or something holds the entry. The set
+    /// refuses the removal rather than wait or tear down, because a teardown
     /// here would run [`EntryOps::detach`] under the set's own lock and race
-    /// every leg standing against the entry. A caller that wants a held entry
-    /// gone lets it fall idle first and removes it after.
+    /// every leg standing against the entry.
+    ///
+    /// **The teardown is the registration change's, before it reaches the
+    /// set.** A change that finds an entry held only by its own attachment
+    /// takes it out of service in that same gate hold, so no request comes to
+    /// hold it again, schedules the idle detach under its own claim, and runs
+    /// it on the change's own thread outside both locks, so no other vault's
+    /// work queued for the workers holds it up. Where a worker had already
+    /// begun the idle detach, the change waits for that one, bounded; past
+    /// the bound it puts the entry back in service and refuses. The change
+    /// reaches the set only once the entry holds nothing.
+    ///
+    /// **Work the change neither ends nor outwaits refuses it as it stands.**
+    /// The host's own work that ends by itself — a watcher poll, a
+    /// maintenance leg, a reconcile turn, or a job leg past its verdict — is
+    /// waited out first, bounded, with the entry still in service and its
+    /// reads served, because the host polls every attached vault every few
+    /// dozen milliseconds and a change refused for meeting one poll is
+    /// refused for nothing a caller can see. A request in flight, a job that
+    /// does not end by itself — an attach or a from-zero build, a recovery, a
+    /// rebuild, a reload or an apply — and work still running at the bound
+    /// are refused as they stand, because ending that work is no
+    /// registration change's to do. A vault used once is therefore removable
+    /// as soon as its own detach ends, without waiting out the idle interval.
     ///
     /// [`EntryOps::detach`]: crate::EntryOps::detach
     Held,
@@ -389,9 +411,10 @@ impl<A: SnapshotSource> ServingSet<A> {
     /// the set is not readable while this decides.
     ///
     /// **An entry an unregistration has already withdrawn is removed as it
-    /// stands.** The withdrawal asked the same question under the same gate,
-    /// and kept every door off the entry from then on, so its answer is the
-    /// one that binds and this refuses nothing.
+    /// stands.** The withdrawal found nothing but the entry's own attachment
+    /// holding it, kept every door off the entry from then on, and waited
+    /// until the detach it began left the entry holding nothing, so its
+    /// answer is the one that binds and this refuses nothing.
     ///
     /// **The entry is retired under that same gate hold.** A caller that read
     /// the entry out of the set before this took it out still holds it, and

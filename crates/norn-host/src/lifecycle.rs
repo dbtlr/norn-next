@@ -4,6 +4,8 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::panic::AssertUnwindSafe;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread;
@@ -21,7 +23,7 @@ use norn_wire::{
 use crate::apply::PlanGround;
 use crate::evidence::{EstablishingHold, ReadEvidence, ReadReading};
 use crate::registry::{
-    AliasConflict, RecordRefusal, RegistrationRefusal, RegistryRead, RegistryUnwritable,
+    AliasConflict, HeldBy, RecordRefusal, RegistrationRefusal, RegistryRead, RegistryUnwritable,
     RetireRefusal,
 };
 use crate::semantic::DeliveredEngine;
@@ -1364,8 +1366,41 @@ pub enum HostError {
 
 /// How often [`Host::demand_until_ready`] re-reads an entry nothing woke it
 /// for: the latency, not the cost, of finding a build that ended short of
-/// `Ready`. `Ready` itself wakes the wait at once.
+/// `Ready`. `Ready` itself wakes the wait at once. A registration change
+/// waiting out the host's own work over an entry, or a detach a worker
+/// began, re-reads the entry as often.
 const SERVING_RECHECK: Duration = Duration::from_millis(50);
+
+/// The longest a registration change waits, each time, on work over its
+/// entry that it did not start, before it refuses as held: the host's own
+/// work that ends by itself — a watcher poll, a maintenance leg, a reconcile
+/// turn, or a job leg past its verdict — and an idle detach a worker is
+/// already running over an entry held only by its own attachment.
+///
+/// A detach the change schedules itself runs on the change's own thread and
+/// waits for no worker, so it has no bound of its own. A poll takes one
+/// drain, a maintenance leg the background turn budget plus one unit, and a
+/// detach closes the store, stops the watcher and gives back the maintainer
+/// lock; each takes milliseconds. The bound is the read settle bound's
+/// order: long enough that only work that is stuck, or a reconcile turn over
+/// a large batch, meets it, and short enough that the registration changes
+/// queued behind this one are not kept waiting at human scale.
+const REGISTRATION_RELEASE_BOUND: Duration = Duration::from_secs(5);
+
+/// [`REGISTRATION_RELEASE_BOUND`], or the shorter bound a case set in its
+/// place.
+fn registration_release_bound<O: EntryOps>(shared: &Shared<O>) -> Duration {
+    let bound = REGISTRATION_RELEASE_BOUND;
+    #[cfg(test)]
+    let bound = shared
+        .release_bound_for_cases
+        .lock()
+        .expect("release bound poisoned")
+        .unwrap_or(bound);
+    #[cfg(not(test))]
+    let _ = shared;
+    bound
+}
 
 impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1784,11 +1819,12 @@ struct EntryState<A: SnapshotSource> {
     ///
     /// Every door a caller asks through reads this before anything else, a
     /// caller holding the entry from before the removal included. Out of
-    /// service nothing is recorded or scheduled against the entry — so
+    /// service no door records or schedules anything against the entry — so
     /// nothing in this process comes to hold the entry, or reaches for its
     /// maintainer lock, while a registration change holds that lock — and what
     /// the caller is answered is [`EntryState::withdrawal_answer`]'s to
-    /// decide.
+    /// decide. The one job scheduled against a withdrawn entry is the idle
+    /// detach the change itself schedules and runs before it takes the lock.
     service: Service,
 }
 
@@ -1799,9 +1835,9 @@ enum Service {
     Served,
     /// A registration change holds the entry — an unregistration, or an edit
     /// of its registration — and has neither committed nor been refused. Set
-    /// by `Withdrawal` under the gate hold that finds the entry holding
-    /// nothing and held by nothing, and put back to [`Service::Served`] by a
-    /// refusal or an unwind.
+    /// by `Withdrawal` under the gate hold that finds nothing but the
+    /// entry's own attachment holding it, and put back to
+    /// [`Service::Served`] by a refusal or an unwind.
     ///
     /// An entry an edit replaced stays here once the edit commits: the set
     /// serves its successor under the name, and a caller still holding this
@@ -2497,6 +2533,82 @@ impl<A: SnapshotSource> EntryState<A> {
             || self.detach_in_flight
             || self.pinned()
             || self.demand_leases > 0
+    }
+
+    /// What holds the entry beyond its own attachment, and nothing where
+    /// that attachment is all that holds it.
+    ///
+    /// This is what a registration change asks before it takes the entry
+    /// out of service: an entry held only by the coverage in its hand, or by
+    /// the idle detach already releasing that coverage, is one the change
+    /// detaches itself and then changes. Every other hold
+    /// [`EntryState::held_by_anything`] names is answered here as the work
+    /// it is: a demand lease or a read's pin is a request in flight, and a
+    /// claim, a leg, a queue slot, coverage out with a leg, a leg's pin or a
+    /// release some other work began is the host's own work. Of that work,
+    /// what [`EntryState::held_by_work_that_ends_by_itself`] names is waited
+    /// out rather than refused.
+    ///
+    /// A scheduled idle detach holds the claim, and may hold the queue slot
+    /// and the coverage, until its release ends. It pins nothing and no
+    /// other job runs under the claim it holds, and a demand that withdraws
+    /// it clears the flag in the same hold, so the flag standing beside no
+    /// request is the entry's own release under way.
+    fn held_beyond_its_attachment(&self) -> Option<HeldBy> {
+        if self.demand_leases > 0 || (self.pinned() && self.pinned_leg.is_none()) {
+            return Some(HeldBy::Request);
+        }
+        if self.detach_scheduled {
+            return None;
+        }
+        let working = self.coverage.out_with_leg()
+            || self.claim.is_held()
+            || self.claim.leg().is_some()
+            || self.claim.slot_taken()
+            || self.detach_in_flight
+            || self.pinned();
+        working.then_some(HeldBy::Work)
+    }
+
+    /// Whether the host's own work that holds the entry, where
+    /// [`EntryState::held_beyond_its_attachment`] answers work, is work that
+    /// ends by itself and soon, without the caller: a registration change
+    /// waits that work out rather than refusing it.
+    ///
+    /// **Routine work is one such hold**, as [`Claim::held_by_routine`] reads
+    /// it: a watcher poll, bounded by its one drain; a maintenance leg,
+    /// bounded by the background turn budget plus one unit and the drain of
+    /// the batches observed meanwhile; and a reconcile turn, bounded by the
+    /// facts it took. A maintenance leg or a reconcile turn scheduled and not
+    /// yet begun is the same work waiting for a worker. These are the units
+    /// a reload already waits out, for the same reason.
+    ///
+    /// **A job leg that has given its claim back is the other.** It has
+    /// published its verdict at its own epoch, parked its coverage in the
+    /// entry's hand and opened the gate, so what is left of it is the end
+    /// that gives back its registration — a few holds of the gate. A read
+    /// that saw an attach publish `Ready` can be answered before that end.
+    ///
+    /// Every other hold refuses at once: a job running under the claim —
+    /// an attach, a from-zero build, a recovery, a rebuild, a reload or an
+    /// apply — or a release in flight. Background-lane units take no claim,
+    /// coverage or pin, so they hold nothing this reads.
+    fn held_by_work_that_ends_by_itself(&self) -> bool {
+        if self.detach_in_flight || self.detach_scheduled || self.demand_leases > 0 {
+            return false;
+        }
+        let routine = self.claim.held_by_routine()
+            || (self.claim.leg().is_none()
+                && matches!(
+                    self.claim.marker(),
+                    Some(Job::Maintenance(..) | Job::Reconcile(..))
+                ));
+        let ending_leg = matches!(self.claim.leg(), Some(Leg::Job(_)))
+            && !self.claim.is_held()
+            && !self.claim.slot_taken()
+            && self.coverage.in_hand()
+            && !self.pinned();
+        routine || ending_leg
     }
 
     /// What the entry is parked on, where it is parked.
@@ -3844,26 +3956,33 @@ struct Withdrawal<'a, A: SnapshotSource> {
 }
 
 impl<'a, A: SnapshotSource> Withdrawal<'a, A> {
-    /// Withdraw `entry` from service, in the one gate hold that finds it
-    /// holding nothing and held by nothing. An entry something holds is
-    /// refused as held and not withdrawn.
-    fn begin(entry: &'a Entry<A>) -> Result<Self, RegistrationRefusal> {
-        Self::begin_where(entry, Self::idle)
+    /// Withdraw `entry` from service, in the one gate hold that finds
+    /// nothing but its own attachment holding it, and then let that
+    /// attachment go. An entry anything else holds is refused as held, in
+    /// the terms of what holds it, and not withdrawn.
+    fn begin<O: EntryOps<Attachment = A>>(
+        shared: &Arc<Shared<O>>,
+        entry: &'a Arc<Entry<A>>,
+    ) -> Result<Self, RegistrationRefusal> {
+        Self::begin_where(shared, entry, Self::idle)
     }
 
     /// [`Withdrawal::begin`], refusing too an entry that stands on a park, in
     /// the park's own terms, in that same gate hold.
-    fn begin_unparked(entry: &'a Entry<A>) -> Result<Self, RegistrationRefusal> {
-        Self::begin_where(entry, Self::idle_and_unparked)
+    fn begin_unparked<O: EntryOps<Attachment = A>>(
+        shared: &Arc<Shared<O>>,
+        entry: &'a Arc<Entry<A>>,
+    ) -> Result<Self, RegistrationRefusal> {
+        Self::begin_where(shared, entry, Self::idle_and_unparked)
     }
 
-    /// Admit an entry [`Withdrawal::begin`] may withdraw: one that holds
-    /// nothing and that nothing holds, refused as held otherwise.
+    /// Admit an entry [`Withdrawal::begin`] may withdraw: one that nothing
+    /// holds beyond its own attachment, refused as held, naming what holds
+    /// it, otherwise.
     fn idle(state: &EntryState<A>) -> Result<(), RegistrationRefusal> {
-        if state.held_by_anything() {
-            return Err(RegistrationRefusal::Held);
-        }
-        Ok(())
+        state
+            .held_beyond_its_attachment()
+            .map_or(Ok(()), |held_by| Err(RegistrationRefusal::Held(held_by)))
     }
 
     /// Admit an entry [`Withdrawal::begin_unparked`] may withdraw: one
@@ -3876,19 +3995,150 @@ impl<'a, A: SnapshotSource> Withdrawal<'a, A> {
             .map_or(Ok(()), |park| Err(RegistrationRefusal::Parked(park)))
     }
 
-    /// Withdraw `entry` where `admitted` refuses nothing in the same gate
-    /// hold. Every `admitted` refuses an entry something holds.
-    fn begin_where(
+    /// Take the entry gate and answer the hold in which `admitted` admits
+    /// the entry, first waiting out the host's own work that ends by itself.
+    ///
+    /// **A request in flight, and work that does not end by itself, refuse
+    /// at once**, as `admitted` answers them. Where the only work holding the
+    /// entry is work that [`EntryState::held_by_work_that_ends_by_itself`]
+    /// names — a watcher poll, a maintenance leg, a reconcile turn, or a job
+    /// leg past its verdict — the change gives the gate back and waits for
+    /// that work to end, then admits again. The host polls every attached
+    /// vault's watcher every few dozen milliseconds, so without this wait a
+    /// change asked of an idle vault is refused whenever it meets a poll.
+    ///
+    /// **The entry stays in service throughout the wait.** Nothing is
+    /// withdrawn or scheduled until the hold that admits, and the wait holds
+    /// neither the entry gate nor the serving set's lock, so reads of the
+    /// vault are served while it lasts. It wakes on the gate's stance signal
+    /// and reads the entry again every [`SERVING_RECHECK`], because the end
+    /// of a poll or a leg over a `Ready` entry moves no read stance. A
+    /// request that arrives meanwhile refuses the change at the next reading.
+    ///
+    /// **The wait is bounded by [`REGISTRATION_RELEASE_BOUND`].** Work still
+    /// holding the entry at the bound, or a host coming down, refuses the
+    /// change as held by work, with nothing withdrawn or written.
+    fn admit_once_its_own_work_ends<O: EntryOps<Attachment = A>>(
+        shared: &Arc<Shared<O>>,
         entry: &'a Entry<A>,
-        admitted: impl FnOnce(&EntryState<A>) -> Result<(), RegistrationRefusal>,
+        admitted: impl Fn(&EntryState<A>) -> Result<(), RegistrationRefusal>,
+    ) -> Result<GateHold<'a, EntryState<A>>, RegistrationRefusal> {
+        let deadline = Instant::now() + registration_release_bound(shared);
+        loop {
+            let state = entry.gate.lock().expect("entry gate poisoned");
+            let waits = state.held_beyond_its_attachment() == Some(HeldBy::Work)
+                && state.held_by_work_that_ends_by_itself();
+            if !waits {
+                admitted(&state)?;
+                return Ok(state);
+            }
+            if Instant::now() >= deadline || shared.shutting_down.load(Ordering::SeqCst) {
+                return Err(RegistrationRefusal::Held(HeldBy::Work));
+            }
+            let seen = entry.gate.stance_generation();
+            drop(state);
+            #[cfg(test)]
+            {
+                shared.registration_waits.fetch_add(1, Ordering::SeqCst);
+                let hook = shared
+                    .registration_wait_hook
+                    .lock()
+                    .expect("registration wait hook poisoned")
+                    .take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            entry
+                .gate
+                .wait_for_the_stance_to_move(seen, deadline.min(Instant::now() + SERVING_RECHECK));
+        }
+    }
+
+    /// Withdraw `entry` where `admitted` refuses nothing in the same gate
+    /// hold, then wait, bounded, until the entry holds nothing and nothing
+    /// holds it. Every `admitted` refuses an entry held beyond its own
+    /// attachment. Work that ends by itself is waited out first, with the
+    /// entry in service, as [`Withdrawal::admit_once_its_own_work_ends`]
+    /// sets out.
+    ///
+    /// **The entry leaves service in the hold that admits it**, so no
+    /// request that arrives after that hold is served by the entry or comes
+    /// to hold it: every door answers it as held. Where its own attachment
+    /// still holds it, the same hold marks the idle detach due, schedules it
+    /// as [`reap_idle_shared`] does and takes the queue slot for it.
+    ///
+    /// **The change runs that detach itself, on its own thread**, under the
+    /// claim it scheduled, once the hold is given back: a detach sent to the
+    /// host-wide queue would wait behind every other vault's work, and this
+    /// entry would refuse its reads for as long as that work ran. The detach
+    /// runs under neither the serving set's lock nor the entry gate, and,
+    /// like the retirement or the edit that follows it, it is the change's
+    /// own synchronous work. A detach the reap scheduled and no worker has
+    /// begun is withdrawn, as a demand withdraws it, so the change runs its
+    /// own in its place.
+    ///
+    /// **The wait for a detach a worker is running is bounded by
+    /// [`REGISTRATION_RELEASE_BOUND`].** Where the entry is still held when
+    /// the bound passes, or the host is coming down, the change is refused
+    /// as held by its detach and the withdrawal is dropped, which puts the
+    /// entry back in service: the registration stands, nothing was written,
+    /// and the detach that goes on running ends in an entry that is served
+    /// and unattached. The wait holds the registration lock, so every other
+    /// registration change waits behind it for no longer than the bound.
+    fn begin_where<O: EntryOps<Attachment = A>>(
+        shared: &Arc<Shared<O>>,
+        entry: &'a Arc<Entry<A>>,
+        admitted: impl Fn(&EntryState<A>) -> Result<(), RegistrationRefusal>,
     ) -> Result<Self, RegistrationRefusal> {
-        let mut state = entry.gate.lock().expect("entry gate poisoned");
-        admitted(&state)?;
+        let mut state = Self::admit_once_its_own_work_ends(shared, entry, admitted)?;
         state.service = Service::Withdrawn;
-        Ok(Self {
+        let withdrawal = Self {
             entry,
             committed: false,
-        })
+        };
+        if !state.held_by_anything() {
+            return Ok(withdrawal);
+        }
+        if state.detach_scheduled && !state.detach_in_flight && state.claim.leg().is_none() {
+            // An idle detach the reap scheduled and no worker has begun may
+            // wait in the queue behind another vault's work. It is withdrawn
+            // as a demand withdraws it, and the change runs its own.
+            state.claim.invalidate();
+            state.claim.open();
+            state.detach_scheduled = false;
+        }
+        state.detach_due = true;
+        schedule_due_detach(&mut state, entry.name());
+        let detach = state.claim.take_slot_for_marked();
+        debug_assert!(
+            matches!(detach, None | Some(Job::Detach(..))),
+            "an admitted entry has nothing but its idle detach scheduled"
+        );
+        drop(state);
+        if let Some(detach) = detach {
+            run_job_catching_its_unwind(shared, detach);
+        }
+        let deadline = Instant::now() + registration_release_bound(shared);
+        loop {
+            let state = entry.gate.lock().expect("entry gate poisoned");
+            if !state.held_by_anything() {
+                drop(state);
+                return Ok(withdrawal);
+            }
+            if Instant::now() >= deadline || shared.shutting_down.load(Ordering::SeqCst) {
+                drop(state);
+                return Err(RegistrationRefusal::Held(HeldBy::Detach));
+            }
+            let seen = entry.gate.stance_generation();
+            drop(state);
+            // The release's last hold moves no read stance — the entry
+            // refuses reads out of service before and after it — so the
+            // wait also reads the entry again every `SERVING_RECHECK`.
+            entry
+                .gate
+                .wait_for_the_stance_to_move(seen, deadline.min(Instant::now() + SERVING_RECHECK));
+        }
     }
 
     /// Keep the entry withdrawn: the change is written, and the move on the
@@ -4841,6 +5091,21 @@ struct Shared<O: EntryOps> {
     /// Unwind the background scheduler's next ask before it asks any entry.
     #[cfg(test)]
     panic_in_scheduler_ask: AtomicBool,
+    /// A bound a case sets in place of [`REGISTRATION_RELEASE_BOUND`], so a
+    /// detach it holds open passes the bound without the case waiting out
+    /// the production one.
+    #[cfg(test)]
+    release_bound_for_cases: Mutex<Option<Duration>>,
+    /// How many times a registration change has begun waiting out the
+    /// host's own work over an entry, so a case can tell a change that
+    /// waited from one that found the entry free.
+    #[cfg(test)]
+    registration_waits: AtomicUsize,
+    /// Run once by the next registration change to begin waiting out the
+    /// host's own work, holding no gate, before it waits: the window a case
+    /// reads the entry from while the change waits.
+    #[cfg(test)]
+    registration_wait_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Held across every registration change, from the checks it answers on
     /// through the registry write and the serving-set change it makes.
     ///
@@ -5695,15 +5960,25 @@ impl<O: EntryOps> Host<O> {
     ///
     /// Everything runs under the registration lock. A name the set does not
     /// serve is unknown. **The entry is withdrawn from service under its own
-    /// gate, in the hold that finds it holding nothing and held by nothing**,
-    /// and an entry something holds is refused as held. A park is no refusal:
-    /// an entry parked and held by nothing is withdrawn like any other, and
-    /// its park leaves with it. From the withdrawal on every door answers the
-    /// entry as held and schedules nothing, so nothing in this process comes
-    /// to hold the entry — or reaches for the maintainer lock the ops take
-    /// next, which a holder in this process would answer as another
-    /// maintainer. The listing and a resolution still name the vault: the
-    /// change has not happened until it commits.
+    /// gate, in the hold that finds nothing but its own attachment holding
+    /// it**, and an entry a request or the host's own work holds is refused
+    /// as held, naming which. Work that ends by itself — a watcher poll, a
+    /// maintenance leg, a reconcile turn, a job leg past its verdict — is
+    /// first waited out, bounded, with the entry in service, as
+    /// [`Withdrawal::admit_once_its_own_work_ends`] sets out, and refuses
+    /// the change as held by work only where it is still running at the
+    /// bound. An entry still attached is then detached by
+    /// the idle detach, which the change runs itself, as
+    /// [`Withdrawal::begin`] sets out; a detach a worker is already running
+    /// is waited for, bounded, and one past the bound refuses the change as
+    /// held. A park is no refusal: an entry parked and held by
+    /// nothing else is withdrawn like any other, and its park leaves with
+    /// it. From the withdrawal on every door answers the entry as held and
+    /// schedules nothing, so nothing in this process comes to hold the entry
+    /// — or reaches for the maintainer lock the ops take next, which a
+    /// holder in this process would answer as another maintainer. The
+    /// listing and a resolution still name the vault: the change has not
+    /// happened until it commits.
     ///
     /// Then the ops retire the registration under that lock: the file read,
     /// the derived state discarded, the file written. Only once the file no
@@ -5726,7 +6001,7 @@ impl<O: EntryOps> Host<O> {
         let _changing = registration_gate(shared);
         let name = target.registered_name();
         let entry = self.registration_to_change(target)?;
-        let withdrawal = Withdrawal::begin(&entry)?;
+        let withdrawal = Withdrawal::begin(shared, &entry)?;
         let standing = shared.entries.registrations();
         shared
             .ops
@@ -5746,11 +6021,13 @@ impl<O: EntryOps> Host<O> {
     /// entry publishes.
     ///
     /// Everything runs under the registration lock, and in this order. A name
-    /// the set does not serve is unknown. **An entry something holds is
-    /// refused as held, and one on a park in the park's own terms, before
-    /// anything about the edit is weighed**: before its root is checked and
+    /// the set does not serve is unknown. **An entry a request or the host's
+    /// own work holds is refused as held, and one on a park in the park's
+    /// own terms, before anything about the edit is weighed**: before its
+    /// root is checked and
     /// before whether it changes anything, by the one admission
-    /// [`Withdrawal::begin_unparked`] takes. That early read only orders the
+    /// [`Withdrawal::begin_unparked`] takes, which waits out the host's own
+    /// work that ends by itself first. That early read only orders the
     /// answers; the hold that withdraws the entry, or that answers an edit
     /// changing nothing, admits it again and is the authority. The edit is
     /// made to the registration
@@ -5764,9 +6041,9 @@ impl<O: EntryOps> Host<O> {
     /// reaches the same directory: the store does not record the directory it
     /// was derived from, so nothing proves the old spelling reached the
     /// directory it reaches now. An edit that leaves every field as it stands,
-    /// on an entry the admission finds idle and unparked in the same hold,
-    /// answers the registration as it stands, and writes and withdraws
-    /// nothing. An edit that moves the schema file the registration is served
+    /// on an entry the admission finds held by nothing but its own
+    /// attachment and unparked in the same hold, answers the registration
+    /// as it stands, and writes, withdraws and detaches nothing. An edit that moves the schema file the registration is served
     /// under, by its source or by a root with no source, is refused where
     /// another registration already uses the file at the new place; an edit
     /// that leaves the file where it was is not refused for a sharing already
@@ -5774,9 +6051,11 @@ impl<O: EntryOps> Host<O> {
     ///
     /// **Then the change takes the path an unregistration takes.** The entry
     /// is withdrawn from service under its own gate, in the hold that finds
-    /// it holding nothing, held by nothing and standing on no park; an entry
-    /// something holds is refused as held, and one on a park is refused in
-    /// the park's own terms, so an edit never withdraws a park unseen. A name
+    /// nothing but its own attachment holding it and no park standing, and
+    /// an entry still attached is detached before the edit is written; an
+    /// entry a request or work holds is refused as held, and one on a park
+    /// is refused in the park's own terms, so an edit never withdraws a park
+    /// unseen. A name
     /// parked on a duplicate root therefore cannot be moved off it by an
     /// edit; an unregistration withdraws that park. From
     /// the withdrawal every door answers the entry as held and schedules
@@ -5807,7 +6086,11 @@ impl<O: EntryOps> Host<O> {
         // the gate is let go, so the withdrawal below — or, for an edit that
         // changes nothing, the hold that reads what the entry publishes —
         // decides again in its own hold, and that decision is the authority.
-        Withdrawal::idle_and_unparked(&entry.gate.lock().expect("entry gate poisoned"))?;
+        drop(Withdrawal::admit_once_its_own_work_ends(
+            shared,
+            &entry,
+            Withdrawal::idle_and_unparked,
+        )?);
         let current = &entry.registration;
         let mut amended = current.clone();
         if let Some(root) = edit.root.value() {
@@ -5830,11 +6113,14 @@ impl<O: EntryOps> Host<O> {
         }
         amended.poll_backend = edit.poll_backend.applied_to(amended.poll_backend);
         if amended == *current {
-            let state = entry.gate.lock().expect("entry gate poisoned");
-            Withdrawal::idle_and_unparked(&state)?;
+            let state = Withdrawal::admit_once_its_own_work_ends(
+                shared,
+                &entry,
+                Withdrawal::idle_and_unparked,
+            )?;
             return Ok((amended, state.published_demand()));
         }
-        let withdrawal = Withdrawal::begin_unparked(&entry)?;
+        let withdrawal = Withdrawal::begin_unparked(shared, &entry)?;
         let standing = shared.entries.registrations();
         shared.ops.amend(current, &amended, &standing)?;
         withdrawal.commit();
@@ -5903,6 +6189,12 @@ impl<O: EntryOps> Host<O> {
             panic_in_dispatch_retry: AtomicBool::new(false),
             #[cfg(test)]
             panic_in_scheduler_ask: AtomicBool::new(false),
+            #[cfg(test)]
+            release_bound_for_cases: Mutex::new(None),
+            #[cfg(test)]
+            registration_waits: AtomicUsize::new(0),
+            #[cfg(test)]
+            registration_wait_hook: Mutex::new(None),
             registration_gate: Mutex::new(()),
         });
         let mut workers = Vec::with_capacity(policy.worker_slots);
@@ -5917,35 +6209,13 @@ impl<O: EntryOps> Host<O> {
                             let Some(shared) = shared.upgrade() else {
                                 break;
                             };
-                            let leg = Leg::Job(job.epoch());
-                            let name = job.name().clone();
-                            // A second sender to an explicit reload's asker,
-                            // held until the reconciliation below has run. An
-                            // unwind drops the job's own sender with the stack,
-                            // and the asker left unanswered reads where the
-                            // entry stands once every sender is gone, so this
-                            // is what keeps that reading from being taken
-                            // before the unwind has published over the entry.
-                            let asker = job.reload_reply();
-                            // The unwind is caught here rather than around the
-                            // leg's own work, and that placement is the whole
-                            // of what keeps the pool alive: the thread that
-                            // catches goes back to the channel for the next
-                            // job, so the slot outlives the leg by
+                            // The unwind is caught in here rather than around
+                            // the leg's own work, and that placement is the
+                            // whole of what keeps the pool alive: the thread
+                            // that catches goes back to the channel for the
+                            // next job, so the slot outlives the leg by
                             // construction and nothing respawns a worker.
-                            // What the leg left behind is reconciled from the
-                            // entry's own state below.
-                            if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                run_job(&shared, job);
-                            })) {
-                                reclaim_unwound_leg(
-                                    &shared,
-                                    &name,
-                                    leg,
-                                    unwind_detail(payload.as_ref()),
-                                );
-                            }
-                            drop(asker);
+                            run_job_catching_its_unwind(&shared, job);
                         }
                         Err(_) => break,
                     }
@@ -7967,6 +8237,28 @@ fn poll_claimed_entry<O: EntryOps>(
         let _ = job;
         let _ = dispatch_pending(shared, entry);
     }
+}
+
+/// Run `job` on this thread, catching an unwind out of its leg and
+/// reconciling what the leg left from the entry's own state.
+///
+/// A worker runs every job it takes off the channel through here, and a
+/// registration change runs the idle detach it schedules through here too.
+fn run_job_catching_its_unwind<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) {
+    let leg = Leg::Job(job.epoch());
+    let name = job.name().clone();
+    // A second sender to an explicit reload's asker, held until the
+    // reconciliation below has run. An unwind drops the job's own sender with
+    // the stack, and the asker left unanswered reads where the entry stands
+    // once every sender is gone, so this is what keeps that reading from
+    // being taken before the unwind has published over the entry.
+    let asker = job.reload_reply();
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        run_job(shared, job);
+    })) {
+        reclaim_unwound_leg(shared, &name, leg, unwind_detail(payload.as_ref()));
+    }
+    drop(asker);
 }
 
 fn run_job<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) {
@@ -30008,6 +30300,536 @@ mod tests {
                     answered(TrustState::Unattached)
                 );
             }
+        }
+
+        /// A host serving `name` alone, recorded in the fake's registry file,
+        /// attached and `Ready`, with nothing but its own attachment holding
+        /// it: no lease, no claim and no leg.
+        fn attached_and_quiet(ops: &Arc<FakeOps>, name: &VaultName) -> Host<Arc<FakeOps>> {
+            let host = host_without_ambient_polling(Arc::clone(ops), Roots::Absent(&[name]), 1);
+            record_startup(&host, ops, name);
+            let lease = host.demand(name).unwrap();
+            wait_for_state(&host, name, TrustState::Ready);
+            drop(lease);
+            wait_for_a_quiet_entry(&host, name);
+            host
+        }
+
+        /// A registration change over an entry held only by its own
+        /// attachment takes the entry out of service, detaches it through the
+        /// idle detach, and then makes the change. A request meeting the
+        /// entry while the detach runs is refused as held and is never served
+        /// by it or attaches it again. An edit that changes nothing detaches
+        /// nothing.
+        #[test]
+        fn a_registration_change_detaches_an_entry_held_only_by_its_attachment() {
+            // Unregistration.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host = attached_and_quiet(&ops, &name);
+                ops.block_detach.store(true, Ordering::SeqCst);
+
+                let (racing, unregistered) = thread::scope(|scope| {
+                    let unregistering =
+                        scope.spawn(|| unregister(&host, UnregisterParams::new(name.clone())));
+                    wait_for_flag("detach_started", &ops.detach_started);
+                    let lease = host.demand(&name).unwrap();
+                    let racing = (
+                        lease.outcome().clone(),
+                        host.begin_read(&name).err(),
+                        host.state_without_run(&name)
+                            .map_err(|refusal| refusal.detail().clone()),
+                    );
+                    drop(lease);
+                    ops.detach_release.store(true, Ordering::SeqCst);
+                    (
+                        racing,
+                        unregistering.join().expect("the unregistration ran"),
+                    )
+                });
+
+                let (demand, read, state) = racing;
+                assert_eq!(demand, Demand::EntryHeld);
+                assert!(matches!(
+                    read,
+                    Some(ReadRefusal::NotServing(Demand::EntryHeld))
+                ));
+                assert_eq!(state, Err(ErrorDetail::entry_held(name.clone())));
+                assert_eq!(unregistered.map(|report| report.name), Ok(name.clone()));
+                assert_eq!(ops.detaches.load(Ordering::SeqCst), 1);
+                assert_eq!(ops.attaches.load(Ordering::SeqCst), 1);
+                assert_eq!(*ops.retirements.lock().unwrap(), [(name.clone(), true)]);
+                assert!(recorded(&ops, &name).is_none());
+                assert!(listed(&host).is_empty());
+            }
+
+            // An edit that changes nothing, then an edit.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host = attached_and_quiet(&ops, &name);
+
+                let unchanged = set(&host, VaultSetParams::new(name.clone()))
+                    .expect("an edit that changes nothing is answered");
+                assert_eq!(unchanged.published, Published::state(TrustState::Ready));
+                assert_eq!(ops.detaches.load(Ordering::SeqCst), 0);
+                assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
+
+                ops.block_detach.store(true, Ordering::SeqCst);
+                let (racing, edited) = thread::scope(|scope| {
+                    let editing = scope.spawn(|| {
+                        set(
+                            &host,
+                            VaultSetParams::new(name.clone())
+                                .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                        )
+                    });
+                    wait_for_flag("detach_started", &ops.detach_started);
+                    let lease = host.demand(&name).unwrap();
+                    let racing = lease.outcome().clone();
+                    drop(lease);
+                    ops.detach_release.store(true, Ordering::SeqCst);
+                    (racing, editing.join().expect("the edit ran"))
+                });
+
+                assert_eq!(racing, Demand::EntryHeld);
+                let edited = edited.expect("the idle attached entry is edited");
+                assert_eq!(edited.registration.poll_backend, Some(PollBackend::Poll));
+                assert_eq!(edited.published, Published::state(TrustState::Unattached));
+                assert_eq!(ops.detaches.load(Ordering::SeqCst), 1);
+                assert_eq!(ops.attaches.load(Ordering::SeqCst), 1);
+                assert_eq!(recorded(&ops, &name), Some(edited.registration.clone()));
+                assert_eq!(attached_under(&host, &ops, &name), edited.registration);
+            }
+        }
+
+        /// A registration change over an entry a request or the host's own
+        /// work holds is refused as held, in a message that names what holds
+        /// it, and the entry goes on as it stood.
+        #[test]
+        fn a_registration_change_refuses_work_in_flight_and_names_what_holds_it() {
+            let changes = |host: &Host<Arc<FakeOps>>, name: &VaultName| {
+                [
+                    unregister(host, UnregisterParams::new(name.clone())),
+                    set(
+                        host,
+                        VaultSetParams::new(name.clone())
+                            .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                    )
+                    .map(|_| UnregisterReport::new(name.clone(), false)),
+                    set(host, VaultSetParams::new(name.clone()))
+                        .map(|_| UnregisterReport::new(name.clone(), false)),
+                ]
+            };
+
+            // A request in flight.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                record_startup(&host, &ops, &name);
+                let lease = host.demand(&name).unwrap();
+                wait_for_state(&host, &name, TrustState::Ready);
+
+                for refusal in changes(&host, &name) {
+                    let refusal = refusal.expect_err("an entry a request holds was changed");
+                    assert_eq!(refusal.detail(), &ErrorDetail::entry_held(name.clone()));
+                    assert!(refusal.message().contains("request"), "{refusal:?}");
+                    assert!(!refusal.message().contains("idle_after"), "{refusal:?}");
+                }
+                assert_eq!(
+                    host.shared.registration_waits.load(Ordering::SeqCst),
+                    0,
+                    "a change waited on a request in flight rather than refusing it at once"
+                );
+                assert_eq!(ops.detaches.load(Ordering::SeqCst), 0);
+                assert!(ops.retirements.lock().unwrap().is_empty());
+                assert!(ops.amendments.lock().unwrap().is_empty());
+                assert_eq!(host.state_without_run(&name), answered(TrustState::Ready));
+                drop(lease);
+            }
+
+            // The host's own work in flight.
+            {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host =
+                    host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+                record_startup(&host, &ops, &name);
+                ops.block_attach.store(true, Ordering::SeqCst);
+                let lease = host.demand(&name).unwrap();
+                wait_for_flag("attach_started", &ops.attach_started);
+                drop(lease);
+
+                for refusal in changes(&host, &name) {
+                    let refusal = refusal.expect_err("an entry the host works on was changed");
+                    assert_eq!(refusal.detail(), &ErrorDetail::entry_held(name.clone()));
+                    assert!(refusal.message().contains("work"), "{refusal:?}");
+                }
+                assert_eq!(
+                    host.shared.registration_waits.load(Ordering::SeqCst),
+                    0,
+                    "a change waited on an attach rather than refusing it at once"
+                );
+                assert!(ops.retirements.lock().unwrap().is_empty());
+                assert!(ops.amendments.lock().unwrap().is_empty());
+                ops.attach_release.store(true, Ordering::SeqCst);
+                wait_for_state(&host, &name, TrustState::Ready);
+            }
+        }
+
+        /// The host's own work that ends by itself, which a case holds open
+        /// over an attached entry.
+        #[derive(Clone, Copy, Debug)]
+        enum OwnWork {
+            /// A watcher poll, held inside the ops' poll.
+            Poll,
+            /// A maintenance leg, held inside the ops' maintenance.
+            Maintenance,
+            /// A job leg past its verdict: it has given the claim back with
+            /// its coverage parked in the entry's hand, and has not ended.
+            /// This is where an attach that published `Ready` stands until
+            /// its end gives its registration back.
+            LegPastItsVerdict,
+        }
+
+        impl OwnWork {
+            const ALL: [Self; 3] = [Self::Poll, Self::Maintenance, Self::LegPastItsVerdict];
+
+            /// Begin the work over `name`, and answer once it holds the
+            /// entry. A poll runs on a thread of `scope`'s, a maintenance leg
+            /// on the host's worker.
+            fn begin<'scope, 'env>(
+                self,
+                scope: &'scope thread::Scope<'scope, 'env>,
+                host: &'env Host<Arc<FakeOps>>,
+                ops: &'env Arc<FakeOps>,
+                name: &VaultName,
+            ) {
+                match self {
+                    Self::Poll => {
+                        ops.block_poll.store(true, Ordering::SeqCst);
+                        scope.spawn(move || poll_watchers(&host.shared));
+                        wait_for_flag("poll_started", &ops.poll_started);
+                    }
+                    Self::Maintenance => {
+                        arrange_for(&ops.block_maintenance_at, name);
+                        owe_maintenance(host, ops, name);
+                        wait_for_flag("maintenance_started", &ops.maintenance_started);
+                    }
+                    Self::LegPastItsVerdict => {
+                        let entry = host.shared.entries.get(name).unwrap();
+                        let mut state = entry.gate.lock().unwrap();
+                        let epoch = state.claim.epoch();
+                        state.claim.begin_job_leg(epoch);
+                        state.claim.release();
+                    }
+                }
+            }
+
+            /// Let the work end. It ends on its own thread, or here, and a
+            /// case waits for what it asserts rather than for this.
+            fn end(self, host: &Host<Arc<FakeOps>>, ops: &FakeOps, name: &VaultName) {
+                match self {
+                    Self::Poll => {
+                        ops.block_poll.store(false, Ordering::SeqCst);
+                        ops.poll_release.store(true, Ordering::SeqCst);
+                    }
+                    Self::Maintenance => {
+                        *ops.block_maintenance_at.lock().unwrap() = None;
+                        ops.maintenance_release.store(true, Ordering::SeqCst);
+                    }
+                    Self::LegPastItsVerdict => {
+                        let entry = host.shared.entries.get(name).unwrap();
+                        let mut state = entry.gate.lock().unwrap();
+                        let leg = state.claim.leg().expect("the leg stands");
+                        assert!(state.claim.end_job_leg(leg.epoch()));
+                    }
+                }
+            }
+        }
+
+        /// Run `name`'s change — an unregistration, or an edit of its watch
+        /// backend — answering only whether it went through.
+        fn change(
+            host: &Host<Arc<FakeOps>>,
+            name: &VaultName,
+            unregistering: bool,
+        ) -> Result<(), ErrorEnvelope> {
+            if unregistering {
+                unregister(host, UnregisterParams::new(name.clone())).map(|_| ())
+            } else {
+                set(
+                    host,
+                    VaultSetParams::new(name.clone())
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                )
+                .map(|_| ())
+            }
+        }
+
+        /// Arm the hook the next change to wait out the host's own work runs:
+        /// it says so on the first receiver's channel, then holds the change
+        /// until the case sends on the second.
+        fn hold_the_next_wait(host: &Host<Arc<FakeOps>>) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (waiting, waits) = mpsc::channel();
+            let (go, gone) = mpsc::channel::<()>();
+            *host.shared.registration_wait_hook.lock().unwrap() = Some(Box::new(move || {
+                let _ = waiting.send(());
+                let _ = gone.recv();
+            }));
+            (waits, go)
+        }
+
+        /// **A registration change waits out the host's own work that ends
+        /// by itself**, rather than refusing the vault as held: a watcher
+        /// poll, a maintenance leg, and a job leg past its verdict. While it
+        /// waits the entry stays in service — a read of the vault is served
+        /// and its status is `Ready` — and once that work ends the change
+        /// detaches the entry and goes through.
+        #[test]
+        fn a_registration_change_waits_out_work_that_ends_by_itself_and_serves_reads_meanwhile() {
+            for work in OwnWork::ALL {
+                for unregistering in [true, false] {
+                    let ops = Arc::new(FakeOps::default());
+                    let name = VaultName::new("notes").unwrap();
+                    let host = attached_and_quiet(&ops, &name);
+                    let (waits, go) = hold_the_next_wait(&host);
+
+                    let changed = thread::scope(|scope| {
+                        work.begin(scope, &host, &ops, &name);
+                        let changing = scope.spawn(|| change(&host, &name, unregistering));
+                        if waits.recv_timeout(Duration::from_secs(30)).is_err() {
+                            work.end(&host, &ops, &name);
+                            panic!("the change did not wait out {work:?}");
+                        }
+
+                        let read = host.begin_read(&name);
+                        assert!(
+                            read.is_ok(),
+                            "{work:?}: a read was refused while the change waited"
+                        );
+                        drop(read);
+                        assert_eq!(
+                            host.state_without_run(&name),
+                            answered(TrustState::Ready),
+                            "{work:?}"
+                        );
+                        assert_eq!(ops.detaches.load(Ordering::SeqCst), 0, "{work:?}");
+                        assert!(ops.retirements.lock().unwrap().is_empty(), "{work:?}");
+                        assert!(ops.amendments.lock().unwrap().is_empty(), "{work:?}");
+
+                        work.end(&host, &ops, &name);
+                        go.send(()).unwrap();
+                        changing.join().expect("the change ran")
+                    });
+
+                    assert_eq!(changed, Ok(()), "{work:?}, unregistering: {unregistering}");
+                    assert_eq!(ops.detaches.load(Ordering::SeqCst), 1, "{work:?}");
+                    if unregistering {
+                        assert!(recorded(&ops, &name).is_none(), "{work:?}");
+                        assert!(listed(&host).is_empty(), "{work:?}");
+                    } else {
+                        assert_eq!(
+                            recorded(&ops, &name).map(|recorded| recorded.poll_backend),
+                            Some(Some(PollBackend::Poll)),
+                            "{work:?}"
+                        );
+                        assert_eq!(
+                            host.state_without_run(&name),
+                            answered(TrustState::Unattached),
+                            "{work:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// Work that ends by itself and is still running at the bound refuses
+        /// the change as held by work, in the message that names it, and
+        /// leaves everything as it stood: the entry in service and serving
+        /// reads, attached, its registration standing. Once the work ends the
+        /// change goes through.
+        #[test]
+        fn work_still_running_at_the_bound_refuses_the_change_and_leaves_the_entry_served() {
+            for work in OwnWork::ALL {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host = attached_and_quiet(&ops, &name);
+                let standing = serving(&host, &name);
+                *host.shared.release_bound_for_cases.lock().unwrap() =
+                    Some(Duration::from_millis(50));
+
+                thread::scope(|scope| {
+                    work.begin(scope, &host, &ops, &name);
+                    for unregistering in [true, false] {
+                        let refusal = change(&host, &name, unregistering)
+                            .expect_err("a change ran over work still holding the entry");
+                        assert_eq!(
+                            refusal.detail(),
+                            &ErrorDetail::entry_held(name.clone()),
+                            "{work:?}"
+                        );
+                        assert!(refusal.message().contains("work"), "{work:?}: {refusal:?}");
+                    }
+                    assert!(
+                        host.shared.registration_waits.load(Ordering::SeqCst) > 0,
+                        "{work:?}: the change refused without waiting"
+                    );
+                    let read = host.begin_read(&name);
+                    assert!(
+                        read.is_ok(),
+                        "{work:?}: a read was refused after the refusal"
+                    );
+                    drop(read);
+                    assert_eq!(
+                        host.state_without_run(&name),
+                        answered(TrustState::Ready),
+                        "{work:?}"
+                    );
+                    assert_eq!(recorded(&ops, &name), Some(standing.clone()), "{work:?}");
+                    assert_eq!(serving(&host, &name), standing, "{work:?}");
+                    assert_eq!(ops.detaches.load(Ordering::SeqCst), 0, "{work:?}");
+                    assert!(ops.retirements.lock().unwrap().is_empty(), "{work:?}");
+                    assert!(ops.amendments.lock().unwrap().is_empty(), "{work:?}");
+                    work.end(&host, &ops, &name);
+                });
+
+                *host.shared.release_bound_for_cases.lock().unwrap() = None;
+                assert_eq!(
+                    change(&host, &name, true),
+                    Ok(()),
+                    "{work:?}: the change did not go through once the work ended"
+                );
+                assert!(listed(&host).is_empty(), "{work:?}");
+            }
+        }
+
+        /// A change over an entry held only by its own attachment runs the
+        /// detach itself rather than queueing it behind another vault's work:
+        /// with another vault's attach holding the only worker, the change
+        /// ends well inside the bound, and the entry refuses its reads as
+        /// held only while its own detach runs.
+        #[test]
+        fn a_registration_change_detaches_without_waiting_for_another_vaults_work() {
+            for unregistering in [true, false] {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let other = VaultName::new("other").unwrap();
+                let host = host_without_ambient_polling(
+                    Arc::clone(&ops),
+                    Roots::Absent(&[&name, &other]),
+                    1,
+                );
+                record_startup(&host, &ops, &name);
+                record_startup(&host, &ops, &other);
+                let lease = host.demand(&name).unwrap();
+                wait_for_state(&host, &name, TrustState::Ready);
+                drop(lease);
+                wait_for_a_quiet_entry(&host, &name);
+                ops.block_attach.store(true, Ordering::SeqCst);
+                let busy = host.demand(&other).unwrap();
+                wait_for_flag("attach_started", &ops.attach_started);
+                ops.block_detach.store(true, Ordering::SeqCst);
+
+                let (during, changed, elapsed) = thread::scope(|scope| {
+                    let changing = scope.spawn(|| {
+                        let started = Instant::now();
+                        let changed = if unregistering {
+                            unregister(&host, UnregisterParams::new(name.clone())).map(|_| ())
+                        } else {
+                            set(
+                                &host,
+                                VaultSetParams::new(name.clone())
+                                    .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                            )
+                            .map(|_| ())
+                        };
+                        (changed, started.elapsed())
+                    });
+                    wait_for_flag("detach_started", &ops.detach_started);
+                    let during = host
+                        .state_without_run(&name)
+                        .map_err(|refusal| refusal.detail().clone());
+                    ops.detach_release.store(true, Ordering::SeqCst);
+                    let (changed, elapsed) = changing.join().expect("the change ran");
+                    (during, changed, elapsed)
+                });
+
+                assert_eq!(during, Err(ErrorDetail::entry_held(name.clone())));
+                assert_eq!(changed, Ok(()));
+                assert!(elapsed < REGISTRATION_RELEASE_BOUND, "{elapsed:?}");
+                let after = host
+                    .state_without_run(&name)
+                    .map_err(|refusal| refusal.detail().clone());
+                assert_ne!(after, Err(ErrorDetail::entry_held(name.clone())));
+                if !unregistering {
+                    assert_eq!(after, Ok(TrustState::Unattached));
+                }
+                assert_eq!(ops.detaches.load(Ordering::SeqCst), 1);
+                ops.attach_release.store(true, Ordering::SeqCst);
+                wait_for_state(&host, &other, TrustState::Ready);
+                drop(busy);
+            }
+        }
+
+        /// A detach a worker is running that does not end within the bound
+        /// leaves the change unmade: it is refused as held, in a message
+        /// saying the detach did not finish, the registry file and the
+        /// registration stand, and the entry is back in service. Once the
+        /// detach ends, the change goes through. A change that finds the
+        /// entry's own detach already under way waits for that detach rather
+        /// than refusing it as work.
+        #[test]
+        fn a_detach_past_the_bound_refuses_the_change_and_leaves_the_entry_served() {
+            let ops = Arc::new(FakeOps::default());
+            let name = VaultName::new("notes").unwrap();
+            let host = attached_and_quiet(&ops, &name);
+            let standing = serving(&host, &name);
+            *host.shared.release_bound_for_cases.lock().unwrap() = Some(Duration::from_millis(50));
+            ops.block_detach.store(true, Ordering::SeqCst);
+            host.reap_idle(Instant::now() + host.shared.idle_after + Duration::from_secs(1))
+                .unwrap();
+            wait_for_flag("detach_started", &ops.detach_started);
+
+            for refusal in [
+                unregister(&host, UnregisterParams::new(name.clone())).map(|_| ()),
+                set(
+                    &host,
+                    VaultSetParams::new(name.clone())
+                        .with_poll_backend(VaultChange::set(PollBackend::Poll)),
+                )
+                .map(|_| ()),
+            ] {
+                let refusal = refusal.expect_err("a change ran past its detach");
+                assert_eq!(refusal.detail(), &ErrorDetail::entry_held(name.clone()));
+                assert!(refusal.message().contains("detach"), "{refusal:?}");
+            }
+            assert_eq!(recorded(&ops, &name), Some(standing.clone()));
+            assert_eq!(serving(&host, &name), standing);
+            assert!(ops.retirements.lock().unwrap().is_empty());
+            assert!(ops.amendments.lock().unwrap().is_empty());
+            assert_eq!(
+                host.state_without_run(&name),
+                answered(TrustState::warming(
+                    WarmingPhase::ReleasingCoverage,
+                    0,
+                    None,
+                    0,
+                    None
+                ))
+            );
+
+            ops.detach_release.store(true, Ordering::SeqCst);
+            wait_for_state(&host, &name, TrustState::Unattached);
+            assert_eq!(
+                unregister(&host, UnregisterParams::new(name.clone())).map(|report| report.name),
+                Ok(name.clone())
+            );
+            assert_eq!(ops.detaches.load(Ordering::SeqCst), 1);
+            assert!(listed(&host).is_empty());
         }
 
         /// Unregistering an alias reclassifies its former partner at once,

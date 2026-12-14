@@ -342,8 +342,9 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
             )),
         ),
     );
-    // A registration change over an entry holding its attachment is refused
-    // by the host, as its own envelope.
+    // A registration change detaches an entry held only by its attachment and
+    // goes through; one a request or the host's own work still holds is
+    // refused by the host, as its own envelope.
     assert!(
         reply.status == 200 || reply.code() == "host/entry-held",
         "{} {}",
@@ -361,8 +362,9 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
             )),
         ),
     );
-    // An entry still holding its attachment refuses to be retired; that is
-    // the host method's own answer, carried as its envelope.
+    // An entry held only by its attachment is detached and retired; one a
+    // request or the host's own work still holds refuses to be retired, and
+    // that is the host method's own answer, carried as its envelope.
     assert!(
         reply.status == 200 || reply.code() == "host/entry-held",
         "{} {}",
