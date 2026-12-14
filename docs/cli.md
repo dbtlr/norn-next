@@ -370,6 +370,13 @@ world, or one a launch could not create a file in. A launch that cannot open its
 a failed machine command stderr stays the one failure line, so run `norn doctor`
 to see an unusable log.
 
+A config directory or token file whose mode reaches beyond its owner is refused
+and never repaired, by a command and by `doctor`. The message adds the fix:
+`chmod 700` for the directory or `chmod 600` for the file, with the path
+quoted for a shell. A path that a terminal would rewrite, such as one holding
+a control character, gets the instruction to restrict it to its owner and no
+command.
+
 `doctor` never starts a host, changes nothing and takes no `--vault`. With no
 host running, it still reports the installation, says why the registry report
 is unavailable and exits 24. A lost connection after verification keeps the

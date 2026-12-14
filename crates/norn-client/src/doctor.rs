@@ -169,7 +169,7 @@ impl DirectoryCheck {
                 Ok(ConfigDirectory::Absent) => DirectoryState::Absent,
                 Ok(ConfigDirectory::NotADirectory) => DirectoryState::NotADirectory,
                 Err(error) => DirectoryState::Refused {
-                    reason: error.to_string(),
+                    reason: dispatch::config_error_message(&error, dirs),
                 },
             },
         }
@@ -183,7 +183,7 @@ impl TokenCheck {
             Ok(Presence::Empty) => TokenCheck::Empty,
             Ok(Presence::Ready) => TokenCheck::Ready,
             Err(error) => TokenCheck::Refused {
-                reason: error.to_string(),
+                reason: dispatch::config_error_message(&error, dirs),
             },
         }
     }

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use hyper::body::Bytes;
 use loomcli_core::{Context, Error, Failure, FatalError, Out};
 use norn_config::machine::settings::{SettingsError, SettingsWarning};
-use norn_config::{Channel, ConfigDirs};
+use norn_config::{Channel, ConfigDirs, ConfigError};
 use norn_console::literal;
 use norn_wire::{
     ApplyMode, BuildStep, ErrorEnvelope, FaultClass, HelloFailure, NotReady, ReasonCode,
@@ -719,8 +719,8 @@ fn unreachable_reason(
             unverifiable: true,
             ..Reason::host(unverifiable(endpoint))
         },
-        Unreached::Tokens(error) => Reason {
-            message: error.to_string(),
+        Unreached::Tokens(message) => Reason {
+            message: message.clone(),
             local: true,
             unverifiable: false,
         },
@@ -833,6 +833,40 @@ pub(crate) fn shell_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
+/// A config error as a person reads it. A path whose mode reaches beyond its
+/// owner is refused and never repaired, so the words add the command that
+/// repairs it ([`config_error_text`]); every other error is shown as it is.
+pub(crate) fn config_error_message(error: &ConfigError, dirs: &ConfigDirs) -> String {
+    let is_dir = match error {
+        ConfigError::InsecurePermissions { path, .. } => path == dirs.config_dir(),
+        _ => false,
+    };
+    config_error_text(error, is_dir)
+}
+
+/// The error, and for a refused mode the fix: `chmod 700` for a directory,
+/// `chmod 600` for a file, the path quoted for a shell. A path that is not
+/// UTF-8 is checked before `copyable`, whose lossy view would pass it, and
+/// one a terminal would rewrite gets the instruction without a command that
+/// could act on a different path.
+fn config_error_text(error: &ConfigError, is_dir: bool) -> String {
+    let ConfigError::InsecurePermissions { path, .. } = error else {
+        return error.to_string();
+    };
+    let (kind, mode) = if is_dir {
+        ("directory", "700")
+    } else {
+        ("file", "600")
+    };
+    match path.to_str().filter(|path| norn_console::copyable(path)) {
+        Some(path) => format!(
+            "{error}. Restrict it to its owner with: chmod {mode} {}",
+            shell_word(path)
+        ),
+        None => format!("{error}. Restrict the {kind} to its owner."),
+    }
+}
+
 /// Something holds `endpoint`, and there is no token to verify it with. It
 /// may be another installation's host or no norn at all, so the words claim
 /// neither, and never advise starting a host there: the port is held.
@@ -890,6 +924,61 @@ mod tests {
 
     fn envelope(detail: ErrorDetail) -> ErrorEnvelope {
         ErrorEnvelope::new("refused", detail)
+    }
+
+    fn insecure(path: impl Into<PathBuf>) -> ConfigError {
+        ConfigError::InsecurePermissions {
+            path: path.into(),
+            mode: 0o775,
+        }
+    }
+
+    #[test]
+    fn a_directory_open_beyond_its_owner_is_told_the_chmod_that_closes_it() {
+        let text = config_error_text(&insecure("/test/my config/norn"), true);
+        assert!(
+            text.starts_with("/test/my config/norn must be private"),
+            "{text}"
+        );
+        assert!(text.ends_with("chmod 700 '/test/my config/norn'"), "{text}");
+    }
+
+    #[test]
+    fn a_file_open_beyond_its_owner_is_told_chmod_600() {
+        let text = config_error_text(&insecure("/test/norn/tokens.toml"), false);
+        assert!(
+            text.ends_with("chmod 600 '/test/norn/tokens.toml'"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_path_with_a_quote_is_quoted_for_a_shell() {
+        let text = config_error_text(&insecure("/test/it's/norn"), true);
+        assert!(text.ends_with(r"chmod 700 '/test/it'\''s/norn'"), "{text}");
+    }
+
+    #[test]
+    fn a_path_that_is_not_utf8_or_not_copyable_gets_words_and_no_command() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = PathBuf::from(std::ffi::OsStr::from_bytes(b"/test/\xff/norn"));
+        let escape = PathBuf::from("/test/\u{1b}[31m/norn");
+        for (path, is_dir, words) in [
+            (raw, true, "Restrict the directory to its owner."),
+            (escape, false, "Restrict the file to its owner."),
+        ] {
+            let text = config_error_text(&insecure(path), is_dir);
+            assert!(text.ends_with(words), "{text}");
+            assert!(!text.contains("chmod"), "{text}");
+        }
+    }
+
+    #[test]
+    fn another_config_error_is_shown_as_it_is() {
+        let error = ConfigError::LastToken {
+            label: "default".into(),
+        };
+        assert_eq!(config_error_text(&error, false), error.to_string());
     }
 
     #[test]

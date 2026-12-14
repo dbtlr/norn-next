@@ -820,3 +820,77 @@ fn a_held_port_with_no_token_is_reported_without_start_advice() {
     assert_eq!(answer["launch"], "explicit", "{answer}");
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// Run the client with `XDG_CONFIG_HOME` pointed at `home`, which may be a
+/// path no UTF-8 string spells.
+fn client_with_config_home(fixture: &Fixture, home: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(&fixture.binary)
+        .args(args)
+        .env_clear()
+        .envs(fixture.sandbox.environment())
+        .env("XDG_CONFIG_HOME", home)
+        .current_dir(fixture.sandbox.work_dir())
+        .stdin(Stdio::null())
+        .output()
+        .expect("running the client")
+}
+
+/// A channel config directory at mode 0775 under `home`, made as a first run
+/// that found it open to the group.
+fn open_config_dir(home: &std::path::Path) -> std::path::PathBuf {
+    let dir = norn_config::ConfigDirs::new(home, home)
+        .expect("a config base")
+        .config_dir()
+        .to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    dir
+}
+
+/// NORN-649: the refusal stays, and the failure carries the command that
+/// fixes it, the path quoted for a shell, in one stderr line for a machine.
+#[test]
+fn a_config_directory_open_to_the_group_is_refused_with_its_chmod() {
+    let fixture = Fixture::new("cli-config-mode");
+    for name in ["plain", "with a space"] {
+        let home = fixture.sandbox.root().join(name);
+        let dir = open_config_dir(&home);
+        let quoted = format!("chmod 700 '{}'", dir.display());
+        for args in [
+            &["vault", "list"][..],
+            &["vault", "list", "--format", "json"],
+        ] {
+            let out = client_with_config_home(&fixture, &home, args);
+            let stderr = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains(&quoted), "{stderr}");
+            if args.len() > 2 {
+                assert_eq!(stderr.lines().count(), 1, "{stderr}");
+            }
+        }
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o775,
+            "nothing repairs a mode"
+        );
+    }
+}
+
+/// A config base is always UTF-8 (`ConfigDirs::new` refuses any other), so a
+/// non-UTF-8 path cannot reach the renderer from the real binary; the unit
+/// tests in `norn-client` cover it. A name a terminal would rewrite can, and
+/// gets the instruction without a command.
+#[test]
+fn a_config_directory_a_terminal_would_rewrite_is_refused_without_a_command() {
+    let fixture = Fixture::new("cli-config-mode-control");
+    let home = fixture.sandbox.root().join("esc-\u{1b}[31m");
+    open_config_dir(&home);
+    let out = client_with_config_home(&fixture, &home, &["vault", "list"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Restrict the directory to its owner."),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("chmod"), "{stderr}");
+}

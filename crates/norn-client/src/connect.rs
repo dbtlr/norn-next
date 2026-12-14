@@ -57,7 +57,7 @@ use hyper::header::CONTENT_TYPE;
 use hyper::{Request, Response};
 use norn_config::machine::host_log::HostLog;
 use norn_config::machine::tokens;
-use norn_config::{ConfigDirs, ConfigError, StateDir};
+use norn_config::{ConfigDirs, StateDir};
 use norn_wire::{
     BuildIdentity, DrainRequest, ErrorDetail, ErrorEnvelope, HelloChannel, HelloFacts,
     HelloFailure, HelloLaunch, HelloState, NotReady, Published, ReasonCode, StatusParams,
@@ -201,8 +201,9 @@ pub(crate) enum Unreached {
     Unverifiable,
     /// Connect and verify did not finish within their bound.
     VerifyTimeout,
-    /// The token file did not read.
-    Tokens(ConfigError),
+    /// The token file did not read: the error as a person reads it, with the
+    /// fix for a refused mode ([`crate::dispatch::config_error_message`]).
+    Tokens(String),
     /// A verified host of another build, which this invocation may not or
     /// could not replace.
     Mismatch { build: String, explicit: bool },
@@ -398,7 +399,9 @@ impl Service {
     async fn dial(&mut self, bound: Duration, probe: bool) -> Result<Dialed, Unreached> {
         let began = Instant::now();
         let first = *self.first_dial.get_or_insert(began);
-        let tokens = tokens::read(&self.dirs).map_err(Unreached::Tokens)?;
+        let tokens = tokens::read(&self.dirs).map_err(|error| {
+            Unreached::Tokens(super::dispatch::config_error_message(&error, &self.dirs))
+        })?;
         if tokens.dialer_token().is_none() {
             return Ok(Dialed::Absent(HelloFailure::NoToken));
         }
