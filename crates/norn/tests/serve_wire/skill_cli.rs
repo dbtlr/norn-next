@@ -127,8 +127,8 @@ fn arrange_files(fixture: &Fixture) {
 
 /// Run `example` as far as the grammar: against a port nothing listens on,
 /// so no host answers. A line the grammar rejects exits 2 before any
-/// connection; a `serve` line gets `--vault`, which `serve` refuses after the
-/// grammar accepted the rest and before it starts anything.
+/// connection; a `serve` line gets `--vault`, which `serve` does not declare,
+/// so the grammar refuses it after reading the rest and nothing starts.
 fn parse_only(fixture: &Fixture, example: &Example, port: &str) -> Finished {
     let mut words = words_of(fixture, example, port);
     if words.iter().any(|word| word == "serve") {
@@ -187,9 +187,13 @@ fn every_command_line_in_the_skill_and_the_guide_parses_against_the_grammar() {
         );
         for example in &examples {
             let found = parse_only(&fixture, example, &port);
-            // `serve` is checked by `--vault`, which only it refuses itself.
+            // `serve` ends with `--vault`, which it does not declare: the
+            // grammar reports the first fault in word order, so the refusal
+            // of `--vault` means every earlier word parsed.
             let accepted = if example.args.iter().any(|word| word == "serve") {
-                found.code == Some(2) && found.stderr.contains("Remove --vault from serve")
+                found.code == Some(2)
+                    && found.stderr.contains("Unknown option \"--vault\"")
+                    && found.stderr.contains("serve takes no --vault.")
             } else {
                 found.code != Some(2)
             };

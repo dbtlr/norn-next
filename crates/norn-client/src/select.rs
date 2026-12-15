@@ -1,5 +1,16 @@
 //! Which registered vault a vault-scoped command addresses.
 //!
+//! `--vault NAME` is the [`VaultOption`] set: a command that addresses one
+//! registered vault flattens it into its inputs, and the root declares it too,
+//! so `norn --vault NAME find` binds the name to `find`. A command that
+//! selects no registered vault does not declare it, so its help does not list
+//! it and the parse refuses it with exit 2. Before the first word or after
+//! the command's name, Loom reports an unknown option and the hint from
+//! `lib.rs` names the command and says why. Between a group and its
+//! subcommand the refusal is Loom's own and carries no hint: under `vault`
+//! it reports the option as misplaced and names the subcommands that take
+//! it, whichever subcommand follows, and under `token` as unknown.
+//!
 //! An explicit `--vault NAME` selects that registration with no lookup.
 //! Otherwise the host resolves the working directory, or the `-C DIR`
 //! directory, on the command's verified connection (ADR 0033). The client
@@ -13,12 +24,33 @@
 
 use std::path::PathBuf;
 
-use loomcli_core::{Context, Error, Failure, FatalError};
+use loomcli_core::{Context, Error, Failure, FatalError, Inputs};
 use norn_console::literal;
 use norn_wire::{Directory, RegistrationTarget, ResolveParams, ResolveReport, VaultName, Verb};
 
 use super::dispatch::{Effect, Link, shell_word, unavailable};
 use super::{Globals, usage};
+
+/// `--vault NAME`, shared by every command that addresses one registered
+/// vault and by the root (`lib.rs`), where the parser holds it and binds it
+/// to the command routing reaches.
+#[derive(Default, Inputs)]
+#[inputs(option_set)]
+pub(crate) struct VaultOption {
+    /// Select a registered vault by name.
+    #[option]
+    vault: Option<String>,
+}
+
+impl VaultOption {
+    /// The `--vault` name, checked locally.
+    pub(crate) fn named(&self) -> Result<Option<VaultName>, Error> {
+        self.vault
+            .as_deref()
+            .map(|name| VaultName::new(name).map_err(|e| usage(literal(&e.to_string()))))
+            .transpose()
+    }
+}
 
 /// A vault-scoped command's selection, checked before any connection.
 pub(crate) enum Selection<'a> {
@@ -28,8 +60,12 @@ pub(crate) enum Selection<'a> {
 
 impl<'a> Selection<'a> {
     /// The explicit name, or else the directory to resolve.
-    pub(crate) fn of<I, R>(ctx: &Context<I, R>, globals: &'a Globals) -> Result<Self, Error> {
-        match named(globals)? {
+    pub(crate) fn of<I, R>(
+        ctx: &Context<I, R>,
+        vault: &VaultOption,
+        globals: &'a Globals,
+    ) -> Result<Self, Error> {
+        match vault.named()? {
             Some(name) => Ok(Selection::Named(name)),
             None => Ok(Selection::Directory(directory(ctx, globals)?, globals)),
         }
@@ -58,15 +94,6 @@ impl<'a> Selection<'a> {
             )),
         }
     }
-}
-
-/// The `--vault` name, checked locally.
-pub(crate) fn named(globals: &Globals) -> Result<Option<VaultName>, Error> {
-    globals
-        .vault
-        .as_deref()
-        .map(|name| VaultName::new(name).map_err(|e| usage(literal(&e.to_string()))))
-        .transpose()
 }
 
 /// The directory a command works from: `-C DIR`, or the process's own.

@@ -6,6 +6,7 @@
 use super::dispatch::Client;
 use super::grammar::{Filters, PageRequest, Paging, group_keys};
 use super::reads::{self, FILTER_HELP, SELECT_HELP, Shown, continuation, group_text, notes};
+use super::select::VaultOption;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{
     Column, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
@@ -14,6 +15,8 @@ use norn_wire::{CountParams, CountReport, Tally, VaultAddress, Verb};
 
 #[derive(Inputs)]
 pub(super) struct Count {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// Group by this frontmatter field, or by tag. Repeat for one group per
     /// combination of values.
     #[option]
@@ -73,10 +76,14 @@ pub(super) fn command(client: Client) -> Command<Count, ValueResult<Shown<CountR
                 async move {
                     let query = ctx.inputs.query()?;
                     let labels = ctx.inputs.by.iter().map(|key| literal(key)).collect();
-                    reads::answer(&client, &ctx, Verb::Count, query, |answer| Shown {
-                        labels,
-                        answer,
-                    })
+                    reads::answer(
+                        &client,
+                        &ctx,
+                        &ctx.inputs.vault,
+                        Verb::Count,
+                        query,
+                        |answer| Shown { labels, answer },
+                    )
                     .await
                 }
             },
@@ -126,6 +133,7 @@ mod tests {
 
     fn count(by: &[&str]) -> Count {
         Count {
+            vault: VaultOption::default(),
             by: by.iter().map(|word| (*word).to_owned()).collect(),
             filters: no_filters(),
             paging: Paging {

@@ -8,6 +8,7 @@ use super::dispatch::Client;
 use super::grammar::{Filters, Order, PageRequest, Paging, Projection};
 use super::reads::{self, Shown, continuation, field_text, notes};
 use super::reads::{FILTER_HELP, SELECT_HELP};
+use super::select::VaultOption;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{
     Column as View, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
@@ -17,6 +18,8 @@ use serde::Serialize;
 
 #[derive(Inputs)]
 pub(super) struct Find {
+    #[inputs(flatten)]
+    vault: VaultOption,
     #[inputs(flatten)]
     filters: Filters,
     #[inputs(flatten)]
@@ -83,10 +86,14 @@ pub(super) fn command(client: Client) -> Command<Find, ValueResult<Shown<FindRep
             async move {
                 let (query, columns) = ctx.inputs.query()?;
                 let labels = columns.iter().filter_map(label).collect();
-                reads::answer(&client, &ctx, Verb::Find, query, |answer| Shown {
-                    labels,
-                    answer,
-                })
+                reads::answer(
+                    &client,
+                    &ctx,
+                    &ctx.inputs.vault,
+                    Verb::Find,
+                    query,
+                    |answer| Shown { labels, answer },
+                )
                 .await
             }
         })
@@ -212,6 +219,7 @@ mod tests {
     #[test]
     fn find_builds_one_typed_request_from_the_shared_grammar() {
         let find = Find {
+            vault: VaultOption::default(),
             filters: Filters {
                 eq: vec!["status:draft".into(), "status:review".into()],
                 tag: vec!["work".into()],

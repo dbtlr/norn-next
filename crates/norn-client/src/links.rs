@@ -9,10 +9,13 @@ use norn_wire::{
 use super::dispatch::Client;
 use super::plan::{self, Approval, Guards, Output};
 use super::reads::SELECT_HELP;
+use super::select::VaultOption;
 use super::usage;
 
 #[derive(Inputs)]
 pub(super) struct Move {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// Vault-relative source: a document path with its extension, or a folder.
     #[argument]
     from: String,
@@ -53,6 +56,7 @@ pub(super) fn move_path(client: Client) -> Command<Move, Output> {
                 plan::document(
                     &client,
                     &ctx,
+                    &ctx.inputs.vault,
                     &ctx.inputs.approval,
                     Verb::Move,
                     move |vault, mode| {
@@ -79,6 +83,8 @@ fn document_target(word: &str) -> Result<ResolutionTarget, Error> {
 #[derive(Inputs)]
 #[inputs(exclusive("rewrite-to", "allow-broken-links"))]
 pub(super) struct Delete {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// Vault-relative document path, including its extension. Put a leading hyphen after --.
     #[argument]
     document: String,
@@ -128,6 +134,7 @@ pub(super) fn delete(client: Client) -> Command<Delete, Output> {
                 plan::document(
                     &client,
                     &ctx,
+                    &ctx.inputs.vault,
                     &ctx.inputs.approval,
                     Verb::Delete,
                     move |vault, mode| {
@@ -150,6 +157,8 @@ pub(super) fn delete(client: Client) -> Command<Delete, Output> {
 
 #[derive(Inputs)]
 pub(super) struct RewriteWikilink {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// Current document target or missing document's path, without an anchor.
     #[argument]
     old: String,
@@ -190,6 +199,7 @@ pub(super) fn rewrite_wikilink(client: Client) -> Command<RewriteWikilink, Outpu
                 plan::document(
                     &client,
                     &ctx,
+                    &ctx.inputs.vault,
                     &ctx.inputs.approval,
                     Verb::RewriteWikilink,
                     move |vault, mode| {

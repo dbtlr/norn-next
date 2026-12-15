@@ -9,10 +9,12 @@ use serde::Serialize;
 use crate::Globals;
 use crate::dispatch::{self, Client, Effect, Link};
 use crate::plan::{self, Approval, Decision};
-use crate::select::Selection;
+use crate::select::{Selection, VaultOption};
 
 #[derive(Inputs)]
 pub(super) struct Migrate {
+    #[inputs(flatten)]
+    vault: VaultOption,
     #[inputs(flatten)]
     approval: Approval,
 }
@@ -54,7 +56,7 @@ pub(super) fn command(client: Client) -> Command<Migrate, Output> {
             let client = client.clone();
             async move {
                 let globals = ctx.globals::<Globals>()?;
-                let selection = Selection::of(&ctx, &globals)?;
+                let selection = Selection::of(&ctx, &ctx.inputs.vault, &globals)?;
                 let mut link = client.connect(&ctx, &globals).await?;
                 let vault = selection.resolve(&mut link).await?.into_address();
                 let approval = &ctx.inputs.approval;

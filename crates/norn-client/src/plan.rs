@@ -13,7 +13,7 @@ use view::human;
 pub(super) use view::{apply_text, recovery, refusal};
 
 use super::dispatch::{Client, Effect, Link};
-use super::select::Selection;
+use super::select::{Selection, VaultOption};
 use super::{Globals, usage};
 
 pub(super) type Answer = VaultAnswer<ApplyReport>;
@@ -120,13 +120,14 @@ pub(super) fn views() -> ResultViews<Answer> {
 pub(super) async fn document<I, P: Serialize>(
     client: &Client,
     ctx: &Context<I, Output>,
+    vault: &VaultOption,
     approval: &Approval,
     verb: Verb,
     query: impl FnOnce(VaultAddress, ApplyMode) -> P,
 ) -> Result<(), Error> {
     let mode = approval.mode();
     let globals = ctx.globals::<Globals>()?;
-    let selection = Selection::of(ctx, &globals)?;
+    let selection = Selection::of(ctx, vault, &globals)?;
     let mut link = client.connect(ctx, &globals).await?;
     let address = selection.resolve(&mut link).await?.into_address();
     let params = query(address.clone(), mode);

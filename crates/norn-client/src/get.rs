@@ -11,6 +11,7 @@ use super::find::{sized, unknown};
 use super::grammar::{PageRequest, Paging, Projection, resolution_target};
 use super::reads::SELECT_HELP;
 use super::reads::{self, continuation, field_text, notes};
+use super::select::VaultOption;
 use super::usage;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use loomcli_validators::one_of;
@@ -29,6 +30,8 @@ type Answer = VaultAnswer<GetReport>;
 
 #[derive(Inputs)]
 pub(super) struct Get {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// The document, as a link names it: note, folder/note, note#Heading or
     /// note#^block. Put a target that starts with a hyphen after --.
     #[argument]
@@ -104,7 +107,15 @@ pub(super) fn command(client: Client) -> Command<Get, ValueResult<Answer>> {
             let client = client.clone();
             async move {
                 let query = ctx.inputs.query()?;
-                reads::answer(&client, &ctx, Verb::Get, query, |answer| answer).await
+                reads::answer(
+                    &client,
+                    &ctx,
+                    &ctx.inputs.vault,
+                    Verb::Get,
+                    query,
+                    |answer| answer,
+                )
+                .await
             }
         })
 }
@@ -384,6 +395,7 @@ mod tests {
 
     fn get(target: &str, col: &[&str], collection: Option<&str>, limit: Option<&str>) -> Get {
         Get {
+            vault: VaultOption::default(),
             target: target.to_owned(),
             projection: Projection {
                 col: col.iter().map(|word| (*word).to_owned()).collect(),
