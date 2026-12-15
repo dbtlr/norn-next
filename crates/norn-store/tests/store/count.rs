@@ -3186,6 +3186,44 @@ fn single_page_multi_key_count_stays_inline_without_temp_db_and_spills_past_limi
         "inline multi-key count_plans should not run CountResult statements: {inline_plans:?}"
     );
 
+    // Deferred scratch setup in `count_plans` appears after the source
+    // statement that triggers the spill and before `Insert`.
+    let spilled_plans = store.plans(&params.clone().with_limit(2));
+    let first_create = spilled_plans
+        .iter()
+        .position(|plan| {
+            matches!(
+                plan.statement,
+                ReadStatement::CountResult(norn_store::CountResultStatement::Create)
+            )
+        })
+        .expect("spilled multi-key count creates a temporary result");
+    let first_insert = spilled_plans
+        .iter()
+        .position(|plan| {
+            matches!(
+                plan.statement,
+                ReadStatement::CountResult(norn_store::CountResultStatement::Insert)
+            )
+        })
+        .expect("spilled multi-key count inserts rows");
+    let first_source = spilled_plans
+        .iter()
+        .position(|plan| {
+            matches!(
+                plan.statement,
+                ReadStatement::Count(
+                    norn_store::CountStatement::NullLead(_)
+                        | norn_store::CountStatement::ValuedLead(_)
+                )
+            )
+        })
+        .expect("spilled multi-key count runs a source query");
+    assert!(
+        first_source < first_create && first_create < first_insert,
+        "deferred scratch setup must follow its triggering source scan and precede Insert: {spilled_plans:?}"
+    );
+
     // Same query with limit=2 exceeds inline capacity and spills cleanly to a
     // retained result whose drained pages match the inline tallies exactly.
     let mut drained = Vec::new();

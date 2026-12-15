@@ -739,6 +739,14 @@ impl Snapshot {
         let mut _claim: Option<PopulationClaim> = None;
         let retained = loop {
             _claim = None;
+            // Retries forced to retain share their own population key so
+            // concurrent smaller-page callers deduplicate without re-joining
+            // an inline-capable leader's population.
+            let pop_key = if force_retain {
+                format!("retained:{key}")
+            } else {
+                key.clone()
+            };
             let (reused, population, leader) = {
                 let mut state = owner.lock()?;
                 let reused = state
@@ -753,21 +761,19 @@ impl Snapshot {
                     .cloned();
                 if reused.is_some() {
                     (reused, None, false)
-                } else if !force_retain && let Some(population) = state.populations.get(&key) {
+                } else if let Some(population) = state.populations.get(&pop_key) {
                     (None, Some(Arc::clone(population)), false)
                 } else {
                     let population = Arc::new(Population::default());
-                    if !force_retain {
-                        state
-                            .populations
-                            .insert(key.clone(), Arc::clone(&population));
-                    }
+                    state
+                        .populations
+                        .insert(pop_key.clone(), Arc::clone(&population));
                     (None, Some(population), true)
                 }
             };
-            _claim = (leader && !force_retain).then(|| PopulationClaim {
+            _claim = leader.then(|| PopulationClaim {
                 owner: Arc::clone(owner),
-                key: key.clone(),
+                key: pop_key.clone(),
                 population: Arc::clone(population.as_ref().expect("leader population")),
             });
             let populated = match reused {
@@ -818,10 +824,10 @@ impl Snapshot {
                         let mut state = owner.lock()?;
                         if state
                             .populations
-                            .get(&key)
+                            .get(&pop_key)
                             .is_some_and(|entry| Arc::ptr_eq(entry, population))
                         {
-                            state.populations.remove(&key);
+                            state.populations.remove(&pop_key);
                         }
                     }
                     *population
@@ -1105,15 +1111,18 @@ impl Snapshot {
             Ok(db)
         };
 
-        let setup_insert_at = lookups.ran.len();
+        const SPILL_BATCH: usize = 64;
+        type BufferedTally = (Vec<u8>, i64, Vec<Option<String>>);
+
         let mut setup_ran: Vec<Ran> = Vec::new();
+        let mut setup_at: Option<usize> = None;
         let mut db = if inline_limit.is_none() {
             Some(open_temp(&mut lookups.ran, work)?)
         } else {
             None
         };
-        let mut buffered: Vec<(Vec<u8>, i64, Vec<Option<String>>)> =
-            Vec::with_capacity(inline_limit.unwrap_or(0));
+        let mut buffered: Vec<BufferedTally> = Vec::with_capacity(inline_limit.unwrap_or(0));
+        let mut spill_batch: Vec<BufferedTally> = Vec::new();
         let mut insert_values: Vec<Value> = Vec::with_capacity(members.len() + 2);
         let mut inserted: Option<Ran> = None;
         let mut insertion_at = None;
@@ -1124,14 +1133,14 @@ impl Snapshot {
         let mut stream_failure = None;
         let mut spilled_statements = 0u64;
         let mut spilled_stepped = Stepped::default();
-        let insert_row = |database: &TemporaryDatabase,
-                          inserted: &mut Option<Ran>,
-                          spilled_statements: &mut u64,
-                          spilled_stepped: &mut Stepped,
-                          values: &mut Vec<Value>,
-                          key: Vec<u8>,
-                          count: i64,
-                          labels: Vec<Option<String>>|
+        let execute_one = |database: &TemporaryDatabase,
+                           stmt: &mut rusqlite::Statement<'_>,
+                           inserted: &mut Option<Ran>,
+                           spilled_statements: &mut u64,
+                           values: &mut Vec<Value>,
+                           key: Vec<u8>,
+                           count: i64,
+                           labels: Vec<Option<String>>|
          -> Result<(), PageRefusal> {
             values.clear();
             values.push(Value::Blob(key));
@@ -1152,17 +1161,44 @@ impl Snapshot {
                 ran.executions = 0;
                 *inserted = Some(ran);
             }
+            let executed = stmt.execute(params_from_iter(values.iter()));
+            // Record executed statements even when `execute` fails (e.g.
+            // `SQLITE_FULL`) so count work reflects the attempted insert.
             inserted.as_mut().expect("insert recorded").executions += 1;
+            *spilled_statements += 1;
+            executed.map_err(scratch_error)?;
+            Ok(())
+        };
+        let flush_batch = |database: &TemporaryDatabase,
+                           inserted: &mut Option<Ran>,
+                           spilled_statements: &mut u64,
+                           spilled_stepped: &mut Stepped,
+                           values: &mut Vec<Value>,
+                           rows: &mut dyn Iterator<Item = BufferedTally>|
+         -> Result<(), PageRefusal> {
             let mut stmt = database
                 .connection()
                 .prepare_cached(&insert_sql)
                 .map_err(scratch_error)?;
             Stepped::reset(&stmt);
-            stmt.execute(params_from_iter(values.iter()))
-                .map_err(scratch_error)?;
+            let mut outcome = Ok(());
+            for (key, count, labels) in rows {
+                if let Err(error) = execute_one(
+                    database,
+                    &mut stmt,
+                    inserted,
+                    spilled_statements,
+                    values,
+                    key,
+                    count,
+                    labels,
+                ) {
+                    outcome = Err(error);
+                    break;
+                }
+            }
             spilled_stepped.add(Stepped::of(&stmt));
-            *spilled_statements += 1;
-            Ok(())
+            outcome
         };
         if !conjunction.matches_nothing {
             let parts = conjunction.filters.iter().collect::<Vec<_>>();
@@ -1197,7 +1233,7 @@ impl Snapshot {
                         .collect(),
                 );
                 let source_start = lookups.ran.len();
-                let stream = self.stream_statement(&mut lookups.ran, source, |row| {
+                let parse_row = |row: &Row<'_>| -> Result<BufferedTally, PageRefusal> {
                     let first = usize::from(matches!(statement, CountStatement::NullLead(_)));
                     let mut labels = Vec::with_capacity(members.len());
                     if first == 1 {
@@ -1215,45 +1251,97 @@ impl Snapshot {
                         tuple_key(orders.iter().zip(&labels).map(|(order, label)| {
                             label.as_ref().and_then(|label| order.read(label))
                         }));
-                    work.tallies_read += 1;
-                    if db.is_none()
-                        && let Some(cap) = inline_limit
-                        && buffered.len() < cap
-                    {
-                        buffered.push((key, count, labels));
-                        return Ok::<_, PageRefusal>(());
-                    }
-                    // Spill immediately on row `cap + 1` so native memory stays
-                    // bounded by `O(inline_limit)` even for large multi-key counts.
-                    if db.is_none() {
-                        let database = db.insert(open_temp(&mut setup_ran, work)?);
-                        for (b_key, b_count, b_labels) in buffered.drain(..) {
-                            insert_row(
+                    Ok((key, count, labels))
+                };
+                let stream = if let Some(database) = db.as_ref() {
+                    // Already spilled or inline-disabled: prepare INSERT once
+                    // for the entire source stream and collect step counters
+                    // once at the end.
+                    let mut stmt = database
+                        .connection()
+                        .prepare(&insert_sql)
+                        .map_err(scratch_error)?;
+                    Stepped::reset(&stmt);
+                    let streamed = self.stream_statement(&mut lookups.ran, source, |row| {
+                        let (key, count, labels) = parse_row(row)?;
+                        work.tallies_read += 1;
+                        execute_one(
+                            database,
+                            &mut stmt,
+                            &mut inserted,
+                            &mut spilled_statements,
+                            &mut insert_values,
+                            key,
+                            count,
+                            labels,
+                        )
+                    });
+                    spilled_stepped.add(Stepped::of(&stmt));
+                    streamed
+                } else {
+                    self.stream_statement(&mut lookups.ran, source, |row| {
+                        let (key, count, labels) = parse_row(row)?;
+                        work.tallies_read += 1;
+                        if db.is_none()
+                            && let Some(cap) = inline_limit
+                            && buffered.len() < cap
+                        {
+                            buffered.push((key, count, labels));
+                            return Ok::<_, PageRefusal>(());
+                        }
+                        // Spill in bounded batches (`O(inline_limit + SPILL_BATCH)`)
+                        // while reusing one prepared INSERT per batch.
+                        spill_batch.push((key, count, labels));
+                        if db.is_none() || spill_batch.len() >= SPILL_BATCH {
+                            let database = match db.as_ref() {
+                                Some(database) => database,
+                                None => db.insert(open_temp(&mut setup_ran, work)?),
+                            };
+                            let mut rows = buffered.drain(..).chain(spill_batch.drain(..));
+                            flush_batch(
                                 database,
                                 &mut inserted,
                                 &mut spilled_statements,
                                 &mut spilled_stepped,
                                 &mut insert_values,
-                                b_key,
-                                b_count,
-                                b_labels,
+                                &mut rows,
                             )?;
                         }
-                    }
-                    insert_row(
-                        db.as_ref().expect("spilled temporary database"),
-                        &mut inserted,
-                        &mut spilled_statements,
-                        &mut spilled_stepped,
-                        &mut insert_values,
-                        key,
-                        count,
-                        labels,
-                    )?;
-                    Ok::<_, PageRefusal>(())
-                });
+                        Ok::<_, PageRefusal>(())
+                    })
+                };
                 for ran in &lookups.ran[source_start..] {
                     work.stepped(ran.stepped);
+                }
+                if stream.is_ok() && !spill_batch.is_empty() {
+                    let flush_result = (|| -> Result<(), PageRefusal> {
+                        let database = match db.as_ref() {
+                            Some(database) => database,
+                            None => db.insert(open_temp(&mut setup_ran, work)?),
+                        };
+                        let mut rows = buffered.drain(..).chain(spill_batch.drain(..));
+                        flush_batch(
+                            database,
+                            &mut inserted,
+                            &mut spilled_statements,
+                            &mut spilled_stepped,
+                            &mut insert_values,
+                            &mut rows,
+                        )
+                    })();
+                    if let Err(error) = flush_result {
+                        if setup_at.is_none() && !setup_ran.is_empty() {
+                            setup_at = Some(source_start + 1);
+                        }
+                        if insertion_at.is_none() && inserted.is_some() {
+                            insertion_at = Some(source_start + 1);
+                        }
+                        stream_failure = Some(error);
+                        break;
+                    }
+                }
+                if setup_at.is_none() && !setup_ran.is_empty() {
+                    setup_at = Some(source_start + 1);
                 }
                 if insertion_at.is_none() && inserted.is_some() {
                     insertion_at = Some(source_start + 1);
@@ -1275,12 +1363,13 @@ impl Snapshot {
             }
         }
         if !setup_ran.is_empty() {
+            let at = setup_at.expect("deferred scratch setup position");
             let shifted = setup_ran.len();
-            lookups
-                .ran
-                .splice(setup_insert_at..setup_insert_at, setup_ran);
-            if let Some(at) = insertion_at.as_mut() {
-                *at += shifted;
+            lookups.ran.splice(at..at, setup_ran);
+            if let Some(insert_pos) = insertion_at.as_mut()
+                && *insert_pos >= at
+            {
+                *insert_pos += shifted;
             }
         }
         if let Some(mut ran) = inserted {

@@ -4415,4 +4415,19 @@ fn match_probe_zero_hits_short_circuits_page_statement() {
         wordless.unsatisfied,
         vec![Unsatisfied::query_names_no_word("\"!!!\"")]
     );
+
+    // An earlier zero-hit `matches` predicate must not hide an invalid typed
+    // bound that follows it in `first_match`.
+    let invalid_bound = seeded.snapshot().first_match(
+        &[
+            Predicate::matches("nonexistenttermxyz"),
+            Predicate::after("count", "not-a-number"),
+        ],
+        &[],
+        &declared(),
+    );
+    assert!(
+        matches!(invalid_bound, Err(PageRefusal::UnreadableBound { .. })),
+        "zero-hit matches hid an invalid bound: {invalid_bound:?}"
+    );
 }
