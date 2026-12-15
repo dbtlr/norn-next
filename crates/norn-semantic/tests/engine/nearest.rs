@@ -302,3 +302,63 @@ fn a_non_finite_score_refuses_the_answer_wherever_the_scan_ranks_it() {
         assert_eq!(unscored.work.rows_scored, 39, "{word}");
     }
 }
+
+/// **Point-seeking an explicit path subset matches `nearest_among` bit-for-bit**
+/// while reading only the rows present for those paths, deduplicating repeated
+/// inputs, handling empty subsets and zero limits, and still catching non-finite
+/// scores on sought rows.
+#[test]
+fn nearest_among_paths_matches_nearest_among_and_seeks_only_present_paths() {
+    let (scratch, engine) = drained_over("nearest-among-paths", 40);
+    let subset = [
+        "docs/0035.md",
+        "docs/0002.md",
+        "docs/0017.md",
+        "docs/0002.md",
+        "docs/missing.md",
+        "docs/0009.md",
+    ];
+    let sought = engine
+        .nearest_among_paths("alpha3 bravo1", 3, &subset)
+        .expect("a point-sought answer");
+    let scanned = engine
+        .nearest_among("alpha3 bravo1", 3, |path| subset.contains(&path))
+        .expect("a scanned answer");
+    assert_eq!(sought.neighbors, scanned.neighbors);
+    assert_eq!(sought.work.rows_read, 4);
+    assert_eq!(sought.work.rows_scored, 4);
+    assert!(sought.work.peak_held <= 3);
+
+    let empty = engine
+        .nearest_among_paths("alpha3 bravo1", 5, &[])
+        .expect("an empty path subset");
+    assert!(empty.neighbors.is_empty());
+    assert_eq!(empty.work.rows_read, 0);
+    assert_eq!(empty.work.rows_scored, 0);
+
+    let zero_limit = engine
+        .nearest_among_paths("alpha3 bravo1", 0, &subset)
+        .expect("a zero-limit seek");
+    assert!(zero_limit.neighbors.is_empty());
+    assert_eq!(zero_limit.work.rows_read, 4);
+    assert_eq!(zero_limit.work.rows_scored, 0);
+
+    let dimensions = engine.projection().expect("a projection")[0].values.len();
+    let connection = match norn_db::connect(&scratch.sidecar_path()).expect("the sidecar") {
+        norn_db::Attempt::Connected(connection) => connection,
+        norn_db::Attempt::Unreadable { detail } => panic!("the sidecar is unreadable: {detail}"),
+    };
+    connection
+        .execute_batch(&format!(
+            "UPDATE document_vectors SET embedding = x'{}' WHERE path = 'docs/0017.md'",
+            "0000c07f".repeat(dimensions)
+        ))
+        .expect("damaging one sought row");
+    let refused = engine
+        .nearest_among_paths("alpha3 bravo1", 1, &subset)
+        .expect_err("a sought NaN row refuses");
+    assert!(matches!(
+        refused,
+        norn_semantic::EngineError::NonFiniteScore { ref path, .. } if path == "docs/0017.md"
+    ));
+}

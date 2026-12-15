@@ -831,7 +831,7 @@ fn compose_arm(
                 .iter()
                 .enumerate()
                 .map(|(at, filter)| match driving {
-                    Some(driving) if driving != at => filter.test("dv.id", binder),
+                    Some(driving) if driving != at => filter.test_on_document("dv", binder),
                     _ => filter.spell("dv.id", binder),
                 })
                 .collect::<Vec<String>>(),
@@ -897,7 +897,11 @@ fn compose_arm(
 /// stands at its exact path.
 fn matching_document_at(path: &str, documents: &[&Filter], binder: &mut Binder) -> String {
     let tested: Vec<String> = std::iter::once(format!("dv.path = {path}"))
-        .chain(documents.iter().map(|filter| filter.test("dv.id", binder)))
+        .chain(
+            documents
+                .iter()
+                .map(|filter| filter.test_on_document("dv", binder)),
+        )
         .collect();
     format!(
         "EXISTS (SELECT 1 FROM documents AS dv

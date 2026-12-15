@@ -3146,6 +3146,118 @@ fn count_retention_capacity_quota_and_inspection_have_distinct_outcomes() {
     assert_eq!(store.count(&counting(Vec::new())).tallies[0].count, 103);
 }
 
+#[test]
+fn single_page_multi_key_count_stays_inline_without_temp_db_and_spills_past_limit() {
+    use std::time::{Duration, Instant};
+
+    let store = Counting::with_bulk("count-inline-multi-key", 8);
+    let budget = norn_store::ReadBudget::new(norn_store::ReadBudgetPolicy::default());
+    let reader = Arc::new(store.store.reader_pool(&budget));
+    let params = counting(vec![GroupKey::field("status"), GroupKey::field("n")]);
+
+    // Single-page multi-key count fits within limit=50: returns all tallies in
+    // exact tuple order without opening a temporary SQLite builder or reader.
+    let before = budget.census();
+    let inline = reader
+        .acquire(
+            norn_store::ReadNeed::SourceAndScratch,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap()
+        .unwrap()
+        .establish()
+        .unwrap()
+        .count(&params.clone().with_limit(50), &declared())
+        .unwrap();
+    let after_inline = budget.census();
+    assert!(inline.next.is_none());
+    assert!(!inline.tallies.is_empty());
+    assert_eq!(
+        after_inline.connections_opened - before.connections_opened,
+        1,
+        "single-page inline multi-key count should open only the source connection, not scratch DBs"
+    );
+    // `count_plans` matches `count` and lists no CountResult statements when inline.
+    let inline_plans = store.plans(&params.clone().with_limit(50));
+    assert!(
+        inline_plans
+            .iter()
+            .all(|plan| !matches!(plan.statement, ReadStatement::CountResult(_))),
+        "inline multi-key count_plans should not run CountResult statements: {inline_plans:?}"
+    );
+
+    // Deferred scratch setup in `count_plans` appears after the source
+    // statement that triggers the spill and before `Insert`.
+    let spilled_plans = store.plans(&params.clone().with_limit(2));
+    let first_create = spilled_plans
+        .iter()
+        .position(|plan| {
+            matches!(
+                plan.statement,
+                ReadStatement::CountResult(norn_store::CountResultStatement::Create)
+            )
+        })
+        .expect("spilled multi-key count creates a temporary result");
+    let first_insert = spilled_plans
+        .iter()
+        .position(|plan| {
+            matches!(
+                plan.statement,
+                ReadStatement::CountResult(norn_store::CountResultStatement::Insert)
+            )
+        })
+        .expect("spilled multi-key count inserts rows");
+    let first_source = spilled_plans
+        .iter()
+        .position(|plan| {
+            matches!(
+                plan.statement,
+                ReadStatement::Count(
+                    norn_store::CountStatement::NullLead(_)
+                        | norn_store::CountStatement::ValuedLead(_)
+                )
+            )
+        })
+        .expect("spilled multi-key count runs a source query");
+    assert!(
+        first_source < first_create && first_create < first_insert,
+        "deferred scratch setup must follow its triggering source scan and precede Insert: {spilled_plans:?}"
+    );
+
+    // Same query with limit=2 exceeds inline capacity and spills cleanly to a
+    // retained result whose drained pages match the inline tallies exactly.
+    let mut drained = Vec::new();
+    let mut page_req = params.with_limit(2);
+    loop {
+        let page = reader
+            .acquire(
+                norn_store::ReadNeed::SourceAndScratch,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap()
+            .unwrap()
+            .establish()
+            .unwrap()
+            .count(&page_req, &declared())
+            .unwrap();
+        if drained.is_empty() {
+            assert!(
+                page.next
+                    .as_ref()
+                    .and_then(|cursor| cursor.retained_count_id())
+                    .is_some(),
+                "multi-page count should spill to a retained result"
+            );
+        }
+        drained.extend(page.tallies);
+        match page.next {
+            Some(next) => page_req = page_req.with_after(next),
+            None => break,
+        }
+    }
+    assert_eq!(drained, inline.tallies);
+}
+
 fn assert_linear_drain(small: u64, large: u64, label: &str) {
     assert!(
         large <= small * 5,

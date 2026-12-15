@@ -67,14 +67,15 @@ pub(crate) fn register_functions(connection: &Connection) -> Result<(), StoreErr
                     .get_raw(1)
                     .as_str()
                     .map_err(|problem| rusqlite::Error::UserFunctionError(Box::new(problem)))?;
-                let recorded = context
-                    .get_raw(2)
-                    .as_str()
-                    .map_err(|problem| rusqlite::Error::UserFunctionError(Box::new(problem)))?;
-                let order = StoredPathOrder::from_recorded(recorded).ok_or_else(|| {
-                    rusqlite::Error::UserFunctionError(
-                        format!("`{recorded}` is no path order").into(),
-                    )
+                let order = context.get_or_create_aux(2, |recorded: ValueRef<'_>| {
+                    let recorded = recorded
+                        .as_str()
+                        .map_err(|problem| rusqlite::Error::UserFunctionError(Box::new(problem)))?;
+                    StoredPathOrder::from_recorded(recorded).ok_or_else(|| {
+                        rusqlite::Error::UserFunctionError(
+                            format!("`{recorded}` is no path order").into(),
+                        )
+                    })
                 })?;
                 Ok(pattern.matches(path, order.glob_case()))
             },
@@ -207,6 +208,43 @@ mod tests {
         assert_eq!(
             range_under("Été/*", folded),
             ("Été/".to_string(), Value::Text("Été0".to_string()))
+        );
+    }
+
+    #[test]
+    fn norn_glob_caches_path_order_across_sensitive_and_folding_calls() {
+        let scratch = norn_testkit::scratch::Scratch::new("norn-glob-aux-cache");
+        let db = norn_db::TemporaryDatabase::create_in(scratch.root(), 16, None).unwrap();
+        let connection = db.connection();
+        register_functions(connection).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE paths (p TEXT NOT NULL);
+                 INSERT INTO paths VALUES ('Notes/Alpha.md'), ('notes/alpha.md'), ('docs/Beta.md');",
+            )
+            .unwrap();
+        // Reuse a single prepared statement across different path-order
+        // bindings so SQLite aux-data invalidation on slot 2 is exercised.
+        let mut stmt = connection
+            .prepare("SELECT p FROM paths WHERE norn_glob(?1, p, ?2) ORDER BY p")
+            .unwrap();
+        let mut query = |pattern: &str, order: StoredPathOrder| -> Vec<String> {
+            stmt.query_map((pattern, order.as_str()), |row| row.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            query("Notes/*.md", StoredPathOrder::Sensitive),
+            vec!["Notes/Alpha.md"]
+        );
+        assert_eq!(
+            query("Notes/*.md", StoredPathOrder::AsciiCaseInsensitive),
+            vec!["Notes/Alpha.md", "notes/alpha.md"]
+        );
+        assert_eq!(
+            query("Notes/*.md", StoredPathOrder::Sensitive),
+            vec!["Notes/Alpha.md"]
         );
     }
 }

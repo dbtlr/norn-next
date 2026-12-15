@@ -630,7 +630,17 @@ impl Snapshot {
                 break;
             }
             match self.compile_predicate_reading(predicate, declared, &mut lookups, written)? {
-                Part::Filter(filter) => compiled.filters.push(filter),
+                Part::Filter(filter) => {
+                    if !compiled.matches_nothing {
+                        compiled.filters.push(filter);
+                    }
+                }
+                Part::Empty => {
+                    // Keep compiling remaining predicates so any invalid bound
+                    // (such as `UnreadableBound`) still refuses regardless of
+                    // predicate order, while still skipping page execution.
+                    compiled.matches_nothing = true;
+                }
                 Part::MatchesNothing(_) => {
                     compiled.matches_nothing = true;
                     break;

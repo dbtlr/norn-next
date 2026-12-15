@@ -49,10 +49,15 @@ pub(crate) enum Report {
 pub(crate) struct Conjunction {
     pub(crate) filters: Vec<Filter>,
     pub(crate) reports: Vec<Report>,
-    /// Whether some part matches no document, which empties the answer: a
-    /// part that cannot be applied, and a part on a predicate key outside
-    /// the field universe.
+    /// Whether the conjunction is already known to match zero documents — either
+    /// because a part cannot be applied or names an unknown predicate key, or
+    /// because a valid probe (such as [`FindStatement::MatchProbe`]) proved zero
+    /// documents match. Used to short-circuit page execution.
     pub(crate) matches_nothing: bool,
+    /// Whether an unapplicable part or unknown predicate key emptied the
+    /// conjunction (suppressing date-comparison advisories, unlike a valid
+    /// zero-hit probe).
+    pub(crate) unapplicable_empty: bool,
     /// The parts comparing a key with a dated order against values they name,
     /// in the order the request names them: what a read's mixed-offset
     /// advisory is asked about.
@@ -71,9 +76,18 @@ pub(crate) enum ResolvesPart {
 /// A compiled part of the conjunction.
 pub(crate) enum Part {
     Filter(Filter),
+    /// A valid part whose probe already proved zero documents match; empties
+    /// the conjunction without reporting an unsatisfied predicate.
+    Empty,
     /// A part that cannot be applied as asked, so no document satisfies it:
     /// reported, and every section is empty.
     MatchesNothing(Unsatisfied),
+}
+
+enum MatchProbeOutcome {
+    Problem(String),
+    Empty,
+    Matched,
 }
 
 impl Snapshot {
@@ -181,6 +195,7 @@ impl Snapshot {
             filters: Vec::new(),
             reports: Vec::new(),
             matches_nothing: false,
+            unapplicable_empty: false,
             compared_dates: Vec::new(),
         };
         for predicate in predicates {
@@ -202,6 +217,7 @@ impl Snapshot {
                     .reports
                     .push(Report::Unknown(KeyPlace::Predicate, key.to_string()));
                 conjunction.matches_nothing = true;
+                conjunction.unapplicable_empty = true;
                 continue;
             }
             match self.compile_predicate(predicate, declared, lookups)? {
@@ -211,8 +227,12 @@ impl Snapshot {
                         .compared_dates
                         .extend(date_comparison(predicate, declared));
                 }
+                Part::Empty => {
+                    conjunction.matches_nothing = true;
+                }
                 Part::MatchesNothing(part) => {
                     conjunction.matches_nothing = true;
+                    conjunction.unapplicable_empty = true;
                     conjunction.reports.push(Report::Part(part));
                 }
             }
@@ -370,15 +390,15 @@ impl Snapshot {
             // `NEAR` alike — which FTS5 reads as a phrase of no token, so the
             // part is reported the same way an unsatisfiable search query is,
             // rather than answered as an empty match in silence.
-            Predicate::Matches { query, .. } => match self.match_problem(query, lookups)? {
-                Some(problem) => Ok(Part::MatchesNothing(Unsatisfied::malformed_query(
-                    query.clone(),
-                    problem,
-                ))),
-                None if !expression_holds_word(query) => Ok(Part::MatchesNothing(
+            Predicate::Matches { query, .. } => match self.match_probe(query, lookups)? {
+                MatchProbeOutcome::Problem(problem) => Ok(Part::MatchesNothing(
+                    Unsatisfied::malformed_query(query.clone(), problem),
+                )),
+                _ if !expression_holds_word(query) => Ok(Part::MatchesNothing(
                     Unsatisfied::query_names_no_word(query.clone()),
                 )),
-                None => filter(ReadFilter::FullText, vec![text(query)]),
+                MatchProbeOutcome::Empty => Ok(Part::Empty),
+                MatchProbeOutcome::Matched => filter(ReadFilter::FullText, vec![text(query)]),
             },
             Predicate::Path { glob, .. } => match Pattern::parse(glob) {
                 Err(problem) => Ok(Part::MatchesNothing(Unsatisfied::malformed_glob(
@@ -442,19 +462,20 @@ impl Snapshot {
         }
     }
 
-    /// What the full-text engine says is wrong with `query`, or `None` where it
-    /// parses. One [`FindStatement::MatchProbe`].
+    /// Probe `query` against the full-text index: whether it fails to parse,
+    /// parses with zero matching documents, or matches at least one document.
+    /// One [`FindStatement::MatchProbe`].
     ///
     /// A probe that does not prepare or bind is the store's problem and
     /// refused as one, whatever code it failed with: the query is bound as a
     /// value, so nothing before the probe is stepped reads it. Only a failure
     /// met stepping the prepared probe can be the request's, and it is read as
     /// that exactly where [`query_problem`] says so.
-    fn match_problem(
+    fn match_probe(
         &self,
         query: &str,
         lookups: &mut Lookups,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<MatchProbeOutcome, StoreError> {
         const OPERATION: &str = "asking whether a full-text query parses";
         let answered = self.run_statement_staged(
             &mut lookups.ran,
@@ -462,9 +483,15 @@ impl Snapshot {
             |row| row.get::<_, bool>(0),
         );
         match answered {
-            Ok(_) => Ok(None),
+            Ok(rows) => {
+                if rows.first() == Some(&true) {
+                    Ok(MatchProbeOutcome::Matched)
+                } else {
+                    Ok(MatchProbeOutcome::Empty)
+                }
+            }
             Err(StatementFailure::Stepping(problem)) => match query_problem(&problem) {
-                Some(said) => Ok(Some(said)),
+                Some(said) => Ok(MatchProbeOutcome::Problem(said)),
                 None => Err(error::sql(OPERATION, problem)),
             },
             Err(StatementFailure::Preparing(problem)) => Err(error::sql(OPERATION, problem)),

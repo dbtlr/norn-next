@@ -113,7 +113,7 @@ use norn_wire::{
 use crate::lifecycle::loading::Request;
 use crate::lifecycle::{EntryOps, Host, ReadSource, SnapshotSource};
 use crate::read::{Answered, BuildRefused, Built, every_page};
-use crate::semantic::{SemanticAnswer, SemanticRefusal, VectorRefusal, freshness};
+use crate::semantic::{SemanticAnswer, SemanticRefusal, SemanticStatus, VectorRefusal, freshness};
 
 /// The constant of reciprocal-rank fusion: a document ranked `rank` by a rung,
 /// counted from one, scores `1 / (RRF_K + rank)` from that rung.
@@ -137,6 +137,11 @@ pub const RRF_K: u32 = 60;
 /// it costs the answer candidates, advised in band, and never costs memory
 /// that grows with the lag.
 pub const VECTOR_MARGIN_CAP: u32 = RUNG_DEPTH;
+
+/// Above this admitted-path count, filtered vector search scans the model's
+/// vectors sequentially instead of point-seeking each admitted path on
+/// `document_vectors`'s primary key.
+const VECTOR_POINT_SEEK_THRESHOLD: usize = 128;
 
 /// What one search read, by rung.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -675,16 +680,19 @@ where
     /// whether an engine stands and, where one does, its answer.
     ///
     /// **The rung takes the engine slot's lock once**, so it waits behind at
-    /// most one hold of the lane's: in that one hold it reads how far the
-    /// engine had drained, draws its restriction, and runs the scan. Where no
-    /// engine stands the restriction is never drawn, so a vault whose engine
-    /// is not running pays for none.
+    /// most one hold of the lane's. Where the engine is already running on a
+    /// filtered search, the admitted set is drawn from `snapshot` before
+    /// acquiring the slot lock so lane-1 candidate paging never blocks
+    /// concurrent semantic work; where no engine stands the restriction is
+    /// never drawn, so a vault whose engine is not running pays for none.
     ///
-    /// **A filtered search scores only what its conjunction admits**: the
-    /// admitted set is drawn whole from `snapshot` first, and the scan holds
-    /// at most the rung's depth. **An unfiltered search takes no admitted-set
-    /// pass**: the scan holds the depth and a margin — the drain lag in feed
-    /// rows, capped ([`margin`]) — so rows the sidecar holds for documents the
+    /// **A filtered search scores only what its conjunction admits**: small
+    /// admitted sets (`<= VECTOR_POINT_SEEK_THRESHOLD`) point-seek
+    /// `document_vectors` by primary key instead of scanning the entire model,
+    /// while larger sets stream through the model's vectors and hold at most
+    /// the rung's depth. **An unfiltered search takes no admitted-set pass**:
+    /// the scan holds the depth and a margin — the drain lag in feed rows,
+    /// capped ([`margin`]) — so rows the sidecar holds for documents the
     /// snapshot lacks leave the depth standing once they are dropped.
     fn sample_vector(
         &self,
@@ -698,6 +706,33 @@ where
             return Ok(VectorSample::Refused(VectorRefusal::not_composed()));
         };
         let depth = RUNG_DEPTH as usize;
+        if !params.predicates.is_empty()
+            && matches!(engines.status(vault), SemanticStatus::On { .. })
+        {
+            let (admitted, pages) = admitted(snapshot, params, declared)?;
+            let answered = engines.vector_rung(|| {
+                if admitted.by_path.len() <= VECTOR_POINT_SEEK_THRESHOLD {
+                    let paths: Vec<&str> = admitted.by_path.keys().map(String::as_str).collect();
+                    engines.nearest_among_paths(vault, &params.query, depth, &paths)
+                } else {
+                    engines.nearest_among(vault, &params.query, depth, |path| {
+                        admitted.by_path.contains_key(path)
+                    })
+                }
+            });
+            return match answered {
+                Ok(answer) => {
+                    cost.candidate_pages = pages;
+                    cost.candidates = admitted.by_path.len() as u64;
+                    cost.vector = Some(answer.work);
+                    Ok(VectorSample::Answered(Box::new((
+                        answer,
+                        Restriction::Admitted(admitted),
+                    ))))
+                }
+                Err(refusal) => Ok(VectorSample::Refused(VectorRefusal::of(refusal))),
+            };
+        }
         let restrict = |watermarks: &Watermarks,
                         read_through: &ReadThroughs|
          -> Result<(usize, Restriction), PageRefusal> {

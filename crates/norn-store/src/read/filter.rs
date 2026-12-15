@@ -212,6 +212,26 @@ impl PathPart {
         let order = binder.bind(Value::Text(self.order.as_str().to_string()));
         glob_test(&pattern, path, &order)
     }
+
+    /// Whether the glob starts with a non-empty literal prefix that can bound
+    /// an index seek or reject non-matching paths before running `norn_glob`.
+    pub(crate) fn has_literal_prefix(&self) -> bool {
+        !super::glob::literal_prefix(&self.pattern).is_empty()
+    }
+
+    /// Direct prefix-bounded glob test on an in-scope `path` column, rejecting
+    /// non-matching prefixes in SQLite before calling `norn_glob`.
+    pub(crate) fn direct_path_test(&self, path: &str, binder: &mut Binder) -> String {
+        let glob = self.glob_test(path, binder);
+        if !self.has_literal_prefix() {
+            return glob;
+        }
+        let (lower, upper) = super::glob::path_range(&self.pattern, self.order);
+        let lower = binder.bind(Value::Text(lower));
+        let upper = binder.bind(upper);
+        let collation = self.order.collation();
+        format!("(+{path} >= {lower}{collation} AND +{path} < {upper}{collation} AND {glob})")
+    }
 }
 
 impl Filter {
@@ -333,6 +353,48 @@ impl Filter {
                 part.glob_test("dg.path", binder)
             ),
             Filter::Bound { shape, values, .. } => test_bound(*shape, values, id, binder),
+        }
+    }
+
+    /// Like [`Filter::test`], when `documents AS {doc_alias}` is already in
+    /// scope. Avoids redundant correlated `EXISTS (... FROM documents ...)`
+    /// lookups for path globs, findings, and readability checks.
+    pub(crate) fn test_on_document(&self, doc_alias: &str, binder: &mut Binder) -> String {
+        let id = format!("{doc_alias}.id");
+        let path = format!("{doc_alias}.path");
+        match self {
+            Filter::Path(part) => part.direct_path_test(&path, binder),
+            Filter::ExcludedPath(part) => format!("NOT {}", part.direct_path_test(&path, binder)),
+            Filter::Bound {
+                shape: ReadFilter::Finding,
+                values,
+                ..
+            } => {
+                let fingerprint = binder.bind(values[0].clone());
+                let kind = binder.bind(values[1].clone());
+                format!(
+                    "EXISTS (SELECT 1 FROM findings AS fg
+                         WHERE fg.path = {path} AND fg.vault_schema_fingerprint = {fingerprint}
+                           AND +fg.kind = {kind})"
+                )
+            }
+            Filter::Bound {
+                shape: shape @ (ReadFilter::NotEqual(_) | ReadFilter::Absent),
+                values,
+                ..
+            } => {
+                let Rows {
+                    table,
+                    document,
+                    condition,
+                    ..
+                } = rows_of(*shape, values, Reached::OneDocument, binder);
+                format!(
+                    "(NOT EXISTS (SELECT 1 FROM {table}
+                         WHERE {document} = {id} AND {condition}) AND +{doc_alias}.content_hash IS NOT NULL)"
+                )
+            }
+            Filter::Bound { shape, values, .. } => test_bound(*shape, values, &id, binder),
         }
     }
 

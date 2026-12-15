@@ -467,4 +467,33 @@ fn count_validate_and_search_raise_the_advisory_on_mixed_vaults_and_not_uniform_
         []
     );
     assert_eq!(uniform.search(&query).advisories, []);
+
+    // A valid full-text predicate that matches zero documents short-circuits
+    // execution but still preserves mixed-offset advisories (unlike an
+    // unapplicable or wordless query).
+    let zero_hit_find = mixed.find(
+        &FindParams::new(address())
+            .with_sort(Sort::new(SortKey::field("due"), Direction::Ascending))
+            .with_predicates([Predicate::matches("nonexistenttermxyz"), stated_bound()]),
+    );
+    assert!(zero_hit_find.rows.is_empty());
+    assert!(zero_hit_find.unsatisfied.is_empty());
+    assert_eq!(
+        zero_hit_find.advisories,
+        [
+            AnswerAdvisory::mixed_offset("due", ComparedBy::Sort),
+            AnswerAdvisory::mixed_offset("due", ComparedBy::Predicate),
+        ]
+    );
+    let zero_hit_count = mixed.count(
+        &CountParams::new(address())
+            .with_by([GroupKey::field("due")])
+            .with_predicates([Predicate::matches("nonexistenttermxyz")]),
+    );
+    assert!(zero_hit_count.tallies.is_empty());
+    assert_eq!(zero_hit_count.advisories, group_advised());
+    let zero_hit_search =
+        mixed.search(&LexicalQuery::new("nonexistenttermxyz").with_predicates([stated_bound()]));
+    assert!(zero_hit_search.hits.is_empty());
+    assert_eq!(zero_hit_search.advisories, predicate_advised());
 }

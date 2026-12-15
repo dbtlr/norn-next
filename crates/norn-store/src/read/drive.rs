@@ -330,9 +330,10 @@ impl Snapshot {
     ///
     /// A part that keeps its documents in the page's order — `descending`
     /// names which way the page reads the answer's path order, and is `None`
-    /// for a page in any other order — drives it from its source, the first
-    /// such part in the request's order. Where none does and some part keeps
-    /// what it seeks, the page asks the parts whether one keeps no more
+    /// for a page in any other order — drives it from its source, choosing the
+    /// most selective such part (with ties broken by request order). Where none
+    /// does and some part keeps what it seeks, the page asks the parts whether
+    /// one keeps no more
     /// documents than `scale`, the rows the page reads, and the first that
     /// does drives it from what it matched; otherwise the page walks its own
     /// order in rounds: each walks at
@@ -604,12 +605,38 @@ fn keeping<'a>(parts: &'a [&'a Filter]) -> impl Iterator<Item = (usize, &'a Filt
         .filter(|(_, part)| !part.shape().excludes())
 }
 
-/// The driver a page takes without walking or asking: the first part that
-/// keeps its documents in the page's order where the page reads in the
+/// Static selectivity rank for path-ordered drivers (lower is more selective).
+/// Used to break choice among multiple path-ordered filters without extra SQL
+/// probes; ties keep the first filter in caller order.
+fn ordered_selectivity(part: &Filter) -> u8 {
+    match part {
+        Filter::Bound { shape, .. } => match shape {
+            crate::read::ReadFilter::Finding => 0,
+            crate::read::ReadFilter::Equal(_) => 1,
+            crate::read::ReadFilter::Tag => 2,
+            crate::read::ReadFilter::Member(_) => 3,
+            crate::read::ReadFilter::Present => 5,
+            _ => 6,
+        },
+        Filter::Path(path) => {
+            if !path.has_literal_prefix() {
+                5
+            } else {
+                4
+            }
+        }
+        Filter::ExcludedPath(_) => 6,
+    }
+}
+
+/// The driver a page takes without walking or asking: the most selective part
+/// that keeps its documents in the page's order where the page reads in the
 /// answer's path order, and a walk where no part keeps what it seeks.
 fn settled_driver(parts: &[&Filter], descending: Option<bool>) -> Option<Driver> {
     if let Some(descending) = descending
-        && let Some((at, _)) = keeping(parts).find(|(_, part)| part.is_path_ordered(descending))
+        && let Some((at, _)) = keeping(parts)
+            .filter(|(_, part)| part.is_path_ordered(descending))
+            .min_by_key(|(_, part)| ordered_selectivity(part))
     {
         return Some(Driver::Ordered(at));
     }
