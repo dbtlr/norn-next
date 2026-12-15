@@ -414,9 +414,8 @@ pub(crate) fn apply(
                 continue;
             }
             let applied = match &change {
-                Change::FileBirth { path } => statements
-                    .upsert_file()?
-                    .execute(params![
+                Change::FileBirth { path } => statements.upsert_file().and_then(|stmt| {
+                    stmt.execute(params![
                         path.as_str(),
                         path.suffix_key(),
                         path.path_key(),
@@ -426,13 +425,14 @@ pub(crate) fn apply(
                         stamp,
                     ])
                     .map(|_| Reach::Neighborhood)
-                    .map_err(|error| error::sql("writing a vault file", error)),
-                Change::FileDeath { path } => statements
-                    .delete_file()?
-                    .execute(params![path.as_str()])
-                    .map(|_| Reach::Neighborhood)
-                    .map_err(|error| error::sql("deleting a vault file", error)),
-                Change::Named { path } => {
+                    .map_err(|error| error::sql("writing a vault file", error))
+                }),
+                Change::FileDeath { path } => statements.delete_file().and_then(|stmt| {
+                    stmt.execute(params![path.as_str()])
+                        .map(|_| Reach::Neighborhood)
+                        .map_err(|error| error::sql("deleting a vault file", error))
+                }),
+                Change::Named { path } => (|| -> Result<Reach, StoreError> {
                     unreadable(&mut statements, stamp, recorded_at, path,
                         declared.ambiguity_ignore().admitting_segments(path.as_str()), &mut tally)?;
                     transaction.execute("INSERT INTO temp.construction_progress(document, stage) SELECT id, 1 FROM documents WHERE path = ?1 ON CONFLICT(document) DO UPDATE SET stage = 1, body_line = NULL, body_column = NULL, frontmatter_links = NULL, frontmatter_tags = NULL", [path.as_str()])
@@ -443,7 +443,7 @@ pub(crate) fn apply(
                     }
                     tally.documents_named += 1;
                     Ok(Reach::Neighborhood)
-                }
+                })(),
                 Change::Unreadable { path } => unreadable(
                     &mut statements,
                     stamp,
@@ -479,7 +479,7 @@ pub(crate) fn apply(
                 Change::Vacated { .. } => unreachable!("a vacated place is handled above"),
                 // The death's own provenance, which is a different thing from
                 // the changeset's mark this function was called with.
-                Change::Death { path, .. } if step.is_some() => {
+                Change::Death { path, .. } if step.is_some() => (|| -> Result<Reach, StoreError> {
                     transaction.execute("DELETE FROM temp.construction_requeue WHERE document = (SELECT id FROM documents WHERE path = ?1)", [path.as_str()])
                         .map_err(|e| error::sql("ending requeue progress", e))?;
                     transaction.execute("DELETE FROM temp.construction_progress WHERE document = (SELECT id FROM documents WHERE path = ?1)", [path.as_str()])
@@ -491,7 +491,7 @@ pub(crate) fn apply(
                         .map_err(|e| error::sql("deleting a construction document", e))?;
                     tally.documents_deleted += u64::from(removed.is_some());
                     Ok(Reach::Neighborhood)
-                }
+                })(),
                 Change::Death { path, provenance } => record_death(
                     &mut statements,
                     stamp,
@@ -1010,12 +1010,18 @@ impl<'t> Statements<'t> {
             .map_err(|error| error::sql(what, error))? as u64)
     }
 
-    fn discard_all_facts(&mut self, document: i64, what: &'static str) -> Result<u64, StoreError> {
+    fn discard_all_facts(
+        &mut self,
+        document: i64,
+        what: &'static str,
+    ) -> Result<(u64, u64), StoreError> {
         let mut removed = 0u64;
-        for (slot, statement) in self
+        let mut links_removed = 0u64;
+        for (index, (slot, statement)) in self
             .discard_facts
             .iter_mut()
             .zip(WriteStatement::FACT_DISCARDS)
+            .enumerate()
         {
             let stmt = prepare_registered(
                 slot,
@@ -1023,11 +1029,15 @@ impl<'t> Statements<'t> {
                 statement,
                 "preparing a fact-row discard",
             )?;
-            removed += stmt
+            let count = stmt
                 .execute(params![document])
                 .map_err(|error| error::sql(what, error))? as u64;
+            removed += count;
+            if index == 0 {
+                links_removed = count;
+            }
         }
-        Ok(removed)
+        Ok((removed, links_removed))
     }
 
     fn insert_link(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
@@ -1471,16 +1481,33 @@ fn upsert(
     } else {
         // A fresh document cannot own facts: their foreign keys cascade on death,
         // and the document insert's triggers write no facts.
-        if stood {
-            tally.fact_rows_discarded +=
+        let links_discarded = if stood {
+            let (removed, links_removed) =
                 statements.discard_all_facts(document, "discarding a document's fact rows")?;
-        }
+            tally.fact_rows_discarded += removed;
+            links_removed
+        } else {
+            0
+        };
         insert_fact_rows(statements, document, facts, FactPart::All, 0, 0)?;
         tally.link_rows += facts.links.len() as u64;
         tally.heading_rows += facts.headings.len() as u64;
         tally.block_rows += facts.blocks.len() as u64;
         tally.tag_rows += facts.tags.len() as u64;
         tally.field_rows += facts.fields().rows().len() as u64;
+        // When an in-place rewrite moves no anchors and both its prior and
+        // incoming link sets are empty (e.g. frontmatter-only edit on a
+        // link-free note), skip batch-wide link-health re-decision while
+        // keeping the full fact-table replacement above.
+        if matches!(reach, Reach::OwnLinks)
+            && facts.links.is_empty()
+            && links_discarded == 0
+            && replaced
+                .as_ref()
+                .is_some_and(|row| row.generation >= schema_generation)
+        {
+            reach = Reach::UnchangedLinks;
+        }
     }
 
     tally.documents_upserted += 1;
@@ -1934,8 +1961,9 @@ fn unreadable(
         )
         .map_err(|error| error::sql("writing an unreadable document", error))?;
     if stood {
-        tally.fact_rows_discarded +=
+        let (removed, _) =
             statements.discard_all_facts(document, "discarding an unreadable document's facts")?;
+        tally.fact_rows_discarded += removed;
     } else {
         for trigram in crate::similarity::trigrams(path.stem()) {
             tally.trigram_rows += statements
