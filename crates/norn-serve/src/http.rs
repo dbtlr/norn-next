@@ -6,7 +6,7 @@
 //! route, `POST /v1/wire/{verb}` (`wire.rs`, run by `request.rs`), MCP over
 //! Streamable HTTP, `POST /mcp` ([`mcp_request`], translated by `norn-mcp`),
 //! the drain request, `POST /v1/control/drain`, and under the `counters`
-//! feature `GET /v1/debug/counters`; any other path is 404
+//! feature `GET /v1/debug/counters` and `GET /v1/debug/perf`; any other path is 404
 //! `serve/unknown-verb`.
 //!
 //! **The drain request, v1.** An auto-launched host sets `draining`, closes
@@ -113,6 +113,11 @@ pub(crate) struct Context {
     /// answers them.
     #[cfg(feature = "counters")]
     pub(crate) readings: Box<dyn Fn() -> Vec<(String, u64)> + Send + Sync>,
+    /// Process-level performance telemetry (pool reuse/waits, lock waits,
+    /// prepares, verification WAL peak), served on `/v1/debug/perf` separate
+    /// from the deterministic work counters.
+    #[cfg(feature = "counters")]
+    pub(crate) perf_readings: Box<dyn Fn() -> Vec<(String, u64)> + Send + Sync>,
 }
 
 impl Context {
@@ -211,8 +216,9 @@ where
 /// after the answer is made, through the bounded log queue so a stderr nobody
 /// reads cannot hold the answer. Every field is the host's own vocabulary: the
 /// route is a verb the route table names, `control/drain`, `debug/counters`,
-/// or `unrouted` for any path that matched none, so a peer's path, bearer,
-/// body or vault content never reaches the line. The hello is not logged.
+/// `debug/perf`, or `unrouted` for any path that matched none, so a peer's
+/// path, bearer, body or vault content never reaches the line. The hello is not
+/// logged.
 async fn authenticated<B>(request: Request<B>, context: &Context) -> Answer
 where
     B: Body<Data = Bytes>,
@@ -239,9 +245,9 @@ where
 
 /// The name the request log gives the route `request` matches, by the same
 /// tests `dispatch_authenticated` routes by: a verb the route table serves,
-/// `mcp`, the drain request, the counters route where compiled in, or
-/// `unrouted`. A `/mcp` call is relabelled `mcp/<verb>` once its body names
-/// its tool.
+/// `mcp`, the drain request, the debug counters and perf routes where compiled
+/// in, or `unrouted`. A `/mcp` call is relabelled `mcp/<verb>` once its body
+/// names its tool.
 fn route_label<B>(request: &Request<B>) -> &'static str {
     let path = request.uri().path();
     if path == MCP_PATH {
@@ -250,6 +256,10 @@ fn route_label<B>(request: &Request<B>) -> &'static str {
     #[cfg(feature = "counters")]
     if request.method() == Method::GET && path == "/v1/debug/counters" {
         return "debug/counters";
+    }
+    #[cfg(feature = "counters")]
+    if request.method() == Method::GET && path == "/v1/debug/perf" {
+        return "debug/perf";
     }
     if request.method() == Method::POST {
         if path == DRAIN_PATH {
@@ -297,6 +307,10 @@ where
     #[cfg(feature = "counters")]
     if request.method() == Method::GET && request.uri().path() == "/v1/debug/counters" {
         return counters(context);
+    }
+    #[cfg(feature = "counters")]
+    if request.method() == Method::GET && request.uri().path() == "/v1/debug/perf" {
+        return perf(context);
     }
     if request.method() == Method::POST && request.uri().path() == DRAIN_PATH {
         return drain_request(request, context).await;
@@ -913,6 +927,21 @@ fn counters(context: &Context) -> Answer {
     )
 }
 
+/// Process-level runtime performance telemetry (`host.perf.*`), separate from
+/// `/v1/debug/counters` so timing-sensitive durations and high-water gauges do
+/// not enter deterministic work-counter diffs.
+#[cfg(feature = "counters")]
+fn perf(context: &Context) -> Answer {
+    let mut body = serde_json::Map::new();
+    for (name, value) in (context.perf_readings)() {
+        body.insert(name, value.into());
+    }
+    json(
+        StatusCode::OK,
+        serde_json::Value::Object(body).to_string().into_bytes(),
+    )
+}
+
 /// `POST /v1/hello`: one check of the token set, then the body read under
 /// its cap and the body-arrival bound, then one lookup by label.
 ///
@@ -1150,6 +1179,8 @@ pub(crate) fn context_for_tests(
         request_log: false,
         #[cfg(feature = "counters")]
         readings: Box::new(Vec::new),
+        #[cfg(feature = "counters")]
+        perf_readings: Box::new(Vec::new),
     }
 }
 
@@ -1228,6 +1259,10 @@ mod tests {
             request_log: false,
             #[cfg(feature = "counters")]
             readings: Box::new(|| vec![("host.request.requests".to_string(), 7)]),
+            #[cfg(feature = "counters")]
+            perf_readings: Box::new(|| {
+                vec![("host.perf.read_budget_warm_reuses".to_string(), 11)]
+            }),
         };
         Case {
             _scratch: scratch,
@@ -1617,6 +1652,23 @@ mod tests {
             counters["serve.token_lookups"], 1,
             "the unauthorized one presented no bearer"
         );
+    }
+
+    #[cfg(feature = "counters")]
+    #[test]
+    fn the_perf_route_answers_the_perf_readings_behind_the_bearer() {
+        let case = case("norn-serve-perf-route");
+        let stored = norn_wire::hex::encode(SECRET);
+        let (status, _, _) = send(&case, request(Method::GET, "/v1/debug/perf", None, b""));
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, kind, body) = send(
+            &case,
+            request(Method::GET, "/v1/debug/perf", Some(&stored), b""),
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(kind.as_deref(), Some("application/json"));
+        let perf: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(perf["host.perf.read_budget_warm_reuses"], 11);
     }
 
     /// `serve.alive_tasks` reads the serving runtime's live tasks at the

@@ -556,6 +556,8 @@ fn establish_on(
     counters: &mut SnapshotCounters,
     deadline: Instant,
 ) -> Result<(StoreReading, bool), StoreError> {
+    #[cfg(feature = "induced-failure")]
+    let _timing = norn_db::profiling::span("read.establish");
     let check_deadline = || {
         if Instant::now() >= deadline {
             Err(StoreError::Sql {
@@ -891,11 +893,17 @@ impl Snapshot {
         self.count_statement();
         record.push(ran);
         let ran = record.last_mut().expect("the statement was just recorded");
-        let mut statement = self
-            .connection()
-            .prepare(ran.sql())
-            .map_err(|problem| StreamFailure::Source(StatementFailure::Preparing(problem)))?;
+        let mut statement = {
+            #[cfg(feature = "induced-failure")]
+            let _prepare = norn_db::profiling::span("read.prepare");
+            crate::counters::count_prepare_uncached();
+            self.connection()
+                .prepare(ran.sql())
+                .map_err(|problem| StreamFailure::Source(StatementFailure::Preparing(problem)))?
+        };
         let result = (|| {
+            #[cfg(feature = "induced-failure")]
+            let _execute = norn_db::profiling::span("read.execute");
             let mut rows = statement
                 .query(params_from_iter(ran.values().iter()))
                 .map_err(|problem| StreamFailure::Source(StatementFailure::Preparing(problem)))?;
@@ -929,8 +937,13 @@ impl Snapshot {
                 self.count_statement();
                 record.push(ran);
                 let ran = record.last().expect("the statement was just recorded");
+                #[cfg(feature = "induced-failure")]
+                let _prepare = norn_db::profiling::span("read.prepare");
+                crate::counters::count_prepare_uncached();
                 statements.push(self.connection().prepare(ran.sql())?);
             }
+            #[cfg(feature = "induced-failure")]
+            let _execute = norn_db::profiling::span("read.execute");
             let mut streams = statements
                 .iter_mut()
                 .zip(&record[start..])

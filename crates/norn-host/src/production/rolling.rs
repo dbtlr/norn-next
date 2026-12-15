@@ -115,6 +115,8 @@ pub(super) fn slice(
     }
     match rolling.phase {
         Phase::Preparing => {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_store::profiling::span("rolling.preparing");
             let page = rolling
                 .inventory
                 .as_mut()
@@ -133,6 +135,8 @@ pub(super) fn slice(
             }
         }
         Phase::Healing => {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_store::profiling::span("rolling.healing");
             let page = store
                 .begin_request()
                 .inventory_after(Some(&rolling.cursor), DOCUMENT_BUDGET)
@@ -181,6 +185,8 @@ pub(super) fn slice(
             }
         }
         Phase::Revisit => {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_store::profiling::span("rolling.revisit");
             // A watcher turn can replace this place's findings between slices.
             // Collided refused spellings then converge on the next complete pass.
             let page = store
@@ -232,6 +238,8 @@ pub(super) fn slice(
             }
         }
         Phase::Findings => {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_store::profiling::span("rolling.findings");
             let page = store
                 .begin_request()
                 .finding_subjects_after(rolling.findings_after.as_ref(), DOCUMENT_BUDGET)

@@ -954,6 +954,8 @@ fn answer_nearest(
     limit: usize,
     admits: impl Fn(&str) -> bool,
 ) -> Result<SemanticAnswer, SemanticRefusal> {
+    #[cfg(feature = "induced-failure")]
+    let _timing = norn_store::profiling::span("semantic.vector_scan");
     let nearest =
         engine
             .nearest_among(text, limit, admits)
@@ -1461,6 +1463,8 @@ impl SemanticEngines {
     /// phase takes its snapshot, and it settles them only where it ends with
     /// nothing more owed ([`Owed`]).
     fn drain_step(&self, mut held: Held<'_>, serial: u64) -> BackgroundUnit {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_store::profiling::span("semantic.drain_step");
         let engine_slot = held.engine_slot;
         #[cfg(test)]
         self.hooks.run_inside_drain();
@@ -1523,7 +1527,11 @@ impl SemanticEngines {
         // Holding no lock: no search, publication or retirement waits for it.
         #[cfg(test)]
         self.hooks.run_inside_embedding();
-        let embedded = pending.embed();
+        let embedded = {
+            #[cfg(feature = "induced-failure")]
+            let _embed = norn_store::profiling::span("semantic.embed");
+            pending.embed()
+        };
 
         let mut held = engine_slot.lane_lock(self);
         let current = engine_slot.current() == Some(serial);

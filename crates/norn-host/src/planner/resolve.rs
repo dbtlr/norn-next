@@ -123,7 +123,11 @@ pub(crate) fn resolve_leaving_out<V: VaultView, I: LinkIndex + ?Sized>(
     let mut carried = CarriedLinks::default();
     let (order, lineage, composition) = loop {
         let order = dependencies.order(|position| !left_out.contains_key(&position));
-        let composition = compose(&operations, &order, view).map_err(PlanningFailure::View)?;
+        let composition = {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_store::profiling::span("write.plan.compose");
+            compose(&operations, &order, view).map_err(PlanningFailure::View)?
+        };
         let failed =
             failures(&operations, &order, &composition, view).map_err(PlanningFailure::View)?;
         if !failed.is_empty() {
@@ -152,15 +156,19 @@ pub(crate) fn resolve_leaving_out<V: VaultView, I: LinkIndex + ?Sized>(
         // does; a delete its link choice does not keep falls once the plan
         // composes with its cascades. What is left composes again, until
         // nothing more falls.
-        let generated = generate(
-            &composition,
-            &carried,
-            &lineage,
-            order.iter().map(|&position| &operations[position]),
-            view.normalizer(),
-            links,
-        )
-        .map_err(PlanningFailure::Links)?;
+        let generated = {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_store::profiling::span("write.plan.cascade");
+            generate(
+                &composition,
+                &carried,
+                &lineage,
+                order.iter().map(|&position| &operations[position]),
+                view.normalizer(),
+                links,
+            )
+            .map_err(PlanningFailure::Links)?
+        };
         let deletes = generated.deletes;
         for (position, cascade) in generated.cascades {
             operations[position].cascade = cascade;
@@ -176,7 +184,11 @@ pub(crate) fn resolve_leaving_out<V: VaultView, I: LinkIndex + ?Sized>(
             // operation is left out in the composition's words, in every
             // build, rather than planned with a transition its cascade does
             // not make.
-            let composition = compose(&operations, &order, view).map_err(PlanningFailure::View)?;
+            let composition = {
+                #[cfg(feature = "induced-failure")]
+                let _timing = norn_store::profiling::span("write.plan.compose");
+                compose(&operations, &order, view).map_err(PlanningFailure::View)?
+            };
             if read_carried_links(
                 &operations,
                 &order,
@@ -218,18 +230,23 @@ pub(crate) fn resolve_leaving_out<V: VaultView, I: LinkIndex + ?Sized>(
     // The resolution change set is recorded as the vault stands with every
     // target at its after-state, judged from the bytes composition wrote and
     // from whether the plan's file states say a document stands.
-    let targets = Target::of(&composition, &carried);
-    let changed = change_set(
-        &targets,
-        &lineage,
-        view.normalizer(),
-        order.iter().map(|&position| &operations[position]),
-        &composition.skipped,
-        &composition.kept,
-        links,
-    )
-    .map_err(PlanningFailure::Links)?;
-    drop(targets);
+    let changed = {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_store::profiling::span("write.plan.links");
+        let targets = Target::of(&composition, &carried);
+        let changed = change_set(
+            &targets,
+            &lineage,
+            view.normalizer(),
+            order.iter().map(|&position| &operations[position]),
+            &composition.skipped,
+            &composition.kept,
+            links,
+        )
+        .map_err(PlanningFailure::Links)?;
+        drop(targets);
+        changed
+    };
     conditions.extend(changed.entries);
     let transitions = composition
         .targets

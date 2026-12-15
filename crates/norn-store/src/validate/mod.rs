@@ -384,6 +384,8 @@ impl Snapshot {
         declared: &ContentModel,
         lookups: &mut Lookups,
     ) -> Result<Validated, PageRefusal> {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_db::profiling::span("read.validate");
         let started = self.counters().statements_executed();
         let limit = if params.summary {
             if params.after.is_some() {

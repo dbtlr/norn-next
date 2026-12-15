@@ -74,7 +74,7 @@ pub fn copied_sources(
     applier::copied_sources(plan, &norn_fs::PathNormalizer::for_sensitivity(sensitivity))
 }
 #[cfg(feature = "evidence")]
-pub use lifecycle::HostEvidence;
+pub use lifecycle::{HostEvidence, PerfReading};
 pub use lifecycle::{
     ApplyEnd, ApplyEnding, ApplyProgress, BackgroundUnit, Demand, DemandLease, EntryOps,
     EntryReloadFailure, Established, Healing, HoldReading, Host, HostError, JobFailure,

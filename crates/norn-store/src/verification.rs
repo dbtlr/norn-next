@@ -202,18 +202,25 @@ impl Checks<'_> {
         self.full_text_config()?;
 
         self.point()?;
-        let report: String = self
-            .connection
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
-            .map_err(|error| error::sql("checking database integrity", error))?;
+        let report: String = {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_db::profiling::span("verify.integrity_check");
+            self.connection
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .map_err(|error| error::sql("checking database integrity", error))?
+        };
         if report != "ok" {
             return Err(StoreError::Damaged { what: report }.into());
         }
 
-        let orphans = self.count(
-            "SELECT count(*) FROM pragma_foreign_key_check",
-            "checking foreign keys",
-        )?;
+        let orphans = {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_db::profiling::span("verify.foreign_keys");
+            self.count(
+                "SELECT count(*) FROM pragma_foreign_key_check",
+                "checking foreign keys",
+            )?
+        };
         if orphans != 0 {
             return Err(StoreError::Damaged {
                 what: format!("{orphans} rows reference a row that is not there"),
@@ -486,6 +493,8 @@ impl Checks<'_> {
     /// document rather than the table. A stop is met before each row, so a
     /// stopped recompute ends within one document's hash.
     fn recompute_the_sub_fingerprints(&mut self) -> Result<(), Halt> {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_db::profiling::span("verify.sub_fingerprints");
         let operation = "recomputing a document's sub-fingerprints";
         self.point()?;
         let mut statement = self
@@ -579,6 +588,8 @@ pub(crate) fn whole(connection: &Connection) -> Result<(), StoreError> {
 /// all. Only the driver saying the index disagrees with what it indexes is
 /// damage; any other failure is the refused operation.
 pub(crate) fn full_text(connection: &Connection) -> Result<(), StoreError> {
+    #[cfg(feature = "induced-failure")]
+    let _timing = norn_db::profiling::span("verify.fts_check");
     connection
         .execute(
             "INSERT INTO documents_fts(documents_fts, rank) VALUES ('integrity-check', 1)",
@@ -844,6 +855,9 @@ impl VerificationSource {
 
     /// The read-only checks over one snapshot of a connection of their own.
     fn read_only_checks(&self, between: &mut dyn FnMut(VerificationPoint)) -> Result<(), Halt> {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_db::profiling::span("verify.read_only");
+        crate::counters::observe_verification_wal_bytes(norn_db::wal_bytes(&self.path));
         let mut database =
             norn_db::open_read_only_to_verify(&self.path).map_err(StoreError::from)?;
         self.same_lifetime(&database)?;
@@ -855,6 +869,7 @@ impl VerificationSource {
             between,
         };
         let checked = checks.pages_and_keys().and_then(|()| checks.rows());
+        crate::counters::observe_verification_wal_bytes(norn_db::wal_bytes(&self.path));
         let _ = database.close_snapshot();
         drop(armed);
         checked
@@ -866,11 +881,14 @@ impl VerificationSource {
         point(Some(&self.mark), between, VerificationPoint::Copy)?;
         let copy = ScratchCopy::clear(&self.copy)?;
         {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_db::profiling::span("verify.vacuum_into");
             let mut source =
                 norn_db::open_read_only_to_copy(&self.path, copy.0).map_err(StoreError::from)?;
             self.same_lifetime(&source)?;
             let armed = arm(&self.mark, source.connection())?;
             source.copy_into(copy.0).map_err(StoreError::from)?;
+            crate::counters::observe_verification_wal_bytes(norn_db::wal_bytes(&self.path));
             drop(armed);
         }
         point(Some(&self.mark), between, VerificationPoint::CopyCheck)?;

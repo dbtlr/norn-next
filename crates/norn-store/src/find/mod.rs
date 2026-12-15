@@ -728,16 +728,25 @@ impl Snapshot {
         let started = self.counters().statements_executed();
         let limit = page_limit(params.limit)?;
         let projection = Projection::of(&params.columns)?;
-        let mut compiled = self.compile(params, declared, resolves, lookups)?;
-        let (resume, moved) = match &params.after {
-            None => (None, Vec::new()),
-            Some(cursor) => self.judge(cursor, compiled.order, lookups)?,
+        let (compiled, resume, moved, fields) = {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_db::profiling::span("read.find.plan");
+            let mut compiled = self.compile(params, declared, resolves, lookups)?;
+            let (resume, moved) = match &params.after {
+                None => (None, Vec::new()),
+                Some(cursor) => self.judge(cursor, compiled.order, lookups)?,
+            };
+            let fields =
+                self.projected_keys(&projection, declared, lookups, &mut compiled.reports)?;
+            (compiled, resume, moved, fields)
         };
-        let fields = self.projected_keys(&projection, declared, lookups, &mut compiled.reports)?;
 
         let mut work = FindWork::default();
-        let (paged, next) =
-            self.page_keys(&compiled, limit, resume.as_ref(), lookups, &mut work)?;
+        let (paged, next) = {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_db::profiling::span("read.find.page");
+            self.page_keys(&compiled, limit, resume.as_ref(), lookups, &mut work)?
+        };
         let (keys, content_hashes): (Vec<FoundKey>, Vec<Option<String>>) = paged
             .into_iter()
             .map(|paged| (paged.key, paged.content_hash))
@@ -752,8 +761,14 @@ impl Snapshot {
         });
         let advisories = self.offset_advisories(&compiled.comparisons, lookups)?;
         let unsatisfied = self.resolve(compiled.reports, declared, lookups)?;
-        let rows = self.hydrate_rows(&keys, &projection, &fields, declared, lookups, &mut work)?;
-        let rule_sets = self.rule_sets(&mut lookups.ran, projected_findings(&rows))?;
+        let (rows, rule_sets) = {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_db::profiling::span("read.find.hydrate");
+            let rows =
+                self.hydrate_rows(&keys, &projection, &fields, declared, lookups, &mut work)?;
+            let rule_sets = self.rule_sets(&mut lookups.ran, projected_findings(&rows))?;
+            (rows, rule_sets)
+        };
         work.statements = self.counters().statements_executed() - started;
         Ok(FoundPage {
             found: Found {

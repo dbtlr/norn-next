@@ -2,27 +2,66 @@
 //!
 //! The caller supplies the label vocabulary. Spans are inclusive: nested or
 //! concurrent labels overlap, so summing their durations does not give elapsed
-//! wall time. Only completed spans contribute calls and time; a report names
-//! unknown labels and unfinished spans as counts instead of losing that evidence.
-//! The entire module is gated by `induced-failure`.
+//! wall time. Only completed spans contribute calls, total time, and peak time;
+//! a report names unknown labels and unfinished spans as counts instead of
+//! losing that evidence. The entire module is gated by `induced-failure`.
+//!
+//! Span admission uses a shared read lock (never mutating or serializing
+//! concurrent callers) and a binary search over the session's label table;
+//! span completion updates per-label atomic accumulators without taking any
+//! lock. The disarmed path performs a single atomic load and reads no clock.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Instant;
 
 /// The fixed upper bound on aggregate entries in one recording.
-pub const MAX_LABELS: usize = 64;
+pub const MAX_LABELS: usize = 192;
 
-static ACTIVE_GENERATION: AtomicU64 = AtomicU64::new(0);
-static STATE: Mutex<State> = Mutex::new(State {
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static STATE: RwLock<Lifecycle> = RwLock::new(Lifecycle {
     generation: 0,
-    report: None,
+    active: None,
 });
 
-struct State {
+struct Lifecycle {
     generation: u64,
-    report: Option<Report>,
+    active: Option<Arc<ActiveSession>>,
+}
+
+struct Slot {
+    calls: AtomicU64,
+    elapsed_ns: AtomicU64,
+    max_ns: AtomicU64,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+            elapsed_ns: AtomicU64::new(0),
+            max_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+struct ActiveSession {
+    /// Original label order supplied to [`start`] or [`start_filtering`].
+    labels: Vec<&'static str>,
+    /// `(label, original_index)` sorted by label for O(log N) lookup.
+    sorted_index: Vec<(&'static str, usize)>,
+    slots: Vec<Slot>,
+    ignore_unknown: bool,
+    unknown_labels: AtomicU64,
+    unfinished: AtomicU64,
+    /// Set by [`Recording::finish`] or [`Recording::drop`] to stop late drops
+    /// from mutating counters.
+    closed: AtomicBool,
+    /// Number of threads currently inside [`Span::drop`]'s counter update path.
+    /// Combined with `closed` via SeqCst Dekker ordering so [`Recording::finish`]
+    /// observes a quiescent snapshot without taking locks in [`Span::drop`].
+    droppers: AtomicUsize,
 }
 
 /// Owns the active recording. Dropping it discards the report and disarms timing.
@@ -65,6 +104,7 @@ pub struct Entry {
     pub label: &'static str,
     pub calls: u64,
     pub elapsed_ns: u128,
+    pub max_ns: u64,
 }
 
 /// One stopped session, in the label order supplied to [`start`].
@@ -72,7 +112,8 @@ pub struct Entry {
 pub struct Report {
     /// Includes unused labels, with zero calls and time.
     pub entries: Vec<Entry>,
-    /// Calls to [`span`] with a label absent from the active recording.
+    /// Calls to [`span`] with a label absent from the active recording
+    /// (always zero for [`start_filtering`] recordings).
     pub unknown_labels: u64,
     /// Admitted spans still open at [`Recording::finish`]. Their time and calls
     /// are excluded, and their later drops cannot change another recording.
@@ -82,66 +123,89 @@ pub struct Report {
 /// Records one admitted span when dropped, including during unwinding.
 #[must_use = "keep the span guard alive for the operation being timed"]
 pub struct Span {
-    generation: u64,
+    session: Arc<ActiveSession>,
     index: usize,
     started: Instant,
 }
 
 /// Arm one process-wide recording for at most [`MAX_LABELS`] distinct labels.
+/// Any span whose label is absent from `labels` increments `unknown_labels`.
 /// A caller must run in an isolated process or serialize competing recordings.
-pub fn start(labels: &'static [&'static str]) -> Result<Recording, StartError> {
+pub fn start(labels: &[&'static str]) -> Result<Recording, StartError> {
+    start_with(labels, false)
+}
+
+/// Arm one process-wide recording for a subset of labels, silently ignoring
+/// spans whose label is not in `labels` (leaving `unknown_labels` at zero).
+///
+/// Useful when focusing a recording on one subsystem (for example startup or
+/// warm operations) while spans from other subsystems remain active in the
+/// binary.
+pub fn start_filtering(labels: &[&'static str]) -> Result<Recording, StartError> {
+    start_with(labels, true)
+}
+
+fn start_with(labels: &[&'static str], ignore_unknown: bool) -> Result<Recording, StartError> {
     if labels.len() > MAX_LABELS {
         return Err(StartError::TooManyLabels);
     }
-    for (index, label) in labels.iter().enumerate() {
-        if labels[..index].contains(label) {
-            return Err(StartError::DuplicateLabel(label));
+    let mut sorted_index: Vec<(&'static str, usize)> = labels
+        .iter()
+        .enumerate()
+        .map(|(index, &label)| (label, index))
+        .collect();
+    sorted_index.sort_unstable_by_key(|&(label, _)| label);
+    for pair in sorted_index.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(StartError::DuplicateLabel(pair[0].0));
         }
     }
-    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    if state.report.is_some() {
+    let mut state = STATE.write().unwrap_or_else(PoisonError::into_inner);
+    if state.active.is_some() {
         return Err(StartError::AlreadyRecording);
     }
     state.generation = state
         .generation
         .checked_add(1)
         .ok_or(StartError::GenerationExhausted)?;
-    state.report = Some(Report {
-        entries: labels
-            .iter()
-            .map(|&label| Entry {
-                label,
-                calls: 0,
-                elapsed_ns: 0,
-            })
-            .collect(),
-        unknown_labels: 0,
-        unfinished_spans: 0,
-    });
-    ACTIVE_GENERATION.store(state.generation, Ordering::Release);
+    let slots = (0..labels.len()).map(|_| Slot::new()).collect();
+    state.active = Some(Arc::new(ActiveSession {
+        labels: labels.to_vec(),
+        sorted_index,
+        slots,
+        ignore_unknown,
+        unknown_labels: AtomicU64::new(0),
+        unfinished: AtomicU64::new(0),
+        closed: AtomicBool::new(false),
+        droppers: AtomicUsize::new(0),
+    }));
+    ACTIVE.store(true, Ordering::Release);
     Ok(Recording { finished: false })
 }
 
 /// Time a label in the active session, or return `None` while disarmed or for
 /// an unknown label. The disarmed path reads no clock and takes no lock.
 pub fn span(label: &'static str) -> Option<Span> {
-    let generation = ACTIVE_GENERATION.load(Ordering::Acquire);
-    if generation == 0 {
+    if !ACTIVE.load(Ordering::Acquire) {
         return None;
     }
-    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-    // A span delayed on the lock cannot cross the end of the session it saw.
-    if state.generation != generation {
-        return None;
-    }
-    let report = state.report.as_mut()?;
-    let Some(index) = report.entries.iter().position(|entry| entry.label == label) else {
-        report.unknown_labels += 1;
+    let state = STATE.read().unwrap_or_else(PoisonError::into_inner);
+    let session = state.active.as_ref()?;
+    let Ok(position) = session
+        .sorted_index
+        .binary_search_by_key(&label, |&(candidate, _)| candidate)
+    else {
+        if !session.ignore_unknown {
+            session.unknown_labels.fetch_add(1, Ordering::Relaxed);
+        }
         return None;
     };
-    report.unfinished_spans += 1;
+    let index = session.sorted_index[position].1;
+    session.unfinished.fetch_add(1, Ordering::Relaxed);
+    let session = Arc::clone(session);
+    drop(state);
     Some(Span {
-        generation,
+        session,
         index,
         started: Instant::now(),
     })
@@ -149,16 +213,17 @@ pub fn span(label: &'static str) -> Option<Span> {
 
 impl Drop for Span {
     fn drop(&mut self) {
-        let elapsed = self.started.elapsed().as_nanos();
-        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.generation != self.generation {
-            return;
+        let elapsed = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.session.droppers.fetch_add(1, Ordering::SeqCst);
+        if !self.session.closed.load(Ordering::SeqCst) {
+            let slot = &self.session.slots[self.index];
+            slot.calls.fetch_add(1, Ordering::Relaxed);
+            // u64 nanoseconds holds >584 years of aggregate span duration.
+            slot.elapsed_ns.fetch_add(elapsed, Ordering::Relaxed);
+            slot.max_ns.fetch_max(elapsed, Ordering::Relaxed);
+            self.session.unfinished.fetch_sub(1, Ordering::Relaxed);
         }
-        if let Some(report) = state.report.as_mut() {
-            report.entries[self.index].calls += 1;
-            report.entries[self.index].elapsed_ns += elapsed;
-            report.unfinished_spans -= 1;
-        }
+        self.session.droppers.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -166,22 +231,51 @@ impl Recording {
     /// Stop admitting spans and return completed aggregates and anomaly counts.
     /// Work must have quiesced before this call for `unfinished_spans` to be zero.
     pub fn finish(mut self) -> Report {
-        let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-        ACTIVE_GENERATION.store(0, Ordering::Release);
-        self.finished = true;
-        state
-            .report
-            .take()
-            .expect("the recording guard owns the active session")
+        let session = {
+            let mut state = STATE.write().unwrap_or_else(PoisonError::into_inner);
+            ACTIVE.store(false, Ordering::Release);
+            self.finished = true;
+            state
+                .active
+                .take()
+                .expect("the recording guard owns the active session")
+        };
+        session.closed.store(true, Ordering::SeqCst);
+        // SeqCst pairs with Span::drop's SeqCst fetch_add + closed load (Dekker
+        // ordering) and synchronizes with its Release fetch_sub.
+        while session.droppers.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        let entries = session
+            .labels
+            .iter()
+            .zip(&session.slots)
+            .map(|(&label, slot)| Entry {
+                label,
+                calls: slot.calls.load(Ordering::Relaxed),
+                elapsed_ns: u128::from(slot.elapsed_ns.load(Ordering::Relaxed)),
+                max_ns: slot.max_ns.load(Ordering::Relaxed),
+            })
+            .collect();
+        Report {
+            entries,
+            unknown_labels: session.unknown_labels.load(Ordering::Relaxed),
+            unfinished_spans: session.unfinished.load(Ordering::Relaxed),
+        }
     }
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
         if !self.finished {
-            let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
-            ACTIVE_GENERATION.store(0, Ordering::Release);
-            state.report = None;
+            let session = {
+                let mut state = STATE.write().unwrap_or_else(PoisonError::into_inner);
+                ACTIVE.store(false, Ordering::Release);
+                state.active.take()
+            };
+            if let Some(session) = session {
+                session.closed.store(true, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -201,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_spans_report_inclusive_time_and_aggregate_calls() {
+    fn nested_spans_report_inclusive_time_max_and_aggregate_calls() {
         let _serial = TEST_SESSION.lock().unwrap();
         let recording = start(&["outer", "inner", "untouched"]).unwrap();
         {
@@ -219,7 +313,10 @@ mod tests {
             [("outer", 1), ("inner", 2), ("untouched", 0)],
         );
         assert!(report.entries[0].elapsed_ns >= report.entries[1].elapsed_ns);
+        assert!(u128::from(report.entries[0].max_ns) == report.entries[0].elapsed_ns);
+        assert!(u128::from(report.entries[1].max_ns) <= report.entries[1].elapsed_ns);
         assert_eq!(report.entries[2].elapsed_ns, 0);
+        assert_eq!(report.entries[2].max_ns, 0);
         assert_eq!(report.unknown_labels, 0);
         assert_eq!(report.unfinished_spans, 0);
         assert!(span("outer").is_none());
@@ -280,7 +377,7 @@ mod tests {
             StartError::DuplicateLabel("duplicate")
         );
         assert_eq!(
-            start(&["label"; 65]).unwrap_err(),
+            start(&["label"; MAX_LABELS + 1]).unwrap_err(),
             StartError::TooManyLabels
         );
         assert!(span("duplicate").is_none());
@@ -311,6 +408,26 @@ mod tests {
         assert_eq!(report.unknown_labels, 2);
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].calls, 1);
+    }
+
+    #[test]
+    fn filtered_recording_ignores_unlisted_labels() {
+        let _serial = TEST_SESSION.lock().unwrap();
+        let recording = start_filtering(&["focused", "second"]).unwrap();
+        assert!(span("other.subsystem").is_none());
+        drop(span("second").unwrap());
+        drop(span("focused").unwrap());
+        let report = recording.finish();
+        assert_eq!(report.unknown_labels, 0);
+        assert_eq!(report.unfinished_spans, 0);
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .map(|entry| (entry.label, entry.calls))
+                .collect::<Vec<_>>(),
+            [("focused", 1), ("second", 1)],
+        );
     }
 
     #[test]
@@ -348,22 +465,24 @@ mod tests {
     }
 
     #[test]
-    fn all_sixty_four_labels_fit_and_remain_distinct() {
-        static LABELS: [&str; 64] = [
-            "00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13",
-            "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27",
-            "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41",
-            "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55",
-            "56", "57", "58", "59", "60", "61", "62", "63",
-        ];
+    fn all_max_labels_fit_and_remain_distinct_in_input_order() {
+        let labels: Vec<&'static str> = (0..MAX_LABELS)
+            .map(|i| -> &'static str { Box::leak(format!("lbl.{i:03}").into_boxed_str()) })
+            .collect();
         let _serial = TEST_SESSION.lock().unwrap();
-        let recording = start(&LABELS).unwrap();
-        for label in LABELS {
+        let recording = start(&labels).unwrap();
+        for &label in labels.iter().rev() {
             drop(span(label).unwrap());
         }
         let report = recording.finish();
-        assert_eq!(report.entries.len(), 64);
-        assert!(report.entries.iter().all(|entry| entry.calls == 1));
+        assert_eq!(report.entries.len(), MAX_LABELS);
+        assert!(
+            report
+                .entries
+                .iter()
+                .zip(&labels)
+                .all(|(entry, &label)| entry.label == label && entry.calls == 1)
+        );
         assert_eq!(report.unknown_labels, 0);
         assert_eq!(report.unfinished_spans, 0);
     }
@@ -371,18 +490,21 @@ mod tests {
     #[test]
     fn concurrent_threads_contribute_to_the_same_recording() {
         let _serial = TEST_SESSION.lock().unwrap();
-        let recording = start(&["worker"]).unwrap();
+        let recording = start(&["worker", "aux"]).unwrap();
         std::thread::scope(|threads| {
-            for _ in 0..4 {
+            for _ in 0..8 {
                 threads.spawn(|| {
-                    for _ in 0..8 {
-                        drop(span("worker").unwrap());
+                    for _ in 0..64 {
+                        let _a = span("worker").unwrap();
+                        drop(span("aux").unwrap());
                     }
                 });
             }
         });
         let report = recording.finish();
-        assert_eq!(report.entries[0].calls, 32);
+        assert_eq!(report.entries[0].calls, 512);
+        assert_eq!(report.entries[1].calls, 512);
+        assert!(report.entries[0].elapsed_ns >= report.entries[1].elapsed_ns);
         assert_eq!(report.unknown_labels, 0);
         assert_eq!(report.unfinished_spans, 0);
     }

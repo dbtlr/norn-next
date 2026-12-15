@@ -64,6 +64,12 @@ pub struct ReadBudgetCensus {
     pub idle_connections: usize,
     pub waiting_reads: usize,
     pub peak_connections: usize,
+    /// Warm source and retained-scratch connection reuses served from idle pools.
+    pub warm_reuses: u64,
+    /// Condvar wait iterations spent waiting for connection capacity.
+    pub waits: u64,
+    /// Total time spent waiting on connection capacity, in nanoseconds.
+    pub wait_ns: u64,
 }
 pub struct ReadBudget {
     policy: ReadBudgetPolicy,
@@ -81,6 +87,9 @@ impl fmt::Debug for ReadBudget {
 #[derive(Default)]
 struct State {
     opened: u64,
+    warm_reuses: u64,
+    waits: u64,
+    wait_ns: u64,
     next: u64,
     live: usize,
     peak: usize,
@@ -197,6 +206,9 @@ impl ReadBudget {
                 .sum(),
             waiting_reads: state.waiting,
             peak_connections: state.peak,
+            warm_reuses: state.warm_reuses,
+            waits: state.waits,
+            wait_ns: state.wait_ns,
         }
     }
     pub(crate) fn pool(self: &Arc<Self>, group: PathBuf, kind: Kind) -> Pool {
@@ -317,8 +329,11 @@ impl ReadBudget {
         if state.live + width - cached > self.policy.connections {
             return None;
         }
-        let mut reserve = |id, warm| {
+        let mut reserve = |id, warm, count_reuse| {
             if warm {
+                if count_reuse {
+                    state.warm_reuses = state.warm_reuses.saturating_add(1);
+                }
                 return state.pop_idle(id, true).expect("warm resource");
             }
             state.live += 1;
@@ -331,9 +346,18 @@ impl ReadBudget {
                 pool: id,
             }
         };
-        let source = reserve(pool.id, warm);
-        let scratch =
-            (width == 2).then(|| reserve(scratch_pool.unwrap_or(pool.id), scratch_pool.is_some()));
+        let source = reserve(pool.id, warm, true);
+        // Scratch warm reuse is counted in `count::results` only when the
+        // caller actually keeps an idle connection matching its target result
+        // pool, not when a mismatched scratch connection is popped and
+        // discarded.
+        let scratch = (width == 2).then(|| {
+            reserve(
+                scratch_pool.unwrap_or(pool.id),
+                scratch_pool.is_some(),
+                false,
+            )
+        });
         Some(Grant {
             source,
             scratch,
@@ -451,12 +475,16 @@ impl ReadBudget {
                     continue;
                 }
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
             state = self
                 .changed
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
+            state.waits = state.waits.saturating_add(1);
+            let elapsed = u64::try_from(now.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            state.wait_ns = state.wait_ns.saturating_add(elapsed);
         }
     }
     pub(crate) fn put(&self, resource: Reserved) {
@@ -479,10 +507,18 @@ impl ReadBudget {
         self.changed.notify_all();
     }
     pub(crate) fn take_idle(&self, pool: u64) -> Option<Reserved> {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_idle(pool, true)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pop_idle(pool, true)
+    }
+    pub(crate) fn reused(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.warm_reuses = state.warm_reuses.saturating_add(1);
     }
     pub(crate) fn opened(&self) {
         self.state

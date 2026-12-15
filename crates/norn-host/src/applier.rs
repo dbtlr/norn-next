@@ -235,7 +235,11 @@ impl Applier<'_> {
             shadows: self.shadows,
             own_writes: self.own_writes,
         };
-        let (progress, stopped) = publisher.publish(&plan, staged);
+        let (progress, stopped) = {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_store::profiling::span("write.apply.publish");
+            publisher.publish(&plan, staged)
+        };
         self.answer(
             plan,
             progress,
@@ -274,13 +278,18 @@ impl Applier<'_> {
             // snapshot they were read on is given back before the changeset
             // commits over it.
             self.links.release();
-            match commit_plan_changeset(
-                &mut store.borrow_mut(),
-                self.anchor,
-                self.exclusions,
-                &effects,
-                IncrementProvenance::Composed,
-            ) {
+            let committed = {
+                #[cfg(feature = "induced-failure")]
+                let _timing = norn_store::profiling::span("write.apply.commit");
+                commit_plan_changeset(
+                    &mut store.borrow_mut(),
+                    self.anchor,
+                    self.exclusions,
+                    &effects,
+                    IncrementProvenance::Composed,
+                )
+            };
+            match committed {
                 Ok(_) => ChangesetOutcome::Committed,
                 Err(_) => ChangesetOutcome::Healing,
             }

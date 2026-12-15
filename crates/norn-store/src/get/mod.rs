@@ -509,45 +509,54 @@ impl Snapshot {
             Shape::Collection(_) => page_limit(params.limit)?,
             _ => 0,
         };
-        self.declaration_pinned(declared, lookups)?;
-        let named = self.named(&params.target, declared, lookups)?;
+        let named = {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_db::profiling::span("read.get.resolve");
+            self.declaration_pinned(declared, lookups)?;
+            self.named(&params.target, declared, lookups)?
+        };
         let snapshot = self.reading_facts(None, lookups)?;
         let mut work = GetWork::default();
-        let (report, unsatisfied) = match shape {
-            Shape::Record(projection) => {
-                let mut unknown = Vec::new();
-                let fields = self.projected_keys(&projection, declared, lookups, &mut unknown)?;
-                let mut hydration = FindWork::default();
-                let mut rows = self.hydrate_rows(
-                    &[FoundKey::unsorted(named.document, named.path.clone())],
-                    &projection,
-                    &fields,
-                    declared,
-                    lookups,
-                    &mut hydration,
-                )?;
-                work.link_candidates_read += hydration.link_candidates_read;
-                let unsatisfied = self.resolve(unknown, declared, lookups)?;
-                let document = rows.remove(0);
-                let rule_sets =
-                    self.rule_sets(&mut lookups.ran, projected_findings([&document]))?;
-                (GetReport::record(document, rule_sets), unsatisfied)
-            }
-            Shape::Section(anchor) => self.section(named, anchor, text, lookups, &mut work)?,
-            Shape::Block(id) => self.block(named, id, text, lookups)?,
-            Shape::Collection(selector) => {
-                let path = named.wire.clone();
-                let page = self.collection(
-                    named,
-                    selector,
-                    limit,
-                    params.after.as_ref(),
-                    &snapshot,
-                    declared,
-                    lookups,
-                    &mut work,
-                )?;
-                (GetReport::collection(path, page), Vec::new())
+        let (report, unsatisfied) = {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_db::profiling::span("read.get.hydrate");
+            match shape {
+                Shape::Record(projection) => {
+                    let mut unknown = Vec::new();
+                    let fields =
+                        self.projected_keys(&projection, declared, lookups, &mut unknown)?;
+                    let mut hydration = FindWork::default();
+                    let mut rows = self.hydrate_rows(
+                        &[FoundKey::unsorted(named.document, named.path.clone())],
+                        &projection,
+                        &fields,
+                        declared,
+                        lookups,
+                        &mut hydration,
+                    )?;
+                    work.link_candidates_read += hydration.link_candidates_read;
+                    let unsatisfied = self.resolve(unknown, declared, lookups)?;
+                    let document = rows.remove(0);
+                    let rule_sets =
+                        self.rule_sets(&mut lookups.ran, projected_findings([&document]))?;
+                    (GetReport::record(document, rule_sets), unsatisfied)
+                }
+                Shape::Section(anchor) => self.section(named, anchor, text, lookups, &mut work)?,
+                Shape::Block(id) => self.block(named, id, text, lookups)?,
+                Shape::Collection(selector) => {
+                    let path = named.wire.clone();
+                    let page = self.collection(
+                        named,
+                        selector,
+                        limit,
+                        params.after.as_ref(),
+                        &snapshot,
+                        declared,
+                        lookups,
+                        &mut work,
+                    )?;
+                    (GetReport::collection(path, page), Vec::new())
+                }
             }
         };
         work.statements = self.counters().statements_executed() - started;

@@ -1065,6 +1065,13 @@ pub fn remove_database(path: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
+/// Current byte length of `path`'s write-ahead log (`-wal`), or `0` if absent
+/// or unreadable.
+#[allow(clippy::disallowed_methods)] // Substrate-owned WAL file telemetry beside remove_database.
+pub fn wal_bytes(path: &Path) -> u64 {
+    std::fs::metadata(sidecar(path, "-wal")).map_or(0, |meta| meta.len())
+}
+
 pub(crate) fn database_paths(path: &Path) -> [PathBuf; 4] {
     [
         path.to_path_buf(),

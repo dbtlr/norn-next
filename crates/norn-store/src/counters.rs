@@ -360,3 +360,55 @@ impl SnapshotCounters {
         self.full_scan_steps = self.full_scan_steps.saturating_add(full_scan_steps);
     }
 }
+
+/// Process-cumulative store-level performance telemetry (statement preparation
+/// mode and verification WAL peak). Not a derivation counter and never used to
+/// assert semantic truth.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StorePerfCounters {
+    /// Statements compiled through raw `Connection::prepare` on read/result paths.
+    pub statements_prepared_uncached: u64,
+    /// Statements obtained through `Connection::prepare_cached` on increment and
+    /// `Request` multi-row read paths.
+    pub statements_prepared_cached: u64,
+    /// Peak `-wal` file size in bytes observed during store verification.
+    pub verification_wal_bytes_peak: u64,
+}
+
+#[repr(align(64))]
+struct CachePaddedAtomicU64(std::sync::atomic::AtomicU64);
+
+static STATEMENTS_PREPARED_UNCACHED: CachePaddedAtomicU64 =
+    CachePaddedAtomicU64(std::sync::atomic::AtomicU64::new(0));
+static STATEMENTS_PREPARED_CACHED: CachePaddedAtomicU64 =
+    CachePaddedAtomicU64(std::sync::atomic::AtomicU64::new(0));
+static VERIFICATION_WAL_BYTES_PEAK: CachePaddedAtomicU64 =
+    CachePaddedAtomicU64(std::sync::atomic::AtomicU64::new(0));
+
+pub(crate) fn count_prepare_uncached() {
+    STATEMENTS_PREPARED_UNCACHED
+        .0
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn count_prepare_cached() {
+    STATEMENTS_PREPARED_CACHED
+        .0
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn observe_verification_wal_bytes(bytes: u64) {
+    VERIFICATION_WAL_BYTES_PEAK
+        .0
+        .fetch_max(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Current process-cumulative store performance counters.
+pub fn perf_counters() -> StorePerfCounters {
+    use std::sync::atomic::Ordering::Relaxed;
+    StorePerfCounters {
+        statements_prepared_uncached: STATEMENTS_PREPARED_UNCACHED.0.load(Relaxed),
+        statements_prepared_cached: STATEMENTS_PREPARED_CACHED.0.load(Relaxed),
+        verification_wal_bytes_peak: VERIFICATION_WAL_BYTES_PEAK.0.load(Relaxed),
+    }
+}

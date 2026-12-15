@@ -559,6 +559,7 @@ fn result_rows_checked<T>(
     {
         return Err(failure(error));
     }
+    crate::counters::count_prepare_uncached();
     let mut statement = db.connection().prepare(ran.sql()).map_err(&failure)?;
     let rows = statement
         .query_map(params_from_iter(ran.values().iter()), read)
@@ -896,6 +897,8 @@ impl Snapshot {
                 database,
                 _owner: retained.clone(),
             });
+        } else {
+            budget.reused();
         }
         match resource.item.as_ref().expect("result reader acquired") {
             crate::read_budget::Cached::Scratch { database, .. } => read(database),

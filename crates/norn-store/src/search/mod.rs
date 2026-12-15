@@ -397,17 +397,21 @@ impl Snapshot {
             path: path.as_str(),
         });
         let (ranked, next) = match expression.as_deref() {
-            Some(expression) if !conjunction.matches_nothing => self.page_hits(
-                &LexicalPage {
-                    expression,
-                    after,
-                    floor: request.min_score.map(Score::get),
-                    filters: &conjunction.filters,
-                    rows: limit,
-                },
-                lookups,
-                &mut work,
-            )?,
+            Some(expression) if !conjunction.matches_nothing => {
+                #[cfg(feature = "induced-failure")]
+                let _timing = norn_db::profiling::span("read.search.lexical");
+                self.page_hits(
+                    &LexicalPage {
+                        expression,
+                        after,
+                        floor: request.min_score.map(Score::get),
+                        filters: &conjunction.filters,
+                        rows: limit,
+                    },
+                    lookups,
+                    &mut work,
+                )?
+            }
             // No document can be a hit, so no lexical page runs.
             _ => (Vec::new(), None),
         };
