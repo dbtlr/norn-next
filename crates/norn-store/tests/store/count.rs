@@ -2353,8 +2353,7 @@ fn a_count_runs(statement: ReadStatement) -> bool {
         ReadStatement::Count(_)
             | ReadStatement::CountResult(_)
             | ReadStatement::Find(
-                FindStatement::ActiveFingerprint
-                    | FindStatement::KnownKey
+                FindStatement::KnownKey
                     | FindStatement::FieldUniverse
                     | FindStatement::BareDirectory
                     | FindStatement::MatchProbe

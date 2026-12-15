@@ -1,16 +1,13 @@
 //! The reading a read answers from, as a cursor carries it, and the judgment
 //! of the reading a cursor was minted under against it.
 
-use norn_db::rusqlite::types::Value;
 use norn_wire::{
     Cursor, CursorOrderChanged, HitResume, Moved, PagedRows, RungSet, SidecarRevision,
 };
 
-use super::{FieldOrder, Lookups, PageRefusal, Ran};
-use crate::ddl;
-use crate::error::{self, StoreError};
+use super::{FieldOrder, Lookups, PageRefusal};
+use crate::error::StoreError;
 use crate::fields::ContentModel;
-use crate::find::FindStatement;
 use crate::store::Snapshot;
 
 impl Snapshot {
@@ -114,26 +111,10 @@ impl Snapshot {
         ))
     }
 
-    /// The active fingerprint, read once per request; `None` where no schema
-    /// is pinned.
-    pub(crate) fn fingerprint(&self, lookups: &mut Lookups) -> Result<Option<String>, StoreError> {
-        if let Some(fingerprint) = &lookups.fingerprint {
-            return Ok(fingerprint.clone());
-        }
-        let read = Ran::new(
-            FindStatement::ActiveFingerprint,
-            (
-                norn_db::meta::META_READ_SQL.to_string(),
-                vec![Value::Text(ddl::meta::VAULT_SCHEMA_FINGERPRINT.to_string())],
-            ),
-        );
-        let fingerprint = self
-            .run_statement(&mut lookups.ran, read, |row| row.get::<_, String>(0))
-            .map_err(|problem| error::sql("reading the pinned schema fingerprint", problem))?
-            .into_iter()
-            .next();
-        lookups.fingerprint = Some(fingerprint.clone());
-        Ok(fingerprint)
+    /// The active fingerprint pinned when this snapshot was established, or
+    /// `None` where no schema is pinned.
+    pub(crate) fn fingerprint(&self, _lookups: &mut Lookups) -> Result<Option<String>, StoreError> {
+        Ok(self.active_fingerprint.clone())
     }
 
     /// Refuse `declared` where it was read from another schema than the

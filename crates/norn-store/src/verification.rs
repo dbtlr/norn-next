@@ -417,6 +417,7 @@ impl Checks<'_> {
             .into());
         }
         self.point()?;
+        crate::counters::count_prepare_uncached();
         let walked = self
             .connection
             .prepare(&format!(
@@ -497,6 +498,7 @@ impl Checks<'_> {
         let _timing = norn_db::profiling::span("verify.sub_fingerprints");
         let operation = "recomputing a document's sub-fingerprints";
         self.point()?;
+        crate::counters::count_prepare_uncached();
         let mut statement = self
             .connection
             .prepare(

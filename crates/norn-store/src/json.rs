@@ -307,6 +307,59 @@ pub(crate) fn projected_fields(
     Ok(fields)
 }
 
+/// Like [`projected_fields`], but decodes only the top-level keys named in
+/// `keys` while still validating the full JSON syntax and
+/// [`MAX_FRONTMATTER_DEPTH`] bound of every skipped entry with zero value
+/// allocations.
+pub(crate) fn projected_fields_subset(
+    text: &str,
+    keys: &[&str],
+) -> Result<std::collections::BTreeMap<String, norn_wire::FieldValue>, crate::StoreError> {
+    let mut reader = ProjectionReader {
+        text,
+        at: 0,
+        depth: 0,
+    };
+    reader.skip_space();
+    let fields = if reader.peek() == Some(b'{') {
+        reader.nested(|reader| {
+            let mut entries = std::collections::BTreeMap::new();
+            reader.at += 1;
+            reader.skip_space();
+            if reader.peek() == Some(b'}') {
+                reader.at += 1;
+                return Ok(entries);
+            }
+            loop {
+                reader.skip_space();
+                let key = reader.string_cow()?;
+                reader.skip_space();
+                reader.expect(b':')?;
+                if keys.contains(&key.as_ref()) {
+                    let value = reader.value::<norn_wire::FieldValue>()?;
+                    entries.insert(key.into_owned(), value);
+                } else {
+                    reader.skip_value()?;
+                }
+                reader.skip_space();
+                match reader.peek() {
+                    Some(b',') => reader.at += 1,
+                    Some(b'}') => {
+                        reader.at += 1;
+                        return Ok(entries);
+                    }
+                    _ => return Err(reader.damaged("expected `,` or `}`")),
+                }
+            }
+        })?
+    } else {
+        reader.skip_value()?;
+        std::collections::BTreeMap::new()
+    };
+    reader.finish()?;
+    Ok(fields)
+}
+
 /// The value tree a canonical projection holds, each value as the shape it
 /// was written from: a string as a string, a number with a fraction as a
 /// float and one without as an integer, a boolean, a null, and the
@@ -403,7 +456,7 @@ struct ProjectionReader<'a> {
     depth: usize,
 }
 
-impl ProjectionReader<'_> {
+impl<'a> ProjectionReader<'a> {
     fn peek(&self) -> Option<u8> {
         self.text.as_bytes().get(self.at).copied()
     }
@@ -562,6 +615,124 @@ impl ProjectionReader<'_> {
             Ok(())
         } else {
             Err(self.damaged("expected a value"))
+        }
+    }
+
+    /// Validate and skip one JSON value without allocating strings or
+    /// containers, enforcing the same grammar and [`MAX_FRONTMATTER_DEPTH`]
+    /// rules as [`Self::value`].
+    fn skip_value(&mut self) -> Result<(), crate::StoreError> {
+        self.skip_space();
+        match self.peek() {
+            Some(b'{') => self.nested(|reader| {
+                reader.at += 1;
+                reader.skip_space();
+                if reader.peek() == Some(b'}') {
+                    reader.at += 1;
+                    return Ok(());
+                }
+                loop {
+                    reader.skip_space();
+                    reader.skip_string()?;
+                    reader.skip_space();
+                    reader.expect(b':')?;
+                    reader.skip_value()?;
+                    reader.skip_space();
+                    match reader.peek() {
+                        Some(b',') => reader.at += 1,
+                        Some(b'}') => {
+                            reader.at += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(reader.damaged("expected `,` or `}`")),
+                    }
+                }
+            }),
+            Some(b'[') => self.nested(|reader| {
+                reader.at += 1;
+                reader.skip_space();
+                if reader.peek() == Some(b']') {
+                    reader.at += 1;
+                    return Ok(());
+                }
+                loop {
+                    reader.skip_value()?;
+                    reader.skip_space();
+                    match reader.peek() {
+                        Some(b',') => reader.at += 1,
+                        Some(b']') => {
+                            reader.at += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(reader.damaged("expected `,` or `]`")),
+                    }
+                }
+            }),
+            Some(b'"') => self.skip_string(),
+            Some(b'n') => self.word("null"),
+            Some(b't') => self.word("true"),
+            Some(b'f') => self.word("false"),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            _ => Err(self.damaged("expected a value")),
+        }
+    }
+
+    /// Borrow an unescaped JSON string directly from `self.text`, allocating
+    /// only when an escape sequence is present.
+    fn string_cow(&mut self) -> Result<std::borrow::Cow<'a, str>, crate::StoreError> {
+        self.expect(b'"')?;
+        let rest = &self.text[self.at..];
+        let run = rest
+            .find(['"', '\\'])
+            .ok_or_else(|| self.damaged("an unclosed string"))?;
+        if rest.as_bytes()[run] == b'"' {
+            let slice = &rest[..run];
+            self.at += run + 1;
+            return Ok(std::borrow::Cow::Borrowed(slice));
+        }
+        // Step back to opening quote and use the full unescaping path.
+        self.at -= 1;
+        self.string().map(std::borrow::Cow::Owned)
+    }
+
+    /// Validate and advance past a JSON string without allocating.
+    fn skip_string(&mut self) -> Result<(), crate::StoreError> {
+        self.expect(b'"')?;
+        loop {
+            let rest = &self.text[self.at..];
+            let run = rest
+                .find(['"', '\\'])
+                .ok_or_else(|| self.damaged("an unclosed string"))?;
+            self.at += run;
+            if self.peek() == Some(b'"') {
+                self.at += 1;
+                return Ok(());
+            }
+            self.at += 1;
+            let escaped = self
+                .peek()
+                .ok_or_else(|| self.damaged("an unclosed escape"))?;
+            self.at += 1;
+            match escaped {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                b'u' => {
+                    let high = self.code_unit()?;
+                    let valid = if (0xD800..0xDC00).contains(&high) {
+                        self.expect(b'\\')?;
+                        self.expect(b'u')?;
+                        let low = self.code_unit()?;
+                        char::decode_utf16([high, low])
+                            .next()
+                            .is_some_and(|decoded| decoded.is_ok())
+                    } else {
+                        char::from_u32(u32::from(high)).is_some()
+                    };
+                    if !valid {
+                        return Err(self.damaged("an unpaired surrogate"));
+                    }
+                }
+                _ => return Err(self.damaged("an unknown escape")),
+            }
         }
     }
 
@@ -790,5 +961,48 @@ mod tests {
                 "`{loose}` read as a number"
             );
         }
+    }
+
+    #[test]
+    fn projected_fields_subset_decodes_requested_keys_and_validates_skipped_values() {
+        let text = r#"{"a\"b":1,"keep":{"nested":[true,null,"x"]},"skip":{"deep":[1,2,"a\"b\u0020𝄞"]},"z":false}"#;
+        let subset = projected_fields_subset(text, &["keep", "a\"b", "missing"])
+            .expect("subset projection reads");
+        let full = projected_fields(text).expect("full projection reads");
+        assert_eq!(subset.len(), 2);
+        assert_eq!(subset["keep"], full["keep"]);
+        assert_eq!(subset["a\"b"], full["a\"b"]);
+
+        // Non-map top-level JSON returns empty map while still validating.
+        assert!(
+            projected_fields_subset("[1,2,3]", &["keep"])
+                .expect("non-map JSON")
+                .is_empty()
+        );
+        assert!(matches!(
+            projected_fields_subset("[1,bad]", &["keep"]),
+            Err(crate::StoreError::Damaged { .. })
+        ));
+
+        // Malformed values inside skipped keys must still be rejected as damage.
+        assert!(matches!(
+            projected_fields_subset(r#"{"keep":1,"skip":01}"#, &["keep"]),
+            Err(crate::StoreError::Damaged { .. })
+        ));
+        assert!(matches!(
+            projected_fields_subset(r#"{"keep":1,"skip":"\uD800"}"#, &["keep"]),
+            Err(crate::StoreError::Damaged { .. })
+        ));
+
+        // Excess nesting inside a skipped key must still be refused.
+        let deep = format!(
+            "{{\"keep\":1,\"skip\":{}{}}}",
+            "[".repeat(MAX_FRONTMATTER_DEPTH),
+            "]".repeat(MAX_FRONTMATTER_DEPTH)
+        );
+        assert!(matches!(
+            projected_fields_subset(&deep, &["keep"]),
+            Err(crate::StoreError::Damaged { .. })
+        ));
     }
 }

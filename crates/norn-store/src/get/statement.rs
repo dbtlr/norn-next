@@ -21,9 +21,9 @@ use crate::request::DOCUMENT_HEADINGS_SQL;
 /// and [`GET_STATEMENTS`] is the count a census is checked against. A get
 /// resolves its target as every read resolves one, answers a record through
 /// the hydration a find's rows are read through, resolves a links page's
-/// links as a row's links are resolved, and reads the active fingerprint and
-/// the field universe as a find does; the statements those run are
-/// [`crate::FindStatement`]s and are named there.
+/// links as a row's links are resolved, and reads the field universe as a find
+/// does; the statements those run are [`crate::FindStatement`]s and are named
+/// there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GetStatement {
     /// Every heading one document carries, in document order: one range seek

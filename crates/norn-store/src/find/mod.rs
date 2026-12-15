@@ -221,13 +221,14 @@ pub(crate) use hydrate::{
     block_row, bounded_body, heading_row, identified_link, tag_row, wire_block, wire_heading,
     wire_span,
 };
-pub use statement::{FIND_STATEMENTS, FindStatement, Nested, PageDirection};
 pub(crate) use statement::{
-    ListedRanges, SpellingRange, compose_bare_directory, compose_candidate_suffixes,
-    compose_class_head, compose_class_total, compose_document_span, compose_finding_candidates,
-    compose_finding_classes, compose_known_key, compose_link_targets, compose_match_probe,
-    compose_offset_spellings, compose_universe, path_list,
+    DocumentColumns, ListedRanges, SpellingRange, compose_bare_directory,
+    compose_candidate_suffixes, compose_class_head, compose_class_total, compose_document_span,
+    compose_documents, compose_finding_candidates, compose_finding_classes, compose_known_key,
+    compose_link_targets, compose_match_probe, compose_offset_spellings, compose_universe,
+    path_list,
 };
+pub use statement::{FIND_STATEMENTS, FindStatement, Nested, PageDirection};
 use statement::{Section, SectionStart, compose_page};
 
 /// Where a page stopped, or where a continuation resumes: the value the row
@@ -867,9 +868,8 @@ impl Snapshot {
     ///
     /// Every read that answers document rows hydrates them here, so a row
     /// carries the same columns at the same cost whichever verb paged it. The
-    /// findings column reads under the active fingerprint, which is read only
-    /// where the projection names that column, and the links column resolves
-    /// under `declared`'s ambiguity-ignore set.
+    /// findings column reads under the snapshot's active fingerprint, and the
+    /// links column resolves under `declared`'s ambiguity-ignore set.
     pub(crate) fn hydrate_rows(
         &self,
         keys: &[FoundKey],

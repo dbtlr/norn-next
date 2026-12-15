@@ -326,6 +326,17 @@ impl TargetClass {
         &self.probe
     }
 
+    /// Whether this target was spelled from the vault root (`/`), so only
+    /// exact suffix keys can match.
+    pub(crate) fn is_rooted(&self) -> bool {
+        self.rooted
+    }
+
+    /// How many path segments this target spells.
+    pub(crate) fn target_segments(&self) -> usize {
+        self.target_segments
+    }
+
     /// The ambiguity classes a finding about this target belongs to, in the
     /// comparison key space.
     pub fn class_keys(&self) -> BTreeSet<ClassKey> {
@@ -672,6 +683,287 @@ pub(crate) fn class_rows(class: &TargetClass) -> String {
         "FROM ({}) AS dr WHERE {}",
         target_rows(key, ranges, 1, None),
         target_exact_first("dr", key, ranges, 1)
+    )
+}
+
+/// Direct single-run admitted rows (`admitting_segments = 1`) for one range,
+/// avoiding the `json_each` segment-count driver and self-join when every
+/// eligible row stands at `admitting_segments = 1`.
+///
+/// Uses table aliases `dl` (`documents`) and `fl` (`vault_files`) so query
+/// plan checks match the multi-run form. When `files == "0"`, `vault_files` is
+/// omitted completely.
+pub(crate) fn range_rows_direct(
+    key: SuffixKey,
+    bounds: (&str, &str),
+    head: Option<&str>,
+    files: &str,
+) -> String {
+    let rung = key.column();
+    let single_table = files == "0";
+    let table_select = |candidates: &Candidates| {
+        let table = candidates.table;
+        let dl = candidates.alias("l");
+        let admitted = range_admitted(&dl, key, bounds, "1");
+        let eligible = if table == "vault_files" && files != "1" {
+            format!("{files} AND ")
+        } else {
+            String::new()
+        };
+        let cut = head
+            .map(|head| {
+                format!(
+                    " ORDER BY {} LIMIT {head}",
+                    ladder(&format!("{dl}.{rung}"), &format!("{dl}.path"))
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "SELECT {dl}.id, {dl}.path, {dl}.{rung} FROM {table} AS {dl} WHERE {eligible}{admitted}{cut}"
+        )
+    };
+    if single_table {
+        return table_select(&CANDIDATES[0]);
+    }
+    let rows = CANDIDATES
+        .map(|candidates| format!("SELECT * FROM ({})", table_select(&candidates)))
+        .join(" UNION ALL ");
+    let cut = head
+        .map(|head| format!(" ORDER BY {rung}, path LIMIT {head}"))
+        .unwrap_or_default();
+    format!("SELECT * FROM ({rows}){cut}")
+}
+
+/// Direct single-run count (`admitting_segments = 1`) for one range.
+pub(crate) fn range_total_direct(key: SuffixKey, bounds: (&str, &str), files: &str) -> String {
+    let doc = {
+        let dl = CANDIDATES[0].alias("l");
+        let admitted = range_admitted(&dl, key, bounds, "1");
+        format!("(SELECT COUNT(*) FROM documents AS {dl} WHERE {admitted})")
+    };
+    if files == "0" {
+        return format!("SELECT {doc}");
+    }
+    let fl = CANDIDATES[1].alias("l");
+    let admitted = range_admitted(&fl, key, bounds, "1");
+    let eligible = if files == "1" {
+        String::new()
+    } else {
+        format!("{files} AND ")
+    };
+    format!("SELECT {doc} + (SELECT COUNT(*) FROM vault_files AS {fl} WHERE {eligible}{admitted})")
+}
+
+/// Direct single-run exact candidates (`admitting_segments = 1`) at `exact_keys`.
+pub(crate) fn exact_rows_single_run(key: SuffixKey, exact_keys: &str, files: &str) -> String {
+    let column = key.column();
+    let de = CANDIDATES[0].alias("e");
+    let doc = format!(
+        "SELECT 1 FROM documents AS {de} WHERE {de}.admitting_segments = 1 AND {de}.{column} IN ({exact_keys})"
+    );
+    if files == "0" {
+        return doc;
+    }
+    let fe = CANDIDATES[1].alias("e");
+    let eligible = if files == "1" {
+        String::new()
+    } else {
+        format!("{files} AND ")
+    };
+    format!(
+        "{doc} UNION ALL SELECT 1 FROM vault_files AS {fe} WHERE {eligible}{fe}.admitting_segments = 1 AND {fe}.{column} IN ({exact_keys})"
+    )
+}
+
+/// Direct single-run exact-path-first predicate (`admitting_segments = 1`).
+pub(crate) fn exact_first_single_run(
+    alias: &str,
+    key: SuffixKey,
+    exact_keys: &str,
+    files: &str,
+) -> String {
+    format!(
+        "({alias}.{column} IN ({exact_keys}) OR NOT EXISTS ({exact}))",
+        column = key.column(),
+        exact = exact_rows_single_run(key, exact_keys, files),
+    )
+}
+
+/// Direct single-run count of exact candidates (`admitting_segments = 1`).
+pub(crate) fn exact_count_single_run(key: SuffixKey, exact_keys: &str, files: &str) -> String {
+    format!(
+        "SELECT COUNT(*) FROM ({})",
+        exact_rows_single_run(key, exact_keys, files)
+    )
+}
+
+/// The admitted rows of a link key when every row has `admitting_segments = 1`.
+pub(crate) fn link_key_rows_direct(
+    key: SuffixKey,
+    link_key: &str,
+    head: Option<&str>,
+    files: &str,
+) -> String {
+    range_rows_direct(
+        key,
+        (link_key, &format!("{SUCCESSOR_FUNCTION}({link_key})")),
+        head,
+        files,
+    )
+}
+
+/// The count of a link key when every row has `admitting_segments = 1`.
+pub(crate) fn link_key_total_direct(key: SuffixKey, link_key: &str, files: &str) -> String {
+    range_total_direct(
+        key,
+        (link_key, &format!("{SUCCESSOR_FUNCTION}({link_key})")),
+        files,
+    )
+}
+
+/// Direct equality seek for a rooted target's class head.
+pub(crate) fn class_head_rooted(
+    class: &TargetClass,
+    rows: usize,
+    single_run: bool,
+) -> (String, Vec<Value>) {
+    let key = class.probe().key();
+    let rung = key.column();
+    let ranges = class.probe().range_count();
+    let mut values: Vec<Value> = class
+        .probe()
+        .ranges()
+        .map(|(lower, _)| Value::Text(lower.to_string()))
+        .collect();
+    let exact_keys = (1..=ranges)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let admitting = if single_run {
+        "admitting_segments = 1".to_string()
+    } else {
+        let seg_idx = values.len() + 1;
+        values.push(Value::Integer(class.target_segments() as i64));
+        format!("admitting_segments <= ?{seg_idx}")
+    };
+    let limit_idx = values.len() + 1;
+    values.push(Value::Integer(
+        i64::try_from(rows).expect("a row count fits i64"),
+    ));
+    let dl = CANDIDATES[0].alias("l");
+    let doc_pred = if single_run {
+        format!("{dl}.{admitting} AND {dl}.{rung} IN ({exact_keys})")
+    } else {
+        format!("{dl}.{rung} IN ({exact_keys}) AND {dl}.{admitting}")
+    };
+    let sql = if ranges == 1 {
+        let fl = CANDIDATES[1].alias("l");
+        let vf_pred = if single_run {
+            format!("{fl}.{admitting} AND {fl}.{rung} IN ({exact_keys})")
+        } else {
+            format!("{fl}.{rung} IN ({exact_keys}) AND {fl}.{admitting}")
+        };
+        format!(
+            "SELECT dr.id, dr.path FROM (
+                SELECT {dl}.id, {dl}.path, {dl}.{rung} FROM documents AS {dl} WHERE {doc_pred}
+                UNION ALL
+                SELECT {fl}.id, {fl}.path, {fl}.{rung} FROM vault_files AS {fl} WHERE {vf_pred}
+             ) AS dr {} LIMIT ?{limit_idx}",
+            ladder_order(class)
+        )
+    } else {
+        format!(
+            "SELECT {dl}.id, {dl}.path FROM documents AS {dl} WHERE {doc_pred} ORDER BY {} LIMIT ?{limit_idx}",
+            ladder(&format!("{dl}.{rung}"), &format!("{dl}.path"))
+        )
+    };
+    (sql, values)
+}
+
+/// Single-run unrooted class head (`admitting_segments = 1`), avoiding
+/// `json_each`, self-joins, and unnecessary `vault_files` unions.
+pub(crate) fn class_head_single_run(class: &TargetClass, rows: usize) -> (String, Vec<Value>) {
+    let key = class.probe().key();
+    let ranges = class.probe().range_count();
+    let mut values: Vec<Value> = class
+        .probe()
+        .ranges()
+        .flat_map(|(lower, upper)| {
+            [
+                Value::Text(lower.to_string()),
+                Value::Text(upper.to_string()),
+            ]
+        })
+        .collect();
+    let limit_idx = values.len() + 1;
+    values.push(Value::Integer(
+        i64::try_from(rows).expect("a row count fits i64"),
+    ));
+    let limit = format!("?{limit_idx}");
+    let files = if ranges == 1 { "1" } else { "0" };
+    let union = (0..ranges)
+        .map(|range| {
+            let lower = format!("?{}", range * 2 + 1);
+            let upper = format!("?{}", range * 2 + 2);
+            format!(
+                "SELECT * FROM ({})",
+                range_rows_direct(key, (&lower, &upper), Some(&limit), files)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let exact_keys = exact_keys(ranges, 1);
+    let exact = exact_first_single_run("dr", key, &exact_keys, files);
+    (
+        format!(
+            "SELECT dr.id, dr.path FROM ({union}) AS dr WHERE {exact} {} LIMIT {limit}",
+            ladder_order(class)
+        ),
+        values,
+    )
+}
+
+/// Single-run class total (`admitting_segments = 1`), also specializing rooted
+/// targets to exact keys alone.
+pub(crate) fn class_total_single_run(class: &TargetClass) -> (String, Vec<Value>) {
+    let key = class.probe().key();
+    let ranges = class.probe().range_count();
+    let files = if ranges == 1 { "1" } else { "0" };
+    if class.is_rooted() {
+        let values: Vec<Value> = class
+            .probe()
+            .ranges()
+            .map(|(lower, _)| Value::Text(lower.to_string()))
+            .collect();
+        let exact_keys = (1..=ranges)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return (exact_count_single_run(key, &exact_keys, files), values);
+    }
+    let values: Vec<Value> = class
+        .probe()
+        .ranges()
+        .flat_map(|(lower, upper)| {
+            [
+                Value::Text(lower.to_string()),
+                Value::Text(upper.to_string()),
+            ]
+        })
+        .collect();
+    let exact_keys = exact_keys(ranges, 1);
+    let exact = exact_count_single_run(key, &exact_keys, files);
+    let totals = (0..ranges)
+        .map(|range| {
+            let lower = format!("?{}", range * 2 + 1);
+            let upper = format!("?{}", range * 2 + 2);
+            format!("({})", range_total_direct(key, (&lower, &upper), files))
+        })
+        .collect::<Vec<_>>()
+        .join(" + ");
+    (
+        format!("SELECT CASE WHEN ({exact}) > 0 THEN ({exact}) ELSE {totals} END"),
+        values,
     )
 }
 

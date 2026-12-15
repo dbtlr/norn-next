@@ -57,6 +57,15 @@ impl Stepped {
         }
     }
 
+    /// Reset the status counters on a reused prepared statement before stepping
+    /// it again, so earlier executions do not accumulate into this run's
+    /// reading.
+    pub(crate) fn reset(statement: &rusqlite::Statement<'_>) {
+        statement.reset_status(StatementStatus::FullscanStep);
+        statement.reset_status(StatementStatus::Sort);
+        statement.reset_status(StatementStatus::VmStep);
+    }
+
     /// Add what SQLite counted stepping another statement.
     pub(crate) fn add(&mut self, other: Stepped) {
         self.full_scan_steps += other.full_scan_steps;
@@ -102,14 +111,10 @@ impl Ran {
     }
 }
 
-/// What one request asked its snapshot, each question asked once — the active
-/// fingerprint and which keys are known — and every statement the read ran,
-/// in the order it ran them.
+/// What one request asked its snapshot, each question asked once (which keys
+/// are known), and every statement the read ran, in the order it ran them.
 #[derive(Default)]
 pub(crate) struct Lookups {
-    /// The active fingerprint once read, `None` inside where no schema is
-    /// pinned.
-    pub(super) fingerprint: Option<Option<String>>,
     pub(super) known: BTreeMap<String, bool>,
     pub(crate) ran: Vec<Ran>,
     pub(crate) capture_results: bool,

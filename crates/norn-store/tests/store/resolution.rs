@@ -680,8 +680,8 @@ fn a_link_free_mass_delete_costs_a_statement_per_chunk_of_its_keys() {
     let keys = (DEATHS * 3) as u64;
     assert_eq!(
         snapshot.counters().statements_executed() - before,
-        1 + keys.div_ceil(256),
-        "the pin's read and one occupancy read per 256 of the {keys} keys"
+        keys.div_ceil(256),
+        "one occupancy read per 256 of the {keys} keys"
     );
     assert_eq!(
         work,

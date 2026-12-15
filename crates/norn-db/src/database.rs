@@ -88,7 +88,7 @@ const NOT_A_FILE: &[&str] = &[":memory:", ""];
 /// a changeset that writes a row per table takes more than the driver's default
 /// of sixteen — rather than left where the next statement to join one would
 /// take that client over.
-const PREPARED_STATEMENT_CACHE: usize = 32;
+const PREPARED_STATEMENT_CACHE: usize = 128;
 
 /// What connecting to a path produced.
 pub enum Attempt {

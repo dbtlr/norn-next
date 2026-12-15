@@ -154,6 +154,8 @@ fn warm_reads_writes_reload_and_verification_record_profiling_spans_and_perf_cou
         .expect("vault reload")
         .expect("reload succeeded");
 
+    let perf_before_verify = norn_host::Host::evidence(&host).perf;
+
     // Store verification over the live database.
     let store = vault.store();
     let verification = store.verification_source().verify(|_| {});
@@ -185,12 +187,16 @@ fn warm_reads_writes_reload_and_verification_record_profiling_spans_and_perf_cou
         perf_after.read_budget_warm_reuses > perf_before.read_budget_warm_reuses,
         "expected warm connection reuses to advance: before={perf_before:?}, after={perf_after:?}"
     );
+    assert_eq!(
+        perf_before_verify.statements_prepared_uncached, perf_before.statements_prepared_uncached,
+        "expected cached snapshot reads and writes to incur zero uncached prepares: before={perf_before:?}, before_verify={perf_before_verify:?}"
+    );
     assert!(
-        perf_after.statements_prepared_uncached > perf_before.statements_prepared_uncached,
-        "expected uncached read prepares to advance: before={perf_before:?}, after={perf_after:?}"
+        perf_after.statements_prepared_uncached > perf_before_verify.statements_prepared_uncached,
+        "expected one-shot verification queries to advance uncached prepares: before_verify={perf_before_verify:?}, after={perf_after:?}"
     );
     assert!(
         perf_after.statements_prepared_cached > perf_before.statements_prepared_cached,
-        "expected cached write prepares to advance: before={perf_before:?}, after={perf_after:?}"
+        "expected cached read and write prepares to advance: before={perf_before:?}, after={perf_after:?}"
     );
 }

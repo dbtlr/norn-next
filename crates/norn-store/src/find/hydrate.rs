@@ -45,7 +45,7 @@ use super::statement::{
 use super::{FoundKey, Projection};
 use crate::error::{self, StoreError};
 use crate::facts::{BlockFact, HeadingFact, LinkFact, Span, TagSource};
-use crate::json::projected_fields;
+use crate::json::{projected_fields, projected_fields_subset};
 use crate::read::{Ran, Stepped, finding_base};
 use crate::request::{Reading, stored_block, stored_heading, stored_link, stored_tag};
 use crate::resolve::AmbiguityIgnore;
@@ -546,11 +546,11 @@ fn project_fields(
     all: bool,
     keys: &[&str],
 ) -> Result<BTreeMap<String, FieldValue>, StoreError> {
-    let mut carried = match frontmatter {
-        Some(text) => projected_fields(text)?,
-        None => BTreeMap::new(),
-    };
     if all {
+        let mut carried = match frontmatter {
+            Some(text) => projected_fields(text)?,
+            None => BTreeMap::new(),
+        };
         for key in keys {
             carried
                 .entry((*key).to_string())
@@ -558,6 +558,10 @@ fn project_fields(
         }
         return Ok(carried);
     }
+    let mut carried = match frontmatter {
+        Some(text) => projected_fields_subset(text, keys)?,
+        None => BTreeMap::new(),
+    };
     Ok(keys
         .iter()
         .map(|key| {
