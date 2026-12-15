@@ -275,7 +275,7 @@ norn tasks "Release notes" --limit 5
 norn mark projects/plan.md
 ```
 
-`norn tasks "Release notes" --limit 5` passes `project:Release notes` as one argument, then `--limit 5`. `$1` through `$9` fill from the following arguments without splitting; the highest position used decides how many are consumed, and chains expand (`finish` runs `mark` then the built-in `set`). Built-in names are reserved, loops are rejected before any request, and a bad alias leaves the built-ins working. An alias containing `--yes` writes without prompting, exactly as on the command line. The alias table comes from the channel's `config.toml` and does not follow `--config`.
+`norn tasks "Release notes" --limit 5` passes `project:Release notes` as one argument, then `--limit 5`. `$1` through `$9` fill from the following arguments without splitting, and `$$` is a literal `$` (the first element reads `$` the same way, so it can name an alias such as `cash$flow`, but never takes `$1`); the highest position used decides how many are consumed, and chains expand (`finish` runs `mark` then the built-in `set`). Built-in names are reserved, loops are rejected before any request, and a bad alias leaves the built-ins working. An alias containing `--yes` writes without prompting, exactly as on the command line. The alias table comes from the channel's `config.toml` and does not follow `--config`.
 
 ## Help
 

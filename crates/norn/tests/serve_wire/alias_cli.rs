@@ -70,6 +70,41 @@ fn an_alias_keeps_a_spaced_value_whole_and_forwards_trailing_options() {
 }
 
 #[test]
+fn an_alias_reaches_an_alias_whose_name_contains_a_dollar() {
+    let (fixture, served, port, bearer) = host(
+        "cli-alias-dollar",
+        r#"
+[client.aliases]
+"cash$flow" = ["count"]
+cash = ["cash$$flow"]
+cash-raw = ["cash$flow"]
+"#,
+    );
+    let root = project_vault(&fixture);
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let direct = cli(
+        &fixture,
+        port,
+        &["count", "--vault", "notes", "--format", "json"],
+        0,
+    );
+    let direct: Value = serde_json::from_slice(&direct.stdout).unwrap();
+    let rows = &direct["report"]["rows"];
+    assert_eq!(rows[0]["count"], 3, "{direct}");
+    for alias in ["cash", "cash-raw", "cash$flow"] {
+        let out = cli(
+            &fixture,
+            port,
+            &[alias, "--vault", "notes", "--format", "json"],
+            0,
+        );
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(&answer["report"]["rows"], rows, "{alias}: {answer}");
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
 fn approval_in_an_alias_writes_exactly_as_typed_and_nothing_else_grants_it() {
     let (fixture, served, port, bearer) = host("cli-alias-approval", ALIASES);
     let root = project_vault(&fixture);
