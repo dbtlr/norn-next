@@ -644,6 +644,23 @@ fn bad_read_syntax_exits_two_before_any_dispatch_and_help_needs_no_host() {
     let bad: Vec<Vec<&str>> = vec![
         vec!["--fields", "rows", "find"],
         vec!["find", "--fields", "rows"],
+        vec!["--fields=rows", "validate"],
+        vec!["count", "--fields=rows"],
+        vec!["--type", "note", "find"],
+        vec!["find", "--type"],
+        vec!["count", "--type", "--by", "status"],
+        vec!["search", "alpha", "--type", "--"],
+        vec!["validate", "--type", "-draft"],
+        vec!["find", "--=note"],
+        vec!["find", "---type=note"],
+        vec!["find", "--bad key=note"],
+        vec!["find", "--type:bad=note"],
+        vec!["find", "--bad\u{1b}[1m=note"],
+        vec!["find", "-z", "note"],
+        vec!["get", "alpha", "--type", "note"],
+        vec!["describe", "--type=note"],
+        vec!["set", "--type", "note", "--set", "a=b", "--dry-run"],
+        vec!["repair", "--type=note", "--dry-run"],
         vec!["get", "alpha", "--fields", "rows"],
         vec!["describe", "--fields", "rows"],
         vec!["find", "--eq", "nocolon"],
@@ -748,5 +765,52 @@ fn a_named_and_directory_count_share_one_retained_result() {
     let named = first(&["--vault", "notes"]);
     assert!(named["report"]["next"].is_string());
     assert_eq!(first(&["-C", "notes"]), named);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn field_flags_match_explicit_equality_on_every_filtered_read_in_one_dispatch() {
+    let (fixture, served, port, _bearer) = validate::served_findings("cli-field-flags");
+    // Release spans a note and a task. Filtering drops the task, which also
+    // carries the only error in the validation report.
+    for command in [
+        &["find"][..],
+        &["count"],
+        &["search", "release"],
+        &["validate"],
+    ] {
+        let run = |filter: &[&str], exit| {
+            let args = [command, filter, &["--vault", "notes", "--format", "json"]].concat();
+            #[cfg(feature = "counters")]
+            let before = counted::counters(port, &_bearer);
+            let answer = json_out(&cli(&fixture, port, &args, exit));
+            #[cfg(feature = "counters")]
+            {
+                let after = counted::counters(port, &_bearer);
+                assert_eq!(
+                    counted::delta(&before, &after, "serve.dispatches"),
+                    1,
+                    "{args:?}"
+                );
+            }
+            answer
+        };
+        let expected = run(&["--eq", "type:note"], 0);
+        if command[0] == "search" {
+            assert_eq!(
+                expected["report"]["page"]["rows"].as_array().unwrap().len(),
+                1
+            );
+        }
+        for filter in [
+            &["--where", "type=note"][..],
+            &["--type", "note"],
+            &["--type=note"],
+        ] {
+            assert_eq!(run(filter, 0), expected, "{command:?} {filter:?}");
+        }
+        let unknown = run(&["--tpye", "note"], 3);
+        assert_eq!(unknown["unsatisfied"][0]["key"], "tpye", "{command:?}");
+    }
     assert_eq!(served.terminate().0.code(), Some(0));
 }

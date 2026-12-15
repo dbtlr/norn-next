@@ -2298,9 +2298,16 @@ quoted whole value becomes equality. `--eq FIELD:VALUE` sends literal equality.
 Every value crosses as text, and the host, not a schema fetch, reports an unknown
 field as unsatisfied. Malformed syntax, such as an empty list, a missing
 `FIELD:VALUE` separator or an unknown finding kind, exits 2 locally. No `--fields`
-option exists before or after a command. Undeclared field flags such as
-`--type note` are not yet accepted: the pinned Loom has no way to hand an
-undeclared option to an action.
+option exists before or after a command.
+
+After `find`, `count`, `search` or `validate`, Loom offers undeclared long options
+to the field filter plugin. It maps `--type note` and `--type=note` to the same
+repeatable `--eq type:note`, preserving literal text and order among equalities.
+Declared command and global options take precedence. Use `--eq tag:work` for a
+field named `tag`. The plugin declines `--fields` and names containing control
+characters or the `--eq` separator (use `--where` for a key containing a colon).
+Loom checks for a missing value before applying the replacement. Other commands,
+including `set` and `repair`, keep their declared options alone.
 
 `search QUERY` takes the filters, `--col`, `--all-cols`, `--limit` and `--cursor`
 above, sends one typed `SearchParams` and has no sort. The query is one argument,

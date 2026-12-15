@@ -4,7 +4,7 @@
 //! the human view never sums groups into a total. Without `--by` the host
 //! answers one ungrouped tally, which is the match total.
 use super::dispatch::Client;
-use super::grammar::{Filters, PageRequest, Paging, group_keys};
+use super::grammar::{FIELD_FLAG_HELP, Filters, PageRequest, Paging, group_keys};
 use super::reads::{self, FILTER_HELP, SELECT_HELP, Shown, continuation, group_text, notes};
 use super::select::VaultOption;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
@@ -52,7 +52,8 @@ impl Count {
 pub(super) fn command(client: Client) -> Command<Count, ValueResult<Shown<CountReport>>> {
     let help = HelpCommandFacts::new()
         .details(format!(
-            "{SELECT_HELP} {FILTER_HELP} Use --by tag for vault tags and --by field:tag \
+            "{SELECT_HELP} {FILTER_HELP} {FIELD_FLAG_HELP} \
+            Use --by tag for vault tags and --by field:tag \
             for a frontmatter field named tag. A document can occur in several groups. \
             Omit --by for the total. Use --cursor to request the next page."
         ))
@@ -155,5 +156,20 @@ mod tests {
         );
         let total = count(&[]).query().unwrap()(VaultAddress::name(name.clone()));
         assert!(total.by.is_empty());
+    }
+
+    #[tokio::test]
+    async fn field_equality_spellings_build_the_same_count_request() {
+        crate::grammar::tests::check_field_equality(
+            &["count"],
+            |inputs: Count, vault, predicate| {
+                let query = inputs.query().unwrap();
+                assert_eq!(
+                    query(vault.clone()),
+                    CountParams::new(vault).with_predicates([predicate])
+                );
+            },
+        )
+        .await;
     }
 }

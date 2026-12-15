@@ -59,8 +59,8 @@ Each command has its own `-h` (options) and `--help` (constraints and examples).
 ## Read
 
 ```sh
-norn find --vault notes --eq status:draft --col due --sort due
-norn search --vault notes 'release plan' --tag work --explain
+norn find --vault notes --type note --eq status:draft --col due --sort due
+norn search --vault notes 'release plan' --type=note --tag work --explain
 norn get --vault notes projects/plan
 norn get --vault notes 'projects/plan#Next steps'
 norn get --vault notes projects/plan --collection links --limit 20
@@ -94,7 +94,9 @@ norn describe --vault notes --facets declared_field --facets rule
 | `--resolves TARGET` | The document `TARGET` resolves to. `find` and `set` honor it. `count`, `validate` and `search` report it as unsatisfied (exit 3), and `repair` refuses it (exit 2). |
 | `--has-finding KIND` | Documents carrying a finding such as `link/broken`. |
 
-Write every field test as `--eq FIELD:VALUE` (`--eq type:note`). Other `--word value` forms are unknown options and exit 2.
+After `find`, `search`, `count` or `validate`, use `--FIELD VALUE` or `--FIELD=VALUE` for literal equality. Both `--type note` and `--type=note` mean `--eq type:note`. Brackets stay literal. The host reports an unknown field as unsatisfied (exit 3). A missing value exits 2 before any request.
+
+Command and global options take precedence. Use `--eq tag:work` for a field named `tag` and `--eq fields:x` for the reserved name `fields`. Use explicit filters such as `--eq` or `--where` with `set` and `repair`.
 
 `--where` lists: `--where 'status=[draft,review]'` matches either value, and a one-item list is still membership. Bare items lose surrounding spaces. Double quotes keep spaces and commas: `--where 'title=["Smith, J.","Jones, A."]'`. Quote the whole bracketed value for literal brackets: `--where 'status="[draft]"'`. All items are text, so `001` and `true` stay text. Empty lists, nested lists and missing items exit 2 before any request.
 
@@ -166,7 +168,7 @@ norn apply plan.json --dry-run
 - `move`: two document paths or two folder paths. The preview lists link rewrites, skipped links and files left behind.
 - `delete`: backlinks block deletion. Choose `--rewrite-to TARGET` to retarget them or `--allow-broken-links` to leave them; never both.
 - `rewrite-wikilink OLD NEW`: retargets wikilinks vault-wide and keeps anchors, titles and embed markers. An old target that no longer exists selects broken wikilinks to that path.
-- `repair`: selects findings with the `validate` filters, plus `--threshold declared|derived|suggested` for how bold the fixes may be (default `derived`). Review `suggested` fixes before applying.
+- `repair`: selects findings with the explicit `validate` filters, plus `--threshold declared|derived|suggested` for how bold the fixes may be (default `derived`). Review `suggested` fixes before applying.
 - `apply`: takes one JSON plan from a file, or `-` for stdin. Authored operations or a resolved plan both work: `{"plan":"operations","vault":{"by":"name","name":"notes"},"operations":[...]}`. The plan names its vault; `--vault` must agree. Applying authored operations twice makes a second change; applying a resolved plan twice reports the targets as already landed.
 - `--condition JSON` (content hash or expected value) and `--force` exist on the document commands. `--force` allows new schema violations, reports them and still needs approval.
 

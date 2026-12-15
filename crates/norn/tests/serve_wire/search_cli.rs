@@ -294,6 +294,9 @@ fn search_pages_end_with_metadata_and_report_unsatisfied_parts_and_refusals() {
     );
     let (unknown, _) = from_lines(&run(&["search", "alpha", "--eq", "stauts:draft"], 3));
     assert_eq!(unknown["unsatisfied"][0]["key"], "stauts");
+    // Only find declares --sort. On search it names a field, never a ranking option.
+    let (sort, _) = from_lines(&run(&["search", "alpha", "--sort", "status"], 3));
+    assert_eq!(sort["unsatisfied"][0]["key"], "sort");
     let human = cli(
         &fixture,
         port,
@@ -363,7 +366,7 @@ fn bad_search_syntax_exits_two_before_any_dispatch_and_help_needs_no_host() {
         vec!["search", "alpha", "--mode", "semantic", "--no-lexical"],
         vec!["search", "alpha", "--no-lexical", "--no-vector"],
         vec!["search", "alpha", "--min-score", "high"],
-        vec!["search", "alpha", "--sort", "status"],
+        vec!["search", "alpha", "--type", "--limit", "2"],
         vec!["search", "alpha", "--matches", "-word"],
         vec!["search", "alpha", "--limit", "0"],
         vec!["search", "alpha", "--cursor", "not-a-cursor"],

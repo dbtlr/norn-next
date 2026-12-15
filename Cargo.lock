@@ -904,7 +904,7 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 [[package]]
 name = "loomcli-core"
 version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
 dependencies = [
  "futures-core",
  "jiff",
@@ -922,7 +922,7 @@ dependencies = [
 [[package]]
 name = "loomcli-derive"
 version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -932,7 +932,7 @@ dependencies = [
 [[package]]
 name = "loomcli-plugins"
 version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
 dependencies = [
  "loomcli-core",
  "regex",
@@ -943,7 +943,7 @@ dependencies = [
 [[package]]
 name = "loomcli-prompts"
 version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
 dependencies = [
  "loomcli-core",
  "regex",
@@ -956,12 +956,12 @@ dependencies = [
 [[package]]
 name = "loomcli-style"
 version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
 
 [[package]]
 name = "loomcli-validators"
 version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=385ab9e12a59f4915a3d8443c9d695ca608ac572#385ab9e12a59f4915a3d8443c9d695ca608ac572"
+source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
 dependencies = [
  "jiff",
  "loomcli-core",

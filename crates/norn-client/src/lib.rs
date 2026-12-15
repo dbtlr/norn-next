@@ -259,6 +259,7 @@ pub fn run(
             norn_console::interaction(),
             norn_console::refusals(),
             no_vault_hints(),
+            grammar::field_flags(),
         ))
         .description("Query and maintain Markdown vaults.")
         .extend([HELP_COMMAND.value(root_help)])
