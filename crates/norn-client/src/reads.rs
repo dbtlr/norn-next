@@ -10,8 +10,8 @@
 use loomcli_core::{Context, Error, ValueResult};
 use norn_console::literal;
 use norn_wire::{
-    CandidateHead, Cursor, ErrorDetail, FieldValue, Moved, Unsatisfied, VaultAddress, VaultAnswer,
-    Verb,
+    AnswerAdvisory, CandidateHead, ComparedBy, Cursor, ErrorDetail, FieldValue, Moved, RUNG_DEPTH,
+    RungSkipReason, Unsatisfied, VaultAddress, VaultAnswer, Verb,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -200,12 +200,52 @@ pub(crate) fn notes<T>(answer: &VaultAnswer<T>) -> String {
         text.push_str(&format!("Unsatisfied: {}\n", literal(&reason)));
     }
     for advisory in &answer.advisories {
-        text.push_str(&format!(
-            "Warning: {}\n",
-            literal(&json!(advisory).to_string())
-        ));
+        text.push_str(&format!("Warning: {}\n", literal(&advisory_text(advisory))));
     }
     text
+}
+
+fn advisory_text(advisory: &AnswerAdvisory) -> String {
+    match advisory {
+        AnswerAdvisory::MixedOffset {
+            key, compared_by, ..
+        } => {
+            let action = match compared_by {
+                ComparedBy::Sort => "Sorting",
+                ComparedBy::Group => "Grouping",
+                ComparedBy::Predicate => "Filtering",
+                _ => return json!(advisory).to_string(),
+            };
+            format!(
+                "{action} by {} compared dates with and without offsets and treated missing \
+                 offsets as UTC. Specify offsets consistently to avoid that assumption.",
+                json!(key)
+            )
+        }
+        AnswerAdvisory::RungSkipped {
+            rung,
+            reason: RungSkipReason::Unavailable { detail, .. },
+            ..
+        } => format!(
+            "Search skipped the {} rung because its engine was unavailable ({}). \
+             Check the engine configuration and host log before searching again.",
+            json!(rung),
+            detail.trim_end_matches('.')
+        ),
+        AnswerAdvisory::RungDepthReached { rung, .. } => format!(
+            "Search ranked only the first {RUNG_DEPTH} candidates from the {} rung. \
+             Narrow the query to bring more relevant matches within that limit.",
+            json!(rung)
+        ),
+        AnswerAdvisory::RungShortOfDepth {
+            rung, delivered, ..
+        } => format!(
+            "The {} rung supplied only {delivered} of {RUNG_DEPTH} candidates because some \
+             matches were absent from this vault snapshot. Retry the search.",
+            json!(rung)
+        ),
+        other => json!(other).to_string(),
+    }
 }
 
 /// A page's movement and continuation, labeled.
@@ -265,5 +305,64 @@ pub(crate) fn group_text(value: Option<&str>) -> String {
     match value {
         Some(value) => literal(&json!(value).to_string()),
         None => "(absent)".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use norn_wire::{AnswerReading, Rung, TrustState};
+
+    #[test]
+    fn answer_advisories_explain_the_assumption_or_limit_and_the_next_step() {
+        for (advisory, parts) in [
+            (
+                AnswerAdvisory::mixed_offset("due", ComparedBy::Sort),
+                ["Sorting", "\"due\"", "UTC", "Specify"],
+            ),
+            (
+                AnswerAdvisory::mixed_offset("due", ComparedBy::Group),
+                ["Grouping", "\"due\"", "UTC", "Specify"],
+            ),
+            (
+                AnswerAdvisory::mixed_offset("due", ComparedBy::Predicate),
+                ["Filtering", "\"due\"", "UTC", "Specify"],
+            ),
+            (
+                AnswerAdvisory::rung_skipped(
+                    Rung::Vector,
+                    RungSkipReason::unavailable("model missing"),
+                ),
+                ["skipped", "\"vector\" rung", "model missing", "Check"],
+            ),
+            (
+                AnswerAdvisory::rung_depth_reached(Rung::Lexical),
+                ["\"lexical\" rung", "1024", "candidates", "Narrow"],
+            ),
+            (
+                AnswerAdvisory::rung_short_of_depth(Rung::Vector, 27),
+                [
+                    "\"vector\" rung",
+                    "27 of 1024",
+                    "absent from this vault snapshot",
+                    "Retry the search.",
+                ],
+            ),
+        ] {
+            let answer = VaultAnswer::new(
+                AnswerReading::new(TrustState::Ready, "epoch", 1),
+                vec![],
+                (),
+            )
+            .with_advisories(vec![advisory]);
+            let text = notes(&answer);
+            assert!(
+                text.starts_with("Warning: ") && !text.contains('{'),
+                "{text}"
+            );
+            for part in parts {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
     }
 }

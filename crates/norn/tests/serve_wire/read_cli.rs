@@ -97,6 +97,44 @@ pub(super) fn from_lines(out: &Outcome, rows_at: &[&str]) -> (Value, usize) {
 }
 
 #[test]
+fn find_explains_mixed_date_offsets_and_keeps_the_advisory_in_machine_output() {
+    let (fixture, served, port, bearer) = host("cli-read-offsets", "");
+    let root = a_vault(&fixture, "notes");
+    std::fs::create_dir(root.join(".norn")).unwrap();
+    std::fs::write(
+        root.join(".norn/schema.yaml"),
+        "version: 1\nfields:\n  due: {type: date}\n",
+    )
+    .unwrap();
+    for (path, date) in [
+        ("alpha.md", "2026-03-01T00:00:00Z"),
+        ("beta.md", "2026-03-02"),
+    ] {
+        std::fs::write(root.join(path), format!("---\ndue: \"{date}\"\n---\n")).unwrap();
+    }
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let args = &["find", "--vault", "notes", "--sort", "due"][..];
+    let text = cli(&fixture, port, args, 0).stdout_text();
+    let warning = text
+        .lines()
+        .find(|line| line.starts_with("Warning:"))
+        .unwrap();
+    for part in ["Sorting", "\"due\"", "UTC", "Specify"] {
+        assert!(warning.contains(part), "{text}");
+    }
+    assert!(!warning.contains("mixed_offset"), "{text}");
+
+    let machine = |format| cli(&fixture, port, &[args, &["--format", format]].concat(), 0);
+    let json: Value = serde_json::from_slice(&machine("json").stdout).unwrap();
+    assert_eq!(
+        json["advisories"],
+        json!([{"advisory": "mixed_offset", "key": "due", "compared_by": "sort"}])
+    );
+    assert_eq!(from_lines(&machine("jsonl"), &["report", "page"]).0, json);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
 fn find_get_describe_and_count_match_the_native_and_mcp_answers() {
     let (fixture, served, port, bearer) = served_vault("cli-reads");
     let notes = address("notes");

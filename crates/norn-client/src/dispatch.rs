@@ -587,12 +587,11 @@ impl<R> Link<R> {
             None => error.message().to_owned(),
         };
         if recovery.is_some() {
-            message.push_str(" Save the JSON below and inspect the files before proceeding.");
-            if let Some(command) = &self.guidance.invocation {
-                message.push_str(&format!(
-                    " Preview it with {command} apply plan.json --dry-run."
-                ));
-            }
+            message.push(' ');
+            message.push_str(&super::plan::recovery_advice(
+                error,
+                self.guidance.invocation.as_deref(),
+            ));
         }
         #[derive(Serialize)]
         struct Refusal<E> {

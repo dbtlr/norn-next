@@ -5,9 +5,9 @@ use loomcli_core::{Error, ViewContext};
 use norn_console::literal;
 use norn_wire::{
     AmbiguousEnd, ApplyReport, Backlinks, ChangesetOutcome, ControlFile, DocumentPath, ErrorDetail,
-    ErrorEnvelope, Forecast, LinkAdvisory, LinkFamily, OperationKind, PlanCondition, RefusedCheck,
-    RepairAdvisories, ResolvedPlan, Resolves, SchemaViolation, TargetResult, UnresolvedReason,
-    ValueHead, VaultAddress, Verb,
+    ErrorEnvelope, Forecast, InterruptionCause, LinkAdvisory, LinkFamily, OperationKind,
+    PlanCondition, RefusedCheck, RepairAdvisories, ResolvedPlan, Resolves, SchemaViolation,
+    TargetResult, UnresolvedReason, ValueHead, VaultAddress, Verb,
 };
 use serde::Serialize;
 
@@ -60,6 +60,47 @@ fn writes_controls(plan: &ResolvedPlan) -> bool {
         .any(|op| matches!(op.kind, OperationKind::WriteControlFile { .. }))
 }
 
+/// Only the caller can decide to finish an interrupted plan. A standalone
+/// apply does not activate the control files written during recovery.
+pub(crate) fn recovery_advice(error: &ErrorEnvelope, command: Option<&str>) -> String {
+    let mut text = "Save the JSON below and inspect the files before proceeding.".to_owned();
+    if let Some(command) = command {
+        text.push_str(&format!(
+            " Preview it with {command} apply plan.json --dry-run."
+        ));
+    }
+    if let ErrorDetail::PlanInterrupted { plan, .. } = error.detail()
+        && writes_controls(plan)
+    {
+        let reload = crate::vault::follow_up(command, "vault reload", plan.vault.registered_name());
+        text.push_str(&format!(
+            " If you finish the plan, run {reload} to activate the control files."
+        ));
+    }
+    text
+}
+
+fn interruption_text(plan: &ResolvedPlan, cause: &InterruptionCause) -> String {
+    match cause {
+        InterruptionCause::IoFailure { detail, .. } => format!(
+            "The filesystem stopped the write to {} ({}). Check disk space and file permissions.",
+            plan.vault.registered_name(),
+            detail.trim_end_matches('.')
+        ),
+        InterruptionCause::NameTaken { path, .. } => format!(
+            "The plan could not create {} because another writer took that name. \
+             Inspect the existing file before deciding how to finish the plan.",
+            target_name(plan, path)
+        ),
+        InterruptionCause::ForeignEdit { path, .. } => format!(
+            "Another writer changed {} after staging. Compare the current file with the plan \
+             before deciding which changes to keep.",
+            target_name(plan, path)
+        ),
+        other => format!("Cause: {}.", raw(other)),
+    }
+}
+
 pub(crate) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
     match error.detail() {
         ErrorDetail::ApplyNotRun { cause, .. } => Some(format!(
@@ -77,10 +118,11 @@ pub(crate) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
             forced,
             ..
         } => {
-            let mut text = format!("Landed: {}. Cause: {}.", raw(landed), raw(cause));
-            if writes_controls(plan) {
-                text.push_str(" After finishing the plan with apply, run vault reload on the same vault to activate the control files.");
-            }
+            let mut text = format!(
+                "Landed: {}. {}",
+                raw(landed),
+                interruption_text(plan, cause)
+            );
             for violation in forced {
                 text.push_str(&format!(
                     " Warning: forced schema violation. {}",
@@ -376,10 +418,10 @@ fn target_name(plan: &ResolvedPlan, path: &DocumentPath) -> String {
             return "the registered schema".into();
         };
         if let Some(source) = &registration.schema_source {
-            return data(source);
+            return raw(source);
         }
     }
-    data(path)
+    raw(path)
 }
 
 fn preview(plan: &ResolvedPlan, forecast: &Forecast) -> String {
@@ -431,7 +473,7 @@ fn preview(plan: &ResolvedPlan, forecast: &Forecast) -> String {
             };
             text.push_str(&format!(
                 "{state} {}\n",
-                target_name(plan, &transition.path)
+                literal(&target_name(plan, &transition.path))
             ));
         }
         if !changes(plan, forecast) {
@@ -579,7 +621,10 @@ pub(crate) fn apply_text(report: &ApplyReport) -> Result<String, Error> {
                     TargetResult::Found => "Already landed",
                     _ => "Applied",
                 };
-                text.push_str(&format!("{result} {}\n", target_name(plan, &target.path)));
+                text.push_str(&format!(
+                    "{result} {}\n",
+                    literal(&target_name(plan, &target.path))
+                ));
             }
             list(&mut text, "Created folder", folders_made);
             list(&mut text, "Removed folder", folders_removed);
@@ -615,4 +660,49 @@ pub(crate) fn apply_text(report: &ApplyReport) -> Result<String, Error> {
         ));
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use norn_wire::{RootIdentity, VaultName};
+
+    #[test]
+    fn an_interruption_names_what_landed_and_what_to_check_before_recovery() {
+        let plan = ResolvedPlan::new(
+            VaultAddress::name(VaultName::new("notes").unwrap()),
+            RootIdentity::from_device_and_inode(1, 2),
+            vec![],
+            vec![],
+            vec![],
+        );
+        for (cause, parts) in [
+            (
+                InterruptionCause::io_failure("disk full"),
+                ["filesystem", "disk full", "Check"],
+            ),
+            (
+                InterruptionCause::name_taken(DocumentPath::new("new.md").unwrap()),
+                ["another writer", "new.md", "Inspect"],
+            ),
+            (
+                InterruptionCause::foreign_edit(DocumentPath::new("draft.md").unwrap()),
+                ["changed", "draft.md", "Compare"],
+            ),
+        ] {
+            let detail = ErrorDetail::plan_interrupted(
+                plan.clone(),
+                vec![DocumentPath::new("first.md").unwrap()],
+                cause,
+                vec![],
+                vec![],
+            );
+            let error = ErrorEnvelope::new("interrupted", detail);
+            let text = refusal(Verb::Apply, &error).unwrap();
+            assert!(text.contains("first.md") && !text.contains('{'), "{text}");
+            for part in parts {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+        }
+    }
 }
