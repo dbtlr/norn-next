@@ -40,8 +40,9 @@ use crate::refusal::PageRefused;
 pub(crate) type Links<'a> = &'a dyn LinkIndex<Error = PageRefused>;
 
 /// A plan every target of which is checked and staged: one fixed-size record
-/// per publication, in the order they publish, and nothing that holds a file
-/// open or a file's bytes.
+/// per publication, in the order they publish, plus bounded pre-derived
+/// post-state plans (capped at [`schema::PRE_DERIVED_BODY_CAP`]) for changeset
+/// commit reuse.
 #[derive(Debug)]
 pub(super) struct StagedPlan {
     pub(super) targets: Vec<StagedTarget>,
@@ -51,6 +52,9 @@ pub(super) struct StagedPlan {
     pub(super) stored: Vec<norn_store::DocumentPath>,
     /// Each content destination and the source whose before-state it needs.
     pub(super) content_dependencies: Vec<(usize, usize)>,
+    /// Pre-derived post-state plans retained from schema judgment for
+    /// changeset commit reuse after disk read-back confirms each hash.
+    pub(super) pre_derived: BTreeMap<norn_store::DocumentPath, schema::PreDerived>,
 }
 
 /// One publication waiting for its turn.
@@ -188,7 +192,8 @@ pub(super) fn check_and_stage(
     links: Links<'_>,
     citations: &mut Citations,
 ) -> Result<StagedPlan, Stop> {
-    let checked = check(plan, view, declared, links, citations).map_err(Stop::from)?;
+    let checked =
+        check_judging(plan, view, declared, links, citations, None, true).map_err(Stop::from)?;
     stage(ground, shadows, plan, view.normalizer(), checked)
 }
 
@@ -210,6 +215,7 @@ pub(super) struct Checked {
     phases: Vec<Phase>,
     lineage: Lineage,
     stored: Vec<norn_store::DocumentPath>,
+    pre_derived: BTreeMap<norn_store::DocumentPath, schema::PreDerived>,
 }
 
 /// What a written target publishes.
@@ -281,7 +287,7 @@ pub(super) fn check<V: VaultView>(
 where
     V::Error: std::fmt::Display,
 {
-    check_judging(plan, view, declared, links, citations, None)
+    check_judging(plan, view, declared, links, citations, None, false)
 }
 
 /// [`check`] `plan`, setting `judged` to what its schema judgment concludes
@@ -299,6 +305,7 @@ pub(super) fn check_judging<V: VaultView>(
     links: Links<'_>,
     citations: &mut Citations,
     judged: Option<&mut Option<super::Whole>>,
+    retain_plans: bool,
 ) -> Result<Checked, Unfit>
 where
     V::Error: std::fmt::Display,
@@ -462,10 +469,18 @@ where
         declared,
     };
     let mut holdings = schema::Holdings::new();
+    let mut pre_derived = BTreeMap::new();
     let violations = {
         #[cfg(feature = "induced-failure")]
         let _timing = norn_store::profiling::span("write.apply.schema_judge");
-        schema.violations(&units, &contents, &carried, citations, &mut holdings)
+        schema.violations(
+            &units,
+            &contents,
+            &carried,
+            citations,
+            &mut holdings,
+            retain_plans.then_some(&mut pre_derived),
+        )
     };
     if let (Some(judged), true) = (judged, checks.is_empty()) {
         *judged = Some(super::Whole {
@@ -497,6 +512,7 @@ where
         phases,
         lineage,
         stored,
+        pre_derived,
     })
 }
 
@@ -525,6 +541,7 @@ pub(super) fn stage(
         phases,
         lineage,
         stored,
+        pre_derived,
     } = checked;
     let order = publication_order(plan, &units, &phases, &lineage, normalizer);
     let mut staged: Vec<StagedTarget> = Vec::with_capacity(units.len());
@@ -549,6 +566,7 @@ pub(super) fn stage(
         forced,
         stored,
         content_dependencies: super::observe::content_dependencies(plan, &lineage, normalizer),
+        pre_derived,
     })
 }
 
@@ -886,10 +904,12 @@ impl Judging<'_> {
         carried: &[Option<CarriedReading>],
         citations: &mut Citations,
         holdings: &mut schema::Holdings,
+        mut pre_derived: Option<&mut BTreeMap<norn_store::DocumentPath, schema::PreDerived>>,
     ) -> Vec<SchemaViolation> {
         let index_of = transition_index(self.plan, self.normalizer);
         let case = crate::stored_path_order(self.normalizer.case_sensitivity()).glob_case();
         let mut checks = Vec::new();
+        let mut retained_bytes = 0usize;
         for ((unit, content), reading) in units.iter().zip(contents).zip(carried) {
             let after = match content {
                 Some(Written::Bytes(after)) => after,
@@ -940,7 +960,22 @@ impl Judging<'_> {
                 })
                 .into_iter()
                 .collect();
-            let after = schema::judge(path, after, self.declared, case);
+            let after_hash = self.plan.transitions[written]
+                .after
+                .hash()
+                .and_then(|hash| norn_fs::ContentHash::from_hex(hash.hex()));
+            let (after, pre) = schema::judge_after(
+                path,
+                after,
+                after_hash,
+                self.declared,
+                case,
+                pre_derived.is_some(),
+                &mut retained_bytes,
+            );
+            if let (Some(map), Some(pre)) = (pre_derived.as_deref_mut(), pre) {
+                map.insert(norn_store::DocumentPath::from(path), pre);
+            }
             holdings.insert(path.clone(), schema::Holding::of_whole(&after));
             checks.extend(schema::introduced(path, after, &before, citations));
         }

@@ -131,6 +131,15 @@ impl After {
             After::Carried { state, .. } => state.clone(),
         }
     }
+
+    /// Whether the post-state decodes as a document, without hashing bytes.
+    pub(crate) fn is_document(&self) -> bool {
+        match self {
+            After::Absent => false,
+            After::Bytes(bytes) => crate::derivation::decodes(bytes),
+            After::Carried { state, .. } => state.is_document(),
+        }
+    }
 }
 
 /// An operation that met a state it cannot act on.

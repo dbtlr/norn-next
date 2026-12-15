@@ -77,6 +77,7 @@ impl Publisher<'_> {
             stored,
             content_dependencies,
             forced: _,
+            pre_derived: _,
         } = staged;
         let mut remaining = targets.into_iter();
         while let Some(target) = remaining.next() {

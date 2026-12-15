@@ -183,7 +183,7 @@ pub(super) fn documents(
                 IncrementProvenance::Derived,
                 [],
                 &findings,
-                pending.declared.model.content_model(),
+                pending.declared.model().content_model(),
             )
             .map_err(store_effect)?;
         let steps = request.read_steps();
@@ -465,7 +465,7 @@ fn requeue_taken(
                             .structure_document(&path)
                             .map_err(store_effect)?;
                         if let Some(row) = row {
-                            structure_chunk(pending.store, vec![row], &pending.declared.model)?;
+                            structure_chunk(pending.store, vec![row], pending.declared.model())?;
                         }
                     }
                 }
@@ -550,7 +550,7 @@ fn drain(
         return Ok(());
     }
     let ignore = match scope {
-        Scope::Content(pending, _) => pending.declared.model.content_model(),
+        Scope::Content(pending, _) => pending.declared.model().content_model(),
         Scope::Structure(_, declared) => declared.content_model(),
     }
     .ambiguity_ignore()
@@ -629,7 +629,7 @@ fn settle(
         return Ok(false);
     }
     let (store, declared) = match scope {
-        Scope::Content(pending, _) => (&mut *pending.store, &pending.declared.model),
+        Scope::Content(pending, _) => (&mut *pending.store, pending.declared.model()),
         Scope::Structure(store, declared) => (&mut **store, *declared),
     };
     let input = store
@@ -711,7 +711,7 @@ pub(in crate::production) fn content_chunk(
                     read.bytes(),
                     hash.clone(),
                     None,
-                    &pending.declared.model,
+                    pending.declared.model(),
                     pending.store.path_order().glob_case(),
                 );
                 if let Some(Change::Upsert(facts)) = plan.change.take() {

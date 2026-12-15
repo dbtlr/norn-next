@@ -575,7 +575,7 @@ fn apply_over(
         publishing: &|| reporter.begin_publishing(progress),
         links: &planned_on,
     }
-    .apply(resolved, &store);
+    .apply_with_declared(resolved, &store, Some(&ground.declared));
     drop(counted);
     drop(planned_on);
     if let crate::applier::ApplyOutcome::Unread {
@@ -4145,6 +4145,7 @@ pub(crate) struct PlanEffect {
 /// other spellings. A rebuild restores the finding. That is an accepted
 /// limitation: it needs a refused spelling colliding with the removed one at a
 /// marker-carrying subject, and the next vault heal or rebuild converges it.
+#[cfg(test)]
 pub(crate) fn commit_plan_changeset(
     store: &mut Store,
     root: &Path,
@@ -4152,18 +4153,52 @@ pub(crate) fn commit_plan_changeset(
     effects: &[PlanEffect],
     provenance: IncrementProvenance,
 ) -> Result<norn_store::DerivationCounters, JobFailure> {
+    commit_plan_changeset_with_context(
+        store,
+        root,
+        exclusions,
+        effects,
+        provenance,
+        None,
+        None,
+        BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_plan_changeset_with_context(
+    store: &mut Store,
+    root: &Path,
+    exclusions: &[PathBuf],
+    effects: &[PlanEffect],
+    provenance: IncrementProvenance,
+    declared: Option<&Declared>,
+    opened_vault: Option<&norn_fs::Vault>,
+    mut pre_derived: BTreeMap<DocumentPath, crate::applier::PreDerived>,
+) -> Result<norn_store::DerivationCounters, JobFailure> {
     let mut account = Account::default();
-    let mut pending = Pending::new(store, effects.len(), root, exclusions, &mut account)?;
+    let mut pending = match declared {
+        Some(declared) => Pending::new_with_declared(
+            store,
+            effects.len(),
+            root,
+            exclusions,
+            &mut account,
+            PendingDeclared::Borrowed(declared),
+        ),
+        None => Pending::new(store, effects.len(), root, exclusions, &mut account)?,
+    };
     pending.provenance = provenance;
     let (deaths, writes): (Vec<&PlanEffect>, Vec<&PlanEffect>) =
         effects.iter().partition(|left| left.holds.is_none());
-    let vault = if deaths.is_empty() {
+    let owned_vault = if deaths.is_empty() || opened_vault.is_some() {
         None
     } else {
         Some(norn_fs::Vault::open(root, exclusions).map_err(effect)?)
     };
+    let vault = opened_vault.or(owned_vault.as_ref());
     for left in deaths {
-        if let Some(vault) = &vault
+        if let Some(vault) = vault
             && a_document_stands_at(
                 &vault.reach(Path::new(left.path.as_str())).map_err(effect)?,
                 &left.path,
@@ -4198,6 +4233,7 @@ pub(crate) fn commit_plan_changeset(
             });
         }
     }
+    let glob_case = pending.store.path_order().glob_case();
     for left in writes {
         let path = Path::new(left.path.as_str());
         let observed = match norn_fs::read_optional_and_hash(root, path).map_err(effect)? {
@@ -4213,6 +4249,13 @@ pub(crate) fn commit_plan_changeset(
             }
         };
         if Some(observed.content_hash()) != left.holds {
+            continue;
+        }
+        if let Some(pre) = pre_derived
+            .remove(&left.path)
+            .filter(|pre| pre.hash == observed.content_hash() && pre.case == glob_case)
+        {
+            pending.record_pre_derived(pre.plan, observed.content_hash().to_string());
             continue;
         }
         let standing = pending
@@ -5382,6 +5425,27 @@ fn rows_the_changeset_leaves(changes: &[Change]) -> BTreeMap<&DocumentPath, bool
 /// files a finding about that same row concludes the row first and states what
 /// it concluded second. A document that reads again is a plain upsert whose own
 /// discard clears the finding with no second mechanism.
+enum PendingDeclared<'s> {
+    Owned(Box<Declaration>),
+    Borrowed(&'s Declared),
+}
+
+impl PendingDeclared<'_> {
+    fn model(&self) -> &Declared {
+        match self {
+            Self::Owned(declaration) => &declaration.model,
+            Self::Borrowed(declared) => declared,
+        }
+    }
+
+    fn judged(&self, generation: i64) -> bool {
+        match self {
+            Self::Owned(declaration) => declaration.judged(generation),
+            Self::Borrowed(_) => false,
+        }
+    }
+}
+
 struct Pending<'s> {
     /// Construction walks write names only, including requeues during Content
     /// through Relations. Refused spellings defer only through the content
@@ -5405,7 +5469,7 @@ struct Pending<'s> {
     /// prune their walks license are both one act after the last of them.
     account: &'s mut Account,
     /// The declaration every document this scope derives is judged under.
-    declared: Declaration,
+    declared: PendingDeclared<'s>,
     changes: Vec<Change>,
     queued: Vec<Queued>,
     /// The places this scope has already re-derived a **place-scoped** finding
@@ -5459,6 +5523,24 @@ impl<'s> Pending<'s> {
         account: &'s mut Account,
     ) -> Result<Self, JobFailure> {
         let declared = Declaration::read(store)?;
+        Ok(Self::new_with_declared(
+            store,
+            bound,
+            root,
+            exclusions,
+            account,
+            PendingDeclared::Owned(Box::new(declared)),
+        ))
+    }
+
+    fn new_with_declared(
+        store: &'s mut Store,
+        bound: usize,
+        root: &'s Path,
+        exclusions: &'s [PathBuf],
+        account: &'s mut Account,
+        declared: PendingDeclared<'s>,
+    ) -> Self {
         let names = matches!(
             store.construction_step(),
             Some(
@@ -5473,7 +5555,7 @@ impl<'s> Pending<'s> {
         } else {
             bound
         };
-        Ok(Pending {
+        Pending {
             names,
             drains_spellings: false,
             content: Vec::new(),
@@ -5489,7 +5571,7 @@ impl<'s> Pending<'s> {
             bound,
             provenance: IncrementProvenance::Derived,
             counters: norn_store::DerivationCounters::default(),
-        })
+        }
     }
 
     /// Keep a respelling's death and replacement together even at a chunk bound.
@@ -5769,9 +5851,18 @@ impl<'s> Pending<'s> {
             bytes,
             hash,
             stored,
-            &self.declared.model,
+            self.declared.model(),
             self.store.path_order().glob_case(),
         );
+        self.record_plan(plan, judged);
+    }
+
+    /// Record a post-state derivation already computed during applier schema
+    /// judgment. Rule work was already tallied there, so only the document
+    /// derivation count and plan changes/findings are recorded here.
+    fn record_pre_derived(&mut self, mut plan: Plan, judged: String) {
+        count_document_derived();
+        plan.rule_work = norn_config::schema::RuleWork::default();
         self.record_plan(plan, judged);
     }
 
@@ -6151,7 +6242,7 @@ impl<'s> Pending<'s> {
                 .write_content(
                     &self.content,
                     &findings,
-                    self.declared.model.content_model(),
+                    self.declared.model().content_model(),
                 )
                 .map_err(store_effect)?;
             let steps = request.read_steps();
@@ -6169,7 +6260,7 @@ impl<'s> Pending<'s> {
                 self.provenance,
                 self.changes.drain(..),
                 &findings,
-                self.declared.model.content_model(),
+                self.declared.model().content_model(),
             )
             .map_err(store_effect)?;
         self.account.misses.changed += self.misses.changed;
