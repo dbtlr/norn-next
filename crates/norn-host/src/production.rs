@@ -1397,14 +1397,14 @@ impl ProductionEntryOps {
         {
             #[cfg(feature = "induced-failure")]
             let _timing = norn_store::profiling::span("write.reload.pin");
-            Self::pin_candidate(&mut attachment.store, &candidate).map_err(|failure| {
-                match failure {
+            Self::pin_candidate(&mut attachment.store, &candidate).map_err(
+                |failure| match failure {
                     JobFailure::Environmental(detail) => {
                         JobFailure::Reload(ReloadError::SchemaApply(detail))
                     }
                     other => other,
-                }
-            })?;
+                },
+            )?;
         }
         // **From here the store pins the candidate**, so the controls are the
         // candidate's before anything else can fail: a rebuild owed below pins

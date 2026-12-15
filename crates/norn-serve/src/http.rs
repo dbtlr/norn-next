@@ -1260,9 +1260,7 @@ mod tests {
             #[cfg(feature = "counters")]
             readings: Box::new(|| vec![("host.request.requests".to_string(), 7)]),
             #[cfg(feature = "counters")]
-            perf_readings: Box::new(|| {
-                vec![("host.perf.read_budget_warm_reuses".to_string(), 11)]
-            }),
+            perf_readings: Box::new(|| vec![("host.perf.read_budget_warm_reuses".to_string(), 11)]),
         };
         Case {
             _scratch: scratch,
