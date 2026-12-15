@@ -22,9 +22,9 @@ use norn_console::{
 use norn_wire::{
     Directory, ErrorDetail, ErrorEnvelope, ListParams, ListReport, PollBackend, Published,
     RegisterParams, RegisterReport, Registration, ReloadOutcome, ReloadParams, ReloadReport,
-    ResolveParams, ResolveReport, SchemaSource, StatusParams, StatusReport, UnregisterParams,
-    UnregisterReport, VaultAddress, VaultChange, VaultName, VaultReplace, VaultRoot,
-    VaultSetParams, VaultSetReport, Verb,
+    ResolveParams, ResolveReport, SchemaSource, StatusParams, StatusReport, TrustState,
+    UnregisterParams, UnregisterReport, VaultAddress, VaultChange, VaultName, VaultReplace,
+    VaultRoot, VaultSetParams, VaultSetReport, Verb,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -34,6 +34,9 @@ use super::select::{self, Selection};
 use super::{Globals, usage};
 
 mod migrate;
+mod standing;
+
+pub(super) use standing::{engine_stopped_text, follow_up, roll_up_lines};
 
 const GLOBALS: &str = "See norn --help for global options.";
 
@@ -485,7 +488,17 @@ fn resolved(resolution: &Resolution, _: &ViewContext) -> Result<String, Error> {
 
 // ---- status ------------------------------------------------------------
 
-fn status(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<StatusReport>> {
+/// The status report, and the command prefix its next steps start with.
+/// Machine output is the report alone.
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
+struct Standing {
+    #[serde(skip)]
+    invocation: Option<String>,
+    report: StatusReport,
+}
+
+fn status(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<Standing>> {
     Command::new("status")
         .description("Show where one vault stands, or a roll-up of every vault.")
         .extend([HELP_COMMAND.value(help(
@@ -493,9 +506,11 @@ fn status(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<StatusR
              and every vault that wants attention. Status observes; it attaches nothing.",
             &["vault status", "vault status --vault notes"],
         ))])
-        .result(report_views(standing, StatusReport::clone))
+        .result(report_views(standing, |answer: &Standing| {
+            answer.report.clone()
+        }))
         .action(
-            move |ctx: Context<loomcli_core::NoInputs, ValueResult<StatusReport>>| {
+            move |ctx: Context<loomcli_core::NoInputs, ValueResult<Standing>>| {
                 let client = client.clone();
                 async move {
                     let globals = ctx.globals::<Globals>()?;
@@ -512,7 +527,12 @@ fn status(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<StatusR
                             Effect::of(Verb::VaultStatus),
                         )
                         .await?;
-                    ctx.out.results(report).await?;
+                    ctx.out
+                        .results(Standing {
+                            invocation: globals.invocation(),
+                            report,
+                        })
+                        .await?;
                     client.finish(&ctx, 0).await?;
                     Ok(())
                 }
@@ -520,50 +540,43 @@ fn status(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<StatusR
         )
 }
 
-fn standing(report: &StatusReport, _: &ViewContext) -> Result<String, Error> {
-    let value = json!(report);
+fn standing(answer: &Standing, _: &ViewContext) -> Result<String, Error> {
+    let command = answer.invocation.as_deref();
     let mut text = String::new();
-    match report {
+    match &answer.report {
         StatusReport::Vault { status, .. } => {
+            let name = &status.registration.name;
+            let published = &status.published;
             text.push_str(&registration_lines(&status.registration));
-            text.push_str(&state_line(&status.published));
-            let status = &value["status"];
-            if let Some(reason) = status["reads_refusing"].as_str() {
-                text.push_str(&format!("Reads refusing: {}\n", literal(reason)));
+            text.push_str(&state_line(published));
+            if let Some(reason) = &status.reads_refusing {
+                text.push_str(&format!(
+                    "Reads refusing: {}. {}\n",
+                    literal(reason).trim_end_matches('.'),
+                    standing::READS_REFUSING_NEXT
+                ));
             }
-            if let Some(drift) = status.get("drift").filter(|drift| !drift.is_null()) {
-                text.push_str(&format!("Control files: {}\n", data(drift)));
+            text.push_str(&format!(
+                "Control files: {}\n",
+                standing::drift_text(name, &status.drift, published, command)
+            ));
+            if let Some(failure) = &status.last_reload_failure {
+                text.push_str(&format!(
+                    "Last reload failed: {}\n",
+                    standing::reload_failed_text(name, failure, Some(published), command)
+                ));
             }
-            if let Some(failure) = status.get("last_reload_failure").filter(|f| !f.is_null()) {
-                text.push_str(&format!("Last reload failed: {}\n", data(failure)));
-            }
-            for advisory in status["advisories"].as_array().into_iter().flatten() {
-                text.push_str(&format!("Warning: {}\n", data(advisory)));
+            for advisory in &status.advisories {
+                text.push_str(&format!(
+                    "Warning: {}\n",
+                    standing::advisory_text(name, advisory, command)
+                ));
             }
         }
-        StatusReport::RollUp { .. } => text.push_str(&roll_up_lines(&value["roll_up"])),
-        _ => text.push_str(&format!("{}\n", data(&value))),
+        StatusReport::RollUp { roll_up, .. } => text.push_str(&roll_up_lines(roll_up, command)),
+        other => text.push_str(&format!("{}\n", data(&json!(other)))),
     }
     Ok(text)
-}
-
-/// The registry roll-up's counts and attention reasons, as `vault status`
-/// and `doctor` show it. `roll_up` is the roll-up as JSON.
-pub(super) fn roll_up_lines(roll_up: &Value) -> String {
-    let count = |key: &str| roll_up[key].as_u64().unwrap_or_default();
-    let mut text = format!(
-        "Vaults: {} (ready {}, warming {}, untrusted {}, parked {}, unattached {})\n",
-        count("vaults"),
-        count("ready"),
-        count("warming"),
-        count("untrusted"),
-        count("parked"),
-        count("unattached"),
-    );
-    for attention in roll_up["attention"].as_array().into_iter().flatten() {
-        text.push_str(&attention_line(attention));
-    }
-    text
 }
 
 // ---- reload ------------------------------------------------------------
@@ -658,19 +671,11 @@ fn registration_lines(registration: &Registration) -> String {
 fn state_line(published: &Published) -> String {
     let value = json!(published);
     match published {
+        Published::State {
+            state: TrustState::Untrusted { reason, .. },
+            ..
+        } => format!("State: untrusted. {}\n", standing::untrusted_text(reason)),
         Published::State { .. } => match value["state"]["state"].as_str() {
-            Some("untrusted") => {
-                let reason = &value["state"]["reason"];
-                let kind = reason["kind"]
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .replace('_', " ");
-                let detail = reason["detail"]
-                    .as_str()
-                    .map(|message| format!(" — {}", literal(message)))
-                    .unwrap_or_default();
-                format!("State: untrusted ({}){detail}\n", literal(&kind))
-            }
             Some(state) => format!("State: {}\n", literal(state)),
             None => format!("State: {}\n", data(&value["state"])),
         },
@@ -681,26 +686,6 @@ fn state_line(published: &Published) -> String {
         ),
         _ => format!("State: {}\n", data(&value)),
     }
-}
-
-/// One roll-up attention reason: the vault, the reason, and its details.
-fn attention_line(attention: &Value) -> String {
-    let mut details = attention.clone();
-    let (name, reason) = match details.as_object_mut() {
-        Some(fields) => (fields.remove("name"), fields.remove("attention")),
-        None => (None, None),
-    };
-    let text = |value: Option<Value>| value.as_ref().and_then(Value::as_str).map(literal);
-    let mut line = format!(
-        "Attention: {}: {}",
-        text(name).unwrap_or_default(),
-        text(reason).unwrap_or_default().replace('_', " ")
-    );
-    if details.as_object().is_some_and(|fields| !fields.is_empty()) {
-        line.push_str(&format!(" {}", data(&details)));
-    }
-    line.push('\n');
-    line
 }
 
 /// A nested report value as data: JSON text, quoted for the terminal.

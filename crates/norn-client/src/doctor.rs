@@ -33,15 +33,15 @@ use norn_config::machine::{ConfigDirectory, config_directory};
 use norn_config::{ConfigDirs, StateDir};
 use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, record, report_views};
 use norn_wire::{
-    DoctorRegistryParams, DoctorRegistryReport, ErrorEnvelope, FaultClass, HelloLaunch,
-    RegistryProblem, RegistrySanity, Verb,
+    DoctorRegistryParams, DoctorRegistryReport, EngineHealth, EngineSection, EngineStatus,
+    ErrorEnvelope, FaultClass, Freshness, HelloLaunch, RegistryProblem, RegistrySanity, Verb,
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::connect::Reach;
 use super::dispatch::{self, Client, Effect, Unreachable};
-use super::vault::{data, roll_up_lines};
+use super::vault::{data, engine_stopped_text, follow_up, roll_up_lines};
 use super::{Globals, usage};
 
 /// The composite answer: what this machine holds, and what the host said.
@@ -62,6 +62,10 @@ struct Installation {
     /// the endpoint's reason.
     #[serde(skip)]
     held_unverified: bool,
+    /// The command prefix a next step in the registry half starts with, so
+    /// it reaches this host (`Globals::invocation`).
+    #[serde(skip)]
+    invocation: Option<String>,
 }
 
 /// The channel's config directory and what stands at its name.
@@ -265,6 +269,7 @@ async fn diagnose<I, R>(
         host_log,
         endpoint,
         held_unverified,
+        invocation: globals.invocation(),
     };
     let address = match client.endpoint(ctx, globals, &dirs).await? {
         Ok(address) => address,
@@ -383,7 +388,10 @@ fn diagnosed(doctor: &Doctor, ctx: &ViewContext) -> Result<String, Error> {
     let mut text = String::from("Installation\n");
     text.push_str(&record("Config directory", &entries, ctx)?);
     text.push_str("\nRegistry\n");
-    text.push_str(&registry_lines(&doctor.registry));
+    text.push_str(&registry_lines(
+        &doctor.registry,
+        installation.invocation.as_deref(),
+    ));
     Ok(text)
 }
 
@@ -449,12 +457,15 @@ fn endpoint_words(check: &EndpointCheck) -> String {
             format!("{} unavailable: {}", literal(address), literal(reason))
         }
         EndpointCheck::Unresolved { reason } => {
-            format!("unresolved: {}", literal(reason))
+            format!(
+                "unresolved: {}",
+                norn_console::literal_text(reason.trim_end())
+            )
         }
     }
 }
 
-fn registry_lines(registry: &RegistryHalf) -> String {
+fn registry_lines(registry: &RegistryHalf, command: Option<&str>) -> String {
     let report = match registry {
         RegistryHalf::Reported { report } => report,
         RegistryHalf::Unavailable { reason, class, .. } => {
@@ -465,7 +476,7 @@ fn registry_lines(registry: &RegistryHalf) -> String {
         }
     };
     let value = json!(report);
-    let mut text = roll_up_lines(&value["roll_up"]);
+    let mut text = roll_up_lines(&report.roll_up, command);
     match &report.registry {
         RegistrySanity::Sound { .. } => text.push_str("Registry: sound\n"),
         RegistrySanity::Problems { problems, .. } => {
@@ -475,8 +486,8 @@ fn registry_lines(registry: &RegistryHalf) -> String {
         }
         _ => text.push_str(&format!("Registry: {}\n", data(&value["registry"]))),
     }
-    for engine in value["engines"].as_array().into_iter().flatten() {
-        text.push_str(&engine_line(engine));
+    for engine in &report.engines {
+        text.push_str(&engine_line(engine, command));
     }
     text
 }
@@ -509,27 +520,73 @@ fn problem_line(problem: &RegistryProblem) -> String {
     }
 }
 
-/// One vault's engine: the delivered section and the slot's state, each with
-/// any detail it carries shown as data.
-fn engine_line(engine: &Value) -> String {
-    let words = |value: &Value| {
-        let mut fields = value.clone();
-        let state = fields
-            .as_object_mut()
-            .and_then(|fields| fields.remove("state"))
-            .and_then(|state| state.as_str().map(|s| literal(&s.replace('_', " "))))
-            .unwrap_or_default();
-        match fields.as_object() {
-            Some(rest) if !rest.is_empty() => format!("{state} {}", data(&fields)),
-            _ => state,
+/// One vault's engine: the delivered section and the slot's state in words,
+/// then, for a section that could not be read or an engine that stopped
+/// itself, the host's words for why and what to do.
+fn engine_line(engine: &EngineHealth, command: Option<&str>) -> String {
+    let name = literal(engine.name.as_str());
+    let mut notes = Vec::new();
+    let section = match &engine.section {
+        EngineSection::Undelivered {} => "not delivered".to_owned(),
+        EngineSection::Absent {} => "absent".to_owned(),
+        EngineSection::Disabled {} => "disabled".to_owned(),
+        EngineSection::Enabled {} => "enabled".to_owned(),
+        EngineSection::Malformed { detail, .. } => {
+            notes.push(format!(
+                "The engine section of the vault config could not be read: {}. Fix it, then \
+                 run {}.",
+                literal(detail).trim_end_matches('.'),
+                follow_up(command, "vault reload", &engine.name)
+            ));
+            "malformed".to_owned()
         }
     };
-    format!(
-        "Engine: {}: section {}, engine {}\n",
-        literal(engine["name"].as_str().unwrap_or_default()),
-        words(&engine["section"]),
-        words(&engine["engine"])
-    )
+    let state = match &engine.engine {
+        EngineStatus::Off {} => "off".to_owned(),
+        EngineStatus::Preparing {} => "preparing".to_owned(),
+        EngineStatus::On {
+            last_drain_error,
+            freshness,
+            coverage,
+            ..
+        } => {
+            let mut facts = Vec::new();
+            match freshness {
+                Some(Freshness::Trailing { generations: 0, .. }) => facts.push("current".into()),
+                Some(Freshness::Trailing { generations, .. }) => {
+                    facts.push(format!("{generations} generations behind"))
+                }
+                Some(Freshness::Rescanning { .. }) => facts.push("rescanning".to_owned()),
+                Some(other) => facts.push(data(&json!(other))),
+                None => {}
+            }
+            if let Some(coverage) = coverage {
+                facts.push(format!(
+                    "{} of {} documents embedded",
+                    coverage.embedded, coverage.total
+                ));
+            }
+            if let Some(error) = last_drain_error {
+                facts.push(format!("last embedding update failed: {}", literal(error)));
+            }
+            match facts.is_empty() {
+                true => "on".to_owned(),
+                false => format!("on ({})", facts.join("; ")),
+            }
+        }
+        EngineStatus::SelfDisabled { detail, .. } => {
+            notes.push(engine_stopped_text(&literal(detail)));
+            "stopped".to_owned()
+        }
+        other => data(&json!(other)),
+    };
+    let mut line = format!("Engine: {name}: section {section}, engine {state}.");
+    for note in notes {
+        line.push(' ');
+        line.push_str(&note);
+    }
+    line.push('\n');
+    line
 }
 
 #[cfg(test)]
@@ -552,6 +609,7 @@ mod tests {
                     reason: "no host is listening".to_owned(),
                 },
                 held_unverified: false,
+                invocation: Some("norn --port 47001".to_owned()),
             },
             registry: RegistryHalf::unavailable(UNREACHED),
         }
@@ -634,18 +692,45 @@ mod tests {
             "denied\u{1b}[2J",
         ));
         assert!(!unreadable.contains('\u{1b}'), "{unreadable:?}");
-        let line = engine_line(&json!({
+        let engine = |value: serde_json::Value| {
+            engine_line(
+                &serde_json::from_value(value).unwrap(),
+                Some("norn --port 47001"),
+            )
+        };
+        let line = engine(json!({
             "name": "notes",
-            "section": {"state": "malformed", "detail": "bad"},
+            "section": {"state": "malformed", "detail": "bad key."},
             "engine": {"state": "self_disabled", "detail": "gone"},
         }));
-        assert_eq!(
-            line,
-            format!(
-                "Engine: notes: section malformed {}, engine self disabled {}\n",
-                data(&json!({"detail": "bad"})),
-                data(&json!({"detail": "gone"}))
-            )
+        assert!(
+            line.starts_with("Engine: notes: section malformed, engine stopped. "),
+            "{line}"
         );
+        for words in [
+            "could not be read: bad key. Fix it, then run norn --port 47001 vault reload --vault notes.",
+            "out of service: gone.",
+        ] {
+            assert!(line.contains(words), "{words}: {line}");
+        }
+        assert!(!line.contains('{'), "{line}");
+        let line = engine(json!({
+            "name": "notes",
+            "section": {"state": "enabled"},
+            "engine": {
+                "state": "on",
+                "last_drain_error": "sidecar\u{1b}[2J",
+                "freshness": {"state": "trailing", "generations": 3},
+                "coverage": {"embedded": 2, "total": 5},
+            },
+        }));
+        assert!(
+            line.starts_with(
+                "Engine: notes: section enabled, engine on (3 generations behind; 2 of 5 \
+                 documents embedded; last embedding update failed: sidecar"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains('\u{1b}') && !line.contains('{'), "{line:?}");
     }
 }

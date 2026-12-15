@@ -11,6 +11,7 @@ use norn_wire::{
 };
 use serde::Serialize;
 
+use super::fault::fault_text;
 use super::{Answer, changes};
 use crate::reads::{continuation, notes, target_hint};
 
@@ -91,7 +92,7 @@ pub(crate) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
         ErrorDetail::WriteFailed { landed, .. } if !landed.is_empty() => {
             Some(format!("Already landed: {}.", raw(landed)))
         }
-        ErrorDetail::PlanInvalid { fault, .. } => Some(format!("Check the plan: {}.", raw(fault))),
+        ErrorDetail::PlanInvalid { fault, .. } => Some(fault_text(fault)),
         ErrorDetail::PlanRefused {
             checks,
             unresolved,

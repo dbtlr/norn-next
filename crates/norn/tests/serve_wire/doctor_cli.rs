@@ -119,3 +119,109 @@ fn doctor_renders_a_registry_problem_and_still_exits_zero() {
     assert!(human.contains("notes"), "{human}");
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// What wants attention is said in sentences that name the vault and the
+/// next step: a vault with no schema, and one whose `.norn` is a regular
+/// file, so its schema cannot be read. The machine report is the host's.
+#[test]
+fn doctor_explains_what_wants_attention_in_sentences() {
+    let (fixture, served, port, bearer) = host("cli-doctor-attention", "");
+    let bare = a_vault(&fixture, "bare");
+    assert_eq!(register(port, &bearer, "bare", &bare).status, 200);
+    let broken = a_vault(&fixture, "broken");
+    std::fs::write(broken.join(".norn"), "not a directory").unwrap();
+    assert_eq!(register(port, &bearer, "broken", &broken).status, 200);
+    // A read attaches each vault; the broken one may refuse it.
+    for name in ["bare", "broken"] {
+        norn_testkit::process::Run::new(&fixture.sandbox, &fixture.binary)
+            .args(["--port", &port.to_string(), "count", "--vault", name])
+            .wait()
+            .unwrap();
+    }
+    support::eventually("both vaults to want attention", || {
+        doctor_registry(port, &bearer)["roll_up"]["attention"]
+            .as_array()
+            .is_some_and(|attention| attention.len() == 2)
+    });
+    let native = doctor_registry(port, &bearer);
+    let kinds: Vec<&str> = native["roll_up"]["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|attention| attention["attention"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["advisory", "reload_failed"], "{native}");
+
+    let out = cli(&fixture, port, &["doctor", "--format", "json"], 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["registry"]["report"], native);
+
+    // Each command a next step names carries the --port this run gave, so
+    // it reaches the same host.
+    let command = format!("norn --port {port} ");
+    let human = cli(&fixture, port, &["doctor"], 0).stdout_text();
+    let attention: Vec<&str> = human
+        .lines()
+        .filter(|line| line.starts_with("Attention: "))
+        .collect();
+    assert_eq!(attention.len(), 2, "{human}");
+    assert!(
+        attention[0].starts_with("Attention: bare: The vault has no schema at .norn/schema.yaml")
+            && attention[0].ends_with(&format!(
+                "Run {command}init --vault bare to write a starter schema."
+            )),
+        "{human}"
+    );
+    // The roll-up does not say whether the vault serves, and this one does
+    // not: its first attach failed, so a reload is refused and a read is
+    // what picks the fix up. Both steps are named.
+    assert!(
+        attention[1]
+            .starts_with("Attention: broken: reload failed: the vault schema cannot be read")
+            && attention[1].contains("not a directory")
+            && attention[1].ends_with(&format!(
+                "Fix the schema. If the vault is serving, run {command}vault reload --vault \
+                 broken; if not, the next command that reads it picks the fix up."
+            )),
+        "{human}"
+    );
+    for line in attention {
+        assert!(!line.contains('{') && !line.contains("\"kind\""), "{line}");
+    }
+
+    // One vault's status says the same in its own lines.
+    let status = cli(&fixture, port, &["vault", "status", "--vault", "bare"], 0).stdout_text();
+    assert!(
+        status.contains("Warning: The vault has no schema at .norn/schema.yaml")
+            && status.contains(&format!("Run {command}init --vault bare ")),
+        "{status}"
+    );
+    // Status knows the broken vault is not serving, so it names the read
+    // alone: a reload would be refused.
+    let status = cli(&fixture, port, &["vault", "status", "--vault", "broken"], 0).stdout_text();
+    assert!(
+        status.contains("Last reload failed: the vault schema cannot be read")
+            && status.contains(
+                "Fix the schema. The vault is not serving, so the next command that reads it \
+                 picks the fix up."
+            )
+            && !status.contains("vault reload"),
+        "{status}"
+    );
+    // The untrusted state is the environment refusing: the index is sound,
+    // and the vault's own path is what failed.
+    assert!(
+        status.contains("State: untrusted. The system refused the work: ")
+            && status.contains("The index is sound.")
+            && !status.contains("files are sound"),
+        "{status}"
+    );
+    assert!(!status.contains('{'), "{status}");
+    let roll_up = cli(&fixture, port, &["vault", "status"], 0).stdout_text();
+    for text in [&human, &roll_up] {
+        for line in text.lines().filter(|line| line.contains("--vault")) {
+            assert!(line.contains(&command), "{line}");
+        }
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

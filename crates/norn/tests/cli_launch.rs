@@ -678,6 +678,52 @@ fn doctor_without_a_host_reports_the_installation_and_launches_nothing() {
         text(&out.stdout)
     );
 
+    // A TOML syntax error is several lines: the endpoint row shows them as
+    // lines, each continuation under the value, while the machine reason
+    // keeps the parser's text as it is.
+    let malformed = fresh.sandbox.work_dir().join("malformed.toml");
+    std::fs::write(&malformed, "[endpoint\nport=1").unwrap();
+    let config = ["--config", malformed.to_str().unwrap(), "doctor"];
+    let out = client(&fresh, &config);
+    assert_eq!(out.status.code(), Some(24), "{}", text(&out.stderr));
+    let human = text(&out.stdout);
+    assert!(!human.contains("\\u000a"), "{human}");
+    let row = human
+        .lines()
+        .position(|line| line.starts_with("Endpoint"))
+        .unwrap_or_else(|| panic!("{human}"));
+    let lines: Vec<&str> = human.lines().skip(row).collect();
+    assert!(
+        lines[0].contains("unresolved: ") && lines[0].contains("repair the TOML syntax"),
+        "{human}"
+    );
+    let column = lines[0].find("unresolved").unwrap();
+    let continuation: Vec<&str> = lines[1..]
+        .iter()
+        .take_while(|line| !line.is_empty())
+        .copied()
+        .collect();
+    assert!(continuation.len() >= 2, "{human}");
+    for line in &continuation {
+        assert!(
+            line.len() > column && line[..column].trim().is_empty(),
+            "a continuation starts under the value: {human}"
+        );
+    }
+    assert!(
+        continuation.iter().any(|line| line.contains("[endpoint")),
+        "{human}"
+    );
+    let out = client(&fresh, &[&config[..], &["--format", "json"]].concat());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let reason = report["installation"]["endpoint"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.contains("repair the TOML syntax") && reason.contains('\n'),
+        "{reason}"
+    );
+
     // A stopped host left its token behind: a refused connect that any other
     // command would answer with a launch.
     let fixture = Fixture::new("cli-doctor-offline");

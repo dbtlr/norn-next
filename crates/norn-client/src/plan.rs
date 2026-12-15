@@ -7,6 +7,7 @@ use norn_wire::{
 };
 use serde::Serialize;
 
+mod fault;
 mod view;
 use view::human;
 pub(super) use view::{apply_text, recovery, refusal};

@@ -363,6 +363,19 @@ norn doctor
 norn doctor --format json
 ```
 
+Each vault needing attention is one line: the vault, what happened in the
+host's own words, and the next step, such as running `norn init --vault NAME`
+for a vault with no schema. A command a next step names carries the
+`--config` and `--port` the command was run with, so it reaches the same
+host. For a control file that failed to load, the next step is to fix the
+file and then either run `norn vault reload --vault NAME`, if the vault is
+serving, or any command that reads the vault, if its first attach failed and
+a reload would be refused. `norn vault status --vault NAME` explains the same
+conditions in its state, control files, last reload and warning lines, and
+names only the step that applies to where the vault stands. A settings file
+that does not parse leaves the endpoint unresolved, and the endpoint row shows
+the parser's message on its own lines, each under the first.
+
 The host log check names the log's path and is `usable`, `not_created_yet`
 (no state directory or log yet, as on a first run, and no fault) or
 `unusable` with the reason, such as a state directory open to the group or
