@@ -2446,7 +2446,12 @@ tasks = ["find", "--eq", "type:task", "--eq", "project:$1"]
   settings file cannot be read or parsed, lookup reports that failure
   instead (exit 1).
 
-Loom hands an unknown root word and its arguments to the alias middleware.
+For an unknown command or a failed expansion, Loom reads `--format` on either
+side of the command word up to the first `--`. Both `json` and `jsonl` write
+one JSON line to stderr. An invalid format leaves the original failure in
+text. A routed command reports an invalid format as a usage error.
+
+Loom hands the unknown root word and its original arguments to the alias middleware.
 If it names an alias, the middleware expands the whole chain. The same
 application then parses the result with the original leading options.
 Only this final run dispatches.

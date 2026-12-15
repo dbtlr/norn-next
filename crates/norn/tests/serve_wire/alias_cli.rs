@@ -70,6 +70,39 @@ fn an_alias_keeps_a_spaced_value_whole_and_forwards_trailing_options() {
 }
 
 #[test]
+fn format_words_consumed_by_an_alias_remain_literal_in_the_routed_command() {
+    let (fixture, served, port, bearer) = host(
+        "cli-alias-literal",
+        r#"
+[client.aliases]
+flags = ["find", "--eq", "project:$1 $2 $3 $4"]
+"#,
+    );
+    let root = a_vault(&fixture, "notes");
+    fs::write(
+        root.join("flags.md"),
+        "---\nproject: '--format json -- --format=jsonl'\n---\n",
+    )
+    .unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let args = [
+        "flags",
+        "--format",
+        "json",
+        "--",
+        "--format=jsonl",
+        "--vault=notes",
+    ];
+    let out = cli(&fixture, port, &args, 0);
+    let text = out.stdout_text();
+    assert!(
+        text.lines().any(|line| line.trim() == "flags.md") && !text.contains("alpha.md"),
+        "{text}"
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
 fn an_alias_reaches_an_alias_whose_name_contains_a_dollar() {
     let (fixture, served, port, bearer) = host(
         "cli-alias-dollar",
@@ -213,6 +246,14 @@ broken = "find --eq type:task"
         ),
         (&["fnd"], "Unknown command"),
         (&["--timeout", "never", "pair", "a", "b"], "--timeout"),
+        (
+            &["--format", "yaml", "find"],
+            "Option \"--format\": Supply one of",
+        ),
+        (
+            &["pair", "type", "task", "--format=yaml"],
+            "Option \"--format\": Supply one of",
+        ),
     ] {
         let out = cli(&fixture, port, args, 2);
         let text = out.stderr_text();
@@ -222,6 +263,71 @@ broken = "find --eq type:task"
     match listener.accept() {
         Err(error) if error.kind() == ErrorKind::WouldBlock => {}
         other => panic!("an alias failure contacted the endpoint: {other:?}"),
+    }
+}
+
+#[test]
+fn machine_format_reports_one_local_error_for_unknown_commands_and_failed_aliases() {
+    let fixture = Fixture::new("cli-alias-format");
+    // Even a trailing --format and its value leave the third position missing.
+    fixture.write_settings(
+        r#"
+[client.aliases]
+spin = ["spin"]
+triple = ["find", "--eq", "$1:$2$3"]
+"#,
+    );
+    let listener = support::bind_unissued();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    for (word, code, message) in [
+        ("fnd", "unknown-command", "Unknown command \"fnd\""),
+        ("spin", "invalid-input", "Alias loop: spin → spin."),
+        ("triple", "invalid-input", "Alias triple needs 3 arguments."),
+    ] {
+        // An invalid format leaves the original unrouted error in text.
+        // A format after -- is just another argument.
+        let plain = cli(&fixture, port, &[word], 2).stderr_text();
+        assert!(
+            plain.starts_with("norn: ") && plain.contains(message),
+            "{plain}"
+        );
+        for args in [
+            [word, "--", "--format=json"],
+            [word, "--format", "yaml"],
+            ["--format", "yaml", word],
+        ] {
+            let out = cli(&fixture, port, &args, 2);
+            assert!(out.stdout.is_empty(), "{args:?}");
+            assert_eq!(out.stderr_text(), plain, "{args:?}");
+        }
+        for format in ["json", "jsonl"] {
+            let attached = format!("--format={format}");
+            for args in [
+                &["--format", format, word][..],
+                &[word, "--format", format],
+                &[&attached, word],
+                &[word, &attached],
+            ] {
+                let out = cli(&fixture, port, args, 2);
+                assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout_text());
+                let text = out.stderr_text();
+                assert_eq!(text.lines().count(), 1, "{args:?}: {text}");
+                assert!(text.ends_with('\n'), "{args:?}: {text}");
+                let value: Value = serde_json::from_slice(&out.stderr).unwrap();
+                let error = &value["error"];
+                assert_eq!(error["code"], code, "{args:?}: {value}");
+                assert_eq!(error["exitCode"], 2, "{args:?}: {value}");
+                assert!(
+                    error["message"].as_str().unwrap().contains(message),
+                    "{args:?}: {value}"
+                );
+            }
+        }
+    }
+    match listener.accept() {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("a routing failure contacted the endpoint: {other:?}"),
     }
 }
 

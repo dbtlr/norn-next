@@ -252,10 +252,10 @@ pub fn run(
     let expansion = Arc::new(alias::Expansion::default());
     let app = Application::new("norn")
         .plugins((
+            norn_console::format(),
             expansion.plugin(),
             routing,
             norn_console::help(),
-            norn_console::format(),
             norn_console::interaction(),
             norn_console::refusals(),
             no_vault_hints(),
