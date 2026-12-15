@@ -1099,6 +1099,7 @@ pub(crate) fn plan_structure_document(
     *blocks = blocks_of(&scan);
     appended(tags, scan.tags(), |tag| map_tag(tag, TagSource::Body));
     drop(scan);
+    facts.body_facts_derived = origin.column == 1;
     plan_tag_facet(&facts.path, facts, declared.schema())
 }
 
@@ -2021,6 +2022,8 @@ mod tests {
             DocumentFacts::new(document_path, hash, document.body(), bytes.len() as u64)
                 .with_frontmatter(document.frontmatter().map(map_value), model);
         facts.body_offset = document.body_start() as u64;
+        facts.body_facts_derived =
+            norn_text::SourceSpan::at(source, document.body_start()).column == 1;
         facts.frontmatter_diagnostic_count = document
             .diagnostics()
             .iter()
