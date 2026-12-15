@@ -410,7 +410,9 @@ finish = ["mark", "$1", "--yes"]
 
 `norn tasks "Release notes" --limit 5` keeps the project name together and
 forwards `--limit 5`. Use `$1` through `$9` without gaps and `$$` for a literal
-dollar sign. Each link in a chain uses its own arguments. Built-in names take
+dollar sign; a `$` before anything else is itself. The first element reads
+the same way, so `cash$$flow` and `cash$flow` both name the alias `cash$flow`,
+but it takes no positional reference: a target stays fixed. Each link in a chain uses its own arguments. Built-in names take
 precedence. The CLI reports loops before contacting the host.
 
 **An alias that includes `--yes` can write without prompting.** Here,

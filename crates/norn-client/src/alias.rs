@@ -141,12 +141,17 @@ pub(crate) fn expand<'a>(
         let Some((target, elements)) = definition.split_first() else {
             return Err(AliasError::Empty(alias.to_owned()));
         };
-        if target.is_empty() || target.starts_with('-') || target.contains('$') {
-            return Err(AliasError::Target {
-                alias: alias.to_owned(),
-                target: target.clone(),
-            });
-        }
+        let written = target;
+        let target = match resolve_target(written) {
+            Some(name) if !name.is_empty() && !name.starts_with('-') => name,
+            _ => {
+                return Err(AliasError::Target {
+                    alias: alias.to_owned(),
+                    target: written.clone(),
+                });
+            }
+        };
+        let target = &target;
         let needed = positions(alias, elements)?;
         if args.len() < needed {
             return Err(AliasError::Missing {
@@ -189,6 +194,21 @@ pub(crate) fn expand<'a>(
         words.remove(0);
         args = words;
     }
+}
+
+/// The name a definition's first element spells, read by the escape rule
+/// of every other element: `$$` is a literal `$` and a `$` before anything
+/// else is itself. `None` when the element holds a positional reference,
+/// because a target stays fixed.
+fn resolve_target(element: &str) -> Option<String> {
+    let mut name = String::with_capacity(element.len());
+    for piece in pieces(element) {
+        match piece {
+            Piece::Text(text) => name.push_str(text),
+            Piece::Position(_) => return None,
+        }
+    }
+    Some(name)
 }
 
 /// The highest position `elements` reference, after checking every lower
@@ -543,6 +563,58 @@ mod tests {
             let text = message(&[("bad", definition)], &["bad", "x"]);
             assert!(text.contains(expected), "{definition:?}: {text}");
         }
+    }
+
+    #[test]
+    fn a_target_reads_dollars_as_every_other_element_does() {
+        // `$$` and a lone `$` both spell the alias named `cash$flow`.
+        for written in ["cash$$flow", "cash$flow"] {
+            let entries: &[(&str, &[&str])] = &[
+                ("cash", &[written, "x"]),
+                ("cash$flow", &["count", "--all"]),
+            ];
+            assert_eq!(
+                run(entries, &["cash", "y"]).unwrap(),
+                words(&["count", "--all", "x", "y"]),
+                "{written}"
+            );
+        }
+        // A trailing dollar and a dollar before a non-digit stay literal.
+        let entries: &[(&str, &[&str])] = &[("a", &["b$"]), ("b$", &["find"]), ("c", &["d$x"])];
+        assert_eq!(run(entries, &["a"]).unwrap(), words(&["find"]));
+        assert!(message(entries, &["c"]).contains("neither a command nor an alias"));
+    }
+
+    #[test]
+    fn a_chain_and_a_loop_run_through_a_dollar_name() {
+        let chain: &[(&str, &[&str])] = &[
+            ("one", &["t$$wo"]),
+            ("t$wo", &["thr$ee", "$1"]),
+            ("thr$ee", &["find", "--eq"]),
+        ];
+        assert_eq!(
+            run(chain, &["one", "v"]).unwrap(),
+            words(&["find", "--eq", "v"])
+        );
+        let looped: &[(&str, &[&str])] = &[("a$b", &["c"]), ("c", &["a$$b"])];
+        assert_eq!(
+            message(looped, &["c"]),
+            "Alias loop: c → a$b → c. Change one alias to name a command."
+        );
+    }
+
+    #[test]
+    fn a_positional_reference_in_a_target_is_still_refused() {
+        for written in ["$1", "find$1", "a$$$1"] {
+            let text = message(&[("bad", &[written, "x"])], &["bad", "y"]);
+            assert!(
+                text.contains(&format!("\"{written}\"")) && text.contains("starts with"),
+                "{written}: {text}"
+            );
+        }
+        // An escaped dollar before a digit is a literal, not a reference.
+        let entries: &[(&str, &[&str])] = &[("a", &["b$$1"]), ("b$1", &["find"])];
+        assert_eq!(run(entries, &["a"]).unwrap(), words(&["find"]));
     }
 
     #[test]
