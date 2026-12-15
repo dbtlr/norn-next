@@ -5,7 +5,7 @@
 //! projection, a nested collection or body shown by its size. There is no
 //! bare paths format; a script reads `--format jsonl`.
 use super::dispatch::Client;
-use super::grammar::{Filters, Order, PageRequest, Paging, Projection};
+use super::grammar::{FIELD_FLAG_HELP, Filters, Order, PageRequest, Paging, Projection};
 use super::reads::{self, Shown, continuation, field_text, notes};
 use super::reads::{FILTER_HELP, SELECT_HELP};
 use super::select::VaultOption;
@@ -63,7 +63,8 @@ impl Find {
 pub(super) fn command(client: Client) -> Command<Find, ValueResult<Shown<FindReport>>> {
     let help = HelpCommandFacts::new()
         .details(format!(
-            "{SELECT_HELP} {FILTER_HELP} --col adds a column, field:NAME names a field \
+            "{SELECT_HELP} {FILTER_HELP} {FIELD_FLAG_HELP} \
+            --col adds a column, field:NAME names a field \
             that shares a column's name, and --all-cols projects every column. Rows are \
             in path order unless --sort names path or a field. One invocation returns \
             one page. Use --cursor for the next."
@@ -256,5 +257,17 @@ mod tests {
             columns.iter().filter_map(label).collect::<Vec<_>>(),
             ["field:due", "links"]
         );
+    }
+
+    #[tokio::test]
+    async fn field_equality_spellings_build_the_same_find_request() {
+        crate::grammar::tests::check_field_equality(&["find"], |inputs: Find, vault, predicate| {
+            let (query, _) = inputs.query().unwrap();
+            assert_eq!(
+                query(vault.clone()),
+                FindParams::new(vault).with_predicates([predicate])
+            );
+        })
+        .await;
     }
 }

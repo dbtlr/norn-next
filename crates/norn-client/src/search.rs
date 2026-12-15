@@ -16,7 +16,7 @@
 //! they would be without the option. The client reconstructs nothing.
 use super::dispatch::Client;
 use super::find::{cell, header, label};
-use super::grammar::{Filters, PageRequest, Paging, Projection};
+use super::grammar::{FIELD_FLAG_HELP, Filters, PageRequest, Paging, Projection};
 use super::reads::{self, FILTER_HELP, SELECT_HELP, Shown, continuation, notes};
 use super::select::VaultOption;
 use super::usage;
@@ -150,7 +150,8 @@ pub(super) fn command(client: Client) -> Command<Search, ValueResult<Shown<Searc
             "{SELECT_HELP} A bare search ranks with every rung the vault enables. --mode \
             lexical ranks by full text, --mode semantic by vectors, and --mode hybrid by \
             every enabled rung. --no-lexical and --no-vector leave a rung out of the \
-            enabled rungs; combining either with --mode exits 2. {FILTER_HELP} --col adds a column \
+            enabled rungs; combining either with --mode exits 2. {FILTER_HELP} {FIELD_FLAG_HELP} \
+            --col adds a column \
             to each hit. --explain shows how each returned hit's score was reached, \
             without changing any score, order or cursor. One invocation returns one \
             page. Use --cursor for the next."
@@ -468,5 +469,20 @@ mod tests {
             let refusal = message(floored.query().err().expect("a refusal"));
             assert!(refusal.contains("--min-score"), "{bad}: {refusal}");
         }
+    }
+
+    #[tokio::test]
+    async fn field_equality_spellings_build_the_same_search_request() {
+        crate::grammar::tests::check_field_equality(
+            &["search", "release"],
+            |inputs: Search, vault, predicate| {
+                let (query, _) = inputs.query().unwrap();
+                assert_eq!(
+                    query(vault.clone()),
+                    SearchParams::new(vault, "release").with_predicates([predicate])
+                );
+            },
+        )
+        .await;
     }
 }

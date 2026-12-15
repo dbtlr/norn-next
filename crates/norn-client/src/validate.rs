@@ -4,7 +4,7 @@
 //! Exit 4 reports a matching error. An unsatisfied part takes precedence with
 //! exit 3. Both outcomes preserve the report.
 use super::dispatch::Client;
-use super::grammar::{Filters, Findings, PageRequest, Paging};
+use super::grammar::{FIELD_FLAG_HELP, Filters, Findings, PageRequest, Paging};
 use super::reads::{self, FILTER_HELP, SELECT_HELP, continuation, notes};
 use super::select::VaultOption;
 use super::usage;
@@ -77,7 +77,8 @@ impl Validate {
 pub(super) fn command(client: Client) -> Command<Validate, ValueResult<Answer>> {
     let help = HelpCommandFacts::new()
         .details(format!(
-            "{SELECT_HELP} {FILTER_HELP} Use --kind, --severity and --rule to narrow \
+            "{SELECT_HELP} {FILTER_HELP} {FIELD_FLAG_HELP} \
+            Use --kind, --severity and --rule to narrow \
             the findings. Exit 4 means at least one matching error exists on any page. \
             Exit 3 means the host could not honor part of the request, even if it also \
             found errors. Both exits preserve the report. Use --cursor for the next \
@@ -294,5 +295,20 @@ mod tests {
             let text = message(error);
             assert!(text.contains(expected), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn field_equality_spellings_build_the_same_validate_request() {
+        crate::grammar::tests::check_field_equality(
+            &["validate"],
+            |inputs: Validate, vault, predicate| {
+                let query = inputs.query().unwrap();
+                assert_eq!(
+                    query(vault.clone()),
+                    ValidateParams::new(vault).with_predicates([predicate])
+                );
+            },
+        )
+        .await;
     }
 }

@@ -89,10 +89,22 @@ vault containing `DIR`. Use `describe` to inspect the available fields,
 
 ```sh
 norn --vault notes describe --facets observed_field
-norn --vault notes find --eq type:note --col status --limit 20
+norn --vault notes find --type note --col status --limit 20
 norn --vault notes get 'projects/plan#Next steps'
 norn --vault notes get projects/plan --collection links --limit 10
 ```
+
+After `find`, `count`, `search` or `validate`, write `--FIELD VALUE` or
+`--FIELD=VALUE` for literal equality. For example, `--type note`, `--type=note`,
+`--eq type:note` and `--where type=note` all select the same documents.
+Repeat filters to require every one. An unknown field returns an unsatisfied
+answer (exit 3). A missing value exits 2 before any request. Attach values
+that start with a hyphen, as in `--status=-draft`.
+
+Command and global options take precedence. Use `--eq tag:work` for a field
+named `tag` and `--eq fields:x` for the reserved name `fields`. Use `--where`
+for names containing a colon. Only `--where` reads brackets as a list.
+For `set` and `repair`, use explicit filters such as `--eq` and `--where`.
 
 Use `--col field:body` for a frontmatter field named `body`. The built-in
 `--col body` selects document text. When a body or nested collection is
@@ -132,7 +144,7 @@ field named `tag`.
 
 ```sh
 norn --vault notes count --by status
-norn -C ~/notes count --by status --eq type:article --format json
+norn -C ~/notes count --by status --type=article --format json
 ```
 
 Repeat `--where KEY=VALUE` to require every filter. Use a nonempty,
@@ -283,7 +295,7 @@ one document. Each rewritten link keeps its own anchor, title and embed marker.
 ## Repair findings
 
 `repair` plans one batch of fixes. Narrow the selection with the same
-document filters, `--kind`, `--severity` and `--rule` as `validate`. The
+explicit document filters, `--kind`, `--severity` and `--rule` as `validate`. The
 host refuses an unsupported selection before planning any changes.
 
 ```sh

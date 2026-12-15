@@ -13,15 +13,15 @@ const SCHEMA: &str = "version: 1\nrules:\n  notes:\n    severity: warning\n    m
     {frontmatter: {type: note}}\n    required:\n      status:\n  tasks:\n    severity: error\n    \
     match: {frontmatter: {type: task}}\n    required:\n      status:\n";
 
-fn served_findings(label: &str) -> (Fixture, Served, u16, String) {
+pub(super) fn served_findings(label: &str) -> (Fixture, Served, u16, String) {
     let (fixture, served, port, bearer) = host(label, "");
     let root = fixture.sandbox.work_dir().join("notes");
     std::fs::create_dir_all(root.join(".norn")).unwrap();
     std::fs::write(root.join(".norn/schema.yaml"), SCHEMA).unwrap();
     for (path, text) in [
-        ("a-note.md", "---\ntype: note\n---\n# A\n"),
+        ("a-note.md", "---\ntype: note\n---\n# A\nRelease plan\n"),
         ("b-note.md", "---\ntype: note\n---\n# B\n"),
-        ("z-task.md", "---\ntype: task\n---\n# Z\n"),
+        ("z-task.md", "---\ntype: task\n---\n# Z\nRelease task\n"),
         ("c-link.md", "---\ntype: page\n---\nSee [[nowhere]].\n"),
     ] {
         std::fs::write(root.join(path), text).unwrap();

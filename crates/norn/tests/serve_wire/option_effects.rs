@@ -681,6 +681,13 @@ fn help_lists_the_same_options_short_and_long_and_describes_a_shared_option_once
             facts.long_help.starts_with(&format!("norn {path} · ")),
             "`{path}`"
         );
+        let accepts_fields = matches!(path.as_str(), "find" | "count" | "search" | "validate");
+        assert_eq!(
+            facts.long_help.contains("--type=note"),
+            accepts_fields,
+            "`{path}` must teach shorthand exactly where it works"
+        );
+        assert!(!facts.long_help.contains("--fields"), "`{path}`");
         for (option, description) in &facts.described {
             if DESCRIBED_DIFFERENTLY.contains(&option.as_str()) {
                 continue;
@@ -693,7 +700,7 @@ fn help_lists_the_same_options_short_and_long_and_describes_a_shared_option_once
             }
         }
     }
-    // Options that do not exist are not in help.
+    // A free field such as type is an example, never a declared option.
     for stale in ["fields", "paths", "type"] {
         assert!(
             !graph

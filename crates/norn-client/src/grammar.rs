@@ -25,7 +25,9 @@
 //! fetched to check a field name: the host reports an unknown one as an
 //! unsatisfied part.
 
-use loomcli_core::{Error, Inputs};
+use std::ffi::OsString;
+
+use loomcli_core::{Error, Inputs, OptionClaim, Plugin};
 use norn_wire::{
     Column, Cursor, Direction, FindingKind, GroupKey, Predicate, ResolutionTarget, Severity, Sort,
     SortKey,
@@ -33,6 +35,36 @@ use norn_wire::{
 use serde_json::Value;
 
 use super::usage;
+
+pub(crate) const FIELD_FLAG_HELP: &str = "Use --FIELD VALUE for literal equality. \
+    Both --type note and --type=note mean --eq type:note. Command and global options \
+    take precedence. Use --eq tag:work for a field named tag. An unknown field \
+    makes the request unsatisfied (exit 3).";
+
+/// Only the four reads accept free field names. Loom offers an undeclared
+/// long option here after routing and checks the value before applying the
+/// replacement. Keep the native word intact for the same decoding as `--eq`.
+pub(crate) fn field_flags() -> Plugin {
+    Plugin::new("norn/field-flags").on_unknown_option(|option| {
+        let [command] = option.path else {
+            return Ok(None);
+        };
+        if !matches!(command.as_str(), "find" | "count" | "search" | "validate") {
+            return Ok(None);
+        }
+        // A colon in the name would silently change the key at the first
+        // FIELD:VALUE split. Such keys can still be written with `--where`.
+        let field = &option.spelling[2..];
+        if field == "fields" || field.contains(':') || field.contains(char::is_control) {
+            return Ok(None);
+        }
+        let mut word = OsString::from(format!("--eq={field}:"));
+        if let Some(value) = option.value {
+            word.push(value);
+        }
+        Ok(Some(OptionClaim::string().remap([word])))
+    })
+}
 
 /// The conjunction a request filters by. Repeat any option to add a part.
 #[derive(Inputs)]
@@ -492,6 +524,88 @@ pub(crate) mod tests {
             .failure()
             .map(|failure| failure.message().to_owned())
             .unwrap_or_default()
+    }
+
+    /// Run the command's actual Inputs through Loom and check the typed query
+    /// before any host could answer two different predicates with the same rows.
+    pub(crate) async fn check_field_equality<I: Inputs>(
+        command: &[&str],
+        check: fn(I, norn_wire::VaultAddress, Predicate),
+    ) {
+        use loomcli_core::{Application, Command, Context};
+        use norn_wire::{VaultAddress, VaultName};
+
+        let app = Application::new("norn").plugins([field_flags()]).command(
+            Command::new(command[0])
+                .inputs::<I>()
+                .action(move |ctx: Context<I>| async move {
+                    let vault = VaultAddress::name(VaultName::new("notes").unwrap());
+                    check(ctx.inputs, vault, Predicate::equal_to("type", "note"));
+                    Ok(())
+                }),
+        );
+        for filter in [
+            &["--eq", "type:note"][..],
+            &["--where", "type=note"],
+            &["--type", "note"],
+            &["--type=note"],
+        ] {
+            let argv = command.iter().chain(filter).map(OsString::from).collect();
+            let exit = app.run(norn_console::options_with_argv(argv)).await;
+            assert_eq!(exit.get(), 0, "{command:?} {filter:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn field_flags_feed_the_same_ordered_literal_predicates_as_explicit_equality() {
+        use loomcli_core::{Application, Command, Context};
+
+        let app = Application::new("norn")
+            .plugins([field_flags()])
+            .globals::<crate::Globals>()
+            .command(Command::new("find").inputs::<Filters>().action(
+                |ctx: Context<Filters>| async move {
+                    assert_eq!(ctx.globals::<crate::Globals>()?.port, Some(4100));
+                    assert_eq!(
+                        ctx.inputs.predicates()?,
+                        [
+                            Predicate::equal_to("type", "note"),
+                            Predicate::equal_to("tag", "literal"),
+                            Predicate::equal_to("type", "[draft,review]"),
+                            Predicate::equal_to("port", "001"),
+                            Predicate::equal_to("fields", "true"),
+                            Predicate::equal_to("Project-ID", " -a:b=c "),
+                            Predicate::equal_to("status", "-draft"),
+                            Predicate::equal_to("empty", ""),
+                            Predicate::tag("work"),
+                        ]
+                    );
+                    Ok(())
+                },
+            ));
+        let argv = [
+            "find",
+            "--type",
+            "note",
+            "--tag",
+            "work",
+            "--eq",
+            "tag:literal",
+            "--type=[draft,review]",
+            "--port",
+            "4100",
+            "--eq",
+            "port:001",
+            "--eq",
+            "fields:true",
+            "--Project-ID",
+            " -a:b=c ",
+            "--status=-draft",
+            "--empty=",
+        ];
+        let options =
+            norn_console::options_with_argv(argv.into_iter().map(OsString::from).collect());
+        assert_eq!(app.run(options).await.get(), 0);
     }
 
     #[test]

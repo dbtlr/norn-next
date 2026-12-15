@@ -168,7 +168,7 @@ fn every_command_line_in_the_skill_and_the_guide_parses_against_the_grammar() {
     let fixture = Fixture::new("skill-parse");
     let port = free_port().to_string();
     for wrong in [
-        &["find", "--no-such-option", "x"][..],
+        &["describe", "--no-such-option", "x"][..],
         &["no-such-command"][..],
         &["find", "--where", "status=[]"][..],
     ] {
@@ -255,13 +255,22 @@ fn the_skill_and_the_root_help_name_exactly_the_commands_the_graph_declares() {
         );
     }
 
+    assert!(
+        cli_graph::examples(&skill).iter().any(|example| {
+            example
+                .args
+                .windows(2)
+                .any(|pair| pair == ["--type", "note"])
+        }),
+        "teach field equality in a runnable example"
+    );
+
     // Terms from the tool this one replaced stay out of the skill.
     for stale in [
         "--fields",
         "norn config",
         "norn cache",
         "norn audit",
-        "--type note",
         "--paths",
     ] {
         assert!(!skill.contains(stale), "the skill teaches `{stale}`");
