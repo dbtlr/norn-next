@@ -1310,7 +1310,11 @@ fn upsert(
                 .map_err(|error| error::sql("probing stored body link line", error))?
                 .map(|old_line| line as i64 - old_line)
         } else {
-            Some(0)
+            // When the incoming document holds no headings, blocks, or body
+            // links, fall back to a full fact replacement (still skipping
+            // `documents.body` / FTS5 via `UpdateDocumentMetadata`) so no
+            // unexpected stored body rows can ever survive.
+            None
         };
         line_delta.map(|delta_line| (delta_line, delta_offset))
     } else {

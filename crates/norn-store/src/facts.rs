@@ -308,10 +308,14 @@ pub struct DocumentFacts {
     pub tags: Vec<TagFact>,
     /// Whether `headings`, `blocks`, body `links` (`field.is_none()`), and body
     /// `tags` (`TagSource::Body`) were derived deterministically from `body`
-    /// under the current derivation version (so an in-place rewrite with an
-    /// unchanged `body_hash` may preserve/shift stored body facts and skip
-    /// redundant anchor probes and unchanged outgoing link re-decision).
-    /// Defaults to `false` for manually constructed `DocumentFacts`.
+    /// under the store's `DERIVATION_VERSION` — and all prior readable rows in
+    /// the store satisfy that same derivation contract (which `Store::open`
+    /// enforces via `DERIVATION_VERSION` and construction enforces via
+    /// `Step::Structure` before admitting `Change::Upsert`). When `true`, an
+    /// in-place rewrite with an unchanged `body_hash` and non-empty body facts
+    /// may preserve/shift stored body facts and skip redundant anchor probes
+    /// and unchanged outgoing link re-decision. Defaults to `false` for
+    /// manually constructed `DocumentFacts`.
     pub body_facts_derived: bool,
     /// The field rows `frontmatter` derives. Private, and set with
     /// `frontmatter` through [`DocumentFacts::with_frontmatter`] alone, so the

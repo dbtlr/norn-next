@@ -52,9 +52,14 @@ use crate::derivation::{
 };
 use crate::evidence::count_rule_work;
 
-/// Upper bound on total body bytes carried in pre-derived post-state plans
-/// from staging to changeset commit so bulk edits stay memory-bounded.
+/// Upper bound on total retained budget (body bytes plus per-plan struct/map
+/// overhead) carried in pre-derived post-state plans from staging to changeset
+/// commit so bulk edits — including many empty files — stay memory-bounded.
 pub(super) const PRE_DERIVED_BODY_CAP: usize = 4 * 1024 * 1024;
+
+/// Fixed per-plan memory charge applied beside `bytes.len()` so empty
+/// documents cannot bypass [`PRE_DERIVED_BODY_CAP`].
+const PRE_DERIVED_PLAN_OVERHEAD: usize = 1024;
 
 /// A post-state derivation produced during schema judgment and reused by
 /// changeset commit after disk read-back confirms the published hash.
@@ -152,9 +157,10 @@ pub(super) fn judge_after(
     retain_plan: bool,
     retained_bytes: &mut usize,
 ) -> (Judged, Option<PreDerived>) {
+    let cost = bytes.len().saturating_add(PRE_DERIVED_PLAN_OVERHEAD);
     let within_cap = retain_plan
         && retained_bytes
-            .checked_add(bytes.len())
+            .checked_add(cost)
             .is_some_and(|total| total <= PRE_DERIVED_BODY_CAP);
     if !within_cap {
         return (judge(path, bytes, declared, case), None);
@@ -174,7 +180,7 @@ pub(super) fn judge_after(
         violations: plan.findings.iter().map(Violation::of).collect(),
     };
     let pre = if matches!(plan.change, Some(norn_store::Change::Upsert(_))) {
-        *retained_bytes += bytes.len();
+        *retained_bytes += cost;
         Some(PreDerived { hash, case, plan })
     } else {
         None
