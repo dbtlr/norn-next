@@ -10708,6 +10708,8 @@ fn dispatch_followup<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) {
     match result {
         Ok(()) => {}
         Err(mpsc::TrySendError::Full(job)) => {
+            #[cfg(feature = "evidence")]
+            DISPATCH_DEFERRALS.fetch_add(1, Ordering::Relaxed);
             if let Some(entry) = entry {
                 let mut state = entry.gate.lock().expect("entry gate poisoned");
                 state.claim.free_slot(epoch);
