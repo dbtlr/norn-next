@@ -2172,8 +2172,6 @@ pub(crate) fn write_finding(
     finding: &FindingFacts,
 ) -> Result<(), StoreError> {
     #[cfg(feature = "induced-failure")]
-    let _timing = norn_db::profiling::span("store.write_finding");
-    #[cfg(feature = "induced-failure")]
     let metadata_timing = norn_db::profiling::span("store.finding_metadata");
     let generation = norn_db::meta::next_generation(transaction)?;
     let fingerprint: String =
@@ -2181,7 +2179,21 @@ pub(crate) fn write_finding(
             .unwrap_or_default();
     #[cfg(feature = "induced-failure")]
     drop(metadata_timing);
-    let rule_set = cited_rule_set(transaction, &fingerprint, &finding.rules)?;
+    write_finding_stamped(transaction, finding, &fingerprint, generation)
+}
+
+/// Write a finding using a caller-supplied schema fingerprint and write
+/// generation, amortizing `meta` reads and generation increments across a
+/// finding batch within one transaction.
+pub(crate) fn write_finding_stamped(
+    transaction: &Connection,
+    finding: &FindingFacts,
+    fingerprint: &str,
+    generation: i64,
+) -> Result<(), StoreError> {
+    #[cfg(feature = "induced-failure")]
+    let _timing = norn_db::profiling::span("store.write_finding");
+    let rule_set = cited_rule_set(transaction, fingerprint, &finding.rules)?;
     let value = finding.value.as_deref().map(crate::hash::value_head);
 
     // Each statement is cached: a changeset's re-decision files a finding per
@@ -2211,7 +2223,7 @@ pub(crate) fn write_finding(
         })
         .map_err(|error| error::sql("writing a finding", error))?;
 
-    {
+    if !finding.candidates.is_empty() {
         let mut insert = transaction
             .prepare_cached(WriteStatement::InsertFindingCandidate.sql())
             .map_err(|error| error::sql("preparing a candidate write", error))?;
@@ -2227,7 +2239,7 @@ pub(crate) fn write_finding(
         }
     }
 
-    {
+    if !finding.class_keys.is_empty() {
         let mut insert = transaction
             .prepare_cached(WriteStatement::InsertFindingClass.sql())
             .map_err(|error| error::sql("preparing a finding class write", error))?;
@@ -2238,7 +2250,7 @@ pub(crate) fn write_finding(
         }
     }
 
-    {
+    if !finding.path_keys.is_empty() {
         let mut insert = transaction
             .prepare_cached(WriteStatement::InsertFindingPath.sql())
             .map_err(|error| error::sql("preparing a finding path write", error))?;
@@ -2260,7 +2272,7 @@ pub(crate) fn write_finding(
             .map_err(|error| error::sql("indexing an unreadable directory", error))?;
     }
 
-    {
+    if !finding.rules.is_empty() {
         let mut insert = transaction
             .prepare_cached(WriteStatement::InsertFindingRule.sql())
             .map_err(|error| error::sql("preparing a finding rule write", error))?;

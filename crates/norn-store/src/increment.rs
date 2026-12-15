@@ -345,14 +345,18 @@ pub(crate) fn apply(
     // lands between the comparisons below and the writes they admit.
     let pinned: Option<String> =
         norn_db::meta::get_meta(&transaction, ddl::meta::VAULT_SCHEMA_FINGERPRINT)?;
+    let schema_generation: i64 =
+        norn_db::meta::get_meta(&transaction, ddl::meta::VAULT_SCHEMA_GENERATION)?.unwrap_or(0);
     refuse_a_declaration_the_store_does_not_pin(declared, pinned.as_deref())?;
 
     let mut tally = Tally::default();
     let mut generation = None;
+    let mut any_written_links_changed = false;
     if let Some(first) = first {
         let stamp = norn_db::meta::next_generation(&transaction)?;
         generation = Some(stamp);
         let mut statements = Statements::prepare(&transaction)?;
+        let mut unchanged_links_paths: Vec<DocumentPath> = Vec::new();
         for (index, change) in std::iter::once(first).chain(entries).enumerate() {
             if (matches!(change, Change::Named { .. })
                 && !matches!(
@@ -382,6 +386,11 @@ pub(crate) fn apply(
                     &mut tally,
                     step.is_some(),
                 )?;
+                // `beneath_unlistable` populates `affected_classes` and stamps
+                // withheld document rows with `stamp`; keep `written_generation`
+                // populated so `redecide` discards standing class findings
+                // (`f.generation < stamp`) and stays coherent with mixed entries.
+                any_written_links_changed = true;
                 continue;
             }
             let subject = subject(&change);
@@ -406,7 +415,7 @@ pub(crate) fn apply(
             }
             let applied = match &change {
                 Change::FileBirth { path } => statements
-                    .upsert_file
+                    .upsert_file()?
                     .execute(params![
                         path.as_str(),
                         path.suffix_key(),
@@ -419,7 +428,7 @@ pub(crate) fn apply(
                     .map(|_| Reach::Neighborhood)
                     .map_err(|error| error::sql("writing a vault file", error)),
                 Change::FileDeath { path } => statements
-                    .delete_file
+                    .delete_file()?
                     .execute(params![path.as_str()])
                     .map(|_| Reach::Neighborhood)
                     .map_err(|error| error::sql("deleting a vault file", error)),
@@ -455,6 +464,7 @@ pub(crate) fn apply(
                             upsert(
                                 &mut statements,
                                 stamp,
+                                schema_generation,
                                 recorded_at,
                                 facts,
                                 admitting,
@@ -474,7 +484,10 @@ pub(crate) fn apply(
                         .map_err(|e| error::sql("ending requeue progress", e))?;
                     transaction.execute("DELETE FROM temp.construction_progress WHERE document = (SELECT id FROM documents WHERE path = ?1)", [path.as_str()])
                         .map_err(|e| error::sql("ending construction progress", e))?;
-                    let removed = statements.delete_document.query_row([path.as_str()], |_| Ok(())).optional()
+                    let removed = statements
+                        .delete_document()?
+                        .query_row([path.as_str()], |_| Ok(()))
+                        .optional()
                         .map_err(|e| error::sql("deleting a construction document", e))?;
                     tally.documents_deleted += u64::from(removed.is_some());
                     Ok(Reach::Neighborhood)
@@ -490,12 +503,21 @@ pub(crate) fn apply(
                 .map(|()| Reach::Neighborhood),
             }
             .and_then(|reach| {
-                discard_the_subject(
-                    &mut statements.discard_subject,
-                    subject,
-                    &mut tally.directories,
-                )
-                .map(|discarded| (reach, discarded))
+                let discarded = if matches!(reach, Reach::UnchangedLinks) {
+                    let params = link_health_kind_params(subject);
+                    request::collect_discarded_directories(
+                        statements.discard_subject_non_link()?,
+                        params_from_iter(params),
+                        &mut tally.directories,
+                    )?
+                } else {
+                    discard_the_subject(
+                        statements.discard_subject()?,
+                        subject,
+                        &mut tally.directories,
+                    )?
+                };
+                Ok((reach, discarded))
             });
             if step.is_some()
                 && let Change::Unreadable { path } = &change
@@ -512,9 +534,12 @@ pub(crate) fn apply(
             // in-place rewrite that moved no anchor value names neither: no
             // link another document holds reads anything it moved, so the
             // subject discard above and the re-decision of its own links are
-            // all it owes ([`Reach`]).
+            // all it owes ([`Reach`]). When its own links are also unchanged,
+            // outgoing link-health findings stay intact unless another entry in
+            // the same changeset triggers written-link re-decision.
             match reach {
                 Reach::Neighborhood => {
+                    any_written_links_changed = true;
                     tally
                         .affected_classes
                         .insert(subject.class_key_in(class_space));
@@ -523,6 +548,7 @@ pub(crate) fn apply(
                         .insert(subject.path_key_in(class_space));
                 }
                 Reach::Anchors(moved) => {
+                    any_written_links_changed = true;
                     for key in crate::link::keys_naming(subject, class_space) {
                         tally
                             .anchor_moves
@@ -531,7 +557,12 @@ pub(crate) fn apply(
                             .extend(moved.iter().cloned());
                     }
                 }
-                Reach::OwnLinks => {}
+                Reach::OwnLinks => {
+                    any_written_links_changed = true;
+                }
+                Reach::UnchangedLinks => {
+                    unchanged_links_paths.push(subject.clone());
+                }
             }
 
             // The point a changeset can be torn at, and the only one: between
@@ -540,8 +571,26 @@ pub(crate) fn apply(
             #[cfg(feature = "induced-failure")]
             crate::faults::abort_if_the_changeset_is_torn(index as u64 + 1);
         }
-        let discarded =
-            discard_affected_paths(&mut statements.discard_path, &tally.affected_paths)?;
+        // If another entry in the same changeset requires written-link
+        // re-decision over `generation`, clear link findings for the
+        // unchanged-links entries too so `redecide` can re-judge every
+        // document stamped with `generation` without colliding on
+        // `findings_one_per_link`.
+        if any_written_links_changed {
+            for path in &unchanged_links_paths {
+                let params = link_health_kind_params(path);
+                tally.findings_discarded += request::collect_discarded_directories(
+                    statements.discard_subject_link_only()?,
+                    params_from_iter(params),
+                    &mut tally.directories,
+                )?;
+            }
+        }
+        let discarded = if tally.affected_paths.is_empty() {
+            0
+        } else {
+            discard_affected_paths(statements.discard_path()?, &tally.affected_paths)?
+        };
         tally.findings_discarded += discarded;
     }
 
@@ -560,14 +609,24 @@ pub(crate) fn apply(
     // changed, and the re-decision discards the findings under each class it
     // changed before it files one in that class.
     let run_health = !store.link_health_deferred;
-    let redecided = if run_health && (generation.is_some() || !tally.directories.is_empty()) {
+    let written_generation = if any_written_links_changed {
+        generation
+    } else {
+        None
+    };
+    let needs_health = written_generation.is_some()
+        || !tally.affected_classes.is_empty()
+        || !tally.affected_paths.is_empty()
+        || !tally.directories.is_empty()
+        || !tally.anchor_moves.is_empty();
+    let redecided = if run_health && needs_health {
         #[cfg(feature = "induced-failure")]
         let _timing = norn_db::profiling::span("store.link_health");
         health::redecide(
             &transaction,
             work,
             declared.ambiguity_ignore(),
-            generation,
+            written_generation,
             &tally.affected_classes,
             &tally.affected_paths,
             &tally.directories,
@@ -674,43 +733,58 @@ struct Tally {
     directories: BTreeSet<DirectoryPrefix>,
 }
 
-/// The statements one changeset runs, prepared once and reused for every entry.
+/// The statements one changeset runs, prepared lazily on first use and reused
+/// for every subsequent entry in the transaction.
 ///
-/// **This is the whole of what lives across entries.** Preparing inside the loop
-/// would compile the same SQL once per document, and holding the entries would
-/// make a changeset cost its own size in facts on top of the rows it writes —
-/// the iterator hands one over at a time and nothing here keeps it.
+/// **This is the whole of what lives across entries.** Preparing lazily keeps
+/// small single-variant changesets (such as a warm frontmatter edit) from
+/// compiling or checking out dozens of unused statements, while holding each
+/// prepared `CachedStatement` across the changeset avoids repeated lookups.
 pub(crate) struct Statements<'t> {
-    upsert_file: CachedStatement<'t>,
-    delete_file: CachedStatement<'t>,
-    upsert_document: CachedStatement<'t>,
+    transaction: &'t Connection,
+    upsert_file: Option<CachedStatement<'t>>,
+    delete_file: Option<CachedStatement<'t>>,
+    upsert_document: Option<CachedStatement<'t>>,
+    update_document_metadata: Option<CachedStatement<'t>>,
+    shift_heading_spans: Option<CachedStatement<'t>>,
+    shift_block_spans: Option<CachedStatement<'t>>,
+    shift_body_link_spans: Option<CachedStatement<'t>>,
+    first_heading_line: Option<CachedStatement<'t>>,
+    first_block_line: Option<CachedStatement<'t>>,
+    first_body_link_line: Option<CachedStatement<'t>>,
+    has_frontmatter_links: Option<CachedStatement<'t>>,
+    has_link_findings: Option<CachedStatement<'t>>,
     /// One per fact table, in the order [`WriteStatement::FACT_DISCARDS`] names them.
-    discard_facts: Vec<CachedStatement<'t>>,
-    insert_link: CachedStatement<'t>,
-    insert_link_key: CachedStatement<'t>,
-    insert_link_anchor_key: CachedStatement<'t>,
-    insert_heading: CachedStatement<'t>,
-    insert_block: CachedStatement<'t>,
-    insert_tag: CachedStatement<'t>,
-    insert_field: CachedStatement<'t>,
-    insert_stem_trigram: CachedStatement<'t>,
-    delete_document: CachedStatement<'t>,
-    record_tombstone: CachedStatement<'t>,
+    discard_facts: [Option<CachedStatement<'t>>; WriteStatement::FACT_DISCARDS.len()],
+    insert_link: Option<CachedStatement<'t>>,
+    insert_link_key: Option<CachedStatement<'t>>,
+    insert_link_anchor_key: Option<CachedStatement<'t>>,
+    insert_heading: Option<CachedStatement<'t>>,
+    insert_block: Option<CachedStatement<'t>>,
+    insert_tag: Option<CachedStatement<'t>>,
+    insert_field: Option<CachedStatement<'t>>,
+    insert_stem_trigram: Option<CachedStatement<'t>>,
+    delete_document: Option<CachedStatement<'t>>,
+    record_tombstone: Option<CachedStatement<'t>>,
     /// The subject-scoped findings discard, over one changed path at a time.
-    discard_subject: CachedStatement<'t>,
+    discard_subject: Option<CachedStatement<'t>>,
+    /// Subject discard keeping link-health findings intact.
+    discard_subject_non_link: Option<CachedStatement<'t>>,
+    /// Subject discard clearing only link-health findings.
+    discard_subject_link_only: Option<CachedStatement<'t>>,
     /// The path-keyed findings discard, over one path key at a time.
-    discard_path: CachedStatement<'t>,
+    discard_path: Option<CachedStatement<'t>>,
     /// The content findings a vacated place's emptied bytes left, over one path
     /// at a time.
-    discard_vacated: CachedStatement<'t>,
+    discard_vacated: Option<CachedStatement<'t>>,
     /// Whether a document row stands at a path.
-    row_at: CachedStatement<'t>,
+    row_at: Option<CachedStatement<'t>>,
     /// The row an upsert replaces, and the anchor values of the document it
     /// held, which tell an in-place rewrite and what it moved.
-    replaced_row: CachedStatement<'t>,
-    replaced_readings: CachedStatement<'t>,
-    replaced_slugs: CachedStatement<'t>,
-    replaced_block_ids: CachedStatement<'t>,
+    replaced_row: Option<CachedStatement<'t>>,
+    replaced_readings: Option<CachedStatement<'t>>,
+    replaced_slugs: Option<CachedStatement<'t>>,
+    replaced_block_ids: Option<CachedStatement<'t>>,
 }
 
 /// The findings discards an increment prepares, each the text of a plan-seam
@@ -736,101 +810,404 @@ impl FindingsDiscard {
     }
 }
 
-impl<'t> Statements<'t> {
-    pub(crate) fn prepare(transaction: &'t Connection) -> Result<Self, StoreError> {
-        // Every statement but the three findings discards is taken from the
-        // registry, which is the one place a write statement's text is spelled:
-        // see [`crate::write_path`]. The discards are the plan seam's own
-        // statements, [`crate::ExplainedStatement::SubjectDiscard`] and
-        // [`crate::ExplainedStatement::PathDiscard`], and are named by a closed
-        // set, so no text reaches the preparer that is not one of them.
-        let registered = |statement: WriteStatement, what: &'static str| {
-            crate::counters::count_prepare_cached();
+fn prepare_registered<'a, 't>(
+    slot: &'a mut Option<CachedStatement<'t>>,
+    transaction: &'t Connection,
+    statement: WriteStatement,
+    what: &'static str,
+) -> Result<&'a mut CachedStatement<'t>, StoreError> {
+    if slot.is_none() {
+        crate::counters::count_prepare_cached();
+        *slot = Some(
             transaction
                 .prepare_cached(statement.sql())
-                .map_err(move |error| error::sql(what, error))
-        };
-        let discard = |statement: FindingsDiscard, what: &'static str| {
-            crate::counters::count_prepare_cached();
+                .map_err(move |error| error::sql(what, error))?,
+        );
+    }
+    Ok(slot.as_mut().expect("prepared statement"))
+}
+
+fn prepare_discard<'a, 't>(
+    slot: &'a mut Option<CachedStatement<'t>>,
+    transaction: &'t Connection,
+    statement: FindingsDiscard,
+    what: &'static str,
+) -> Result<&'a mut CachedStatement<'t>, StoreError> {
+    if slot.is_none() {
+        crate::counters::count_prepare_cached();
+        *slot = Some(
             transaction
                 .prepare_cached(&statement.sql())
-                .map_err(move |error| error::sql(what, error))
-        };
+                .map_err(move |error| error::sql(what, error))?,
+        );
+    }
+    Ok(slot.as_mut().expect("prepared discard statement"))
+}
+
+impl<'t> Statements<'t> {
+    pub(crate) fn prepare(transaction: &'t Connection) -> Result<Self, StoreError> {
         Ok(Statements {
-            upsert_file: registered(
-                WriteStatement::UpsertVaultFile,
-                "preparing a vault file birth",
-            )?,
-            delete_file: registered(
-                WriteStatement::DeleteVaultFile,
-                "preparing a vault file death",
-            )?,
-            // The document row keeps its identity across a re-derivation: it is
-            // updated rather than replaced, so a deleted row means a death and
-            // the cascade fires only for one.
-            upsert_document: registered(
-                WriteStatement::UpsertDocument,
-                "preparing a document write",
-            )?,
-            discard_facts: WriteStatement::FACT_DISCARDS
-                .into_iter()
-                .map(|statement| registered(statement, "preparing a fact-row discard"))
-                .collect::<Result<Vec<CachedStatement<'t>>, StoreError>>()?,
-            insert_link: registered(WriteStatement::InsertLink, "preparing a link write")?,
-            insert_link_key: registered(
-                WriteStatement::InsertLinkKey,
-                "preparing a link key write",
-            )?,
-            insert_link_anchor_key: registered(
-                WriteStatement::InsertLinkAnchorKey,
-                "preparing an anchored-link index write",
-            )?,
-            insert_heading: registered(WriteStatement::InsertHeading, "preparing a heading write")?,
-            insert_block: registered(WriteStatement::InsertBlock, "preparing a block write")?,
-            insert_tag: registered(WriteStatement::InsertTag, "preparing a tag write")?,
-            insert_field: registered(WriteStatement::InsertField, "preparing a field write")?,
-            insert_stem_trigram: registered(
-                WriteStatement::InsertStemTrigram,
-                "preparing a stem trigram write",
-            )?,
-            delete_document: registered(
-                WriteStatement::DeleteDocument,
-                "preparing a document delete",
-            )?,
-            record_tombstone: registered(
-                WriteStatement::RecordTombstone,
-                "preparing a tombstone write",
-            )?,
-            discard_subject: discard(
-                FindingsDiscard::Subject,
-                "preparing a path's findings discard",
-            )?,
-            discard_path: discard(
-                FindingsDiscard::Path,
-                "preparing a path key's findings discard",
-            )?,
-            discard_vacated: discard(
-                FindingsDiscard::Vacated,
-                "preparing a vacated place's findings discard",
-            )?,
-            row_at: registered(WriteStatement::RowAt, "preparing a row probe")?,
-            replaced_row: registered(
-                WriteStatement::ReplacedRow,
-                "preparing the read of a replaced row",
-            )?,
-            replaced_readings: registered(
-                WriteStatement::ReplacedReadings,
-                "preparing the read of replaced heading readings",
-            )?,
-            replaced_slugs: registered(
-                WriteStatement::ReplacedSlugs,
-                "preparing the read of replaced heading slugs",
-            )?,
-            replaced_block_ids: registered(
-                WriteStatement::ReplacedBlockIds,
-                "preparing the read of replaced block ids",
-            )?,
+            transaction,
+            upsert_file: None,
+            delete_file: None,
+            upsert_document: None,
+            update_document_metadata: None,
+            shift_heading_spans: None,
+            shift_block_spans: None,
+            shift_body_link_spans: None,
+            first_heading_line: None,
+            first_block_line: None,
+            first_body_link_line: None,
+            has_frontmatter_links: None,
+            has_link_findings: None,
+            discard_facts: std::array::from_fn(|_| None),
+            insert_link: None,
+            insert_link_key: None,
+            insert_link_anchor_key: None,
+            insert_heading: None,
+            insert_block: None,
+            insert_tag: None,
+            insert_field: None,
+            insert_stem_trigram: None,
+            delete_document: None,
+            record_tombstone: None,
+            discard_subject: None,
+            discard_subject_non_link: None,
+            discard_subject_link_only: None,
+            discard_path: None,
+            discard_vacated: None,
+            row_at: None,
+            replaced_row: None,
+            replaced_readings: None,
+            replaced_slugs: None,
+            replaced_block_ids: None,
         })
+    }
+
+    fn upsert_file(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.upsert_file,
+            self.transaction,
+            WriteStatement::UpsertVaultFile,
+            "preparing a vault file birth",
+        )
+    }
+
+    fn delete_file(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.delete_file,
+            self.transaction,
+            WriteStatement::DeleteVaultFile,
+            "preparing a vault file death",
+        )
+    }
+
+    fn upsert_document(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.upsert_document,
+            self.transaction,
+            WriteStatement::UpsertDocument,
+            "preparing a document write",
+        )
+    }
+
+    fn update_document_metadata(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.update_document_metadata,
+            self.transaction,
+            WriteStatement::UpdateDocumentMetadata,
+            "preparing a metadata-only document update",
+        )
+    }
+
+    fn shift_heading_spans(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.shift_heading_spans,
+            self.transaction,
+            WriteStatement::ShiftHeadingSpans,
+            "preparing a heading span shift",
+        )
+    }
+
+    fn shift_block_spans(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.shift_block_spans,
+            self.transaction,
+            WriteStatement::ShiftBlockSpans,
+            "preparing a block span shift",
+        )
+    }
+
+    fn shift_body_link_spans(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.shift_body_link_spans,
+            self.transaction,
+            WriteStatement::ShiftBodyLinkSpans,
+            "preparing a body link span shift",
+        )
+    }
+
+    fn first_heading_line(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.first_heading_line,
+            self.transaction,
+            WriteStatement::FirstHeadingLine,
+            "preparing a heading line probe",
+        )
+    }
+
+    fn first_block_line(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.first_block_line,
+            self.transaction,
+            WriteStatement::FirstBlockLine,
+            "preparing a block line probe",
+        )
+    }
+
+    fn first_body_link_line(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.first_body_link_line,
+            self.transaction,
+            WriteStatement::FirstBodyLinkLine,
+            "preparing a body link line probe",
+        )
+    }
+
+    fn has_frontmatter_links(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.has_frontmatter_links,
+            self.transaction,
+            WriteStatement::HasFrontmatterLinks,
+            "preparing a frontmatter links probe",
+        )
+    }
+
+    fn has_link_findings(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.has_link_findings,
+            self.transaction,
+            WriteStatement::HasLinkFindings,
+            "preparing a link findings probe",
+        )
+    }
+
+    fn discard_fact_table(
+        &mut self,
+        index: usize,
+        document: i64,
+        what: &'static str,
+    ) -> Result<u64, StoreError> {
+        let statement = WriteStatement::FACT_DISCARDS[index];
+        let stmt = prepare_registered(
+            &mut self.discard_facts[index],
+            self.transaction,
+            statement,
+            "preparing a fact-row discard",
+        )?;
+        Ok(stmt
+            .execute(params![document])
+            .map_err(|error| error::sql(what, error))? as u64)
+    }
+
+    fn discard_all_facts(&mut self, document: i64, what: &'static str) -> Result<u64, StoreError> {
+        let mut removed = 0u64;
+        for (slot, statement) in self
+            .discard_facts
+            .iter_mut()
+            .zip(WriteStatement::FACT_DISCARDS)
+        {
+            let stmt = prepare_registered(
+                slot,
+                self.transaction,
+                statement,
+                "preparing a fact-row discard",
+            )?;
+            removed += stmt
+                .execute(params![document])
+                .map_err(|error| error::sql(what, error))? as u64;
+        }
+        Ok(removed)
+    }
+
+    fn insert_link(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.insert_link,
+            self.transaction,
+            WriteStatement::InsertLink,
+            "preparing a link write",
+        )
+    }
+
+    fn insert_link_key(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.insert_link_key,
+            self.transaction,
+            WriteStatement::InsertLinkKey,
+            "preparing a link key write",
+        )
+    }
+
+    fn insert_link_anchor_key(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.insert_link_anchor_key,
+            self.transaction,
+            WriteStatement::InsertLinkAnchorKey,
+            "preparing an anchored-link index write",
+        )
+    }
+
+    fn insert_heading(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.insert_heading,
+            self.transaction,
+            WriteStatement::InsertHeading,
+            "preparing a heading write",
+        )
+    }
+
+    fn insert_block(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.insert_block,
+            self.transaction,
+            WriteStatement::InsertBlock,
+            "preparing a block write",
+        )
+    }
+
+    fn insert_tag(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.insert_tag,
+            self.transaction,
+            WriteStatement::InsertTag,
+            "preparing a tag write",
+        )
+    }
+
+    fn insert_field(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.insert_field,
+            self.transaction,
+            WriteStatement::InsertField,
+            "preparing a field write",
+        )
+    }
+
+    fn insert_stem_trigram(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.insert_stem_trigram,
+            self.transaction,
+            WriteStatement::InsertStemTrigram,
+            "preparing a stem trigram write",
+        )
+    }
+
+    fn delete_document(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.delete_document,
+            self.transaction,
+            WriteStatement::DeleteDocument,
+            "preparing a document delete",
+        )
+    }
+
+    fn record_tombstone(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.record_tombstone,
+            self.transaction,
+            WriteStatement::RecordTombstone,
+            "preparing a tombstone write",
+        )
+    }
+
+    fn discard_subject(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_discard(
+            &mut self.discard_subject,
+            self.transaction,
+            FindingsDiscard::Subject,
+            "preparing a path's findings discard",
+        )
+    }
+
+    fn discard_subject_non_link(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.discard_subject_non_link,
+            self.transaction,
+            WriteStatement::DiscardSubjectNonLink,
+            "preparing a path's non-link findings discard",
+        )
+    }
+
+    fn discard_subject_link_only(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.discard_subject_link_only,
+            self.transaction,
+            WriteStatement::DiscardSubjectLinkOnly,
+            "preparing a path's link findings discard",
+        )
+    }
+
+    fn discard_path(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_discard(
+            &mut self.discard_path,
+            self.transaction,
+            FindingsDiscard::Path,
+            "preparing a path key's findings discard",
+        )
+    }
+
+    fn discard_vacated(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_discard(
+            &mut self.discard_vacated,
+            self.transaction,
+            FindingsDiscard::Vacated,
+            "preparing a vacated place's findings discard",
+        )
+    }
+
+    fn row_at(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.row_at,
+            self.transaction,
+            WriteStatement::RowAt,
+            "preparing a row probe",
+        )
+    }
+
+    fn replaced_row(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.replaced_row,
+            self.transaction,
+            WriteStatement::ReplacedRow,
+            "preparing the read of a replaced row",
+        )
+    }
+
+    fn replaced_readings(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.replaced_readings,
+            self.transaction,
+            WriteStatement::ReplacedReadings,
+            "preparing the read of replaced heading readings",
+        )
+    }
+
+    fn replaced_slugs(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.replaced_slugs,
+            self.transaction,
+            WriteStatement::ReplacedSlugs,
+            "preparing the read of replaced heading slugs",
+        )
+    }
+
+    fn replaced_block_ids(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.replaced_block_ids,
+            self.transaction,
+            WriteStatement::ReplacedBlockIds,
+            "preparing the read of replaced block ids",
+        )
     }
 }
 
@@ -853,6 +1230,7 @@ impl<'t> Statements<'t> {
 fn upsert(
     statements: &mut Statements<'_>,
     generation: i64,
+    schema_generation: i64,
     derived_at: i64,
     facts: &DocumentFacts,
     admitting: usize,
@@ -862,12 +1240,13 @@ fn upsert(
     let _timing = norn_db::profiling::span("store.upsert");
     refuse_a_document_that_does_not_add_up(facts)?;
     let body = facts.body.as_str();
+    let body_hash = hash::sub_fingerprint(body);
     let projection = facts.frontmatter().map(json::canonical_json).transpose()?;
     let projection_hash = projection.as_deref().map(hash::sub_fingerprint);
 
     // Path is row identity: an edit at a standing path changes no stem.
     let replaced = statements
-        .replaced_row
+        .replaced_row()?
         .query_row(params![facts.path.as_str()], |row| {
             Ok(Replaced {
                 document: row.get(0)?,
@@ -875,20 +1254,83 @@ fn upsert(
                 path_key: row.get(2)?,
                 admitting: row.get(3)?,
                 readable: row.get(4)?,
+                body_hash: row.get(5)?,
+                body_offset: row.get(6)?,
+                generation: row.get(7)?,
             })
         })
         .optional()
         .map_err(|error| error::sql("reading the row an upsert replaces", error))?;
     let stood = replaced.is_some();
-    // The comparison reads the replaced document's own rows, before the
-    // discard below takes them, and only where its names stay.
-    let reach = match &replaced {
+    let in_place_same_body = replaced.as_ref().filter(|row| {
+        row.in_place(facts, admitting) && row.body_hash.as_deref() == Some(body_hash.as_str())
+    });
+
+    // When a real derived document replaces itself in place with an identical
+    // body hash, its headings, blocks, and body links depend only on the body
+    // plus any frontmatter byte/line offset delta. Probe the line delta (if
+    // any body rows exist) before updating so missing synthetic rows fall back
+    // cleanly to a full rewrite. Require `old_offset == 0 || old_offset >= 7`
+    // (the minimum closing frontmatter fence length) as a conservative guard
+    // so any non-standard small prefix falls back to a full rewrite.
+    let preserved_body_delta: Option<(i64, i64)> = if facts.body_facts_derived
+        && let Some(row) = in_place_same_body
+        && let Some(old_offset) = row.body_offset
+        && (old_offset == 0 || old_offset >= 7)
+    {
+        let delta_offset = facts.body_offset as i64 - old_offset;
+        let line_delta: Option<i64> = if let Some(first) = facts.headings.first() {
+            statements
+                .first_heading_line()?
+                .query_row(params![row.document], |r| r.get::<_, i64>(0))
+                .optional()
+                .map_err(|error| error::sql("probing stored heading line", error))?
+                .map(|old_line| first.span.line as i64 - old_line)
+        } else if let Some(line) = facts
+            .blocks
+            .iter()
+            .find_map(|block| block.span.map(|span| span.line))
+        {
+            statements
+                .first_block_line()?
+                .query_row(params![row.document], |r| r.get::<_, i64>(0))
+                .optional()
+                .map_err(|error| error::sql("probing stored block line", error))?
+                .map(|old_line| line as i64 - old_line)
+        } else if let Some(line) = facts
+            .links
+            .iter()
+            .filter(|link| link.field.is_none())
+            .find_map(|link| link.span.map(|span| span.line))
+        {
+            statements
+                .first_body_link_line()?
+                .query_row(params![row.document], |r| r.get::<_, i64>(0))
+                .optional()
+                .map_err(|error| error::sql("probing stored body link line", error))?
+                .map(|old_line| line as i64 - old_line)
+        } else {
+            Some(0)
+        };
+        line_delta.map(|delta_line| (delta_line, delta_offset))
+    } else {
+        None
+    };
+
+    // The comparison reads the replaced document's own rows, before any
+    // discard below takes them, and only where its names stay. A body-derived
+    // document with an identical body hash cannot move any heading/block anchor.
+    let mut reach = match &replaced {
         Some(row) if row.in_place(facts, admitting) => {
-            let moved = moved_anchors(statements, row.document, facts)?;
-            if moved.is_empty() {
+            if preserved_body_delta.is_some() {
                 Reach::OwnLinks
             } else {
-                Reach::Anchors(moved)
+                let moved = moved_anchors(statements, row.document, facts)?;
+                if moved.is_empty() {
+                    Reach::OwnLinks
+                } else {
+                    Reach::Anchors(moved)
+                }
             }
         }
         _ => Reach::Neighborhood,
@@ -899,59 +1341,145 @@ fn upsert(
         // the document-row operation's cost, not isolated SQL execution time.
         #[cfg(feature = "induced-failure")]
         let _timing = norn_db::profiling::span("store.document_row");
-        statements
-            .upsert_document
-            .query_row(
-                params![
-                    facts.path.as_str(),
-                    facts.path.suffix_key(),
-                    facts.path.path_key(),
-                    i64::try_from(admitting).expect("a segment count fits i64"),
+        if let Some(row) = in_place_same_body {
+            // `body` and `body_hash` are byte-for-byte identical: update only
+            // metadata/frontmatter columns so SQLite skips re-binding `body`
+            // and never fires `documents_fts_update`.
+            statements
+                .update_document_metadata()?
+                .execute(params![
+                    row.document,
                     facts.content_hash,
                     facts.byte_length,
-                    body,
-                    hash::sub_fingerprint(body),
                     facts.body_offset,
                     projection,
                     projection_hash,
                     facts.frontmatter_diagnostic_count,
                     generation,
                     derived_at,
-                ],
-                |row| row.get(0),
-            )
-            .map_err(|error| error::sql("writing a document row", error))?
+                ])
+                .map_err(|error| error::sql("updating a document's metadata row", error))?;
+            row.document
+        } else {
+            statements
+                .upsert_document()?
+                .query_row(
+                    params![
+                        facts.path.as_str(),
+                        facts.path.suffix_key(),
+                        facts.path.path_key(),
+                        i64::try_from(admitting).expect("a segment count fits i64"),
+                        facts.content_hash,
+                        facts.byte_length,
+                        body,
+                        body_hash,
+                        facts.body_offset,
+                        projection,
+                        projection_hash,
+                        facts.frontmatter_diagnostic_count,
+                        generation,
+                        derived_at,
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error::sql("writing a document row", error))?
+        }
     };
 
     if !stood {
         for trigram in crate::similarity::trigrams(facts.path.stem()) {
             tally.trigram_rows += statements
-                .insert_stem_trigram
+                .insert_stem_trigram()?
                 .execute(params![trigram, document])
                 .map_err(|error| error::sql("writing a stem trigram", error))?
                 as u64;
         }
     }
 
-    // A fresh document cannot own facts: their foreign keys cascade on death,
-    // and the document insert's triggers write no facts.
-    if stood {
-        for statement in &mut statements.discard_facts {
-            tally.fact_rows_discarded += statement
-                .execute(params![document])
-                .map_err(|error| error::sql("discarding a document's fact rows", error))?
-                as u64;
+    if let Some((delta_line, delta_offset)) = preserved_body_delta {
+        let shifted = delta_line != 0 || delta_offset != 0;
+        if shifted {
+            if !facts.headings.is_empty() {
+                statements
+                    .shift_heading_spans()?
+                    .execute(params![delta_line, delta_offset, document])
+                    .map_err(|error| error::sql("shifting heading spans", error))?;
+            }
+            if !facts.blocks.is_empty() {
+                statements
+                    .shift_block_spans()?
+                    .execute(params![delta_line, delta_offset, document])
+                    .map_err(|error| error::sql("shifting block spans", error))?;
+            }
         }
+        let has_new_fm_links = facts.links.iter().any(|link| link.field.is_some());
+        let has_old_fm_links = if has_new_fm_links {
+            true
+        } else {
+            statements
+                .has_frontmatter_links()?
+                .query_row(params![document], |row| row.get::<_, bool>(0))
+                .map_err(|error| error::sql("probing frontmatter links", error))?
+        };
+        if !has_new_fm_links && !has_old_fm_links {
+            if shifted && !facts.links.is_empty() {
+                statements
+                    .shift_body_link_spans()?
+                    .execute(params![delta_line, delta_offset, document])
+                    .map_err(|error| error::sql("shifting body link spans", error))?;
+            }
+            // Outgoing link health is unchanged only when the replaced row was
+            // already judged under the current schema pin (so `pin_vault_schema`
+            // did not wipe its standing findings or change `ambiguity_ignore`),
+            // and no standing link finding needs its span re-stamped after a
+            // frontmatter offset/line shift.
+            let judged_under_current_schema =
+                in_place_same_body.is_some_and(|row| row.generation >= schema_generation);
+            let has_standing_link_findings = if judged_under_current_schema && shifted {
+                let params = link_health_kind_params(&facts.path);
+                statements
+                    .has_link_findings()?
+                    .query_row(params_from_iter(params), |row| row.get::<_, bool>(0))
+                    .map_err(|error| error::sql("probing standing link findings", error))?
+            } else {
+                false
+            };
+            if judged_under_current_schema && !has_standing_link_findings {
+                reach = Reach::UnchangedLinks;
+            }
+        } else {
+            // Frontmatter links exist before or after: replace link rows cleanly.
+            tally.fact_rows_discarded +=
+                statements.discard_fact_table(0, document, "discarding a document's link rows")?;
+            insert_link_rows(statements, document, facts, FactPart::All, 0)?;
+            tally.link_rows += facts.links.len() as u64;
+        }
+        // Always replace tags (index 3) and fields (index 4) to keep exact
+        // frontmatter/body tag ordinals and updated field projections.
+        tally.fact_rows_discarded +=
+            statements.discard_fact_table(3, document, "discarding a document's tag rows")?;
+        tally.fact_rows_discarded +=
+            statements.discard_fact_table(4, document, "discarding a document's field rows")?;
+        insert_tag_rows(statements, document, facts, FactPart::All, 0)?;
+        insert_field_rows(statements, document, facts)?;
+        tally.tag_rows += facts.tags.len() as u64;
+        tally.field_rows += facts.fields().rows().len() as u64;
+    } else {
+        // A fresh document cannot own facts: their foreign keys cascade on death,
+        // and the document insert's triggers write no facts.
+        if stood {
+            tally.fact_rows_discarded +=
+                statements.discard_all_facts(document, "discarding a document's fact rows")?;
+        }
+        insert_fact_rows(statements, document, facts, FactPart::All, 0, 0)?;
+        tally.link_rows += facts.links.len() as u64;
+        tally.heading_rows += facts.headings.len() as u64;
+        tally.block_rows += facts.blocks.len() as u64;
+        tally.tag_rows += facts.tags.len() as u64;
+        tally.field_rows += facts.fields().rows().len() as u64;
     }
 
-    insert_fact_rows(statements, document, facts, FactPart::All, 0, 0)?;
-
     tally.documents_upserted += 1;
-    tally.link_rows += facts.links.len() as u64;
-    tally.heading_rows += facts.headings.len() as u64;
-    tally.block_rows += facts.blocks.len() as u64;
-    tally.tag_rows += facts.tags.len() as u64;
-    tally.field_rows += facts.fields().rows().len() as u64;
     if projection.is_some() {
         tally.projections += 1;
     }
@@ -980,6 +1508,10 @@ enum Reach {
     /// standing finding is the one a re-decision would file again. Only the
     /// written document's own links are re-decided.
     OwnLinks,
+    /// An in-place rewrite whose body and outgoing links are unchanged (with
+    /// no shifted standing link findings): neither incoming nor outgoing links
+    /// require re-decision.
+    UnchangedLinks,
 }
 
 /// The row an upsert replaces, as [`WriteStatement::ReplacedRow`] reads it.
@@ -991,6 +1523,9 @@ struct Replaced {
     /// Whether it holds a body and its content hash: neither a names-only
     /// row nor a provisional one.
     readable: bool,
+    body_hash: Option<String>,
+    body_offset: Option<i64>,
+    generation: i64,
 }
 
 impl Replaced {
@@ -1046,7 +1581,7 @@ fn moved_anchors(
     };
     let headings = &facts.headings;
     compare(
-        &mut statements.replaced_readings,
+        statements.replaced_readings()?,
         AnchorKind::Reading,
         headings
             .iter()
@@ -1054,7 +1589,7 @@ fn moved_anchors(
             .collect(),
     )?;
     compare(
-        &mut statements.replaced_slugs,
+        statements.replaced_slugs()?,
         AnchorKind::Slug,
         headings
             .iter()
@@ -1062,7 +1597,7 @@ fn moved_anchors(
             .collect(),
     )?;
     compare(
-        &mut statements.replaced_block_ids,
+        statements.replaced_block_ids()?,
         AnchorKind::Block,
         facts
             .blocks
@@ -1115,6 +1650,56 @@ pub(crate) fn insert_fact_rows(
     link_offset: usize,
     tag_offset: usize,
 ) -> Result<(), StoreError> {
+    insert_link_rows(statements, document, facts, part, link_offset)?;
+
+    for (ordinal, heading) in facts.headings.iter().filter(|_| part.body()).enumerate() {
+        statements
+            .insert_heading()?
+            .execute(params![
+                document,
+                ordinal as i64,
+                heading.text,
+                heading.reading,
+                heading.slug,
+                heading.level,
+                heading.span.line,
+                heading.span.column,
+                heading.span.byte_offset,
+                heading.body_offset,
+                heading.inside_container,
+            ])
+            .map_err(|error| error::sql("writing a heading row", error))?;
+    }
+
+    for (ordinal, block) in facts.blocks.iter().filter(|_| part.body()).enumerate() {
+        statements
+            .insert_block()?
+            .execute(params![
+                document,
+                ordinal as i64,
+                block.block_id,
+                block.span.map(|span| span.line),
+                block.span.map(|span| span.column),
+                block.span.map(|span| span.byte_offset),
+            ])
+            .map_err(|error| error::sql("writing a block row", error))?;
+    }
+
+    insert_tag_rows(statements, document, facts, part, tag_offset)?;
+    if part.frontmatter() {
+        insert_field_rows(statements, document, facts)?;
+    }
+
+    Ok(())
+}
+
+fn insert_link_rows(
+    statements: &mut Statements<'_>,
+    document: i64,
+    facts: &DocumentFacts,
+    part: FactPart,
+    link_offset: usize,
+) -> Result<(), StoreError> {
     for (ordinal, link) in facts
         .links
         .iter()
@@ -1129,7 +1714,7 @@ pub(crate) fn insert_fact_rows(
             None => (None, None, None),
         };
         let row: i64 = statements
-            .insert_link
+            .insert_link()?
             .insert(params![
                 document,
                 (link_offset + ordinal) as i64,
@@ -1152,56 +1737,32 @@ pub(crate) fn insert_fact_rows(
         let values = crate::anchor::values_of(link.anchor.as_ref());
         for key in link_keys(link, &facts.path) {
             statements
-                .insert_link_key
+                .insert_link_key()?
                 .execute(params![row, document, key.key, key.segments])
                 .map_err(|error| error::sql("writing a link key", error))?;
             // The anchored-link index holds the link under this key once per
             // value its anchor is matched by.
             for (kind, value) in &values {
                 statements
-                    .insert_link_anchor_key
+                    .insert_link_anchor_key()?
                     .execute(params![row, key.key, kind.as_str(), value])
                     .map_err(|error| error::sql("writing an anchored-link index row", error))?;
             }
         }
     }
+    Ok(())
+}
 
-    for (ordinal, heading) in facts.headings.iter().filter(|_| part.body()).enumerate() {
-        statements
-            .insert_heading
-            .execute(params![
-                document,
-                ordinal as i64,
-                heading.text,
-                heading.reading,
-                heading.slug,
-                heading.level,
-                heading.span.line,
-                heading.span.column,
-                heading.span.byte_offset,
-                heading.body_offset,
-                heading.inside_container,
-            ])
-            .map_err(|error| error::sql("writing a heading row", error))?;
-    }
-
-    for (ordinal, block) in facts.blocks.iter().filter(|_| part.body()).enumerate() {
-        statements
-            .insert_block
-            .execute(params![
-                document,
-                ordinal as i64,
-                block.block_id,
-                block.span.map(|span| span.line),
-                block.span.map(|span| span.column),
-                block.span.map(|span| span.byte_offset),
-            ])
-            .map_err(|error| error::sql("writing a block row", error))?;
-    }
-
+fn insert_tag_rows(
+    statements: &mut Statements<'_>,
+    document: i64,
+    facts: &DocumentFacts,
+    part: FactPart,
+    tag_offset: usize,
+) -> Result<(), StoreError> {
     for (ordinal, tag) in facts.tags.iter().filter(|tag| part.tags(tag)).enumerate() {
         statements
-            .insert_tag
+            .insert_tag()?
             .execute(params![
                 document,
                 (tag_offset + ordinal) as i64,
@@ -1215,8 +1776,15 @@ pub(crate) fn insert_fact_rows(
             ])
             .map_err(|error| error::sql("writing a tag row", error))?;
     }
+    Ok(())
+}
 
-    for row in facts.fields().rows().iter().filter(|_| part.frontmatter()) {
+fn insert_field_rows(
+    statements: &mut Statements<'_>,
+    document: i64,
+    facts: &DocumentFacts,
+) -> Result<(), StoreError> {
+    for row in facts.fields().rows() {
         let (container, raw, typed, least_raw, least_typed, offset, folded, value_type) = match row
         {
             FieldRow::Presence { container, .. } => (
@@ -1255,7 +1823,7 @@ pub(crate) fn insert_fact_rows(
             "a field row carries the path of the document it was derived for"
         );
         statements
-            .insert_field
+            .insert_field()?
             .execute(params![
                 document,
                 row.key(),
@@ -1272,7 +1840,6 @@ pub(crate) fn insert_fact_rows(
             ])
             .map_err(|error| error::sql("writing a field row", error))?;
     }
-
     Ok(())
 }
 
@@ -1301,6 +1868,13 @@ pub(crate) fn write_derived_findings(
     findings: &[DerivedFinding<'_>],
     directories: &mut BTreeSet<DirectoryPrefix>,
 ) -> Result<u64, StoreError> {
+    if findings.is_empty() {
+        return Ok(0);
+    }
+    let fingerprint: String =
+        norn_db::meta::get_meta(transaction, ddl::meta::VAULT_SCHEMA_FINGERPRINT)?
+            .unwrap_or_default();
+    let generation = norn_db::meta::next_generation(transaction)?;
     let mut discarded = 0;
     for DerivedFinding {
         facts,
@@ -1311,7 +1885,7 @@ pub(crate) fn write_derived_findings(
         if let Some(scope) = replaces {
             discarded += request::discard_about_in(transaction, &facts.path, *scope, directories)?;
         }
-        request::write_finding(transaction, facts)?;
+        request::write_finding_stamped(transaction, facts, &fingerprint, generation)?;
         request::note_directory(facts.kind.as_str(), facts.path.as_str(), directories)?;
         if let Some(hash) = bytes_hash {
             request::record_content_quarantine(transaction, facts, hash)?;
@@ -1330,11 +1904,11 @@ fn unreadable(
     tally: &mut Tally,
 ) -> Result<(), StoreError> {
     let stood: bool = statements
-        .row_at
+        .row_at()?
         .query_row(params![path.as_str()], |row| row.get(0))
         .map_err(|error| error::sql("probing a document row", error))?;
     let document: i64 = statements
-        .upsert_document
+        .upsert_document()?
         .query_row(
             params![
                 path.as_str(),
@@ -1356,16 +1930,12 @@ fn unreadable(
         )
         .map_err(|error| error::sql("writing an unreadable document", error))?;
     if stood {
-        for statement in &mut statements.discard_facts {
-            tally.fact_rows_discarded += statement
-                .execute(params![document])
-                .map_err(|error| error::sql("discarding an unreadable document's facts", error))?
-                as u64;
-        }
+        tally.fact_rows_discarded +=
+            statements.discard_all_facts(document, "discarding an unreadable document's facts")?;
     } else {
         for trigram in crate::similarity::trigrams(path.stem()) {
             tally.trigram_rows += statements
-                .insert_stem_trigram
+                .insert_stem_trigram()?
                 .execute(params![trigram, document])
                 .map_err(|error| error::sql("writing a stem trigram", error))?
                 as u64;
@@ -1390,7 +1960,7 @@ fn record_death(
     tally: &mut Tally,
 ) -> Result<(), StoreError> {
     let removed: Option<Option<String>> = statements
-        .delete_document
+        .delete_document()?
         .query_row(params![path.as_str()], |row| row.get(0))
         .optional()
         .map_err(|error| error::sql("deleting a document row", error))?;
@@ -1400,7 +1970,7 @@ fn record_death(
     let last_content_hash = removed.flatten();
 
     statements
-        .record_tombstone
+        .record_tombstone()?
         .execute(params![
             path.as_str(),
             last_content_hash,
@@ -1532,6 +2102,16 @@ fn subject(change: &Change) -> &DocumentPath {
 /// A path named twice discards twice, and the second run finds nothing: the
 /// entry ahead of it took the rows, and the caller records what holds now once
 /// the whole changeset has committed.
+fn link_health_kind_params(path: &DocumentPath) -> [&str; 5] {
+    [
+        path.as_str(),
+        crate::health::LINK_HEALTH_KINDS[0].as_str(),
+        crate::health::LINK_HEALTH_KINDS[1].as_str(),
+        crate::health::LINK_HEALTH_KINDS[2].as_str(),
+        crate::health::LINK_HEALTH_KINDS[3].as_str(),
+    ]
+}
+
 fn discard_the_subject(
     statement: &mut CachedStatement<'_>,
     path: &DocumentPath,
@@ -1561,14 +2141,14 @@ pub const CONTENT_FINDING_KIND: FindingKind = FindingKind::BodyBytesNotUtf8;
 /// standing beside nothing said about it.
 fn vacate(statements: &mut Statements<'_>, path: &DocumentPath) -> Result<u64, StoreError> {
     let held: bool = statements
-        .row_at
+        .row_at()?
         .query_row(params![path.as_str()], |row| row.get(0))
         .map_err(|error| error::sql("probing a vacated place for a row", error))?;
     if held {
         return Err(StoreError::VacatedPlaceHoldsRow);
     }
     Ok(statements
-        .discard_vacated
+        .discard_vacated()?
         .execute(params_from_iter(request::subject_discard_parameters(
             path,
             VACATED_DISCARD,
@@ -1746,7 +2326,7 @@ mod tests {
                 .immediate_transaction("test upsert")
                 .expect("transaction");
             let mut statements = Statements::prepare(&transaction).expect("statements");
-            upsert(&mut statements, 1, 1, &facts, 1, &mut Tally::default())
+            upsert(&mut statements, 1, 0, 1, &facts, 1, &mut Tally::default())
                 .expect("ordinary upsert");
             let document: i64 = transaction
                 .query_row("SELECT id FROM documents", [], |row| row.get(0))
@@ -1766,9 +2346,9 @@ mod tests {
                 .immediate_transaction("test content")
                 .expect("transaction");
             let mut statements = Statements::prepare(&transaction).expect("statements");
-            for discard in &mut statements.discard_facts {
-                discard.execute(params![document]).expect("clear facts");
-            }
+            statements
+                .discard_all_facts(document, "clear facts")
+                .expect("clear facts");
             insert_fact_rows(
                 &mut statements,
                 document,

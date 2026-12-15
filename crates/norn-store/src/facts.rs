@@ -306,6 +306,13 @@ pub struct DocumentFacts {
     pub blocks: Vec<BlockFact>,
     /// Tags in the order they were read, both homes.
     pub tags: Vec<TagFact>,
+    /// Whether `headings`, `blocks`, body `links` (`field.is_none()`), and body
+    /// `tags` (`TagSource::Body`) were derived deterministically from `body`
+    /// under the current derivation version (so an in-place rewrite with an
+    /// unchanged `body_hash` may preserve/shift stored body facts and skip
+    /// redundant anchor probes and unchanged outgoing link re-decision).
+    /// Defaults to `false` for manually constructed `DocumentFacts`.
+    pub body_facts_derived: bool,
     /// The field rows `frontmatter` derives. Private, and set with
     /// `frontmatter` through [`DocumentFacts::with_frontmatter`] alone, so the
     /// rows a document carries are the rows its own frontmatter derives: no
@@ -346,9 +353,17 @@ impl DocumentFacts {
             headings: Vec::new(),
             blocks: Vec::new(),
             tags: Vec::new(),
+            body_facts_derived: false,
             fields: FieldRows::default(),
             fields_schema: None,
         }
+    }
+
+    /// Mark that body-scoped facts (`headings`, `blocks`, body links, and body
+    /// tags) were derived deterministically from `body`.
+    pub fn with_body_facts_derived(mut self) -> Self {
+        self.body_facts_derived = true;
+        self
     }
 
     /// The same document with `frontmatter` as its value and the field rows it

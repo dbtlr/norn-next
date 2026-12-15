@@ -4520,6 +4520,51 @@ fn write_bar(statement: WriteStatement) -> WriteBar {
     let seeks: &'static [(&'static str, Access<'static>, &'static str)] = match statement {
         DeleteVaultFile => &[("vault_files", Access::Index("vault_files_path"), "(path=?)")],
         UpsertVaultFile => &[],
+        UpdateDocumentMetadata => &[("documents", Access::RowId, "(rowid=?)")],
+        ShiftHeadingSpans => &[(
+            "headings",
+            Access::Index("headings_document_ordinal"),
+            "(document=?)",
+        )],
+        ShiftBlockSpans => &[(
+            "blocks",
+            Access::Index("blocks_document_ordinal"),
+            "(document=?)",
+        )],
+        ShiftBodyLinkSpans => &[(
+            "links",
+            Access::Index("links_document_ordinal"),
+            "(document=?)",
+        )],
+        FirstHeadingLine => &[(
+            "headings",
+            Access::Index("headings_document_ordinal"),
+            "(document=? AND ordinal=?)",
+        )],
+        FirstBlockLine => &[(
+            "blocks",
+            Access::Index("blocks_document_ordinal"),
+            "(document=?)",
+        )],
+        FirstBodyLinkLine => &[(
+            "links",
+            Access::Index("links_document_ordinal"),
+            "(document=?)",
+        )],
+        HasFrontmatterLinks => &[(
+            "links",
+            Access::Index("links_document_ordinal"),
+            "(document=?)",
+        )],
+        HasLinkFindings => &[("findings", Access::Index("findings_path"), "(path=?)")],
+        DiscardSubjectNonLink | DiscardSubjectLinkOnly => &[
+            ("findings", Access::Index("findings_path"), "(path=?)"),
+            ("finding_candidates", Access::PrimaryKey, "(finding=?)"),
+            ("finding_rules", Access::PrimaryKey, "(finding=?)"),
+            ("directory_marks", Access::RowId, "(rowid=?)"),
+            ("finding_paths", Access::PrimaryKey, "(finding=?)"),
+            ("finding_classes", Access::PrimaryKey, "(finding=?)"),
+        ],
         DiscardLinks => &[(
             "links",
             Access::Index("links_document_ordinal"),
