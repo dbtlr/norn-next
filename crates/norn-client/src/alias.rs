@@ -36,7 +36,8 @@ impl Expansion {
     }
 
     /// The plugin whose middleware holds an unknown root word for expansion.
-    /// Install it first, so its takeovers run before any other middleware.
+    /// Install after the formatter so expansion errors use the requested
+    /// format, and before routing so expansion leaves the signal mask intact.
     pub(crate) fn plugin(self: &Arc<Self>) -> Plugin {
         let expansion = Arc::clone(self);
         Plugin::new("norn/aliases").middleware(
@@ -448,6 +449,39 @@ mod tests {
                 "5"
             ])
         );
+    }
+
+    #[test]
+    fn format_words_fill_positions_literally_and_the_option_terminator_is_forwarded() {
+        let flags: &[&str] = &["find", "--eq", "project:$1 $2 $3"];
+        let args = ["flags", "--format", "json", "--format=jsonl", "--", "tail"];
+        assert_eq!(
+            run(&[("flags", flags)], &args).unwrap(),
+            words(&[
+                "find",
+                "--eq",
+                "project:--format json --format=jsonl",
+                "--",
+                "tail"
+            ])
+        );
+    }
+
+    #[test]
+    fn a_trailing_format_can_leave_an_alias_short_of_its_highest_position() {
+        let triple: &[&str] = &["find", "--eq", "$1:$2$3"];
+        for args in [
+            &["triple", "--format", "json"][..],
+            &["triple", "--format=jsonl"],
+        ] {
+            assert_eq!(
+                run(&[("triple", triple)], args),
+                Err(AliasError::Missing {
+                    alias: "triple".into(),
+                    needed: 3
+                })
+            );
+        }
     }
 
     #[test]
