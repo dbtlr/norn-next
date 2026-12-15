@@ -108,7 +108,6 @@
 //! or mislabel that holder's skip advisory, while the condition entries the
 //! applier checks stay exact.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -381,6 +380,29 @@ pub(crate) enum Holding<'a> {
 /// carried document, it takes the links the index vouched for. Every reader
 /// of a target's links — the change set's probes, and a move's own relative
 /// links in its cascade — reads them off the target.
+/// Lazily extracted links for one target's post-state: bytes are parsed at
+/// most once, and only when link resolution actually asks for them.
+struct TargetLinks<'a> {
+    holding: Holding<'a>,
+    parsed: std::cell::OnceCell<Vec<LinkFact>>,
+}
+
+impl<'a> TargetLinks<'a> {
+    fn new(holding: Holding<'a>) -> Self {
+        Self {
+            holding,
+            parsed: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn links(&self) -> &[LinkFact] {
+        match self.holding {
+            Holding::Bytes(bytes) => self.parsed.get_or_init(|| document_links(bytes)).as_slice(),
+            Holding::Links(links) => links,
+        }
+    }
+}
+
 pub(crate) struct Target<'a> {
     /// The file, at the spelling the plan writes it.
     path: &'a DocumentPath,
@@ -391,7 +413,7 @@ pub(crate) struct Target<'a> {
     before: bool,
     /// The links the document there holds after the plan, or `None` where
     /// none stands.
-    after: Option<Cow<'a, [LinkFact]>>,
+    after: Option<TargetLinks<'a>>,
 }
 
 impl<'a> Target<'a> {
@@ -404,17 +426,23 @@ impl<'a> Target<'a> {
         after: &FileState,
         holding: Option<Holding<'a>>,
     ) -> Self {
+        Self::new_with_presence(path, before, after.is_document(), holding)
+    }
+
+    fn new_with_presence(
+        path: &'a DocumentPath,
+        before: &FileState,
+        after_is_document: bool,
+        holding: Option<Holding<'a>>,
+    ) -> Self {
         let document = role_at(path.as_str()).is_none();
         Target {
             path,
             stood: before.hash().is_some(),
             before: document && before.is_document(),
-            after: holding.filter(|_| document && after.is_document()).map(
-                |holding| match holding {
-                    Holding::Bytes(bytes) => Cow::Owned(document_links(bytes)),
-                    Holding::Links(links) => Cow::Borrowed(links),
-                },
-            ),
+            after: holding
+                .filter(|_| document && after_is_document)
+                .map(TargetLinks::new),
         }
     }
 
@@ -434,7 +462,7 @@ impl<'a> Target<'a> {
                         "planning vouches for every carried document's links before reading them",
                     ))),
                 };
-                Target::new(path, &target.before, &target.after.state(), holding)
+                Target::new_with_presence(path, &target.before, target.after.is_document(), holding)
             })
             .collect()
     }
@@ -446,7 +474,7 @@ impl<'a> Target<'a> {
 
     /// The links the document there holds after the plan, where one stands.
     pub(crate) fn links(&self) -> Option<&[LinkFact]> {
-        self.after.as_deref()
+        self.after.as_ref().map(TargetLinks::links)
     }
 }
 

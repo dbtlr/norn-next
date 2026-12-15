@@ -106,7 +106,8 @@ pub const NEXT_GENERATION_SQL: &str =
 /// Write one pinned scalar.
 pub fn put_meta(connection: &Connection, key: &str, value: impl ToSql) -> Result<(), DbError> {
     connection
-        .execute(PUT_META_SQL, rusqlite::params![key, value])
+        .prepare_cached(PUT_META_SQL)
+        .and_then(|mut stmt| stmt.execute(rusqlite::params![key, value]))
         .map_err(|error| error::sql("writing a pinned value", error))?;
     Ok(())
 }
@@ -118,7 +119,8 @@ pub const DELETE_META_SQL: &str = "DELETE FROM meta WHERE key = ?1";
 /// postcondition, that the key is absent, already holds.
 pub fn delete_meta(connection: &Connection, key: &str) -> Result<(), DbError> {
     connection
-        .execute(DELETE_META_SQL, rusqlite::params![key])
+        .prepare_cached(DELETE_META_SQL)
+        .and_then(|mut stmt| stmt.execute(rusqlite::params![key]))
         .map_err(|error| error::sql("deleting a pinned value", error))?;
     Ok(())
 }
@@ -158,7 +160,8 @@ pub fn read_meta<T: rusqlite::types::FromSql>(
         ));
     }
     connection
-        .query_row(META_READ_SQL, rusqlite::params![key], |row| row.get(0))
+        .prepare_cached(META_READ_SQL)?
+        .query_row(rusqlite::params![key], |row| row.get(0))
         .optional()
 }
 
@@ -168,10 +171,7 @@ pub fn read_meta<T: rusqlite::types::FromSql>(
 /// one write and used by another: the update and the read are one statement.
 pub fn next_generation(connection: &Connection) -> Result<i64, DbError> {
     connection
-        .query_row(
-            NEXT_GENERATION_SQL,
-            rusqlite::params![WRITE_GENERATION],
-            |row| row.get(0),
-        )
+        .prepare_cached(NEXT_GENERATION_SQL)
+        .and_then(|mut stmt| stmt.query_row(rusqlite::params![WRITE_GENERATION], |row| row.get(0)))
         .map_err(|error| error::sql("taking the next write generation", error))
 }

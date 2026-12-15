@@ -288,10 +288,11 @@ impl KeySummaries {
         })
     }
 
-    /// Forget every key no link in `links` holds, and the names of the
-    /// candidates their heads held. A key forgotten is resolved again if a
-    /// later judgment holds it, so forgetting one costs work only where a
-    /// later chunk holds it and the chunk before that one does not.
+    /// Forget every key no link in `links` holds, and prune candidate names
+    /// that no retained key's head still references. A key forgotten is
+    /// resolved again if a later judgment holds it, so forgetting one costs
+    /// work only where a later chunk holds it and the chunk before that one
+    /// does not.
     fn keep_only_keys_of(&mut self, links: &[Held]) {
         let held: BTreeSet<&Key> = links.iter().flat_map(|held| &held.keys).collect();
         let forgotten: Vec<Key> = self
@@ -300,17 +301,19 @@ impl KeySummaries {
             .filter(|key| !held.contains(key))
             .cloned()
             .collect();
-        for key in forgotten {
-            self.forget(&key);
+        if forgotten.is_empty() {
+            return;
         }
-    }
-
-    /// Forget `key`, and the names of the candidates its head held.
-    fn forget(&mut self, key: &Key) {
-        if let Some(summary) = self.summaries.remove(key) {
-            for named in summary.head {
-                self.names.remove(&named.id);
-            }
+        for key in forgotten {
+            self.summaries.remove(&key);
+        }
+        if !self.names.is_empty() {
+            let retained: BTreeSet<i64> = self
+                .summaries
+                .values()
+                .flat_map(|summary| summary.head.iter().map(|named| named.id))
+                .collect();
+            self.names.retain(|id, _| retained.contains(id));
         }
     }
 }
@@ -560,6 +563,20 @@ pub(crate) fn judge_every_link(
     #[cfg(feature = "induced-failure")]
     let _timing = norn_db::profiling::span("store.link_health_once");
     let finished = !store.under_construction();
+    // On a fresh from-zero build, no link-health findings stand yet; probe
+    // `findings_one_per_link` (`ordinal IS NOT NULL`) once in O(1) before
+    // paging so chunks can skip per-chunk `discard_judged` safely while still
+    // discarding when resuming or re-judging a populated store.
+    let prior_link_findings = if finished {
+        true
+    } else {
+        store
+            .database
+            .connection()
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM findings WHERE ordinal IS NOT NULL)")
+            .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, bool>(0)))
+            .map_err(|error| crate::error::sql("probing prior link-health findings", error))?
+    };
     let mut pages = Pages::every();
     let mut summaries = KeySummaries::default();
     while pages.after.is_some() {
@@ -579,7 +596,11 @@ pub(crate) fn judge_every_link(
         let fingerprint: String =
             norn_db::meta::get_meta(&transaction, crate::ddl::meta::VAULT_SCHEMA_FINGERPRINT)?
                 .unwrap_or_default();
-        let discarded = discard_judged(&transaction, &links, &fingerprint)?;
+        let discarded = if prior_link_findings {
+            discard_judged(&transaction, &links, &fingerprint)?
+        } else {
+            0
+        };
         let resolved = summaries.keys_resolved();
         let candidates = summaries.candidates_read();
         let findings = judge_links(&transaction, work, ignore, &links, &mut summaries)?;
@@ -588,8 +609,11 @@ pub(crate) fn judge_every_link(
             // no replacements to take a write generation.
             norn_db::meta::next_generation(&transaction)?;
         }
-        for finding in &findings {
-            request::write_finding(&transaction, finding)?;
+        if !findings.is_empty() {
+            let generation = norn_db::meta::next_generation(&transaction)?;
+            for finding in &findings {
+                request::write_finding_stamped(&transaction, finding, &fingerprint, generation)?;
+            }
         }
         transaction
             .commit()
@@ -763,6 +787,10 @@ pub(crate) fn redecide_reach(
         connection: transaction,
         work,
     };
+    debug_assert!(
+        classes.is_empty() || generation.is_some() || documents.is_some(),
+        "class findings discard requires a generation stamp"
+    );
     let stamp = generation.unwrap_or(-1);
     let rewritten: BTreeSet<_> = documents
         .into_iter()
@@ -796,6 +824,7 @@ pub(crate) fn redecide_reach(
         discarded: range_discarded,
         ..Redecided::default()
     };
+    let mut finding_stamp: Option<(String, i64)> = None;
     let mut file = |links: Vec<Held>, summaries: &mut KeySummaries| -> Result<(), StoreError> {
         if links.is_empty() {
             return Ok(());
@@ -804,9 +833,35 @@ pub(crate) fn redecide_reach(
         if let Some(fingerprint) = &construction_fingerprint {
             judged_discarded += discard_judged(transaction, &links, fingerprint)?;
         }
-        for finding in judge_links(transaction, work, ignore, &links, summaries)? {
-            request::write_finding(transaction, &finding)?;
-            redecided.findings += 1;
+        let findings = judge_links(transaction, work, ignore, &links, summaries)?;
+        if !findings.is_empty() {
+            let (fingerprint, finding_generation) = match &finding_stamp {
+                Some((fp, finding_generation)) => (fp.as_str(), *finding_generation),
+                None => {
+                    let fp = match &construction_fingerprint {
+                        Some(fp) => fp.clone(),
+                        None => norn_db::meta::get_meta(
+                            transaction,
+                            crate::ddl::meta::VAULT_SCHEMA_FINGERPRINT,
+                        )?
+                        .unwrap_or_default(),
+                    };
+                    let finding_generation = norn_db::meta::next_generation(transaction)?;
+                    finding_stamp = Some((fp, finding_generation));
+                    let (fp, finding_generation) =
+                        finding_stamp.as_ref().expect("just initialized");
+                    (fp.as_str(), *finding_generation)
+                }
+            };
+            for finding in &findings {
+                request::write_finding_stamped(
+                    transaction,
+                    finding,
+                    fingerprint,
+                    finding_generation,
+                )?;
+                redecided.findings += 1;
+            }
         }
         // What the next chunk may reuse is what this one held: a key it
         // holds too is resolved once between them, and a key it does not
@@ -1178,9 +1233,10 @@ fn judge_links(
     let key = SuffixKey::Comparison;
     resolve_keys(connection, work, key, links, summaries)?;
 
+    let mut marked_dirs: BTreeMap<&str, bool> = BTreeMap::new();
     let verdicts = links
         .iter()
-        .map(|held| verdict(connection, work, held, summaries))
+        .map(|held| verdict(connection, work, held, summaries, &mut marked_dirs))
         .collect::<Result<Vec<Option<Verdict>>, StoreError>>()?;
     let missing = missing_anchors(connection, work, links, &verdicts)?;
 
@@ -1401,7 +1457,6 @@ fn resolve_keys(
     let mut filled: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     for (arm, heads) in read.iter_mut().enumerate() {
         for (index, summary) in heads.iter_mut().enumerate() {
-            summary.head.sort_by(Named::ladder);
             summary.total = summary.head.len() as u64;
             let key = listed[arm][index];
             summary.exact = match key {
@@ -1476,11 +1531,12 @@ fn resolve_keys(
 /// The exact path comes first: where the link's keys count members at their
 /// exact paths, the link names those alone, and its head is the exact members
 /// its keys' heads lead with.
-fn verdict(
+fn verdict<'a>(
     connection: &Connection,
     work: &ReadWork,
-    held: &Held,
+    held: &'a Held,
     summaries: &KeySummaries,
+    marked_dirs: &mut BTreeMap<&'a str, bool>,
 ) -> Result<Option<Verdict>, StoreError> {
     let read = held
         .keys
@@ -1509,17 +1565,26 @@ fn verdict(
     let mut gap = TargetGap::None;
     if total == 0 && held.marks_present {
         for (text, segments, _) in &held.keys {
-            if segments.is_none() && text.contains('/') {
-                let (sql, values) = statement::directory_probe(text)?;
-                let marked = Request::read_all_on(
-                    connection,
-                    work,
-                    &sql,
-                    params_from_iter(values),
-                    |row| Ok(Ok(row.get::<_, bool>(0)?)),
-                    "probing directory marks",
-                )?;
-                if marked.first() == Some(&true) {
+            if segments.is_none()
+                && let Some((dir, _)) = text.rsplit_once('/')
+            {
+                let is_marked = if let Some(&cached) = marked_dirs.get(dir) {
+                    cached
+                } else {
+                    let (sql, values) = statement::directory_probe(text)?;
+                    let marked = Request::read_all_on(
+                        connection,
+                        work,
+                        &sql,
+                        params_from_iter(values),
+                        |row| Ok(Ok(row.get::<_, bool>(0)?)),
+                        "probing directory marks",
+                    )?;
+                    let hit = marked.first() == Some(&true);
+                    marked_dirs.insert(dir, hit);
+                    hit
+                };
+                if is_marked {
                     gap = TargetGap::Marked;
                     break;
                 }

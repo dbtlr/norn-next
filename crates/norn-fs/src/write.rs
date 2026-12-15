@@ -660,7 +660,7 @@ pub fn judge(
     path: &Path,
     transition: Transition<'_>,
 ) -> Result<(), Refusal> {
-    let (root_fd, looked) = look(anchor, root, path, &anchor.join(path), &transition)?;
+    let (root_fd, _after, looked) = look(anchor, root, path, &anchor.join(path), &transition)?;
     // Staging reaches a copy's source only where the write proceeds, so a
     // landed target is judged without it, as it is staged without it.
     match (looked, transition) {
@@ -825,10 +825,9 @@ fn stage_where(
 ) -> Result<Staging, Refusal> {
     let faults = Faulted { faults, path };
     let full = anchor.join(path);
-    let (root_fd, looked) = look(anchor, root, path, &full, &transition)?;
+    let (root_fd, after, looked) = look(anchor, root, path, &full, &transition)?;
     // Every descriptor the look opened is closed by here, the root's aside:
     // what staging hands back holds none.
-    let after = after_of(&transition);
     let at = StageAt {
         anchor,
         root,
@@ -845,7 +844,8 @@ fn stage_where(
             else {
                 unreachable!("only a respell is looked at as one");
             };
-            return stage_respell(&at, to, standing, before, content);
+            let after = after.expect("a respell's after-state is a hash");
+            return stage_respell(&at, to, standing, before, after, content);
         }
         Looked::One(Judged::Landed) => {
             return Ok(Staging::Landed(Landed {
@@ -909,7 +909,7 @@ fn look(
     path: &Path,
     full: &Path,
     transition: &Transition<'_>,
-) -> Result<(OwnedFd, Looked), Refusal> {
+) -> Result<(OwnedFd, Option<ContentHash>, Looked), Refusal> {
     let target = Target::of(path, full)?;
     let respelled = match transition {
         Transition::Respell { to, .. } => Some(respelled_name(&target, to, full)?),
@@ -930,7 +930,7 @@ fn look(
         }
     };
     drop(folder);
-    Ok((root_fd, looked))
+    Ok((root_fd, after, looked))
 }
 
 /// Where a staging acts: the root, the target, the home and the faults.
@@ -1076,9 +1076,9 @@ fn stage_respell(
     to: OsString,
     standing: Respelled,
     before: ContentHash,
+    after: ContentHash,
     content: Option<&[u8]>,
 ) -> Result<Staging, Refusal> {
-    let after = content.map_or(before, ContentHash::of);
     let shadow = match standing {
         Respelled::Landed { .. } => {
             return Ok(Staging::Landed(Landed {

@@ -2494,3 +2494,443 @@ fn content_quarantine_hashes_track_content_findings_exclusively() {
         assert!(request.stored_findings(&path("q.md")).unwrap().is_empty());
     }
 }
+
+/// A real derived in-place rewrite whose body hash is unchanged preserves
+/// headings, blocks, and body links (shifting their spans and heading
+/// `body_offset` in place when the frontmatter size changes), skips outgoing
+/// link re-decision when link targets and standing finding spans are
+/// unaffected, and lands the exact same derived state as a fresh rebuild.
+#[test]
+fn body_unchanged_derived_upsert_preserves_body_facts_and_matches_rebuild() {
+    use norn_store::{
+        AnchorReadings, BlockFact, DocumentFacts, FrontmatterValue, HeadingFact, LinkAnchor,
+        LinkFact, LinkFamily, Span, TagFact, TagSource,
+    };
+
+    let build_doc = |at: &str,
+                     hash: &str,
+                     body_offset: u64,
+                     line_shift: u64,
+                     status: &str,
+                     broken_link: bool,
+                     fm_link: Option<&str>| {
+        let body = "# Intro\nbody text\n";
+        let mut facts = DocumentFacts::new(path(at), hash, body, body_offset + body.len() as u64)
+            .with_frontmatter(
+                Some(FrontmatterValue::Map(
+                    [(
+                        "status".to_string(),
+                        FrontmatterValue::String(status.into()),
+                    )]
+                    .into_iter()
+                    .collect(),
+                )),
+                &norn_store::ContentModel::none(),
+            )
+            .with_body_facts_derived();
+        facts.body_offset = body_offset;
+        facts.headings = vec![HeadingFact {
+            text: "Intro".into(),
+            reading: "intro".into(),
+            slug: "intro".into(),
+            level: 1,
+            span: Span {
+                line: 4 + line_shift,
+                column: 1,
+                byte_offset: body_offset,
+            },
+            body_offset: body_offset + 8,
+            inside_container: false,
+        }];
+        facts.blocks = vec![BlockFact {
+            block_id: "b1".into(),
+            span: Some(Span {
+                line: 5 + line_shift,
+                column: 10,
+                byte_offset: body_offset + 18,
+            }),
+        }];
+        let mut links = Vec::new();
+        if let Some(target) = fm_link {
+            links.push(LinkFact {
+                family: LinkFamily::Wikilink,
+                embed: false,
+                protocol: None,
+                target: target.into(),
+                title: None,
+                anchor: None,
+                span: Some(Span {
+                    line: 2,
+                    column: 6,
+                    byte_offset: 10,
+                }),
+                field: Some("ref".into()),
+            });
+        }
+        links.push(LinkFact {
+            family: LinkFamily::Wikilink,
+            embed: false,
+            protocol: None,
+            target: if broken_link { "missing" } else { "peer" }.into(),
+            title: None,
+            anchor: if broken_link {
+                None
+            } else {
+                Some(LinkAnchor::Heading {
+                    written: "Intro".into(),
+                    readings: AnchorReadings {
+                        text: "intro".into(),
+                        marked: None,
+                    },
+                })
+            },
+            span: Some(Span {
+                line: 5 + line_shift,
+                column: 1,
+                byte_offset: body_offset + 8,
+            }),
+            field: None,
+        });
+        facts.links = links;
+        facts.tags = vec![TagFact {
+            name: status.into(),
+            source: TagSource::Frontmatter,
+            span: None,
+        }];
+        facts
+    };
+
+    let assert_matches_rebuild =
+        |incremental: &mut Store, docs: Vec<DocumentFacts>, label: &str| {
+            let fresh_scratch = Scratch::new("body-unchanged-fresh");
+            let mut fresh = fresh_scratch.open();
+            let mut req = fresh.begin_request();
+            req.apply_increment(
+                IncrementProvenance::Derived,
+                docs.into_iter().map(Change::Upsert),
+                &[],
+                &norn_store::ContentModel::none(),
+            )
+            .expect("fresh rebuild");
+            let _ = req.finish();
+            let inc_proj =
+                norn_testkit::equivalence::StoreProjection::read(incremental).expect("read inc");
+            let fresh_proj =
+                norn_testkit::equivalence::StoreProjection::read(&mut fresh).expect("read fresh");
+            inc_proj.assert_equivalent(&fresh_proj, label);
+        };
+
+    let scratch = Scratch::new("body-unchanged-fast-path");
+    let mut store = scratch.open();
+    let peer = build_doc("peer.md", "peer-1", 20, 0, "open", false, None);
+    let subject_v1 = build_doc("subject.md", "sub-1", 20, 0, "open", false, None);
+
+    // Seed initial state.
+    {
+        let mut req = store.begin_request();
+        req.apply_increment(
+            IncrementProvenance::Derived,
+            [Change::Upsert(peer.clone()), Change::Upsert(subject_v1)],
+            &[],
+            &norn_store::ContentModel::none(),
+        )
+        .expect("seed");
+        let _ = req.finish();
+    }
+
+    // 1. Same body, same offset/line -> zero body fact rewrites, zero link re-decisions.
+    let subject_v2 = build_doc("subject.md", "sub-2", 20, 0, "done", false, None);
+    {
+        let mut req = store.begin_request();
+        req.apply_increment(
+            IncrementProvenance::Composed,
+            [Change::Upsert(subject_v2.clone())],
+            &[],
+            &norn_store::ContentModel::none(),
+        )
+        .expect("same-offset frontmatter edit");
+        let counts = snapshot(&req.finish());
+        assert_eq!(counts.get("heading_rows_written"), 0);
+        assert_eq!(counts.get("block_rows_written"), 0);
+        assert_eq!(counts.get("link_rows_written"), 0);
+        assert_eq!(counts.get("links_redecided"), 0);
+        assert_eq!(counts.get("tag_rows_written"), 1);
+        assert_eq!(
+            counts.get("field_rows_written"),
+            subject_v2.fields().rows().len() as u64
+        );
+    }
+    assert_matches_rebuild(
+        &mut store,
+        vec![peer.clone(), subject_v2],
+        "same-offset frontmatter edit",
+    );
+
+    // 2. Same body, shifted offset/line, healthy link -> shifts spans + heading body_offset in place, zero link re-decisions.
+    let subject_v3 = build_doc("subject.md", "sub-3", 38, 2, "reviewed", false, None);
+    {
+        let mut req = store.begin_request();
+        req.apply_increment(
+            IncrementProvenance::Composed,
+            [Change::Upsert(subject_v3.clone())],
+            &[],
+            &norn_store::ContentModel::none(),
+        )
+        .expect("shifted frontmatter edit");
+        let counts = snapshot(&req.finish());
+        assert_eq!(counts.get("heading_rows_written"), 0);
+        assert_eq!(counts.get("block_rows_written"), 0);
+        assert_eq!(counts.get("link_rows_written"), 0);
+        assert_eq!(counts.get("links_redecided"), 0);
+    }
+    assert_matches_rebuild(
+        &mut store,
+        vec![peer.clone(), subject_v3],
+        "shifted healthy frontmatter edit",
+    );
+
+    // 3. Frontmatter link added -> replaces links and re-decides own links, still preserves headings/blocks.
+    let subject_v4 = build_doc(
+        "subject.md",
+        "sub-4",
+        50,
+        3,
+        "linked",
+        false,
+        Some("missing-fm"),
+    );
+    {
+        let mut req = store.begin_request();
+        req.apply_increment(
+            IncrementProvenance::Composed,
+            [Change::Upsert(subject_v4.clone())],
+            &[],
+            &norn_store::ContentModel::none(),
+        )
+        .expect("frontmatter link added");
+        let counts = snapshot(&req.finish());
+        assert_eq!(counts.get("heading_rows_written"), 0);
+        assert_eq!(counts.get("block_rows_written"), 0);
+        assert_eq!(counts.get("link_rows_written"), 2);
+        assert_eq!(counts.get("links_redecided"), 2);
+    }
+    assert_matches_rebuild(
+        &mut store,
+        vec![peer.clone(), subject_v4],
+        "frontmatter link added",
+    );
+
+    // 4. Shifted edit when a broken body link exists -> re-decides so finding span updates.
+    let broken_v1 = build_doc("broken.md", "brk-1", 20, 0, "open", true, None);
+    {
+        let mut req = store.begin_request();
+        req.apply_increment(
+            IncrementProvenance::Derived,
+            [Change::Upsert(broken_v1)],
+            &[],
+            &norn_store::ContentModel::none(),
+        )
+        .expect("seed broken");
+        let _ = req.finish();
+    }
+    let broken_v2 = build_doc("broken.md", "brk-2", 42, 3, "closed", true, None);
+    {
+        let mut req = store.begin_request();
+        req.apply_increment(
+            IncrementProvenance::Composed,
+            [Change::Upsert(broken_v2.clone())],
+            &[],
+            &norn_store::ContentModel::none(),
+        )
+        .expect("shifted broken link edit");
+        let counts = snapshot(&req.finish());
+        assert_eq!(counts.get("heading_rows_written"), 0);
+        assert_eq!(counts.get("block_rows_written"), 0);
+        assert_eq!(counts.get("link_rows_written"), 0);
+        assert_eq!(counts.get("links_redecided"), 1);
+    }
+    let subject_v5 = build_doc("subject.md", "sub-5", 20, 0, "clean", false, None);
+    // 5. Mixed changeset: one unchanged-links entry + one link-changing entry -> no finding collision.
+    let broken_v3 = build_doc("broken.md", "brk-3", 42, 3, "final", true, None);
+    {
+        let mut req = store.begin_request();
+        req.apply_increment(
+            IncrementProvenance::Composed,
+            [
+                Change::Upsert(broken_v3.clone()),
+                Change::Upsert(subject_v5.clone()),
+            ],
+            &[],
+            &norn_store::ContentModel::none(),
+        )
+        .expect("mixed changeset");
+        let _ = req.finish();
+    }
+    assert_matches_rebuild(
+        &mut store,
+        vec![peer.clone(), subject_v5.clone(), broken_v3.clone()],
+        "mixed changeset with shifted broken finding",
+    );
+
+    // 6. After a schema pin wipes findings under the old fingerprint, an
+    //    unchanged-body derived upsert must re-decide its outgoing links so
+    //    standing broken-link findings are restored under the new schema pin.
+    let new_model = norn_store::ContentModel::under("schema-v2");
+    {
+        let mut req = store.begin_request();
+        req.pin_vault_schema(b"version: 1\n", "schema-v2")
+            .expect("pin schema");
+        let _ = req.finish();
+    }
+    let broken_v4 = build_doc("broken.md", "brk-4", 42, 3, "final", true, None);
+    {
+        let mut req = store.begin_request();
+        req.apply_increment(
+            IncrementProvenance::Derived,
+            [Change::Upsert(broken_v4)],
+            &[],
+            &new_model,
+        )
+        .expect("re-derive after schema pin");
+        let counts = snapshot(&req.finish());
+        assert_eq!(counts.get("heading_rows_written"), 0);
+        assert_eq!(counts.get("block_rows_written"), 0);
+        assert_eq!(counts.get("link_rows_written"), 0);
+        assert_eq!(counts.get("links_redecided"), 1);
+    }
+    {
+        let req = store.begin_request();
+        let findings = req.stored_findings(&path("broken.md")).unwrap();
+        assert_eq!(
+            findings.len(),
+            1,
+            "broken link finding must be restored after schema pin"
+        );
+    }
+    store.verify_integrity().unwrap();
+}
+
+/// A changeset consisting solely of `Change::BeneathUnlistable` (and one mixed
+/// with an unchanged-links upsert) still stamps `written_generation` so
+/// `redecide` discards standing `Ambiguous` and `MissingAnchor` class findings
+/// without colliding on `findings_one_per_link` or leaving stale findings.
+#[test]
+fn beneath_unlistable_discards_standing_class_findings_without_collision() {
+    use norn_store::{AnchorReadings, DocumentFacts, LinkAnchor, LinkFact, LinkFamily, Span};
+
+    let scratch = Scratch::new("beneath-unlistable-class-findings");
+    let mut store = scratch.open();
+
+    let secret_target = DocumentFacts::new(path("secret/target.md"), "st-1", "# Present\n", 10)
+        .with_body_facts_derived();
+    let other_target = DocumentFacts::new(path("other/target.md"), "ot-1", "# Present\n", 10)
+        .with_body_facts_derived();
+    let secret_solo = DocumentFacts::new(path("secret/solo.md"), "ss-1", "# Present\n", 10)
+        .with_body_facts_derived();
+
+    let mut holder = DocumentFacts::new(
+        path("notes/holder.md"),
+        "h-1",
+        "[[target]] [[solo#Missing]]\n",
+        28,
+    )
+    .with_body_facts_derived();
+    holder.links = vec![
+        LinkFact {
+            family: LinkFamily::Wikilink,
+            embed: false,
+            protocol: None,
+            target: "target".into(),
+            title: None,
+            anchor: None,
+            span: Some(Span {
+                line: 1,
+                column: 1,
+                byte_offset: 0,
+            }),
+            field: None,
+        },
+        LinkFact {
+            family: LinkFamily::Wikilink,
+            embed: false,
+            protocol: None,
+            target: "solo".into(),
+            title: None,
+            anchor: Some(LinkAnchor::Heading {
+                written: "Missing".into(),
+                readings: AnchorReadings {
+                    text: "missing".into(),
+                    marked: None,
+                },
+            }),
+            span: Some(Span {
+                line: 1,
+                column: 12,
+                byte_offset: 11,
+            }),
+            field: None,
+        },
+    ];
+
+    {
+        let mut req = store.begin_request();
+        req.apply_increment(
+            IncrementProvenance::Derived,
+            [
+                Change::Upsert(secret_target),
+                Change::Upsert(other_target),
+                Change::Upsert(secret_solo),
+                Change::Upsert(holder),
+            ],
+            &[],
+            &norn_store::ContentModel::none(),
+        )
+        .expect("seed");
+        let _ = req.finish();
+    }
+    {
+        let req = store.begin_request();
+        let before: Vec<String> = req
+            .stored_findings(&path("notes/holder.md"))
+            .unwrap()
+            .into_iter()
+            .map(|f| f.kind)
+            .collect();
+        assert_eq!(
+            before.len(),
+            2,
+            "expected Ambiguous + MissingAnchor: {before:?}"
+        );
+    }
+
+    // Apply BeneathUnlistable alone: Ambiguous re-files cleanly (no UNIQUE
+    // collision) and MissingAnchor is discarded (withheld target is unreadable).
+    {
+        let mut req = store.begin_request();
+        req.apply_increment(
+            IncrementProvenance::Derived,
+            [Change::BeneathUnlistable {
+                prefix: DirectoryPrefix::new("secret").unwrap(),
+            }],
+            &[],
+            &norn_store::ContentModel::none(),
+        )
+        .expect("beneath unlistable must discard class findings cleanly");
+        let _ = req.finish();
+    }
+    {
+        let req = store.begin_request();
+        let after: Vec<String> = req
+            .stored_findings(&path("notes/holder.md"))
+            .unwrap()
+            .into_iter()
+            .map(|f| f.kind)
+            .collect();
+        assert_eq!(
+            after,
+            vec![FindingKind::Ambiguous.as_str().to_string()],
+            "MissingAnchor should be cleared while Ambiguous survives without collision"
+        );
+    }
+    store.verify_integrity().unwrap();
+}

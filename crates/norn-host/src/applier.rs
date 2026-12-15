@@ -30,7 +30,7 @@
 //!   ledger the moment it lands.
 //! - the changeset — what publication left, committed as one changeset marked
 //!   composed through the heal's own derivation
-//!   ([`crate::production::commit_plan_changeset`]); exactly the landed
+//!   ([`crate::production::commit_plan_changeset_with_context`]); exactly the landed
 //!   subset when publication stopped part-way. A control file a plan writes
 //!   is no document, so the changeset derives nothing for it: the vault takes
 //!   a control file into service by a reload, never through the store.
@@ -52,10 +52,12 @@
 //! landed; an I/O failure before anything landed wrote nothing ([`outcome`]).
 //!
 //! **Memory.** From staging to publication the applier holds the plan — its
-//! operations and one fixed-size transition per target — and one fixed-size
-//! staged record per target: no handle, and no byte of any file. The
-//! observed and composed bytes are held only while staging, as planning holds
-//! them, and the changeset reads each landed document back when it commits.
+//! operations and one fixed-size transition per target — one fixed-size
+//! staged record per target, its already-opened vault view (reused by commit
+//! deaths), and bounded pre-derived post-state facts (capped at
+//! `PRE_DERIVED_BODY_CAP`, never carried moves) so changeset commit skips
+//! re-parsing after its disk read-back confirms each hash. The observed and
+//! composed raw byte buffers are dropped when staging finishes.
 //! A document a move carries byte for byte — by the planner's one rule,
 //! `crate::planner::lineage::Carried` — is observed streamed ([`observe`]),
 //! recomposed unread, and staged as the write kernel's streamed copy of its
@@ -106,13 +108,13 @@ use crate::derivation::Declared;
 use crate::planner::control::{SchemaPlace, role_at};
 use crate::planner::forecast::forecast;
 use crate::planner::view::{TreeView, VaultView};
-use crate::production::{PlanEffect, commit_plan_changeset, pinned_declaration};
+use crate::production::{PlanEffect, commit_plan_changeset_with_context, pinned_declaration};
 #[cfg(feature = "induced-failure")]
 pub(crate) use observe::copied_sources;
 use place::Ground;
 use publish::{Progress, Publisher, Stopped};
 use schema::Citations;
-pub(crate) use schema::{Held, Holdings, Standing, standing, verdict};
+pub(crate) use schema::{Held, Holdings, PreDerived, Standing, standing, verdict};
 pub(crate) use stage::Links;
 use stage::Stop;
 #[cfg(test)]
@@ -185,7 +187,19 @@ impl Applier<'_> {
     /// before the changeset commits. The applier borrows the store only for
     /// the statement that reads its pin and for the commit, and no link is
     /// read across either.
+    #[cfg(test)]
     pub(crate) fn apply(&self, plan: ResolvedPlan, store: &RefCell<&mut Store>) -> ApplyOutcome {
+        self.apply_with_declared(plan, store, None)
+    }
+
+    /// Apply `plan`, reusing an already-loaded pinned `declared` model when the
+    /// caller (such as the production apply job) already holds it in memory.
+    pub(crate) fn apply_with_declared(
+        &self,
+        plan: ResolvedPlan,
+        store: &RefCell<&mut Store>,
+        declared: Option<&Declared>,
+    ) -> ApplyOutcome {
         let found = self.root_identity();
         if plan.root != found {
             return ApplyOutcome::RootChanged {
@@ -198,9 +212,16 @@ impl Applier<'_> {
             Ok(view) => view,
             Err(error) => return write_failed(plan, error.to_string(), Vec::new()),
         };
-        let declared = match pinned_declaration(&mut store.borrow_mut()) {
-            Ok(declared) => declared,
-            Err(failure) => return write_failed(plan, format!("{failure:?}"), Vec::new()),
+        let owned_declared;
+        let declared = match declared {
+            Some(declared) => declared,
+            None => match pinned_declaration(&mut store.borrow_mut()) {
+                Ok(loaded) => {
+                    owned_declared = loaded;
+                    &owned_declared
+                }
+                Err(failure) => return write_failed(plan, format!("{failure:?}"), Vec::new()),
+            },
         };
         let mut citations = Citations::default();
         let mut staged = match stage::check_and_stage(
@@ -208,12 +229,12 @@ impl Applier<'_> {
             self.shadows,
             &plan,
             &view,
-            &declared,
+            declared,
             self.links,
             &mut citations,
         ) {
             Ok(staged) => staged,
-            Err(Stop::Refused(checks)) => return self.refuse(plan, &declared, checks, citations),
+            Err(Stop::Refused(checks)) => return self.refuse(plan, declared, checks, citations),
             Err(Stop::Invalid(fault)) => return ApplyOutcome::Invalid(fault),
             Err(Stop::RootReplaced) => return self.root_replaced(plan),
             Err(Stop::Failed(detail)) => return write_failed(plan, detail, Vec::new()),
@@ -224,9 +245,11 @@ impl Applier<'_> {
                 };
             }
         };
-        drop(view);
+        let vault = view.into_vault();
         let forced = std::mem::take(&mut staged.forced);
+        let pre_derived = std::mem::take(&mut staged.pre_derived);
         if !(self.publishing)() {
+            drop(pre_derived);
             stage::discard_all(&self.ground(), self.shadows, &plan, staged.targets);
             return ApplyOutcome::StoodDown;
         }
@@ -245,7 +268,9 @@ impl Applier<'_> {
             progress,
             stopped,
             (forced, citations),
-            &declared,
+            declared,
+            &vault,
+            pre_derived,
             store,
         )
     }
@@ -253,6 +278,7 @@ impl Applier<'_> {
     /// The outcome of a publication that ran as far as `progress`, whose
     /// force let `forced` through citing `citations`, under the declaration
     /// `declared`.
+    #[allow(clippy::too_many_arguments)]
     fn answer(
         &self,
         plan: ResolvedPlan,
@@ -260,6 +286,8 @@ impl Applier<'_> {
         stopped: Option<Stopped>,
         (forced, citations): (Vec<SchemaViolation>, Citations),
         declared: &Declared,
+        vault: &norn_fs::Vault,
+        pre_derived: std::collections::BTreeMap<norn_store::DocumentPath, PreDerived>,
         store: &RefCell<&mut Store>,
     ) -> ApplyOutcome {
         // A control file is no document, so what a plan writing one left is
@@ -281,12 +309,15 @@ impl Applier<'_> {
             let committed = {
                 #[cfg(feature = "induced-failure")]
                 let _timing = norn_store::profiling::span("write.apply.commit");
-                commit_plan_changeset(
+                commit_plan_changeset_with_context(
                     &mut store.borrow_mut(),
                     self.anchor,
                     self.exclusions,
                     &effects,
                     IncrementProvenance::Composed,
+                    Some(declared),
+                    Some(vault),
+                    pre_derived,
                 )
             };
             match committed {
@@ -549,6 +580,7 @@ fn previewing(
         links,
         &mut citations,
         whole.is_some().then_some(&mut judged),
+        false,
     );
     let stop = match checked {
         Ok(checked) => match stage::judge(&ground, &plan, view.normalizer(), &checked) {

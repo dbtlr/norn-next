@@ -170,6 +170,7 @@ pub(crate) fn resolve_leaving_out<V: VaultView, I: LinkIndex + ?Sized>(
             .map_err(PlanningFailure::Links)?
         };
         let deletes = generated.deletes;
+        let had_cascades = !generated.cascades.is_empty();
         for (position, cascade) in generated.cascades {
             operations[position].cascade = cascade;
         }
@@ -180,14 +181,15 @@ pub(crate) fn resolve_leaving_out<V: VaultView, I: LinkIndex + ?Sized>(
             // A cascade names only holders that stand, so it composes
             // wherever its operation did, but for a holder whose batch the
             // text layer cannot prove within its reads
-            // (`norn_text::REWRITE_PROOF_READS`). Where one does not, its
-            // operation is left out in the composition's words, in every
-            // build, rather than planned with a transition its cascade does
-            // not make.
-            let composition = {
+            // (`norn_text::REWRITE_PROOF_READS`). Where no cascade was
+            // generated, operations and order are unchanged from pass 1, so
+            // reuse the first composition directly.
+            let composition = if had_cascades {
                 #[cfg(feature = "induced-failure")]
                 let _timing = norn_store::profiling::span("write.plan.compose");
                 compose(&operations, &order, view).map_err(PlanningFailure::View)?
+            } else {
+                composition
             };
             if read_carried_links(
                 &operations,

@@ -47,8 +47,28 @@ use norn_config::schema::FindingIdentity;
 use norn_store::HeldBlock;
 use norn_wire::{CaseFold, DocumentPath, FindingKind, RefusedCheck, RuleSet, SchemaViolation};
 
-use crate::derivation::{Cause, Declared, PlannedFinding, plan_document};
+use crate::derivation::{
+    Cause, Declared, Plan as DocumentPlan, PlannedFinding, plan_document, plan_document_schema_only,
+};
 use crate::evidence::count_rule_work;
+
+/// Upper bound on total retained budget (body bytes plus per-plan struct/map
+/// overhead) carried in pre-derived post-state plans from staging to changeset
+/// commit so bulk edits — including many empty files — stay memory-bounded.
+pub(super) const PRE_DERIVED_BODY_CAP: usize = 4 * 1024 * 1024;
+
+/// Fixed per-plan memory charge applied beside `bytes.len()` so empty
+/// documents cannot bypass [`PRE_DERIVED_BODY_CAP`].
+const PRE_DERIVED_PLAN_OVERHEAD: usize = 1024;
+
+/// A post-state derivation produced during schema judgment and reused by
+/// changeset commit after disk read-back confirms the published hash.
+#[derive(Debug)]
+pub(crate) struct PreDerived {
+    pub(crate) hash: norn_fs::ContentHash,
+    pub(crate) case: CaseFold,
+    pub(crate) plan: DocumentPlan,
+}
 
 /// What the derivation concludes about one document's bytes: each violation,
 /// with what tells it from another and what the wire says of it.
@@ -83,7 +103,7 @@ enum Identity {
 
 impl Violation {
     /// The violation a planned finding states.
-    fn of(finding: PlannedFinding) -> Self {
+    fn of(finding: &PlannedFinding) -> Self {
         let kind = finding.cause.kind();
         let identity = match (&finding.identity, finding.cause, &finding.target) {
             (Some(identity), _, _) => Identity::Rule(identity.clone()),
@@ -96,9 +116,9 @@ impl Violation {
             identity,
             kind,
             message: finding.cause.message(&finding.subject),
-            target: finding.target,
-            value: finding.value,
-            rules: finding.rules,
+            target: finding.target.clone(),
+            value: finding.value.clone(),
+            rules: finding.rules.clone(),
         }
     }
 }
@@ -112,20 +132,60 @@ pub(super) fn judge(
     declared: &Declared,
     case: CaseFold,
 ) -> Judged {
-    let hash = norn_fs::ContentHash::of(bytes).to_string();
-    let plan = plan_document(
+    let plan = plan_document_schema_only(
         Path::new(path.as_str()),
         path.as_str(),
         bytes,
-        hash,
-        None,
         declared,
         case,
     );
     count_rule_work(plan.rule_work);
     Judged {
-        violations: plan.findings.into_iter().map(Violation::of).collect(),
+        violations: plan.findings.iter().map(Violation::of).collect(),
     }
+}
+
+/// Judge composed post-state `bytes` at `path`, optionally retaining the full
+/// derived [`PreDerived`] plan for changeset commit when `retain_plan` is set
+/// and total retained body bytes remain within [`PRE_DERIVED_BODY_CAP`].
+pub(super) fn judge_after(
+    path: &DocumentPath,
+    bytes: &[u8],
+    after_hash: Option<norn_fs::ContentHash>,
+    declared: &Declared,
+    case: CaseFold,
+    retain_plan: bool,
+    retained_bytes: &mut usize,
+) -> (Judged, Option<PreDerived>) {
+    let cost = bytes.len().saturating_add(PRE_DERIVED_PLAN_OVERHEAD);
+    let within_cap = retain_plan
+        && retained_bytes
+            .checked_add(cost)
+            .is_some_and(|total| total <= PRE_DERIVED_BODY_CAP);
+    if !within_cap {
+        return (judge(path, bytes, declared, case), None);
+    }
+    let hash = after_hash.unwrap_or_else(|| norn_fs::ContentHash::of(bytes));
+    let plan = plan_document(
+        Path::new(path.as_str()),
+        path.as_str(),
+        bytes,
+        hash.to_string(),
+        None,
+        declared,
+        case,
+    );
+    count_rule_work(plan.rule_work);
+    let judged = Judged {
+        violations: plan.findings.iter().map(Violation::of).collect(),
+    };
+    let pre = if matches!(plan.change, Some(norn_store::Change::Upsert(_))) {
+        *retained_bytes += cost;
+        Some(PreDerived { hash, case, plan })
+    } else {
+        None
+    };
+    (judged, pre)
 }
 
 /// Judge the frontmatter block `block` as the document at `path`'s, against
@@ -143,7 +203,7 @@ pub(super) fn judge_block(
     let (findings, work) = crate::derivation::judge_block(&path.into(), block, declared, case);
     count_rule_work(work);
     Judged {
-        violations: findings.into_iter().map(Violation::of).collect(),
+        violations: findings.iter().map(Violation::of).collect(),
     }
 }
 

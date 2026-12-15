@@ -88,6 +88,30 @@ registry! {
     /// The document row's upsert: updated on a path conflict, so the row keeps
     /// its identity across a re-derivation.
     UpsertDocument,
+    /// In-place metadata/frontmatter update of a standing document whose
+    /// `body_hash` is unchanged, avoiding rewriting `documents.body` and
+    /// triggering FTS5 re-tokenization.
+    UpdateDocumentMetadata,
+    /// Shift stored heading spans in place after a body-unchanged frontmatter edit.
+    ShiftHeadingSpans,
+    /// Shift stored block spans in place after a body-unchanged frontmatter edit.
+    ShiftBlockSpans,
+    /// Shift stored body link spans in place after a body-unchanged frontmatter edit.
+    ShiftBodyLinkSpans,
+    /// Read the first stored heading's line to compute frontmatter line delta.
+    FirstHeadingLine,
+    /// Read the first stored block's line to compute frontmatter line delta.
+    FirstBlockLine,
+    /// Read the first stored body link's line to compute frontmatter line delta.
+    FirstBodyLinkLine,
+    /// Whether a standing document holds any frontmatter-sourced links.
+    HasFrontmatterLinks,
+    /// Whether a standing document holds any outgoing link-health findings.
+    HasLinkFindings,
+    /// Subject discard excluding link-health kinds, for body- and link-unchanged upserts.
+    DiscardSubjectNonLink,
+    /// Subject discard targeting only link-health kinds, for mixed-batch fallback.
+    DiscardSubjectLinkOnly,
     /// The replacement of a standing document's link rows, discarded before
     /// they are written. The five fact discards below are one per table.
     DiscardLinks,
@@ -232,6 +256,56 @@ impl WriteStatement {
                      derived_at                   = excluded.derived_at
                  RETURNING id"
             }
+            Self::UpdateDocumentMetadata => {
+                "UPDATE documents SET
+                     content_hash                 = ?2,
+                     byte_length                  = ?3,
+                     body_offset                  = ?4,
+                     frontmatter                  = ?5,
+                     frontmatter_projection_hash  = ?6,
+                     frontmatter_diagnostic_count = ?7,
+                     generation                   = ?8,
+                     derived_at                   = ?9
+                 WHERE id = ?1"
+            }
+            Self::ShiftHeadingSpans => {
+                "UPDATE headings
+                 SET span_line = span_line + ?1,
+                     span_offset = span_offset + ?2,
+                     body_offset = body_offset + ?2
+                 WHERE document = ?3"
+            }
+            Self::ShiftBlockSpans => {
+                "UPDATE blocks
+                 SET span_line = span_line + ?1, span_offset = span_offset + ?2
+                 WHERE document = ?3"
+            }
+            Self::ShiftBodyLinkSpans => {
+                "UPDATE links
+                 SET span_line = span_line + ?1, span_offset = span_offset + ?2
+                 WHERE document = ?3 AND field IS NULL"
+            }
+            Self::FirstHeadingLine => {
+                "SELECT span_line FROM headings WHERE document = ?1 AND ordinal = 0"
+            }
+            Self::FirstBlockLine => {
+                "SELECT span_line FROM blocks WHERE document = ?1 AND span_line IS NOT NULL ORDER BY ordinal LIMIT 1"
+            }
+            Self::FirstBodyLinkLine => {
+                "SELECT span_line FROM links WHERE document = ?1 AND field IS NULL AND span_line IS NOT NULL ORDER BY ordinal LIMIT 1"
+            }
+            Self::HasFrontmatterLinks => {
+                "SELECT EXISTS (SELECT 1 FROM links WHERE document = ?1 AND field IS NOT NULL)"
+            }
+            Self::HasLinkFindings => {
+                "SELECT EXISTS (SELECT 1 FROM findings WHERE path = ?1 AND kind IN (?2, ?3, ?4, ?5))"
+            }
+            Self::DiscardSubjectNonLink => {
+                "DELETE FROM findings WHERE path = ?1 AND kind NOT IN (?2, ?3, ?4, ?5) RETURNING kind, path"
+            }
+            Self::DiscardSubjectLinkOnly => {
+                "DELETE FROM findings WHERE path = ?1 AND kind IN (?2, ?3, ?4, ?5) RETURNING kind, path"
+            }
             Self::DiscardLinks => "DELETE FROM links WHERE document = ?1",
             Self::DiscardHeadings => "DELETE FROM headings WHERE document = ?1",
             Self::DiscardBlocks => "DELETE FROM blocks WHERE document = ?1",
@@ -298,7 +372,8 @@ impl WriteStatement {
             // or provisional row holds neither.
             Self::ReplacedRow => {
                 "SELECT id, suffix_key, path_key, admitting_segments,
-                        body IS NOT NULL AND content_hash IS NOT NULL
+                        body IS NOT NULL AND content_hash IS NOT NULL,
+                        body_hash, body_offset, generation
                  FROM documents WHERE path = ?1"
             }
             Self::ReplacedReadings => "SELECT reading FROM headings WHERE document = ?1",

@@ -793,6 +793,9 @@ fn map_document_read(
     let mut facts = DocumentFacts::new(document_path, hash, document.body(), bytes.len() as u64)
         .with_frontmatter(document.frontmatter().map(map_value), model);
     facts.body_offset = document.body_start() as u64;
+    // Fast-path span shifting requires the body to start at column 1 so line-1
+    // column coordinates stay invariant across frontmatter edits.
+    facts.body_facts_derived = depth == Depth::Rich && body_origin.column == 1;
     facts.frontmatter_diagnostic_count = document
         .diagnostics()
         .iter()
@@ -1009,6 +1012,39 @@ pub(crate) fn plan_document(
     plan
 }
 
+/// Derive only the findings needed to judge a document against `declared` for
+/// schema validation (unread blocks, rules, field declarations, and tag
+/// breaches). Skips body scanning whenever the schema does not report
+/// undeclared tags, and takes no content hash.
+pub(crate) fn plan_document_schema_only(
+    path: &Path,
+    spelling: &str,
+    bytes: &[u8],
+    declared: &Declared,
+    case: CaseFold,
+) -> Plan {
+    #[cfg(feature = "induced-failure")]
+    let _timing = norn_store::profiling::span("host.schema_plan");
+    let depth = if declared.schema().tags().reports_undeclared() {
+        Depth::Rich
+    } else {
+        Depth::Content
+    };
+    let mapped = map_document_read(
+        spelling,
+        bytes,
+        String::new(),
+        declared.content_model(),
+        depth,
+    );
+    let mut plan = plan_mapped_document(path, mapped, None, declared, case);
+    if let Some(Change::Upsert(facts)) = &plan.change {
+        plan.findings
+            .extend(plan_tag_facet(&facts.path, facts, declared.schema()));
+    }
+    plan
+}
+
 /// Derive content without scanning Markdown. The from-zero content step in
 /// NORN-467 will persist the origin beside its frontmatter fact counts.
 pub(crate) fn plan_content_document(
@@ -1063,6 +1099,7 @@ pub(crate) fn plan_structure_document(
     *blocks = blocks_of(&scan);
     appended(tags, scan.tags(), |tag| map_tag(tag, TagSource::Body));
     drop(scan);
+    facts.body_facts_derived = origin.column == 1;
     plan_tag_facet(&facts.path, facts, declared.schema())
 }
 
@@ -1985,6 +2022,8 @@ mod tests {
             DocumentFacts::new(document_path, hash, document.body(), bytes.len() as u64)
                 .with_frontmatter(document.frontmatter().map(map_value), model);
         facts.body_offset = document.body_start() as u64;
+        facts.body_facts_derived =
+            norn_text::SourceSpan::at(source, document.body_start()).column == 1;
         facts.frontmatter_diagnostic_count = document
             .diagnostics()
             .iter()

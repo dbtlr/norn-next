@@ -529,6 +529,11 @@ impl TreeView {
         })
     }
 
+    /// Consume the view and hand back its already-opened [`norn_fs::Vault`].
+    pub(crate) fn into_vault(self) -> norn_fs::Vault {
+        self.vault
+    }
+
     /// What stands at the folder `path`, or the folder at or above it the
     /// descent could not pass ([`TreeViewError::UnlistableFolder`]).
     fn reach_folder(&self, path: &Path) -> Result<Reach, TreeViewError> {
