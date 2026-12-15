@@ -125,8 +125,8 @@ impl GroupMember {
     /// The aggregate a group's label is selected by, over the member's rows
     /// under `alias`. `path` is the holding document's path where the
     /// statement already joins `documents` to each row, and `None` where it
-    /// reads the member's rows alone, so the path is looked up by the row's
-    /// document.
+    /// reads the member's rows alone (in which case a tag reads `{alias}.path`
+    /// directly from `document_tags`).
     ///
     /// A field's label is the least raw spelling in the group. A tag's is the
     /// spelling written first in the answer order — the holding document's
@@ -143,12 +143,12 @@ impl GroupMember {
         match self {
             GroupMember::Field(_) => format!("MIN({alias}.raw)"),
             GroupMember::Tag => {
+                // `document_tags` carries `path NOT NULL` directly (including in
+                // `document_tags_folded_name`), so no correlated lookup against
+                // `documents` is needed when `documents` is not already joined.
                 let path = match path {
                     Some(path) => ordered_path(path),
-                    None => format!(
-                        "(SELECT {} FROM documents AS lp WHERE lp.id = {alias}.document)",
-                        ordered_path("lp.path")
-                    ),
+                    None => ordered_path(&format!("{alias}.path")),
                 };
                 format!(
                     "MIN({path} || ' ' || printf('%020d', {alias}.ordinal) || ' ' || {alias}.name)"
@@ -407,6 +407,8 @@ pub(crate) fn compose_tallies(tallies: &Tallies<'_>) -> (String, Vec<Value>) {
     conditions.extend(tallies.filters.iter().enumerate().map(|(at, filter)| {
         if matches!(tallies.statement, CountStatement::Total) || driving == Some(at) {
             filter.spell(&id, &mut binder)
+        } else if id == "d.id" {
+            filter.test_on_document("d", &mut binder)
         } else {
             filter.test(&id, &mut binder)
         }

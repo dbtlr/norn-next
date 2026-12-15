@@ -1736,9 +1736,10 @@ fn a_search_costs_the_documents_its_query_matches_and_never_the_vault() {
 ///   match is scored again to find what stands past it.
 /// - Narrowed by a tag none of the added documents carries, the page answers
 ///   the same hit at both sizes and still grows with the matches — the index
-///   hands every match back, and each is tested against the tag — but by less
-///   than half as much per match as the unfiltered page: a match the tag
-///   rejects is neither scored, nor reached in `documents`, nor sorted.
+///   hands every match back, and each is tested against the tag — while saving
+///   at least three VM steps per rejected match over the unfiltered page: a
+///   match the tag rejects is neither scored, nor reached in `documents`, nor
+///   sorted.
 #[test]
 fn ranking_costs_every_match_and_a_narrowing_part_narrows_what_is_scored() {
     let matches = |at: usize| format!("a bulk lantern harbor {at}\n");
@@ -1779,7 +1780,7 @@ fn ranking_costs_every_match_and_a_narrowing_part_narrows_what_is_scored() {
          test each match"
     );
     assert!(
-        narrowed * 2 < unfiltered,
+        unfiltered.saturating_sub(narrowed) >= added * 3,
         "a narrowed page grew by {narrowed} and an unfiltered one by {unfiltered}: a match the \
          tag rejects was scored"
     );

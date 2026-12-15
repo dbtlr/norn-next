@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use norn_db::Database;
 use norn_db::rusqlite::{OptionalExtension, params};
-use norn_embed::{Embedder, Model};
+use norn_embed::{Embedder, Embedding, Model};
 use norn_store::{DocumentPath, FeedCursor, FeedRead, StoreReading};
 
 use crate::census::{self, Coverage};
@@ -319,6 +319,18 @@ pub struct NearestWork {
 /// kept is the greatest: a lower score, or at an equal score a later path.
 #[derive(Debug)]
 struct Ranked(Neighbor);
+
+impl Ranked {
+    /// Whether `(score, path)` ranks strictly better than `self`, matching
+    /// `Ord for Ranked` without allocating a `String` for rejected candidates.
+    fn beats(&self, score: f32, path: &str) -> bool {
+        self.0
+            .score
+            .total_cmp(&score)
+            .then_with(|| path.cmp(&self.0.path))
+            .is_lt()
+    }
+}
 
 impl Ord for Ranked {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
@@ -873,34 +885,7 @@ impl Engine {
         Ok(self.nearest_among(text, limit, |_| true)?.neighbors)
     }
 
-    /// The `limit` nearest paths to `text` among the rows whose path `admits`,
-    /// under this engine's model, and what the answer read.
-    ///
-    /// The score is the dot product against the query's embedding, and the
-    /// order is total: score descending, then path ascending, so equal scores
-    /// answer the same way on every run.
-    ///
-    /// **Every score the scan computes is judged finite.** A row scored NaN
-    /// or infinite refuses the answer ([`EngineError::NonFiniteScore`]) the
-    /// moment it is scored, whether or not it would be kept: a negative NaN or
-    /// infinity ranks below every finite score, so a scan scoring more rows
-    /// than its limit would otherwise push it out unseen. What the answer
-    /// holds is therefore finite, and so is every score it answers.
-    ///
-    /// **The scan streams, and holds at most `limit` scored rows.** Each row
-    /// of the model is read, tested against `admits`, decoded and scored one
-    /// at a time, and kept only while it is among the best `limit` scored so
-    /// far — a heap whose top is the worst row kept — so what an answer holds
-    /// is bounded by its limit at any vault size, and a row `admits` refuses
-    /// is never decoded or scored. The scan reads every row of the model: the
-    /// index that makes it sublinear is a storage mechanic that arrives with
-    /// the need that proves it.
-    pub fn nearest_among(
-        &self,
-        text: &str,
-        limit: usize,
-        admits: impl Fn(&str) -> bool,
-    ) -> Result<Nearest, EngineError> {
+    fn embed_query(&self, text: &str) -> Result<Embedding, EngineError> {
         let query = self
             .embedder
             .embed(text)
@@ -916,6 +901,37 @@ impl Engine {
                 produced: query.dimensions(),
             });
         }
+        Ok(query)
+    }
+
+    /// The `limit` nearest paths to `text` among the rows whose path `admits`,
+    /// under this engine's model, and what the answer read.
+    ///
+    /// The score is the dot product against the query's embedding, and the
+    /// order is total: score descending, then path ascending, so equal scores
+    /// answer the same way on every run.
+    ///
+    /// **Every score the scan computes is judged finite.** A row scored NaN
+    /// or infinite refuses the answer ([`EngineError::NonFiniteScore`]) the
+    /// moment it is scored, whether or not it would be kept: a negative NaN or
+    /// infinity ranks below every finite score, so a scan scoring more rows
+    /// than its limit would otherwise push it out unseen. What the answer
+    /// holds is therefore finite, and so is every score it answers.
+    ///
+    /// **The scan streams, and holds at most `limit` scored rows.** Each row
+    /// of the model is read, tested against `admits`, scored directly over its
+    /// borrowed little-endian blob without per-row allocations, and kept only
+    /// while it is among the best `limit` scored so far — a heap whose top is
+    /// the worst row kept — so what an answer holds is bounded by its limit at
+    /// any vault size, and a row `admits` refuses is never read as a blob or
+    /// scored.
+    pub fn nearest_among(
+        &self,
+        text: &str,
+        limit: usize,
+        admits: impl Fn(&str) -> bool,
+    ) -> Result<Nearest, EngineError> {
+        let query = self.embed_query(text)?;
         let model = self.embedder.model().clone();
         let connection = self.database.connection();
         let mut statement = connection
@@ -924,37 +940,115 @@ impl Engine {
                  WHERE model_id = ?1 AND model_version = ?2",
             )
             .map_err(|error| error::sql("preparing the nearest scan", error))?;
-        let rows = statement
-            .query_map(params![model.id(), model.version()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                ))
-            })
+        let mut rows = statement
+            .query(params![model.id(), model.version()])
             .map_err(|error| error::sql("scanning the model's rows", error))?;
         let mut work = NearestWork::default();
         let mut kept: BinaryHeap<Ranked> = BinaryHeap::with_capacity(limit.min(DRAIN_PAGE));
-        for row in rows {
-            let (path, dimensions, blob) =
-                row.map_err(|error| error::sql("reading a scanned row", error))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|error| error::sql("reading a scanned row", error))?
+        {
+            let path = row
+                .get_ref(0)
+                .and_then(|value| Ok(value.as_str()?))
+                .map_err(|error| error::sql("reading a scanned row", error))?;
             work.rows_read += 1;
-            if limit == 0 || !admits(&path) {
+            if limit == 0 || !admits(path) {
                 continue;
             }
-            let score = dot(query.values(), &decode(&blob, dimensions)?);
-            work.rows_scored += 1;
-            if !score.is_finite() {
-                return Err(EngineError::NonFiniteScore { path, score });
+            let dimensions: i64 = row
+                .get(1)
+                .map_err(|error| error::sql("reading a scanned row", error))?;
+            let blob = row
+                .get_ref(2)
+                .and_then(|value| Ok(value.as_blob()?))
+                .map_err(|error| error::sql("reading a scanned row", error))?;
+            consider_row(
+                query.values(),
+                limit,
+                path,
+                dimensions,
+                blob,
+                &mut kept,
+                &mut work,
+            )?;
+        }
+        Ok(Nearest {
+            neighbors: kept
+                .into_sorted_vec()
+                .into_iter()
+                .map(|ranked| ranked.0)
+                .collect(),
+            work,
+        })
+    }
+
+    /// The `limit` nearest paths to `text` among `paths`, seeking each path
+    /// directly on `document_vectors`'s primary key instead of scanning every
+    /// vector in the sidecar.
+    ///
+    /// Answers the exact same neighbors, scores, and errors as
+    /// [`Engine::nearest_among`] restricted to `paths`, while reading only the
+    /// rows present for `paths`. Duplicate entries in `paths` are scored once.
+    pub fn nearest_among_paths(
+        &self,
+        text: &str,
+        limit: usize,
+        paths: &[&str],
+    ) -> Result<Nearest, EngineError> {
+        let query = self.embed_query(text)?;
+        let model = self.embedder.model().clone();
+        let connection = self.database.connection();
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT dimensions, embedding FROM document_vectors
+                 WHERE path = ?1 AND model_id = ?2 AND model_version = ?3",
+            )
+            .map_err(|error| error::sql("preparing the nearest point seek", error))?;
+        if paths.is_empty() {
+            return Ok(Nearest {
+                neighbors: Vec::new(),
+                work: NearestWork::default(),
+            });
+        }
+        // Sort and deduplicate borrowed slices so each path is sought once in
+        // ascending primary-key B-tree order.
+        let mut sorted: Vec<&str> = paths.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut work = NearestWork::default();
+        let mut kept: BinaryHeap<Ranked> = BinaryHeap::with_capacity(limit.min(DRAIN_PAGE));
+        for path in sorted {
+            let mut rows = statement
+                .query(params![path, model.id(), model.version()])
+                .map_err(|error| error::sql("seeking a model's row", error))?;
+            let Some(row) = rows
+                .next()
+                .map_err(|error| error::sql("reading a sought row", error))?
+            else {
+                continue;
+            };
+            work.rows_read += 1;
+            if limit == 0 {
+                continue;
             }
-            let ranked = Ranked(Neighbor { path, score });
-            if kept.len() < limit {
-                kept.push(ranked);
-            } else if kept.peek().is_some_and(|worst| ranked < *worst) {
-                kept.pop();
-                kept.push(ranked);
-            }
-            work.peak_held = work.peak_held.max(kept.len() as u64);
+            let dimensions: i64 = row
+                .get(0)
+                .map_err(|error| error::sql("reading a sought row", error))?;
+            let blob = row
+                .get_ref(1)
+                .and_then(|value| Ok(value.as_blob()?))
+                .map_err(|error| error::sql("reading a sought row", error))?;
+            consider_row(
+                query.values(),
+                limit,
+                path,
+                dimensions,
+                blob,
+                &mut kept,
+                &mut work,
+            )?;
         }
         Ok(Nearest {
             neighbors: kept
@@ -1394,10 +1488,63 @@ fn decode(blob: &[u8], dimensions: i64) -> Result<Vec<f32>, EngineError> {
         .collect())
 }
 
-/// The dot product, accumulated in declaration order. Widths are equal
-/// because both operands are held to the embedder's promised width — every
-/// row at the drain's write, the query at its embed; the zip stops at the
-/// shorter side rather than judging it a second time.
+/// Score one borrowed vector row and admit it into `kept` if it ranks within
+/// the top `limit`, allocating `path` only when kept or refusing a non-finite
+/// score.
+fn consider_row(
+    query: &[f32],
+    limit: usize,
+    path: &str,
+    dimensions: i64,
+    blob: &[u8],
+    kept: &mut BinaryHeap<Ranked>,
+    work: &mut NearestWork,
+) -> Result<(), EngineError> {
+    let score = dot_f32_le(query, blob, dimensions)?;
+    work.rows_scored += 1;
+    if !score.is_finite() {
+        return Err(EngineError::NonFiniteScore {
+            path: path.to_string(),
+            score,
+        });
+    }
+    if kept.len() < limit {
+        kept.push(Ranked(Neighbor {
+            path: path.to_string(),
+            score,
+        }));
+    } else if kept.peek().is_some_and(|worst| worst.beats(score, path)) {
+        kept.pop();
+        kept.push(Ranked(Neighbor {
+            path: path.to_string(),
+            score,
+        }));
+    }
+    work.peak_held = work.peak_held.max(kept.len() as u64);
+    Ok(())
+}
+
+/// The dot product directly over little-endian `f32` bytes, accumulated in
+/// declaration order to stay bit-exact with [`decode`] followed by a left-to-right sum.
+fn dot_f32_le(a: &[f32], blob: &[u8], dimensions: i64) -> Result<f32, EngineError> {
+    let (chunks, remainder) = blob.as_chunks::<4>();
+    if !remainder.is_empty() || chunks.len() as i64 != dimensions {
+        return Err(EngineError::SidecarDamaged {
+            what: format!(
+                "an embedding blob holds {} bytes and its row declares {dimensions} values",
+                blob.len()
+            ),
+        });
+    }
+    Ok(a.iter()
+        .zip(chunks)
+        .map(|(x, chunk)| x * f32::from_le_bytes(*chunk))
+        .sum())
+}
+
+/// The dot product, accumulated in declaration order. Kept under tests as the
+/// reference implementation for [`dot_f32_le`].
+#[cfg(test)]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -1435,6 +1582,29 @@ mod reconcile_query_tests {
                 ))
             });
         }
+    }
+
+    #[test]
+    fn dot_f32_le_is_bit_exact_with_decode_and_dot_and_checks_width() {
+        let query = vec![0.125_f32, -3.5, 1e-38, 0.0, 42.25, -0.000_125];
+        let vector = vec![-1.75_f32, 0.333_333_34, 2.0, 99.0, -0.1, 7.5];
+        let blob = super::encode(&vector);
+        let decoded = super::decode(&blob, vector.len() as i64).unwrap();
+        let expected = super::dot(&query, &decoded);
+        let actual = super::dot_f32_le(&query, &blob, vector.len() as i64).unwrap();
+        assert_eq!(actual.to_bits(), expected.to_bits());
+
+        // Trailing bytes or mismatched declared dimensions report SidecarDamaged.
+        let mut truncated = blob.clone();
+        truncated.pop();
+        assert!(matches!(
+            super::dot_f32_le(&query, &truncated, vector.len() as i64),
+            Err(super::EngineError::SidecarDamaged { .. })
+        ));
+        assert!(matches!(
+            super::dot_f32_le(&query, &blob, (vector.len() + 1) as i64),
+            Err(super::EngineError::SidecarDamaged { .. })
+        ));
     }
 
     #[test]

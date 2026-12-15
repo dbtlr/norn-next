@@ -2287,8 +2287,7 @@ fn a_part_drives_from_what_it_matched_exactly_within_the_ceiling() {
             .with_limit(1),
     );
     assert!(
-        glob.contains("EXISTS (SELECT 1 FROM documents AS dg")
-            && !glob.contains("IN (SELECT dg.id"),
+        glob.contains("norn_glob(") && !glob.contains("IN (SELECT dg.id"),
         "a glob seeking every path drove from what it matched: {glob}"
     );
 
@@ -4387,5 +4386,33 @@ fn a_broken_document_keeps_its_findings_while_loading() {
     assert_eq!(
         crate::common::known(loading.rows[0].findings.as_ref().unwrap()).items[0].kind,
         FindingKind::UnreadableDocument
+    );
+}
+
+#[test]
+fn match_probe_zero_hits_short_circuits_page_statement() {
+    let seeded = Seeded::new("match-probe-empty-short-circuit");
+    let params = request().with_predicates([Predicate::matches("nonexistenttermxyz")]);
+    let found = seeded.snapshot().find(&params, &declared()).unwrap();
+    assert!(found.rows.is_empty());
+    assert!(found.unsatisfied.is_empty());
+    let plans = seeded.plans(&params);
+    assert_eq!(
+        plans.iter().map(|plan| plan.statement).collect::<Vec<_>>(),
+        vec![ReadStatement::Find(FindStatement::MatchProbe)]
+    );
+
+    // Wordless queries still report `query_names_no_word` rather than silently emptying.
+    let wordless = seeded
+        .snapshot()
+        .find(
+            &request().with_predicates([Predicate::matches("\"!!!\"")]),
+            &declared(),
+        )
+        .unwrap();
+    assert!(wordless.rows.is_empty());
+    assert_eq!(
+        wordless.unsatisfied,
+        vec![Unsatisfied::query_names_no_word("\"!!!\"")]
     );
 }

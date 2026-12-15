@@ -122,13 +122,21 @@ struct Registry {
     slots: usize,
 }
 
+#[derive(Clone)]
+enum Populated {
+    Retained(Arc<Retained>),
+    /// Complete multi-key result that fit within a single page without
+    /// creating a disposable `TemporaryDatabase`.
+    Inline(Arc<Vec<(Vec<u8>, Tally)>>),
+}
+
 #[derive(Default)]
 struct Population {
-    value: Mutex<Option<Result<Arc<Retained>, PageRefusal>>>,
+    value: Mutex<Option<Result<Populated, PageRefusal>>>,
     changed: Condvar,
 }
 impl Population {
-    fn wait(&self, deadline: Instant) -> Result<Arc<Retained>, PageRefusal> {
+    fn wait(&self, deadline: Instant) -> Result<Populated, PageRefusal> {
         let mut value = self
             .value
             .lock()
@@ -373,6 +381,11 @@ struct BuiltResult {
     bytes: u64,
     id: String,
 }
+
+enum PopulatedBuild {
+    Retained(Box<BuiltResult>),
+    Inline(Vec<(Vec<u8>, Tally)>),
+}
 struct Retained {
     id: String,
     digest: String,
@@ -575,6 +588,32 @@ fn result_rows_checked<T>(
     lookups.ran.push(ran);
     rows.map_err(failure)
 }
+fn control_into(
+    db: &TemporaryDatabase,
+    name: CountResultStatement,
+    sql: &str,
+    capture_results: bool,
+    ran_out: &mut Vec<Ran>,
+    work: &mut CountWork,
+) -> Result<(), PageRefusal> {
+    let mut ran = record_run(db, name, sql.to_string(), Vec::new(), capture_results)?;
+    crate::counters::count_prepare_cached();
+    let mut statement = db
+        .connection()
+        .prepare_cached(ran.sql())
+        .map_err(scratch_error)?;
+    Stepped::reset(&statement);
+    let rows = statement
+        .query_map(params_from_iter(ran.values().iter()), |_| Ok(()))
+        .map_err(scratch_error)?
+        .collect::<rusqlite::Result<Vec<()>>>();
+    ran.stepped = Stepped::of(&statement);
+    work.statements += 1;
+    work.stepped(ran.stepped);
+    ran_out.push(ran);
+    rows.map_err(scratch_error)?;
+    Ok(())
+}
 fn control(
     db: &TemporaryDatabase,
     name: CountResultStatement,
@@ -582,10 +621,14 @@ fn control(
     lookups: &mut Lookups,
     work: &mut CountWork,
 ) -> Result<(), PageRefusal> {
-    result_rows(db, name, sql.to_string(), Vec::new(), lookups, work, |_| {
-        Ok(())
-    })?;
-    Ok(())
+    control_into(
+        db,
+        name,
+        sql,
+        lookups.capture_results,
+        &mut lookups.ran,
+        work,
+    )
 }
 
 impl Snapshot {
@@ -692,77 +735,136 @@ impl Snapshot {
         let schema = declared.schema().map(str::to_string);
         let key = serde_json::to_string(&(&request, &origin.snapshot, &schema))
             .expect("typed count identity serializes");
-        let (reused, population, leader) = {
-            let mut state = owner.lock()?;
-            let reused = state
-                .entries
-                .values()
-                .find(|entry| {
-                    entry.request == request
-                        && entry.origin.snapshot == origin.snapshot
-                        && entry.source_schema == schema
-                        && time.now() + owner.policy.lifetime / 2 <= entry.deadline
-                })
-                .cloned();
-            if reused.is_some() {
-                (reused, None, false)
-            } else if let Some(population) = state.populations.get(&key) {
-                (None, Some(Arc::clone(population)), false)
-            } else {
-                let population = Arc::new(Population::default());
-                state
-                    .populations
-                    .insert(key.clone(), Arc::clone(&population));
-                (None, Some(population), true)
-            }
-        };
-        let _claim = leader.then(|| PopulationClaim {
-            owner: Arc::clone(owner),
-            key,
-            population: Arc::clone(population.as_ref().expect("leader population")),
-        });
-        let retained = match reused {
-            Some(retained) => retained,
-            None if leader => {
-                #[cfg(feature = "induced-failure")]
-                crate::faults::before_result_population();
-                let populated = (|| {
-                    let reservation = owner.reserve(time)?;
-                    let built = self.populate_count_result(
-                        CountSource {
-                            members,
-                            conjunction,
-                            declared,
-                        },
-                        &reservation,
-                        lookups,
-                        work,
-                    )?;
-                    let orders = members
+        let mut force_retain = false;
+        let mut _claim: Option<PopulationClaim> = None;
+        let retained = loop {
+            _claim = None;
+            let (reused, population, leader) = {
+                let mut state = owner.lock()?;
+                let reused = state
+                    .entries
+                    .values()
+                    .find(|entry| {
+                        entry.request == request
+                            && entry.origin.snapshot == origin.snapshot
+                            && entry.source_schema == schema
+                            && time.now() + owner.policy.lifetime / 2 <= entry.deadline
+                    })
+                    .cloned();
+                if reused.is_some() {
+                    (reused, None, false)
+                } else if !force_retain && let Some(population) = state.populations.get(&key) {
+                    (None, Some(Arc::clone(population)), false)
+                } else {
+                    let population = Arc::new(Population::default());
+                    if !force_retain {
+                        state
+                            .populations
+                            .insert(key.clone(), Arc::clone(&population));
+                    }
+                    (None, Some(population), true)
+                }
+            };
+            _claim = (leader && !force_retain).then(|| PopulationClaim {
+                owner: Arc::clone(owner),
+                key: key.clone(),
+                population: Arc::clone(population.as_ref().expect("leader population")),
+            });
+            let populated = match reused {
+                Some(retained) => Populated::Retained(retained),
+                None if leader => {
+                    #[cfg(feature = "induced-failure")]
+                    crate::faults::before_result_population();
+                    let inline_limit =
+                        (!force_retain && after.is_none()).then_some(limit.min(1024));
+                    let populated = (|| {
+                        let reservation = owner.reserve(time)?;
+                        let built = self.populate_count_result(
+                            CountSource {
+                                members,
+                                conjunction,
+                                declared,
+                            },
+                            &reservation,
+                            inline_limit,
+                            lookups,
+                            work,
+                        )?;
+                        match built {
+                            PopulatedBuild::Inline(rows) => Ok(Populated::Inline(Arc::new(rows))),
+                            PopulatedBuild::Retained(built) => {
+                                let orders = members
+                                    .iter()
+                                    .map(|member| Order::of(member, declared))
+                                    .collect();
+                                Ok(Populated::Retained(reservation.commit(
+                                    *built,
+                                    request.clone(),
+                                    origin.clone(),
+                                    orders,
+                                    schema.clone(),
+                                    time.now() + owner.policy.lifetime,
+                                )))
+                            }
+                        }
+                    })();
+                    let population = population.as_ref().expect("leader population");
+                    let keep_claim = matches!(populated, Ok(Populated::Retained(_)));
+                    if !keep_claim && _claim.is_some() {
+                        // Unregister from `state.populations` before waking
+                        // followers so a follower that must re-run with
+                        // `force_retain = true` never observes this completed
+                        // inline or failed population still in the map.
+                        let mut state = owner.lock()?;
+                        if state
+                            .populations
+                            .get(&key)
+                            .is_some_and(|entry| Arc::ptr_eq(entry, population))
+                        {
+                            state.populations.remove(&key);
+                        }
+                    }
+                    *population
+                        .value
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(populated.clone());
+                    population.changed.notify_all();
+                    if !keep_claim {
+                        _claim = None;
+                    }
+                    populated?
+                }
+                None => population
+                    .as_ref()
+                    .expect("following population")
+                    .wait(self.deadline)?,
+            };
+            match populated {
+                Populated::Retained(retained) => break retained,
+                Populated::Inline(rows) => {
+                    let after_key = after.map(|tuple| tuple_key(tuple.iter().cloned()));
+                    let filtered: Vec<Tally> = rows
                         .iter()
-                        .map(|member| Order::of(member, declared))
+                        .filter(|(k, _)| {
+                            after_key
+                                .as_ref()
+                                .is_none_or(|bound| k.as_slice() > bound.as_slice())
+                        })
+                        .map(|(_, tally)| tally.clone())
                         .collect();
-                    Ok(reservation.commit(
-                        built,
-                        request,
-                        origin,
-                        orders,
-                        schema,
-                        time.now() + owner.policy.lifetime,
-                    ))
-                })();
-                let population = population.as_ref().expect("leader population");
-                *population
-                    .value
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(populated.clone());
-                population.changed.notify_all();
-                populated?
+                    if filtered.len() <= limit {
+                        return Ok(TallyPage {
+                            rows: filtered,
+                            next: None,
+                            result_id: None,
+                        });
+                    }
+                    // A follower with a smaller limit needs a cursor; materialize
+                    // a retained result on the next iteration.
+                    force_retain = true;
+                }
             }
-            None => population
-                .as_ref()
-                .expect("following population")
-                .wait(self.deadline)?,
         };
         let page = self.result_page(&retained, limit, after, lookups, work, time)?;
         if page.next.is_some() && !lookups.capture_results {
@@ -914,81 +1016,105 @@ impl Snapshot {
         &self,
         source: CountSource<'_, '_>,
         reservation: &Reservation,
+        inline_limit: Option<usize>,
         lookups: &mut Lookups,
         work: &mut CountWork,
-    ) -> Result<BuiltResult, PageRefusal> {
+    ) -> Result<PopulatedBuild, PageRefusal> {
         let CountSource {
             members,
             conjunction,
             declared,
         } = source;
         let budget = reservation.limit;
-        {
-            let mut grant = self.grant.borrow_mut();
-            if let Some(grant) = grant.as_mut() {
-                let resource = grant
-                    .scratch
-                    .as_mut()
-                    .ok_or(PageRefusal::CountResultCapacity {
-                        retry_after_millis: None,
-                    })?;
-                drop(resource.item.take());
-            }
-        }
-        let db = match &self.count_results().directory {
-            Some(directory) => {
-                TemporaryDatabase::create_in(directory, 64, budget).map_err(failed)?
-            }
-            None => return Err(failed("the result directory is not configured")),
-        };
-        if let Some(budget) = self
-            .grant
-            .borrow()
-            .as_ref()
-            .and_then(|grant| grant.source.budget())
-        {
-            budget.opened();
-        }
-        for setup in db.opening() {
-            let mut ran = record_run(
-                &db,
-                CountResultStatement::Configure,
-                setup.sql.clone(),
-                Vec::new(),
-                lookups.capture_results,
-            )?;
-            ran.stepped = Stepped {
-                full_scan_steps: setup.full_scan_steps,
-                sorts: setup.sorts,
-                vm_steps: setup.vm_steps,
-            };
-            work.statements += 1;
-            work.stepped(ran.stepped);
-            lookups.ran.push(ran);
-        }
-        let labels = (0..members.len())
+        let labels_ddl = (0..members.len())
             .map(|at| format!("label{at} TEXT"))
             .collect::<Vec<_>>()
             .join(", ");
-        control(
-            &db,
-            CountResultStatement::Create,
-            &format!(
-                "CREATE TABLE result (tuple BLOB PRIMARY KEY NOT NULL, count INTEGER NOT NULL, {labels}) WITHOUT ROWID"
-            ),
-            lookups,
-            work,
-        )?;
-        control(&db, CountResultStatement::Begin, "BEGIN", lookups, work)?;
         let placeholders = (1..=members.len() + 2)
             .map(|at| format!("?{at}"))
             .collect::<Vec<_>>()
             .join(", ");
         let insert_sql = format!("INSERT INTO result VALUES ({placeholders})");
-        let mut insertion = db
-            .connection()
-            .prepare(&insert_sql)
-            .map_err(scratch_error)?;
+
+        let capture_results = lookups.capture_results;
+        let open_temp = |ran_out: &mut Vec<Ran>,
+                         work: &mut CountWork|
+         -> Result<TemporaryDatabase, PageRefusal> {
+            {
+                let mut grant = self.grant.borrow_mut();
+                if let Some(grant) = grant.as_mut() {
+                    let resource =
+                        grant
+                            .scratch
+                            .as_mut()
+                            .ok_or(PageRefusal::CountResultCapacity {
+                                retry_after_millis: None,
+                            })?;
+                    drop(resource.item.take());
+                }
+            }
+            let db = match &self.count_results().directory {
+                Some(directory) => {
+                    TemporaryDatabase::create_in(directory, 64, budget).map_err(failed)?
+                }
+                None => return Err(failed("the result directory is not configured")),
+            };
+            if let Some(budget) = self
+                .grant
+                .borrow()
+                .as_ref()
+                .and_then(|grant| grant.source.budget())
+            {
+                budget.opened();
+            }
+            for setup in db.opening() {
+                let mut ran = record_run(
+                    &db,
+                    CountResultStatement::Configure,
+                    setup.sql.clone(),
+                    Vec::new(),
+                    capture_results,
+                )?;
+                ran.stepped = Stepped {
+                    full_scan_steps: setup.full_scan_steps,
+                    sorts: setup.sorts,
+                    vm_steps: setup.vm_steps,
+                };
+                work.statements += 1;
+                work.stepped(ran.stepped);
+                ran_out.push(ran);
+            }
+            control_into(
+                &db,
+                CountResultStatement::Create,
+                &format!(
+                    "CREATE TABLE result (tuple BLOB PRIMARY KEY NOT NULL, count INTEGER NOT NULL, {labels_ddl}) WITHOUT ROWID"
+                ),
+                capture_results,
+                ran_out,
+                work,
+            )?;
+            control_into(
+                &db,
+                CountResultStatement::Begin,
+                "BEGIN",
+                capture_results,
+                ran_out,
+                work,
+            )?;
+            Ok(db)
+        };
+
+        let setup_insert_at = lookups.ran.len();
+        let mut setup_ran: Vec<Ran> = Vec::new();
+        let mut db = if inline_limit.is_none() {
+            Some(open_temp(&mut lookups.ran, work)?)
+        } else {
+            None
+        };
+        let mut buffered: Vec<(Vec<u8>, i64, Vec<Option<String>>)> =
+            Vec::with_capacity(inline_limit.unwrap_or(0));
+        let mut insert_values: Vec<Value> = Vec::with_capacity(members.len() + 2);
         let mut inserted: Option<Ran> = None;
         let mut insertion_at = None;
         let orders = members
@@ -996,6 +1122,48 @@ impl Snapshot {
             .map(|member| Order::of(member, declared))
             .collect::<Vec<_>>();
         let mut stream_failure = None;
+        let mut spilled_statements = 0u64;
+        let mut spilled_stepped = Stepped::default();
+        let insert_row = |database: &TemporaryDatabase,
+                          inserted: &mut Option<Ran>,
+                          spilled_statements: &mut u64,
+                          spilled_stepped: &mut Stepped,
+                          values: &mut Vec<Value>,
+                          key: Vec<u8>,
+                          count: i64,
+                          labels: Vec<Option<String>>|
+         -> Result<(), PageRefusal> {
+            values.clear();
+            values.push(Value::Blob(key));
+            values.push(Value::Integer(count));
+            values.extend(
+                labels
+                    .into_iter()
+                    .map(|label| label.map_or(Value::Null, Value::Text)),
+            );
+            if inserted.is_none() {
+                let mut ran = record_run(
+                    database,
+                    CountResultStatement::Insert,
+                    insert_sql.clone(),
+                    values.clone(),
+                    capture_results,
+                )?;
+                ran.executions = 0;
+                *inserted = Some(ran);
+            }
+            inserted.as_mut().expect("insert recorded").executions += 1;
+            let mut stmt = database
+                .connection()
+                .prepare_cached(&insert_sql)
+                .map_err(scratch_error)?;
+            Stepped::reset(&stmt);
+            stmt.execute(params_from_iter(values.iter()))
+                .map_err(scratch_error)?;
+            spilled_stepped.add(Stepped::of(&stmt));
+            *spilled_statements += 1;
+            Ok(())
+        };
         if !conjunction.matches_nothing {
             let parts = conjunction.filters.iter().collect::<Vec<_>>();
             let probes_start = lookups.ran.len();
@@ -1047,28 +1215,41 @@ impl Snapshot {
                         tuple_key(orders.iter().zip(&labels).map(|(order, label)| {
                             label.as_ref().and_then(|label| order.read(label))
                         }));
-                    let mut values = vec![Value::Blob(key), Value::Integer(count)];
-                    values.extend(
-                        labels
-                            .into_iter()
-                            .map(|label| label.map_or(Value::Null, Value::Text)),
-                    );
-                    if inserted.is_none() {
-                        let mut ran = record_run(
-                            &db,
-                            CountResultStatement::Insert,
-                            insert_sql.clone(),
-                            values.clone(),
-                            lookups.capture_results,
-                        )?;
-                        ran.executions = 0;
-                        inserted = Some(ran);
-                    }
-                    inserted.as_mut().expect("insert recorded").executions += 1;
                     work.tallies_read += 1;
-                    insertion
-                        .execute(params_from_iter(values))
-                        .map_err(scratch_error)?;
+                    if db.is_none()
+                        && let Some(cap) = inline_limit
+                        && buffered.len() < cap
+                    {
+                        buffered.push((key, count, labels));
+                        return Ok::<_, PageRefusal>(());
+                    }
+                    // Spill immediately on row `cap + 1` so native memory stays
+                    // bounded by `O(inline_limit)` even for large multi-key counts.
+                    if db.is_none() {
+                        let database = db.insert(open_temp(&mut setup_ran, work)?);
+                        for (b_key, b_count, b_labels) in buffered.drain(..) {
+                            insert_row(
+                                database,
+                                &mut inserted,
+                                &mut spilled_statements,
+                                &mut spilled_stepped,
+                                &mut insert_values,
+                                b_key,
+                                b_count,
+                                b_labels,
+                            )?;
+                        }
+                    }
+                    insert_row(
+                        db.as_ref().expect("spilled temporary database"),
+                        &mut inserted,
+                        &mut spilled_statements,
+                        &mut spilled_stepped,
+                        &mut insert_values,
+                        key,
+                        count,
+                        labels,
+                    )?;
                     Ok::<_, PageRefusal>(())
                 });
                 for ran in &lookups.ran[source_start..] {
@@ -1093,18 +1274,41 @@ impl Snapshot {
                 }
             }
         }
+        if !setup_ran.is_empty() {
+            let shifted = setup_ran.len();
+            lookups
+                .ran
+                .splice(setup_insert_at..setup_insert_at, setup_ran);
+            if let Some(at) = insertion_at.as_mut() {
+                *at += shifted;
+            }
+        }
         if let Some(mut ran) = inserted {
-            ran.stepped = Stepped::of(&insertion);
-            work.statements += ran.executions;
+            ran.stepped = spilled_stepped;
+            work.statements += spilled_statements;
             work.stepped(ran.stepped);
             lookups
                 .ran
                 .insert(insertion_at.expect("first insertion position"), ran);
         }
-        drop(insertion);
         if let Some(error) = stream_failure {
             return Err(error);
         }
+        let Some(db) = db else {
+            buffered.sort_by(|left, right| left.0.cmp(&right.0));
+            let rows = buffered
+                .into_iter()
+                .map(|(key, count, labels)| {
+                    let count = u64::try_from(count).map_err(|_| {
+                        PageRefusal::from(crate::StoreError::Damaged {
+                            what: format!("a count tally is negative ({count})"),
+                        })
+                    })?;
+                    Ok((key, Tally::new(labels, count)))
+                })
+                .collect::<Result<Vec<_>, PageRefusal>>()?;
+            return Ok(PopulatedBuild::Inline(rows));
+        };
         control(&db, CountResultStatement::Commit, "COMMIT", lookups, work)?;
         let pages = result_rows(
             &db,
@@ -1126,11 +1330,11 @@ impl Snapshot {
             |row| row.get::<_, String>(0),
         )?
         .remove(0);
-        Ok(BuiltResult {
+        Ok(PopulatedBuild::Retained(Box::new(BuiltResult {
             database: db,
             bytes: pages * 4096,
             id,
-        })
+        })))
     }
 }
 impl Retained {

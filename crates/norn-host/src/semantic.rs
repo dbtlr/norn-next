@@ -972,6 +972,31 @@ fn answer_nearest(
     })
 }
 
+/// `engine`'s `limit` nearest paths to `text` among `paths`, sought by primary
+/// key on `document_vectors`, with the reading they were taken under.
+fn answer_nearest_paths(
+    engine: &Engine,
+    text: &str,
+    limit: usize,
+    paths: &[&str],
+) -> Result<SemanticAnswer, SemanticRefusal> {
+    #[cfg(feature = "induced-failure")]
+    let _timing = norn_store::profiling::span("semantic.nearest_search");
+    let nearest = engine
+        .nearest_among_paths(text, limit, paths)
+        .map_err(|error| SemanticRefusal::Failed {
+            detail: engine_refusal_told(&error),
+        })?;
+    Ok(SemanticAnswer {
+        neighbors: nearest.neighbors,
+        model: engine.model().clone(),
+        sidecar: engine.revision(),
+        watermarks: engine.watermarks().clone(),
+        read_through: engine.read_through().clone(),
+        work: nearest.work,
+    })
+}
+
 /// What `slot` is doing, as a status read reports it.
 fn read_slot(slot: &Slot) -> SemanticStatus {
     match slot {
@@ -1178,6 +1203,20 @@ impl SemanticEngines {
         admits: impl Fn(&str) -> bool,
     ) -> Result<SemanticAnswer, SemanticRefusal> {
         self.with_engine(vault, |engine| answer_nearest(engine, text, limit, admits))
+    }
+
+    /// The `limit` nearest paths to `text` among `paths`, sought by primary
+    /// key on `document_vectors` ([`Engine::nearest_among_paths`]).
+    pub(crate) fn nearest_among_paths(
+        &self,
+        vault: &VaultName,
+        text: &str,
+        limit: usize,
+        paths: &[&str],
+    ) -> Result<SemanticAnswer, SemanticRefusal> {
+        self.with_engine(vault, |engine| {
+            answer_nearest_paths(engine, text, limit, paths)
+        })
     }
 
     /// The nearest paths to `text` in `vault`, restricted as `restrict`

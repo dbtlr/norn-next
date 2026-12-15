@@ -536,7 +536,7 @@ fn hybrid_rrf_narrowing_floor_and_continuation() {
     let narrow_work = narrowed.work.vector.expect("the vector rung ran");
     assert_eq!(narrow_work.rows_scored, 2);
     assert!(narrow_work.peak_held <= u64::from(norn_wire::RUNG_DEPTH));
-    assert_eq!(narrow_work.rows_read, DOCUMENTS.len() as u64);
+    assert_eq!(narrow_work.rows_read, 2);
 
     // Score floor applies to the active ladder's scale.
     for (selection, at) in [(RungSelection::enabled(), 2), (exactly([Rung::Vector]), 1)] {

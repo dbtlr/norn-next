@@ -631,7 +631,7 @@ impl Snapshot {
             }
             match self.compile_predicate_reading(predicate, declared, &mut lookups, written)? {
                 Part::Filter(filter) => compiled.filters.push(filter),
-                Part::MatchesNothing(_) => {
+                Part::Empty | Part::MatchesNothing(_) => {
                     compiled.matches_nothing = true;
                     break;
                 }

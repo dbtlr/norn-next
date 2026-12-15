@@ -109,12 +109,13 @@ impl DateComparison {
 impl Conjunction {
     /// The comparisons of dated keys a read made: `whole` — its order or its
     /// grouping — first, then the conjunction's parts in request order. None
-    /// where some part empties the match, which leaves no date compared.
+    /// where an unapplicable part or unknown key empties the match, which
+    /// leaves no date compared.
     pub(crate) fn date_comparisons(
         &self,
         whole: impl IntoIterator<Item = DateComparison>,
     ) -> Vec<DateComparison> {
-        if self.matches_nothing {
+        if self.unapplicable_empty {
             return Vec::new();
         }
         whole

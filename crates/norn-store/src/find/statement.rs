@@ -510,6 +510,8 @@ pub(crate) fn compose_page(section: &Section<'_>) -> (String, Vec<Value>) {
         .map(|(at, filter)| {
             let spelled = if driving == Some(at) {
                 filter.spell(id, &mut binder)
+            } else if id == "d.id" {
+                filter.test_on_document("d", &mut binder)
             } else {
                 filter.test(id, &mut binder)
             };

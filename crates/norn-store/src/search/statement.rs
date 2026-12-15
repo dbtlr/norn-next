@@ -138,40 +138,50 @@ pub(crate) struct LexicalPage<'a> {
 /// **Where the page resumes is a bound on `(score, path)`**, compared against
 /// the score the statement computes for each match — the same computation over
 /// the same index, so the score a cursor carries compares equal to the score
-/// its hit is computed at on the snapshot that minted it. An unset position
-/// binds positive infinity, which every score is below, and an unset floor
-/// negative infinity, which every score is at or above, so the text does not
-/// branch on either.
+/// its hit is computed at on the snapshot that minted it. Unused cursor and
+/// floor clauses are omitted so SQLite evaluates `-bm25()` once per match on
+/// unfloored first pages instead of re-evaluating the alias for dummy infinity
+/// comparisons.
 ///
 /// **The full-text index is the outer loop, and a filter tests its matches
 /// before they are scored.** `CROSS JOIN` keeps the index before `documents`,
-/// and each filter tests the match's row id — which is its document's — behind
-/// a unary `+`, which SQLite reads as the same value and never hands the index
-/// as a constraint: a row-id constraint would have the index answer the query
-/// once per document the filter kept. The filters stand before the score's
-/// terms, which read the index alone, so SQLite tests a match against them
-/// first, and a match a filter rejects is neither scored nor reached in
-/// `documents`.
+/// and indexed filters test the match's row id — which is its document's —
+/// behind a unary `+`, which SQLite reads as the same value and never hands
+/// the index as a constraint: a row-id constraint would have the index answer
+/// the query once per document the filter kept. Excluded paths and prefixless
+/// path globs test `d.path` directly via [`Filter::test_on_document`] instead
+/// of scanning all documents in a subquery. The filters stand before the
+/// score's terms, which read the index alone, so SQLite tests a match against
+/// them first, and a match a filter rejects is not scored.
 pub(crate) fn compose_lexical_page(page: &LexicalPage<'_>) -> (String, Vec<Value>) {
     let mut binder = Binder::default();
     let expression = binder.bind(Value::Text(page.expression.to_string()));
-    let (after_score, after_path) = match page.after {
-        None => (f64::INFINITY, String::new()),
-        Some(at) => (at.score, at.path.to_string()),
-    };
-    let after_score = binder.bind(Value::Real(after_score));
-    let after_path = binder.bind(Value::Text(after_path));
-    let floor = binder.bind(Value::Real(page.floor.unwrap_or(f64::NEG_INFINITY)));
     let filters: String = page
         .filters
         .iter()
         .map(|filter| {
-            format!(
-                "\n               AND {}",
-                filter.spell("+ft.rowid", &mut binder)
-            )
+            let fragment = match filter {
+                Filter::ExcludedPath(_) => filter.test_on_document("d", &mut binder),
+                Filter::Path(part) if !part.has_literal_prefix() => {
+                    filter.test_on_document("d", &mut binder)
+                }
+                _ => filter.spell("+ft.rowid", &mut binder),
+            };
+            format!("\n               AND {fragment}")
         })
         .collect();
+    let mut bounds = String::new();
+    if let Some(at) = page.after {
+        let after_score = binder.bind(Value::Real(at.score));
+        let after_path = binder.bind(Value::Text(at.path.to_string()));
+        bounds.push_str(&format!(
+            "\n               AND (score < {after_score} OR (score = {after_score} AND d.path > {after_path}))"
+        ));
+    }
+    if let Some(min) = page.floor {
+        let floor = binder.bind(Value::Real(min));
+        bounds.push_str(&format!("\n               AND score >= {floor}"));
+    }
     let limit = binder.bind(Value::Integer(
         i64::try_from(page.rows).expect("a page's hit count fits i64"),
     ));
@@ -179,9 +189,7 @@ pub(crate) fn compose_lexical_page(page: &LexicalPage<'_>) -> (String, Vec<Value
         format!(
             "SELECT d.id, d.path, -bm25(ft.documents_fts) AS score
              FROM documents_fts AS ft CROSS JOIN documents AS d ON d.id = ft.rowid
-             WHERE ft.documents_fts MATCH {expression}{filters}
-               AND (score < {after_score} OR (score = {after_score} AND d.path > {after_path}))
-               AND score >= {floor}
+             WHERE ft.documents_fts MATCH {expression}{filters}{bounds}
              ORDER BY score DESC, d.path
              LIMIT {limit}"
         ),
