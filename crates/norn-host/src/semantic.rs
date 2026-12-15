@@ -955,7 +955,7 @@ fn answer_nearest(
     admits: impl Fn(&str) -> bool,
 ) -> Result<SemanticAnswer, SemanticRefusal> {
     #[cfg(feature = "induced-failure")]
-    let _timing = norn_store::profiling::span("semantic.vector_scan");
+    let _timing = norn_store::profiling::span("semantic.nearest_search");
     let nearest =
         engine
             .nearest_among(text, limit, admits)

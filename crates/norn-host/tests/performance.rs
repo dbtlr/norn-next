@@ -133,7 +133,7 @@ const WARM_OP_LABELS: &[&str] = &[
     "read.count.source",
     "read.count.retained",
     "read.validate",
-    "semantic.vector_scan",
+    "semantic.nearest_search",
     "semantic.drain_step",
     "semantic.embed",
     "write.plan.expand",
@@ -452,6 +452,9 @@ fn performance_worker() {
                     })
                 })
                 .collect();
+            // Both `timings` and `perf` are process-wide deltas over this
+            // command's window (matching the worker's quiet steady-state
+            // protocol after startup work has quiesced).
             json!({
                 "answer": answer,
                 "host_ns": elapsed.as_nanos(),

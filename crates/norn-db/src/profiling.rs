@@ -13,13 +13,13 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 /// The fixed upper bound on aggregate entries in one recording.
 pub const MAX_LABELS: usize = 192;
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+static ACTIVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static STATE: RwLock<Lifecycle> = RwLock::new(Lifecycle {
     generation: 0,
     active: None,
@@ -60,8 +60,14 @@ struct ActiveSession {
     closed: AtomicBool,
     /// Number of threads currently inside [`Span::drop`]'s counter update path.
     /// Combined with `closed` via SeqCst Dekker ordering so [`Recording::finish`]
-    /// observes a quiescent snapshot without taking locks in [`Span::drop`].
+    /// observes a quiescent snapshot without taking locks in [`Span::drop`] on
+    /// the hot path.
     droppers: AtomicUsize,
+    /// Blocks [`Recording::finish`] without spinning if a span dropper is
+    /// preempted while `closed` is set; touched in [`Span::drop`] only when
+    /// the last dropper exits after closure.
+    quiesce_lock: Mutex<()>,
+    quiesce_cv: Condvar,
 }
 
 /// Owns the active recording. Dropping it discards the report and disarms timing.
@@ -164,10 +170,11 @@ fn start_with(labels: &[&'static str], ignore_unknown: bool) -> Result<Recording
     if state.active.is_some() {
         return Err(StartError::AlreadyRecording);
     }
-    state.generation = state
+    let generation = state
         .generation
         .checked_add(1)
         .ok_or(StartError::GenerationExhausted)?;
+    state.generation = generation;
     let slots = (0..labels.len()).map(|_| Slot::new()).collect();
     state.active = Some(Arc::new(ActiveSession {
         labels: labels.to_vec(),
@@ -178,18 +185,24 @@ fn start_with(labels: &[&'static str], ignore_unknown: bool) -> Result<Recording
         unfinished: AtomicU64::new(0),
         closed: AtomicBool::new(false),
         droppers: AtomicUsize::new(0),
+        quiesce_lock: Mutex::new(()),
+        quiesce_cv: Condvar::new(),
     }));
-    ACTIVE.store(true, Ordering::Release);
+    ACTIVE_GENERATION.store(generation, Ordering::Release);
     Ok(Recording { finished: false })
 }
 
 /// Time a label in the active session, or return `None` while disarmed or for
 /// an unknown label. The disarmed path reads no clock and takes no lock.
 pub fn span(label: &'static str) -> Option<Span> {
-    if !ACTIVE.load(Ordering::Acquire) {
+    let observed = ACTIVE_GENERATION.load(Ordering::Acquire);
+    if observed == 0 {
         return None;
     }
     let state = STATE.read().unwrap_or_else(PoisonError::into_inner);
+    if state.generation != observed {
+        return None;
+    }
     let session = state.active.as_ref()?;
     let Ok(position) = session
         .sorted_index
@@ -223,7 +236,15 @@ impl Drop for Span {
             slot.max_ns.fetch_max(elapsed, Ordering::Relaxed);
             self.session.unfinished.fetch_sub(1, Ordering::Relaxed);
         }
-        self.session.droppers.fetch_sub(1, Ordering::Release);
+        let prev = self.session.droppers.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.session.closed.load(Ordering::SeqCst) {
+            let _guard = self
+                .session
+                .quiesce_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.session.quiesce_cv.notify_one();
+        }
     }
 }
 
@@ -233,7 +254,7 @@ impl Recording {
     pub fn finish(mut self) -> Report {
         let session = {
             let mut state = STATE.write().unwrap_or_else(PoisonError::into_inner);
-            ACTIVE.store(false, Ordering::Release);
+            ACTIVE_GENERATION.store(0, Ordering::Release);
             self.finished = true;
             state
                 .active
@@ -241,10 +262,18 @@ impl Recording {
                 .expect("the recording guard owns the active session")
         };
         session.closed.store(true, Ordering::SeqCst);
-        // SeqCst pairs with Span::drop's SeqCst fetch_add + closed load (Dekker
-        // ordering) and synchronizes with its Release fetch_sub.
-        while session.droppers.load(Ordering::SeqCst) != 0 {
-            std::hint::spin_loop();
+        // SeqCst pairs with Span::drop's SeqCst fetch_add, closed load, and
+        // fetch_sub (Dekker ordering) so any in-flight dropper observes
+        // closed == true and signals quiesce_cv once droppers reaches zero.
+        if session.droppers.load(Ordering::SeqCst) != 0 {
+            let guard = session
+                .quiesce_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _guard = session
+                .quiesce_cv
+                .wait_while(guard, |_| session.droppers.load(Ordering::SeqCst) != 0)
+                .unwrap_or_else(PoisonError::into_inner);
         }
         let entries = session
             .labels
@@ -270,7 +299,7 @@ impl Drop for Recording {
         if !self.finished {
             let session = {
                 let mut state = STATE.write().unwrap_or_else(PoisonError::into_inner);
-                ACTIVE.store(false, Ordering::Release);
+                ACTIVE_GENERATION.store(0, Ordering::Release);
                 state.active.take()
             };
             if let Some(session) = session {
