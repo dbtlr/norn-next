@@ -173,8 +173,11 @@ impl Drop for Credit {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.live -= 1;
+            let notify = state.waiting > 0;
             drop(state);
-            budget.changed.notify_all();
+            if notify {
+                budget.changed.notify_all();
+            }
         }
     }
 }
@@ -293,8 +296,11 @@ impl ReadBudget {
             state.waiters.remove(group);
             state.turns.retain(|turn| turn != group);
         }
+        let notify = state.waiting > 0;
         drop(state);
-        self.changed.notify_all();
+        if notify {
+            self.changed.notify_all();
+        }
     }
     fn attempt(
         self: &Arc<Self>,
@@ -439,9 +445,12 @@ impl ReadBudget {
                     }
                     state.waiting -= 1;
                     waiter.active = false;
+                    let notify = state.waiting > 0;
                     drop(state);
                     drop(waiter);
-                    self.changed.notify_all();
+                    if notify {
+                        self.changed.notify_all();
+                    }
                     return Some(grant);
                 }
                 let keep_pair = need == ReadNeed::SourceAndScratch
@@ -503,8 +512,11 @@ impl ReadBudget {
         } else {
             state.garbage.push(resource);
         }
+        let notify = state.waiting > 0;
         drop(state);
-        self.changed.notify_all();
+        if notify {
+            self.changed.notify_all();
+        }
     }
     pub(crate) fn take_idle(&self, pool: u64) -> Option<Reserved> {
         let mut state = self
@@ -569,8 +581,11 @@ impl Retirement {
                     .garbage
                     .extend(pool.idle.into_iter().map(|(_, resource)| resource));
             }
+            let notify = state.waiting > 0;
             drop(state);
-            budget.changed.notify_all();
+            if notify {
+                budget.changed.notify_all();
+            }
         }
     }
 }
@@ -625,13 +640,92 @@ impl Pool {
     }
 }
 impl Grant {
+    /// Return the grant's connections without draining retired garbage.
+    /// Used on paths such as `ConnectionTurn::drop` that may run under an
+    /// entry gate, where closing retired connections must be deferred.
     pub(crate) fn finish(mut self, database: Database) {
         self.source.item = Some(Cached::Source(database));
-        if let Some(budget) = self.source.credit.budget.upgrade() {
-            budget.put(self.source);
-            if let Some(scratch) = self.scratch.take() {
-                budget.put(scratch);
+        let scratch = self.scratch.take();
+        let Some(budget) = self.source.credit.budget.upgrade() else {
+            drop(scratch);
+            return;
+        };
+        let mut empty_scratch = None;
+        let notify = {
+            let mut state = budget
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            let mut return_resource = |resource: Reserved| {
+                if let Some(pool) = state.pools.get_mut(&resource.pool) {
+                    let id = resource.pool;
+                    pool.idle.push_back((now, resource));
+                    state.idle_pools.insert(id);
+                } else {
+                    state.garbage.push(resource);
+                }
+            };
+            return_resource(self.source);
+            if let Some(scratch) = scratch {
+                if scratch.item.is_some() {
+                    return_resource(scratch);
+                } else {
+                    empty_scratch = Some(scratch);
+                }
             }
+            state.waiting > 0
+        };
+        if notify {
+            budget.changed.notify_all();
         }
+        drop(empty_scratch);
+    }
+
+    /// Return the grant's connections and drain retired garbage under one lock
+    /// acquisition, skipping condition notification when no read is waiting.
+    /// Must be called outside entry gates (for example from `Snapshot::drop`).
+    pub(crate) fn finish_and_drain(mut self, database: Database) {
+        self.source.item = Some(Cached::Source(database));
+        let scratch = self.scratch.take();
+        let Some(budget) = self.source.credit.budget.upgrade() else {
+            drop(scratch);
+            return;
+        };
+        let mut retired;
+        let mut empty_scratch = None;
+        let notify = {
+            let mut state = budget
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            retired = std::mem::take(&mut state.garbage);
+            let mut return_resource = |resource: Reserved| {
+                if let Some(pool) = state.pools.get_mut(&resource.pool) {
+                    let id = resource.pool;
+                    pool.idle.push_back((now, resource));
+                    state.idle_pools.insert(id);
+                } else {
+                    retired.push(resource);
+                }
+            };
+            return_resource(self.source);
+            if let Some(scratch) = scratch {
+                if scratch.item.is_some() {
+                    return_resource(scratch);
+                } else {
+                    // Dropping an empty Reserved triggers Credit::drop, which
+                    // takes `budget.state`; drop it after releasing the lock.
+                    empty_scratch = Some(scratch);
+                }
+            }
+            state.waiting > 0
+        };
+        if notify {
+            budget.changed.notify_all();
+        }
+        drop(retired);
+        drop(empty_scratch);
     }
 }

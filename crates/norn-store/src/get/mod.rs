@@ -112,8 +112,9 @@ use crate::error::{self, StoreError};
 use crate::facts::{BlockFact, HeadingFact};
 use crate::fields::ContentModel;
 use crate::find::{
-    FindStatement, FindWork, FoundKey, Nested, Projection, block_row, bounded_body, heading_row,
-    identified_link, tag_row, wire_block, wire_heading,
+    DocumentColumns, FindStatement, FindWork, FoundKey, Nested, Projection, block_row,
+    bounded_body, compose_documents, heading_row, identified_link, tag_row, wire_block,
+    wire_heading,
 };
 use crate::read::{
     Lookups, Naming, PageRefusal, ReadFilter, ReadStatement, Stepped, TargetAmbiguity,
@@ -764,6 +765,31 @@ impl Snapshot {
         Ok(Some(HeldBody { text, start }))
     }
 
+    /// Whether `document` has a readable content hash, without reading its
+    /// body bytes.
+    fn document_is_readable(
+        &self,
+        document: i64,
+        lookups: &mut Lookups,
+    ) -> Result<bool, StoreError> {
+        let unreadable = self
+            .run_statement(
+                &mut lookups.ran,
+                crate::read::Ran::new(
+                    FindStatement::HydrateDocuments,
+                    compose_documents(&[document], DocumentColumns::default(), 0),
+                ),
+                |row| row.get::<_, bool>(4),
+            )
+            .map_err(|problem| error::sql("checking a document's readability", problem))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| StoreError::Damaged {
+                what: format!("the document at row {document} has no row"),
+            })?;
+        Ok(!unreadable)
+    }
+
     /// One page of the collection `selector` names on the named document, a
     /// links page resolving its links under `declared`'s ambiguity-ignore
     /// set and counting in `work` the candidate rows that read.
@@ -781,7 +807,7 @@ impl Snapshot {
     ) -> Result<CollectionPage, PageRefusal> {
         let collection = match selector {
             CollectionSelector::Findings => {
-                if self.relations_loading && self.body_of(named.document, lookups)?.is_some() {
+                if self.relations_loading && self.document_is_readable(named.document, lookups)? {
                     return Ok(CollectionPage::findings(
                         Content::unknown(UnknownReason::Loading),
                         [],

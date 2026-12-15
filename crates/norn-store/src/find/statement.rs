@@ -37,9 +37,6 @@ use crate::resolve::{self, TargetClass};
 /// than that document.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FindStatement {
-    /// The pinned vault-schema fingerprint, read on the snapshot: what a
-    /// finding filter is judged under.
-    ActiveFingerprint,
     /// A page in the answer's path order — ASCII case folded, with the
     /// bytewise path as the tie-break — on `documents_path_nocase`. Read one
     /// document past an offset, narrowed by no filter, it is also where a
@@ -157,7 +154,7 @@ pub enum FindStatement {
 }
 
 /// How many statement shapes [`FindStatement::all`] holds.
-pub const FIND_STATEMENTS: usize = 22;
+pub const FIND_STATEMENTS: usize = 21;
 
 impl FindStatement {
     /// Every statement shape, in slot order.
@@ -167,7 +164,6 @@ impl FindStatement {
     /// ranges over them itself.
     pub fn all() -> [Self; FIND_STATEMENTS] {
         [
-            Self::ActiveFingerprint,
             Self::PathPage(PageDirection::Ascending),
             Self::FieldValuePage(FieldOrder::Raw, PageDirection::Ascending),
             Self::FieldMissingPage(FieldOrder::Raw, PageDirection::Ascending),
@@ -196,28 +192,27 @@ impl FindStatement {
     /// added to the enum has to take a slot.
     pub fn slot(self) -> usize {
         let slot = match self {
-            Self::ActiveFingerprint => 0,
-            Self::PathPage(_) => 1,
-            Self::FieldValuePage(..) => 2,
-            Self::FieldMissingPage(..) => 3,
-            Self::KnownKey => 4,
-            Self::FieldUniverse => 5,
-            Self::BareDirectory => 6,
-            Self::MatchProbe => 7,
-            Self::HydrateDocuments => 8,
-            Self::NestedHead(_) => 9,
-            Self::NestedTotal(_) => 10,
-            Self::FindingHead => 11,
-            Self::FindingTotal => 12,
-            Self::FindingCandidates => 13,
-            Self::FindingClasses => 14,
-            Self::ClassHead => 15,
-            Self::ClassTotal => 16,
-            Self::CandidateSuffixes => 17,
-            Self::LinkTargets => 18,
-            Self::OffsetSpellings => 19,
-            Self::PartCeiling => 20,
-            Self::DocumentSpan => 21,
+            Self::PathPage(_) => 0,
+            Self::FieldValuePage(..) => 1,
+            Self::FieldMissingPage(..) => 2,
+            Self::KnownKey => 3,
+            Self::FieldUniverse => 4,
+            Self::BareDirectory => 5,
+            Self::MatchProbe => 6,
+            Self::HydrateDocuments => 7,
+            Self::NestedHead(_) => 8,
+            Self::NestedTotal(_) => 9,
+            Self::FindingHead => 10,
+            Self::FindingTotal => 11,
+            Self::FindingCandidates => 12,
+            Self::FindingClasses => 13,
+            Self::ClassHead => 14,
+            Self::ClassTotal => 15,
+            Self::CandidateSuffixes => 16,
+            Self::LinkTargets => 17,
+            Self::OffsetSpellings => 18,
+            Self::PartCeiling => 19,
+            Self::DocumentSpan => 20,
         };
         assert!(
             slot < FIND_STATEMENTS,
@@ -389,8 +384,7 @@ pub(crate) fn compose_page(section: &Section<'_>) -> (String, Vec<Value>) {
     };
     let order_seek = if driving.is_some() { "+" } else { "" };
     let (head, ordering, id) = match section.statement {
-        FindStatement::ActiveFingerprint
-        | FindStatement::KnownKey
+        FindStatement::KnownKey
         | FindStatement::FieldUniverse
         | FindStatement::BareDirectory
         | FindStatement::OffsetSpellings
@@ -834,7 +828,13 @@ pub(crate) fn compose_documents(
     body_ceiling: usize,
 ) -> (String, Vec<Value>) {
     let mut binder = Binder::default();
-    let listed = binder.bind(id_list(ids));
+    let filter = if let [single] = ids {
+        let bound = binder.bind(Value::Integer(*single));
+        format!("d.id = {bound}")
+    } else {
+        let listed = binder.bind(id_list(ids));
+        format!("d.id IN (SELECT value FROM json_each({listed}))")
+    };
     let frontmatter = if columns.frontmatter {
         "d.frontmatter".to_string()
     } else {
@@ -854,7 +854,7 @@ pub(crate) fn compose_documents(
     (
         format!(
             "SELECT d.id, {frontmatter}, {head}, {length}, d.content_hash IS NULL FROM documents AS d
-             WHERE d.id IN (SELECT value FROM json_each({listed}))"
+             WHERE {filter}"
         ),
         binder.into_values(),
     )
@@ -868,6 +868,18 @@ pub(crate) fn compose_nested_head(
     ids: &[i64],
     ceiling: usize,
 ) -> (String, Vec<Value>) {
+    let ceiling = Value::Integer(i64::try_from(ceiling).expect("a row ceiling fits i64"));
+    if let [single] = ids {
+        return (
+            format!(
+                "SELECT {columns}, n.document, n.ordinal FROM {table} AS n
+                 WHERE n.document = ?1 AND n.ordinal < ?2",
+                columns = nested.columns(),
+                table = nested.table(),
+            ),
+            vec![Value::Integer(*single), ceiling],
+        );
+    }
     (
         format!(
             "SELECT {columns}, n.document, n.ordinal FROM {table} AS n
@@ -875,16 +887,22 @@ pub(crate) fn compose_nested_head(
             columns = nested.columns(),
             table = nested.table(),
         ),
-        vec![
-            id_list(ids),
-            Value::Integer(i64::try_from(ceiling).expect("a row ceiling fits i64")),
-        ],
+        vec![id_list(ids), ceiling],
     )
 }
 
 /// [`FindStatement::NestedTotal`]: how many rows of `nested` each document
 /// `ids` names holds, as the id and the count.
 pub(crate) fn compose_nested_total(nested: Nested, ids: &[i64]) -> (String, Vec<Value>) {
+    if let [single] = ids {
+        return (
+            format!(
+                "SELECT ?1, (SELECT COUNT(*) FROM {table} AS n WHERE n.document = ?1)",
+                table = nested.table(),
+            ),
+            vec![Value::Integer(*single)],
+        );
+    }
     (
         format!(
             "SELECT j.value, (SELECT COUNT(*) FROM {table} AS n WHERE n.document = j.value)
@@ -978,7 +996,18 @@ pub(crate) fn compose_finding_classes(ids: &[i64]) -> (String, Vec<Value>) {
 ///
 /// **A class is read as every read of a class reads it**: its bounded runs are
 /// [`resolve::class_head_rows`], and a head of it is in [`resolve::ladder_order`].
-pub(crate) fn compose_class_head(class: &TargetClass, rows: usize) -> (String, Vec<Value>) {
+pub(crate) fn compose_class_head(
+    class: &TargetClass,
+    rows: usize,
+    all_admitting_one: bool,
+) -> (String, Vec<Value>) {
+    let single_run = all_admitting_one || class.target_segments() == 1;
+    if class.is_rooted() {
+        return resolve::class_head_rooted(class, rows, single_run);
+    }
+    if single_run {
+        return resolve::class_head_single_run(class, rows);
+    }
     let mut values = class.parameters();
     let limit = values.len() + 1;
     values.push(Value::Integer(
@@ -995,7 +1024,13 @@ pub(crate) fn compose_class_head(class: &TargetClass, rows: usize) -> (String, V
 }
 
 /// [`FindStatement::ClassTotal`]: how many documents `class` holds.
-pub(crate) fn compose_class_total(class: &TargetClass) -> (String, Vec<Value>) {
+pub(crate) fn compose_class_total(
+    class: &TargetClass,
+    all_admitting_one: bool,
+) -> (String, Vec<Value>) {
+    if all_admitting_one || class.target_segments() == 1 {
+        return resolve::class_total_single_run(class);
+    }
     (resolve::class_total(class), class.parameters())
 }
 
@@ -1026,24 +1061,50 @@ pub(crate) struct SpellingRange<'a> {
 /// document stands at one of the spelling's exact paths
 /// ([`resolve::exact_first`]), an equality seek per exact key. Exact members
 /// lead each run, so the cut at two keeps them.
-pub(crate) fn compose_candidate_suffixes(ranges: ListedRanges) -> (String, Vec<Value>) {
-    let class = resolve::range_rows(
-        SuffixKey::Comparison,
+pub(crate) fn compose_candidate_suffixes(
+    ranges: ListedRanges,
+    all_admitting_one: bool,
+) -> (String, Vec<Value>) {
+    let files = "json_array_length(json_extract(j.value, '$[3]')) = 1";
+    let (class, exact_first) = if all_admitting_one {
         (
-            "json_extract(j.value, '$[0]')",
-            "json_extract(j.value, '$[1]')",
-        ),
-        "json_extract(j.value, '$[2]')",
-        Some("2"),
-        "json_array_length(json_extract(j.value, '$[3]')) = 1",
-    );
-    let exact_first = resolve::exact_first(
-        "dr",
-        SuffixKey::Comparison,
-        "SELECT value FROM json_each(json_extract(j.value, '$[3]'))",
-        "json_extract(j.value, '$[2]')",
-        "json_array_length(json_extract(j.value, '$[3]')) = 1",
-    );
+            resolve::range_rows_direct(
+                SuffixKey::Comparison,
+                (
+                    "json_extract(j.value, '$[0]')",
+                    "json_extract(j.value, '$[1]')",
+                ),
+                Some("2"),
+                files,
+            ),
+            resolve::exact_first_single_run(
+                "dr",
+                SuffixKey::Comparison,
+                "SELECT value FROM json_each(json_extract(j.value, '$[3]'))",
+                files,
+            ),
+        )
+    } else {
+        (
+            resolve::range_rows(
+                SuffixKey::Comparison,
+                (
+                    "json_extract(j.value, '$[0]')",
+                    "json_extract(j.value, '$[1]')",
+                ),
+                "json_extract(j.value, '$[2]')",
+                Some("2"),
+                files,
+            ),
+            resolve::exact_first(
+                "dr",
+                SuffixKey::Comparison,
+                "SELECT value FROM json_each(json_extract(j.value, '$[3]'))",
+                "json_extract(j.value, '$[2]')",
+                files,
+            ),
+        )
+    };
     (
         format!(
             "SELECT j.key, m.value FROM json_each(?1) AS j CROSS JOIN json_each((
@@ -1135,18 +1196,32 @@ impl ListedRanges {
 /// ([`resolve::exact_count`]). Exact members lead each key's runs, so every
 /// one its bounded head can hold is read. A path key's rows are none of them
 /// exact, and a link holds path keys or suffix keys, never both.
-pub(crate) fn compose_link_targets(links: &[i64], head: usize) -> (String, Vec<Value>) {
+pub(crate) fn compose_link_targets(
+    links: &[i64],
+    head: usize,
+    all_admitting_one: bool,
+) -> (String, Vec<Value>) {
     let key = SuffixKey::Comparison;
     let link_key = resolve::link_key_column(key);
-    let class = resolve::link_key_rows(
-        key,
-        "keyed.key",
-        "keyed.segments",
-        Some("?2"),
-        "keyed.files",
-    );
-    let total = resolve::link_key_total(key, "keyed.key", "keyed.segments", "keyed.files");
-    let exact = resolve::exact_count(key, "keyed.key", "keyed.segments", "keyed.files");
+    let (class, total, exact) = if all_admitting_one {
+        (
+            resolve::link_key_rows_direct(key, "keyed.key", Some("?2"), "keyed.files"),
+            resolve::link_key_total_direct(key, "keyed.key", "keyed.files"),
+            resolve::exact_count_single_run(key, "keyed.key", "keyed.files"),
+        )
+    } else {
+        (
+            resolve::link_key_rows(
+                key,
+                "keyed.key",
+                "keyed.segments",
+                Some("?2"),
+                "keyed.files",
+            ),
+            resolve::link_key_total(key, "keyed.key", "keyed.segments", "keyed.files"),
+            resolve::exact_count(key, "keyed.key", "keyed.segments", "keyed.files"),
+        )
+    };
     let ladder = resolve::ladder("reached.rung", "reached.path");
     let path_total = resolve::CANDIDATES
         .map(|candidates| {

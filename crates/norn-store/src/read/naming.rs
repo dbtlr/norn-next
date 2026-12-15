@@ -24,7 +24,7 @@
 //! number of statements, however many links or candidates it names. With marks
 //! present, zero-target path links additionally probe their ancestors.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use norn_db::rusqlite::types::Value;
 use norn_wire::{Anchor, Candidate, CandidateHead, LinkRow, TargetGap};
@@ -34,7 +34,7 @@ use crate::error::{self, StoreError};
 use crate::facts::{CANDIDATE_HEAD, LinkAnchor, LinkFact};
 use crate::find::{
     FindStatement, ListedRanges, SpellingRange, compose_candidate_suffixes, compose_class_head,
-    compose_class_total, compose_link_targets, wire_span,
+    compose_class_total, compose_link_targets, path_list, wire_span,
 };
 use crate::path::{ClassKey, DocumentPath};
 use crate::resolve::{AmbiguityIgnore, TargetClass};
@@ -94,28 +94,59 @@ impl Snapshot {
         ignore: &AmbiguityIgnore,
         record: &mut Vec<Ran>,
     ) -> Result<CandidateHead, StoreError> {
-        let mut rows = Vec::new();
-        for path in paths.iter().take(CANDIDATE_HEAD) {
-            let found = self
+        let head_paths: Vec<&str> = paths
+            .iter()
+            .take(CANDIDATE_HEAD)
+            .map(norn_wire::DocumentPath::as_str)
+            .collect();
+        let rows = match head_paths.as_slice() {
+            [] => Vec::new(),
+            [single] => self
                 .run_statement(
                     record,
                     Ran::new(
                         super::ReadStatement::CandidateDocument,
                         (
                             "SELECT id, path FROM documents WHERE path = ?1".into(),
-                            vec![Value::Text(path.as_str().to_string())],
+                            vec![Value::Text((*single).to_string())],
                         ),
                     ),
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
                 )
-                .map_err(|problem| error::sql("reading a tied candidate's document id", problem))?;
-            rows.push(
-                found
-                    .into_iter()
-                    .next()
-                    .expect("a candidate from this snapshot"),
-            );
-        }
+                .map_err(|problem| error::sql("reading a tied candidate's document id", problem))?,
+            many => {
+                let mut found: Vec<(i64, i64, String)> = self
+                    .run_statement(
+                        record,
+                        Ran::new(
+                            super::ReadStatement::CandidateDocument,
+                            (
+                                "SELECT j.key, d.id, d.path FROM json_each(?1) AS j
+                                 CROSS JOIN documents AS d ON d.path = j.value"
+                                    .into(),
+                                vec![path_list(many)?],
+                            ),
+                        ),
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        },
+                    )
+                    .map_err(|problem| {
+                        error::sql("reading tied candidates' document ids", problem)
+                    })?;
+                found.sort_by_key(|(at, _, _)| *at);
+                found.into_iter().map(|(_, id, path)| (id, path)).collect()
+            }
+        };
+        assert_eq!(
+            rows.len(),
+            head_paths.len(),
+            "every tied candidate must exist on this snapshot"
+        );
         Ok(self
             .candidate_heads(vec![Head { rows, total }], ignore, record)?
             .pop()
@@ -200,20 +231,23 @@ impl Snapshot {
             .map(|id| named.remove(id).unwrap_or_default())
             .collect();
         let targets = self.candidate_heads(heads, ignore, record)?;
-        links
-            .into_iter()
-            .zip(targets)
-            .map(|((id, link), targets)| {
-                let gap = if self.directory_marks_present
-                    && targets.total() == 0
-                    && crate::link::is_path_form(&link)
-                {
+        let marked_links: HashSet<i64> = if self.directory_marks_present {
+            let probe_ids: Vec<i64> = links
+                .iter()
+                .zip(&targets)
+                .filter_map(|((id, link), target)| {
+                    (target.total() == 0 && crate::link::is_path_form(link)).then_some(*id)
+                })
+                .collect();
+            match probe_ids.as_slice() {
+                [] => HashSet::new(),
+                [single] => {
                     let marked = self
                         .run_statement(
                             record,
                             Ran::new(
                                 crate::ResolutionStatement::DirectoryMarks,
-                                crate::health::statement::stored_directory_probe(id),
+                                crate::health::statement::stored_directory_probe(*single),
                             ),
                             |row| row.get::<_, bool>(0),
                         )
@@ -221,10 +255,35 @@ impl Snapshot {
                             error::sql("probing directory marks for a link row", problem)
                         })?;
                     if marked.first() == Some(&true) {
-                        TargetGap::Marked
+                        HashSet::from([*single])
                     } else {
-                        TargetGap::None
+                        HashSet::new()
                     }
+                }
+                many => self
+                    .run_statement(
+                        record,
+                        Ran::new(
+                            crate::ResolutionStatement::DirectoryMarks,
+                            crate::health::statement::stored_directory_probes(many),
+                        ),
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|problem| {
+                        error::sql("probing directory marks for link rows", problem)
+                    })?
+                    .into_iter()
+                    .collect(),
+            }
+        } else {
+            HashSet::new()
+        };
+        links
+            .into_iter()
+            .zip(targets)
+            .map(|((id, link), targets)| {
+                let gap = if marked_links.contains(&id) {
+                    TargetGap::Marked
                 } else {
                     TargetGap::None
                 };
@@ -269,7 +328,7 @@ impl Snapshot {
                 record,
                 Ran::new(
                     FindStatement::LinkTargets,
-                    compose_link_targets(links, CANDIDATE_HEAD),
+                    compose_link_targets(links, CANDIDATE_HEAD, self.all_admitting_one),
                 ),
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
@@ -294,7 +353,7 @@ impl Snapshot {
                 record,
                 Ran::new(
                     FindStatement::ClassHead,
-                    compose_class_head(class, CANDIDATE_HEAD),
+                    compose_class_head(class, CANDIDATE_HEAD, self.all_admitting_one),
                 ),
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -304,7 +363,10 @@ impl Snapshot {
         } else {
             self.run_statement(
                 record,
-                Ran::new(FindStatement::ClassTotal, compose_class_total(class)),
+                Ran::new(
+                    FindStatement::ClassTotal,
+                    compose_class_total(class, self.all_admitting_one),
+                ),
                 |row| row.get::<_, u64>(0),
             )
             .map_err(|problem| error::sql(OPERATION, problem))?
@@ -363,7 +425,8 @@ impl Snapshot {
         if named.is_empty() {
             return Ok(HashMap::new());
         }
-        let (statement, spelled) = SuffixSpellings::new(named, ignore)?.into_statement();
+        let (statement, spelled) = SuffixSpellings::new(named, ignore)?
+            .into_statement_for_snapshot(self.all_admitting_one);
         let rows: Vec<(usize, i64)> = self
             .run_statement(
                 record,
@@ -502,8 +565,19 @@ impl SuffixSpellings {
     /// distinct spelling's class, each row the range's index and a
     /// document's id, and the candidates its rows name.
     pub(crate) fn into_statement(self) -> ((String, Vec<Value>), SpelledCandidates) {
+        self.into_statement_for_snapshot(false)
+    }
+
+    /// Snapshot-aware variant of [`Self::into_statement`]: when
+    /// `all_admitting_one` is true, every row in the snapshot has
+    /// `admitting_segments = 1` so the statement skips `json_each` segment
+    /// expansion.
+    pub(crate) fn into_statement_for_snapshot(
+        self,
+        all_admitting_one: bool,
+    ) -> ((String, Vec<Value>), SpelledCandidates) {
         (
-            compose_candidate_suffixes(self.ranges),
+            compose_candidate_suffixes(self.ranges, all_admitting_one),
             SpelledCandidates {
                 spellings: self.spellings,
                 spelled: self.spelled,

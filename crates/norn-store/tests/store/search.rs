@@ -764,10 +764,7 @@ fn hit_column_projection_link_candidates_and_work_readings() {
             .iter()
             .map(|plan| plan.statement)
             .collect::<Vec<ReadStatement>>(),
-        [
-            ReadStatement::Find(FindStatement::ActiveFingerprint),
-            ReadStatement::Search(SearchStatement::LexicalPage),
-        ],
+        [ReadStatement::Search(SearchStatement::LexicalPage)],
         "a search naming no column ran {plans:?}"
     );
     assert_eq!(searching_store.search(&bare).work.documents_hydrated, 0);
@@ -1856,7 +1853,6 @@ fn no_statement_a_search_runs_reads_a_documents_payload() {
         );
     }
     for probe in [
-        FindStatement::ActiveFingerprint,
         FindStatement::KnownKey,
         FindStatement::FieldUniverse,
         FindStatement::BareDirectory,

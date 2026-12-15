@@ -492,7 +492,7 @@ impl ConnectionTurn {
             .database
             .as_mut()
             .expect("a turn holds the connection until it establishes or drops");
-        let (reading, directory_marks_present) =
+        let (reading, directory_marks_present, active_fingerprint, all_admitting_one) =
             establish_on(database, &reader, &mut counters, self.deadline)?;
         Ok(Snapshot {
             order: reader.order,
@@ -502,6 +502,8 @@ impl ConnectionTurn {
             deadline: self.deadline,
             reading,
             directory_marks_present,
+            active_fingerprint,
+            all_admitting_one,
             relations_loading: false,
             validation_complete,
             counters: Cell::new(counters),
@@ -555,7 +557,7 @@ fn establish_on(
     reader: &SnapshotReader,
     counters: &mut SnapshotCounters,
     deadline: Instant,
-) -> Result<(StoreReading, bool), StoreError> {
+) -> Result<(StoreReading, bool, Option<String>, bool), StoreError> {
     #[cfg(feature = "induced-failure")]
     let _timing = norn_db::profiling::span("read.establish");
     let check_deadline = || {
@@ -570,7 +572,8 @@ fn establish_on(
         }
     };
     check_deadline()?;
-    database.bound_busy_waits_until(deadline)?;
+    // A deferred BEGIN acquires no SQLite locks, so busy_timeout only needs
+    // to be bound once right before the establishing SELECT below.
     database.open_snapshot()?;
     #[cfg(feature = "induced-failure")]
     crate::faults::unwind_if_the_snapshot_open_is_armed();
@@ -584,30 +587,53 @@ fn establish_on(
         last_write_generation(database.connection())?;
     }
     // This is still the one establishing read. The presence bit belongs to
-    // this snapshot, so link rows need no extra statement when no marks stand,
-    // and the death floor is read in it so the reading agrees with the deaths
-    // the snapshot holds.
-    let (write_generation, directory_marks_present, death_floor) = database
-        .connection()
-        .query_row(
-            "SELECT value, EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= ''),
-                (SELECT value FROM meta WHERE key = ?2)
-         FROM meta WHERE key = ?1",
-            params![meta::WRITE_GENERATION, ddl::meta::DEATH_FLOOR],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|error| crate::error::sql("establishing a read snapshot", error))?
-        .ok_or_else(|| StoreError::Damaged {
-            what: "the database records no write generation, so no read can say what it read"
-                .to_string(),
-        })?;
+    // this snapshot, so link rows need no extra statement when no marks stand;
+    // the death floor, active schema fingerprint, and whether every candidate
+    // row has admitting_segments = 1 are read alongside so every read builder
+    // observes them without extra round-trips.
+    let (
+        write_generation,
+        directory_marks_present,
+        death_floor,
+        active_fingerprint,
+        all_admitting_one,
+    ) = {
+        crate::counters::count_prepare_cached();
+        let mut statement = database
+            .connection()
+            .prepare_cached(
+                "SELECT value, EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= ''),
+                    (SELECT value FROM meta WHERE key = ?2),
+                    (SELECT value FROM meta WHERE key = ?3),
+                    NOT (EXISTS(SELECT 1 FROM documents WHERE admitting_segments > 1)
+                      OR EXISTS(SELECT 1 FROM vault_files WHERE admitting_segments > 1))
+             FROM meta WHERE key = ?1",
+            )
+            .map_err(|error| crate::error::sql("establishing a read snapshot", error))?;
+        statement
+            .query_row(
+                params![
+                    meta::WRITE_GENERATION,
+                    ddl::meta::DEATH_FLOOR,
+                    ddl::meta::VAULT_SCHEMA_FINGERPRINT
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, bool>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| crate::error::sql("establishing a read snapshot", error))?
+            .ok_or_else(|| StoreError::Damaged {
+                what: "the database records no write generation, so no read can say what it read"
+                    .to_string(),
+            })?
+    };
     check_deadline()?;
     Ok((
         StoreReading {
@@ -616,6 +642,8 @@ fn establish_on(
             death_floor,
         },
         directory_marks_present,
+        active_fingerprint,
+        all_admitting_one,
     ))
 }
 
@@ -693,6 +721,13 @@ pub struct Snapshot {
     reading: StoreReading,
     /// Whether this snapshot holds any unreadable-directory mark.
     pub(crate) directory_marks_present: bool,
+    /// The active vault schema fingerprint pinned in this snapshot, or `None`
+    /// where no schema is pinned.
+    pub(crate) active_fingerprint: Option<String>,
+    /// Whether every document and vault file row in this snapshot has
+    /// `admitting_segments = 1`, allowing class queries to seek a single run
+    /// directly without expanding admitting segment counts via `json_each`.
+    pub(crate) all_admitting_one: bool,
     /// The case behaviour the rows this snapshot reads were derived under, as
     /// the handle it was established on carries it.
     order: StoredPathOrder,
@@ -896,11 +931,12 @@ impl Snapshot {
         let mut statement = {
             #[cfg(feature = "induced-failure")]
             let _prepare = norn_db::profiling::span("read.prepare");
-            crate::counters::count_prepare_uncached();
+            crate::counters::count_prepare_cached();
             self.connection()
-                .prepare(ran.sql())
+                .prepare_cached(ran.sql())
                 .map_err(|problem| StreamFailure::Source(StatementFailure::Preparing(problem)))?
         };
+        Stepped::reset(&statement);
         let result = (|| {
             #[cfg(feature = "induced-failure")]
             let _execute = norn_db::profiling::span("read.execute");
@@ -939,8 +975,10 @@ impl Snapshot {
                 let ran = record.last().expect("the statement was just recorded");
                 #[cfg(feature = "induced-failure")]
                 let _prepare = norn_db::profiling::span("read.prepare");
-                crate::counters::count_prepare_uncached();
-                statements.push(self.connection().prepare(ran.sql())?);
+                crate::counters::count_prepare_cached();
+                let statement = self.connection().prepare_cached(ran.sql())?;
+                Stepped::reset(&statement);
+                statements.push(statement);
             }
             #[cfg(feature = "induced-failure")]
             let _execute = norn_db::profiling::span("read.execute");
@@ -999,11 +1037,7 @@ impl Drop for Snapshot {
         if let Some(mut database) = self.database.take() {
             let _ = database.close_snapshot();
             if let Some(grant) = self.grant.get_mut().take() {
-                let budget = grant.source.budget();
-                grant.finish(database);
-                if let Some(budget) = budget {
-                    budget.drain();
-                }
+                grant.finish_and_drain(database);
             } else {
                 self.reader.give_the_connection_back(database);
             }
@@ -2320,5 +2354,74 @@ mod tests {
             )
             .expect("a bound parameter on a snapshot connection");
         assert_eq!(bound, 1);
+    }
+
+    #[test]
+    fn cached_snapshot_statements_reset_stepped_counters_and_keep_authorizer_sealed() {
+        let scratch = Scratch::new("norn-store-cached-stepped");
+        let mut store = Store::open(
+            scratch.join("derived").join("store.sqlite3"),
+            StoredPathOrder::Sensitive,
+            crate::DerivationVersion::new(1),
+        )
+        .expect("a store opens");
+        write_one_document(&mut store, "notes/first.md", "alpha\n");
+        write_one_document(&mut store, "notes/second.md", "beta\n");
+
+        let reader = Arc::new(
+            store
+                .open_reader()
+                .reader
+                .expect("a live store mints a reader"),
+        );
+
+        let sql = "SELECT path FROM documents ORDER BY path DESC";
+        let run_once = || {
+            let snapshot = reader
+                .try_take()
+                .expect("reader available")
+                .establish()
+                .expect("snapshot established");
+            // Transaction-control statements must never be reachable through the
+            // shared prepared-statement cache without SnapshotControl.
+            assert!(
+                snapshot.connection().prepare_cached("ROLLBACK").is_err(),
+                "ROLLBACK must remain denied through prepare_cached"
+            );
+            assert!(
+                snapshot
+                    .connection()
+                    .prepare_cached("BEGIN DEFERRED")
+                    .is_err(),
+                "BEGIN DEFERRED must remain denied through prepare_cached"
+            );
+            let mut ran = Vec::new();
+            let paths = snapshot
+                .run_statement(
+                    &mut ran,
+                    Ran::new(
+                        crate::ReadStatement::CandidateDocument,
+                        (sql.to_string(), Vec::new()),
+                    ),
+                    |row| row.get::<_, String>(0),
+                )
+                .expect("cached statement succeeds");
+            assert_eq!(paths, vec!["notes/second.md", "notes/first.md"]);
+            ran[0].stepped
+        };
+
+        let before = crate::perf_counters();
+        let first = run_once();
+        let second = run_once();
+        let after = crate::perf_counters();
+
+        assert!(first.vm_steps > 0);
+        assert_eq!(first.full_scan_steps, second.full_scan_steps);
+        assert_eq!(first.sorts, second.sorts);
+        assert_eq!(first.vm_steps, second.vm_steps);
+        // Zero uncached prepares across warm reads is asserted in the isolated
+        // `norn-host/tests/profiling.rs` binary because parallel unit tests in
+        // this binary run `verify_integrity` concurrently.
+        assert!(after.statements_prepared_cached >= before.statements_prepared_cached + 4);
     }
 }

@@ -444,7 +444,7 @@ pub(crate) fn failure_of(control: &str, bar: impl FnOnce()) -> String {
 /// added to [`FindStatement`] does not compile until its author names the bar.
 fn statement_barred_by(statement: FindStatement) -> &'static str {
     match statement {
-        FindStatement::ActiveFingerprint | FindStatement::PathPage(_) => {
+        FindStatement::PathPage(_) => {
             "a_path_page_seeks_the_case_insensitive_index_in_either_direction"
         }
         FindStatement::FieldValuePage(..) | FindStatement::FieldMissingPage(..) => {
@@ -553,9 +553,7 @@ fn forms_of(filter: ReadFilter) -> Vec<ReadFilter> {
 #[test]
 fn the_find_bars_cover_every_statement_and_filter_once() {
     let per_bar: [Vec<FindStatement>; 9] = [
-        std::iter::once(FindStatement::ActiveFingerprint)
-            .chain(PAGE_BARS.iter().map(|(statement, ..)| *statement))
-            .collect(),
+        PAGE_BARS.iter().map(|(statement, ..)| *statement).collect(),
         FIELD_BARS
             .iter()
             .flat_map(|bar| [bar.valued, bar.missing])
@@ -700,15 +698,6 @@ fn a_path_page_seeks_the_case_insensitive_index_in_either_direction() {
         ),
         "((path,path)>(?,?))",
     );
-
-    let fingerprint = plan_of(
-        &seeded.plans(
-            &request().with_predicates([Predicate::has_finding(FindingKind::BodyBytesNotUtf8)]),
-        ),
-        FindStatement::ActiveFingerprint,
-    );
-    fingerprint.assert_searches_through("meta", Access::PrimaryKey);
-    fingerprint.assert_search_constraint("meta", "(key=?)");
 
     // Control: the continuation's bound taken out of the search it opens.
     let continued = plan_of(
@@ -4033,26 +4022,26 @@ fn a_page_holds_its_bound_and_counts_each_statement_it_runs() {
             snapshot.counters().statements_executed() - before,
         )
     };
-    // Every page reads the active fingerprint once, which its declaration is
-    // judged against, and then its sections.
-    assert_eq!(count(&request()), (5, false, 2));
-    assert_eq!(count(&request().with_limit(2)), (2, true, 2));
-    assert_eq!(count(&request().with_limit(1)), (1, true, 2));
-    assert_eq!(count(&request().with_limit(MAX_PAGE as u32)), (5, false, 2));
+    // The active fingerprint is read once during snapshot establishment, so
+    // each page runs only its own sections.
+    assert_eq!(count(&request()), (5, false, 1));
+    assert_eq!(count(&request().with_limit(2)), (2, true, 1));
+    assert_eq!(count(&request().with_limit(1)), (1, true, 1));
+    assert_eq!(count(&request().with_limit(MAX_PAGE as u32)), (5, false, 1));
     let by_status = sorted(SortKey::field("status"), Direction::Ascending);
-    assert_eq!(count(&by_status), (5, false, 3));
+    assert_eq!(count(&by_status), (5, false, 2));
     // Ascending, the missing section's one row does not fill a page of one and
     // the row after it: the valued section is read for that row.
-    assert_eq!(count(&by_status.with_limit(1)), (1, true, 3));
+    assert_eq!(count(&by_status.with_limit(1)), (1, true, 2));
     // Descending, the valued section fills it.
     assert_eq!(
         count(&sorted(SortKey::field("status"), Direction::Descending).with_limit(1)),
-        (1, true, 2)
+        (1, true, 1)
     );
     // A finding part binds that same reading, and costs no further statement.
     assert_eq!(
         count(&request().with_predicates([Predicate::has_finding(FindingKind::BodyBytesNotUtf8)])),
-        (1, false, 2)
+        (1, false, 1)
     );
 }
 

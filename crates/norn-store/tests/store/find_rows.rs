@@ -597,11 +597,21 @@ fn hydration_work_step_accounting_and_column_projection() {
         let before = snapshot.counters();
         let found = snapshot.find(&request(), &declared()).expect("a page");
         let after = snapshot.counters();
-        assert!(
-            after.vm_steps() - before.vm_steps() > found.work.page_vm_steps,
-            "the snapshot counted {} steps and the page statement alone ran {}",
+        assert_eq!(
             after.vm_steps() - before.vm_steps(),
-            found.work.page_vm_steps
+            found.work.page_vm_steps,
+            "a bare path page runs only its page statement"
+        );
+        let before_hydrated = snapshot.counters();
+        let hydrated = snapshot
+            .find(&request().with_columns([Column::body()]), &declared())
+            .expect("a hydrated page");
+        let after_hydrated = snapshot.counters();
+        assert!(
+            after_hydrated.vm_steps() - before_hydrated.vm_steps() > hydrated.work.page_vm_steps,
+            "the snapshot counted {} steps and the page statement alone ran {}",
+            after_hydrated.vm_steps() - before_hydrated.vm_steps(),
+            hydrated.work.page_vm_steps
         );
     }
 
@@ -631,7 +641,7 @@ fn hydration_work_step_accounting_and_column_projection() {
         (
             2,
             FindWork {
-                statements: 2,
+                statements: 1,
                 keys_read: 3,
                 page_full_scan_steps: 0,
                 page_sorts: 0,
@@ -648,7 +658,7 @@ fn hydration_work_step_accounting_and_column_projection() {
         (
             2,
             FindWork {
-                statements: 3,
+                statements: 2,
                 keys_read: 3,
                 page_full_scan_steps: 0,
                 page_sorts: 0,
@@ -670,7 +680,7 @@ fn hydration_work_step_accounting_and_column_projection() {
         (
             2,
             FindWork {
-                statements: 3,
+                statements: 2,
                 keys_read: 3,
                 page_full_scan_steps: 0,
                 page_sorts: 0,
@@ -691,7 +701,7 @@ fn hydration_work_step_accounting_and_column_projection() {
         (
             3,
             FindWork {
-                statements: 3,
+                statements: 2,
                 keys_read: 4,
                 page_full_scan_steps: 0,
                 page_sorts: 0,
@@ -708,7 +718,7 @@ fn hydration_work_step_accounting_and_column_projection() {
         (
             2,
             FindWork {
-                statements: 3,
+                statements: 2,
                 keys_read: 3,
                 page_full_scan_steps: 0,
                 page_sorts: 0,

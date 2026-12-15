@@ -974,7 +974,7 @@ impl crate::Request<'_> {
         let Ok(class) = crate::resolve::TargetClass::compile(target, ignore) else {
             return Ok(Some(Vec::new()));
         };
-        let (sql, parameters) = crate::find::compose_class_head(&class, limit + 1);
+        let (sql, parameters) = crate::find::compose_class_head(&class, limit + 1, false);
         let rows = Self::read_all_on(
             self.store.connection(),
             &self.read_work,

@@ -559,8 +559,12 @@ fn result_rows_checked<T>(
     {
         return Err(failure(error));
     }
-    crate::counters::count_prepare_uncached();
-    let mut statement = db.connection().prepare(ran.sql()).map_err(&failure)?;
+    crate::counters::count_prepare_cached();
+    let mut statement = db
+        .connection()
+        .prepare_cached(ran.sql())
+        .map_err(&failure)?;
+    Stepped::reset(&statement);
     let rows = statement
         .query_map(params_from_iter(ran.values().iter()), read)
         .map_err(&failure)?

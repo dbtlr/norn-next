@@ -366,10 +366,11 @@ impl SnapshotCounters {
 /// assert semantic truth.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StorePerfCounters {
-    /// Statements compiled through raw `Connection::prepare` on read/result paths.
+    /// Statements compiled through raw `Connection::prepare` (for example
+    /// one-shot verification queries).
     pub statements_prepared_uncached: u64,
-    /// Statements obtained through `Connection::prepare_cached` on increment and
-    /// `Request` multi-row read paths.
+    /// Statements obtained through `Connection::prepare_cached` across
+    /// snapshot reads, count results, increments, and `Request` reads.
     pub statements_prepared_cached: u64,
     /// Peak `-wal` file size in bytes observed during store verification.
     pub verification_wal_bytes_peak: u64,

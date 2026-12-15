@@ -15,31 +15,43 @@ fn a_tied_candidates_document_read_seeks_the_path_index() {
         &mut store.begin_request(),
         &document("alpha.md", "hash", "body"),
     );
+    write_document(
+        &mut store.begin_request(),
+        &document("beta.md", "hash-2", "body"),
+    );
     let reader = std::sync::Arc::new(store.open_reader().reader.unwrap());
     let snapshot = reader.try_take().unwrap().establish().unwrap();
-    let plans = snapshot
-        .candidate_head_plans(
-            &[norn_wire::DocumentPath::new("alpha.md").unwrap()],
-            1,
-            &norn_store::AmbiguityIgnore::default(),
-        )
-        .unwrap();
-    let emitted = plans
-        .into_iter()
-        .find(|p| p.statement == norn_store::ReadStatement::CandidateDocument)
-        .expect("candidate document statement")
-        .plan;
-    let plan = QueryPlan::new(
-        emitted.sql,
-        emitted
-            .steps
+    for paths in [
+        vec![norn_wire::DocumentPath::new("alpha.md").unwrap()],
+        vec![
+            norn_wire::DocumentPath::new("beta.md").unwrap(),
+            norn_wire::DocumentPath::new("alpha.md").unwrap(),
+        ],
+    ] {
+        let plans = snapshot
+            .candidate_head_plans(
+                &paths,
+                paths.len() as u64,
+                &norn_store::AmbiguityIgnore::default(),
+            )
+            .unwrap();
+        let emitted = plans
             .into_iter()
-            .map(|step| PlanRow::new(step.id, step.parent, step.detail))
-            .collect(),
-    );
-    plan.assert_searches_through("documents", Access::Index("documents_path"));
-    plan.assert_no_temp_btree();
-    assert!(plan.unbounded_steps().is_empty(), "{:?}", plan.rows());
+            .find(|p| p.statement == norn_store::ReadStatement::CandidateDocument)
+            .expect("candidate document statement")
+            .plan;
+        let plan = QueryPlan::new(
+            emitted.sql,
+            emitted
+                .steps
+                .into_iter()
+                .map(|step| PlanRow::new(step.id, step.parent, step.detail))
+                .collect(),
+        );
+        plan.assert_searches_through("documents", Access::Index("documents_path"));
+        plan.assert_no_temp_btree();
+        assert!(plan.unbounded_steps().is_empty(), "{:?}", plan.rows());
+    }
 }
 
 /// A newly created path writes its distinct stem trigrams once. Changing the

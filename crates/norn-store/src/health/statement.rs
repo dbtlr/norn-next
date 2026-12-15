@@ -731,3 +731,38 @@ pub(crate) fn stored_directory_probe(link: i64) -> (String, Vec<Value>) {
         vec![Value::Integer(link)],
     )
 }
+
+/// Batched ancestor directory-mark probe for multiple stored path links,
+/// returning the link ids that have at least one marked ancestor directory.
+pub(crate) fn stored_directory_probes(links: &[i64]) -> (String, Vec<Value>) {
+    let mut json = String::with_capacity(links.len() * 6 + 2);
+    json.push('[');
+    for (index, id) in links.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        let _ = std::fmt::Write::write_fmt(&mut json, format_args!("{id}"));
+    }
+    json.push(']');
+    (
+        "WITH RECURSIVE
+        targets(link, key) AS (
+            SELECT j.value, (SELECT lk.key FROM link_keys AS lk WHERE lk.link = j.value
+                AND lk.segments IS NULL ORDER BY lk.key LIMIT 1)
+            FROM json_each(?1) AS j
+        ),
+        ancestors(link, prefix, tail) AS (
+            SELECT link, '', key FROM targets WHERE key IS NOT NULL
+            UNION ALL
+            SELECT link,
+                   prefix || CASE WHEN prefix = '' THEN '' ELSE '/' END ||
+                       substr(tail, 1, instr(tail, '/') - 1),
+                   substr(tail, instr(tail, '/') + 1)
+            FROM ancestors WHERE instr(tail, '/') > 0
+        )
+        SELECT DISTINCT a.link FROM ancestors AS a WHERE a.prefix <> ''
+            AND EXISTS (SELECT 1 FROM directory_marks AS m WHERE m.path_key = a.prefix)"
+            .to_string(),
+        vec![Value::Text(json)],
+    )
+}
