@@ -213,20 +213,22 @@ mod rewrites {
     }
 
     #[test]
-    fn an_activation_refusal_keeps_the_landing_and_names_the_reload_on_the_same_host() {
-        for machine in [true, false] {
+    fn an_activation_refusal_keeps_the_landing_and_explains_the_fix_on_the_same_host() {
+        for format in [None, Some("json"), Some("jsonl")] {
             let (fixture, served, port, root) = start("cli-migrate-activation", None);
             cli(&fixture, port, &[ARGS, &["--dry-run"]].concat(), 0);
             // The fixture's config ladder sees no engine rename. Reload
             // still parses the whole config, so it refuses after publication.
             std::fs::write(root.join(CONFIG), "[broken\n").unwrap();
-            let mut args = [ARGS, &["--yes"]].concat();
-            if machine {
-                args.extend(["--format", "json"]);
+            let config = fixture.sandbox.work_dir().join("my settings.toml");
+            std::fs::write(&config, "").unwrap();
+            let mut args = [ARGS, &["--yes", "--config", "my settings.toml"]].concat();
+            if let Some(format) = format {
+                args.extend(["--format", format]);
             }
             let out = cli(&fixture, port, &args, 25);
             assert!(out.stderr.is_empty(), "{}", out.stderr_text());
-            if machine {
+            if format.is_some() {
                 let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
                 assert_eq!(answer["report"]["outcome"], "applied");
                 assert_eq!(answer["reload_refused"]["code"], "vault/reload-failed");
@@ -241,15 +243,48 @@ mod rewrites {
                     "Applied",
                     "Warning",
                     "reload refused",
-                    "config",
-                    &format!("--port {port} vault reload --vault notes"),
+                    "Fix the vault config",
+                    &format!(
+                        "norn --config '{}' --port {port} vault reload --vault notes",
+                        config.display()
+                    ),
                 ] {
                     assert!(text.contains(part), "{text}");
                 }
+                assert!(!text.contains("\"kind\":\"control_file\""), "{text}");
+                assert_eq!(text.matches("vault reload").count(), 1, "{text}");
             }
             assert_eq!(std::fs::read_to_string(root.join(SCHEMA)).unwrap(), NEW);
             assert_eq!(served.terminate().0.code(), Some(0));
         }
+    }
+
+    #[test]
+    fn an_interruption_explains_the_failed_write_and_keeps_recovery_on_the_same_host() {
+        let (fixture, served, port, root) = start("cli-interruption-cause", Some("swap@2=fails"));
+        std::fs::write(root.join(CONFIG), "[engine.old]\nlimit = 4\n").unwrap();
+        let config = fixture.sandbox.work_dir().join("my settings.toml");
+        std::fs::write(&config, "").unwrap();
+        let args = [ARGS, &["--yes", "--config", "my settings.toml"]].concat();
+        let out = cli(&fixture, port, &args, 6);
+        assert!(out.stdout.is_empty());
+        let text = out.stderr_text();
+        let (message, plan) = text.trim_end().rsplit_once('\n').unwrap();
+        let endpoint = format!("norn --config '{}' --port {port}", config.display());
+        for part in [
+            CONFIG,
+            "filesystem",
+            "Check",
+            &format!("{endpoint} apply plan.json --dry-run"),
+            &format!("{endpoint} vault reload --vault notes"),
+        ] {
+            assert!(message.contains(part), "{part}: {text}");
+        }
+        assert!(!message.contains("io_failure"), "{text}");
+        let saved: norn_wire::ResolvedPlan = serde_json::from_str(plan).unwrap();
+        assert_eq!(saved.transitions.len(), 2);
+        assert_eq!(std::fs::read_to_string(root.join(SCHEMA)).unwrap(), OLD);
+        assert_eq!(served.terminate().0.code(), Some(0));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use serde::Serialize;
 mod fault;
 mod view;
 use view::human;
-pub(super) use view::{apply_text, recovery, refusal};
+pub(super) use view::{apply_text, recovery, recovery_advice, refusal};
 
 use super::dispatch::{Client, Effect, Link};
 use super::select::{Selection, VaultOption};

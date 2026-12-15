@@ -2,7 +2,8 @@
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{HELP_COMMAND, exact_json, literal, report_views};
 use norn_wire::{
-    ApplyMode, ErrorDetail, ErrorEnvelope, MigrateParams, MigrateReport, VaultName, Verb,
+    ApplyMode, ErrorDetail, ErrorEnvelope, MaintainerIdentity, MigrateParams, MigrateReport,
+    ReloadFailure, VaultName, Verb,
 };
 use serde::Serialize;
 
@@ -147,25 +148,146 @@ fn human(answer: &Selected, _: &ViewContext) -> Result<String, Error> {
                     literal(refusal.message()),
                     serde_json::json!(refusal.code())
                 ));
-                if let ErrorDetail::ReloadFailed { failure, .. } = refusal.detail() {
-                    text.push_str(&format!(
-                        "Reload failure {}\n",
-                        super::data(&serde_json::json!(failure))
-                    ));
-                }
-                if let Some(command) = &answer.invocation {
-                    text.push_str(&format!(
-                        "Check the files and run {command} vault reload --vault {}.\n",
-                        answer.name
-                    ));
-                } else {
-                    text.push_str(
-                        "Check the files and run vault reload with the same endpoint and vault.\n",
-                    );
-                }
+                text.push_str(&reload_advice(
+                    &answer.name,
+                    refusal.detail(),
+                    answer.invocation.as_deref(),
+                ));
+                text.push('\n');
             }
             Ok(text)
         }
         _ => Err(dispatch::unavailable("Unrecognized migration report.")),
+    }
+}
+
+/// The files have landed. Only activation needs attention, and the report
+/// does not say whether the vault is still serving.
+fn reload_advice(name: &VaultName, detail: &ErrorDetail, command: Option<&str>) -> String {
+    let invocation = command.map(literal);
+    let command = invocation.as_deref();
+    let ErrorDetail::ReloadFailed { failure, .. } = detail else {
+        return format!(
+            "Check the files and run {}.",
+            super::follow_up(command, "vault reload", name)
+        );
+    };
+    let status = super::follow_up(command, "vault status", name);
+    match failure {
+        ReloadFailure::ControlFile { failure, .. } => {
+            super::standing::reload_failed_text(name, failure, None, command)
+        }
+        ReloadFailure::Environmental { detail, .. } => format!(
+            "The system blocked the reload ({}). Check disk space and file permissions, \
+             then check the vault with {status}.",
+            literal(detail.trim_end_matches('.'))
+        ),
+        ReloadFailure::StoreDamaged { detail, .. } => format!(
+            "The vault index is damaged ({}). Read the vault to let the host rebuild the \
+             index, then check progress with {status}.",
+            literal(detail.trim_end_matches('.'))
+        ),
+        ReloadFailure::WatcherTerminal { detail, .. } => format!(
+            "File watching stopped ({}). Check the vault root is accessible, then read \
+             the vault to restart watching and check recovery with {status}.",
+            literal(detail.trim_end_matches('.'))
+        ),
+        ReloadFailure::LostMaintainership {} => format!(
+            "This host lost exclusive access to the vault index. Check which host is \
+             maintaining the index and inspect this vault with {status}."
+        ),
+        ReloadFailure::MaintainerContended { incumbent, .. } => {
+            let holder = match incumbent {
+                MaintainerIdentity::Named {
+                    pid,
+                    version,
+                    started_unix_seconds,
+                    ..
+                } => format!(
+                    "Process {pid} (version {}, started at Unix time {started_unix_seconds})",
+                    literal(version)
+                ),
+                MaintainerIdentity::Unknown {} => "Another process".to_owned(),
+                other => super::data(&serde_json::json!(other)),
+            };
+            format!(
+                "{holder} holds exclusive access to the vault index. Wait for it to release \
+                 the index, then check the vault with {status}."
+            )
+        }
+        ReloadFailure::Unsupported {} => format!(
+            "This vault attachment does not support reload. Check the registration with {status}."
+        ),
+        other => format!("Reload failure {}", super::data(&serde_json::json!(other))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use norn_wire::{ControlFile, ControlFileFailure, ReloadStage};
+
+    #[test]
+    fn migration_reload_failures_explain_what_stopped_activation_and_how_to_proceed() {
+        let name = VaultName::new("notes").unwrap();
+        let command = "norn --config 'my settings.toml' --port 47001";
+        for (failure, subject, step) in [
+            (
+                ReloadFailure::control_file(ControlFileFailure::new(
+                    ControlFile::Config,
+                    ReloadStage::Parse,
+                    "invalid TOML",
+                )),
+                "invalid TOML",
+                "Fix the vault config",
+            ),
+            (
+                ReloadFailure::environmental("disk full"),
+                "disk full",
+                "Check disk space",
+            ),
+            (
+                ReloadFailure::store_damaged("bad page"),
+                "bad page",
+                "rebuild",
+            ),
+            (
+                ReloadFailure::watcher_terminal("watch lost"),
+                "watch lost",
+                "Check the vault root",
+            ),
+            (
+                ReloadFailure::lost_maintainership(),
+                "lost exclusive access",
+                "Check",
+            ),
+            (
+                ReloadFailure::maintainer_contended(MaintainerIdentity::named(123, "1.2", 789)),
+                "123",
+                "Wait",
+            ),
+            (
+                ReloadFailure::maintainer_contended(MaintainerIdentity::unknown()),
+                "Another process",
+                "Wait",
+            ),
+            (
+                ReloadFailure::unsupported(),
+                "does not support reload",
+                "Check",
+            ),
+        ] {
+            let detail = ErrorDetail::reload_failed(failure);
+            let text = reload_advice(&name, &detail, Some(command));
+            for part in [subject, step, command, "--vault notes"] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+            assert!(!text.contains('{') && text.ends_with('.'), "{text}");
+            let fallback = reload_advice(&name, &detail, None);
+            assert!(
+                fallback.contains("same endpoint and vault") && !fallback.contains("norn "),
+                "{fallback}"
+            );
+        }
     }
 }
