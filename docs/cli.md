@@ -425,7 +425,15 @@ uses the normal preview and approval rules. Changing host settings with
 Run `norn -h` for a summary and `norn vault --help` to list vault commands.
 For examples, run `norn count --help` or `norn vault register --help`.
 Supply `--config` and `--port` before or after the command to
-override the endpoint. A command given either option only connects: when no
+override the endpoint. `--vault NAME` also goes before or after the command,
+on the commands that address one vault, and a command's `-h` lists it only
+there. `serve`, `mcp`, `doctor`, `vault register`, `vault list`,
+`vault resolve` and the `token` commands select no vault and refuse it with
+exit 2. Before the first word or after the command's name, the refusal names
+the command and says why. Between a group and its subcommand, as in
+`norn vault --vault NAME list`, `--vault` is refused for every subcommand,
+and the message lists the `vault` subcommands that take it after their name.
+A command given `--config` or `--port` only connects: when no
 host answers there, it prints the `norn serve` command that starts one. When
 this installation holds no token yet and something already listens on the
 port, the command sends it nothing and reports the listener instead of a

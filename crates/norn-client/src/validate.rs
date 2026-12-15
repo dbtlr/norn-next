@@ -6,6 +6,7 @@
 use super::dispatch::Client;
 use super::grammar::{Filters, Findings, PageRequest, Paging};
 use super::reads::{self, FILTER_HELP, SELECT_HELP, continuation, notes};
+use super::select::VaultOption;
 use super::usage;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{
@@ -20,6 +21,8 @@ type Answer = VaultAnswer<ValidateReport>;
 
 #[derive(Inputs)]
 pub(super) struct Validate {
+    #[inputs(flatten)]
+    vault: VaultOption,
     #[inputs(flatten)]
     findings: Findings,
     /// Answer one count per kind and severity instead of the findings.
@@ -100,7 +103,16 @@ pub(super) fn command(client: Client) -> Command<Validate, ValueResult<Answer>> 
             let client = client.clone();
             async move {
                 let query = ctx.inputs.query()?;
-                reads::judged(&client, &ctx, Verb::Validate, query, exit, |answer| answer).await
+                reads::judged(
+                    &client,
+                    &ctx,
+                    &ctx.inputs.vault,
+                    Verb::Validate,
+                    query,
+                    exit,
+                    |answer| answer,
+                )
+                .await
             }
         })
 }
@@ -182,6 +194,7 @@ mod tests {
 
     fn validate() -> Validate {
         Validate {
+            vault: VaultOption::default(),
             findings: Findings::default(),
             summary: false,
             filters: no_filters(),

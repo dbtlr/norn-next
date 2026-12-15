@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use super::cli::cli;
 use super::*;
-use crate::support::cli_graph::Graph;
+use crate::support::cli_graph::{self, Graph};
 use norn_testkit::process::Outcome;
 
 fn json_out(out: &Outcome) -> Value {
@@ -706,6 +706,171 @@ fn help_lists_the_same_options_short_and_long_and_describes_a_shared_option_once
     }
 }
 
+/// The commands that address one registered vault, and so declare `--vault`.
+/// Every other command selects none: `serve`, `mcp` and `doctor` serve or
+/// read the whole installation, `vault register` names a new registration,
+/// `vault list` and `vault resolve` read the registry, and the token commands
+/// act on the installation's credentials.
+const TAKES_VAULT: [&str; 20] = [
+    "apply",
+    "count",
+    "delete",
+    "describe",
+    "edit",
+    "find",
+    "get",
+    "init",
+    "move",
+    "new",
+    "repair",
+    "rewrite-wikilink",
+    "search",
+    "set",
+    "validate",
+    "vault migrate",
+    "vault reload",
+    "vault set",
+    "vault status",
+    "vault unregister",
+];
+
+/// **Help lists what the command accepts, and `--vault` only where it is
+/// accepted.** Every option a command's long help lists, its own or global,
+/// parses on that command; `--vault` parses before the command name, after
+/// it and attached exactly where both helps list it. A command that takes no
+/// `--vault` refuses it with exit 2, naming the command and why, and a
+/// command with a machine format refuses it as one line of Loom's error
+/// format. Nothing here needs a host: the grammar answers first.
+#[test]
+fn help_lists_only_options_the_command_accepts_and_vault_only_where_it_selects_one() {
+    let fixture = Fixture::new("opt-accepted");
+    let graph = Graph::read(&fixture);
+    let port = free_port().to_string();
+    let mut takes_vault = Vec::new();
+    for (path, facts) in &graph.commands {
+        let words: Vec<&str> = path.split(' ').collect();
+        for option in facts.options.iter().chain(&facts.globals) {
+            let spelling = if option.len() == 1 {
+                format!("-{option}")
+            } else {
+                format!("--{option}")
+            };
+            let mut args = words.clone();
+            args.push(&spelling);
+            assert!(
+                cli_graph::accepts(&fixture, &port, &args, &spelling),
+                "`{path}` help lists {spelling}, which the command refuses"
+            );
+        }
+
+        let leading = [&["--vault", "x"][..], &words].concat();
+        let trailing = [&words[..], &["--vault", "x"]].concat();
+        let attached = [&words[..], &["--vault=x"]].concat();
+        let accepted = cli_graph::accepts(&fixture, &port, &trailing, "--vault");
+        assert_eq!(
+            cli_graph::accepts(&fixture, &port, &leading, "--vault"),
+            accepted,
+            "`{path}`: --vault before the command name"
+        );
+        assert_eq!(
+            cli_graph::accepts(&fixture, &port, &attached, "--vault"),
+            accepted,
+            "`{path}`: --vault=NAME"
+        );
+        let vault = String::from("vault");
+        assert_eq!(
+            facts.options.contains(&vault),
+            accepted,
+            "`{path}` --help and the grammar disagree on --vault"
+        );
+        assert_eq!(
+            facts.short_options.contains(&vault),
+            accepted,
+            "`{path}` -h and the grammar disagree on --vault"
+        );
+        assert!(!facts.globals.contains(&vault), "`{path}`");
+        if accepted {
+            takes_vault.push(path.as_str());
+            continue;
+        }
+
+        let why = format!("{path} takes no --vault.");
+        for args in [&leading, &trailing] {
+            let out = cli(&fixture, port.parse().unwrap(), args, 2);
+            assert!(out.stdout.is_empty(), "{}", out.stdout_text());
+            let stderr = out.stderr_text();
+            assert!(stderr.contains("Unknown option \"--vault\""), "{stderr}");
+            assert!(stderr.contains(&why), "{args:?}: {stderr}");
+        }
+        if !facts.options.iter().any(|option| option == "format") {
+            continue; // `mcp` declares no result, so it has no machine form.
+        }
+        for args in [&leading, &attached] {
+            let mut args = args.clone();
+            args.extend(["--format", "json"]);
+            let out = cli(&fixture, port.parse().unwrap(), &args, 2);
+            assert!(out.stdout.is_empty(), "{}", out.stdout_text());
+            let stderr = out.stderr_text();
+            assert_eq!(stderr.lines().count(), 1, "{stderr}");
+            let error = &serde_json::from_str::<Value>(&stderr).unwrap()["error"];
+            assert_eq!(error["code"], "unknown-option", "{error}");
+            assert_eq!(error["exitCode"], 2, "{error}");
+            assert!(
+                error["hints"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|hint| hint.as_str().unwrap().starts_with(&why)),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(takes_vault, TAKES_VAULT);
+}
+
+/// **`--vault` selects the same registration wherever it stands.** Before
+/// the command name, after it, and attached, on a read and on a write's
+/// preview, the answer is the same.
+#[test]
+fn vault_selects_the_same_registration_before_after_and_attached() {
+    let (fixture, served, port, _bearer) = lab_host("opt-vault-position");
+    for command in [
+        &["find", "--eq", "status:draft", "--format", "json"][..],
+        &[
+            "set",
+            "projects/alpha.md",
+            "--set",
+            "status=done",
+            "--dry-run",
+            "--format",
+            "json",
+        ],
+    ] {
+        let (name, rest) = command.split_first().unwrap();
+        let mut answers = Vec::new();
+        for args in [
+            [&["--vault", "lab", name][..], rest].concat(),
+            [&["--vault=lab", name][..], rest].concat(),
+            [&[*name, "--vault", "lab"][..], rest].concat(),
+            [&[*name][..], rest, &["--vault=lab"]].concat(),
+        ] {
+            answers.push((args.clone(), json_out(&cli(&fixture, port, &args, 0))));
+        }
+        let (_, first) = &answers[0];
+        for (args, answer) in &answers {
+            assert_eq!(answer, first, "{args:?}");
+        }
+    }
+    let rows = &json_out(&cli(
+        &fixture,
+        port,
+        &["--vault", "lab", "find", "--format", "json"],
+        0,
+    ))["report"]["page"]["rows"];
+    assert_eq!(rows.as_array().map(Vec::len), Some(4), "{rows}");
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 /// A read's arguments, the JSON pointer to its rows array, and how a row
 /// names itself in the human output.
 type Read<'a> = (&'a [&'a str], &'a str, fn(&Value) -> String);
@@ -797,7 +962,7 @@ fn the_human_and_machine_formats_render_one_report() {
 const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("config", &["endpoint_overrides_only_connect_and_give_a_quoted_start_command"]),
     ("port", &["endpoint_overrides_only_connect_and_give_a_quoted_start_command"]),
-    ("vault", &["named_count_reads_one_page_through_the_verified_host"]),
+    ("vault", &["named_count_reads_one_page_through_the_verified_host", "vault_selects_the_same_registration_before_after_and_attached"]),
     ("C", &["the_working_directory_selects_the_most_specific_registration"]),
     ("timeout", &["a_token_change_past_its_deadline_exits_7_and_is_not_replayed"]),
     ("no-input", &["explicit_modes_ci_and_no_input_never_prompt_and_a_no_op_needs_no_approval"]),

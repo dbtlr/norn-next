@@ -10,7 +10,8 @@ use std::sync::{Arc, OnceLock};
 
 use loomcli_core::{
     Activation, Application, Command, Context, Error, FatalError, InputError, InputSchema, Inputs,
-    Issue, MiddlewareContext, Next, NoOptions, Plugin, ValidationContext, Validator,
+    Issue, MiddlewareContext, Next, NoOptions, OptionSetInputs, Plugin, UnknownOptionError,
+    ValidationContext, Validator,
 };
 use loomcli_validators::{duration, path, port};
 use norn_config::ConfigDirs;
@@ -87,6 +88,10 @@ impl Validator for NativePath {
     }
 }
 
+/// The options every command accepts. `--vault` is not one: it is the
+/// [`select::VaultOption`] set, declared by the commands that address one
+/// registered vault and by the root, so help lists it only where it is
+/// accepted.
 #[derive(Inputs)]
 pub(crate) struct Globals {
     /// Read host settings from this file instead of the channel default.
@@ -95,9 +100,6 @@ pub(crate) struct Globals {
     /// Override the loopback port for this invocation (1–65535).
     #[option(validate = port())]
     port: Option<u16>,
-    /// Select a registered vault by name.
-    #[option]
-    vault: Option<String>,
     /// Work from this directory instead of the current one.
     #[option(short = 'C', short_only, validate = NativePath::FromProcess)]
     directory: Option<PathBuf>,
@@ -140,6 +142,35 @@ const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach 
     --vault. Stop with Ctrl-C to drain active requests. \
     See norn --help for global options.";
 
+/// Why each command that selects no registered vault declares no `--vault`:
+/// the hint under Loom's unknown-option refusal, by command path.
+const NO_VAULT: [(&str, &str); 9] = [
+    ("serve", "The host serves every registration."),
+    ("mcp", mcp::NO_VAULT),
+    ("doctor", doctor::NO_VAULT),
+    ("vault register", vault::REGISTER_NO_VAULT),
+    ("vault list", vault::LIST_NO_VAULT),
+    ("vault resolve", vault::RESOLVE_NO_VAULT),
+    ("token add", token::NO_VAULT),
+    ("token list", token::NO_VAULT),
+    ("token revoke", token::NO_VAULT),
+];
+
+/// Name the command that refused `--vault` and say why, in both the human
+/// and the machine form of the refusal.
+fn no_vault_hints() -> Plugin {
+    Plugin::new("norn/no-vault").on_failure(|failure, context| {
+        let unknown = failure
+            .downcast_ref::<UnknownOptionError>()
+            .is_some_and(|error| error.spelling() == "--vault");
+        let path = context.path.join(" ");
+        NO_VAULT
+            .iter()
+            .find(|(command, _)| unknown && *command == path)
+            .map(|(command, why)| format!("{command} takes no --vault. {why}"))
+    })
+}
+
 fn serve_command(result: Arc<OnceLock<ServeArgs>>) -> Command<HostOptions> {
     Command::new("serve")
         .description("Run this channel's host in the foreground.")
@@ -153,11 +184,6 @@ fn serve_command(result: Arc<OnceLock<ServeArgs>>) -> Command<HostOptions> {
             let result = result.clone();
             async move {
                 let globals = context.globals::<Globals>()?;
-                if globals.vault.is_some() {
-                    return Err(usage(
-                        "The host serves all registrations. Remove --vault from serve.",
-                    ));
-                }
                 if context.inputs.auto_launched && globals.port.is_some() {
                     return Err(usage(
                         "An automatically launched host cannot override --port.",
@@ -207,8 +233,10 @@ pub fn run(
             "Vault commands start this channel's host when none answers. The doctor command \
             never starts a host. With --config or --port the client only connects, \
             and when nothing listens there it says how to start a host with serve. \
-            A vault command uses --vault NAME, or the registered vault containing the \
-            working directory; -C DIR resolves DIR instead. \
+            A command for one vault takes --vault NAME, before or after its name, or uses \
+            the registered vault containing the working directory; -C DIR resolves DIR \
+            instead. Commands that select no registered vault, such as serve, doctor and \
+            vault list, refuse --vault. \
             An alias from [client.aliases] in the channel config.toml runs the command it names, \
             including any --yes it holds. \
             Use --help after a command for examples.",
@@ -230,10 +258,14 @@ pub fn run(
             norn_console::format(),
             norn_console::interaction(),
             norn_console::refusals(),
+            no_vault_hints(),
         ))
         .description("Query and maintain Markdown vaults.")
         .extend([HELP_COMMAND.value(root_help)])
         .globals::<Globals>()
+        // Held while routing and bound to the command it reaches, which
+        // refuses it when it does not declare the set.
+        .options(&select::VaultOption::option_set())
         .command(find::command(client()))
         .command(search::command(client()))
         .command(get::command(client()))

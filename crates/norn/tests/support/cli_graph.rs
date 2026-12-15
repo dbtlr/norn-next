@@ -24,6 +24,11 @@ pub struct CommandFacts {
     pub options: Vec<String>,
     /// Each of those options' help text, as the OPTIONS section prints it.
     pub described: BTreeMap<String, String>,
+    /// The long names of the options its short help lists under OPTIONS.
+    pub short_options: Vec<String>,
+    /// The names its long help lists under GLOBAL OPTIONS: a long name
+    /// without `--`, or a short-only option's letter.
+    pub globals: Vec<String>,
 }
 
 /// Every command that runs something, by path: `find`, `vault register`.
@@ -111,9 +116,17 @@ impl Graph {
             let long_help = help_of(fixture, &path, "--help");
             let short_help = help_of(fixture, &path, "-h");
             let listed = options_in(&long_help, "OPTIONS");
+            let names = |help: &str, title: &str| -> Vec<String> {
+                options_in(help, title)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect()
+            };
             commands.insert(
                 path.join(" "),
                 CommandFacts {
+                    short_options: names(&short_help, "OPTIONS"),
+                    globals: names(&long_help, "GLOBAL OPTIONS"),
                     long_help,
                     short_help,
                     options: listed.iter().map(|(name, _)| name.clone()).collect(),
@@ -148,6 +161,37 @@ impl Graph {
     pub fn paths(&self) -> Vec<String> {
         self.commands.keys().cloned().collect()
     }
+}
+
+/// An option no command declares. Ending a command line with it guarantees a
+/// refusal (exit 2) before anything runs: the parser reports the first
+/// fault in word order, so an earlier word's fault wins over it.
+const SENTINEL: &str = "--no-such-option-ends-the-parse";
+
+/// Whether the grammar accepts `spelling` (`--name`, or `-C`) where it stands
+/// in `args`: the words after `norn`, run against `port`, where nothing
+/// listens, and ended by [`SENTINEL`] so nothing runs. An option the
+/// command does not declare is refused by name, as unknown or as belonging
+/// to another command; a declared one at worst lacks its value.
+pub fn accepts(fixture: &Fixture, port: &str, args: &[&str], spelling: &str) -> bool {
+    let outcome = Run::new(&fixture.sandbox, &fixture.binary)
+        .args(["--port", port])
+        .args(args)
+        .arg(SENTINEL)
+        .wait()
+        .expect("running norn");
+    let stderr = outcome.stderr_text();
+    let help = matches!(spelling, "--help" | "-h");
+    if !help {
+        assert_eq!(
+            outcome.status,
+            RunStatus::Exited(2),
+            "norn {args:?} {SENTINEL} must stop at the grammar: {stderr}"
+        );
+        assert!(outcome.stdout.is_empty(), "{}", outcome.stdout_text());
+    }
+    !stderr.contains(&format!("Unknown option \"{spelling}\""))
+        && !stderr.contains(&format!("Option \"{spelling}\" belongs to"))
 }
 
 /// One command line a document teaches: where it stands and what it says.

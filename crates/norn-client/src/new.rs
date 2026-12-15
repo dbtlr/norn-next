@@ -7,11 +7,14 @@ use super::dispatch::Client;
 use super::grammar::assignment;
 use super::plan::{self, Approval, Guards, Output, TextInput};
 use super::reads::SELECT_HELP;
+use super::select::VaultOption;
 use super::usage;
 
 #[derive(Inputs)]
 #[inputs(requires("var", "as"), exclusive("set", "set-json"))]
 pub(super) struct New {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// New vault-relative document path, including its extension. Put a leading hyphen after --.
     #[argument]
     document: Option<String>,
@@ -114,6 +117,7 @@ pub(super) fn command(client: Client) -> Command<New, Output> {
                 plan::document(
                     &client,
                     &ctx,
+                    &ctx.inputs.vault,
                     &ctx.inputs.approval,
                     Verb::New,
                     move |vault, mode| {

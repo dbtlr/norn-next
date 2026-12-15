@@ -35,7 +35,8 @@ use serde::Serialize;
 
 use crate::dispatch::{self, Client, Effect, Link};
 use crate::plan::{self, Approval, Decision};
-use crate::{Globals, select, usage};
+use crate::select::{self, VaultOption};
+use crate::{Globals, usage};
 
 const NEXT: &str = "Next: have your agent turn the schema's commented hints into declarations.";
 const SETUP_EFFECTS: &str =
@@ -47,6 +48,8 @@ pub(super) struct Init {
     /// the suggested one.
     #[option]
     name: Option<String>,
+    #[inputs(flatten)]
+    vault: VaultOption,
     #[inputs(flatten)]
     approval: Approval,
 }
@@ -155,7 +158,7 @@ pub(super) fn command(client: Client) -> Command<Init, Output> {
                     .as_deref()
                     .map(|name| VaultName::new(name).map_err(|e| usage(literal(&e.to_string()))))
                     .transpose()?;
-                let named = select::named(&globals)?;
+                let named = ctx.inputs.vault.named()?;
                 if named.is_some() && explicit.is_some() {
                     return Err(usage(
                         "--name registers a directory and --vault selects a registration. \

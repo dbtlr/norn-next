@@ -47,16 +47,9 @@ fn help(details: &str, examples: &[&str]) -> HelpCommandFacts {
         .examples(examples.iter().map(|example| CommandExample::new(*example)))
 }
 
-/// Token commands act on the installation, so `--vault` is refused rather
-/// than ignored.
-fn no_vault(globals: &Globals, command: &str) -> Result<(), Error> {
-    match globals.vault {
-        Some(_) => Err(usage(format!(
-            "token {command} selects no vault. Remove --vault."
-        ))),
-        None => Ok(()),
-    }
-}
+/// Why the token commands declare no `--vault`: the hint under Loom's
+/// refusal of it (`lib.rs`).
+pub(super) const NO_VAULT: &str = "Tokens belong to the installation, not to one vault.";
 
 /// A label typed at the command line, read through the wire grammar before
 /// anything is sent.
@@ -98,7 +91,6 @@ fn add(client: Client) -> Command<Add, ValueResult<TokenAddReport>> {
             let client = client.clone();
             async move {
                 let globals = ctx.globals::<Globals>()?;
-                no_vault(&globals, "add")?;
                 let label = label(&ctx.inputs.label)?;
                 let mut link = client.connect(&ctx, &globals).await?;
                 let report: TokenAddReport = link
@@ -165,7 +157,6 @@ fn list(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<TokenList
                 let client = client.clone();
                 async move {
                     let globals = ctx.globals::<Globals>()?;
-                    no_vault(&globals, "list")?;
                     let mut link = client.connect(&ctx, &globals).await?;
                     let report: TokenListReport = link
                         .call(
@@ -223,7 +214,6 @@ fn revoke(client: Client) -> Command<Revoke, ValueResult<TokenRevokeReport>> {
                 let client = client.clone();
                 async move {
                     let globals = ctx.globals::<Globals>()?;
-                    no_vault(&globals, "revoke")?;
                     let label = label(&ctx.inputs.label)?;
                     let mut link = client.connect(&ctx, &globals).await?;
                     let report: TokenRevokeReport = link

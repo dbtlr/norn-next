@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::Globals;
 use super::dispatch::{Client, Effect, shell_word};
-use super::select::Selection;
+use super::select::{Selection, VaultOption};
 
 pub(crate) const FILTER_HELP: &str = "Repeat any filter to require every one. --eq \
     FIELD:VALUE matches literal text. --where KEY=VALUE also reads a bracketed list as \
@@ -38,6 +38,7 @@ pub(crate) const SELECT_HELP: &str = "Select a registered vault with --vault NAM
 pub(crate) async fn answer<I, P, T, O>(
     client: &Client,
     ctx: &Context<I, ValueResult<O>>,
+    vault: &VaultOption,
     verb: Verb,
     query: impl FnOnce(VaultAddress) -> P,
     show: impl FnOnce(VaultAnswer<T>) -> O,
@@ -47,7 +48,7 @@ where
     T: DeserializeOwned,
     O: Serialize + Send + Sync + 'static,
 {
-    judged(client, ctx, verb, query, |_| 0, show).await
+    judged(client, ctx, vault, verb, query, |_| 0, show).await
 }
 
 /// [`answer`], with `judge` deciding a complete answer's exit from its
@@ -57,6 +58,7 @@ where
 pub(crate) async fn judged<I, P, T, O>(
     client: &Client,
     ctx: &Context<I, ValueResult<O>>,
+    vault: &VaultOption,
     verb: Verb,
     query: impl FnOnce(VaultAddress) -> P,
     judge: impl FnOnce(&T) -> u8,
@@ -68,7 +70,7 @@ where
     O: Serialize + Send + Sync + 'static,
 {
     let globals = ctx.globals::<Globals>()?;
-    let selection = Selection::of(ctx, &globals)?;
+    let selection = Selection::of(ctx, vault, &globals)?;
     let mut link = client.connect(ctx, &globals).await?;
     let address = selection.resolve(&mut link).await?.into_address();
     let answer: VaultAnswer<T> = link

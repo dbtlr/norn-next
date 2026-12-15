@@ -8,7 +8,8 @@ use norn_wire::PlanDocument;
 
 use super::dispatch::Client;
 use super::plan::{self, Approval, Output};
-use super::{Globals, NativePath, select, usage};
+use super::select::{self, VaultOption};
+use super::{Globals, NativePath, usage};
 
 #[derive(Inputs)]
 pub(super) struct Apply {
@@ -18,6 +19,8 @@ pub(super) struct Apply {
     /// A piped JSON plan when the file is omitted or given as -.
     #[stdin]
     input: Option<Content>,
+    #[inputs(flatten)]
+    vault: VaultOption,
     #[inputs(flatten)]
     approval: Approval,
 }
@@ -72,7 +75,7 @@ pub(super) fn command(client: Client) -> Command<Apply, Output> {
                 let plan: PlanDocument = serde_json::from_slice(&bytes).map_err(|e| {
                     usage(literal(&format!("Expected one JSON plan document. {e}")))
                 })?;
-                if let Some(name) = select::named(&globals)?
+                if let Some(name) = ctx.inputs.vault.named()?
                     && &name != plan.vault().registered_name()
                 {
                     return Err(usage(format!(

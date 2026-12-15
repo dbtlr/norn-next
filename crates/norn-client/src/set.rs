@@ -9,10 +9,13 @@ use super::dispatch::Client;
 use super::grammar::{Filters, assignment};
 use super::plan::{self, Approval, Guards, Output};
 use super::reads::{FILTER_HELP, SELECT_HELP};
+use super::select::VaultOption;
 use super::usage;
 
 #[derive(Inputs)]
 pub(super) struct Set {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// One vault-relative document path, including its extension. Omit when filtering.
     #[argument]
     document: Option<String>,
@@ -134,6 +137,7 @@ pub(super) fn command(client: Client) -> Command<Set, Output> {
                 plan::document(
                     &client,
                     &ctx,
+                    &ctx.inputs.vault,
                     &ctx.inputs.approval,
                     Verb::Set,
                     move |vault, mode| {

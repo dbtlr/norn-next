@@ -18,6 +18,7 @@ use super::dispatch::Client;
 use super::find::{cell, header, label};
 use super::grammar::{Filters, PageRequest, Paging, Projection};
 use super::reads::{self, FILTER_HELP, SELECT_HELP, Shown, continuation, notes};
+use super::select::VaultOption;
 use super::usage;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use loomcli_validators::one_of;
@@ -32,6 +33,8 @@ use serde_json::json;
 
 #[derive(Inputs)]
 pub(super) struct Search {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// The plain-text query, as one argument: quote several words. Put a
     /// query that starts with a hyphen after --.
     #[argument]
@@ -171,10 +174,14 @@ pub(super) fn command(client: Client) -> Command<Search, ValueResult<Shown<Searc
                 async move {
                     let (query, columns) = ctx.inputs.query()?;
                     let labels = columns.iter().filter_map(label).collect();
-                    reads::answer(&client, &ctx, Verb::Search, query, |answer| Shown {
-                        labels,
-                        answer,
-                    })
+                    reads::answer(
+                        &client,
+                        &ctx,
+                        &ctx.inputs.vault,
+                        Verb::Search,
+                        query,
+                        |answer| Shown { labels, answer },
+                    )
                     .await
                 }
             },
@@ -309,6 +316,7 @@ mod tests {
 
     fn search(query: &str) -> Search {
         Search {
+            vault: VaultOption::default(),
             query: query.to_owned(),
             mode: None,
             no_lexical: false,

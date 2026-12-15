@@ -77,7 +77,7 @@ fn doctor_reports_the_installation_beside_the_hosts_registry_report() {
     let registry_at = human.find("Registry").unwrap();
     assert!(installation_at < registry_at, "{human}");
 
-    // doctor takes no vault, in either global position.
+    // doctor does not declare --vault: the grammar refuses it on either side.
     for args in [
         vec!["--vault", "notes", "doctor"],
         vec!["doctor", "--vault", "notes", "--format", "json"],
@@ -85,7 +85,7 @@ fn doctor_reports_the_installation_beside_the_hosts_registry_report() {
         let out = cli(&fixture, port, &args, 2);
         assert!(out.stdout.is_empty(), "{}", out.stdout_text());
         assert!(
-            out.stderr_text().contains("--vault"),
+            out.stderr_text().contains("doctor takes no --vault."),
             "{}",
             out.stderr_text()
         );

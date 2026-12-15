@@ -17,7 +17,8 @@ Work in this order: select the vault, read with the filters you need, preview a 
 - Outside every registration, a vault command exits 21 and prints the exact `norn init` command that sets the directory up. Run that command, or `norn vault register DIR --name NAME`.
 - `norn vault resolve` answers "which vault holds this directory". It succeeds for a registered directory and for an unregistered one, which comes back with the name the host suggests. It exits 25 when the directory is under a registered vault whose root directory is missing, and 22 when two registrations reach the same root.
 - A vault command starts this channel's host when none answers. `--config PATH` or `--port N` makes the client connect only; with no host there, it prints the `norn serve` command that starts one.
-- Global options work before or after the command name: `--vault`, `-C`, `--config`, `--port`, `--timeout` (a hard cap on the whole wait, such as `30s`) and `--no-input`.
+- Global options work before or after the command name: `-C`, `--config`, `--port`, `--timeout` (a hard cap on the whole wait, such as `30s`) and `--no-input`.
+- `--vault` also works before or after the command name, but only on a command that addresses one vault; its `-h` lists it. `serve`, `mcp`, `doctor`, `vault register`, `vault list`, `vault resolve` and the `token` commands refuse it with exit 2.
 
 ## Commands
 

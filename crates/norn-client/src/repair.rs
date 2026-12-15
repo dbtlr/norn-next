@@ -7,10 +7,13 @@ use super::dispatch::Client;
 use super::grammar::{Filters, Findings, Paging};
 use super::plan::{self, Approval, Output};
 use super::reads::{FILTER_HELP, SELECT_HELP};
+use super::select::VaultOption;
 use super::usage;
 
 #[derive(Inputs)]
 pub(super) struct Repair {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// Weakest fix to include (declared, derived or suggested). Defaults to derived.
     #[option]
     threshold: Option<String>,
@@ -64,6 +67,7 @@ pub(super) fn command(client: Client) -> Command<Repair, Output> {
                 plan::document(
                     &client,
                     &ctx,
+                    &inputs.vault,
                     &inputs.approval,
                     Verb::Repair,
                     move |vault, mode| {

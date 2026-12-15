@@ -54,11 +54,16 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 use self::frame::{FRAME_BYTES, INTERNAL_ERROR, INVALID_REQUEST, Incoming, Input, Lines, Outgoing};
+use super::Globals;
 use super::connect::{Launched, Reach};
 use super::dispatch::{Client, Link, Unreachable};
 use super::hello::Verified;
 use super::wait::Pace;
-use super::{Globals, usage};
+
+/// Why `mcp` declares no `--vault`: the hint under Loom's refusal of it
+/// (`lib.rs`).
+pub(super) const NO_VAULT: &str =
+    "The bridge serves every registered vault: name one in each tool call's arguments.";
 
 /// The host's MCP endpoint.
 const MCP_PATH: &str = "/mcp";
@@ -87,12 +92,6 @@ pub(super) fn command(client: Client) -> Command<NoInputs> {
             let client = client.clone();
             async move {
                 let globals = ctx.globals::<Globals>()?;
-                if globals.vault.is_some() {
-                    return Err(usage(
-                        "The bridge serves every registered vault: name one in each tool \
-                         call's arguments. Remove --vault from mcp.",
-                    ));
-                }
                 let dirs = Client::dirs(&ctx)?;
                 let endpoint = client
                     .endpoint(&ctx, &globals, &dirs)

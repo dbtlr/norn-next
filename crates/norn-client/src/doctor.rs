@@ -39,10 +39,10 @@ use norn_wire::{
 use serde::Serialize;
 use serde_json::json;
 
+use super::Globals;
 use super::connect::Reach;
 use super::dispatch::{self, Client, Effect, Unreachable};
 use super::vault::{data, engine_stopped_text, follow_up, roll_up_lines};
-use super::{Globals, usage};
 
 /// The composite answer: what this machine holds, and what the host said.
 #[derive(Clone, Debug, Serialize)]
@@ -216,6 +216,10 @@ impl LogCheck {
     }
 }
 
+/// Why `doctor` declares no `--vault`: the hint under Loom's refusal of it
+/// (`lib.rs`).
+pub(super) const NO_VAULT: &str = "It reads the whole installation.";
+
 pub(super) fn command(client: Client) -> Command<NoInputs, ValueResult<Doctor>> {
     Command::new("doctor")
         .description("Check this installation and report the registry's health.")
@@ -239,11 +243,6 @@ pub(super) fn command(client: Client) -> Command<NoInputs, ValueResult<Doctor>> 
             let client = client.clone();
             async move {
                 let globals = ctx.globals::<Globals>()?;
-                if globals.vault.is_some() {
-                    return Err(usage(
-                        "doctor reads the whole installation and takes no vault. Remove --vault.",
-                    ));
-                }
                 let (doctor, code) = diagnose(&client, &ctx, &globals).await?;
                 ctx.out.results(doctor).await?;
                 client.finish(&ctx, code).await?;

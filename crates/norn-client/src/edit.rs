@@ -6,6 +6,7 @@ use norn_wire::{DocumentEdit, DocumentPath, EditParams, Verb};
 use super::dispatch::Client;
 use super::plan::{self, Approval, Guards, Output, TextInput};
 use super::reads::SELECT_HELP;
+use super::select::VaultOption;
 use super::usage;
 
 #[derive(Inputs)]
@@ -20,6 +21,8 @@ use super::usage;
     "edit"
 ))]
 pub(super) struct Edit {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// Vault-relative document path, including its extension. Put a leading hyphen after --.
     #[argument]
     document: String,
@@ -130,6 +133,7 @@ pub(super) fn command(client: Client) -> Command<Edit, Output> {
                 plan::document(
                     &client,
                     &ctx,
+                    &ctx.inputs.vault,
                     &ctx.inputs.approval,
                     Verb::Edit,
                     move |vault, mode| {

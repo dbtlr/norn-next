@@ -4,6 +4,7 @@ use super::dispatch::Client;
 use super::grammar::{PageRequest, Paging};
 use super::reads::SELECT_HELP;
 use super::reads::{self, continuation, notes};
+use super::select::VaultOption;
 use super::usage;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{
@@ -16,6 +17,8 @@ type Answer = VaultAnswer<DescribeReport>;
 
 #[derive(Inputs)]
 pub(super) struct Describe {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// Report only facets of this kind: declared_field, observed_field,
     /// declared_tag, path_rule, tag_pattern, undeclared_tags, creation_rule,
     /// inbox or rule. Repeat for several kinds.
@@ -75,7 +78,15 @@ pub(super) fn command(client: Client) -> Command<Describe, ValueResult<Answer>> 
             let client = client.clone();
             async move {
                 let query = ctx.inputs.query()?;
-                reads::answer(&client, &ctx, Verb::Describe, query, |answer| answer).await
+                reads::answer(
+                    &client,
+                    &ctx,
+                    &ctx.inputs.vault,
+                    Verb::Describe,
+                    query,
+                    |answer| answer,
+                )
+                .await
             }
         })
 }
@@ -146,6 +157,7 @@ mod tests {
     #[test]
     fn describe_reads_facet_kinds_and_refuses_an_unknown_one_locally() {
         let describe = |facets: &[&str]| Describe {
+            vault: VaultOption::default(),
             facets: facets.iter().map(|kind| (*kind).to_owned()).collect(),
             paging: Paging {
                 limit: Some("3".into()),

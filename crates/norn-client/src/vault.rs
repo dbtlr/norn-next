@@ -4,7 +4,8 @@
 //! A command that acts on one registered vault takes `--vault NAME` or
 //! resolves its working directory (`select`). `vault status` naming no vault
 //! is the registry roll-up, so it never resolves. `vault register`, `vault
-//! list` and `vault resolve` select no registered vault.
+//! list` and `vault resolve` select no registered vault, so they do not
+//! declare `--vault` and the grammar refuses it.
 //!
 //! `vault reload` is not a plan command: it activates without a prompt and
 //! takes no `--yes`. `--dry-run` sends `dry_run = true`, which validates and
@@ -30,7 +31,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::dispatch::{Client, Effect, shell_word};
-use super::select::{self, Selection};
+use super::select::{self, Selection, VaultOption};
 use super::{Globals, usage};
 
 mod migrate;
@@ -64,16 +65,13 @@ fn help(details: &str, examples: &[&str]) -> HelpCommandFacts {
         .examples(examples.iter().map(|example| CommandExample::new(*example)))
 }
 
-/// Commands that name no registered vault refuse `--vault` rather than
-/// ignore it.
-fn no_vault(globals: &Globals, command: &str) -> Result<(), Error> {
-    match globals.vault {
-        Some(_) => Err(usage(format!(
-            "vault {command} selects no registered vault. Remove --vault."
-        ))),
-        None => Ok(()),
-    }
-}
+/// Why `vault register`, `vault list` and `vault resolve` declare no
+/// `--vault`: the hint under Loom's refusal of it (`lib.rs`).
+pub(super) const REGISTER_NO_VAULT: &str =
+    "It registers a directory: name the registration with --name.";
+pub(super) const LIST_NO_VAULT: &str = "It lists every registration.";
+pub(super) const RESOLVE_NO_VAULT: &str =
+    "It resolves the working directory: use -C DIR to ask about another one.";
 
 /// A path argument, relative to the command's working directory.
 fn path_from<I, R>(ctx: &Context<I, R>, globals: &Globals, path: &str) -> PathBuf {
@@ -128,7 +126,6 @@ fn register(client: Client) -> Command<Register, ValueResult<RegisterReport>> {
             let client = client.clone();
             async move {
                 let globals = ctx.globals::<Globals>()?;
-                no_vault(&globals, "register")?;
                 let inputs = &ctx.inputs;
                 let name =
                     VaultName::new(&inputs.name).map_err(|e| usage(literal(&e.to_string())))?;
@@ -210,6 +207,8 @@ fn registered(report: &RegisterReport, _: &ViewContext) -> Result<String, Error>
 
 #[derive(Inputs)]
 struct Unregister {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// Leave the derived state on disk instead of discarding it.
     #[option]
     keep_state: bool,
@@ -245,7 +244,7 @@ fn unregister(client: Client) -> Command<Unregister, ValueResult<UnregisterRepor
                 let client = client.clone();
                 async move {
                     let globals = ctx.globals::<Globals>()?;
-                    let selection = Selection::of(&ctx, &globals)?;
+                    let selection = Selection::of(&ctx, &ctx.inputs.vault, &globals)?;
                     let mut link = client.connect(&ctx, &globals).await?;
                     let mut params =
                         UnregisterParams::selected(selection.resolve(&mut link).await?);
@@ -293,7 +292,6 @@ fn list(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<ListRepor
                 let client = client.clone();
                 async move {
                     let globals = ctx.globals::<Globals>()?;
-                    no_vault(&globals, "list")?;
                     let mut link = client.connect(&ctx, &globals).await?;
                     let report: ListReport = link
                         .call(
@@ -340,6 +338,8 @@ fn listed(report: &ListReport, ctx: &ViewContext) -> Result<String, Error> {
 #[derive(Inputs)]
 #[inputs(exclusive("schema", "default-schema"))]
 struct Set {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// Move the registration to this root directory.
     #[option]
     root: Option<String>,
@@ -386,7 +386,7 @@ fn set(client: Client) -> Command<Set, ValueResult<VaultSetReport>> {
                     None => VaultChange::keep(),
                     Some(watch) => backend(watch).map_or_else(VaultChange::clear, VaultChange::set),
                 };
-                let selection = Selection::of(&ctx, &globals)?;
+                let selection = Selection::of(&ctx, &ctx.inputs.vault, &globals)?;
                 let mut link = client.connect(&ctx, &globals).await?;
                 let params = VaultSetParams::selected(selection.resolve(&mut link).await?)
                     .with_root(root)
@@ -442,7 +442,6 @@ fn resolve(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<Resolu
                 let client = client.clone();
                 async move {
                     let globals = ctx.globals::<Globals>()?;
-                    no_vault(&globals, "resolve")?;
                     let directory = select::directory(&ctx, &globals)?;
                     let mut link = client.connect(&ctx, &globals).await?;
                     let report: ResolveReport = link
@@ -498,7 +497,13 @@ struct Standing {
     report: StatusReport,
 }
 
-fn status(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<Standing>> {
+#[derive(Inputs)]
+struct Status {
+    #[inputs(flatten)]
+    vault: VaultOption,
+}
+
+fn status(client: Client) -> Command<Status, ValueResult<Standing>> {
     Command::new("status")
         .description("Show where one vault stands, or a roll-up of every vault.")
         .extend([HELP_COMMAND.value(help(
@@ -506,38 +511,37 @@ fn status(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<Standin
              and every vault that wants attention. Status observes; it attaches nothing.",
             &["vault status", "vault status --vault notes"],
         ))])
+        .inputs::<Status>()
         .result(report_views(standing, |answer: &Standing| {
             answer.report.clone()
         }))
-        .action(
-            move |ctx: Context<loomcli_core::NoInputs, ValueResult<Standing>>| {
-                let client = client.clone();
-                async move {
-                    let globals = ctx.globals::<Globals>()?;
-                    let params = match select::named(&globals)? {
-                        Some(name) => StatusParams::new().with_vault(VaultAddress::name(name)),
-                        None => StatusParams::new(),
-                    };
-                    let mut link = client.connect(&ctx, &globals).await?;
-                    let report: StatusReport = link
-                        .call(
-                            Verb::VaultStatus,
-                            &params,
-                            params.vault.as_ref(),
-                            Effect::of(Verb::VaultStatus),
-                        )
-                        .await?;
-                    ctx.out
-                        .results(Standing {
-                            invocation: globals.invocation(),
-                            report,
-                        })
-                        .await?;
-                    client.finish(&ctx, 0).await?;
-                    Ok(())
-                }
-            },
-        )
+        .action(move |ctx: Context<Status, ValueResult<Standing>>| {
+            let client = client.clone();
+            async move {
+                let globals = ctx.globals::<Globals>()?;
+                let params = match ctx.inputs.vault.named()? {
+                    Some(name) => StatusParams::new().with_vault(VaultAddress::name(name)),
+                    None => StatusParams::new(),
+                };
+                let mut link = client.connect(&ctx, &globals).await?;
+                let report: StatusReport = link
+                    .call(
+                        Verb::VaultStatus,
+                        &params,
+                        params.vault.as_ref(),
+                        Effect::of(Verb::VaultStatus),
+                    )
+                    .await?;
+                ctx.out
+                    .results(Standing {
+                        invocation: globals.invocation(),
+                        report,
+                    })
+                    .await?;
+                client.finish(&ctx, 0).await?;
+                Ok(())
+            }
+        })
 }
 
 fn standing(answer: &Standing, _: &ViewContext) -> Result<String, Error> {
@@ -583,6 +587,8 @@ fn standing(answer: &Standing, _: &ViewContext) -> Result<String, Error> {
 
 #[derive(Inputs)]
 struct Reload {
+    #[inputs(flatten)]
+    vault: VaultOption,
     /// Validate the control files without putting them into service.
     #[option]
     dry_run: bool,
@@ -611,7 +617,7 @@ fn reload(client: Client) -> Command<Reload, ValueResult<SelectedReload>> {
             let client = client.clone();
             async move {
                 let globals = ctx.globals::<Globals>()?;
-                let selection = Selection::of(&ctx, &globals)?;
+                let selection = Selection::of(&ctx, &ctx.inputs.vault, &globals)?;
                 let mut link = client.connect(&ctx, &globals).await?;
                 let address = selection.resolve(&mut link).await?.into_address();
                 let name = address.registered_name().clone();
