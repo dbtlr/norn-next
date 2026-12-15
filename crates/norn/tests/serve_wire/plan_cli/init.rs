@@ -578,6 +578,22 @@ fn a_registered_vault_applies_only_the_starter_it_previewed() {
     assert!(err.contains("request/plan-invalid"), "{err}");
     assert!(!root.join(".norn").exists());
 
+    // At a terminal the same refusal says what changed and what to run, in
+    // words rather than the fault's wire value.
+    let (_, err) = terminal(&fixture, port, &args[..3], false, 2, Some("y\r"), |_| {
+        std::fs::write(root.join("newer.md"), "---\nowner: a\n---\n").unwrap();
+        support::eventually("the second new key to reach the starter", || {
+            starter(port, &bearer).contains("owner")
+        });
+    });
+    assert!(
+        err.contains("The vault changed after the preview")
+            && err.contains("Run init again to preview the current starter."),
+        "{err}"
+    );
+    assert!(!err.contains("not_init") && !err.contains("{\""), "{err}");
+    assert!(!root.join(".norn").exists());
+
     // A registration moved to another root while the prompt waits.
     let elsewhere = a_vault(&fixture, "elsewhere");
     let named = ["--vault", "notes", "init", "--format", "json"];

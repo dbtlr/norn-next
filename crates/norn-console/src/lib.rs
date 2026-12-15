@@ -73,15 +73,34 @@ pub fn literal_text(value: &str) -> String {
 
 /// One object as a Loom record: each `(label, value)` pair a line, labels
 /// dim and aligned, `identifier` highlighted. Values are text the caller has
-/// already made literal.
+/// already made literal; a value may hold line breaks ([`literal_text`]), and
+/// each line after its first starts under the value.
 pub fn record(
     identifier: &str,
     entries: &[(&str, String)],
     context: &ViewContext,
 ) -> Result<String, Error> {
+    // On a terminal Loom starts every continuation line under the value. Off
+    // one it writes the value as one unit, so an authored line would start
+    // at column 0 and read as a line of its own: indent it as a terminal
+    // does, to the label column and Loom's two-space gap.
+    let indent = match context.columns {
+        Some(_) => None,
+        None => entries
+            .iter()
+            .map(|(label, _)| context.width(label))
+            .max()
+            .map(|width| format!("\n{}", " ".repeat(width + 2))),
+    };
     let row: serde_json::Map<String, Value> = entries
         .iter()
-        .map(|(label, value)| ((*label).to_owned(), Value::String(value.clone())))
+        .map(|(label, value)| {
+            let value = match &indent {
+                Some(indent) => value.replace('\n', indent),
+                None => value.clone(),
+            };
+            ((*label).to_owned(), Value::String(value))
+        })
         .collect();
     let fields = entries
         .iter()

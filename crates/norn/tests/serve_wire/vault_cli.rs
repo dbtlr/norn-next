@@ -932,7 +932,9 @@ fn named_status_explains_why_the_vault_is_untrusted() {
     assert_eq!(reason["kind"], "schema_unreadable");
     let human = cli(&fixture, port, &named, 0).stdout_text();
     assert!(
-        human.contains("schema unreadable") && human.contains(reason["detail"].as_str().unwrap()),
+        human.contains("State: untrusted. This version of norn cannot read the vault's schema: ")
+            && human.contains(reason["detail"].as_str().unwrap())
+            && human.contains("Correct the schema or upgrade norn."),
         "{human}"
     );
     assert_eq!(served.terminate().0.code(), Some(0));
