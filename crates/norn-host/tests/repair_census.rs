@@ -498,7 +498,7 @@ fn every_statement_a_repair_runs_is_planned_as_an_index_search() {
         ),
         (
             "CandidateDocument",
-            "SELECT id, path FROM documents WHERE path = ?1",
+            "SELECT j.key, d.id, d.path FROM json_each(?1) AS j CROSS JOIN documents AS d ON d.path = j.value",
         ),
     ] {
         assert!(
