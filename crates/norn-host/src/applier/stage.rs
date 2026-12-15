@@ -324,8 +324,11 @@ where
         return Err(Unfit::Invalid(disagreement(misshapen)));
     }
     let units = units(plan, normalizer);
-    let (states, _) =
-        observe(plan, &units, view).map_err(|error| Unfit::Failed(error.to_string()))?;
+    let (states, _) = {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_store::profiling::span("write.apply.observe");
+        observe(plan, &units, view).map_err(|error| Unfit::Failed(error.to_string()))?
+    };
     let unplaced: Vec<DocumentPath> = states
         .iter()
         .zip(&plan.transitions)
@@ -350,11 +353,15 @@ where
         return Err(Unfit::Refused(checks));
     }
     let lineage = recorded_lineage(plan, normalizer);
-    let mut composition = match recompose(plan, &states, &lineage, view)
-        .map_err(|error| Unfit::Failed(error.to_string()))?
-    {
-        Recomposed::Sound(composition) => composition,
-        Recomposed::Invalid(fault) => return Err(Unfit::Invalid(fault)),
+    let mut composition = {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_store::profiling::span("write.apply.recompose");
+        match recompose(plan, &states, &lineage, view)
+            .map_err(|error| Unfit::Failed(error.to_string()))?
+        {
+            Recomposed::Sound(composition) => composition,
+            Recomposed::Invalid(fault) => return Err(Unfit::Invalid(fault)),
+        }
     };
     let contents: Vec<Option<Written>> = units
         .iter()
@@ -384,35 +391,40 @@ where
             _ => None,
         };
     }
-    let targets: Vec<Target<'_>> = plan
-        .transitions
-        .iter()
-        .zip(after)
-        .map(|(transition, after)| {
-            Target::new(
-                &transition.path,
-                &transition.before,
-                &transition.after,
-                after,
-            )
-        })
-        .collect();
-    let recomputed = change_set(
-        &targets,
-        &lineage,
-        normalizer,
-        &plan.operations,
-        &skipped,
-        &kept,
-        links,
-    )
-    .map_err(Unfit::Unread)?;
-    // An address resolution is judged here, not in `failed_conditions`: it is
-    // a fact about the plan's after-state, which only the composed targets
-    // draw.
-    let unresolved_addresses =
-        failed_address_resolutions(&targets, &plan.conditions, links).map_err(Unfit::Unread)?;
-    drop(targets);
+    let (recomputed, unresolved_addresses) = {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_store::profiling::span("write.apply.links");
+        let targets: Vec<Target<'_>> = plan
+            .transitions
+            .iter()
+            .zip(after)
+            .map(|(transition, after)| {
+                Target::new(
+                    &transition.path,
+                    &transition.before,
+                    &transition.after,
+                    after,
+                )
+            })
+            .collect();
+        let recomputed = change_set(
+            &targets,
+            &lineage,
+            normalizer,
+            &plan.operations,
+            &skipped,
+            &kept,
+            links,
+        )
+        .map_err(Unfit::Unread)?;
+        // An address resolution is judged here, not in `failed_conditions`: it is
+        // a fact about the plan's after-state, which only the composed targets
+        // draw.
+        let unresolved_addresses =
+            failed_address_resolutions(&targets, &plan.conditions, links).map_err(Unfit::Unread)?;
+        drop(targets);
+        (recomputed, unresolved_addresses)
+    };
     let refused_entries = link_checks(&plan.conditions, &recomputed.entries);
     // A delete whose link choice the set it records contradicts — one
     // forbidding the links naming its document that a recorded link names,
@@ -450,7 +462,11 @@ where
         declared,
     };
     let mut holdings = schema::Holdings::new();
-    let violations = schema.violations(&units, &contents, &carried, citations, &mut holdings);
+    let violations = {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_store::profiling::span("write.apply.schema_judge");
+        schema.violations(&units, &contents, &carried, citations, &mut holdings)
+    };
     if let (Some(judged), true) = (judged, checks.is_empty()) {
         *judged = Some(super::Whole {
             introduced: violations.clone(),
@@ -498,6 +514,8 @@ pub(super) fn stage(
     normalizer: &PathNormalizer,
     checked: Checked,
 ) -> Result<StagedPlan, Stop> {
+    #[cfg(feature = "induced-failure")]
+    let _timing = norn_store::profiling::span("write.apply.stage");
     let Checked {
         landed: _,
         forced,

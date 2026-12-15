@@ -1394,14 +1394,18 @@ impl ProductionEntryOps {
         // stays after the activation closes the reader, because its commit
         // discards findings and typed values a reader on the old pool would
         // observe.
-        Self::pin_candidate(&mut attachment.store, &candidate).map_err(
-            |failure| match failure {
-                JobFailure::Environmental(detail) => {
-                    JobFailure::Reload(ReloadError::SchemaApply(detail))
-                }
-                other => other,
-            },
-        )?;
+        {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_store::profiling::span("write.reload.pin");
+            Self::pin_candidate(&mut attachment.store, &candidate).map_err(
+                |failure| match failure {
+                    JobFailure::Environmental(detail) => {
+                        JobFailure::Reload(ReloadError::SchemaApply(detail))
+                    }
+                    other => other,
+                },
+            )?;
+        }
         // **From here the store pins the candidate**, so the controls are the
         // candidate's before anything else can fail: a rebuild owed below pins
         // the controls the attachment holds. A failure to read the pin back is
@@ -1413,7 +1417,11 @@ impl ProductionEntryOps {
         attachment.controls = candidate;
         attachment.read_pinned_model()?;
         self.dispatch_config(attachment);
-        self.derive_vault(attachment, progress)?;
+        {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_store::profiling::span("write.reload.derive");
+            self.derive_vault(attachment, progress)?;
+        }
         self.owe_semantic(name, attachment, progress);
         Ok(judgment)
     }

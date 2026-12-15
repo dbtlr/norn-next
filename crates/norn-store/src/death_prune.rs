@@ -626,6 +626,8 @@ impl Request<'_> {
         read_through: Option<ReadThrough>,
         row_bound: usize,
     ) -> Result<DeathPruneUnit, StoreError> {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_db::profiling::span("death_prune.unit");
         if self.store.construction_step().is_some() || self.store.link_health_deferred {
             return Err(StoreError::Lifecycle {
                 operation: "running a death-prune unit",

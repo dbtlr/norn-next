@@ -183,7 +183,7 @@ pub use count::{
     COUNT_RESULT_STATEMENTS, COUNT_STATEMENTS, CountPlan, CountResultStatement,
     CountRetentionPolicy, CountStatement, CountWork, Counted, GroupMember,
 };
-pub use counters::{DerivationCounters, SnapshotCounters};
+pub use counters::{DerivationCounters, SnapshotCounters, StorePerfCounters, perf_counters};
 pub use death_prune::{
     DEATH_PRUNE_LEAST_ROWS, DEATH_PRUNE_STATEMENTS, DEATH_PRUNE_UNIT_REMOVALS,
     DEATH_PRUNE_UNIT_ROWS, DeathPruneMarks, DeathPrunePass, DeathPrunePhase, DeathPruneStatement,

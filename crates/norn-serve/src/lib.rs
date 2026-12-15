@@ -408,6 +408,11 @@ async fn serve_on_runtime(
             let route = Arc::clone(&route);
             Box::new(move || host_readings(route.host.evidence()))
         },
+        #[cfg(feature = "counters")]
+        perf_readings: {
+            let route = Arc::clone(&route);
+            Box::new(move || host_perf_readings(route.host.evidence().perf))
+        },
     });
     drop(route);
 
@@ -716,6 +721,42 @@ fn host_readings(evidence: norn_host::HostEvidence) -> Vec<(String, u64)> {
         ("host.jobs.recoveries_run", jobs.recoveries_run),
         ("host.jobs.rebuilds_run", jobs.rebuilds_run),
         ("host.jobs.from_zero_builds", jobs.from_zero_builds),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value))
+    .collect()
+}
+
+/// Runtime performance telemetry (pool reuse/waits, lock waits, prepares, WAL
+/// peak), served on `/v1/debug/perf`.
+#[cfg(feature = "counters")]
+fn host_perf_readings(perf: norn_host::PerfReading) -> Vec<(String, u64)> {
+    [
+        (
+            "host.perf.read_budget_connections_opened",
+            perf.read_budget_connections_opened,
+        ),
+        (
+            "host.perf.read_budget_warm_reuses",
+            perf.read_budget_warm_reuses,
+        ),
+        ("host.perf.read_budget_waits", perf.read_budget_waits),
+        ("host.perf.read_budget_wait_ns", perf.read_budget_wait_ns),
+        ("host.perf.gate_waits", perf.gate_waits),
+        ("host.perf.gate_wait_ns", perf.gate_wait_ns),
+        ("host.perf.dispatch_deferrals", perf.dispatch_deferrals),
+        (
+            "host.perf.statements_prepared_uncached",
+            perf.statements_prepared_uncached,
+        ),
+        (
+            "host.perf.statements_prepared_cached",
+            perf.statements_prepared_cached,
+        ),
+        (
+            "host.perf.verification_wal_bytes_peak",
+            perf.verification_wal_bytes_peak,
+        ),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_string(), value))

@@ -278,6 +278,8 @@ where
         vault: &VaultAddress,
         ladders: &Ladders<'_>,
     ) -> Result<Planned, ErrorEnvelope> {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_store::profiling::span("write.migrate.plan");
         let mut rewrites = Vec::new();
         let controls = self.control_files(vault)?;
         for (file, read) in controls.files {

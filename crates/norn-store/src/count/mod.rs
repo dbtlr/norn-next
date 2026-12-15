@@ -349,7 +349,12 @@ impl Snapshot {
             .as_ref()
             .is_some_and(|cursor| cursor.retained_count_id().is_some())
         {
-            if let Some(mut answer) = self.resume_retained_count(params, limit, lookups, time)? {
+            let resumed = {
+                #[cfg(feature = "induced-failure")]
+                let _timing = norn_db::profiling::span("read.count.retained");
+                self.resume_retained_count(params, limit, lookups, time)?
+            };
+            if let Some(mut answer) = resumed {
                 answer.work.statements += self.counters().statements_executed() - started;
                 return Ok(answer);
             }
@@ -405,6 +410,8 @@ impl Snapshot {
         #[cfg(feature = "induced-failure")]
         let retain = retain && !lookups.count_source_only;
         let retained = if retain {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_db::profiling::span("read.count.retained");
             self.retained_tallies(
                 RetainPage {
                     params,
@@ -422,6 +429,8 @@ impl Snapshot {
                 &mut work,
             )
         } else {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_db::profiling::span("read.count.source");
             self.page_tallies(
                 &members,
                 &conjunction,
@@ -451,6 +460,8 @@ impl Snapshot {
                 | PageRefusal::CountCursorExpired
                 | PageRefusal::CountResultFailed { .. },
             ) if params.after.is_none() => {
+                #[cfg(feature = "induced-failure")]
+                let _timing = norn_db::profiling::span("read.count.source");
                 let (rows, next) =
                     self.page_tallies(&members, &conjunction, limit, None, lookups, &mut work)?;
                 TallyPage {

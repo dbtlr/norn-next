@@ -73,8 +73,6 @@ pub fn copied_sources(
 ) -> Vec<norn_wire::DocumentPath> {
     applier::copied_sources(plan, &norn_fs::PathNormalizer::for_sensitivity(sensitivity))
 }
-#[cfg(feature = "evidence")]
-pub use lifecycle::HostEvidence;
 pub use lifecycle::{
     ApplyEnd, ApplyEnding, ApplyProgress, BackgroundUnit, Demand, DemandLease, EntryOps,
     EntryReloadFailure, Established, Healing, HoldReading, Host, HostError, JobFailure,
@@ -82,6 +80,8 @@ pub use lifecycle::{
     MintedReader, PendingApply, ProgressReporter, ReadHold, ReadRefusal, ReadSource,
     ReaderUnavailable, ReconcileWork, SchedulerReading, SnapshotSource,
 };
+#[cfg(feature = "evidence")]
+pub use lifecycle::{HostEvidence, PerfReading};
 /// One vault's registration: the name it is served under, its root, and where
 /// its schema is read from.
 ///

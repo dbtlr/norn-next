@@ -4496,7 +4496,11 @@ fn dispatch_taken_job<O: EntryOps>(
         match jobs.as_ref() {
             Some(jobs) => match jobs.try_send(job) {
                 Ok(()) => return Ok(()),
-                Err(mpsc::TrySendError::Full(_)) => Ok(()),
+                Err(mpsc::TrySendError::Full(_)) => {
+                    #[cfg(feature = "evidence")]
+                    DISPATCH_DEFERRALS.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
                 Err(mpsc::TrySendError::Disconnected(_)) => Err(HostError::WorkerStopped),
             },
             None => Err(HostError::WorkerStopped),
@@ -5793,6 +5797,29 @@ impl<O: EntryOps> Drop for Host<O> {
     }
 }
 
+/// Process-cumulative count of job sends deferred because the lifecycle worker
+/// dispatch channel was full.
+#[cfg(feature = "evidence")]
+static DISPATCH_DEFERRALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process-cumulative runtime performance telemetry: read-budget pool waits and
+/// reuse, entry-gate wait duration, worker dispatch deferrals, SQLite statement
+/// preparation mode, and peak WAL size observed during store verification.
+#[cfg(feature = "evidence")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PerfReading {
+    pub read_budget_connections_opened: u64,
+    pub read_budget_warm_reuses: u64,
+    pub read_budget_waits: u64,
+    pub read_budget_wait_ns: u64,
+    pub gate_waits: u64,
+    pub gate_wait_ns: u64,
+    pub dispatch_deferrals: u64,
+    pub statements_prepared_uncached: u64,
+    pub statements_prepared_cached: u64,
+    pub verification_wal_bytes_peak: u64,
+}
+
 /// **What a host has done, process-cumulative and read-only**: the job account
 /// of the work no one request owns (attach, re-attach, heal, background turns)
 /// and the totals of the requests measured through [`Host::tallied`]. A
@@ -5805,6 +5832,8 @@ pub struct HostEvidence {
     pub jobs: crate::EvidenceReading,
     /// What the measured requests cost.
     pub requests: crate::RequestReading,
+    /// Runtime performance telemetry (pool reuse/waits, lock waits, prepares, WAL).
+    pub perf: PerfReading,
 }
 
 #[cfg(feature = "evidence")]
@@ -5827,9 +5856,24 @@ impl<O: EntryOps> Host<O> {
 impl Host<crate::ProductionEntryOps> {
     /// The host's process-cumulative reading set.
     pub fn evidence(&self) -> HostEvidence {
+        let budget = self.ops().read_budget_census();
+        let (gate_waits, gate_wait_ns) = gate::gate_wait_counts();
+        let store = norn_store::perf_counters();
         HostEvidence {
             jobs: self.ops().job_evidence().read(),
             requests: self.requests.read(),
+            perf: PerfReading {
+                read_budget_connections_opened: budget.connections_opened,
+                read_budget_warm_reuses: budget.warm_reuses,
+                read_budget_waits: budget.waits,
+                read_budget_wait_ns: budget.wait_ns,
+                gate_waits,
+                gate_wait_ns,
+                dispatch_deferrals: DISPATCH_DEFERRALS.load(Ordering::Relaxed),
+                statements_prepared_uncached: store.statements_prepared_uncached,
+                statements_prepared_cached: store.statements_prepared_cached,
+                verification_wal_bytes_peak: store.verification_wal_bytes_peak,
+            },
         }
     }
 }
@@ -10664,6 +10708,8 @@ fn dispatch_followup<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) {
     match result {
         Ok(()) => {}
         Err(mpsc::TrySendError::Full(job)) => {
+            #[cfg(feature = "evidence")]
+            DISPATCH_DEFERRALS.fetch_add(1, Ordering::Relaxed);
             if let Some(entry) = entry {
                 let mut state = entry.gate.lock().expect("entry gate poisoned");
                 state.claim.free_slot(epoch);

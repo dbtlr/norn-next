@@ -40,6 +40,21 @@ use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, TryLoc
 use std::task::{Wake, Waker};
 use std::time::Instant;
 
+#[cfg(feature = "evidence")]
+static GATE_WAITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "evidence")]
+static GATE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-cumulative contended `EntryGate::lock_until` condvar wait iterations
+/// and total wait time in nanoseconds.
+#[cfg(feature = "evidence")]
+pub(crate) fn gate_wait_counts() -> (u64, u64) {
+    (
+        GATE_WAITS.load(Ordering::Relaxed),
+        GATE_WAIT_NS.load(Ordering::Relaxed),
+    )
+}
+
 /// The part of a gated state a waiter outside the gate waits on.
 ///
 /// [`Stanced::stance`] is read at both ends of every hold, and
@@ -349,7 +364,8 @@ impl<T: Stanced> EntryGate<T> {
                 Err(TryLockError::Poisoned(poisoned)) => break Some(Err(poisoned.into_inner())),
                 Err(TryLockError::WouldBlock) => {}
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
             if remaining.is_zero() {
                 break None;
             }
@@ -359,6 +375,12 @@ impl<T: Stanced> EntryGate<T> {
                 .wait_timeout_while(released, remaining, |released| released.ended == seen)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+            #[cfg(feature = "evidence")]
+            {
+                GATE_WAITS.fetch_add(1, Ordering::Relaxed);
+                let elapsed = u64::try_from(now.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                GATE_WAIT_NS.fetch_add(elapsed, Ordering::Relaxed);
+            }
         };
         released.waiting -= 1;
         drop(released);

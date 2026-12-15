@@ -745,11 +745,13 @@ impl<'t> Statements<'t> {
         // [`crate::ExplainedStatement::PathDiscard`], and are named by a closed
         // set, so no text reaches the preparer that is not one of them.
         let registered = |statement: WriteStatement, what: &'static str| {
+            crate::counters::count_prepare_cached();
             transaction
                 .prepare_cached(statement.sql())
                 .map_err(move |error| error::sql(what, error))
         };
         let discard = |statement: FindingsDiscard, what: &'static str| {
+            crate::counters::count_prepare_cached();
             transaction
                 .prepare_cached(&statement.sql())
                 .map_err(move |error| error::sql(what, error))

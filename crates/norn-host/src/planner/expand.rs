@@ -132,6 +132,8 @@ where
     M: Matcher,
     I: LinkIndex<Error = M::Error> + ?Sized,
 {
+    #[cfg(feature = "induced-failure")]
+    let _timing = norn_store::profiling::span("write.plan.expand");
     if let Some(fault) = authored
         .ordered_expanded_targets()
         .or_else(|| authored.misplaced_cascades())
@@ -218,6 +220,8 @@ where
     let mut authored = AuthoredPlan::new(vault, expanded).with_force(force);
     authored.plan = plan;
     authored.footnote = footnote;
+    #[cfg(feature = "induced-failure")]
+    drop(_timing);
     let mut resolution =
         resolve_leaving_out(authored, root, &BTreeSet::new(), view, links, left_out).map_err(
             |failure| match failure {

@@ -78,6 +78,110 @@ fn performance_verify() {
     emit(json!({"integrity_verified":true}));
 }
 
+#[cfg(feature = "induced-failure")]
+const STARTUP_LABELS: &[&str] = &[
+    "host.attach",
+    "host.watch_start",
+    "host.store_open",
+    "host.watch_sync_wait",
+    "host.schema_pin",
+    "host.heal",
+    "host.reconcile",
+    "host.document_read",
+    "host.document_plan",
+    "host.parse_map",
+    "host.frontmatter_parse",
+    "host.body_scan",
+    "host.close_job",
+    "store.increment",
+    "store.upsert",
+    "store.document_row",
+    "store.link_health",
+    "store.link_health_once",
+    "host.step.content",
+    "host.content_plan",
+    "host.step.structure",
+    "store.step.content",
+    "store.step.structure",
+    "store.step.full_text",
+    "store.step.index_build",
+    "store.step.finish",
+    "store.commit",
+    "store.write_finding",
+    "health.discard",
+    "health.prepare_discard",
+    "store.prepare_read",
+    "health.judge",
+    "health.read_links",
+    "health.resolve_keys",
+    "health.anchors",
+    "health.candidate_names",
+    "store.finding_metadata",
+];
+
+#[cfg(feature = "induced-failure")]
+const WARM_OP_LABELS: &[&str] = &[
+    "read.establish",
+    "read.prepare",
+    "read.execute",
+    "read.find.plan",
+    "read.find.page",
+    "read.find.hydrate",
+    "read.get.resolve",
+    "read.get.hydrate",
+    "read.search.lexical",
+    "read.count.source",
+    "read.count.retained",
+    "read.validate",
+    "semantic.nearest_search",
+    "semantic.drain_step",
+    "semantic.embed",
+    "write.plan.expand",
+    "write.plan.compose",
+    "write.plan.cascade",
+    "write.plan.links",
+    "write.apply.observe",
+    "write.apply.recompose",
+    "write.apply.links",
+    "write.apply.schema_judge",
+    "write.apply.stage",
+    "write.apply.publish",
+    "write.apply.commit",
+    "write.migrate.plan",
+    "write.reload.pin",
+    "write.reload.derive",
+    "host.document_plan",
+    "host.parse_map",
+    "host.frontmatter_parse",
+    "host.body_scan",
+    "store.increment",
+    "store.upsert",
+    "store.document_row",
+    "store.link_health",
+    "store.commit",
+    "store.prepare_read",
+    "store.write_finding",
+    "store.finding_metadata",
+    "health.discard",
+    "health.prepare_discard",
+    "health.judge",
+    "health.read_links",
+    "health.resolve_keys",
+    "health.anchors",
+    "health.candidate_names",
+    "verify.read_only",
+    "verify.integrity_check",
+    "verify.foreign_keys",
+    "verify.sub_fingerprints",
+    "verify.vacuum_into",
+    "verify.fts_check",
+    "rolling.preparing",
+    "rolling.healing",
+    "rolling.revisit",
+    "rolling.findings",
+    "death_prune.unit",
+];
+
 fn performance_worker() {
     let root = root();
     let changeset_size = std::env::var("NORN_PERFORMANCE_CHANGESET_SIZE")
@@ -92,53 +196,15 @@ fn performance_worker() {
     )
     .expect("bounded measurement policy");
     let profiling = std::env::var("NORN_PERFORMANCE_PROFILE").is_ok_and(|value| value == "1");
+    let profile_ops = std::env::var("NORN_PERFORMANCE_PROFILE_OPS").is_ok_and(|value| value == "1");
     #[cfg(not(feature = "induced-failure"))]
     assert!(
-        !profiling,
-        "startup profiling requires the induced-failure build feature"
+        !profiling && !profile_ops,
+        "profiling requires the induced-failure build feature"
     );
     #[cfg(feature = "induced-failure")]
     let recording = profiling.then(|| {
-        norn_store::profiling::start(&[
-            "host.attach",
-            "host.watch_start",
-            "host.store_open",
-            "host.watch_sync_wait",
-            "host.schema_pin",
-            "host.heal",
-            "host.reconcile",
-            "host.document_read",
-            "host.document_plan",
-            "host.parse_map",
-            "host.frontmatter_parse",
-            "host.body_scan",
-            "host.close_job",
-            "store.increment",
-            "store.upsert",
-            "store.document_row",
-            "store.link_health",
-            "store.link_health_once",
-            "host.step.content",
-            "host.content_plan",
-            "host.step.structure",
-            "store.step.content",
-            "store.step.structure",
-            "store.step.full_text",
-            "store.step.index_build",
-            "store.step.finish",
-            "store.commit",
-            "store.write_finding",
-            "health.discard",
-            "health.prepare_discard",
-            "store.prepare_read",
-            "health.judge",
-            "health.read_links",
-            "health.resolve_keys",
-            "health.anchors",
-            "health.candidate_names",
-            "store.finding_metadata",
-        ])
-        .expect("start the isolated timing record")
+        norn_store::profiling::start(STARTUP_LABELS).expect("start the isolated timing record")
     });
     let began = Instant::now();
     let vault = attach::Vault::adopt(&root);
@@ -190,6 +256,7 @@ fn performance_worker() {
             let report = recording.finish();
             json!({"entries": report.entries.iter().map(|entry| json!({
                 "label": entry.label, "calls": entry.calls, "elapsed_ns": entry.elapsed_ns,
+                "max_ns": entry.max_ns,
             })).collect::<Vec<_>>(), "unknown_labels": report.unknown_labels,
                 "unfinished_spans": report.unfinished_spans})
         });
@@ -250,6 +317,13 @@ fn performance_worker() {
             break;
         }
         let mut counters = BTreeMap::new();
+        #[cfg(feature = "induced-failure")]
+        let op_before = profile_ops.then(norn_store::perf_counters);
+        #[cfg(feature = "induced-failure")]
+        let op_recording = profile_ops.then(|| {
+            norn_store::profiling::start_filtering(WARM_OP_LABELS)
+                .expect("start warm-operation timing record")
+        });
         let (answer, elapsed) = match op {
             "search" => {
                 let mut params = SearchParams::new(address.clone(), text(&command, "query"))
@@ -360,6 +434,45 @@ fn performance_worker() {
             }
             _ => panic!("unknown performance operation {op}"),
         };
+        #[cfg(feature = "induced-failure")]
+        let record = if let Some(recording) = op_recording {
+            let report = recording.finish();
+            let after = norn_store::perf_counters();
+            let before = op_before.expect("paired perf counter reading");
+            let entries: Vec<Value> = report
+                .entries
+                .iter()
+                .filter(|entry| entry.calls > 0)
+                .map(|entry| {
+                    json!({
+                        "label": entry.label,
+                        "calls": entry.calls,
+                        "elapsed_ns": entry.elapsed_ns,
+                        "max_ns": entry.max_ns,
+                    })
+                })
+                .collect();
+            // Both `timings` and `perf` are process-wide deltas over this
+            // command's window (matching the worker's quiet steady-state
+            // protocol after startup work has quiesced).
+            json!({
+                "answer": answer,
+                "host_ns": elapsed.as_nanos(),
+                "counters": counters,
+                "timings": {
+                    "entries": entries,
+                    "unknown_labels": report.unknown_labels,
+                    "unfinished_spans": report.unfinished_spans,
+                },
+                "perf": {
+                    "statements_prepared_uncached": after.statements_prepared_uncached.saturating_sub(before.statements_prepared_uncached),
+                    "statements_prepared_cached": after.statements_prepared_cached.saturating_sub(before.statements_prepared_cached),
+                },
+            })
+        } else {
+            json!({"answer": answer, "host_ns": elapsed.as_nanos(), "counters": counters})
+        };
+        #[cfg(not(feature = "induced-failure"))]
         let record = json!({"answer": answer, "host_ns": elapsed.as_nanos(), "counters": counters});
         emit(record);
     }
