@@ -1495,16 +1495,14 @@ fn upsert(
         tally.block_rows += facts.blocks.len() as u64;
         tally.tag_rows += facts.tags.len() as u64;
         tally.field_rows += facts.fields().rows().len() as u64;
-        // When an in-place rewrite moves no anchors and both its prior and
-        // incoming link sets are empty (e.g. frontmatter-only edit on a
-        // link-free note), skip batch-wide link-health re-decision while
-        // keeping the full fact-table replacement above.
-        if matches!(reach, Reach::OwnLinks)
+        // When a derived frontmatter-only in-place rewrite moves no anchors and
+        // both its prior and incoming link sets are empty, skip batch-wide
+        // link-health re-decision while keeping the full fact-table replacement.
+        if facts.body_facts_derived
+            && matches!(reach, Reach::OwnLinks)
             && facts.links.is_empty()
             && links_discarded == 0
-            && replaced
-                .as_ref()
-                .is_some_and(|row| row.generation >= schema_generation)
+            && in_place_same_body.is_some_and(|row| row.generation >= schema_generation)
         {
             reach = Reach::UnchangedLinks;
         }
