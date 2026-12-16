@@ -124,12 +124,29 @@ pub(super) fn slice(
                 .advance(DOCUMENT_BUDGET)
                 .map_err(effect)?;
             rolling.enumerated += page.visited;
-            for record in page.records {
-                store
-                    .begin_request()
-                    .inventory_record(&record.key, &record.value)
-                    .map_err(store_effect)?;
-            }
+            let batch: Vec<(&[u8], &[u8], bool)> = page
+                .records
+                .iter()
+                .map(|record| {
+                    let needs_revisit = record.needs_revisit || {
+                        let path = Path::new(
+                            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(
+                                &record.value,
+                            ),
+                        );
+                        is_markdown(path) && document_path(path).is_err()
+                    };
+                    (
+                        record.key.as_slice(),
+                        record.value.as_slice(),
+                        needs_revisit,
+                    )
+                })
+                .collect();
+            store
+                .begin_request()
+                .inventory_record_batch(&batch)
+                .map_err(store_effect)?;
             if page.complete {
                 rolling.phase = Phase::Healing;
             }
@@ -143,9 +160,23 @@ pub(super) fn slice(
                 .map_err(store_effect)?;
             let upper = page.last().map(|(key, _)| key.clone());
             let inventory = rolling.inventory.as_ref().expect("an active walk");
-            let facts = page
-                .into_iter()
-                .map(|(key, record)| inventory.replay(&record).map(|fact| (key, fact)));
+            let mut revisit_flagged: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let facts = page.into_iter().map(|(key, record)| {
+                let replayed = inventory.replay(&record);
+                if let Ok(fact) = &replayed {
+                    let flag = match fact {
+                        norn_fs::WalkFact::Unreadable(_) | norn_fs::WalkFact::Skipped(_) => true,
+                        norn_fs::WalkFact::File(file) => {
+                            is_markdown(file.path().as_path())
+                                && document_path(file.path().as_path()).is_err()
+                        }
+                    };
+                    if flag {
+                        revisit_flagged.push((key.clone(), record));
+                    }
+                }
+                replayed.map(|fact| (key, fact))
+            });
             let scope = HealScope::Window {
                 after: &rolling.cursor,
                 through: upper.as_deref(),
@@ -175,6 +206,16 @@ pub(super) fn slice(
             rolling.misses.created += account.misses.created;
             rolling.misses.deleted += account.misses.deleted;
             let end = result?;
+            if !revisit_flagged.is_empty() {
+                let refs: Vec<(&[u8], &[u8])> = revisit_flagged
+                    .iter()
+                    .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                    .collect();
+                store
+                    .begin_request()
+                    .inventory_mark_revisit_batch(&refs)
+                    .map_err(store_effect)?;
+            }
             rolling.checked += end.checked;
             if !end.through.is_empty() {
                 rolling.cursor = end.through;
@@ -189,47 +230,51 @@ pub(super) fn slice(
             let _timing = norn_store::profiling::span("rolling.revisit");
             // A watcher turn can replace this place's findings between slices.
             // Collided refused spellings then converge on the next complete pass.
+            // Only entries tagged non-normal, refused-spelling, unreadable, or
+            // skipped during Preparing/Healing enter `temp.rolling_revisit`.
             let page = store
                 .begin_request()
-                .inventory_after(Some(&rolling.cursor), DOCUMENT_BUDGET)
+                .inventory_revisit_after(Some(&rolling.cursor), DOCUMENT_BUDGET)
                 .map_err(store_effect)?;
-            let mut account = Account {
-                rolling: true,
-                ..Account::default()
-            };
-            let mut pending = Pending::new(
-                store,
-                policy.changeset_size,
-                root,
-                &exclusions,
-                &mut account,
-            )?;
-            let inventory = rolling.inventory.as_ref().expect("an active walk");
-            for (_, record) in &page {
-                match inventory.replay(record).map_err(effect)? {
-                    norn_fs::WalkFact::File(file) if is_markdown(file.path().as_path()) => {
-                        if let Err(quarantine) = document_path(file.path().as_path()) {
-                            pending.quarantine(file.path().as_path(), quarantine)?;
+            if !page.is_empty() {
+                let mut account = Account {
+                    rolling: true,
+                    ..Account::default()
+                };
+                let mut pending = Pending::new(
+                    store,
+                    policy.changeset_size,
+                    root,
+                    &exclusions,
+                    &mut account,
+                )?;
+                let inventory = rolling.inventory.as_ref().expect("an active walk");
+                for (_, record) in &page {
+                    match inventory.replay(record).map_err(effect)? {
+                        norn_fs::WalkFact::File(file) if is_markdown(file.path().as_path()) => {
+                            if let Err(quarantine) = document_path(file.path().as_path()) {
+                                pending.quarantine(file.path().as_path(), quarantine)?;
+                            }
                         }
+                        norn_fs::WalkFact::Unreadable(unreadable) => {
+                            pending.unreadable_fact(&unreadable, None)?;
+                        }
+                        norn_fs::WalkFact::Skipped(skip) => {
+                            pending.passed_over(skip.path().as_path(), skip.reason())
+                        }
+                        norn_fs::WalkFact::File(_) => {}
                     }
-                    norn_fs::WalkFact::Unreadable(unreadable) => {
-                        pending.unreadable_fact(&unreadable, None)?;
+                    if pending.is_full() {
+                        pending.flush()?;
                     }
-                    norn_fs::WalkFact::Skipped(skip) => {
-                        pending.passed_over(skip.path().as_path(), skip.reason())
-                    }
-                    norn_fs::WalkFact::File(_) => {}
                 }
-                if pending.is_full() {
-                    pending.flush()?;
-                }
+                pending.flush()?;
+                persist_account(
+                    pending.store,
+                    pending.account,
+                    stored_path_order(inventory.case_sensitivity()),
+                )?;
             }
-            pending.flush()?;
-            persist_account(
-                pending.store,
-                pending.account,
-                stored_path_order(inventory.case_sensitivity()),
-            )?;
             if let Some((last, _)) = page.last() {
                 rolling.cursor = last.clone();
             } else {
@@ -309,7 +354,12 @@ pub(super) fn slice(
                     .begin_request()
                     .inventory_discard_through(last)
                     .map_err(store_effect)?;
-            } else {
+            } else if store
+                .begin_request()
+                .inventory_clear_revisit(DOCUMENT_BUDGET)
+                .map_err(store_effect)?
+                == 0
+            {
                 rolling.phase = Phase::Accounts;
             }
         }
@@ -361,6 +411,12 @@ pub(super) fn persist_account(
 ) -> Result<(), JobFailure> {
     // Filed flags identify literal finding subjects, including old case aliases.
     // Withheld roots below instead use the vault's path identity.
+    let mut owned_roots = Vec::new();
+    let mut batch: Vec<(&str, u32)> = Vec::with_capacity(
+        account.filed.places.len()
+            + account.withheld.roots.len()
+            + usize::from(account.withheld.rendered),
+    );
     for (path, sides) in &account.filed.places {
         let flags = sides.iter().fold(0, |flags, side| {
             flags
@@ -369,27 +425,26 @@ pub(super) fn persist_account(
                     Decided::BySpelling => FILED_SPELLING,
                 }
         });
-        store
-            .begin_request()
-            .inventory_account(path.as_str(), flags)
-            .map_err(store_effect)?;
+        batch.push((path.as_str(), flags));
     }
     for root in &account.withheld.roots {
-        let root = match order {
-            StoredPathOrder::Sensitive => root.clone(),
-            StoredPathOrder::AsciiCaseInsensitive => root.to_ascii_lowercase(),
-        };
-        store
-            .begin_request()
-            .inventory_account(&root, WITHHELD)
-            .map_err(store_effect)?;
+        match order {
+            StoredPathOrder::Sensitive => batch.push((root.as_str(), WITHHELD)),
+            StoredPathOrder::AsciiCaseInsensitive => {
+                owned_roots.push(root.to_ascii_lowercase());
+            }
+        }
+    }
+    for root in &owned_roots {
+        batch.push((root.as_str(), WITHHELD));
     }
     if account.withheld.rendered {
-        store
-            .begin_request()
-            .inventory_account("", RENDERED)
-            .map_err(store_effect)?;
+        batch.push(("", RENDERED));
     }
+    store
+        .begin_request()
+        .inventory_account_batch(&batch)
+        .map_err(store_effect)?;
     Ok(())
 }
 

@@ -248,15 +248,23 @@ pub(crate) fn dispatch(
 ) -> Dispatched {
     let applied = |pending| applied(pending, drain);
     match verb {
-        Verb::Find => call(body, |params: FindParams| answered(host.find(&params))),
-        Verb::Search => call(body, |params: SearchParams| answered(host.search(&params))),
-        Verb::Get => call(body, |params: GetParams| answered(host.get(&params))),
-        Verb::Count => call(body, |params: CountParams| answered(host.count(&params))),
+        Verb::Find => call(body, |params: FindParams| {
+            answered_for(&params.vault, host.find(&params))
+        }),
+        Verb::Search => call(body, |params: SearchParams| {
+            answered_for(&params.vault, host.search(&params))
+        }),
+        Verb::Get => call(body, |params: GetParams| {
+            answered_for(&params.vault, host.get(&params))
+        }),
+        Verb::Count => call(body, |params: CountParams| {
+            answered_for(&params.vault, host.count(&params))
+        }),
         Verb::Validate => call(body, |params: ValidateParams| {
-            answered(host.validate(&params))
+            answered_for(&params.vault, host.validate(&params))
         }),
         Verb::Describe => call(body, |params: DescribeParams| {
-            answered(host.describe(&params))
+            answered_for(&params.vault, host.describe(&params))
         }),
         Verb::Apply => call(body, |params: ApplyParams| applied(host.apply(params))),
         Verb::Set => call(body, |params: SetParams| applied(host.set(params))),
@@ -357,12 +365,22 @@ fn encoded<R: serde::Serialize>(answer: Result<R, ErrorEnvelope>) -> Dispatched 
     }
 }
 
-/// A read's answer, which crosses as the answer under its reading, not with
-/// the work its builder did.
-fn answered<R: serde::Serialize, W>(
+/// A read's answer, carrying the decoded vault name on warming refusals so the
+/// async retry loop can scope stance wakes without re-parsing the request body.
+fn answered_for<R: serde::Serialize, W>(
+    vault: &VaultAddress,
     answer: Result<norn_host::Answered<R, W>, ErrorEnvelope>,
 ) -> Dispatched {
-    encoded(answer.map(|answered| answered.answer))
+    match answer {
+        Ok(answered) => {
+            Dispatched::Report(serde_json::to_vec(&answered.answer).expect("a report serializes"))
+        }
+        Err(envelope) if crate::request::is_warming(&envelope) => Dispatched::Warming {
+            envelope,
+            vault: vault.registered_name().clone(),
+        },
+        Err(envelope) => Dispatched::Refused(envelope),
+    }
 }
 
 /// An apply's answer, waited for on this thread: the mutation pool's, which
@@ -405,6 +423,9 @@ fn host_answered<R: serde::Serialize>(
     }
 }
 
+/// Broadcast buffer for per-vault stance transition notifications.
+const STANCE_CHANNEL_CAPACITY: usize = 128;
+
 /// The production dispatcher: the route table over this process's host.
 pub(crate) struct HostRoute {
     pub(crate) host: Host<ProductionEntryOps>,
@@ -413,6 +434,27 @@ pub(crate) struct HostRoute {
     pub(crate) dirs: ConfigDirs,
     /// The drain whose deadline an apply's wait reads.
     pub(crate) drain: std::sync::Arc<Drain>,
+    stance: tokio::sync::broadcast::Sender<VaultName>,
+}
+
+impl HostRoute {
+    pub(crate) fn new(
+        host: Host<ProductionEntryOps>,
+        dirs: ConfigDirs,
+        drain: std::sync::Arc<Drain>,
+    ) -> Self {
+        let (stance, _) = tokio::sync::broadcast::channel(STANCE_CHANNEL_CAPACITY);
+        let sender = stance.clone();
+        host.set_stance_listener(std::sync::Arc::new(move |vault: &VaultName| {
+            let _ = sender.send(vault.clone());
+        }));
+        Self {
+            host,
+            dirs,
+            drain,
+            stance,
+        }
+    }
 }
 
 impl Dispatch for HostRoute {
@@ -426,6 +468,10 @@ impl Dispatch for HostRoute {
             .0;
         #[cfg(not(feature = "counters"))]
         dispatch(&self.host, &self.dirs, verb, body, &self.drain)
+    }
+
+    fn stance_receiver(&self) -> Option<tokio::sync::broadcast::Receiver<VaultName>> {
+        Some(self.stance.subscribe())
     }
 }
 

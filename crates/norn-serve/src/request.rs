@@ -43,6 +43,10 @@ pub(crate) const FIRST_PAUSE: Duration = Duration::from_millis(50);
 /// The longest pause the readiness retry doubles to.
 pub(crate) const PAUSE_CAP: Duration = Duration::from_secs(1);
 
+/// Minimum spacing between two consecutive stance-woken retries when an
+/// unrelated vault's stance churns while this request's vault is still warming.
+const STANCE_WAKE_FLOOR: Duration = Duration::from_millis(5);
+
 /// What one dispatch to the host answered.
 #[derive(Debug)]
 pub(crate) enum Dispatched {
@@ -50,6 +54,13 @@ pub(crate) enum Dispatched {
     Report(Vec<u8>),
     /// The host refused, with its envelope.
     Refused(ErrorEnvelope),
+    /// The host refused with a warming envelope for a known vault, decoded on
+    /// the dispatch pool thread so the async I/O task can scope stance wakes
+    /// without re-parsing the request body.
+    Warming {
+        envelope: ErrorEnvelope,
+        vault: VaultName,
+    },
     /// The body did not parse as the verb's params; nothing was called.
     BadRequest(String),
     /// The host can no longer serve: its worker stopped. Whether the call
@@ -74,6 +85,13 @@ pub(crate) struct Composed {
 pub(crate) trait Dispatch: Send + Sync + 'static {
     /// Parse `body` as `verb`'s params, call the host, and encode its answer.
     fn dispatch(&self, verb: Verb, body: &[u8]) -> Dispatched;
+
+    /// Optional per-vault stance-change broadcast channel signalled with the
+    /// vault name whenever a served vault changes readiness stance, waking
+    /// matching warming retries early.
+    fn stance_receiver(&self) -> Option<tokio::sync::broadcast::Receiver<VaultName>> {
+        None
+    }
 }
 
 /// Which pool a request runs on, and for a mutation the vault whose turn it
@@ -255,6 +273,10 @@ impl Wire {
             #[cfg(test)]
             admission: Arc::clone(&self.admission),
         };
+        let mut target_vault: Option<VaultName> = match &lane {
+            Lane::Mutation(vault) => Some(vault.clone()),
+            Lane::Read | Lane::Installation => None,
+        };
         let (pool, mut turn) = match &lane {
             Lane::Read => (&self.reads, None),
             Lane::Mutation(vault) => (&self.mutations, Some(self.semaphores.of(vault))),
@@ -292,6 +314,8 @@ impl Wire {
         let mut last_warming: Option<ErrorEnvelope> = None;
         let mut pause = FIRST_PAUSE;
         let mut attempts = 0u64;
+        let mut stance_rx = held.dispatcher.stance_receiver();
+        let mut last_stance_wake: Option<Instant> = None;
         loop {
             // Every dispatch is preceded by the re-check: the claim is
             // `waiting` here, by admission or by the reset after `Warming`.
@@ -299,6 +323,13 @@ impl Wire {
             let swept = self.admission.swept();
             if let Some(ended) = self.recheck(&claim, deadline, last_warming.as_ref()) {
                 return ended;
+            }
+            // Reset the broadcast receiver to the current channel tail in O(1)
+            // before dispatch so any transition racing with a `Warming` refusal
+            // is still observed, while pre-dispatch transitions cannot wake a
+            // fresh wait and concurrent publishers cannot pin the I/O task.
+            if let Some(rx) = stance_rx.as_mut() {
+                *rx = rx.resubscribe();
             }
             let answer = match self
                 .attempt(pool, &held, swept, deadline, attempts > 0, at_bound)
@@ -309,35 +340,84 @@ impl Wire {
                 Attempt::Ended(ended) => return ended,
             };
             attempts += 1;
-            match answer {
-                Dispatched::Refused(envelope) if is_warming(&envelope) => {
-                    // The host ran nothing: reset, or end, by the same order
-                    // of reads every entry into `waiting` makes.
-                    if self.admission.draining() {
-                        claim.shift(ClaimState::Started, ClaimState::Refused);
-                        return Ended::Draining;
+            let warming_refusal = match answer {
+                Dispatched::Warming { envelope, vault } => {
+                    target_vault = Some(vault);
+                    Some(envelope)
+                }
+                Dispatched::Refused(envelope) if is_warming(&envelope) => Some(envelope),
+                other => {
+                    claim.shift(ClaimState::Started, ClaimState::Answered);
+                    return Ended::Dispatched(other);
+                }
+            };
+            if let Some(envelope) = warming_refusal {
+                // The host ran nothing: reset, or end, by the same order
+                // of reads every entry into `waiting` makes.
+                if self.admission.draining() {
+                    claim.shift(ClaimState::Started, ClaimState::Refused);
+                    return Ended::Draining;
+                }
+                if Instant::now() >= deadline {
+                    claim.shift(ClaimState::Started, ClaimState::Expired);
+                    return Ended::StillWarming(envelope);
+                }
+                let swept = self.admission.swept();
+                claim.shift(ClaimState::Started, ClaimState::Waiting);
+                last_warming = Some(envelope);
+                if let Some(ended) = self.recheck(&claim, deadline, last_warming.as_ref()) {
+                    return ended;
+                }
+                let now = Instant::now();
+                let wake = (now + pause).min(deadline);
+                let mut woke_on_stance = false;
+                let mut stance_closed = false;
+                if let Some(rx) = stance_rx.as_mut() {
+                    // Guard against busy-spinning if this vault steps
+                    // through rapid warming sub-phases.
+                    let floor = last_stance_wake
+                        .map(|prev| prev + STANCE_WAKE_FLOOR)
+                        .filter(|&at| at > now);
+                    let filter = target_vault.as_ref();
+                    tokio::select! {
+                        biased;
+                        () = swept => {}
+                        outcome = wait_for_matching_stance(rx, filter, floor) => {
+                            match outcome {
+                                StanceWait::Matched => {
+                                    woke_on_stance = true;
+                                    last_stance_wake = Some(Instant::now());
+                                }
+                                StanceWait::Closed => {
+                                    stance_closed = true;
+                                }
+                            }
+                        }
+                        () = tokio::time::sleep_until(wake) => {}
                     }
-                    if Instant::now() >= deadline {
-                        claim.shift(ClaimState::Started, ClaimState::Expired);
-                        return Ended::StillWarming(envelope);
-                    }
-                    let swept = self.admission.swept();
-                    claim.shift(ClaimState::Started, ClaimState::Waiting);
-                    last_warming = Some(envelope);
-                    if let Some(ended) = self.recheck(&claim, deadline, last_warming.as_ref()) {
-                        return ended;
-                    }
-                    let wake = (Instant::now() + pause).min(deadline);
+                } else {
                     tokio::select! {
                         biased;
                         () = swept => {}
                         () = tokio::time::sleep_until(wake) => {}
                     }
-                    pause = (pause * 2).min(PAUSE_CAP);
                 }
-                answer => {
-                    claim.shift(ClaimState::Started, ClaimState::Answered);
-                    return Ended::Dispatched(answer);
+                if stance_closed {
+                    // Sender was dropped: disable stance wakes and honor the
+                    // remaining backoff pause instead of spinning.
+                    stance_rx = None;
+                    let swept = self.admission.swept();
+                    if let Some(ended) = self.recheck(&claim, deadline, last_warming.as_ref()) {
+                        return ended;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = swept => {}
+                        () = tokio::time::sleep_until(wake) => {}
+                    }
+                }
+                if !woke_on_stance || target_vault.is_none() {
+                    pause = (pause * 2).min(PAUSE_CAP);
                 }
             }
         }
@@ -505,6 +585,38 @@ fn expired(last_warming: Option<&ErrorEnvelope>) -> Ended {
     match last_warming {
         Some(envelope) => Ended::StillWarming(envelope.clone()),
         None => Ended::Busy,
+    }
+}
+
+enum StanceWait {
+    Matched,
+    Closed,
+}
+
+/// Wait until the stance channel reports a transition for `target` (or any
+/// vault when `target` is `None`), ignoring transitions from unrelated vaults.
+async fn wait_for_matching_stance(
+    rx: &mut tokio::sync::broadcast::Receiver<VaultName>,
+    target: Option<&VaultName>,
+    floor: Option<Instant>,
+) -> StanceWait {
+    if let Some(at) = floor {
+        tokio::time::sleep_until(at).await;
+    }
+    loop {
+        match rx.recv().await {
+            Ok(vault) => {
+                if target.is_none_or(|expected| expected == &vault) {
+                    return StanceWait::Matched;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                return StanceWait::Matched;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                return StanceWait::Closed;
+            }
+        }
     }
 }
 
@@ -694,6 +806,136 @@ mod tests {
             host.calls.load(Ordering::SeqCst),
             4,
             "no dispatch after an answer"
+        );
+    }
+
+    /// A warming retry wakes immediately when its vault signals a stance change
+    /// instead of sleeping through a long backoff pause, ignores stance changes
+    /// from unrelated vaults, and uses the vault returned by typed dispatch on
+    /// `Lane::Read` without re-parsing the request body.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_warming_entry_wakes_immediately_on_stance_change() {
+        struct StancedWarming {
+            calls: AtomicU64,
+            vault: VaultName,
+            tx: tokio::sync::broadcast::Sender<VaultName>,
+            fourth_hit: tokio::sync::Notify,
+        }
+        impl Dispatch for StancedWarming {
+            fn dispatch(&self, _: Verb, _: &[u8]) -> Dispatched {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 3 {
+                    self.fourth_hit.notify_one();
+                }
+                if n < 4 {
+                    Dispatched::Warming {
+                        envelope: ErrorEnvelope::new(
+                            "warming",
+                            ErrorDetail::entry_not_ready(NotReady::warming(
+                                Healing, 0, None, 0, None,
+                            )),
+                        ),
+                        vault: self.vault.clone(),
+                    }
+                } else {
+                    Dispatched::Report(b"{}".to_vec())
+                }
+            }
+            fn stance_receiver(&self) -> Option<tokio::sync::broadcast::Receiver<VaultName>> {
+                Some(self.tx.subscribe())
+            }
+        }
+        let target = VaultName::new("notes").unwrap();
+        let unrelated = VaultName::new("other").unwrap();
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let host = Arc::new(StancedWarming {
+            calls: AtomicU64::new(0),
+            vault: target.clone(),
+            tx: tx.clone(),
+            fourth_hit: tokio::sync::Notify::new(),
+        });
+        let wire = wire(host.clone(), Duration::from_secs(5), 2);
+        let started = Instant::now();
+        // Send unrelated vault notifications while warming: they must not wake
+        // the `notes` request during its first 50+100+200=350 ms of backoff.
+        let waiter_host = Arc::clone(&host);
+        let tx_signal = tx.clone();
+        let target_signal = target.clone();
+        let unrelated_signal = unrelated.clone();
+        let signal = tokio::spawn(async move {
+            for _ in 0..3 {
+                let _ = tx_signal.send(unrelated_signal.clone());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            waiter_host.fourth_hit.notified().await;
+            let fourth_hit_elapsed = started.elapsed();
+            // After the 4th Warming refusal (50, 100, 200 ms already spent),
+            // the backoff timer is 400 ms; signal the target vault after a tiny
+            // pause so the 5th attempt wakes far ahead of the 400 ms timer.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let woke_at = Instant::now();
+            let _ = tx_signal.send(target_signal);
+            (fourth_hit_elapsed, woke_at)
+        });
+        let run = ask(&wire, Verb::Get, Lane::Read).await;
+        let (fourth_hit_elapsed, woke_at) = signal.await.unwrap();
+        assert!(matches!(
+            run.ended,
+            Ended::Dispatched(Dispatched::Report(_))
+        ));
+        assert_eq!(counts(&wire), (5, 4));
+        assert!(
+            fourth_hit_elapsed >= Duration::from_millis(300),
+            "unrelated vault notifications should not cut the 50+100+200ms backoff short, reached 4th hit in {fourth_hit_elapsed:?}"
+        );
+        // The 4th wait would have slept 400 ms without the stance signal;
+        // allowing 200 ms headroom prevents CI scheduler flakes while still
+        // proving the stance wake cut the 400 ms timer well short.
+        assert!(
+            woke_at.elapsed() < Duration::from_millis(200),
+            "stance-driven wake should finish well before the 400ms backoff, took {:?}",
+            woke_at.elapsed()
+        );
+    }
+
+    /// If the stance sender is dropped, warming retries fall back cleanly to
+    /// the normal backoff timer instead of spinning in a tight loop.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dropped_stance_sender_falls_back_to_backoff_without_spinning() {
+        struct ClosedStanceWarming {
+            calls: AtomicU64,
+            rx: tokio::sync::broadcast::Receiver<VaultName>,
+        }
+        impl Dispatch for ClosedStanceWarming {
+            fn dispatch(&self, _: Verb, _: &[u8]) -> Dispatched {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    warming(Healing)
+                } else {
+                    Dispatched::Report(b"{}".to_vec())
+                }
+            }
+            fn stance_receiver(&self) -> Option<tokio::sync::broadcast::Receiver<VaultName>> {
+                Some(self.rx.resubscribe())
+            }
+        }
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        drop(tx);
+        let host = Arc::new(ClosedStanceWarming {
+            calls: AtomicU64::new(0),
+            rx,
+        });
+        let wire = wire(host.clone(), Duration::from_secs(5), 2);
+        let started = Instant::now();
+        let run = ask(&wire, Verb::Get, Lane::Read).await;
+        assert!(matches!(
+            run.ended,
+            Ended::Dispatched(Dispatched::Report(_))
+        ));
+        assert_eq!(counts(&wire), (2, 1));
+        assert!(
+            started.elapsed() >= FIRST_PAUSE,
+            "closed stance channel must fall back to FIRST_PAUSE backoff, took {:?}",
+            started.elapsed()
         );
     }
 

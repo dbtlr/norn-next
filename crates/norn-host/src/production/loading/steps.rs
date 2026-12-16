@@ -48,6 +48,7 @@ pub(super) fn documents(
         store,
         root,
         exclusions,
+        None,
         progress,
         publisher,
         subscription,
@@ -83,6 +84,7 @@ pub(super) fn documents(
                 pending.store,
                 root,
                 exclusions,
+                Some(&source),
                 progress,
                 publisher,
                 subscription,
@@ -124,6 +126,7 @@ pub(super) fn documents(
                 pending.store,
                 root,
                 exclusions,
+                Some(&source),
                 progress,
                 publisher,
                 subscription,
@@ -140,6 +143,7 @@ pub(super) fn documents(
             pending.store,
             root,
             exclusions,
+            Some(&source),
             progress,
             publisher,
             subscription,
@@ -198,6 +202,7 @@ pub(super) fn documents(
         store,
         root,
         exclusions,
+        Some(&source),
         progress,
         publisher,
         subscription,
@@ -222,6 +227,7 @@ pub(super) fn documents(
                 group.store(),
                 root,
                 exclusions,
+                Some(&source),
                 progress,
                 publisher,
                 subscription,
@@ -255,6 +261,7 @@ pub(super) fn documents(
                 group.store(),
                 root,
                 exclusions,
+                Some(&source),
                 progress,
                 publisher,
                 subscription,
@@ -274,6 +281,7 @@ pub(super) fn documents(
             group.store(),
             root,
             exclusions,
+            Some(&source),
             progress,
             publisher,
             subscription,
@@ -296,6 +304,7 @@ pub(super) fn documents(
         store,
         root,
         exclusions,
+        Some(&source),
         progress,
         publisher,
         subscription,
@@ -327,6 +336,7 @@ pub(super) fn requeue(
     store: &mut Store,
     root: &Path,
     exclusions: &[PathBuf],
+    source: Option<&norn_fs::Vault>,
     progress: &Healing<'_, ProductionAttachment>,
     publisher: &Publisher<'_>,
     subscription: Option<&Subscription>,
@@ -355,7 +365,7 @@ pub(super) fn requeue(
     let progress = &progress.uncounted();
     if grouped || store.construction_step() == Some(Step::Names) {
         requeue_taken(
-            ops, store, root, exclusions, progress, publisher, &taken, walk,
+            ops, store, root, exclusions, source, progress, publisher, &taken, walk,
         )
     } else {
         let mut group = store.step_group().map_err(store_effect)?;
@@ -364,6 +374,7 @@ pub(super) fn requeue(
             group.store(),
             root,
             exclusions,
+            source,
             progress,
             publisher,
             &taken,
@@ -384,6 +395,7 @@ fn requeue_taken(
     store: &mut Store,
     root: &Path,
     exclusions: &[PathBuf],
+    source: Option<&norn_fs::Vault>,
     progress: &Healing<'_, ProductionAttachment>,
     publisher: &Publisher<'_>,
     taken: &norn_fs::watch::TakenRoots,
@@ -397,13 +409,29 @@ fn requeue_taken(
         if store.construction_step() != Some(Step::Names) {
             store.commit_step_group().map_err(store_effect)?;
         }
+        // Open one fresh root directory descriptor for this requeue and share
+        // it across both enumeration (`scoped_increment_closed`) and content
+        // reads below so both phases observe the same root directory, while
+        // reusing the proven case normalizer without re-probing disk.
+        let vault = match source {
+            Some(proven) => proven.reopen().map_err(effect)?,
+            None => norn_fs::Vault::open(root, exclusions).map_err(effect)?,
+        };
         walk.absorb_requeue(
-            scoped_increment_closed(store, root, &taken.roots, ops.policy, progress, exclusions)?,
+            scoped_increment_closed(
+                store,
+                &vault,
+                root,
+                &taken.roots,
+                ops.policy,
+                progress,
+                exclusions,
+            )?,
             store.path_order(),
         );
         let mut documents = 0;
         if store.construction_step() != Some(Step::Names) {
-            let source = norn_fs::Vault::open(root, exclusions).map_err(effect)?;
+            let source = &vault;
             let mut account = Account::default();
             loop {
                 let paths = {
@@ -438,7 +466,7 @@ fn requeue_taken(
                     )
                     .collect::<Result<_, _>>()?;
                 documents += content.len() as u64;
-                content_chunk(ops, &mut pending, &source, &content)?;
+                content_chunk(ops, &mut pending, source, &content)?;
                 pending.flush()?;
                 // Each reset ended every finding at its place, including the
                 // spellings that render there. Where content leaves no row,
@@ -452,7 +480,7 @@ fn requeue_taken(
                         .map_err(store_effect)?
                         .is_some();
                     if !stands {
-                        pending.refile_reset_place(&source, path)?;
+                        pending.refile_reset_place(source, path)?;
                     }
                 }
                 pending.flush()?;

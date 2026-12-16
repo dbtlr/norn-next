@@ -445,9 +445,8 @@ fn settle(verb: Verb, ended: Ended, context: &Context) -> Settled {
     match ended {
         Ended::Dispatched(Dispatched::Report(report)) => Settled::Report(report),
         Ended::Dispatched(Dispatched::Composed(composed)) => Settled::Composed(composed),
-        Ended::Dispatched(Dispatched::Refused(envelope)) | Ended::StillWarming(envelope) => {
-            Settled::Refused(envelope)
-        }
+        Ended::Dispatched(Dispatched::Refused(envelope) | Dispatched::Warming { envelope, .. })
+        | Ended::StillWarming(envelope) => Settled::Refused(envelope),
         Ended::Dispatched(Dispatched::BadRequest(error)) => {
             Settled::Refused(unparsed_envelope(verb, &error))
         }

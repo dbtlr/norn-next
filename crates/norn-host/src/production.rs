@@ -139,23 +139,23 @@ pub const READ_SETTLE_BOUND: Duration = Duration::from_secs(5);
 pub const BACKGROUND_TURN_BUDGET: Duration = Duration::from_millis(100);
 
 /// The production value of [`crate::LifecyclePolicy::background_threads`]:
-/// one background lane thread per host.
+/// two background lane threads per host.
 ///
-/// One thread is enough for the work the lane carries — an engine's
-/// initialization and its feed pages, and each store's hourly verification —
-/// and it bounds how far that work
-/// competes with writes, readiness and claim-bound maintenance for CPU at one
-/// core whatever the number of attached vaults. A store with a large backlog
-/// takes one background turn while every other owed store takes one, so one
-/// thread is shared fairly rather than held.
-pub const BACKGROUND_THREADS: usize = 1;
+/// Two threads let an hourly store verification on one vault run without
+/// starving semantic embedding turns on other vaults, while still capping
+/// host-wide background CPU competition with foreground reads and writes.
+/// A store with a large backlog takes one background turn while every other
+/// owed store takes one, so threads are shared fairly rather than held.
+pub const BACKGROUND_THREADS: usize = 2;
 
 /// Release probes at 2k/10k documents found no consistent gain from 512-row pages.
 pub const STORE_PAGE_SIZE: usize = 128;
 /// Release probes favored 128 over 32; 512 offered no consistent build or warm-write gain.
 pub const CHANGESET_SIZE: usize = 128;
-/// The attach helper's lifecycle slots, kept so the in-process bar compares like with like.
-pub const WORKER_SLOTS: usize = 1;
+/// The production lifecycle worker pool size: four concurrent workers allow
+/// independent vaults to run builds, reloads, reconciles, and death prunes
+/// without cross-vault head-of-line blocking.
+pub const WORKER_SLOTS: usize = 4;
 /// The attach helper's poll interval, kept so the in-process bar compares like with like.
 pub const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -344,6 +344,9 @@ pub struct ProductionEntryOps {
     /// What this host's death-prune units have done, counted beside the
     /// clock their legs keep.
     death_prunes: Arc<death_prune::DeathPrunes>,
+    /// Dispatcher wake handle installed by `Host::new` so watcher batch
+    /// handoffs wake the lifecycle poll loop immediately after `QUIET_WINDOW`.
+    watch_waker: Mutex<Option<std::task::Waker>>,
 }
 
 pub struct ProductionAttachment {
@@ -842,6 +845,7 @@ impl ProductionEntryOps {
                 STORE_VERIFICATION_INTERVAL,
             )),
             death_prunes: Arc::default(),
+            watch_waker: Mutex::new(None),
         }
     }
 
@@ -1014,16 +1018,17 @@ impl ProductionEntryOps {
 
     /// One unit of a maintenance leg, answering whether one ran.
     ///
-    /// A leg runs its units in this order: the shadow sweep, then at most one
-    /// rolling-heal slice, then death-prune units. The sweep and the death
+    /// A leg runs its units in this order: the shadow sweep, then rolling-heal
+    /// slices, then death-prune units. The sweep and the death
     /// prune run whether or not the claim is quiet. The store's
     /// verification is no unit of a leg: it runs whole on the background lane,
     /// through read-only connections, holding neither the claim nor the
     /// writer.
-    /// A leg takes at most one rolling-heal slice, and only over a quiet claim
-    /// rechecked before it, so the lifecycle drains watcher batches and hands
-    /// on applies, facts and teardown before the next slice, and what a slice
-    /// committed is published at the leg's end before another follows it. A
+    /// Non-committing rolling-heal slices may continue within the leg's
+    /// `BACKGROUND_TURN_BUDGET`, rechecking watcher batches and
+    /// `quiet_maintenance_allowed()` before each slice; a slice that commits
+    /// to the store yields so the lifecycle publishes that reading before
+    /// another slice follows. A
     /// rolling-heal slice keeps its own work bounds. The slice comes before
     /// the death prune, so a leg whose budget the death prune would fill still
     /// runs it. Semantic work is no unit of a leg: it runs on the background
@@ -1033,53 +1038,106 @@ impl ProductionEntryOps {
         name: &VaultName,
         attachment: &mut ProductionAttachment,
         quiet: bool,
-        sliced: &mut bool,
+        ran_slice: &mut bool,
+        committed_slice: &mut bool,
         progress: &ProgressReporter<ProductionAttachment>,
     ) -> Result<bool, JobFailure> {
         self.check_maintainership(attachment)?;
         if self.sweep_unit(attachment) {
             return Ok(true);
         }
-        match self.slice_unit(name, attachment, quiet, sliced, progress)? {
-            Sliced::Ran => return Ok(true),
-            Sliced::EndTheLeg => return Ok(false),
-            Sliced::NotOwed => {}
+        // Run the first rolling-heal slice ahead of due death pruning so a
+        // heavy death-prune backlog cannot starve rolling heal; after that
+        // first slice, run due death pruning before continuing additional
+        // non-committing rolling-heal slices so clean rolling passes cannot
+        // starve due death pruning either.
+        if !*ran_slice {
+            match self.slice_unit(name, attachment, quiet, committed_slice, progress)? {
+                Sliced::Ran => {
+                    *ran_slice = true;
+                    return Ok(true);
+                }
+                Sliced::EndTheLeg => return Ok(false),
+                Sliced::NotOwed => {}
+            }
         }
-        self.death_prune_unit(name, attachment, progress)
+        // In a quiet leg, check for settled watcher batches at every unit
+        // boundary before giving due death pruning its turn so live filesystem
+        // edits do not wait for the remainder of the leg's budget.
+        if quiet && watcher_batch_settled(attachment)? {
+            return Ok(false);
+        }
+        if self.death_prune_unit(name, attachment, progress)? {
+            return Ok(true);
+        }
+        if *ran_slice {
+            match self.slice_unit(name, attachment, quiet, committed_slice, progress)? {
+                Sliced::Ran => return Ok(true),
+                Sliced::EndTheLeg | Sliced::NotOwed => {}
+            }
+        }
+        Ok(false)
     }
 
-    /// The leg's one rolling-heal slice, where its clock is due and the claim
-    /// is quiet.
+    /// One rolling-heal slice, where its clock is due and the claim is quiet.
+    ///
+    /// Non-committing slices (no change to `write_generation`) can continue
+    /// within the maintenance leg's `BACKGROUND_TURN_BUDGET`, rechecking
+    /// watcher batches and `quiet_maintenance_allowed()` before each slice.
+    /// A slice that commits to the store sets `committed_slice` so the leg
+    /// yields and publishes the new reading before another slice follows, and
+    /// wakes semantic work whenever `write_generation` advanced (even if a
+    /// post-merge temp-DB step subsequently errored).
     fn slice_unit(
         &self,
         name: &VaultName,
         attachment: &mut ProductionAttachment,
         quiet: bool,
-        sliced: &mut bool,
+        committed_slice: &mut bool,
         progress: &ProgressReporter<ProductionAttachment>,
     ) -> Result<Sliced, JobFailure> {
-        if *sliced || !quiet || !attachment.rolling.due() {
+        if *committed_slice || !quiet || !attachment.rolling.due() {
             return Ok(Sliced::NotOwed);
         }
         // A settled batch may have arrived since the claim was taken. Leave
         // it for the lifecycle's normal drain before claiming another slice.
-        if !attachment.heal_observed.is_empty() {
-            return Ok(Sliced::EndTheLeg);
-        }
-        if let Some(batch) = poll_subscription(attachment)? {
-            attachment.heal_observed.merge(batch);
+        if watcher_batch_settled(attachment)? {
             return Ok(Sliced::EndTheLeg);
         }
         if !progress.quiet_maintenance_allowed() {
             return Ok(Sliced::NotOwed);
         }
         let _job = self.evidence.attributing();
-        *sliced = true;
+        let gen_before = attachment
+            .store
+            .begin_request()
+            .write_generation()
+            .map_err(store_effect)?;
         let ended = rolling::slice(attachment, self.policy);
-        if ended.is_ok() {
-            self.owe_semantic(name, attachment, progress);
-        }
-        self.leg_ended(attachment, progress, ended)
+        let gen_after = attachment
+            .store
+            .begin_request()
+            .write_generation()
+            .map_err(store_effect);
+        let outcome = match (ended, gen_after) {
+            (Ok(()), Ok(after)) => {
+                if after > gen_before {
+                    *committed_slice = true;
+                    self.owe_semantic(name, attachment, progress);
+                }
+                Ok(())
+            }
+            (Ok(()), Err(read_err)) => Err(read_err),
+            (Err(slice_err), Ok(after)) => {
+                if after > gen_before {
+                    *committed_slice = true;
+                    self.owe_semantic(name, attachment, progress);
+                }
+                Err(slice_err)
+            }
+            (Err(slice_err), Err(_)) => Err(slice_err),
+        };
+        self.leg_ended(attachment, progress, outcome)
             .map(|()| Sliced::Ran)
     }
 
@@ -1289,8 +1347,9 @@ impl ProductionEntryOps {
         // same prologue phase an attach does.
         progress.installing_coverage();
         let schema = Self::schema_path(&attachment.registration);
-        let (subscription, own_writes) =
-            Self::start_watch(&attachment.registration, &schema).map_err(watcher)?;
+        let (subscription, own_writes) = self
+            .start_watch_with_waker(&attachment.registration, &schema)
+            .map_err(watcher)?;
         subscription
             .synchronize(WATCH_SYNCHRONIZATION_DEADLINE)
             .map_err(watcher)?;
@@ -1699,6 +1758,23 @@ impl ProductionEntryOps {
         )
     }
 
+    fn start_watch_with_waker(
+        &self,
+        registration: &Registration,
+        schema: &Path,
+    ) -> Result<(Subscription, OwnWrites), WatchError> {
+        let (subscription, own_writes) = Self::start_watch(registration, schema)?;
+        if let Some(waker) = self
+            .watch_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            subscription.set_batch_waker(waker);
+        }
+        Ok((subscription, own_writes))
+    }
+
     fn schema_path(registration: &Registration) -> PathBuf {
         Self::schema_path_at(registration, registration.root.as_path())
     }
@@ -1885,7 +1961,8 @@ impl ProductionEntryOps {
         let (subscription, own_writes) = {
             #[cfg(feature = "induced-failure")]
             let _timing = norn_store::profiling::span("host.watch_start");
-            Self::start_watch(registration, &schema).map_err(watcher)?
+            self.start_watch_with_waker(registration, &schema)
+                .map_err(watcher)?
         };
         let covered_root = subscription.covered_root().to_owned();
         let root_identity = subscription.root_identity();
@@ -2849,14 +2926,22 @@ impl EntryOps for ProductionEntryOps {
         rebuilt
     }
 
+    fn set_watch_waker(&self, waker: std::task::Waker) {
+        *self
+            .watch_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker);
+    }
+
     fn rolling_heal(&self, attachment: &Self::Attachment) -> Option<norn_wire::RollingHealStatus> {
         Some(attachment.rolling.status())
     }
 
-    /// A leg's units in order: the shadow sweep, then one rolling-heal slice,
-    /// then death-prune units, each taken only where its clock says it is
-    /// owed and the leg's budget lasts. Only the rolling-heal slice requires a
-    /// quiet claim. The
+    /// A leg's units in order: the shadow sweep, then rolling-heal slices
+    /// (continuing non-committing slices within the leg's budget and yielding
+    /// after any committing slice), then death-prune units, each taken only
+    /// where its clock says it is owed and the leg's budget lasts. Only the
+    /// rolling-heal slice requires a quiet claim. The
     /// store's verification is a background unit of the lane, never a unit of
     /// a leg.
     fn maintain_quiet(
@@ -2867,8 +2952,18 @@ impl EntryOps for ProductionEntryOps {
         turn: &mut MaintenanceTurn,
         progress: &ProgressReporter<Self::Attachment>,
     ) -> Result<(), JobFailure> {
-        let mut sliced = false;
-        turn.run_units(|| self.maintenance_unit(name, attachment, quiet, &mut sliced, progress))
+        let mut ran_slice = false;
+        let mut committed_slice = false;
+        turn.run_units(|| {
+            self.maintenance_unit(
+                name,
+                attachment,
+                quiet,
+                &mut ran_slice,
+                &mut committed_slice,
+                progress,
+            )
+        })
     }
 
     /// One maintenance leg serves independent cleanup, rolling and
@@ -3091,6 +3186,20 @@ fn poll_subscription(
             Err(watcher(error))
         }
     }
+}
+
+/// Report whether a watcher batch has already been recorded or just settled on
+/// `attachment`'s subscription, absorbing any newly settled batch into
+/// `heal_observed` so the lifecycle's normal drain can reconcile it.
+fn watcher_batch_settled(attachment: &mut ProductionAttachment) -> Result<bool, JobFailure> {
+    if !attachment.heal_observed.is_empty() {
+        return Ok(true);
+    }
+    if let Some(batch) = poll_subscription(attachment)? {
+        attachment.heal_observed.merge(batch);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Every batch already settled at the subscription, taken without waiting.
@@ -3739,21 +3848,24 @@ fn scoped_increment_links(
     progress: &Healing<'_, ProductionAttachment>,
     exclusions: &[PathBuf],
 ) -> Result<SkippedLinks, JobFailure> {
-    scoped_increment_closed(store, root, dirty, policy, progress, exclusions)
+    let vault = norn_fs::Vault::open(root, exclusions).map_err(effect)?;
+    scoped_increment_closed(store, &vault, root, dirty, policy, progress, exclusions)
         .map(|account| account.links)
 }
 
 /// Run the scoped increment and close its job, answering the closed account:
-/// a construction requeue carries what it filed into the step it runs in.
+/// a construction requeue carries what it filed into the step it runs in,
+/// sharing `vault`'s root directory descriptor with its subsequent content
+/// reads so enumeration and reading always observe the same root.
 fn scoped_increment_closed(
     store: &mut Store,
+    vault: &norn_fs::Vault,
     root: &Path,
     dirty: &std::collections::BTreeSet<norn_fs::NormalizedPath>,
     policy: ProductionPolicy,
     progress: &Healing<'_, ProductionAttachment>,
     exclusions: &[PathBuf],
 ) -> Result<Account, JobFailure> {
-    let vault = norn_fs::Vault::open(root, exclusions).map_err(effect)?;
     let sensitivity = vault.case_sensitivity();
     let mut account = Account::default();
     let mut refused: Vec<norn_fs::SkipFact> = Vec::new();
@@ -3836,7 +3948,7 @@ fn scoped_increment_closed(
                 }
                 places::read_rendered_places(
                     &mut pending,
-                    &vault,
+                    vault,
                     unreadable.path().as_path(),
                     policy.store_page_size,
                     stored_path_order(sensitivity),
@@ -3902,7 +4014,7 @@ fn scoped_increment_closed(
                 if skip.reason().stands() {
                     places::read_rendered_places(
                         &mut pending,
-                        &vault,
+                        vault,
                         skip.path().as_path(),
                         policy.store_page_size,
                         stored_path_order(sensitivity),
@@ -3931,6 +4043,7 @@ fn scoped_increment_closed(
                     Some(scope) => {
                         heal_subtree(
                             pending.store,
+                            vault,
                             root,
                             scope,
                             policy,
@@ -3942,7 +4055,7 @@ fn scoped_increment_closed(
                     None => {
                         quarantine_subtree(
                             pending.store,
-                            &vault,
+                            vault,
                             root,
                             path,
                             policy,
@@ -3957,7 +4070,7 @@ fn scoped_increment_closed(
                 // ones whose spellings left it.
                 places::read_rendered_places(
                     &mut pending,
-                    &vault,
+                    vault,
                     path,
                     policy.store_page_size,
                     stored_path_order(sensitivity),
@@ -3972,12 +4085,12 @@ fn scoped_increment_closed(
                 if pending.names && kind == norn_fs::PathKind::Other {
                     // Reach groups links with special entries; the scoped walk
                     // supplies the canonical skip reason without following either.
-                    if let Some(norn_fs::WalkFact::Skipped(skip)) =
-                        walk_subtree(root, path, exclusions)
-                            .map_err(effect)?
-                            .next()
-                            .transpose()
-                            .map_err(effect)?
+                    if let Some(norn_fs::WalkFact::Skipped(skip)) = vault
+                        .walk_subtree(path)
+                        .map_err(effect)?
+                        .next()
+                        .transpose()
+                        .map_err(effect)?
                     {
                         pending.passed_over(skip.path().as_path(), skip.reason());
                     }
@@ -4019,7 +4132,7 @@ fn scoped_increment_closed(
                 }
                 places::read_rendered_places(
                     &mut pending,
-                    &vault,
+                    vault,
                     path,
                     policy.store_page_size,
                     stored_path_order(sensitivity),
@@ -4059,7 +4172,7 @@ fn scoped_increment_closed(
                 // beneath it, which the reading takes with the file's own.
                 places::read_rendered_places(
                     &mut pending,
-                    &vault,
+                    vault,
                     path,
                     policy.store_page_size,
                     stored_path_order(sensitivity),
@@ -4105,7 +4218,7 @@ fn scoped_increment_closed(
         // that carries the marker are read as every other arm reads them.
         places::read_rendered_places(
             &mut pending,
-            &vault,
+            vault,
             path,
             policy.store_page_size,
             stored_path_order(sensitivity),
@@ -4541,6 +4654,7 @@ fn quarantine_subtree(
 #[allow(clippy::too_many_arguments)]
 fn heal_subtree(
     store: &mut Store,
+    vault: &norn_fs::Vault,
     vault_root: &Path,
     scope: SubtreeScope<'_>,
     policy: ProductionPolicy,
@@ -4550,7 +4664,7 @@ fn heal_subtree(
 ) -> Result<(), JobFailure> {
     let scope = HealScope::from(scope);
     let relative_root = Path::new(scope.as_str());
-    let walk = walk_subtree(vault_root, relative_root, exclusions).map_err(effect)?;
+    let walk = vault.walk_subtree(relative_root).map_err(effect)?;
     let sensitivity = walk.case_sensitivity();
     merge_walk(
         store,
@@ -25545,6 +25659,179 @@ rules:
             3
         );
         ops.detach(&name, attachment);
+    }
+
+    /// A clean vault's rolling heal pass leaves `temp.rolling_revisit` empty
+    /// (zero revisit replays/syscalls), batches slices within one maintenance
+    /// leg, and does not wake semantic when zero store writes committed.
+    #[test]
+    fn clean_rolling_pass_skips_revisit_syscalls_and_semantic_wakes() {
+        let f = Fixture::new("rolling-clean-revisit-and-semantic");
+        fs::write(f.vault().join(".norn/config.toml"), "[engine.semantic]\n").unwrap();
+        for i in 0..80 {
+            fs::write(
+                f.vault().join(format!("note-{i:03}.md")),
+                format!("body {i}\n"),
+            )
+            .unwrap();
+        }
+        // Part 1: Verify `temp.rolling_revisit` stays empty across Preparing/Healing
+        // and Revisit performs zero document opens/walks.
+        {
+            let (ops, name) = f.ops(64);
+            let progress = ProgressReporter::disconnected();
+            let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+            attachment.subscription.take();
+            attachment.rolling.due = Instant::now();
+            let mut checked_revisit = false;
+            for _ in 0..100 {
+                let is_finishing = attachment
+                    .rolling
+                    .status()
+                    .pass
+                    .is_some_and(|p| p.phase == norn_wire::RollingHealPhase::Finishing);
+                if is_finishing && !checked_revisit {
+                    checked_revisit = true;
+                    let revisit = attachment
+                        .store
+                        .begin_request()
+                        .inventory_revisit_after(None, 256)
+                        .unwrap();
+                    let md_revisits: Vec<_> = revisit
+                        .iter()
+                        .filter(|(_, val)| val.ends_with(b".md"))
+                        .collect();
+                    assert!(
+                        md_revisits.is_empty(),
+                        "clean valid .md files must not be queued for Phase::Revisit: {}",
+                        md_revisits.len()
+                    );
+                }
+                rolling::slice(&mut attachment, ops.policy).unwrap();
+                if attachment.rolling.last_completed.is_some() {
+                    break;
+                }
+            }
+            assert!(checked_revisit && attachment.rolling.last_completed.is_some());
+            ops.detach(&name, attachment);
+        }
+        // Part 2: Through a real Host, a zero-write rolling pass completes in
+        // a single maintenance leg and does not trigger extra semantic units.
+        {
+            let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
+            let engines = crate::semantic::SemanticEngines::new(dirs.clone());
+            let mut policy = ProductionPolicy::new(64, 64).unwrap();
+            policy.rolling_period = Duration::from_millis(200);
+            let ops = ProductionEntryOps::new(dirs, policy).with_semantic(Arc::clone(&engines));
+            let name = f.registration().name;
+            let host = crate::Host::new(
+                crate::RegistryRead::from_entries([f.registration()]),
+                ops,
+                crate::LifecyclePolicy {
+                    idle_after: Duration::from_secs(60),
+                    worker_slots: WORKER_SLOTS,
+                    watch_poll_interval: Duration::from_secs(60),
+                    read_settle_bound: crate::READ_SETTLE_BOUND,
+                    background_threads: BACKGROUND_THREADS,
+                    background_turn_budget: Duration::from_secs(5),
+                },
+            )
+            .unwrap();
+            let _lease = host.demand(&name).unwrap();
+            wait_until(
+                "vault ready and semantic caught up",
+                lifecycle_budget(),
+                || {
+                    if host.state(&name).ok() == Some(norn_wire::TrustState::Ready)
+                        && !engines.owes_work(&name)
+                        && engines.reading().pages_committed >= 1
+                    {
+                        Observed::Met(())
+                    } else {
+                        Observed::pending("waiting for initial semantic drain")
+                    }
+                },
+            )
+            .unwrap();
+            let semantic_units_before = engines.reading().units;
+            wait_until("rolling heal pass completed", lifecycle_budget(), || {
+                if status::status_of(&host, &name)
+                    .rolling_heal
+                    .and_then(|r| r.last_completed_unix_seconds)
+                    .is_some()
+                {
+                    Observed::Met(())
+                } else {
+                    Observed::pending("waiting for rolling pass")
+                }
+            })
+            .unwrap();
+            assert!(
+                host.maintenance_reading().legs <= 2,
+                "clean 80-doc rolling pass should batch into 1-2 legs, took {}",
+                host.maintenance_reading().legs
+            );
+            assert_eq!(
+                engines.reading().units,
+                semantic_units_before,
+                "zero-write rolling pass must not wake semantic work"
+            );
+        }
+    }
+
+    /// Watcher batch handoff wakes the lifecycle dispatcher immediately after
+    /// `QUIET_WINDOW`, without waiting for `watch_poll_interval`.
+    #[test]
+    fn watcher_batch_handoff_wakes_dispatcher_without_waiting_for_poll_tick() {
+        // `Fixture::new` already holds `REAL_WATCHER` for the fixture lifetime.
+        let f = Fixture::new("watcher-immediate-wake");
+        fs::write(f.vault().join("note.md"), "before\n").unwrap();
+        norn_fs::watch::settle_prior_changes(f.root.root(), lifecycle_budget().work()).unwrap();
+        let (ops, name) = f.ops(64);
+        let host = crate::Host::new(
+            crate::RegistryRead::from_entries([f.registration()]),
+            ops,
+            crate::LifecyclePolicy {
+                idle_after: Duration::from_secs(60),
+                worker_slots: WORKER_SLOTS,
+                // 60s poll tick: only the watcher batch-handoff wake can notice the edit!
+                watch_poll_interval: Duration::from_secs(60),
+                read_settle_bound: crate::READ_SETTLE_BOUND,
+                background_threads: BACKGROUND_THREADS,
+                background_turn_budget: BACKGROUND_TURN_BUDGET,
+            },
+        )
+        .unwrap();
+        let _lease = host.demand(&name).unwrap();
+        wait_until("vault ready", lifecycle_budget(), || {
+            if host.state(&name).ok() == Some(norn_wire::TrustState::Ready) {
+                Observed::Met(())
+            } else {
+                Observed::pending("not ready")
+            }
+        })
+        .unwrap();
+
+        fs::write(f.vault().join("added.md"), "after-wake\n").unwrap();
+        let params = norn_wire::GetParams::new(
+            norn_wire::VaultAddress::name(name.clone()),
+            norn_wire::ResolutionTarget::new("added.md").unwrap(),
+        );
+        let started = Instant::now();
+        wait_until(
+            "external create reconciled via watcher wake (before 60s poll tick)",
+            lifecycle_budget(),
+            || match host.get(&params) {
+                Ok(_) => Observed::Met(()),
+                Err(other) => Observed::Pending(format!("{other:?}")),
+            },
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "watcher wake took {:?} instead of firing before the 60s poll interval",
+            started.elapsed()
+        );
     }
 
     #[test]

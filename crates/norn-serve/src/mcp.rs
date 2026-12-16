@@ -141,6 +141,10 @@ impl Dispatch for McpCall {
         self.translated(started);
         composed
     }
+
+    fn stance_receiver(&self) -> Option<tokio::sync::broadcast::Receiver<norn_wire::VaultName>> {
+        self.inner.stance_receiver()
+    }
 }
 
 #[cfg(test)]

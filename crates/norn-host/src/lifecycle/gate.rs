@@ -35,7 +35,7 @@
 //! the next take of the gate runs it before its taker reads the state.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::task::{Wake, Waker};
 use std::time::Instant;
@@ -99,6 +99,10 @@ pub(super) struct EntryGate<T> {
     /// The takers waiting for the gate by a deadline, and how many holds have
     /// ended while any of them waited.
     release: Mutex<Released>,
+    /// Atomic mirror of `release.waiting` so uncontended `FreedOnDrop::drop`
+    /// releases skip locking `release`. Synchronized with `state` unlock via
+    /// `SeqCst` fence/RMW so no deadline waiter can miss a wake.
+    waiting_count: AtomicUsize,
     /// Notified as a hold ends, once the gate is back, where a taker waits by
     /// a deadline.
     freed: Condvar,
@@ -177,6 +181,7 @@ pub(super) struct GateHold<'g, T: Stanced> {
 /// What wakes the takers waiting for a gate by a deadline, as a hold's last
 /// field to drop.
 struct FreedOnDrop<'g> {
+    waiting_count: &'g AtomicUsize,
     release: &'g Mutex<Released>,
     freed: &'g Condvar,
 }
@@ -184,11 +189,16 @@ struct FreedOnDrop<'g> {
 impl Drop for FreedOnDrop<'_> {
     /// Wake every taker waiting by a deadline, where one waits.
     ///
-    /// It takes the lock that counts those takers, and a taker counts itself
-    /// under that lock before it tries the gate, so a hold that ends after a
-    /// taker found the gate taken finds that taker counted and wakes it. It
-    /// reads through a poison, because it runs on an unwinding thread too.
+    /// This drops immediately after `GateHold::guard` unlocks `state`. A
+    /// `SeqCst` fence orders that unlock before reading `waiting_count`,
+    /// pairing with the `SeqCst` increment `lock_until` performs before its
+    /// post-registration `state.try_lock()`, so the uncontended fast path
+    /// avoids locking `release` without ever losing a wake.
     fn drop(&mut self) {
+        fence(Ordering::SeqCst);
+        if self.waiting_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut released = self.release.lock().unwrap_or_else(PoisonError::into_inner);
         if released.waiting > 0 {
             released.ended = released.ended.wrapping_add(1);
@@ -235,6 +245,7 @@ impl<T> EntryGate<T> {
             taken: AtomicU64::new(0),
             signal: Arc::new(StanceSignal::default()),
             release: Mutex::new(Released::default()),
+            waiting_count: AtomicUsize::new(0),
             freed: Condvar::new(),
             deferred: Mutex::new(Vec::new()),
             has_deferred: AtomicBool::new(false),
@@ -356,8 +367,35 @@ impl<T: Stanced> EntryGate<T> {
     /// without blocking under it, and a hold's end wakes it once the gate is
     /// back.
     pub(super) fn lock_until(&self, deadline: Instant) -> Option<LockResult<GateHold<'_, T>>> {
+        // Fast path: when the gate is free, take it without touching `release`.
+        match self.state.try_lock() {
+            Ok(guard) => {
+                self.taken.fetch_add(1, Ordering::Relaxed);
+                return Some(Ok(self.hold(guard)));
+            }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                self.taken.fetch_add(1, Ordering::Relaxed);
+                return Some(Err(PoisonError::new(self.hold(poisoned.into_inner()))));
+            }
+            Err(TryLockError::WouldBlock) => {}
+        }
+        struct WaitingGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaitingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
         let mut released = self.release.lock().unwrap_or_else(PoisonError::into_inner);
         released.waiting += 1;
+        // Symmetric fence-fence Dekker ordering: this `SeqCst` fence after
+        // incrementing `waiting_count` pairs with `FreedOnDrop::drop`'s
+        // `SeqCst` fence after unlocking `state`, guaranteeing either the
+        // holder observes `waiting_count > 0` or the `try_lock` below observes
+        // the unlocked mutex even when `Mutex::try_lock` uses non-`SeqCst`
+        // failure ordering.
+        self.waiting_count.fetch_add(1, Ordering::Relaxed);
+        let _waiting_guard = WaitingGuard(&self.waiting_count);
+        fence(Ordering::SeqCst);
         let taken = loop {
             match self.state.try_lock() {
                 Ok(guard) => break Some(Ok(guard)),
@@ -383,6 +421,7 @@ impl<T: Stanced> EntryGate<T> {
             }
         };
         released.waiting -= 1;
+        drop(_waiting_guard);
         drop(released);
         let taken = taken?;
         self.taken.fetch_add(1, Ordering::Relaxed);
@@ -470,6 +509,7 @@ impl<T: Stanced> EntryGate<T> {
             opened: guard.stance(),
             guard,
             _freed: FreedOnDrop {
+                waiting_count: &self.waiting_count,
                 release: &self.release,
                 freed: &self.freed,
             },
@@ -648,5 +688,28 @@ mod tests {
             reading.holds_ended, 3,
             "a write over a free gate ran under no hold of its own"
         );
+    }
+
+    /// **Stress test for the atomic `waiting_count` fast path**: concurrent
+    /// uncontended and bounded-deadline takers must never lose a wake.
+    #[test]
+    fn atomic_fast_path_never_loses_a_deadline_wake_under_contention() {
+        let gate = EntryGate::new(Dial::default());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        let held = gate
+                            .lock_until(Instant::now() + Duration::from_secs(5))
+                            .expect("bounded take timed out — lost wake")
+                            .expect("gate poisoned");
+                        std::thread::yield_now();
+                        drop(held);
+                    }
+                });
+            }
+        });
+        assert_eq!(gate.waiting_count.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.times_taken(), 800);
     }
 }

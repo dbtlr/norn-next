@@ -363,6 +363,7 @@ impl ProductionEntryOps {
             &mut attachment.store,
             &attachment.covered_root,
             &exclusions,
+            Some(&attachment.rolling.vault),
             &healing,
             publisher,
             attachment.subscription.as_ref(),

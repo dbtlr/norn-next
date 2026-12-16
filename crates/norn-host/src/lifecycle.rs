@@ -7,7 +7,8 @@ use std::panic::AssertUnwindSafe;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::task::{Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -716,6 +717,11 @@ pub trait EntryOps: Send + Sync + 'static {
             self.maintain(name, attachment).map(|()| true)
         })
     }
+
+    /// Install the dispatcher's wake handle so watcher batch handoffs can wake
+    /// the lifecycle poll loop immediately instead of waiting for the next
+    /// `watch_poll_interval` tick.
+    fn set_watch_waker(&self, _waker: Waker) {}
 
     fn rolling_heal(&self, _: &Self::Attachment) -> Option<norn_wire::RollingHealStatus> {
         None
@@ -1456,6 +1462,10 @@ struct Entry<A: SnapshotSource> {
     gate: EntryGate<EntryState<A>>,
 }
 
+/// Host-level callback notified with a vault's name after an entry gate drops
+/// whenever that vault's readiness stance changed.
+pub type StanceListener = Arc<dyn Fn(&VaultName) + Send + Sync>;
+
 impl<A: SnapshotSource> Entry<A> {
     /// An entry serving `registration` and holding nothing, which is what a
     /// vault the host has never attached stands at, its claim standing at
@@ -1465,11 +1475,13 @@ impl<A: SnapshotSource> Entry<A> {
         epoch: u64,
         storage: CanonicalStoreObservation,
         wake: BackgroundWake,
+        stance_listener: Arc<Mutex<Option<StanceListener>>>,
     ) -> Self {
         let vault = registration.name.clone();
         Self {
             registration,
             gate: EntryGate::new(EntryState {
+                vault: vault.clone(),
                 trust: TrustState::Unattached,
                 initial_attach_started: false,
                 initial_loading_candidate: storage == CanonicalStoreObservation::Absent,
@@ -1502,6 +1514,8 @@ impl<A: SnapshotSource> Entry<A> {
                 recovery_awaits_a_change_from: None,
                 identity_refused: None,
                 claim: Claim::starting_at(epoch, wake),
+                stance_listener,
+                notify_stance_moved: false,
                 background_due: None,
                 #[cfg(test)]
                 stance_wakes: 0,
@@ -1526,10 +1540,15 @@ impl<A: SnapshotSource> Entry<A> {
 }
 
 struct EntryState<A: SnapshotSource> {
+    vault: VaultName,
     /// How many wakes a return of the read stance from refuse sent, so a case
     /// can tell that wake from any other the scheduler counts.
     #[cfg(test)]
     stance_wakes: u64,
+    /// Shared host-level listener signalled after releasing the gate whenever
+    /// this entry's stance changes.
+    stance_listener: Arc<Mutex<Option<StanceListener>>>,
+    notify_stance_moved: bool,
     initial_attach_started: bool,
     initial_loading_candidate: bool,
     /// The from-zero build this entry's early reads are admitted against, or
@@ -1973,14 +1992,39 @@ struct ReadStanding {
     construction_revision: u64,
 }
 
+#[derive(Default)]
+struct NotifyStanceOnDrop(Option<(StanceListener, VaultName)>);
+
+impl Drop for NotifyStanceOnDrop {
+    fn drop(&mut self) {
+        if let Some((listener, vault)) = self.0.take() {
+            listener(&vault);
+        }
+    }
+}
+
 impl<A: SnapshotSource> Stanced for EntryState<A> {
     type Stance = ReadStanding;
-    type AfterHold = (Vec<Arc<A::Reader>>, Vec<<A::Reader as ReadSource>::Turn>);
+    type AfterHold = (
+        Vec<Arc<A::Reader>>,
+        Vec<<A::Reader as ReadSource>::Turn>,
+        NotifyStanceOnDrop,
+    );
 
     fn take_after_hold(&mut self) -> Self::AfterHold {
+        let notify = if std::mem::take(&mut self.notify_stance_moved) {
+            self.stance_listener
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .map(|listener| (listener, self.vault.clone()))
+        } else {
+            None
+        };
         (
             std::mem::take(&mut self.retired_readers),
             std::mem::take(&mut self.retired_turns),
+            NotifyStanceOnDrop(notify),
         )
     }
 
@@ -1996,8 +2040,12 @@ impl<A: SnapshotSource> Stanced for EntryState<A> {
     /// A publication that returns the entry's read stance from refuse to
     /// serve or settle — a recovery that did not rebuild among them — wakes
     /// the background scheduler, so the engine of an idle vault resumes its
-    /// owed work without waiting for a commit.
+    /// owed work without waiting for a commit. Any stance change also wakes
+    /// the host-level stance waker (after releasing the gate) so external
+    /// waiters such as `norn-serve`'s warming retry loop do not sleep through
+    /// a readiness transition.
     fn stance_moved(&mut self, opened: ReadStanding) {
+        self.notify_stance_moved = true;
         if opened.stance == ReadStance::Refuse && self.read_stance() != ReadStance::Refuse {
             self.claim.wake_background();
             #[cfg(test)]
@@ -4527,7 +4575,7 @@ fn dispatch_taken_job<O: EntryOps>(
 ///   where the queue has room, and a later tick's where it is full, since a
 ///   full queue refuses the retry's send and leaves the marker standing.
 /// - An unwind inside one entry's poll is caught per entry in
-///   [`poll_watchers`], which reclaims the claim it held; the catch here
+///   [`poll_watcher_entries`], which reclaims the claim it held; the catch here
 ///   answers for the rest of that step.
 /// - The retry leaves every marker it did not reach standing for the next
 ///   tick's retry. A send gives its queue slot back on every exit that did not
@@ -4544,11 +4592,13 @@ fn dispatch_taken_job<O: EntryOps>(
 /// keeps no account of its own faults.
 fn dispatcher_tick<O: EntryOps>(shared: &Arc<Shared<O>>, now: Instant) {
     run_dispatcher_step(|| shared.ops.trim_readers(now));
+    // Share one ServingSet snapshot across all three passes in this tick.
+    let entries = shared.entries.snapshot();
     run_dispatcher_step(|| {
-        let _ = reap_idle_shared(shared, now);
+        let _ = reap_idle_entries(shared, &entries, now);
     });
-    run_dispatcher_step(|| poll_watchers(shared));
-    run_dispatcher_step(|| retry_pending_dispatches(shared));
+    run_dispatcher_step(|| poll_watcher_entries(shared, &entries));
+    run_dispatcher_step(|| retry_pending_entries(shared, &entries));
 }
 
 /// Run one step of [`dispatcher_tick`], catching an unwind out of it.
@@ -4560,16 +4610,25 @@ fn run_dispatcher_step(step: impl FnOnce()) {
 /// channel and none in flight: a dispatch a full queue refused left the job
 /// there, as did a read's dispatch that found the entry gate held, and this is
 /// what sends it once the queue has room and the gate is free.
+#[cfg(test)]
 fn retry_pending_dispatches<O: EntryOps>(shared: &Arc<Shared<O>>) {
+    let entries = shared.entries.snapshot();
+    retry_pending_entries(shared, &entries);
+}
+
+fn retry_pending_entries<O: EntryOps>(
+    shared: &Arc<Shared<O>>,
+    entries: &[Arc<Entry<O::Attachment>>],
+) {
     #[cfg(test)]
     if shared.panic_in_dispatch_retry.swap(false, Ordering::SeqCst) {
         panic!("the retry of refused dispatches unwound before sending any");
     }
-    for entry in shared.entries.snapshot() {
+    for entry in entries {
         if entry.gate.is_poisoned() {
             continue;
         }
-        let _ = dispatch_pending(shared, &entry);
+        let _ = dispatch_pending(shared, entry);
     }
 }
 
@@ -5120,10 +5179,78 @@ struct Shared<O: EntryOps> {
     registration_gate: Mutex<()>,
 }
 
+/// Scale queue depth with multi-slot worker pools so bursty dispatches across
+/// vaults do not bounce into the 50 ms retry tick; single-slot pools keep
+/// capacity 1 so single-worker backpressure stays exact.
+fn job_channel_capacity(worker_slots: usize) -> usize {
+    if worker_slots == 1 {
+        1
+    } else {
+        worker_slots.saturating_mul(4)
+    }
+}
+
+/// Wake and shutdown signal for the lifecycle dispatcher thread.
+#[derive(Default)]
+struct DispatcherWake {
+    state: Mutex<DispatcherSignal>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct DispatcherSignal {
+    woken: bool,
+    stopping: bool,
+}
+
+impl Wake for DispatcherWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.woken = true;
+        drop(state);
+        self.ready.notify_one();
+    }
+}
+
+impl DispatcherWake {
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.stopping = true;
+        drop(state);
+        self.ready.notify_all();
+    }
+
+    /// Wait up to `timeout` for a watcher wake or stop signal. Returns `false`
+    /// when the dispatcher should exit.
+    fn wait_turn(&self, timeout: Duration) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.stopping {
+            return false;
+        }
+        if state.woken {
+            state.woken = false;
+            return true;
+        }
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, timeout, |state| !state.stopping && !state.woken)
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.stopping {
+            return false;
+        }
+        state.woken = false;
+        true
+    }
+}
+
 pub struct Host<O: EntryOps> {
     shared: Arc<Shared<O>>,
     workers: Vec<thread::JoinHandle<()>>,
-    dispatcher_stop: mpsc::Sender<()>,
+    dispatcher_wake: Arc<DispatcherWake>,
     dispatcher: Option<thread::JoinHandle<()>>,
     scheduler: Option<thread::JoinHandle<()>>,
     /// The background lane's threads.
@@ -5681,7 +5808,7 @@ impl<'g, O: EntryOps> AcquisitionOutsideTheGate<'g, O> {
 impl<O: EntryOps> Drop for Host<O> {
     fn drop(&mut self) {
         self.shared.shutting_down.store(true, Ordering::SeqCst);
-        let _ = self.dispatcher_stop.send(());
+        self.dispatcher_wake.stop();
         let dispatcher = self.dispatcher.take();
         self.shared.scheduler.stop();
         let scheduler = self.scheduler.take();
@@ -6212,8 +6339,10 @@ impl<O: EntryOps> Host<O> {
         // once, while no attach of this host can want it. That window is
         // accepted rather than closed.
         ops.sweep_unregistered(&registered);
-        let (jobs, receiver) = mpsc::sync_channel(policy.worker_slots);
+        let (jobs, receiver) = mpsc::sync_channel(job_channel_capacity(policy.worker_slots));
         let receiver = Arc::new(Mutex::new(receiver));
+        let dispatcher_wake = Arc::new(DispatcherWake::default());
+        ops.set_watch_waker(Waker::from(Arc::clone(&dispatcher_wake)));
         let shared = Arc::new(Shared {
             entries,
             ops: Arc::new(ops),
@@ -6266,14 +6395,10 @@ impl<O: EntryOps> Host<O> {
                 }
             }));
         }
-        let (dispatcher_stop, stop) = mpsc::channel();
         let dispatcher_shared = Arc::downgrade(&shared);
+        let dispatcher_wait = Arc::clone(&dispatcher_wake);
         let dispatcher = thread::spawn(move || {
-            loop {
-                match stop.recv_timeout(policy.watch_poll_interval) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                }
+            while dispatcher_wait.wait_turn(policy.watch_poll_interval) {
                 let Some(shared) = dispatcher_shared.upgrade() else {
                     break;
                 };
@@ -6287,13 +6412,20 @@ impl<O: EntryOps> Host<O> {
         Ok(Self {
             shared,
             workers,
-            dispatcher_stop,
+            dispatcher_wake,
             dispatcher: Some(dispatcher),
             scheduler: Some(scheduler),
             lanes,
             #[cfg(feature = "evidence")]
             requests: crate::request_tally::RequestEvidence::default(),
         })
+    }
+
+    /// Install a listener signalled with the vault name whenever a served
+    /// vault changes readiness stance, so callers such as `norn-serve` can
+    /// wake matching warming retries without waking unrelated vaults.
+    pub fn set_stance_listener(&self, listener: StanceListener) {
+        self.shared.entries.set_stance_listener(listener);
     }
 
     /// Where one entry stands: the trust state it answers with, or the refusal
@@ -7944,8 +8076,17 @@ impl<R: ReadSource> HoldOpening<R> {
 /// send. An entry whose gate is poisoned is passed by, as
 /// [`dispatcher_tick`] states.
 fn reap_idle_shared<O: EntryOps>(shared: &Arc<Shared<O>>, now: Instant) -> Result<(), HostError> {
+    let entries = shared.entries.snapshot();
+    reap_idle_entries(shared, &entries, now)
+}
+
+fn reap_idle_entries<O: EntryOps>(
+    shared: &Arc<Shared<O>>,
+    snapshot: &[Arc<Entry<O::Attachment>>],
+    now: Instant,
+) -> Result<(), HostError> {
     let mut entries = Vec::new();
-    for entry in shared.entries.snapshot() {
+    for entry in snapshot {
         if entry.gate.is_poisoned() {
             continue;
         }
@@ -7957,7 +8098,7 @@ fn reap_idle_shared<O: EntryOps>(shared: &Arc<Shared<O>>, now: Instant) -> Resul
             state.detach_due = true;
             if schedule_due_detach(&mut state, entry.name()).is_some() {
                 drop(state);
-                entries.push(entry);
+                entries.push(Arc::clone(entry));
             }
         }
     }
@@ -7982,9 +8123,17 @@ fn reap_idle_shared<O: EntryOps>(shared: &Arc<Shared<O>>, now: Instant) -> Resul
 /// whole step by [`dispatcher_tick`], and an entry whose gate is poisoned is
 /// passed by, as that tick states, so the dispatcher thread — which is also
 /// what reaps idle entries and retries refused dispatches — goes on ticking.
+#[cfg(test)]
 fn poll_watchers<O: EntryOps>(shared: &Arc<Shared<O>>) {
-    for entry in shared.entries.snapshot() {
-        let entry = &entry;
+    let entries = shared.entries.snapshot();
+    poll_watcher_entries(shared, &entries);
+}
+
+fn poll_watcher_entries<O: EntryOps>(
+    shared: &Arc<Shared<O>>,
+    entries: &[Arc<Entry<O::Attachment>>],
+) {
+    for entry in entries {
         if entry.gate.is_poisoned() {
             continue;
         }
@@ -18574,15 +18723,31 @@ mod tests {
             attach
         };
 
+        // Fill the channel until exactly one free slot remains beside the
+        // re-armed attach: the channel holds `job_channel_capacity(2)` jobs,
+        // and the re-armed attach occupies one slot, so filling the rest down
+        // to one spare slot guarantees that an erroneous duplicate send from
+        // `dispatch_pending` consumes the final slot and makes the probe below
+        // fail, while correct suppression leaves that slot open.
+        {
+            let jobs = host.shared.jobs.lock().unwrap();
+            let sender = jobs.as_ref().expect("the host is running");
+            for _ in 0..(job_channel_capacity(2) - 2) {
+                sender
+                    .try_send(Job::Reconcile(VaultName::new("d").unwrap(), attach))
+                    .expect("room remains beside the re-armed attach before filling");
+            }
+        }
+
         dispatch_pending(&host.shared, &entry).unwrap();
         assert!(
             entry.gate.lock().unwrap().claim.marker().is_some(),
             "nothing is scheduled against the entry, so the tick read no marker"
         );
-        // The room left in the channel is what says the tick sent nothing. The
-        // re-armed attach is the one job in it, so a second send would have
-        // taken the room this job finds; the name it carries is served by no
-        // entry, so the worker that reaches it answers nothing.
+        // The single slot left open before `dispatch_pending` is what says the
+        // tick sent nothing: a second send would have taken the room this probe
+        // finds, and the name it carries is served by no entry, so the worker
+        // that reaches it answers nothing.
         let room = {
             let jobs = host.shared.jobs.lock().unwrap();
             jobs.as_ref()
@@ -21633,7 +21798,7 @@ mod tests {
             },
         )
         .unwrap();
-        host.dispatcher_stop.send(()).unwrap();
+        host.dispatcher_wake.stop();
         host.dispatcher.take().unwrap().join().unwrap();
         let a = host.demand(&names[0]).unwrap();
         wait_for_flag("a_started", &ops.a_started);

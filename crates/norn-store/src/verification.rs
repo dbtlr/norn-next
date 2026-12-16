@@ -58,12 +58,13 @@
 //! from-zero build closes with ([`crate::Store::verify_integrity`]) runs every
 //! check on the store's writer, which that build holds anyway. The periodic
 //! verification runs through a [`VerificationSource`] and never holds the
-//! writer: the read-only checks over one write-ahead-log snapshot of a
-//! read-only connection of its own, then a `VACUUM INTO` through another
-//! read-only connection that writes a copy of the store beside it, and the
-//! full-text check on that copy. The copy is the store as one snapshot reads
-//! it, so a verdict about the copy's index is a verdict about the store
-//! lifetime the copy was taken from.
+//! writer: the read-only checks over short write-ahead-log snapshots of a
+//! read-only connection of its own (releasing between independent checks and
+//! sub-fingerprint pages so WAL checkpoints advance), then a `VACUUM INTO`
+//! through another read-only connection that writes a copy of the store beside
+//! it, and the full-text check on that copy. The copy is the store as one
+//! snapshot reads it, so a verdict about the copy's index is a verdict about
+//! the store lifetime the copy was taken from.
 //!
 //! **Every check classifies a failure the one way.** Only a driver error that
 //! describes the file's own contents, or a check that finds the contents
@@ -94,6 +95,20 @@ use crate::store::Store;
 /// the reading costs nothing a scan would notice.
 const STOP_MARK_INTERVAL: i32 = 1_000;
 
+/// How many documents each snapshot of the chunked sub-fingerprint recompute
+/// hashes before releasing its WAL read mark so checkpoints can advance.
+const SUB_FINGERPRINT_PAGE: usize = 256;
+
+/// Sub-fingerprint recompute query for the first page (in `documents_path` order).
+const SUB_FINGERPRINT_FIRST_SQL: &str =
+    "SELECT path, body, body_hash, frontmatter, frontmatter_projection_hash
+     FROM documents ORDER BY path LIMIT ?1";
+
+/// Sub-fingerprint recompute query for subsequent pages after `path > ?1`.
+const SUB_FINGERPRINT_AFTER_SQL: &str =
+    "SELECT path, body, body_hash, frontmatter, frontmatter_projection_hash
+     FROM documents WHERE path > ?1 ORDER BY path LIMIT ?2";
+
 /// The disjointness check: tombstones standing at a path that holds a
 /// document row.
 ///
@@ -110,8 +125,8 @@ pub(crate) const DISJOINTNESS_SQL: &str =
 /// What a [`VerificationSource`]'s verification came to.
 #[derive(Debug)]
 pub enum Verification {
-    /// Every check passed: the read-only checks over one snapshot of the
-    /// store, and the full-text check over a copy of it.
+    /// Every check passed: the read-only checks over the store's snapshots,
+    /// and the full-text check over a copy of it.
     Sound,
     /// The verification was stopped before it reached a verdict. It says
     /// nothing about the store, damage least of all.
@@ -127,8 +142,8 @@ pub enum Verification {
 /// [`VerificationSource::verify`] hands it to its caller's hook.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VerificationPoint {
-    /// Before a statement of the read-only checks. The snapshot they share is
-    /// open from the first statement on.
+    /// Before a statement of the read-only checks. Each independent check
+    /// group runs in a short WAL snapshot that closes before the next begins.
     Check,
     /// Before a row the sub-fingerprint recompute reads.
     Row,
@@ -193,9 +208,8 @@ impl Checks<'_> {
             .map_err(|error| error::sql(operation, error))?)
     }
 
-    /// The full-text config, the pages and the foreign keys: the checks the
-    /// whole verification asks ahead of the full-text check.
-    fn pages_and_keys(&mut self) -> Result<(), Halt> {
+    /// The full-text config and the database pages check (`PRAGMA integrity_check`).
+    fn config_and_pages(&mut self) -> Result<(), Halt> {
         // First, because the page check below reads the full-text index too
         // and, on a connection that has not cached the config, fails on a
         // damaged one with the same unclassified error.
@@ -212,7 +226,11 @@ impl Checks<'_> {
         if report != "ok" {
             return Err(StoreError::Damaged { what: report }.into());
         }
+        Ok(())
+    }
 
+    /// The foreign-key check (`pragma_foreign_key_check`).
+    fn foreign_keys(&mut self) -> Result<(), Halt> {
         let orphans = {
             #[cfg(feature = "induced-failure")]
             let _timing = norn_db::profiling::span("verify.foreign_keys");
@@ -228,6 +246,13 @@ impl Checks<'_> {
             .into());
         }
         Ok(())
+    }
+
+    /// The full-text config, the pages and the foreign keys: the checks the
+    /// whole verification asks ahead of the full-text check.
+    fn pages_and_keys(&mut self) -> Result<(), Halt> {
+        self.config_and_pages()?;
+        self.foreign_keys()
     }
 
     /// The full-text index's config: a `version` row holding the format
@@ -267,9 +292,8 @@ impl Checks<'_> {
         Ok(())
     }
 
-    /// The read-only checks the whole verification asks after the full-text
-    /// check.
-    fn rows(&mut self) -> Result<(), Halt> {
+    /// Frontmatter JSON validity and closed column vocabularies.
+    fn frontmatter_and_vocabularies(&mut self) -> Result<(), Halt> {
         let unreadable = self.count(
             "SELECT count(*) FROM documents
              WHERE frontmatter IS NOT NULL AND json_valid(frontmatter) = 0",
@@ -340,7 +364,12 @@ impl Checks<'_> {
                 .into());
             }
         }
+        Ok(())
+    }
 
+    /// Findings-to-`finding_rules` key alignment and `rule_sets` consistency
+    /// (must share one snapshot).
+    fn findings_and_rule_sets(&mut self) -> Result<(), Halt> {
         // A rule row carries its finding's key so a validate by rule seeks it
         // in the findings' order; a copy that disagrees with its finding
         // would page that finding under another kind, severity or place.
@@ -357,8 +386,12 @@ impl Checks<'_> {
             }
             .into());
         }
-        self.rule_sets()?;
+        self.rule_sets()
+    }
 
+    /// Pillar disjointness (`documents` vs `tombstones`) and content-quarantine
+    /// finding alignment (must share one snapshot).
+    fn pillars_and_quarantines(&mut self) -> Result<(), Halt> {
         let undead = self.count(DISJOINTNESS_SQL, "checking the pillars are disjoint")?;
         if undead != 0 {
             return Err(StoreError::Damaged {
@@ -388,7 +421,15 @@ impl Checks<'_> {
             }
             .into());
         }
+        Ok(())
+    }
 
+    /// The read-only checks the whole verification asks after the full-text
+    /// check.
+    fn rows(&mut self) -> Result<(), Halt> {
+        self.frontmatter_and_vocabularies()?;
+        self.findings_and_rule_sets()?;
+        self.pillars_and_quarantines()?;
         self.recompute_the_sub_fingerprints()
     }
 
@@ -486,29 +527,31 @@ impl Checks<'_> {
         Ok(())
     }
 
-    /// Recompute every document's sub-fingerprints from the columns they are
-    /// hashes of, and report the first row that disagrees.
-    ///
-    /// One row at a time, and nothing accumulates: a body is read, hashed and
-    /// dropped before the next row is asked for, so the check costs the widest
-    /// document rather than the table. A stop is met before each row, so a
-    /// stopped recompute ends within one document's hash.
-    fn recompute_the_sub_fingerprints(&mut self) -> Result<(), Halt> {
-        #[cfg(feature = "induced-failure")]
-        let _timing = norn_db::profiling::span("verify.sub_fingerprints");
+    /// Recompute one bounded page of sub-fingerprints in `documents_path`
+    /// order, one row at a time so memory stays O(one document). Returns
+    /// `Some(last_path)` when a full page was read and another page may follow.
+    fn recompute_sub_fingerprint_page(
+        &mut self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Option<String>, Halt> {
         let operation = "recomputing a document's sub-fingerprints";
-        self.point()?;
-        crate::counters::count_prepare_uncached();
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT path, body, body_hash, frontmatter, frontmatter_projection_hash
-                 FROM documents WHERE body IS NOT NULL",
-            )
-            .map_err(|error| error::sql(operation, error))?;
-        let mut rows = statement
-            .query([])
-            .map_err(|error| error::sql(operation, error))?;
+        let mut statement = match after {
+            None => self
+                .connection
+                .prepare_cached(SUB_FINGERPRINT_FIRST_SQL)
+                .map_err(|error| error::sql(operation, error))?,
+            Some(_) => self
+                .connection
+                .prepare_cached(SUB_FINGERPRINT_AFTER_SQL)
+                .map_err(|error| error::sql(operation, error))?,
+        };
+        crate::counters::count_prepare_cached();
+        let mut rows = match after {
+            None => statement.query(norn_db::rusqlite::params![limit as i64]),
+            Some(cursor) => statement.query(norn_db::rusqlite::params![cursor, limit as i64]),
+        }
+        .map_err(|error| error::sql(operation, error))?;
         let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RecomputedRow> {
             Ok((
                 row.get(0)?,
@@ -518,36 +561,61 @@ impl Checks<'_> {
                 row.get(4)?,
             ))
         };
-        loop {
-            point(self.mark, self.between, VerificationPoint::Row)?;
-            let Some(row) = rows.next().map_err(|error| error::sql(operation, error))? else {
-                return Ok(());
-            };
+        let mut seen = 0usize;
+        let mut last_path = None;
+        while let Some(row) = rows.next().map_err(|error| error::sql(operation, error))? {
+            seen += 1;
             let (path, body, body_hash, frontmatter, projection_hash) =
                 read(row).map_err(|error| error::sql(operation, error))?;
-            if hash::sub_fingerprint(&body) != body_hash {
-                return Err(StoreError::Damaged {
-                    what: format!("`{path}` records a body hash its stored body does not produce"),
+            if let Some(body) = body {
+                point(self.mark, self.between, VerificationPoint::Row)?;
+                let body_agrees = body_hash
+                    .as_deref()
+                    .is_some_and(|recorded| hash::sub_fingerprint(&body) == recorded);
+                if !body_agrees {
+                    return Err(StoreError::Damaged {
+                        what: format!(
+                            "`{path}` records a body hash its stored body does not produce"
+                        ),
+                    }
+                    .into());
                 }
-                .into());
+                let agrees = match (&frontmatter, &projection_hash) {
+                    (None, None) => true,
+                    (Some(projection), Some(recorded)) => {
+                        hash::sub_fingerprint(projection) == *recorded
+                    }
+                    // The `CHECK` on the table refuses this pair, so reaching it is
+                    // damage rather than a shape a write produces.
+                    (Some(_), None) | (None, Some(_)) => false,
+                };
+                if !agrees {
+                    return Err(StoreError::Damaged {
+                        what: format!(
+                            "`{path}` records a frontmatter projection hash its stored projection \
+                             does not produce"
+                        ),
+                    }
+                    .into());
+                }
             }
-            let agrees = match (&frontmatter, &projection_hash) {
-                (None, None) => true,
-                (Some(projection), Some(recorded)) => {
-                    hash::sub_fingerprint(projection) == *recorded
-                }
-                // The `CHECK` on the table refuses this pair, so reaching it is
-                // damage rather than a shape a write produces.
-                (Some(_), None) | (None, Some(_)) => false,
-            };
-            if !agrees {
-                return Err(StoreError::Damaged {
-                    what: format!(
-                        "`{path}` records a frontmatter projection hash its stored projection does \
-                         not produce"
-                    ),
-                }
-                .into());
+            last_path = Some(path);
+        }
+        Ok((seen == limit).then_some(last_path).flatten())
+    }
+
+    /// Recompute every document's sub-fingerprints from the columns they are
+    /// hashes of, and report the first row that disagrees (whole-connection
+    /// path used by `Store::verify_integrity`).
+    fn recompute_the_sub_fingerprints(&mut self) -> Result<(), Halt> {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_db::profiling::span("verify.sub_fingerprints");
+        self.point()?;
+        let mut after: Option<String> = None;
+        loop {
+            match self.recompute_sub_fingerprint_page(after.as_deref(), SUB_FINGERPRINT_PAGE)? {
+                Some(next) => after = Some(next),
+                None => return Ok(()),
             }
         }
     }
@@ -555,7 +623,13 @@ impl Checks<'_> {
 
 /// One row the sub-fingerprint recompute reads: the path a failure names, then
 /// each hashed column beside the hash it has to produce.
-type RecomputedRow = (String, String, String, Option<String>, Option<String>);
+type RecomputedRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn quoted<'a>(values: impl Iterator<Item = &'a str>) -> String {
     values
@@ -803,8 +877,10 @@ impl VerificationSource {
     /// Run every check of the verification without holding the store's
     /// writer, and report the first failure.
     ///
-    /// 1. The read-only checks, in the whole verification's order, over one
-    ///    snapshot of a read-only connection of the source's own.
+    /// 1. The read-only checks, in the whole verification's order, over short
+    ///    snapshots of a read-only connection of the source's own, releasing
+    ///    between independent checks and sub-fingerprint chunks so WAL
+    ///    checkpoints can advance.
     /// 2. A `VACUUM INTO` through a second read-only connection, which writes
     ///    a copy of the store, as one snapshot reads it, beside the store.
     /// 3. The full-text check on the copy, through a connection to the copy
@@ -855,7 +931,35 @@ impl VerificationSource {
         .into())
     }
 
-    /// The read-only checks over one snapshot of a connection of their own.
+    /// Run one independent read-only check step inside a short WAL snapshot,
+    /// releasing the snapshot immediately afterward so WAL checkpoints advance
+    /// between checks.
+    fn in_snapshot<T>(
+        &self,
+        database: &mut norn_db::Database,
+        between: &mut dyn FnMut(VerificationPoint),
+        run: impl FnOnce(&mut Checks<'_>) -> Result<T, Halt>,
+    ) -> Result<T, Halt> {
+        database.open_snapshot().map_err(StoreError::from)?;
+        let mut checks = Checks {
+            connection: database.connection(),
+            mark: Some(&self.mark),
+            between,
+        };
+        let result = run(&mut checks);
+        crate::counters::observe_verification_wal_bytes(norn_db::wal_bytes(&self.path));
+        let closed = database.close_snapshot().map_err(StoreError::from);
+        match (result, closed) {
+            (Err(halt), _) => Err(halt),
+            (Ok(_), Err(error)) => Err(error.into()),
+            (Ok(value), Ok(())) => Ok(value),
+        }
+    }
+
+    /// The read-only checks on a connection of their own, releasing and
+    /// re-establishing WAL snapshots between independent checks and between
+    /// bounded chunks of sub-fingerprint recomputation so concurrent writers
+    /// can checkpoint the WAL without being pinned for the whole pass.
     fn read_only_checks(&self, between: &mut dyn FnMut(VerificationPoint)) -> Result<(), Halt> {
         #[cfg(feature = "induced-failure")]
         let _timing = norn_db::profiling::span("verify.read_only");
@@ -864,15 +968,33 @@ impl VerificationSource {
             norn_db::open_read_only_to_verify(&self.path).map_err(StoreError::from)?;
         self.same_lifetime(&database)?;
         let armed = arm(&self.mark, database.connection())?;
-        database.open_snapshot().map_err(StoreError::from)?;
-        let mut checks = Checks {
-            connection: database.connection(),
-            mark: Some(&self.mark),
-            between,
-        };
-        let checked = checks.pages_and_keys().and_then(|()| checks.rows());
-        crate::counters::observe_verification_wal_bytes(norn_db::wal_bytes(&self.path));
-        let _ = database.close_snapshot();
+        let checked = (|| -> Result<(), Halt> {
+            self.in_snapshot(&mut database, between, |checks| checks.config_and_pages())?;
+            self.in_snapshot(&mut database, between, |checks| checks.foreign_keys())?;
+            self.in_snapshot(&mut database, between, |checks| {
+                checks.frontmatter_and_vocabularies()
+            })?;
+            self.in_snapshot(&mut database, between, |checks| {
+                checks.findings_and_rule_sets()
+            })?;
+            self.in_snapshot(&mut database, between, |checks| {
+                checks.pillars_and_quarantines()
+            })?;
+            #[cfg(feature = "induced-failure")]
+            let _sub_timing = norn_db::profiling::span("verify.sub_fingerprints");
+            point(Some(&self.mark), between, VerificationPoint::Check)?;
+            let mut after: Option<String> = None;
+            loop {
+                let next = self.in_snapshot(&mut database, between, |checks| {
+                    checks.recompute_sub_fingerprint_page(after.as_deref(), SUB_FINGERPRINT_PAGE)
+                })?;
+                match next {
+                    Some(cursor) => after = Some(cursor),
+                    None => break,
+                }
+            }
+            Ok(())
+        })();
         drop(armed);
         checked
     }
@@ -955,6 +1077,54 @@ mod tests {
         assert_eq!(
             details[1], "SEARCH tombstones USING COVERING INDEX tombstones_path (path=?)",
             "each document does not seek its death by path: {details:?}"
+        );
+    }
+
+    /// **The chunked sub-fingerprint query walks `documents_path` in order
+    /// without a temporary B-tree.**
+    #[test]
+    fn sub_fingerprint_pages_walk_documents_path_without_temp_btree() {
+        use crate::{DerivationVersion, StoredPathOrder};
+        let scratch = norn_testkit::scratch::Scratch::new("sub-fingerprint-plan");
+        let store = Store::open_throwaway(
+            scratch.join("store.sqlite3"),
+            StoredPathOrder::Sensitive,
+            DerivationVersion::new(1),
+        )
+        .unwrap();
+        let first = store
+            .database
+            .emitted_plan(
+                SUB_FINGERPRINT_FIRST_SQL,
+                norn_db::rusqlite::params![256_i64],
+            )
+            .unwrap();
+        let first_details: Vec<&str> = first
+            .steps
+            .iter()
+            .map(|step| step.detail.as_str())
+            .collect();
+        assert_eq!(
+            first_details,
+            vec!["SCAN documents USING INDEX documents_path"],
+            "{first_details:?}"
+        );
+        let after = store
+            .database
+            .emitted_plan(
+                SUB_FINGERPRINT_AFTER_SQL,
+                norn_db::rusqlite::params!["a.md", 256_i64],
+            )
+            .unwrap();
+        let after_details: Vec<&str> = after
+            .steps
+            .iter()
+            .map(|step| step.detail.as_str())
+            .collect();
+        assert_eq!(
+            after_details,
+            vec!["SEARCH documents USING INDEX documents_path (path>?)"],
+            "{after_details:?}"
         );
     }
 
