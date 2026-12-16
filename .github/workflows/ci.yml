@@ -172,9 +172,11 @@ jobs:
       # SQLite at opt-level 3 across the four Linux build, lint and test PR jobs.
       # Cargo does not read a per-package profile override from the environment,
       # so the flag is how each step sets it; keeping it uniform across those
-      # jobs also prevents local `scripts/gate.sh` runs from toggling SQLite and
-      # its dependents between opt-level 0 and 3. The architecture job never
-      # opens SQLite and stays at opt-level 0.
+      # jobs keeps a cold local `scripts/gate.sh` run on one opt-level-3 build of
+      # the workspace (only the gate's `norn-gate-steps` helper and the
+      # `architecture` job still build `norn-testkit`'s 5-crate chain at
+      # opt-level 0). The architecture job never opens SQLite and stays at
+      # opt-level 0.
       - name: Host functional suite
         run: .github/scripts/flake-tripwire.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-host --features induced-failure
       # The drain cases that hold a real `norn serve`'s apply at a write stage

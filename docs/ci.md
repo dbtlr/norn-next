@@ -39,8 +39,11 @@ The four Linux build, lint and test PR jobs (`build`, `build-host`, `lint`, and
 `host-functional`) build the bundled SQLite (`libsqlite3-sys`) at opt-level 3 by
 passing `--config profile.dev.package.libsqlite3-sys.opt-level=3` to their
 Cargo commands, using the `sqlite-opt3` `rust-cache` key so the optimized
-SQLite object is cached across runs and local `scripts/gate.sh` runs never
-toggle SQLite and its dependents between opt-level 0 and opt-level 3.
+SQLite object is cached across runs and a cold local `scripts/gate.sh` run
+keeps all four jobs on one opt-level-3 workspace build instead of building the
+workspace twice (only `scripts/gate.sh`'s `norn-gate-steps` helper and the
+`architecture` job still build the 5-crate `libsqlite3-sys` → `rusqlite` →
+`norn-db` → `norn-store` → `norn-testkit` chain at opt-level 0).
 
 Every nightly correctness and measurement lane in `regression.yml`, the macOS
 PR job, and the `architecture` job (which never opens SQLite) run without the
