@@ -20,7 +20,7 @@
 //! what the `serve/outcome-unknown` message for that verb tells a caller.
 #![allow(clippy::disallowed_methods)] // Harness scaffolding: the vault a case serves and reads back.
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

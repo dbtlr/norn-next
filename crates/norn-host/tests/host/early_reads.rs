@@ -1,9 +1,7 @@
 //! Early reads of the canonical store a from-zero build fills, over the public
 //! Host path, held at the build's own step boundaries.
-#![cfg(all(unix, feature = "induced-failure"))]
-#![allow(clippy::disallowed_methods)] // Every path is inside this test's owned fixture.
 
-#[path = "support/accepted_roots.rs"]
+#[path = "../support/accepted_roots.rs"]
 mod accepted_roots;
 use accepted_roots::AcceptedRoots;
 

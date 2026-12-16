@@ -3,13 +3,9 @@
 //! Faults run in children because the write kernel reads its arms once per
 //! process. Every request goes through its host handler, including init and
 //! migrate, whose handling of a foreign write differs from a bare apply.
-#![cfg(all(unix, feature = "induced-failure"))]
-#![allow(clippy::disallowed_methods)] // Harness files and child processes.
 
-mod attach;
-#[path = "write_errors/faults.rs"]
+use crate::attach;
 mod faults;
-#[path = "write_errors/inputs.rs"]
 mod inputs;
 
 use norn_config::migration::{Format, Ladder, Step};

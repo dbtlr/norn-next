@@ -320,7 +320,7 @@ gh workflow run regression.yml --ref <branch> -f candidate=<full sha>
 ```
 
 A full local test run still produces several gigabytes of debug test
-executables (~36 integration binaries plus library unit-test binaries). Check
+executables (~34 integration binaries plus library unit-test binaries). Check
 free space before starting, delete a checkout's `target/` once its PR is pushed
 and verified, and shrink ad-hoc non-measurement runs with `CARGO_INCREMENTAL=0`,
 `CARGO_PROFILE_DEV_DEBUG=line-tables-only`, and

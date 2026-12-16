@@ -1,0 +1,18 @@
+//! Consolidated integration test binary for `norn serve` and the `norn`
+//! launcher, run as real processes.
+//!
+//! Groups the serve lifecycle, token, hello, drain, kill, launcher and
+//! regression-identity suites into one test binary. The counter, memory, soak,
+//! wire and MCP suites stay separate: each is a dedicated CI or scheduled lane
+//! with its own feature set and filters.
+
+#[path = "../support/mod.rs"]
+mod support;
+
+mod cli_launch;
+mod lifecycle;
+mod regression_identity;
+mod serve_drain;
+mod serve_hello;
+mod serve_kill;
+mod serve_tokens;

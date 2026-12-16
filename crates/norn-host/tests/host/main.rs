@@ -1,9 +1,11 @@
 //! Consolidated integration test binary for `norn-host`.
 //!
 //! Groups the standalone host verb, read, apply, repair, search, init,
-//! migrate, link-field, derivation, coverage, equivalence, fd-budget, and
-//! serving-policy suites into one test binary while keeping CI/nightly
-//! lane-targeted binaries separate.
+//! migrate, link-field, derivation, coverage, equivalence, fd-budget,
+//! serving-policy, churn, early-read, Obsidian-parity, provisional-registration,
+//! repair-crash, and write-error suites into one test binary while keeping
+//! CI/nightly lane-targeted binaries, and the suites that need a process of
+//! their own (`profiling`, `repair_census`), separate.
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)]
 
@@ -13,17 +15,27 @@ mod attach;
 mod baselines;
 
 mod applies;
+mod churn;
 mod coverage;
 mod derivation;
+#[cfg(feature = "induced-failure")]
+mod early_reads;
 mod equivalence;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fd_budget;
 mod init;
 mod link_fields;
 mod migrate;
+mod obsidian_parity;
+#[cfg(feature = "induced-failure")]
+mod provisional_registration;
 mod reads;
 mod repair;
 mod repair_advisories;
+#[cfg(feature = "induced-failure")]
+mod repair_crash;
 mod search;
 mod serving_policy;
 mod verbs;
+#[cfg(feature = "induced-failure")]
+mod write_errors;

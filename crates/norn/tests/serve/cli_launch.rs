@@ -11,7 +11,7 @@
 //! the pid this sandbox's binary runs under, so no case leaks a process.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // Harness scaffolding: settings, logs and modes a case arranges and reads.
 
-mod support;
+use crate::support;
 
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output, Stdio};

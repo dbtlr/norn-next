@@ -49,4 +49,4 @@ The observations are manual external-application observations of Obsidian, not a
 The iOS recording provides exploratory evidence for the resolution ADR.
 Cross-platform behavior and unobserved link-writing combinations remain outside its verified coverage.
 
-`crates/norn-host/tests/obsidian_parity.rs` asserts norn's answer for each recorded case against an authored expectation, and checks that expectation for compatibility with these observations.
+`crates/norn-host/tests/host/obsidian_parity.rs` asserts norn's answer for each recorded case against an authored expectation, and checks that expectation for compatibility with these observations.

@@ -7,12 +7,12 @@
 //! `listening`, a 404 for every authenticated request to a path no route
 //! serves, the start-bound watchdog, the signals and the drain they begin,
 //! the lock-name recheck, and an auto-launched host's idle exit. The token
-//! mint, the bearer and the hello are held in `serve_tokens.rs` and
-//! `serve_hello.rs`; the drain's answers to running writes in
-//! `serve_drain.rs`; a host killed outright in `serve_kill.rs`.
+//! mint, the bearer and the hello are held in `serve_tokens` and
+//! `serve_hello`; the drain's answers to running writes in
+//! `serve_drain`; a host killed outright in `serve_kill`.
 #![allow(clippy::disallowed_methods)] // Harness scaffolding: the settings files a start reads.
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 

@@ -413,7 +413,7 @@ fn run_child(case: &Case, armed: &str, commit: bool) -> Answer {
     std::fs::write(&hits, "").unwrap();
     let mut run = Run::new(&sandbox, std::env::current_exe().unwrap())
         .arg("--exact")
-        .arg("write_fault_child")
+        .arg("write_errors::write_fault_child")
         .arg("--nocapture")
         .env(CHILD, &root)
         .env(ROOT, token)

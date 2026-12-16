@@ -1,10 +1,8 @@
-//! **The churned tree, read the same way by every suite that churns one.**
+//! **The churned tree, read consistently by the churn suite.**
 //!
-//! Two suites in this crate put a live vault through the churn driver's
-//! workload families: one asks whether the host converges on what a build from
-//! zero holds, and one asks how long converging takes. Both need the same two
-//! things, and they are here so that the two suites cannot answer them
-//! differently.
+//! The churn suite puts a live vault through the churn driver's workload
+//! families and checks whether the host converges on what a build from zero
+//! holds. It needs two things, kept together here:
 //!
 //! **The ground.** A workload family is written against facts a script cannot
 //! invent — what the volume does with two spellings, how much frontmatter the
@@ -17,7 +15,6 @@
 //! store holds is bodies, links, headings, blocks, tags, indexed terms,
 //! findings and the pinned schema, and only `norn_testkit::equivalence` reads
 //! those. A suite stops waiting here and judges there.
-#![allow(dead_code)] // Two integration targets read this module, and each uses the part its own wait needs.
 #![allow(clippy::disallowed_methods)] // Harness scaffolding: reads the suite's own generated tree.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -8,7 +8,7 @@
 //! a refused one answers 401 `serve/unauthorized`.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // Harness scaffolding: the token files a case arranges and damages.
 
-mod support;
+use crate::support;
 
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;

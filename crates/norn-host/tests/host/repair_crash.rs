@@ -14,10 +14,8 @@
 //! the repair, a child of this test binary applies the plan under an arm that
 //! ends it at one publication, and the parent attaches the vault again and sends
 //! the same plan.
-#![cfg(all(unix, feature = "induced-failure"))]
-#![allow(clippy::disallowed_methods)] // Harness scaffolding: the child's inputs and this suite's tree.
 
-mod attach;
+use crate::attach;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -154,7 +152,7 @@ fn crashed_by(sandbox: &Sandbox, plan: &ResolvedPlan, armed: &str) -> bool {
     std::fs::write(&hits, "").expect("the record file");
     let output = Run::new(sandbox, std::env::current_exe().expect("this test binary"))
         .arg("--exact")
-        .arg("repair_crash_child")
+        .arg("repair_crash::repair_crash_child")
         .arg("--nocapture")
         .env(CHILD, &root)
         .env(ROOT, token)
