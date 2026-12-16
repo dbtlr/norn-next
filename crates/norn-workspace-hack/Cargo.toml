@@ -1,0 +1,66 @@
+[package]
+name = "norn-workspace-hack"
+description = "Development feature-unification crate for the norn workspace; never ships"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# A dev-only leaf in the dependency allowlist (docs/architecture.md): zero
+# workspace dependencies. Under the default feature selection this crate has
+# zero dependencies, so `cargo build --workspace`, release builds, and
+# `--lib` checks activate nothing from it.
+#
+# Workspace crates reference this crate only from `[dev-dependencies]` with
+# `features = ["unify"]`, which activates the union of third-party target and
+# host/proc-macro features resolved by `cargo test --workspace`. That keeps
+# `-p <crate>` test runs and CI shards on the same Cargo feature unification
+# as `--workspace` so switching invocations does not trigger zero-edit
+# rebuilds. The unification guard test in `norn-testkit` holds this list to
+# the workspace graph.
+[features]
+unify = [
+    "dep:digest",
+    "dep:errno",
+    "dep:hashbrown",
+    "dep:idna",
+    "dep:jiff",
+    "dep:libc",
+    "dep:memchr",
+    "dep:mio",
+    "dep:percent-encoding",
+    "dep:regex",
+    "dep:regex-automata",
+    "dep:regex-syntax",
+    "dep:rustix",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:smallvec",
+    "dep:syn",
+    "dep:tokio",
+]
+
+[dependencies]
+digest = { version = "0.11", optional = true, features = ["alloc", "block-api", "mac", "oid"] }
+errno = { version = "0.3", optional = true }
+hashbrown = { version = "0.17", optional = true, default-features = false, features = ["default-hasher"] }
+idna = { version = "1", optional = true }
+jiff = { workspace = true, optional = true, features = ["tzdb-bundle-always"] }
+libc = { workspace = true, optional = true, features = ["extra_traits"] }
+memchr = { version = "2", optional = true }
+mio = { version = "1", optional = true, features = ["net", "os-ext", "os-poll"] }
+percent-encoding = { version = "2", optional = true }
+regex = { workspace = true, optional = true }
+regex-automata = { version = "0.4", optional = true, default-features = false, features = ["dfa", "dfa-build", "dfa-search", "nfa", "perf"] }
+regex-syntax = { version = "0.8", optional = true }
+rustix = { workspace = true, optional = true, features = ["net", "process", "termios"] }
+serde = { workspace = true, optional = true, features = ["alloc", "rc"] }
+serde_json = { workspace = true, optional = true, features = ["alloc", "preserve_order"] }
+smallvec = { version = "1", optional = true, features = ["const_generics", "const_new"] }
+tokio = { version = "1.52", optional = true, features = ["bytes", "fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+
+[build-dependencies]
+# Unifies host/proc-macro features on `syn` v3 (activated by ICU4X derives in
+# the workspace graph) so `-p <crate>` test runs reuse proc-macro builds.
+syn = { version = "3", optional = true, features = ["extra-traits", "fold", "full", "visit"] }

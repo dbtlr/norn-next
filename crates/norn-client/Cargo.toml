@@ -58,5 +58,7 @@ counters = []
 # hello from a fake host of their own: hyper's server half, which the
 # workspace already builds for `norn-serve`.
 [dev-dependencies]
-norn-testkit = { path = "../norn-testkit" }
+norn-config = { path = "../norn-config", features = ["test-support"] }
+norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }
 hyper = { version = "1.11", features = ["client", "http1", "server"] }

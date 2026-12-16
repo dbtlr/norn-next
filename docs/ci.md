@@ -16,8 +16,10 @@ current package list, runs `-p norn-testkit -p norn-serve`. `host functional
 `--workspace --exclude norn-host --exclude norn-testkit --exclude norn-serve`, so new
 crates join it. The package lists must match exactly, and every package's ordinary tests
 and doctests run on PRs in exactly one of the three jobs.
-`norn-serve` sits in the named shard because its tokio and hyper switch features on in
-`mio` and `smallvec`, which `norn-host`'s graph links.
+`norn-serve` runs in `build-host` beside `norn-testkit`, carrying `norn-workspace-hack`
+and the aligned dev-dependencies so the shard stays on the whole-workspace test feature
+set while `norn-testkit` itself stays lean for `norn-gate-steps` and the `architecture`
+job.
 
 `norn-host` runs once on PRs, with `induced-failure` on. Every case its
 default-feature run executes also runs with the feature, and its `compile_fail`
@@ -29,11 +31,15 @@ workspace, `norn-host` included, so a break only the feature-off run shows is
 caught within a day.
 
 The two package shards, `build` and `build-host`, each build tests with the
-whole-workspace feature set. `norn-serve` names `norn-fs` (`test-support`,
-`induced-failure`) and `norn-store` (`induced-failure`) as development
-dependencies so the shard builds those packages with the same feature set as a
-whole-workspace run. The host functional job runs `norn-host` with
-`induced-failure` enabled, plus the focused `norn` drain-hold cases.
+whole-workspace feature set, guarded by `norn-testkit --test feature_unification`.
+`norn-workspace-hack` (a dev-only leaf crate with an off-by-default `unify`
+feature enabled only from `[dev-dependencies]`) unifies third-party target and
+proc-macro features across `-p <crate>` test runs and CI shards without
+affecting `cargo build --workspace` or shipped libraries, while aligned
+dev-dependencies (`norn-config/test-support`, `norn-fs/{induced-failure,test-support}`,
+and `norn-testkit/store-induced-failure`) align the internal dev features. The
+host functional job runs `norn-host` with `induced-failure` enabled, plus the
+focused `norn` drain-hold cases.
 
 The four Linux build, lint and test PR jobs (`build`, `build-host`, `lint`, and
 `host-functional`) build the bundled SQLite (`libsqlite3-sys`) at opt-level 3 by

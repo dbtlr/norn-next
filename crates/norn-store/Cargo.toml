@@ -62,5 +62,6 @@ induced-failure = ["norn-db/induced-failure"]
 # The store itself parses nothing, so the normal edge stays absent.
 [dev-dependencies]
 norn-store = { path = ".", features = ["induced-failure"] }
-norn-testkit = { path = "../norn-testkit" }
+norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
 norn-text = { path = "../norn-text" }
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }

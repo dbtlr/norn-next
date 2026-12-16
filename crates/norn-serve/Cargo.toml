@@ -77,23 +77,17 @@ norn-wire = { path = "../norn-wire" }
 # `norn-config`'s `test-support` names `WatchedTokens::read_with_clock`, the
 # clock seam this crate's in-process credential tests stand a settled token
 # file on. A whole-workspace run turns it on through `norn-config`'s own
-# dev-dependency, and this package's shard must build its tests with the same
-# set (`norn-testkit --test shards`).
+# dev-dependency, and this package keeps that same set for `-p norn-serve`
+# and the `build-host` shard (`norn-testkit --test feature_unification`).
 norn-config = { path = "../norn-config", features = ["test-support"] }
 # A whole-workspace run builds `norn-fs`, `norn-store` and, through
 # `norn-store`, `norn-db` with their fault features on: `norn-host`'s
 # dev-dependencies name them, and each of the two crates names itself. This
-# package's shard runs without `norn-host`'s tests selected, so these two
-# entries keep that same set for it (`norn-testkit --test shards`). Nothing in
-# this crate's suites arms a fault.
+# package's shard runs without `norn-host`'s tests selected, so these entries
+# keep that same set for it (`norn-testkit --test feature_unification`).
+# Nothing in this crate's suites arms a fault.
 norn-fs = { path = "../norn-fs", features = ["test-support", "induced-failure"] }
 norn-store = { path = "../norn-store", features = ["induced-failure"] }
-# A whole-workspace run builds `jsonschema`, `norn-mcp`'s and `norn`'s
-# schema validator, which turns on features of `hashbrown`, `regex-automata`
-# and `syn`. This package's shard builds without those suites, so this entry
-# keeps that same feature set for it (`norn-testkit --test shards`). Nothing
-# in this crate's suites validates a schema.
-jsonschema = { version = "0.46", default-features = false }
 # The report schemas the route table's test holds to an object root, the
 # shape `/mcp` carries as `structuredContent`. The workspace's own entry, which
 # `norn-wire` already builds; nothing outside the tests reads it.
@@ -101,4 +95,5 @@ schemars = { workspace = true }
 # The scratch directories the mint's and the credential state's unit suites
 # keep a token file in. A development edge: the allowlist does not describe
 # it, and the architecture gate reads and discards it.
-norn-testkit = { path = "../norn-testkit" }
+norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }

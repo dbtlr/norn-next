@@ -19,3 +19,4 @@ serde_json = { workspace = true }
 [dev-dependencies]
 # Validate emitted shapes against the vendored official schemas; never ships.
 jsonschema = { version = "0.46", default-features = false }
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }

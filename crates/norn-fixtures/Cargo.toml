@@ -32,4 +32,5 @@ path = "src/main.rs"
 # is why the allowlist does not describe it: dev edges cycle by construction
 # and the architecture gate reads and discards them.
 [dev-dependencies]
-norn-testkit = { path = "../norn-testkit" }
+norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }

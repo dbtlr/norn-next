@@ -23,4 +23,5 @@ publish.workspace = true
 # `toml` is how the isolation test reads this manifest. It is a dev-dependency,
 # so it is absent from every build that is not a test run.
 [dev-dependencies]
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }
 toml = { workspace = true }

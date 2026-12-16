@@ -23,7 +23,9 @@
 //! [`work`], [`scale`], [`process`], [`readings`], and [`build_subject`].
 //! [`scratch`] owns collision-free temporary directories; [`isolation`] holds
 //! cross-process leases; [`wait`] bounds in-process polling; [`workflows`]
-//! extracts Linux gate steps for `scripts/gate.sh`.
+//! extracts Linux gate steps for `scripts/gate.sh`; [`feature_unification`]
+//! checks that `-p <crate>` test runs and CI shards stay aligned with
+//! `cargo test --workspace` while shipped builds keep dev/fault features off.
 
 pub mod architecture;
 pub mod attestation;
@@ -32,6 +34,7 @@ pub mod churn;
 pub mod counters;
 pub mod equivalence;
 pub mod explain;
+pub mod feature_unification;
 pub mod generated;
 pub mod heap;
 pub mod image;

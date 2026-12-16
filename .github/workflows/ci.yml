@@ -61,13 +61,12 @@ jobs:
   # `host-functional` below, once, with `induced-failure` on. The named packages and
   # catch-all exclusions must match exactly. Each package's ordinary tests and
   # doctests run in exactly one PR job; new crates join the catch-all automatically.
-  # norn-serve runs here: its tokio and hyper switch features on in mio and
-  # smallvec, which norn-host's graph links, so the shard needs it to build those
-  # with the whole-workspace feature set (`norn-testkit --test shards`). Without
-  # norn-host selected, norn-serve's development dependencies on norn-fs and
-  # norn-store keep the fault features those two (and norn-db) get from
-  # norn-host's own development dependencies in a whole-workspace run. The check
-  # keeps its required name.
+  # norn-serve runs here beside norn-testkit. Its dev-dependencies on
+  # norn-workspace-hack (with `unify`), norn-config (`test-support`), norn-fs
+  # (`test-support`, `induced-failure`), and norn-store (`induced-failure`)
+  # keep this shard on the exact whole-workspace test feature set
+  # (`norn-testkit --test feature_unification`). The check keeps its required
+  # name.
   build-host:
     name: build and test (norn-host and norn-testkit)
     runs-on: ubuntu-latest
@@ -182,12 +181,14 @@ jobs:
       # The drain cases that hold a real `norn serve`'s apply at a write stage
       # arm norn-fs's write seam, which only `norn`'s `induced-failure`
       # feature compiles into the binary; without it they compile to nothing.
-      # `-p norn` resolves its own feature graph, so this step rebuilds the
-      # crates from rusqlite up through norn-serve (about 45 s cold) and shares
-      # the dependency builds it can with the step above. The rest of the package's tests run in
-      # the build job; test-suite.sh rejects a selection that executes no case,
-      # and the shard guard reads a step through it as focused, not as the
-      # job's package step.
+      # `norn-workspace-hack` and aligned dev-dependencies keep `-p norn` on
+      # the same dependency feature set as `-p norn-host` above, so this step
+      # reuses `norn-host`'s target-side units (`rusqlite` through `norn-host`)
+      # and compiles only what `norn` adds to the graph (`norn-mcp`,
+      # `norn-client`, `norn-console`, their third-party dependencies and
+      # host-side build copies, plus `norn-serve` and `norn`). The rest of the
+      # package's tests run in the build job; `test-suite.sh` rejects a
+      # selection that executes no case.
       - name: Drain holds on a real host
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features induced-failure --test serve_drain -- --exact sigterm_during_publication_answers_the_apply_unknown_with_its_plan sigterm_before_publication_answers_the_apply_not_run
 

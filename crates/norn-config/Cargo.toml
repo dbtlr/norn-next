@@ -85,4 +85,5 @@ test-support = []
 # architecture gate reads and discards them.
 [dev-dependencies]
 norn-config = { path = ".", features = ["test-support"] }
-norn-testkit = { path = "../norn-testkit" }
+norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }

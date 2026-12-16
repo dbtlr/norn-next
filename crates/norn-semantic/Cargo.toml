@@ -38,4 +38,5 @@ toml = { workspace = true }
 # fenced seam, and an integration suite reaches it only as an external crate.
 [dev-dependencies]
 norn-store = { path = "../norn-store", features = ["induced-failure"] }
-norn-testkit = { path = "../norn-testkit" }
+norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }

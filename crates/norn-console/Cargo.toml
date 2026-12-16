@@ -14,3 +14,6 @@ loomcli-prompts.workspace = true
 loomcli-plugins = { workspace = true, features = ["help", "format", "interaction", "records", "table"] }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }
