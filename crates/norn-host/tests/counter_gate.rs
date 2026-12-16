@@ -379,8 +379,9 @@ fn the_hosts_account_moves(host: &attach::ServingHost, vault: &attach::Vault) {
 /// How many statements each page of the live-hold find runs: the first page,
 /// then the page its cursor continues.
 ///
-/// Each statement runs a fixed number of times per page and none per row: the
-/// pinned schema's fingerprint the find is judged under; whether a document
+/// Each statement runs a fixed number of times per page and none per row
+/// (the pinned schema's fingerprint the find is judged under is read by the
+/// statement that establishes the snapshot, NORN-653): whether a document
 /// carries `type`, and whether one carries `created`, one existence seek each;
 /// whether the `type` filter keeps no more documents than the page reads, a
 /// count of its seek that stops one past them; then, since it keeps more, a
@@ -392,12 +393,12 @@ fn the_hosts_account_moves(host: &attach::ServingHost, vault: &attach::Vault) {
 /// page found, by row id; and the head of each found document's tags. On
 /// `realistic` the first page's first window, 208 rows, holds fewer tasks
 /// than the page reads, so it takes a second round — the span, a count and a
-/// window and walk — and runs twelve; the continuation fills from its first
-/// window and runs eight. The cursor the second page continues is judged
+/// window and walk — and runs eleven; the continuation fills from its first
+/// window and runs seven. The cursor the second page continues is judged
 /// against the order it was minted in and becomes the page statement's bound,
 /// with no statement of its own. A statement run per hydrated row would put
 /// either at more than a page's rows.
-const STATEMENTS_PER_PAGE: [u64; 2] = [12, 8];
+const STATEMENTS_PER_PAGE: [u64; 2] = [11, 7];
 
 /// What the host's account moved from just before `act` until every one of
 /// `counts` has moved, waiting for the job the host runs on its own in answer
@@ -2607,10 +2608,12 @@ fn every_read_shape_costs_the_same_at_both_scales_and_reads_no_vault_document() 
 }
 
 /// The statements a narrowed repair's preview runs on its one read hold's
-/// snapshot, at every scale: the five its batch read accounts for, and the
-/// statement that establishes the snapshot. The preview of the plan it
-/// resolved is judged on the same hold, so it establishes none of its own.
-const REPAIR_STATEMENTS: u64 = 6;
+/// snapshot, at every scale: the four its batch read accounts for, and the
+/// statement that establishes the snapshot, which also reads the pinned
+/// schema's fingerprint the batch is judged under (NORN-653). The preview of
+/// the plan it resolved is judged on the same hold, so it establishes none of
+/// its own.
+const REPAIR_STATEMENTS: u64 = 5;
 
 /// The read holds a narrowed repair's preview takes, at every scale: one,
 /// which its planning and the applier's judgment of its plan share. A read on
@@ -3658,7 +3661,7 @@ const READ_SHAPES: &[ReadShape] = &[
         name: "count-by-field",
         bounded: |reader| count(reader, [Predicate::path(format!("{PLANTED}/fixed/**"))]),
         working: &["count_statements", "count_tallies_read", "count_vm_steps"],
-        statements: 6,
+        statements: 5,
         control: |reader| count(reader, []),
         grows: &["count_full_scan_steps", "vm_steps"],
     },
@@ -3666,7 +3669,7 @@ const READ_SHAPES: &[ReadShape] = &[
         name: "suffix / stem resolve",
         bounded: get_the_lodestar,
         working: &["get_statements", "get_vm_steps"],
-        statements: 11,
+        statements: 10,
         control: get_the_crowds_stem,
         grows: &["get_vm_steps", "vm_steps"],
     },
@@ -3674,7 +3677,7 @@ const READ_SHAPES: &[ReadShape] = &[
         name: "links page",
         bounded: |reader| links_page(reader, "cg-lodestar", 2),
         working: &["get_statements", "get_vm_steps"],
-        statements: 6,
+        statements: 5,
         control: |reader| links_page(reader, "cg-pointer", 1),
         grows: &["get_vm_steps", "vm_steps"],
     },
@@ -3690,7 +3693,7 @@ const READ_SHAPES: &[ReadShape] = &[
         // asks whether the part keeps few enough to drive from (NORN-390); its
         // three backlinks are no more than the page reads, so that first count
         // answers and the page reads no span of the vault (NORN-393).
-        statements: 6,
+        statements: 5,
         control: |reader| backlinks(reader, "cg-hub", None),
         grows: &["find_page_vm_steps", "vm_steps"],
     },
@@ -3704,9 +3707,10 @@ const READ_SHAPES: &[ReadShape] = &[
             "validate_rows_read",
             "validate_vm_steps",
         ],
-        // Establish the snapshot, read the schema pin, tally the findings
-        // and check for an error on the first request for this selection.
-        statements: 4,
+        // Establish the snapshot, which reads the schema pin too, tally the
+        // findings and check for an error on the first request for this
+        // selection.
+        statements: 3,
         control: |reader| validate_summary(reader, []),
         grows: &["validate_vm_steps", "vm_steps"],
     },
@@ -3718,7 +3722,7 @@ const READ_SHAPES: &[ReadShape] = &[
             "search_documents_hydrated",
             "search_page_vm_steps",
         ],
-        statements: 4,
+        statements: 3,
         control: |reader| lexical_search(reader, CROWD_WORD, None),
         grows: &["search_page_vm_steps", "vm_steps"],
     },
@@ -3730,7 +3734,7 @@ const READ_SHAPES: &[ReadShape] = &[
             "describe_facets_read",
             "describe_vm_steps",
         ],
-        statements: 3,
+        statements: 2,
         control: |reader| {
             observed_fields(
                 reader,

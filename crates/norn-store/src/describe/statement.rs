@@ -17,8 +17,8 @@ use crate::read::{Binder, key_walk};
 /// The same discipline as [`crate::FindStatement`]: [`DescribeStatement::all`]
 /// holds each shape once, [`DescribeStatement::slot`] is exhaustive over the
 /// enum, and [`DESCRIBE_STATEMENTS`] is the count a census is checked against.
-/// A describe reads the active fingerprint through the statement the find
-/// builder names for it, and names it there.
+/// A describe judges keys under the fingerprint its snapshot pinned when it was
+/// established, so it runs no statement to read it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DescribeStatement {
     /// A page of the keys documents carry, each with the containers some
