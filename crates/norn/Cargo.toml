@@ -34,11 +34,15 @@ tokio = { version = "1.52", features = ["net", "rt"] }
 # The serving suite signals the `norn serve` it started, by the pid it holds.
 libc = { workspace = true }
 # The serving suite resolves the client's endpoint from the file the host read.
-norn-config = { path = "../norn-config" }
+# `test-support` aligns with `cargo test --workspace` unification.
+norn-config = { path = "../norn-config", features = ["test-support"] }
+# Aligns `norn-fs` fault and test-support features with `cargo test --workspace`.
+norn-fs = { path = "../norn-fs", features = ["induced-failure", "test-support"] }
 # The parity suite reads the tools `norn-mcp` leaves off the MCP surface.
 norn-mcp = { path = "../norn-mcp" }
-norn-testkit = { path = "../norn-testkit" }
+norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
 norn-wire = { path = "../norn-wire" }
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }
 # The wire suite reads each body it sends as that verb's params first, so a
 # body the suite spelled wrong fails as that rather than as a host refusal.
 serde = { workspace = true }

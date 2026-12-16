@@ -19,4 +19,5 @@ regex = { workspace = true }
 serde_yaml = { workspace = true }
 
 [dev-dependencies]
-norn-testkit = { path = "../norn-testkit" }
+norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }

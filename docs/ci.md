@@ -29,11 +29,15 @@ workspace, `norn-host` included, so a break only the feature-off run shows is
 caught within a day.
 
 The two package shards, `build` and `build-host`, each build tests with the
-whole-workspace feature set. `norn-serve` names `norn-fs` (`test-support`,
-`induced-failure`) and `norn-store` (`induced-failure`) as development
-dependencies so the shard builds those packages with the same feature set as a
-whole-workspace run. The host functional job runs `norn-host` with
-`induced-failure` enabled, plus the focused `norn` drain-hold cases.
+whole-workspace feature set, guarded by `norn-testkit --test feature_unification`.
+`norn-workspace-hack` (a dev-only leaf crate with an off-by-default `unify`
+feature enabled only from `[dev-dependencies]`) unifies third-party target and
+proc-macro features across `-p <crate>` test runs and CI shards without
+affecting `cargo build --workspace` or shipped libraries, while aligned
+dev-dependencies (`norn-config/test-support`, `norn-fs/{induced-failure,test-support}`,
+and `norn-testkit/store-induced-failure`) align the internal dev features. The
+host functional job runs `norn-host` with `induced-failure` enabled, plus the
+focused `norn` drain-hold cases.
 
 The four Linux build, lint and test PR jobs (`build`, `build-host`, `lint`, and
 `host-functional`) build the bundled SQLite (`libsqlite3-sys`) at opt-level 3 by

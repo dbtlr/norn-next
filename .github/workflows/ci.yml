@@ -61,13 +61,12 @@ jobs:
   # `host-functional` below, once, with `induced-failure` on. The named packages and
   # catch-all exclusions must match exactly. Each package's ordinary tests and
   # doctests run in exactly one PR job; new crates join the catch-all automatically.
-  # norn-serve runs here: its tokio and hyper switch features on in mio and
-  # smallvec, which norn-host's graph links, so the shard needs it to build those
-  # with the whole-workspace feature set (`norn-testkit --test shards`). Without
-  # norn-host selected, norn-serve's development dependencies on norn-fs and
-  # norn-store keep the fault features those two (and norn-db) get from
-  # norn-host's own development dependencies in a whole-workspace run. The check
-  # keeps its required name.
+  # norn-serve runs here beside norn-testkit. Its dev-dependencies on
+  # norn-workspace-hack (with `unify`), norn-config (`test-support`), norn-fs
+  # (`test-support`, `induced-failure`), and norn-store (`induced-failure`)
+  # keep this shard on the exact whole-workspace test feature set
+  # (`norn-testkit --test feature_unification`). The check keeps its required
+  # name.
   build-host:
     name: build and test (norn-host and norn-testkit)
     runs-on: ubuntu-latest

@@ -1733,7 +1733,7 @@ the case this part's own rule warns about — a review-held invariant rots quiet
 heavy-dependency isolation, or a standalone future. Anything else is a module. This is the
 crate-level face of one-obvious-path.
 
-Thirteen product crates (including the composition root), two development crates, one
+Thirteen product crates (including the composition root), three development crates, one
 shipped binary. Every crate carries a one-line **membership rule**. *The rule, not the current
 content list, is what reviews enforce against* — a crate's contents are evidence about the
 rule, never a substitute for it.
@@ -1762,6 +1762,7 @@ contract.
 | `norn` (bin) | **Composition root only** — wires `norn-serve` and `norn-client` into the single shipped artifact. `norn-client` parses argv; a `serve` command is handed to `norn-serve`'s entry, which runs the host process in this process — a process entry, not a request — and every other command runs in `norn-client`. The two crates share no type, so the parsed `serve` arguments cross here field by field. Its build script captures the build identity — the package version and the source commit, `-dirty` when the work tree had changes, `+unknown` without git — which the bin hands to `norn-serve` as a string for `norn-serve` to wrap in `norn-wire`'s `BuildIdentity`; `norn-client` takes it the same way once the CLI's dialer compares the hello's build. Its `counters` feature turns on `norn-serve/counters`, so a test or nightly build of the binary serves the counters route; a shipped build leaves it off. Its `induced-failure` feature forwards to `norn-serve` so process tests can hold an apply at a write stage, pause after directory resolution or exercise test migration steps. Shipped builds leave it off. | Distribution: one artifact for self-update, service install and auto-launch alike, each of which runs `norn serve`. |
 | `norn-fixtures` (dev) | **The deterministic vault generator** — the same `(profile, seed)` produces the same tree, byte for byte, up to the filesystem's own filename normalization. Six realism knobs: body-length distribution, ambiguity-class size `k`, link density, directory shape (tree depth and fan-out, root placement, placement skew, leaf-name shape), non-Markdown clutter, symbolic links by species (in-vault file, in-vault directory, dangling, outbound); heading density is a field of body shape, and document count is the profile's own scale. A profile asking for symbolic links **refuses to generate** where one cannot be created — asked of the build before the target is touched, and of the filesystem under the output directory before the tree is written — rather than emitting a tree without them. Self-contained leaf; its writer is its own. See [ADR 0002](decisions/0002-fixture-determinism-and-calibration.md). | Shared by tests, per-PR gates, and the soak lane; never ships. Writing temp trees is its job, so (with testkit) it holds use-site allows for the filesystem rule. |
 | `norn-testkit` (dev) | **Assertion helpers and harness scaffolding** — counter, `EXPLAIN`, work-bar and size-independence assertions; the two-store equivalence comparator and the operational-validity leg beside it, with the fidelity seam a comparison's verdict is recorded through; the derived-rows digest a pinned corpus derived from zero is held to beside the derivation version; the churn driver, whose seeded workload families a host suite applies to a live tree; corpus activation gating; regression-registry loading and its dormancy gate; the Layer 2 certification machinery — the case inventory and its reconciliation, the suite-manifest digest, the reader that turns a lane's suite logs into a record's case lines, and the qualification record's type; the architecture gate; the build-subject guard, whose build script records testkit's own OPT_LEVEL and effective rustflags as the workspace proxy and whose runtime scan refuses profile and optimization overrides. It also owns the non-shipping `norn-process` command. That command registers one development process group before it releases the workload and removes the group on every controlled end. Suites execute as integration tests in the crates they exercise, and a suite whose subject is workspace-wide data lives with that data in the `norn` bin package: the argv corpus, which additionally needs the built binary cargo only makes reachable there, the regression registry, and the certification inventory. | Enforcement machinery lives once: helpers here, suites with the subjects they exercise. |
+| `norn-workspace-hack` (dev) | **Development feature-unification crate** — an empty library whose off-by-default `unify` feature declares the third-party target and build/proc-macro features unified across `cargo test --workspace`. Referenced only from `[dev-dependencies]`, with zero workspace edges and zero default dependencies, so shipped builds and `--lib` checks activate nothing from it. | Eliminates zero-edit Cargo feature-unification rebuilds between `--workspace` and `-p <crate>` test invocations without polluting shipped `[dependencies]` or `[workspace.dependencies]`. |
 
 Two membership rules deserve emphasis because they are the ones most often eroded by
 convenience:
@@ -1807,6 +1808,7 @@ graph TD
   config --> wire
   config --> text
   fixtures["norn-fixtures (dev)"]
+  hack["norn-workspace-hack (dev)"]
   testkit["norn-testkit (dev)"] -.-> fixtures
   testkit -.-> wire
   testkit -.-> store
@@ -1825,9 +1827,9 @@ Written out, the permitted edges are exactly:
 | `norn-semantic` | `norn-db`, `norn-store`, `norn-embed` |
 | `norn-config` | `norn-wire`, `norn-text` |
 | `norn-testkit` (dev) | `norn-fixtures`, `norn-wire`, `norn-store` |
-| `norn-wire`, `norn-text`, `norn-fs`, `norn-embed`, `norn-console`, `norn-db`, `norn-fixtures` | *(none)* |
+| `norn-wire`, `norn-text`, `norn-fs`, `norn-embed`, `norn-console`, `norn-db`, `norn-fixtures`, `norn-workspace-hack` | *(none)* |
 
-Seven crates are leaves with zero workspace dependencies. `norn-store` depends on
+Eight crates are leaves with zero workspace dependencies. `norn-store` depends on
 `norn-wire` and `norn-db`, and `norn-config` on `norn-wire` and `norn-text`: the store's API
 takes typed facts rather than raw documents — parsing happens in host orchestration — the
 substrate under it is a leaf that knows SQLite and nothing about vaults, and every grammar

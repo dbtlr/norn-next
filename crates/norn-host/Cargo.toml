@@ -76,6 +76,8 @@ norn-wire = { path = "../norn-wire" }
 # size-independence pair — which is why the allowlist does not describe it: dev
 # edges cycle by construction and the architecture gate reads and discards them.
 [dev-dependencies]
+# Aligns `norn-config` test-support feature with `cargo test --workspace`.
+norn-config = { path = "../norn-config", features = ["test-support"] }
 # The semantic suite tampers with a sidecar out of band — a cursor a drain
 # must refuse — and the substrate is the one crate that opens a connection,
 # in suites as in the product.
@@ -86,4 +88,5 @@ norn-fixtures = { path = "../norn-fixtures" }
 # failure-leg cases also arm file-specific descriptor exhaustion across workers.
 norn-fs = { path = "../norn-fs", features = ["test-support", "induced-failure"] }
 norn-store = { path = "../norn-store", features = ["induced-failure"] }
-norn-testkit = { path = "../norn-testkit" }
+norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }
