@@ -96,26 +96,7 @@ pub fn walk_subtree(
     relative: &Path,
     exclusions: &[PathBuf],
 ) -> Result<Walk, WalkError> {
-    let vault = Vault::open(root, exclusions)?;
-    let subtree = vault.normalize(relative)?;
-    if let Some(reason) = vault.exclusions.reason(&subtree) {
-        let mut walk = vault.into_walk();
-        walk.skipped = Some(SkipFact {
-            path: subtree,
-            reason: reason.into(),
-        });
-        return Ok(walk);
-    }
-    let frontier = open_subtree(&vault, &subtree)?;
-    let mut walk = vault.into_walk();
-    match frontier {
-        Frontier::Open(fd) => walk
-            .stack
-            .push(DirectoryFrontier::new(fd, subtree.as_path())),
-        Frontier::Skipped(skipped) => walk.skipped = Some(skipped),
-        Frontier::Unlistable(fact) => walk.unlistable = Some(fact),
-    }
-    Ok(walk)
+    Vault::open(root, exclusions)?.walk_subtree(relative)
 }
 
 /// One vault, opened: its root, a descriptor on that root, the case behavior
@@ -166,6 +147,32 @@ impl Vault {
             normalizer: self.normalizer.clone(),
             exclusions: self.exclusions.clone(),
         })
+    }
+
+    /// Walk the subtree rooted at `relative` through this vault's own root
+    /// directory descriptor, without reopening `root` or re-probing case
+    /// sensitivity.
+    pub fn walk_subtree(&self, relative: &Path) -> Result<Walk, WalkError> {
+        let vault = self.clone();
+        let subtree = vault.normalize(relative)?;
+        if let Some(reason) = vault.exclusions.reason(&subtree) {
+            let mut walk = vault.into_walk();
+            walk.skipped = Some(SkipFact {
+                path: subtree,
+                reason: reason.into(),
+            });
+            return Ok(walk);
+        }
+        let frontier = open_subtree(&vault, &subtree)?;
+        let mut walk = vault.into_walk();
+        match frontier {
+            Frontier::Open(fd) => walk
+                .stack
+                .push(DirectoryFrontier::new(fd, subtree.as_path())),
+            Frontier::Skipped(skipped) => walk.skipped = Some(skipped),
+            Frontier::Unlistable(fact) => walk.unlistable = Some(fact),
+        }
+        Ok(walk)
     }
 
     /// The path ordering proven for this root.

@@ -4043,6 +4043,7 @@ fn scoped_increment_closed(
                     Some(scope) => {
                         heal_subtree(
                             pending.store,
+                            vault,
                             root,
                             scope,
                             policy,
@@ -4084,12 +4085,12 @@ fn scoped_increment_closed(
                 if pending.names && kind == norn_fs::PathKind::Other {
                     // Reach groups links with special entries; the scoped walk
                     // supplies the canonical skip reason without following either.
-                    if let Some(norn_fs::WalkFact::Skipped(skip)) =
-                        walk_subtree(root, path, exclusions)
-                            .map_err(effect)?
-                            .next()
-                            .transpose()
-                            .map_err(effect)?
+                    if let Some(norn_fs::WalkFact::Skipped(skip)) = vault
+                        .walk_subtree(path)
+                        .map_err(effect)?
+                        .next()
+                        .transpose()
+                        .map_err(effect)?
                     {
                         pending.passed_over(skip.path().as_path(), skip.reason());
                     }
@@ -4653,6 +4654,7 @@ fn quarantine_subtree(
 #[allow(clippy::too_many_arguments)]
 fn heal_subtree(
     store: &mut Store,
+    vault: &norn_fs::Vault,
     vault_root: &Path,
     scope: SubtreeScope<'_>,
     policy: ProductionPolicy,
@@ -4662,7 +4664,7 @@ fn heal_subtree(
 ) -> Result<(), JobFailure> {
     let scope = HealScope::from(scope);
     let relative_root = Path::new(scope.as_str());
-    let walk = walk_subtree(vault_root, relative_root, exclusions).map_err(effect)?;
+    let walk = vault.walk_subtree(relative_root).map_err(effect)?;
     let sensitivity = walk.case_sensitivity();
     merge_walk(
         store,
