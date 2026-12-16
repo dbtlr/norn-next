@@ -183,9 +183,12 @@ jobs:
       # feature compiles into the binary; without it they compile to nothing.
       # `norn-workspace-hack` and aligned dev-dependencies keep `-p norn` on
       # the same dependency feature set as `-p norn-host` above, so this step
-      # reuses `rusqlite` through `norn-host` and compiles only `norn-serve`
-      # and `norn`. The rest of the package's tests run in the build job;
-      # `test-suite.sh` rejects a selection that executes no case.
+      # reuses `norn-host`'s target-side units (`rusqlite` through `norn-host`)
+      # and compiles only what `norn` adds to the graph (`norn-mcp`,
+      # `norn-client`, `norn-console`, their third-party dependencies and
+      # host-side build copies, plus `norn-serve` and `norn`). The rest of the
+      # package's tests run in the build job; `test-suite.sh` rejects a
+      # selection that executes no case.
       - name: Drain holds on a real host
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features induced-failure --test serve_drain -- --exact sigterm_during_publication_answers_the_apply_unknown_with_its_plan sigterm_before_publication_answers_the_apply_not_run
 

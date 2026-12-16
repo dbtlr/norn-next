@@ -38,10 +38,21 @@ fn single_crate_tests_and_ci_shards_match_workspace_feature_unification() {
 
     let workspace =
         FeatureSetReading::read(&["--workspace"]).expect("reading cargo tree for --workspace");
+    // A second, target-only reading (`-e normal,dev,no-proc-macro`) separates
+    // target-side feature sets from host-side (build-script/proc-macro) copies
+    // so a target-side mismatch cannot silently match a host-side copy in the
+    // combined `--workspace` graph.
+    let workspace_target =
+        FeatureSetReading::read(&["-e", "normal,dev,no-proc-macro", "--workspace"])
+            .expect("reading target-only cargo tree for --workspace");
     for &crate_name in WORKSPACE_CRATES {
         assert!(
             !workspace.features_for_name(crate_name).is_empty(),
             "`cargo tree --workspace` did not report workspace crate `{crate_name}`"
+        );
+        assert!(
+            !workspace_target.features_for_name(crate_name).is_empty(),
+            "target-only `cargo tree --workspace` did not report workspace crate `{crate_name}`"
         );
     }
 
@@ -65,6 +76,20 @@ fn single_crate_tests_and_ci_shards_match_workspace_feature_unification() {
             "`cargo tree` returned no packages for `{label}`"
         );
         violations.extend(unification_violations(&workspace, label, &selected));
+
+        let mut target_args = vec!["-e", "normal,dev,no-proc-macro"];
+        target_args.extend(args.iter().copied());
+        let selected_target = FeatureSetReading::read(&target_args)
+            .unwrap_or_else(|e| panic!("reading target-only cargo tree for `{label}`: {e}"));
+        assert!(
+            !selected_target.packages.is_empty(),
+            "target-only `cargo tree` returned no packages for `{label}`"
+        );
+        violations.extend(unification_violations(
+            &workspace_target,
+            &format!("{label} (target-only)"),
+            &selected_target,
+        ));
     }
     assert_eq!(violations, Vec::<String>::new());
 }
