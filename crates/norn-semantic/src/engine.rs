@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use norn_db::Database;
-use norn_db::rusqlite::{OptionalExtension, params};
+use norn_db::rusqlite::params;
 use norn_embed::{Embedder, Embedding, Model};
 use norn_store::{DocumentPath, FeedCursor, FeedRead, StoreReading};
 
@@ -764,33 +764,50 @@ impl Engine {
 
         let mut rows: Vec<PendingRow> = Vec::new();
         let mut retractions = Vec::new();
+        let mut candidates: Vec<(&norn_store::FeedDocument, &str)> = Vec::new();
         for (_, document) in &page {
-            let Some(body_hash) = document.body_hash.as_ref() else {
+            let Some(body_hash) = document.body_hash.as_deref() else {
                 retractions.push(document.path.as_str().to_string());
                 continue;
             };
-            let current: Option<String> = self.row_input_hash(document.path.as_str())?;
-            if current.as_deref() == Some(body_hash.as_str()) {
+            candidates.push((document, body_hash));
+        }
+        let candidate_paths: Vec<&str> = candidates
+            .iter()
+            .map(|(doc, _)| doc.path.as_str())
+            .collect();
+        let current_hashes = self.row_input_hashes(&candidate_paths)?;
+        let mut needed: Vec<(&norn_store::FeedDocument, &str)> = Vec::new();
+        for (document, body_hash) in candidates {
+            if current_hashes
+                .get(document.path.as_str())
+                .map(String::as_str)
+                == Some(body_hash)
+            {
                 report.skipped_current += 1;
                 continue;
             }
-            match feed.stored_facts(&document.path)? {
-                Some(facts) if facts.document.generation == document.generation => {
-                    let Some(body) = facts.body else {
-                        report.deferred += 1;
-                        continue;
-                    };
-                    rows.push(PendingRow {
-                        path: document.path.as_str().to_string(),
-                        input_hash: body_hash.clone(),
-                        body,
-                    });
+            needed.push((document, body_hash));
+        }
+        if !needed.is_empty() {
+            let needed_paths: Vec<&DocumentPath> =
+                needed.iter().map(|(doc, _)| &doc.path).collect();
+            let bodies = feed.stored_bodies(&needed_paths)?;
+            for (document, body_hash) in needed {
+                match bodies.get(document.path.as_str()) {
+                    Some((generation, Some(body))) if *generation == document.generation => {
+                        rows.push(PendingRow {
+                            path: document.path.as_str().to_string(),
+                            input_hash: body_hash.to_string(),
+                            body: body.clone(),
+                        });
+                    }
+                    // Superseded mid-drain: re-derived past this row's
+                    // generation, or died. The feed's later rows carry the
+                    // truth, so acting on this reading would write a hash
+                    // beside values it does not describe.
+                    _ => report.deferred += 1,
                 }
-                // Superseded mid-drain: re-derived past this row's
-                // generation, or died. The feed's later rows carry the
-                // truth, so acting on this reading would write a hash
-                // beside values it does not describe.
-                _ => report.deferred += 1,
             }
         }
         let pending = PendingPage {
@@ -1123,30 +1140,37 @@ impl Engine {
         });
         let held = self.held_paths_after(running.after.as_deref())?;
         let full = held.len() == RECONCILE_PAGE;
-        let mut dead: Vec<&str> = Vec::new();
-        for path in &held {
-            let parsed =
+        let parsed: Vec<DocumentPath> = held
+            .iter()
+            .map(|path| {
                 DocumentPath::new(path).map_err(|problem| EngineError::SidecarDamaged {
                     what: format!("`{path}` is held and is not a document path: {problem}"),
-                })?;
-            if feed.stored_document(&parsed)?.is_none() {
-                dead.push(path);
-            }
-        }
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let path_refs: Vec<&DocumentPath> = parsed.iter().collect();
+        let alive = feed.existing_document_paths(&path_refs)?;
+        let dead: Vec<&str> = held
+            .iter()
+            .map(String::as_str)
+            .filter(|path| !alive.contains(*path))
+            .collect();
 
         let model = self.embedder.model().clone();
         let mut counts = self.recorded.counts;
         let transaction = self
             .database
             .immediate_transaction("reconciling the sidecar")?;
-        for path in &dead {
-            counts.vector_moves(&transaction, &model, path, None)?;
-            transaction
-                .execute(
-                    "DELETE FROM document_vectors WHERE path = ?1",
-                    params![path],
-                )
-                .map_err(|error| error::sql("reconciling a dead path away", error))?;
+        if !dead.is_empty() {
+            let mut delete_stmt = transaction
+                .prepare_cached("DELETE FROM document_vectors WHERE path = ?1")
+                .map_err(|error| error::sql("preparing dead path removal", error))?;
+            for path in &dead {
+                counts.vector_moves(&transaction, &model, path, None)?;
+                delete_stmt
+                    .execute(params![path])
+                    .map_err(|error| error::sql("reconciling a dead path away", error))?;
+            }
         }
         match held.last().filter(|_| full) {
             Some(last) => {
@@ -1230,10 +1254,9 @@ impl Engine {
         let transaction = self
             .database
             .immediate_transaction("committing a drained page")?;
-        for (path, input_hash, blob, dimensions) in writes {
-            counts.vector_moves(&transaction, &model, path, Some(input_hash))?;
-            transaction
-                .execute(
+        if !writes.is_empty() {
+            let mut upsert_stmt = transaction
+                .prepare_cached(
                     "INSERT INTO document_vectors (
                          path, model_id, model_version, input_hash, dimensions, embedding
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -1241,28 +1264,35 @@ impl Engine {
                          input_hash = excluded.input_hash,
                          dimensions = excluded.dimensions,
                          embedding  = excluded.embedding",
-                    params![
+                )
+                .map_err(|error| error::sql("preparing an embedding write", error))?;
+            for (path, input_hash, blob, dimensions) in writes {
+                counts.vector_moves(&transaction, &model, path, Some(input_hash))?;
+                upsert_stmt
+                    .execute(params![
                         path,
                         model.id(),
                         model.version(),
                         input_hash,
                         *dimensions as i64,
                         blob,
-                    ],
-                )
-                .map_err(|error| error::sql("writing an embedding", error))?;
+                    ])
+                    .map_err(|error| error::sql("writing an embedding", error))?;
+            }
         }
         let mut retracted = 0;
-        for path in retractions {
-            counts.vector_moves(&transaction, &model, path, None)?;
-            let removed = transaction
-                .execute(
-                    "DELETE FROM document_vectors WHERE path = ?1",
-                    params![path],
-                )
-                .map_err(|error| error::sql("retracting unreadable content", error))?;
-            if removed > 0 {
-                retracted += 1;
+        if !retractions.is_empty() {
+            let mut delete_stmt = transaction
+                .prepare_cached("DELETE FROM document_vectors WHERE path = ?1")
+                .map_err(|error| error::sql("preparing an unreadable retraction", error))?;
+            for path in retractions {
+                counts.vector_moves(&transaction, &model, path, None)?;
+                let removed = delete_stmt
+                    .execute(params![path])
+                    .map_err(|error| error::sql("retracting unreadable content", error))?;
+                if removed > 0 {
+                    retracted += 1;
+                }
             }
         }
         norn_db::meta::put_meta(
@@ -1302,16 +1332,18 @@ impl Engine {
             .database
             .immediate_transaction("committing retractions")?;
         let mut retracted = 0_u64;
-        for path in paths {
-            counts.vector_moves(&transaction, &model, path, None)?;
-            let removed = transaction
-                .execute(
-                    "DELETE FROM document_vectors WHERE path = ?1",
-                    params![path],
-                )
-                .map_err(|error| error::sql("retracting a death", error))?;
-            if removed > 0 {
-                retracted += 1;
+        if !paths.is_empty() {
+            let mut delete_stmt = transaction
+                .prepare_cached("DELETE FROM document_vectors WHERE path = ?1")
+                .map_err(|error| error::sql("preparing a death retraction", error))?;
+            for path in paths {
+                counts.vector_moves(&transaction, &model, path, None)?;
+                let removed = delete_stmt
+                    .execute(params![path])
+                    .map_err(|error| error::sql("retracting a death", error))?;
+                if removed > 0 {
+                    retracted += 1;
+                }
             }
         }
         norn_db::meta::put_meta(
@@ -1363,19 +1395,39 @@ impl Engine {
         Ok(())
     }
 
-    /// The recorded `input_hash` for `path` under this engine's model.
-    fn row_input_hash(&self, path: &str) -> Result<Option<String>, EngineError> {
+    /// The recorded `input_hash`es for a batch of `paths` under this engine's
+    /// model, fetched in one cached `json_each` query over the primary key.
+    fn row_input_hashes(
+        &self,
+        paths: &[&str],
+    ) -> Result<std::collections::HashMap<String, String>, EngineError> {
+        if paths.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let json = encode_json_string_array(paths);
         let model = self.embedder.model();
-        self.database
+        let mut statement = self
+            .database
             .connection()
-            .query_row(
-                "SELECT input_hash FROM document_vectors
-                 WHERE path = ?1 AND model_id = ?2 AND model_version = ?3",
-                params![path, model.id(), model.version()],
-                |row| row.get(0),
+            .prepare_cached(
+                "SELECT v.path, v.input_hash
+                 FROM json_each(?1) AS j
+                 JOIN document_vectors AS v
+                   ON v.path = j.value AND v.model_id = ?2 AND v.model_version = ?3",
             )
-            .optional()
-            .map_err(|error| error::sql("reading a recorded input hash", error))
+            .map_err(|error| error::sql("preparing recorded input hashes lookup", error))?;
+        let mut found = std::collections::HashMap::with_capacity(paths.len());
+        let rows = statement
+            .query_map(params![json, model.id(), model.version()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| error::sql("reading recorded input hashes", error))?;
+        for row in rows {
+            let (path, input_hash) =
+                row.map_err(|error| error::sql("reading a recorded input hash row", error))?;
+            found.insert(path, input_hash);
+        }
+        Ok(found)
     }
 
     fn get_meta<T: norn_db::rusqlite::types::FromSql>(
@@ -1409,6 +1461,38 @@ impl Engine {
         })?;
         Ok(Some(FeedCursor::at(generation, path)))
     }
+}
+
+/// Encode a slice of UTF-8 strings as a RFC 8259 JSON string array without
+/// pulling `serde_json` into `norn-semantic`'s dependency allowlist.
+fn encode_json_string_array(values: &[&str]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(values.iter().map(|v| v.len() + 4).sum::<usize>() + 2);
+    out.push('[');
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for ch in value.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\u{08}' => out.push_str("\\b"),
+                '\u{0C}' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out
 }
 
 /// Finish a committing transaction: record `watermark` under `feed` where the

@@ -190,6 +190,85 @@ fn a_source_reports_exactly_what_the_whole_verification_reports() {
     }
 }
 
+/// **Chunked verification releases WAL snapshots between checks and between
+/// sub-fingerprint pages so checkpoints can advance.** Writes committed while
+/// the first 256-doc sub-fingerprint chunk holds its snapshot become
+/// checkpointable as soon as the second chunk opens a newer snapshot.
+#[test]
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: invoking PASSIVE WAL checkpoint directly.
+fn chunked_verification_releases_wal_snapshot_so_checkpoints_advance() {
+    let scratch = Scratch::new("source-chunked-wal");
+    let mut store = scratch.open();
+    let docs: Vec<_> = (0..300)
+        .map(|i| document(&format!("doc-{i:04}.md"), "hash-1", "body text\n"))
+        .collect();
+    crate::common::write_documents(&mut store.begin_request(), &docs);
+
+    let source = store.verification_source();
+    let (at_first_chunk, first_chunk_reached) = mpsc::channel();
+    let (resume_first, first_resumed) = mpsc::channel::<()>();
+    let (at_second_chunk, second_chunk_reached) = mpsc::channel();
+    let (resume_second, second_resumed) = mpsc::channel::<()>();
+
+    let verifying = thread::spawn(move || {
+        let mut rows_seen = 0usize;
+        source.verify(move |at| {
+            if at == VerificationPoint::Row {
+                rows_seen += 1;
+                if rows_seen == 1 {
+                    at_first_chunk.send(()).unwrap();
+                    first_resumed.recv_timeout(Duration::from_secs(30)).unwrap();
+                } else if rows_seen == 257 {
+                    at_second_chunk.send(()).unwrap();
+                    second_resumed
+                        .recv_timeout(Duration::from_secs(30))
+                        .unwrap();
+                }
+            }
+        })
+    });
+
+    // Wait for chunk 1 to hold its snapshot, then commit new writes into the WAL.
+    first_chunk_reached
+        .recv_timeout(Duration::from_secs(15))
+        .expect("verification to enter first sub-fingerprint chunk");
+    let extra: Vec<_> = (0..20)
+        .map(|i| document(&format!("added-{i:04}.md"), "hash-2", "updated body\n"))
+        .collect();
+    crate::common::write_documents(&mut store.begin_request(), &extra);
+
+    // Let chunk 1 finish and chunk 2 open a fresh snapshot past those writes.
+    resume_first.send(()).unwrap();
+    second_chunk_reached
+        .recv_timeout(Duration::from_secs(15))
+        .expect("verification to enter second sub-fingerprint chunk");
+
+    // Because chunk 1 released its WAL read mark, a passive checkpoint now
+    // advances through every frame written during chunk 1.
+    let checker = norn_db::rusqlite::Connection::open(scratch.database()).unwrap();
+    let (busy, log, checkpointed): (i64, i64, i64) = checker
+        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap();
+    drop(checker);
+    resume_second.send(()).unwrap();
+
+    let verdict = verifying.join().unwrap();
+    assert!(
+        matches!(verdict, Verification::Sound),
+        "chunked verification verdict: {verdict:?}"
+    );
+    assert_eq!(
+        busy, 0,
+        "passive checkpoint should not be blocked after chunk 1 released its snapshot"
+    );
+    assert_eq!(
+        checkpointed, log,
+        "every WAL frame written during chunk 1 should checkpoint once chunk 2 advances"
+    );
+}
+
 /// The full-text config starts at format version 4, and any damaged config is
 /// reported as damage through both the whole verification and a source.
 #[test]
@@ -314,11 +393,17 @@ fn a_source_over_a_replaced_store_is_refused_at_every_stage() {
 /// checks read, or the index the copy's check reads.
 #[test]
 fn a_write_commits_wherever_the_verification_is() {
-    const A_ROW: &str = "UPDATE findings SET severity = 'urgent'";
+    // Damages a column checked only inside the frontmatter-and-vocabularies
+    // snapshot so a hold inside that snapshot verifies snapshot isolation while
+    // later snapshots can still advance for WAL checkpoints.
+    const A_ROW: &str = "UPDATE document_tags SET source = 'inferred'";
     const THE_INDEX: &str =
         "INSERT INTO documents_fts (rowid, body) VALUES (99999, 'a body no document holds')";
     for (held_at, nth, damage) in [
-        (VerificationPoint::Check, 2, A_ROW),
+        // Check #4 sits inside the frontmatter-and-vocabularies snapshot after
+        // its first statement established the WAL read mark, so the write
+        // commits concurrently while this check group stays on its snapshot.
+        (VerificationPoint::Check, 4, A_ROW),
         (VerificationPoint::Copy, 1, A_ROW),
         (VerificationPoint::CopyCheck, 1, THE_INDEX),
     ] {

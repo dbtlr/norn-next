@@ -40,6 +40,7 @@
 //!
 //! [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use norn_db::Database;
@@ -310,5 +311,109 @@ impl FeedRead<'_> {
                 ..
             } => Request::stored_facts_on(database.connection(), read_work, path),
         }
+    }
+
+    /// Batched `(generation, body)` lookup for up to [`crate::MAX_PAGE`]
+    /// document paths in one `json_each` query, avoiding per-row fact table
+    /// queries when a consumer only needs bodies and generations.
+    pub fn stored_bodies(
+        &mut self,
+        paths: &[&DocumentPath],
+    ) -> Result<HashMap<String, (i64, Option<String>)>, StoreError> {
+        match &mut self.source {
+            Source::Writer(store) => {
+                let request = store.begin_request();
+                Request::stored_bodies_on(request.store.connection(), &request.read_work, paths)
+            }
+            Source::Page {
+                database,
+                read_work,
+                ..
+            } => Request::stored_bodies_on(database.connection(), read_work, paths),
+        }
+    }
+
+    /// Batched existence check for up to [`crate::MAX_PAGE`] document paths in
+    /// one covering-index `json_each` query over `documents_path`.
+    pub fn existing_document_paths(
+        &mut self,
+        paths: &[&DocumentPath],
+    ) -> Result<HashSet<String>, StoreError> {
+        match &mut self.source {
+            Source::Writer(store) => {
+                let request = store.begin_request();
+                Request::existing_document_paths_on(
+                    request.store.connection(),
+                    &request.read_work,
+                    paths,
+                )
+            }
+            Source::Page {
+                database,
+                read_work,
+                ..
+            } => Request::existing_document_paths_on(database.connection(), read_work, paths),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DerivationVersion, Store, StoredPathOrder};
+
+    #[test]
+    fn batched_feed_queries_seek_documents_path_without_temp_btree() {
+        let scratch = norn_testkit::scratch::Scratch::new("feed-batch-plans");
+        let store = Store::open_throwaway(
+            scratch.join("store.sqlite3"),
+            StoredPathOrder::Sensitive,
+            DerivationVersion::new(1),
+        )
+        .unwrap();
+        let bodies_plan = store
+            .database
+            .emitted_plan(
+                crate::request::FEED_STORED_BODIES_SQL,
+                norn_db::rusqlite::params!["[\"a.md\",\"b.md\"]"],
+            )
+            .unwrap();
+        let bodies_details: Vec<&str> = bodies_plan
+            .steps
+            .iter()
+            .map(|step| step.detail.as_str())
+            .collect();
+        assert!(
+            bodies_details
+                .iter()
+                .any(|d| d.contains("SEARCH d USING INDEX documents_path (path=?)")),
+            "stored_bodies did not seek documents_path: {bodies_details:?}"
+        );
+        assert!(
+            !bodies_details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "stored_bodies used a temp B-tree: {bodies_details:?}"
+        );
+
+        let exists_plan = store
+            .database
+            .emitted_plan(
+                crate::request::FEED_EXISTING_PATHS_SQL,
+                norn_db::rusqlite::params!["[\"a.md\",\"b.md\"]"],
+            )
+            .unwrap();
+        let exists_details: Vec<&str> = exists_plan
+            .steps
+            .iter()
+            .map(|step| step.detail.as_str())
+            .collect();
+        assert!(
+            exists_details
+                .iter()
+                .any(|d| d.contains("SEARCH d USING COVERING INDEX documents_path (path=?)")),
+            "existing_document_paths did not use covering index documents_path: {exists_details:?}"
+        );
+        assert!(
+            !exists_details.iter().any(|d| d.contains("TEMP B-TREE")),
+            "existing_document_paths used a temp B-tree: {exists_details:?}"
+        );
     }
 }

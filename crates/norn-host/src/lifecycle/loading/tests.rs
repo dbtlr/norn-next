@@ -169,7 +169,7 @@ fn watcher_signal(record_first: bool) {
     );
     let pause = Pause::new(|boundary| matches!(boundary, LoadingBoundary::CanonicalPage));
     let (name, mut host) = host_over(&scratch, pause.clone());
-    host.dispatcher_stop.send(()).unwrap();
+    host.dispatcher_wake.stop();
     host.dispatcher.take().unwrap().join().unwrap();
     std::thread::scope(|scope| {
         let _release = Release(&pause);
@@ -241,6 +241,7 @@ fn entry_at(epoch: u64) -> Arc<Entry<crate::production::ProductionAttachment>> {
         epoch,
         CanonicalStoreObservation::Absent,
         super::super::background::BackgroundWake::unheard(),
+        Arc::new(std::sync::Mutex::new(None)),
     ))
 }
 

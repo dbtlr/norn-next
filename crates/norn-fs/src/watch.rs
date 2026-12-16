@@ -708,6 +708,20 @@ impl Subscription {
         observation.state.ptr_eq(&Arc::downgrade(&self.state)) && observation.is_current()
     }
 
+    /// Register a waker invoked whenever the coalescer delivers a settled batch
+    /// or terminal error into the subscription's slot. If work is already
+    /// queued in the slot, the waker is signalled immediately.
+    pub fn set_batch_waker(&self, waker: std::task::Waker) {
+        let should_wake = {
+            let mut locked = self.state.lock().expect("watch state poisoned");
+            locked.batch_waker = Some(waker.clone());
+            locked.settled_in_slot > 0 || locked.unplaced.is_some() || locked.terminal_taken
+        };
+        if should_wake {
+            waker.wake();
+        }
+    }
+
     /// The canonical directory this subscription covers.
     pub fn covered_root(&self) -> &Path {
         &self.root_anchor.covered
@@ -1881,6 +1895,9 @@ struct State {
     /// after the lock is released, and the subscription never recovers, so a
     /// capture in that gap must refuse as it does once control is terminal.
     terminal_taken: bool,
+    /// Optional waker signalled whenever a closed batch or terminal error is
+    /// placed into the delivery slot so consumers do not wait on a poll tick.
+    batch_waker: Option<std::task::Waker>,
 }
 
 impl State {
@@ -1926,6 +1943,7 @@ impl State {
             unsubscribed: false,
             coalescer_died: false,
             terminal_taken: false,
+            batch_waker: None,
         }
     }
     fn batch(&mut self) -> &mut Batch {
@@ -2339,6 +2357,14 @@ fn run_coalescer(
         match work {
             Err(error) => {
                 let _ = output.send(Err(error));
+                let waker = state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .batch_waker
+                    .clone();
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
                 return;
             }
             Ok(Some((root, ledger, batch))) => {
@@ -2417,6 +2443,11 @@ fn hand_over(
             match output.try_send(Ok(batch)) {
                 Ok(()) => {
                     locked.settled_in_slot += 1;
+                    let waker = locked.batch_waker.clone();
+                    drop(locked);
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
                     return true;
                 }
                 Err(mpsc::TrySendError::Full(refused)) => {

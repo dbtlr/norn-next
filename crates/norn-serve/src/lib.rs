@@ -375,11 +375,11 @@ async fn serve_on_runtime(
         }
     })?;
 
-    let route = Arc::new(wire::HostRoute {
+    let route = Arc::new(wire::HostRoute::new(
         host,
-        dirs: dirs.clone(),
-        drain: Arc::clone(&lifecycle.drain),
-    });
+        dirs.clone(),
+        Arc::clone(&lifecycle.drain),
+    ));
     let stopper = Arc::new(stop::Stopper::default());
     let wire_state = wire_state(
         &wire_settings,

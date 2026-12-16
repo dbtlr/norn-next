@@ -135,12 +135,13 @@ impl Counts {
     ) -> Result<(), EngineError> {
         let before = census_hash(transaction, path)?;
         let held = vector_hash(transaction, model, path)?;
-        transaction
-            .execute(
+        let mut stmt = transaction
+            .prepare_cached(
                 "INSERT INTO census (path, body_hash) VALUES (?1, ?2)
                  ON CONFLICT(path) DO UPDATE SET body_hash = excluded.body_hash",
-                params![path, body_hash],
             )
+            .map_err(|error| error::sql("preparing a census write", error))?;
+        stmt.execute(params![path, body_hash])
             .map_err(|error| error::sql("writing a census row", error))?;
         if before.is_none() {
             self.total += 1;
@@ -162,8 +163,10 @@ impl Counts {
             return Ok(());
         };
         let held = vector_hash(transaction, model, path)?;
-        transaction
-            .execute("DELETE FROM census WHERE path = ?1", params![path])
+        let mut stmt = transaction
+            .prepare_cached("DELETE FROM census WHERE path = ?1")
+            .map_err(|error| error::sql("preparing a census removal", error))?;
+        stmt.execute(params![path])
             .map_err(|error| error::sql("removing a census row", error))?;
         self.total -= 1;
         self.embedded -= i64::from(held.as_deref() == Some(before.as_str()));
@@ -220,12 +223,10 @@ pub(crate) struct Advance {
 
 /// The census row at `path`'s body hash, where the census holds one.
 fn census_hash(connection: &Connection, path: &str) -> Result<Option<String>, EngineError> {
-    connection
-        .query_row(
-            "SELECT body_hash FROM census WHERE path = ?1",
-            params![path],
-            |row| row.get(0),
-        )
+    let mut stmt = connection
+        .prepare_cached("SELECT body_hash FROM census WHERE path = ?1")
+        .map_err(|error| error::sql("preparing a census read", error))?;
+    stmt.query_row(params![path], |row| row.get(0))
         .optional()
         .map_err(|error| error::sql("reading a census row", error))
 }
@@ -236,13 +237,13 @@ fn vector_hash(
     model: &Model,
     path: &str,
 ) -> Result<Option<String>, EngineError> {
-    connection
-        .query_row(
+    let mut stmt = connection
+        .prepare_cached(
             "SELECT input_hash FROM document_vectors
              WHERE path = ?1 AND model_id = ?2 AND model_version = ?3",
-            params![path, model.id(), model.version()],
-            |row| row.get(0),
         )
+        .map_err(|error| error::sql("preparing a held input hash read", error))?;
+    stmt.query_row(params![path, model.id(), model.version()], |row| row.get(0))
         .optional()
         .map_err(|error| error::sql("reading a held input hash", error))
 }

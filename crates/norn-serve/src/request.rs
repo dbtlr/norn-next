@@ -43,6 +43,10 @@ pub(crate) const FIRST_PAUSE: Duration = Duration::from_millis(50);
 /// The longest pause the readiness retry doubles to.
 pub(crate) const PAUSE_CAP: Duration = Duration::from_secs(1);
 
+/// Minimum spacing between two consecutive stance-woken retries when an
+/// unrelated vault's stance churns while this request's vault is still warming.
+const STANCE_WAKE_FLOOR: Duration = Duration::from_millis(5);
+
 /// What one dispatch to the host answered.
 #[derive(Debug)]
 pub(crate) enum Dispatched {
@@ -74,6 +78,12 @@ pub(crate) struct Composed {
 pub(crate) trait Dispatch: Send + Sync + 'static {
     /// Parse `body` as `verb`'s params, call the host, and encode its answer.
     fn dispatch(&self, verb: Verb, body: &[u8]) -> Dispatched;
+
+    /// Optional stance-change watch channel signalled whenever any vault in
+    /// the host changes readiness stance, waking warming retries early.
+    fn stance_receiver(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
 }
 
 /// Which pool a request runs on, and for a mutation the vault whose turn it
@@ -292,6 +302,8 @@ impl Wire {
         let mut last_warming: Option<ErrorEnvelope> = None;
         let mut pause = FIRST_PAUSE;
         let mut attempts = 0u64;
+        let mut stance_rx = held.dispatcher.stance_receiver();
+        let mut last_stance_wake: Option<Instant> = None;
         loop {
             // Every dispatch is preceded by the re-check: the claim is
             // `waiting` here, by admission or by the reset after `Warming`.
@@ -299,6 +311,11 @@ impl Wire {
             let swept = self.admission.swept();
             if let Some(ended) = self.recheck(&claim, deadline, last_warming.as_ref()) {
                 return ended;
+            }
+            // Snapshot the stance generation BEFORE dispatching so a readiness
+            // transition racing with a `Warming` refusal is never missed.
+            if let Some(rx) = stance_rx.as_mut() {
+                let _ = rx.borrow_and_update();
             }
             let answer = match self
                 .attempt(pool, &held, swept, deadline, attempts > 0, at_bound)
@@ -327,13 +344,58 @@ impl Wire {
                     if let Some(ended) = self.recheck(&claim, deadline, last_warming.as_ref()) {
                         return ended;
                     }
-                    let wake = (Instant::now() + pause).min(deadline);
-                    tokio::select! {
-                        biased;
-                        () = swept => {}
-                        () = tokio::time::sleep_until(wake) => {}
+                    let now = Instant::now();
+                    let wake = (now + pause).min(deadline);
+                    let mut woke_on_stance = false;
+                    let mut stance_closed = false;
+                    if let Some(rx) = stance_rx.as_mut() {
+                        // Guard against busy-spinning if a sibling vault flips
+                        // stance repeatedly while this vault is still warming.
+                        let floor = last_stance_wake
+                            .map(|prev| prev + STANCE_WAKE_FLOOR)
+                            .filter(|&at| at > now);
+                        tokio::select! {
+                            biased;
+                            () = swept => {}
+                            changed = async {
+                                if let Some(at) = floor {
+                                    tokio::time::sleep_until(at).await;
+                                }
+                                rx.changed().await
+                            } => {
+                                if changed.is_ok() {
+                                    woke_on_stance = true;
+                                    last_stance_wake = Some(Instant::now());
+                                } else {
+                                    stance_closed = true;
+                                }
+                            }
+                            () = tokio::time::sleep_until(wake) => {}
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = swept => {}
+                            () = tokio::time::sleep_until(wake) => {}
+                        }
                     }
-                    pause = (pause * 2).min(PAUSE_CAP);
+                    if stance_closed {
+                        // Sender was dropped: disable stance wakes and honor the
+                        // remaining backoff pause instead of spinning.
+                        stance_rx = None;
+                        let swept = self.admission.swept();
+                        if let Some(ended) = self.recheck(&claim, deadline, last_warming.as_ref()) {
+                            return ended;
+                        }
+                        tokio::select! {
+                            biased;
+                            () = swept => {}
+                            () = tokio::time::sleep_until(wake) => {}
+                        }
+                    }
+                    if !woke_on_stance {
+                        pause = (pause * 2).min(PAUSE_CAP);
+                    }
                 }
                 answer => {
                     claim.shift(ClaimState::Started, ClaimState::Answered);
@@ -694,6 +756,93 @@ mod tests {
             host.calls.load(Ordering::SeqCst),
             4,
             "no dispatch after an answer"
+        );
+    }
+
+    /// A warming retry wakes immediately when the host signals a stance change
+    /// instead of sleeping the full `FIRST_PAUSE` backoff.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_warming_entry_wakes_immediately_on_stance_change() {
+        struct StancedWarming {
+            calls: AtomicU64,
+            tx: tokio::sync::watch::Sender<u64>,
+        }
+        impl Dispatch for StancedWarming {
+            fn dispatch(&self, _: Verb, _: &[u8]) -> Dispatched {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    warming(Healing)
+                } else {
+                    Dispatched::Report(b"{}".to_vec())
+                }
+            }
+            fn stance_receiver(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+                Some(self.tx.subscribe())
+            }
+        }
+        let (tx, _) = tokio::sync::watch::channel(0u64);
+        let host = Arc::new(StancedWarming {
+            calls: AtomicU64::new(0),
+            tx: tx.clone(),
+        });
+        let wire = wire(host.clone(), Duration::from_secs(5), 2);
+        let started = Instant::now();
+        let signal = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            tx.send_modify(|n| *n += 1);
+        });
+        let run = ask(&wire, Verb::Get, Lane::Read).await;
+        signal.await.unwrap();
+        assert!(matches!(
+            run.ended,
+            Ended::Dispatched(Dispatched::Report(_))
+        ));
+        assert_eq!(counts(&wire), (2, 1));
+        assert!(
+            started.elapsed() < FIRST_PAUSE,
+            "stance-driven wake should finish well before FIRST_PAUSE ({:?}), took {:?}",
+            FIRST_PAUSE,
+            started.elapsed()
+        );
+    }
+
+    /// If the stance sender is dropped, warming retries fall back cleanly to
+    /// the normal backoff timer instead of spinning in a tight loop.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dropped_stance_sender_falls_back_to_backoff_without_spinning() {
+        struct ClosedStanceWarming {
+            calls: AtomicU64,
+            rx: tokio::sync::watch::Receiver<u64>,
+        }
+        impl Dispatch for ClosedStanceWarming {
+            fn dispatch(&self, _: Verb, _: &[u8]) -> Dispatched {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    warming(Healing)
+                } else {
+                    Dispatched::Report(b"{}".to_vec())
+                }
+            }
+            fn stance_receiver(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+                Some(self.rx.clone())
+            }
+        }
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        drop(tx);
+        let host = Arc::new(ClosedStanceWarming {
+            calls: AtomicU64::new(0),
+            rx,
+        });
+        let wire = wire(host.clone(), Duration::from_secs(5), 2);
+        let started = Instant::now();
+        let run = ask(&wire, Verb::Get, Lane::Read).await;
+        assert!(matches!(
+            run.ended,
+            Ended::Dispatched(Dispatched::Report(_))
+        ));
+        assert_eq!(counts(&wire), (2, 1));
+        assert!(
+            started.elapsed() >= FIRST_PAUSE,
+            "closed stance channel must fall back to FIRST_PAUSE backoff, took {:?}",
+            started.elapsed()
         );
     }
 

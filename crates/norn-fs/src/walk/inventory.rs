@@ -7,6 +7,10 @@ use super::*;
 pub struct InventoryRecord {
     pub key: Vec<u8>,
     pub value: Vec<u8>,
+    /// True when enumeration saw a non-normal entry (unreadable, skipped, or
+    /// error) that `RollingHeal`'s revisit pass must re-check. Normal files
+    /// leave this false unless the caller's path grammar refuses their name.
+    pub needs_revisit: bool,
 }
 
 /// One bounded preparation step. Empty directories consume work too.
@@ -91,7 +95,7 @@ impl InventoryWalk {
                     {
                         return Err(environment("reading entry in", &scan.relative, cause));
                     }
-                    records.push(record(&self.vault.traversed(&scan.relative)));
+                    records.push(record(&self.vault.traversed(&scan.relative), true));
                     self.stack.pop();
                     continue;
                 }
@@ -115,7 +119,7 @@ impl InventoryWalk {
                         unreachable!("a single-name stat does not descend")
                     }
                     Opened::Unreadable { .. } => {
-                        records.push(record(&path));
+                        records.push(record(&path, true));
                         continue;
                     }
                 }
@@ -156,7 +160,7 @@ impl InventoryWalk {
                                             cause,
                                         ));
                                     }
-                                    records.push(record(&path));
+                                    records.push(record(&path, true));
                                     continue;
                                 }
                             };
@@ -170,17 +174,20 @@ impl InventoryWalk {
                             rustix::io::Errno::NOENT
                             | rustix::io::Errno::NOTDIR
                             | rustix::io::Errno::LOOP,
-                        ) => records.push(record(&path)),
+                        ) => records.push(record(&path, true)),
                         Err(error) => {
                             let cause = io::Error::from_raw_os_error(error.raw_os_error());
                             if PathOrEnvironment::of(&cause) == PathOrEnvironment::Environment {
                                 return Err(environment("opening directory", &relative, cause));
                             }
-                            records.push(record(&path));
+                            records.push(record(&path, true));
                         }
                     }
                 }
-                _ => records.push(record(&path)),
+                Observed::File(_) => records.push(record(&path, false)),
+                Observed::Unreadable(_) | Observed::Skipped(_) => {
+                    records.push(record(&path, true));
+                }
             }
         }
         Ok(InventoryPage {
@@ -198,10 +205,11 @@ impl InventoryWalk {
     }
 }
 
-fn record(path: &NormalizedPath) -> InventoryRecord {
+fn record(path: &NormalizedPath, needs_revisit: bool) -> InventoryRecord {
     InventoryRecord {
         key: path.comparison_key().as_bytes().to_vec(),
         value: path.as_path().as_os_str().as_bytes().to_vec(),
+        needs_revisit,
     }
 }
 

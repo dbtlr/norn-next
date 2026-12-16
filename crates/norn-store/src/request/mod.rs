@@ -78,6 +78,14 @@ use norn_db::rusqlite::{
 };
 use norn_wire::{FindingKind, LinkAddressKind};
 
+pub(crate) const FEED_STORED_BODIES_SQL: &str = "SELECT d.path, d.generation, d.body
+     FROM json_each(?1) AS j
+     JOIN documents AS d ON d.path = j.value";
+
+pub(crate) const FEED_EXISTING_PATHS_SQL: &str = "SELECT d.path
+     FROM json_each(?1) AS j
+     JOIN documents AS d ON d.path = j.value";
+
 use crate::counters::{Counter, DerivationCounters};
 use crate::ddl;
 use crate::error::{self, StoreError};
@@ -792,6 +800,92 @@ impl<'a> Request<'a> {
             |row| stored_document(row, 0),
             "reading a document row",
         )
+    }
+
+    /// Batched `(generation, body)` lookup for lane-2 feed draining.
+    pub(crate) fn stored_bodies_on(
+        connection: &Connection,
+        read_work: &ReadWork,
+        paths: &[&DocumentPath],
+    ) -> Result<std::collections::HashMap<String, (i64, Option<String>)>, StoreError> {
+        if paths.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        if paths.len() > MAX_PAGE {
+            return Err(StoreError::Bound {
+                what: "a document body batch",
+                limit: MAX_PAGE,
+                given: paths.len(),
+            });
+        }
+        let json = serde_json::to_string(
+            &paths
+                .iter()
+                .map(|path| path.as_str())
+                .collect::<Vec<&str>>(),
+        )
+        .map_err(|error| StoreError::Sql {
+            operation: "encoding document paths for body batch",
+            condition: None,
+            message: error.to_string(),
+        })?;
+        let rows = Self::read_all_on(
+            connection,
+            read_work,
+            FEED_STORED_BODIES_SQL,
+            params![json],
+            |row| {
+                Ok(Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                )))
+            },
+            "reading a document body batch",
+        )?;
+        let mut result = std::collections::HashMap::with_capacity(rows.len());
+        for (path, generation, body) in rows {
+            result.insert(path, (generation, body));
+        }
+        Ok(result)
+    }
+
+    /// Batched existence check over `documents_path` for lane-2 reconciliation.
+    pub(crate) fn existing_document_paths_on(
+        connection: &Connection,
+        read_work: &ReadWork,
+        paths: &[&DocumentPath],
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        if paths.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        if paths.len() > MAX_PAGE {
+            return Err(StoreError::Bound {
+                what: "a document existence batch",
+                limit: MAX_PAGE,
+                given: paths.len(),
+            });
+        }
+        let json = serde_json::to_string(
+            &paths
+                .iter()
+                .map(|path| path.as_str())
+                .collect::<Vec<&str>>(),
+        )
+        .map_err(|error| StoreError::Sql {
+            operation: "encoding document paths for existence batch",
+            condition: None,
+            message: error.to_string(),
+        })?;
+        let rows = Self::read_all_on(
+            connection,
+            read_work,
+            FEED_EXISTING_PATHS_SQL,
+            params![json],
+            |row| Ok(Ok(row.get::<_, String>(0)?)),
+            "reading a document existence batch",
+        )?;
+        Ok(rows.into_iter().collect())
     }
 
     /// The next bounded page of document rows in `order`.
