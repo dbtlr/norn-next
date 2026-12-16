@@ -903,8 +903,9 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "loomcli-core"
-version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b1272a2878aaca2729bb051728cd31484187f50d7c929b15405904e40718af6"
 dependencies = [
  "futures-core",
  "jiff",
@@ -921,8 +922,9 @@ dependencies = [
 
 [[package]]
 name = "loomcli-derive"
-version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6c521405f0de48bb0827588d0105337cc31e885415b8cbff2cea73263ef2fd9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -931,8 +933,9 @@ dependencies = [
 
 [[package]]
 name = "loomcli-plugins"
-version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7310a12e5b96ecb5a88144442e13a1ab99ecb30024c4efac640ff1ab5c0fe582"
 dependencies = [
  "loomcli-core",
  "regex",
@@ -942,8 +945,9 @@ dependencies = [
 
 [[package]]
 name = "loomcli-prompts"
-version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96669496f46b0b41cf835fcd4275c4d43aa5d02c315c8ce6228ce315fe15296d"
 dependencies = [
  "loomcli-core",
  "regex",
@@ -955,13 +959,15 @@ dependencies = [
 
 [[package]]
 name = "loomcli-style"
-version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a7a9fa590c7741cbe795355d7bccf93efce98278897d024a19f6138e7693e11"
 
 [[package]]
 name = "loomcli-validators"
-version = "0.0.0"
-source = "git+https://github.com/dbtlr/loomcli.git?rev=36ffb1972a96b19121a2b16d64b5f12a266b241b#36ffb1972a96b19121a2b16d64b5f12a266b241b"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3adf67161c6db1f82c4bd7db9a3892ed07a593cb496dab7ce103e045ab5fca7b"
 dependencies = [
  "jiff",
  "loomcli-core",

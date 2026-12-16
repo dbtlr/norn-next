@@ -1769,8 +1769,8 @@ convenience:
 - **`norn-client` is deliberately excluded from `init`.** A verb that scaffolds
   configuration inside a vault is making a vault request, so its disposition belongs to
   the **verb charter** — not to the machine-local verb set.
-- **The shipped CLI uses Rust Loom.** All direct Loom dependencies use one exact
-  Git revision recorded with the lockfile. Loom parses and routes commands.
+- **The shipped CLI uses Rust Loom.** All direct Loom dependencies pin one exact
+  crates.io release, recorded with its checksums in the lockfile. Loom parses and routes commands.
   `norn-console` owns the single rendering boundary and adapts Loom's views and
   diagnostics. `norn-client` projects wire types onto those views. Developer tools
   keep their own argument parsers.

@@ -64,7 +64,7 @@ fn interruption_names_the_cause_landed_target_and_reusable_plan_in_the_terminal(
     assert!(
         human.contains("Landed")
             && human.contains("alpha.md")
-            && human.contains("io_failure")
+            && human.contains("The filesystem stopped the write to notes")
             && human.contains("apply"),
         "{human}"
     );
