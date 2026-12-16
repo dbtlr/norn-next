@@ -52,7 +52,7 @@ jobs:
         with:
           key: sqlite-opt3
       - name: Build
-        run: cargo build --locked --workspace
+        run: cargo build --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace
       - name: Test
         run: .github/scripts/flake-tripwire.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace --exclude norn-host --exclude norn-testkit --exclude norn-serve
 
@@ -77,9 +77,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: sqlite-opt3
       # cargo test builds every selected target before running tests and doctests.
       - name: Test
-        run: .github/scripts/flake-tripwire.sh cargo test --locked -p norn-testkit -p norn-serve
+        run: .github/scripts/flake-tripwire.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-testkit -p norn-serve
 
   # `lint and document` is a required check in the `main` ruleset.
   # Its 30-minute timeout is a runaway guard, under the same doctrine above.
@@ -92,12 +94,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: sqlite-opt3
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace --all-targets -- -D warnings
       - name: Lint the performance worker
-        run: cargo clippy --locked -p norn-host --test performance -- -D warnings
+        run: cargo clippy --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace --test performance -- -D warnings
       - name: Test the performance harness
         run: python3 -m unittest discover -s scripts/performance -v
       - name: Test the dogfood sampler
@@ -106,23 +110,23 @@ jobs:
       # and counters feature graphs. Heavy serving counter/memory bars run
       # nightly in regression.yml.
       - name: Lint the shipped libraries
-        run: cargo clippy --locked -p norn-db -p norn-fs -p norn-store --lib -- -D warnings
+        run: cargo clippy --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-db -p norn-fs -p norn-store --lib -- -D warnings
       - name: Lint the induced-failure targets
-        run: cargo clippy --locked -p norn-host -p norn --all-targets --features norn-host/induced-failure,norn/induced-failure -- -D warnings
+        run: cargo clippy --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-host -p norn --all-targets --features norn-host/induced-failure,norn/induced-failure -- -D warnings
       - name: Lint the counters build
-        run: cargo clippy --locked --workspace --all-targets --features norn/counters -- -D warnings
+        run: cargo clippy --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace --all-targets --features norn/counters -- -D warnings
       - name: Counters route unit tests
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-serve --features counters --lib -- --exact http::tests::the_counters_route_answers_the_token_counters_behind_the_bearer http::tests::the_counters_route_answers_the_runtimes_alive_tasks http::tests::wire::every_wire_answer_carries_the_host_time_under_the_counters_feature
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-serve --features counters --lib -- --exact http::tests::the_counters_route_answers_the_token_counters_behind_the_bearer http::tests::the_counters_route_answers_the_runtimes_alive_tasks http::tests::wire::every_wire_answer_carries_the_host_time_under_the_counters_feature
       - name: Wire counter bars
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn --features counters --test serve_wire
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters --test serve_wire
       - name: MCP counter bars
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn --features counters --test serve_mcp
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters --test serve_mcp
       # rustdoc is its own compiler pass: a public doc that links a private
       # item, or an intra-doc link that resolves to nothing, is a warning only
       # this pass sees, and no lint above reads it. Denied here so the doc
       # lane cannot drift red on main between reviews.
       - name: Document
-        run: cargo doc --locked --workspace --no-deps --document-private-items
+        run: cargo doc --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace --no-deps --document-private-items
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -165,11 +169,14 @@ jobs:
         with:
           key: sqlite-opt3
       # `--config profile.dev.package.libsqlite3-sys.opt-level=3` builds the bundled
-      # SQLite at opt-level 3 for this job's functional tests. Cargo does not read
-      # a per-package profile override from the environment, so the flag is how a
-      # single run sets it. The workflow reader accepts this one exact flag and
-      # value and no other `--config`. The other PR jobs do not pass it because it
-      # did not shorten them on hosted runners.
+      # SQLite at opt-level 3 across the four Linux build, lint and test PR jobs.
+      # Cargo does not read a per-package profile override from the environment,
+      # so the flag is how each step sets it; keeping it uniform across those
+      # jobs keeps a cold local `scripts/gate.sh` run on one opt-level-3 build of
+      # the workspace (only the gate's `norn-gate-steps` helper and the
+      # `architecture` job still build `norn-testkit`'s 5-crate chain at
+      # opt-level 0). The architecture job never opens SQLite and stays at
+      # opt-level 0.
       - name: Host functional suite
         run: .github/scripts/flake-tripwire.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-host --features induced-failure
       # The drain cases that hold a real `norn serve`'s apply at a write stage

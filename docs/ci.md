@@ -35,23 +35,28 @@ dependencies so the shard builds those packages with the same feature set as a
 whole-workspace run. The host functional job runs `norn-host` with
 `induced-failure` enabled, plus the focused `norn` drain-hold cases.
 
-`build and test` and `host functional (induced-failure)` both build the bundled
-SQLite (`libsqlite3-sys`) at opt-level 3 by passing
-`--config profile.dev.package.libsqlite3-sys.opt-level=3` to their `cargo test`
-commands, using the `sqlite-opt3` `rust-cache` key so the optimized SQLite
-object is cached across runs.
+The four Linux build, lint and test PR jobs (`build`, `build-host`, `lint`, and
+`host-functional`) build the bundled SQLite (`libsqlite3-sys`) at opt-level 3 by
+passing `--config profile.dev.package.libsqlite3-sys.opt-level=3` to their
+Cargo commands, using the `sqlite-opt3` `rust-cache` key so the optimized
+SQLite object is cached across runs and a cold local `scripts/gate.sh` run
+keeps all four jobs on one opt-level-3 workspace build instead of building the
+workspace twice (only `scripts/gate.sh`'s `norn-gate-steps` helper and the
+`architecture` job still build the 5-crate `libsqlite3-sys` → `rusqlite` →
+`norn-db` → `norn-store` → `norn-testkit` chain at opt-level 0).
 
-Every nightly correctness and measurement lane in `regression.yml` runs without
-the flag so its measurements stay at opt-level 0. The nightly performance script
+Every nightly correctness and measurement lane in `regression.yml`, the macOS
+PR job, and the `architecture` job (which never opens SQLite) run without the
+flag so their builds stay at opt-level 0. The nightly performance script
 instead builds release subjects and verifies their optimized profiles in its
 build receipts.
 
 | PR job | Evidence |
 |---|---|
-| Build and test | Workspace build, default tests and doctests except norn-host, norn-testkit and norn-serve (with SQLite opt-level 3) |
-| Build and test (norn-host and norn-testkit) | Default norn-testkit and norn-serve tests and doctests |
-| Lint and document | Format, clippy across default/shipped/induced-failure/counters contexts, performance-harness and dogfood-sampler unit tests, wire/MCP counter bars and counters-route unit tests, denied-warning rustdoc |
-| Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness and drain holds |
+| Build and test | Workspace build, default tests and doctests except norn-host, norn-testkit and norn-serve (SQLite opt-level 3) |
+| Build and test (norn-host and norn-testkit) | Default norn-testkit and norn-serve tests and doctests (SQLite opt-level 3) |
+| Lint and document | Format, clippy across default/shipped/induced-failure/counters contexts, performance-harness and dogfood-sampler unit tests, wire/MCP counter bars and counters-route unit tests, denied-warning rustdoc (SQLite opt-level 3) |
+| Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness and drain holds (SQLite opt-level 3) |
 | macOS platform | Embedding determinism, filesystem contracts, measuring launcher, early reads, provisional registration, Obsidian parity, exact case-rename and unreadable-document/subtree cases, BSD port probe, folding-root spelling bar |
 | Architecture | Actionlint and the workspace architecture boundary gate |
 
