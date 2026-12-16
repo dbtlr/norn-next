@@ -224,8 +224,8 @@ impl RegistrationRefusal {
                          `{suggested}`."
                     ),
                     None => format!(
-                        "this host already serves this directory as a vault under the name \
-                         `{name}`."
+                        "this host already serves a vault under the name `{name}`, and this \
+                         directory is already registered, so no other name can take it."
                     ),
                 },
                 ErrorDetail::already_served(name.clone(), suggested),
@@ -257,8 +257,8 @@ impl RegistrationRefusal {
                          a registration is not written over it. Try `{suggested}`."
                     ),
                     None => format!(
-                        "the registry file already records this directory as a vault under the \
-                         name `{name}`."
+                        "the registry file already records a vault under the name `{name}`, and \
+                         this directory is already registered, so no other name can take it."
                     ),
                 },
                 ErrorDetail::already_served(name.clone(), suggested),

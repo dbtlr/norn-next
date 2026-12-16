@@ -3072,14 +3072,18 @@ impl EntryOps for ProductionEntryOps {
     fn record(&self, registration: &Registration) -> Result<(), RecordRefusal> {
         let mut conflict = None;
         let recorded = norn_config::registry::mutate(&self.dirs, |registry| {
-            if let Some(recorded) = registry.get(&registration.name) {
-                // The same locked read that refused the write can rule out
-                // every other name recorded since this host started. Keep
-                // the refusal even if re-rendering the file fails to sync.
+            // The same locked read that refuses the write rules out every name
+            // recorded since this host started: the name itself, and any name
+            // whose root reaches the directory asked for. Keep the refusal
+            // even if re-rendering the file fails to sync.
+            let reaching = crate::registry::recorded_reaching(registration, registry.entries());
+            if registry.get(&registration.name).is_some() {
                 conflict = Some(RecordRefusal::AlreadyRecorded {
                     names: registry.entries().map(|entry| entry.name.clone()).collect(),
-                    root: recorded.root.clone(),
+                    reaching,
                 });
+            } else if !reaching.is_empty() {
+                conflict = Some(RecordRefusal::RootRecorded { reaching });
             } else {
                 registry.insert(registration.clone());
             }
@@ -3094,6 +3098,22 @@ impl EntryOps for ProductionEntryOps {
                 crate::refusal::config_refusal_told(&refused),
             ))),
         }
+    }
+
+    /// The names other than `name` the registry file records at a root that
+    /// reaches `root`'s. A file that cannot be read records none here: the
+    /// write that follows reads it again and answers for it.
+    #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
+    fn recorded_reaching(&self, name: &VaultName, root: &Registration) -> BTreeSet<VaultName> {
+        norn_config::registry::read(&self.dirs).map_or_else(
+            |_| BTreeSet::new(),
+            |registry| {
+                crate::registry::recorded_reaching(
+                    root,
+                    registry.entries().filter(|entry| &entry.name != name),
+                )
+            },
+        )
     }
 
     /// The lock is the one an attach takes, in the vault's derived directory,

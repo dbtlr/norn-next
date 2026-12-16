@@ -154,7 +154,8 @@ fn registry_commands_round_trip_and_keep_name_refusals_typed() {
     );
     let text = out.stderr_text();
     assert!(
-        text.contains("already serves this directory") && !text.contains("--name '"),
+        text.contains("this directory is already registered, so no other name can take it")
+            && !text.contains("--name '"),
         "{text}"
     );
     let out = cli(
@@ -423,6 +424,72 @@ fn an_unregistered_directory_is_missing_with_init_guidance() {
         0,
     ));
     assert_eq!(listed["registrations"], json!([]));
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// A root the registry file records under one name, which the running host
+/// has not seen, is refused to a second name before anything is written. The
+/// file keeps its one name across a restart, and the host serves it.
+#[test]
+fn a_second_name_for_a_root_only_the_file_records_is_refused_across_a_restart() {
+    let (fixture, served, port, _bearer) = host("cli-file-only-root", "");
+    let root = a_vault(&fixture, "filed");
+    let registry = fixture.config_dir().join("registry.toml");
+    // Another writer records the directory after this host started.
+    std::fs::write(
+        &registry,
+        format!(
+            "version = 1\n\n[vaults.filed]\nroot = {root:?}\n",
+            root = path_arg(&root.canonicalize().unwrap())
+        ),
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(&registry).unwrap();
+
+    for name in ["second", "second-2"] {
+        let out = cli(
+            &fixture,
+            port,
+            &[
+                "vault",
+                "register",
+                path_arg(&root),
+                "--name",
+                name,
+                "--format",
+                "json",
+            ],
+            22,
+        );
+        let refusal = json_err(&out);
+        assert_eq!(refusal["error"]["code"], "host/duplicate-root", "{refusal}");
+        assert!(find_key(&refusal, "suggested_name").is_none(), "{refusal}");
+        let aliases = find_key(&refusal, "aliases")
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("no aliases in {refusal}"));
+        assert!(aliases.contains(&json!("filed")), "{refusal}");
+        assert!(aliases.contains(&json!(name)), "{refusal}");
+    }
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), before);
+    assert_eq!(served.terminate().0.code(), Some(0));
+
+    // A host started over the file serves the one name it records.
+    let restarted = free_port();
+    let (served, _) = fixture.serve_on(restarted);
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), before);
+    let listed = json_out(&cli(
+        &fixture,
+        restarted,
+        &["vault", "list", "--format", "json"],
+        0,
+    ));
+    let names: Vec<_> = listed["registrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|registration| registration["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("filed")]);
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 

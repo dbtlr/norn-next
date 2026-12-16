@@ -2366,7 +2366,7 @@ unless given `--keep-state`. `vault reload` activates without a prompt and takes
 `--yes`. Passing `--dry-run` sends `dry_run = true` and activates nothing. A
 `host/already-served` refusal keeps its envelope. The human view explains how to
 use the suggested name for an unregistered directory, and offers no alternative
-when the refusal carries none because the request repeats the registration. Suggested commands preserve
+when the refusal carries none because the request's root is already reached under a recorded name, this one's own or another's, since any other name would be refused as `host/duplicate-root`. A registration whose root any recorded name reaches, served or recorded only in the registry file, is refused before anything is written: as `host/already-served` without a suggestion when the name is taken, otherwise as `host/duplicate-root`. Suggested commands preserve
 explicit `--config` and `--port` options. When a path cannot be rendered faithfully,
 the client omits the copyable command.
 
@@ -2895,11 +2895,11 @@ delivered engine section and no advisories until its own attach publishes them.
 
 When `vault resolve` finds no matching registration, the host suggests a name
 from the directory's last component. A `host/already-served` refusal suggests
-an alternative to the requested name, and omits `suggested_name` when the
-request names the root that name already serves or the registry file records,
-judged by filesystem identity and not by spelling: a repeat of a registration
-is answered as the resend it is, and needs no second name for the root it
-already has. Both use the same `VaultName` rule and
+an alternative to the requested name, and omits `suggested_name` when a
+recorded name, served or recorded only in the registry file, this one's own or
+another's, already reaches the requested root, judged by filesystem identity
+and not by spelling: a repeat of a registration is answered as the resend it
+is, and any other name for that root would be refused as `host/duplicate-root`. Both use the same `VaultName` rule and
 return `suggested_name` over the native and MCP routes. Suggestions exclude
 the names in the serving set. A conflict found while writing the registry
 also excludes every name in that locked file snapshot. A suggestion reserves
