@@ -38,11 +38,10 @@ jobs:
   # debuginfo and mold with unpacked split-debuginfo cut CI link time and cache
   # size without touching Cargo.toml (which build_subject forbids).
   #
-  # `Test` runs before `Check shipped workspace` so `cargo check --workspace`
-  # reuses every feature-unchanged `.rlib`/`.rmeta` artifact built for the test
-  # shard instead of forcing `cargo test` to re-run frontends after a check-only
-  # pass, while still proving the shipped feature-off graph compiles cleanly
-  # without paying duplicate LLVM codegen and linking.
+  # `Test` runs before `Build` so the shipped feature-off `cargo build --workspace`
+  # pass reuses the feature-unchanged `.rlib` artifacts built by the test shard
+  # (compiling only the feature-differing shipped units) while still compiling
+  # and linking the shipped `norn` binary on every PR.
   build:
     name: build and test
     runs-on: ubuntu-latest
@@ -65,8 +64,8 @@ jobs:
           key: sqlite-opt3-mold-lt
       - name: Test
         run: .github/scripts/flake-tripwire.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace --exclude norn-host --exclude norn-testkit --exclude norn-serve
-      - name: Check shipped workspace
-        run: cargo check --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace
+      - name: Build
+        run: cargo build --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace
 
   # `build and test (norn-host and norn-testkit)` is a required check in the `main` ruleset,
   # and the name predates the job's current packages: norn-host is tested in
@@ -161,7 +160,7 @@ jobs:
   # Every case the feature-off run executes also runs here (2,197 cases in both,
   # none only in the feature-off run), so a second run on PRs only repeated
   # them. The feature-off build stays proven on every PR by compilation: the
-  # build job checks the shipped graph and the workspace clippy compiles
+  # build job builds the shipped graph and the workspace clippy compiles
   # norn-host's targets with the feature off. regression.yml still runs the
   # default-feature host suite nightly.
   #
@@ -254,8 +253,6 @@ jobs:
       - name: Assert architecture
         run: test "$(uname -m)" = arm64
       - uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-lt
       - name: Embedding determinism
         run: .github/scripts/flake-tripwire.sh cargo test --locked -p norn-embed --test determinism
       - name: Filesystem contracts
