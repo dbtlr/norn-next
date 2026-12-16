@@ -5179,6 +5179,17 @@ struct Shared<O: EntryOps> {
     registration_gate: Mutex<()>,
 }
 
+/// Scale queue depth with multi-slot worker pools so bursty dispatches across
+/// vaults do not bounce into the 50 ms retry tick; single-slot pools keep
+/// capacity 1 so single-worker backpressure stays exact.
+fn job_channel_capacity(worker_slots: usize) -> usize {
+    if worker_slots == 1 {
+        1
+    } else {
+        worker_slots.saturating_mul(4)
+    }
+}
+
 /// Wake and shutdown signal for the lifecycle dispatcher thread.
 #[derive(Default)]
 struct DispatcherWake {
@@ -6328,15 +6339,7 @@ impl<O: EntryOps> Host<O> {
         // once, while no attach of this host can want it. That window is
         // accepted rather than closed.
         ops.sweep_unregistered(&registered);
-        // Scale queue depth with multi-slot worker pools so bursty dispatches
-        // across vaults do not bounce into the 50ms retry tick; single-slot
-        // pools keep capacity 1 so single-worker backpressure stays exact.
-        let queue_capacity = if policy.worker_slots == 1 {
-            1
-        } else {
-            policy.worker_slots.saturating_mul(4)
-        };
-        let (jobs, receiver) = mpsc::sync_channel(queue_capacity);
+        let (jobs, receiver) = mpsc::sync_channel(job_channel_capacity(policy.worker_slots));
         let receiver = Arc::new(Mutex::new(receiver));
         let dispatcher_wake = Arc::new(DispatcherWake::default());
         ops.set_watch_waker(Waker::from(Arc::clone(&dispatcher_wake)));
@@ -18720,15 +18723,31 @@ mod tests {
             attach
         };
 
+        // Fill the channel until exactly one free slot remains beside the
+        // re-armed attach: the channel holds `job_channel_capacity(2)` jobs,
+        // and the re-armed attach occupies one slot, so filling the rest down
+        // to one spare slot guarantees that an erroneous duplicate send from
+        // `dispatch_pending` consumes the final slot and makes the probe below
+        // fail, while correct suppression leaves that slot open.
+        {
+            let jobs = host.shared.jobs.lock().unwrap();
+            let sender = jobs.as_ref().expect("the host is running");
+            for _ in 0..(job_channel_capacity(2) - 2) {
+                sender
+                    .try_send(Job::Reconcile(VaultName::new("d").unwrap(), attach))
+                    .expect("room remains beside the re-armed attach before filling");
+            }
+        }
+
         dispatch_pending(&host.shared, &entry).unwrap();
         assert!(
             entry.gate.lock().unwrap().claim.marker().is_some(),
             "nothing is scheduled against the entry, so the tick read no marker"
         );
-        // The room left in the channel is what says the tick sent nothing. The
-        // re-armed attach is the one job in it, so a second send would have
-        // taken the room this job finds; the name it carries is served by no
-        // entry, so the worker that reaches it answers nothing.
+        // The single slot left open before `dispatch_pending` is what says the
+        // tick sent nothing: a second send would have taken the room this probe
+        // finds, and the name it carries is served by no entry, so the worker
+        // that reaches it answers nothing.
         let room = {
             let jobs = host.shared.jobs.lock().unwrap();
             jobs.as_ref()

@@ -1061,6 +1061,12 @@ impl ProductionEntryOps {
                 Sliced::NotOwed => {}
             }
         }
+        // In a quiet leg, check for settled watcher batches at every unit
+        // boundary before giving due death pruning its turn so live filesystem
+        // edits do not wait for the remainder of the leg's budget.
+        if quiet && watcher_batch_settled(attachment)? {
+            return Ok(false);
+        }
         if self.death_prune_unit(name, attachment, progress)? {
             return Ok(true);
         }
@@ -1095,11 +1101,7 @@ impl ProductionEntryOps {
         }
         // A settled batch may have arrived since the claim was taken. Leave
         // it for the lifecycle's normal drain before claiming another slice.
-        if !attachment.heal_observed.is_empty() {
-            return Ok(Sliced::EndTheLeg);
-        }
-        if let Some(batch) = poll_subscription(attachment)? {
-            attachment.heal_observed.merge(batch);
+        if watcher_batch_settled(attachment)? {
             return Ok(Sliced::EndTheLeg);
         }
         if !progress.quiet_maintenance_allowed() {
@@ -3186,6 +3188,20 @@ fn poll_subscription(
     }
 }
 
+/// Report whether a watcher batch has already been recorded or just settled on
+/// `attachment`'s subscription, absorbing any newly settled batch into
+/// `heal_observed` so the lifecycle's normal drain can reconcile it.
+fn watcher_batch_settled(attachment: &mut ProductionAttachment) -> Result<bool, JobFailure> {
+    if !attachment.heal_observed.is_empty() {
+        return Ok(true);
+    }
+    if let Some(batch) = poll_subscription(attachment)? {
+        attachment.heal_observed.merge(batch);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Every batch already settled at the subscription, taken without waiting.
 ///
 /// Called with a heal window open, when no batch enters the delivery slot:
@@ -3832,21 +3848,24 @@ fn scoped_increment_links(
     progress: &Healing<'_, ProductionAttachment>,
     exclusions: &[PathBuf],
 ) -> Result<SkippedLinks, JobFailure> {
-    scoped_increment_closed(store, root, dirty, policy, progress, exclusions)
+    let vault = norn_fs::Vault::open(root, exclusions).map_err(effect)?;
+    scoped_increment_closed(store, &vault, root, dirty, policy, progress, exclusions)
         .map(|account| account.links)
 }
 
 /// Run the scoped increment and close its job, answering the closed account:
-/// a construction requeue carries what it filed into the step it runs in.
+/// a construction requeue carries what it filed into the step it runs in,
+/// sharing `vault`'s root directory descriptor with its subsequent content
+/// reads so enumeration and reading always observe the same root.
 fn scoped_increment_closed(
     store: &mut Store,
+    vault: &norn_fs::Vault,
     root: &Path,
     dirty: &std::collections::BTreeSet<norn_fs::NormalizedPath>,
     policy: ProductionPolicy,
     progress: &Healing<'_, ProductionAttachment>,
     exclusions: &[PathBuf],
 ) -> Result<Account, JobFailure> {
-    let vault = norn_fs::Vault::open(root, exclusions).map_err(effect)?;
     let sensitivity = vault.case_sensitivity();
     let mut account = Account::default();
     let mut refused: Vec<norn_fs::SkipFact> = Vec::new();
@@ -3929,7 +3948,7 @@ fn scoped_increment_closed(
                 }
                 places::read_rendered_places(
                     &mut pending,
-                    &vault,
+                    vault,
                     unreadable.path().as_path(),
                     policy.store_page_size,
                     stored_path_order(sensitivity),
@@ -3995,7 +4014,7 @@ fn scoped_increment_closed(
                 if skip.reason().stands() {
                     places::read_rendered_places(
                         &mut pending,
-                        &vault,
+                        vault,
                         skip.path().as_path(),
                         policy.store_page_size,
                         stored_path_order(sensitivity),
@@ -4035,7 +4054,7 @@ fn scoped_increment_closed(
                     None => {
                         quarantine_subtree(
                             pending.store,
-                            &vault,
+                            vault,
                             root,
                             path,
                             policy,
@@ -4050,7 +4069,7 @@ fn scoped_increment_closed(
                 // ones whose spellings left it.
                 places::read_rendered_places(
                     &mut pending,
-                    &vault,
+                    vault,
                     path,
                     policy.store_page_size,
                     stored_path_order(sensitivity),
@@ -4112,7 +4131,7 @@ fn scoped_increment_closed(
                 }
                 places::read_rendered_places(
                     &mut pending,
-                    &vault,
+                    vault,
                     path,
                     policy.store_page_size,
                     stored_path_order(sensitivity),
@@ -4152,7 +4171,7 @@ fn scoped_increment_closed(
                 // beneath it, which the reading takes with the file's own.
                 places::read_rendered_places(
                     &mut pending,
-                    &vault,
+                    vault,
                     path,
                     policy.store_page_size,
                     stored_path_order(sensitivity),
@@ -4198,7 +4217,7 @@ fn scoped_increment_closed(
         // that carries the marker are read as every other arm reads them.
         places::read_rendered_places(
             &mut pending,
-            &vault,
+            vault,
             path,
             policy.store_page_size,
             stored_path_order(sensitivity),

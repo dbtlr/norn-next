@@ -2,6 +2,42 @@
 
 use super::*;
 
+/// Fixed batch width for clearing superseded keys from `temp.rolling_revisit`
+/// in one cached primary-key `DELETE` statement.
+const REVISIT_CLEAR_BATCH: usize = 64;
+
+const DELETE_REVISIT_BATCH_SQL: &str = "DELETE FROM temp.rolling_revisit WHERE key IN (\
+    ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,\
+    ?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,\
+    ?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,\
+    ?49,?50,?51,?52,?53,?54,?55,?56,?57,?58,?59,?60,?61,?62,?63,?64)";
+
+fn has_revisit_rows(tx: &rusqlite::Connection) -> Result<bool, StoreError> {
+    tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM temp.rolling_revisit)")
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
+        .map_err(|error| error::sql("checking walk revisit table", error))
+}
+
+/// Clear up to `REVISIT_CLEAR_BATCH` superseded normal keys from
+/// `temp.rolling_revisit` in one cached statement, returning the deleted count.
+/// Unused parameter slots bind `NULL`, which never matches `key NOT NULL`.
+fn flush_revisit_clears(
+    tx: &rusqlite::Connection,
+    keys: &mut Vec<&[u8]>,
+) -> Result<usize, StoreError> {
+    debug_assert!(!keys.is_empty() && keys.len() <= REVISIT_CLEAR_BATCH);
+    let mut padded: [Option<&[u8]>; REVISIT_CLEAR_BATCH] = [None; REVISIT_CLEAR_BATCH];
+    for (slot, key) in padded.iter_mut().zip(keys.iter().copied()) {
+        *slot = Some(key);
+    }
+    let deleted = tx
+        .prepare_cached(DELETE_REVISIT_BATCH_SQL)
+        .and_then(|mut stmt| stmt.execute(rusqlite::params_from_iter(padded)))
+        .map_err(|error| error::sql("clearing superseded walk revisits", error))?;
+    keys.clear();
+    Ok(deleted)
+}
+
 /// One path-order key and the opaque name observation stored under it.
 pub type InventoryEntry = (Vec<u8>, Vec<u8>);
 
@@ -62,22 +98,26 @@ impl Request<'_> {
             .database
             .deferred_transaction("beginning a walk inventory batch")?;
         {
-            let mut has_revisit: bool = tx
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM temp.rolling_revisit)")
-                .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
-                .map_err(|error| error::sql("checking walk revisit table", error))?;
+            let mut has_revisit = has_revisit_rows(&tx)?;
             let mut insert_inv = tx
                 .prepare_cached(
                     "INSERT OR REPLACE INTO temp.rolling_inventory (key, value) VALUES (?1, ?2)",
                 )
                 .map_err(|error| error::sql("preparing walk inventory insert", error))?;
             let mut insert_revisit = None;
-            let mut delete_revisit = None;
+            // Batch normal observations that may supersede an earlier revisit
+            // key into fixed-width 64-key primary-key deletes so one revisit
+            // row does not add a per-row DELETE for every subsequent normal
+            // file on a mostly clean vault.
+            let mut clear_keys: Vec<&[u8]> = Vec::new();
             for &(key, value, needs_revisit) in records {
                 insert_inv
                     .execute(params![key, value])
                     .map_err(|error| error::sql("ordering a walk observation", error))?;
                 if needs_revisit {
+                    if !clear_keys.is_empty() {
+                        flush_revisit_clears(&tx, &mut clear_keys)?;
+                    }
                     let stmt = match &mut insert_revisit {
                         Some(stmt) => stmt,
                         None => insert_revisit.insert(
@@ -93,22 +133,16 @@ impl Request<'_> {
                         .map_err(|error| error::sql("tagging a walk revisit observation", error))?;
                     has_revisit = true;
                 } else if has_revisit {
-                    // A later spelling under the same comparison key replaced
-                    // the winning inventory row with a normal entry; clear any
-                    // stale revisit entry for this key so Phase::Revisit does
-                    // not act on an obsolete spelling.
-                    let stmt = match &mut delete_revisit {
-                        Some(stmt) => stmt,
-                        None => delete_revisit.insert(
-                            tx.prepare_cached("DELETE FROM temp.rolling_revisit WHERE key = ?1")
-                                .map_err(|error| {
-                                    error::sql("preparing walk revisit clear", error)
-                                })?,
-                        ),
-                    };
-                    stmt.execute(params![key])
-                        .map_err(|error| error::sql("clearing superseded walk revisit", error))?;
+                    clear_keys.push(key);
+                    if clear_keys.len() == REVISIT_CLEAR_BATCH
+                        && flush_revisit_clears(&tx, &mut clear_keys)? > 0
+                    {
+                        has_revisit = has_revisit_rows(&tx)?;
+                    }
                 }
+            }
+            if !clear_keys.is_empty() {
+                flush_revisit_clears(&tx, &mut clear_keys)?;
             }
         }
         tx.commit()
@@ -501,10 +535,35 @@ mod tests {
             vec![(b"note.md".to_vec(), b"Note\\bad.md".to_vec())]
         );
         // A later normal spelling under the same key replaces the inventory
-        // row and clears the obsolete revisit entry.
+        // row and clears the obsolete revisit entry, even inside a >64-row
+        // batch that also introduces a new revisit row later in the same batch.
+        let mut filler_keys: Vec<Vec<u8>> = (0..70)
+            .map(|i| format!("clean-{i:03}.md").into_bytes())
+            .collect();
+        filler_keys.push(b"note.md".to_vec());
+        let mut mixed: Vec<(&[u8], &[u8], bool)> = filler_keys
+            .iter()
+            .map(|k| (k.as_slice(), k.as_slice(), false))
+            .collect();
+        // Same-batch ordering: normal observation followed by a later revisit
+        // observation on `again.md` must keep `again.md` in `rolling_revisit`.
+        mixed.push((b"again.md", b"again.md", false));
+        mixed.push((b"again.md", b"Again\\bad.md", true));
         store
             .begin_request()
-            .inventory_record_batch(&[(b"note.md", b"note.md", false)])
+            .inventory_record_batch(&mixed)
+            .unwrap();
+        assert_eq!(
+            store
+                .begin_request()
+                .inventory_revisit_after(None, 10)
+                .unwrap(),
+            vec![(b"again.md".to_vec(), b"Again\\bad.md".to_vec())]
+        );
+        // Clearing the final revisit key leaves `rolling_revisit` empty.
+        store
+            .begin_request()
+            .inventory_record_batch(&[(b"again.md", b"again.md", false)])
             .unwrap();
         assert!(
             store

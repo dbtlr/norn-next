@@ -409,20 +409,29 @@ fn requeue_taken(
         if store.construction_step() != Some(Step::Names) {
             store.commit_step_group().map_err(store_effect)?;
         }
+        // Open one fresh root directory descriptor for this requeue and share
+        // it across both enumeration (`scoped_increment_closed`) and content
+        // reads below so both phases observe the same root directory, while
+        // reusing the proven case normalizer without re-probing disk.
+        let vault = match source {
+            Some(proven) => proven.reopen().map_err(effect)?,
+            None => norn_fs::Vault::open(root, exclusions).map_err(effect)?,
+        };
         walk.absorb_requeue(
-            scoped_increment_closed(store, root, &taken.roots, ops.policy, progress, exclusions)?,
+            scoped_increment_closed(
+                store,
+                &vault,
+                root,
+                &taken.roots,
+                ops.policy,
+                progress,
+                exclusions,
+            )?,
             store.path_order(),
         );
         let mut documents = 0;
         if store.construction_step() != Some(Step::Names) {
-            // Reopen the root directory descriptor after enumeration so reads
-            // target the same root directory `scoped_increment_closed` walked,
-            // while reusing the proven case normalizer without re-probing disk.
-            let source = match source {
-                Some(proven) => proven.reopen().map_err(effect)?,
-                None => norn_fs::Vault::open(root, exclusions).map_err(effect)?,
-            };
-            let source = &source;
+            let source = &vault;
             let mut account = Account::default();
             loop {
                 let paths = {
