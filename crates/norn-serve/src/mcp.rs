@@ -142,7 +142,7 @@ impl Dispatch for McpCall {
         composed
     }
 
-    fn stance_receiver(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+    fn stance_receiver(&self) -> Option<tokio::sync::broadcast::Receiver<norn_wire::VaultName>> {
         self.inner.stance_receiver()
     }
 }

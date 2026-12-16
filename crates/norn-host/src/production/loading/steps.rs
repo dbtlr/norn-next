@@ -415,14 +415,14 @@ fn requeue_taken(
         );
         let mut documents = 0;
         if store.construction_step() != Some(Step::Names) {
-            let owned_source;
+            // Reopen the root directory descriptor after enumeration so reads
+            // target the same root directory `scoped_increment_closed` walked,
+            // while reusing the proven case normalizer without re-probing disk.
             let source = match source {
-                Some(proven) => proven,
-                None => {
-                    owned_source = norn_fs::Vault::open(root, exclusions).map_err(effect)?;
-                    &owned_source
-                }
+                Some(proven) => proven.reopen().map_err(effect)?,
+                None => norn_fs::Vault::open(root, exclusions).map_err(effect)?,
             };
+            let source = &source;
             let mut account = Account::default();
             loop {
                 let paths = {

@@ -34,7 +34,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
-use std::task::Waker;
+
+use super::StanceListener;
 
 use norn_config::registry::Entry as Registration;
 use norn_fs::Refusal;
@@ -162,9 +163,10 @@ pub(crate) struct ServingSet<A: SnapshotSource> {
     /// The host's background scheduler, which every entry this set serves
     /// sends its wakes to.
     wake: BackgroundWake,
-    /// Optional host-level waker signalled whenever any entry changes stance,
-    /// used by `norn-serve` to wake warming retries immediately.
-    stance_waker: Arc<Mutex<Option<Waker>>>,
+    /// Optional host-level listener signalled with the vault name whenever an
+    /// entry changes stance, used by `norn-serve` to wake matching warming
+    /// retries without triggering retries for unrelated vaults.
+    stance_listener: Arc<Mutex<Option<StanceListener>>>,
 }
 
 impl<A: SnapshotSource> ServingSet<A> {
@@ -175,16 +177,17 @@ impl<A: SnapshotSource> ServingSet<A> {
             classifications: AtomicUsize::new(0),
             retired_epoch: AtomicU64::new(0),
             wake,
-            stance_waker: Arc::new(Mutex::new(None)),
+            stance_listener: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Install a host-level waker notified whenever any entry changes stance.
-    pub(crate) fn set_stance_waker(&self, waker: Waker) {
+    /// Install a host-level listener notified with the vault name whenever any
+    /// entry changes stance.
+    pub(crate) fn set_stance_listener(&self, listener: StanceListener) {
         *self
-            .stance_waker
+            .stance_listener
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(waker);
+            .unwrap_or_else(PoisonError::into_inner) = Some(listener);
     }
 
     /// How many passes that stat every served root have run against this set.
@@ -410,7 +413,7 @@ impl<A: SnapshotSource> ServingSet<A> {
                 self.retired_epoch.load(Ordering::SeqCst),
                 storage,
                 self.wake.clone(),
-                Arc::clone(&self.stance_waker),
+                Arc::clone(&self.stance_listener),
             )),
         );
         Ok(())
@@ -501,7 +504,7 @@ impl<A: SnapshotSource> ServingSet<A> {
                 self.retired_epoch.load(Ordering::SeqCst),
                 storage,
                 self.wake.clone(),
-                Arc::clone(&self.stance_waker),
+                Arc::clone(&self.stance_listener),
             )),
         );
         drop(entries);

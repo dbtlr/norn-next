@@ -78,7 +78,7 @@ pub use lifecycle::{
     EntryReloadFailure, Established, Healing, HoldReading, Host, HostError, JobFailure,
     LaneReading, LifecyclePolicy, LifecyclePolicyError, MaintenanceReading, MaintenanceTurn,
     MintedReader, PendingApply, ProgressReporter, ReadHold, ReadRefusal, ReadSource,
-    ReaderUnavailable, ReconcileWork, SchedulerReading, SnapshotSource,
+    ReaderUnavailable, ReconcileWork, SchedulerReading, SnapshotSource, StanceListener,
 };
 #[cfg(feature = "evidence")]
 pub use lifecycle::{HostEvidence, PerfReading};

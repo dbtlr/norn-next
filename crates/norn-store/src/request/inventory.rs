@@ -62,12 +62,17 @@ impl Request<'_> {
             .database
             .deferred_transaction("beginning a walk inventory batch")?;
         {
+            let mut has_revisit: bool = tx
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM temp.rolling_revisit)")
+                .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
+                .map_err(|error| error::sql("checking walk revisit table", error))?;
             let mut insert_inv = tx
                 .prepare_cached(
                     "INSERT OR REPLACE INTO temp.rolling_inventory (key, value) VALUES (?1, ?2)",
                 )
                 .map_err(|error| error::sql("preparing walk inventory insert", error))?;
             let mut insert_revisit = None;
+            let mut delete_revisit = None;
             for &(key, value, needs_revisit) in records {
                 insert_inv
                     .execute(params![key, value])
@@ -86,6 +91,23 @@ impl Request<'_> {
                     };
                     stmt.execute(params![key, value])
                         .map_err(|error| error::sql("tagging a walk revisit observation", error))?;
+                    has_revisit = true;
+                } else if has_revisit {
+                    // A later spelling under the same comparison key replaced
+                    // the winning inventory row with a normal entry; clear any
+                    // stale revisit entry for this key so Phase::Revisit does
+                    // not act on an obsolete spelling.
+                    let stmt = match &mut delete_revisit {
+                        Some(stmt) => stmt,
+                        None => delete_revisit.insert(
+                            tx.prepare_cached("DELETE FROM temp.rolling_revisit WHERE key = ?1")
+                                .map_err(|error| {
+                                    error::sql("preparing walk revisit clear", error)
+                                })?,
+                        ),
+                    };
+                    stmt.execute(params![key])
+                        .map_err(|error| error::sql("clearing superseded walk revisit", error))?;
                 }
             }
         }
@@ -452,6 +474,42 @@ mod tests {
             store
                 .begin_request()
                 .inventory_after(None, 1)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn superseded_inventory_key_clears_obsolete_revisit_row() {
+        let scratch = norn_testkit::scratch::Scratch::new("inventory-revisit-supersede");
+        let mut store = Store::open_throwaway(
+            scratch.join("store.sqlite3"),
+            StoredPathOrder::AsciiCaseInsensitive,
+            DerivationVersion::new(1),
+        )
+        .unwrap();
+        store.begin_request().prepare_inventory().unwrap();
+        store
+            .begin_request()
+            .inventory_record_batch(&[(b"note.md", b"Note\\bad.md", true)])
+            .unwrap();
+        assert_eq!(
+            store
+                .begin_request()
+                .inventory_revisit_after(None, 10)
+                .unwrap(),
+            vec![(b"note.md".to_vec(), b"Note\\bad.md".to_vec())]
+        );
+        // A later normal spelling under the same key replaces the inventory
+        // row and clears the obsolete revisit entry.
+        store
+            .begin_request()
+            .inventory_record_batch(&[(b"note.md", b"note.md", false)])
+            .unwrap();
+        assert!(
+            store
+                .begin_request()
+                .inventory_revisit_after(None, 10)
                 .unwrap()
                 .is_empty()
         );

@@ -1462,6 +1462,10 @@ struct Entry<A: SnapshotSource> {
     gate: EntryGate<EntryState<A>>,
 }
 
+/// Host-level callback notified with a vault's name after an entry gate drops
+/// whenever that vault's readiness stance changed.
+pub type StanceListener = Arc<dyn Fn(&VaultName) + Send + Sync>;
+
 impl<A: SnapshotSource> Entry<A> {
     /// An entry serving `registration` and holding nothing, which is what a
     /// vault the host has never attached stands at, its claim standing at
@@ -1471,12 +1475,13 @@ impl<A: SnapshotSource> Entry<A> {
         epoch: u64,
         storage: CanonicalStoreObservation,
         wake: BackgroundWake,
-        stance_waker: Arc<Mutex<Option<Waker>>>,
+        stance_listener: Arc<Mutex<Option<StanceListener>>>,
     ) -> Self {
         let vault = registration.name.clone();
         Self {
             registration,
             gate: EntryGate::new(EntryState {
+                vault: vault.clone(),
                 trust: TrustState::Unattached,
                 initial_attach_started: false,
                 initial_loading_candidate: storage == CanonicalStoreObservation::Absent,
@@ -1509,7 +1514,7 @@ impl<A: SnapshotSource> Entry<A> {
                 recovery_awaits_a_change_from: None,
                 identity_refused: None,
                 claim: Claim::starting_at(epoch, wake),
-                stance_waker,
+                stance_listener,
                 notify_stance_moved: false,
                 background_due: None,
                 #[cfg(test)]
@@ -1535,13 +1540,14 @@ impl<A: SnapshotSource> Entry<A> {
 }
 
 struct EntryState<A: SnapshotSource> {
+    vault: VaultName,
     /// How many wakes a return of the read stance from refuse sent, so a case
     /// can tell that wake from any other the scheduler counts.
     #[cfg(test)]
     stance_wakes: u64,
-    /// Shared host-level waker signalled after releasing the gate whenever
+    /// Shared host-level listener signalled after releasing the gate whenever
     /// this entry's stance changes.
-    stance_waker: Arc<Mutex<Option<Waker>>>,
+    stance_listener: Arc<Mutex<Option<StanceListener>>>,
     notify_stance_moved: bool,
     initial_attach_started: bool,
     initial_loading_candidate: bool,
@@ -1987,12 +1993,12 @@ struct ReadStanding {
 }
 
 #[derive(Default)]
-struct WakeOnDrop(Option<Waker>);
+struct NotifyStanceOnDrop(Option<(StanceListener, VaultName)>);
 
-impl Drop for WakeOnDrop {
+impl Drop for NotifyStanceOnDrop {
     fn drop(&mut self) {
-        if let Some(waker) = self.0.take() {
-            waker.wake();
+        if let Some((listener, vault)) = self.0.take() {
+            listener(&vault);
         }
     }
 }
@@ -2002,22 +2008,23 @@ impl<A: SnapshotSource> Stanced for EntryState<A> {
     type AfterHold = (
         Vec<Arc<A::Reader>>,
         Vec<<A::Reader as ReadSource>::Turn>,
-        WakeOnDrop,
+        NotifyStanceOnDrop,
     );
 
     fn take_after_hold(&mut self) -> Self::AfterHold {
-        let wake = if std::mem::take(&mut self.notify_stance_moved) {
-            self.stance_waker
+        let notify = if std::mem::take(&mut self.notify_stance_moved) {
+            self.stance_listener
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
+                .map(|listener| (listener, self.vault.clone()))
         } else {
             None
         };
         (
             std::mem::take(&mut self.retired_readers),
             std::mem::take(&mut self.retired_turns),
-            WakeOnDrop(wake),
+            NotifyStanceOnDrop(notify),
         )
     }
 
@@ -6411,11 +6418,11 @@ impl<O: EntryOps> Host<O> {
         })
     }
 
-    /// Install a waker signalled whenever any served vault changes readiness
-    /// stance, so callers such as `norn-serve` can wake warming retries
-    /// immediately rather than waiting out a fixed backoff timer.
-    pub fn set_stance_waker(&self, waker: Waker) {
-        self.shared.entries.set_stance_waker(waker);
+    /// Install a listener signalled with the vault name whenever a served
+    /// vault changes readiness stance, so callers such as `norn-serve` can
+    /// wake matching warming retries without waking unrelated vaults.
+    pub fn set_stance_listener(&self, listener: StanceListener) {
+        self.shared.entries.set_stance_listener(listener);
     }
 
     /// Where one entry stands: the trust state it answers with, or the refusal

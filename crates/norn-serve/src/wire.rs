@@ -405,19 +405,8 @@ fn host_answered<R: serde::Serialize>(
     }
 }
 
-struct StanceWatchWaker(tokio::sync::watch::Sender<u64>);
-
-impl std::task::Wake for StanceWatchWaker {
-    fn wake(self: std::sync::Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &std::sync::Arc<Self>) {
-        self.0.send_modify(|generation| {
-            *generation = generation.wrapping_add(1);
-        });
-    }
-}
+/// Broadcast buffer for per-vault stance transition notifications.
+const STANCE_CHANNEL_CAPACITY: usize = 128;
 
 /// The production dispatcher: the route table over this process's host.
 pub(crate) struct HostRoute {
@@ -427,7 +416,7 @@ pub(crate) struct HostRoute {
     pub(crate) dirs: ConfigDirs,
     /// The drain whose deadline an apply's wait reads.
     pub(crate) drain: std::sync::Arc<Drain>,
-    stance: tokio::sync::watch::Sender<u64>,
+    stance: tokio::sync::broadcast::Sender<VaultName>,
 }
 
 impl HostRoute {
@@ -436,9 +425,11 @@ impl HostRoute {
         dirs: ConfigDirs,
         drain: std::sync::Arc<Drain>,
     ) -> Self {
-        let (stance, _) = tokio::sync::watch::channel(0u64);
-        let waker = std::task::Waker::from(std::sync::Arc::new(StanceWatchWaker(stance.clone())));
-        host.set_stance_waker(waker);
+        let (stance, _) = tokio::sync::broadcast::channel(STANCE_CHANNEL_CAPACITY);
+        let sender = stance.clone();
+        host.set_stance_listener(std::sync::Arc::new(move |vault: &VaultName| {
+            let _ = sender.send(vault.clone());
+        }));
         Self {
             host,
             dirs,
@@ -461,7 +452,7 @@ impl Dispatch for HostRoute {
         dispatch(&self.host, &self.dirs, verb, body, &self.drain)
     }
 
-    fn stance_receiver(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+    fn stance_receiver(&self) -> Option<tokio::sync::broadcast::Receiver<VaultName>> {
         Some(self.stance.subscribe())
     }
 }

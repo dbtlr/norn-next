@@ -152,6 +152,22 @@ impl Vault {
         })
     }
 
+    /// Open a fresh directory descriptor at this vault's root while reusing
+    /// the already-proven case sensitivity and exclusions, avoiding a disk
+    /// case-sensitivity probe while matching the current directory at `root`.
+    pub fn reopen(&self) -> Result<Self, WalkError> {
+        let root_fd = Arc::new(
+            open(self.root.as_path(), directory_flags(), Mode::empty())
+                .map_err(|source| environment_errno("opening directory", &self.root, source))?,
+        );
+        Ok(Self {
+            root: Arc::clone(&self.root),
+            root_fd,
+            normalizer: self.normalizer.clone(),
+            exclusions: self.exclusions.clone(),
+        })
+    }
+
     /// The path ordering proven for this root.
     pub fn case_sensitivity(&self) -> crate::CaseSensitivity {
         self.normalizer.case_sensitivity()

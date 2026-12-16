@@ -1038,19 +1038,39 @@ impl ProductionEntryOps {
         name: &VaultName,
         attachment: &mut ProductionAttachment,
         quiet: bool,
-        sliced: &mut bool,
+        ran_slice: &mut bool,
+        committed_slice: &mut bool,
         progress: &ProgressReporter<ProductionAttachment>,
     ) -> Result<bool, JobFailure> {
         self.check_maintainership(attachment)?;
         if self.sweep_unit(attachment) {
             return Ok(true);
         }
-        match self.slice_unit(name, attachment, quiet, sliced, progress)? {
-            Sliced::Ran => return Ok(true),
-            Sliced::EndTheLeg => return Ok(false),
-            Sliced::NotOwed => {}
+        // Run the first rolling-heal slice ahead of due death pruning so a
+        // heavy death-prune backlog cannot starve rolling heal; after that
+        // first slice, run due death pruning before continuing additional
+        // non-committing rolling-heal slices so clean rolling passes cannot
+        // starve due death pruning either.
+        if !*ran_slice {
+            match self.slice_unit(name, attachment, quiet, committed_slice, progress)? {
+                Sliced::Ran => {
+                    *ran_slice = true;
+                    return Ok(true);
+                }
+                Sliced::EndTheLeg => return Ok(false),
+                Sliced::NotOwed => {}
+            }
         }
-        self.death_prune_unit(name, attachment, progress)
+        if self.death_prune_unit(name, attachment, progress)? {
+            return Ok(true);
+        }
+        if *ran_slice {
+            match self.slice_unit(name, attachment, quiet, committed_slice, progress)? {
+                Sliced::Ran => return Ok(true),
+                Sliced::EndTheLeg | Sliced::NotOwed => {}
+            }
+        }
+        Ok(false)
     }
 
     /// One rolling-heal slice, where its clock is due and the claim is quiet.
@@ -1060,7 +1080,8 @@ impl ProductionEntryOps {
     /// watcher batches and `quiet_maintenance_allowed()` before each slice.
     /// A slice that commits to the store sets `committed_slice` so the leg
     /// yields and publishes the new reading before another slice follows, and
-    /// wakes semantic work only on that committed write.
+    /// wakes semantic work whenever `write_generation` advanced (even if a
+    /// post-merge temp-DB step subsequently errored).
     fn slice_unit(
         &self,
         name: &VaultName,
@@ -1091,18 +1112,30 @@ impl ProductionEntryOps {
             .write_generation()
             .map_err(store_effect)?;
         let ended = rolling::slice(attachment, self.policy);
-        if ended.is_ok() {
-            let gen_after = attachment
-                .store
-                .begin_request()
-                .write_generation()
-                .map_err(store_effect)?;
-            if gen_after > gen_before {
-                *committed_slice = true;
-                self.owe_semantic(name, attachment, progress);
+        let gen_after = attachment
+            .store
+            .begin_request()
+            .write_generation()
+            .map_err(store_effect);
+        let outcome = match (ended, gen_after) {
+            (Ok(()), Ok(after)) => {
+                if after > gen_before {
+                    *committed_slice = true;
+                    self.owe_semantic(name, attachment, progress);
+                }
+                Ok(())
             }
-        }
-        self.leg_ended(attachment, progress, ended)
+            (Ok(()), Err(read_err)) => Err(read_err),
+            (Err(slice_err), Ok(after)) => {
+                if after > gen_before {
+                    *committed_slice = true;
+                    self.owe_semantic(name, attachment, progress);
+                }
+                Err(slice_err)
+            }
+            (Err(slice_err), Err(_)) => Err(slice_err),
+        };
+        self.leg_ended(attachment, progress, outcome)
             .map(|()| Sliced::Ran)
     }
 
@@ -2917,8 +2950,18 @@ impl EntryOps for ProductionEntryOps {
         turn: &mut MaintenanceTurn,
         progress: &ProgressReporter<Self::Attachment>,
     ) -> Result<(), JobFailure> {
-        let mut sliced = false;
-        turn.run_units(|| self.maintenance_unit(name, attachment, quiet, &mut sliced, progress))
+        let mut ran_slice = false;
+        let mut committed_slice = false;
+        turn.run_units(|| {
+            self.maintenance_unit(
+                name,
+                attachment,
+                quiet,
+                &mut ran_slice,
+                &mut committed_slice,
+                progress,
+            )
+        })
     }
 
     /// One maintenance leg serves independent cleanup, rolling and
@@ -25719,10 +25762,7 @@ rules:
     /// `QUIET_WINDOW`, without waiting for `watch_poll_interval`.
     #[test]
     fn watcher_batch_handoff_wakes_dispatcher_without_waiting_for_poll_tick() {
-        let _watcher = norn_testkit::isolation::Lease::hold(
-            norn_testkit::isolation::REAL_WATCHER,
-            norn_testkit::isolation::acquisition_budget(lifecycle_budget()),
-        );
+        // `Fixture::new` already holds `REAL_WATCHER` for the fixture lifetime.
         let f = Fixture::new("watcher-immediate-wake");
         fs::write(f.vault().join("note.md"), "before\n").unwrap();
         norn_fs::watch::settle_prior_changes(f.root.root(), lifecycle_budget().work()).unwrap();

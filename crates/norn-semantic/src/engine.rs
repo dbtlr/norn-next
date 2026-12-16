@@ -792,14 +792,14 @@ impl Engine {
         if !needed.is_empty() {
             let needed_paths: Vec<&DocumentPath> =
                 needed.iter().map(|(doc, _)| &doc.path).collect();
-            let bodies = feed.stored_bodies(&needed_paths)?;
+            let mut bodies = feed.stored_bodies(&needed_paths)?;
             for (document, body_hash) in needed {
-                match bodies.get(document.path.as_str()) {
-                    Some((generation, Some(body))) if *generation == document.generation => {
+                match bodies.remove(document.path.as_str()) {
+                    Some((generation, Some(body))) if generation == document.generation => {
                         rows.push(PendingRow {
                             path: document.path.as_str().to_string(),
                             input_hash: body_hash.to_string(),
-                            body: body.clone(),
+                            body,
                         });
                     }
                     // Superseded mid-drain: re-derived past this row's
