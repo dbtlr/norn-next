@@ -6,10 +6,12 @@
 //! selects no registered vault does not declare it, so its help does not list
 //! it and the parse refuses it with exit 2. Before the first word or after
 //! the command's name, Loom reports an unknown option and the hint from
-//! `lib.rs` names the command and says why. Between a group and its
-//! subcommand the refusal is Loom's own and carries no hint: under `vault`
-//! it reports the option as misplaced and names the subcommands that take
-//! it, whichever subcommand follows, and under `token` as unknown.
+//! `lib.rs` names the command and says why. The `vault` group declares a
+//! hidden `--vault` too, so between the group and its subcommand the value
+//! reaches a subcommand that takes one, and a subcommand that takes none
+//! gets the same refusal and hint, which also names the commands that do
+//! take it. The `token` group declares none, so its refusal is Loom's own,
+//! unknown and with no hint.
 //!
 //! An explicit `--vault NAME` selects that registration with no lookup.
 //! Otherwise the host resolves the working directory, or the `-C DIR`

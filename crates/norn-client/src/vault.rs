@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use loomcli_core::{Command, Context, Error, GroupCommand, Inputs, ValueResult, ViewContext};
+use loomcli_core::{Command, Context, Error, GroupCommand, Inputs, Opt, ValueResult, ViewContext};
 use loomcli_validators::one_of;
 use norn_console::{
     Column, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, report_views,
@@ -49,6 +49,11 @@ pub(super) fn command(client: Client) -> GroupCommand {
              --vault NAME, or resolves the working directory; -C DIR resolves DIR instead. \
              See norn --help for global options.",
         ))])
+        // Hidden so `vault --vault NAME status` binds NAME to the subcommand
+        // that takes it (the subcommands declare it too). A subcommand that
+        // takes none, such as `vault list`, still refuses it, and the hint in
+        // `lib.rs` says so. The group's help does not list it.
+        .option("vault", Opt::string().hidden())
         .command(register(client.clone()))
         .command(unregister(client.clone()))
         .command(list(client.clone()))

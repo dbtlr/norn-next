@@ -9,9 +9,9 @@ use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 
 use loomcli_core::{
-    Activation, Application, Command, Context, Error, FatalError, InputError, InputSchema, Inputs,
-    Issue, MiddlewareContext, Next, NoOptions, OptionSetInputs, Plugin, UnknownOptionError,
-    ValidationContext, Validator,
+    Activation, Application, Command, Context, Error, FailureHookContext, FatalError, InputError,
+    InputSchema, Inputs, Issue, MiddlewareContext, Next, NoOptions, OptionSetInputs, Plugin,
+    UnknownOptionError, ValidationContext, Validator,
 };
 use loomcli_validators::{duration, path, port};
 use norn_config::ConfigDirs;
@@ -167,8 +167,42 @@ fn no_vault_hints() -> Plugin {
         NO_VAULT
             .iter()
             .find(|(command, _)| unknown && *command == path)
-            .map(|(command, why)| format!("{command} takes no --vault. {why}"))
+            .map(|(command, why)| {
+                format!(
+                    "{command} takes no --vault. {why}{}",
+                    siblings_taking_vault(context)
+                )
+            })
     })
+}
+
+/// For a command inside a group, a sentence naming the group's commands that
+/// take `--vault`, read from the built graph; empty for a top-level command.
+/// Loom's own sentence under this hint is its generic unknown-option advice
+/// (a `./` path prefix, or `--`, depending on the command), which a hook can
+/// only supplement, so this says it does not apply and names what does.
+fn siblings_taking_vault(context: &FailureHookContext) -> String {
+    let [group, ..] = context.path.as_slice() else {
+        return String::new();
+    };
+    let Some(group_node) = context.graph.command(&[group.as_str()]) else {
+        return String::new();
+    };
+    let taking: Vec<String> = group_node
+        .children
+        .iter()
+        .filter(|child| child.options.iter().any(|o| o.name() == "vault"))
+        .filter_map(|child| child.name.as_deref())
+        .map(|name| format!("{group} {name}"))
+        .collect();
+    if taking.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " The advice above does not apply. The {group} commands that take --vault, after the group or the command name, are: {}.",
+            taking.join(", ")
+        )
+    }
 }
 
 fn serve_command(result: Arc<OnceLock<ServeArgs>>) -> Command<HostOptions> {
