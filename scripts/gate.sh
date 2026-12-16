@@ -63,12 +63,13 @@
 #
 # What a caller should know. No step of the Linux PR gate runs the build-profile
 # guard (crates/norn-testkit/src/build_subject/): only the ignored lanes of
-# regression.yml and certify.yml and the macOS job reach it, and the gate runs
-# none of them. So a caller may set CARGO_PROFILE_DEV_DEBUG and
-# CARGO_PROFILE_TEST_DEBUG to line-tables-only here. The guard itself refuses any CARGO_PROFILE_* variable,
-# an optimization flag in RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS, a profile table
-# in a cargo config or the workspace Cargo.toml, and a relative or unresolved
-# CARGO_HOME; keep those out of a shell that runs the ignored lanes.
+# regression.yml and the macOS job reach it, and the gate runs none of them. The
+# four Linux PR jobs in ci.yml already set CARGO_PROFILE_DEV_DEBUG and
+# CARGO_PROFILE_TEST_DEBUG to line-tables-only (which this script inherits). The
+# guard itself refuses any CARGO_PROFILE_* variable, an optimization flag in
+# RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS, a profile table in a cargo config or the
+# workspace Cargo.toml, and a relative or unresolved CARGO_HOME; keep those out
+# of a shell that runs the ignored lanes.
 # CARGO_INCREMENTAL=0 is safe and shrinks the target directory.
 
 set -uo pipefail
