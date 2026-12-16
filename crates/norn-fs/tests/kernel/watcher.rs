@@ -697,10 +697,17 @@ fn subscription_case_behaviour_lease_window_and_rescan_predicate() {
         .case_sensitivity();
     assert_eq!(collector.subscription.case_sensitivity(), proven);
 
-    let contested = Lease::try_hold(
-        isolation::REAL_WATCHER,
-        Budget::new(Duration::from_millis(50), Duration::from_millis(250)),
-    );
+    // Contested from another thread, as a sibling case would contest it: a
+    // second hold on this thread is refused as reentrant before it looks.
+    let contested = std::thread::spawn(|| {
+        Lease::try_hold(
+            isolation::REAL_WATCHER,
+            Budget::new(Duration::from_millis(50), Duration::from_millis(250)),
+        )
+        .map(drop)
+    })
+    .join()
+    .expect("the contesting thread");
     assert!(contested.is_err());
 
     drop(collector);

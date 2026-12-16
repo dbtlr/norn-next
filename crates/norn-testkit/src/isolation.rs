@@ -165,15 +165,19 @@
 //!
 //! [`Lease`] is a lock on an open file and it excludes per open file
 //! description, which is what makes two threads of one binary exclude each
-//! other — and it makes a second hold in the *same* test exclude it too. A case
-//! that takes an exclusive hold while already holding the lease waits out its
-//! whole acquisition bound against itself and then names its own process as
-//! the holder. Off Linux an ordinary hold inside an ordinary hold does the
-//! same. On Linux it lands, but only while no exclusive waiter stands in the
-//! turnstile; with one there it waits at the turnstile behind a waiter that is
-//! waiting for it. So each watcher window has exactly one hold: a helper that
-//! takes the lease is the only thing that takes it, and its callers hold what
-//! it hands back rather than taking one of their own.
+//! other — and it makes a second hold in the *same* test exclude it too. Left
+//! to the lock, a case that takes an exclusive hold while already holding the
+//! lease would wait out its whole acquisition bound against itself and then
+//! name its own process as the holder, and off Linux an ordinary hold inside an
+//! ordinary hold would do the same. On Linux the nested ordinary hold lands,
+//! but only while no exclusive waiter stands in the turnstile; with one there
+//! it waits at the turnstile behind a waiter that is waiting for it. So a
+//! second hold of one lease on the thread that holds it is refused at once, on
+//! every platform, with a panic that says so: the nesting is a harness defect,
+//! and Linux, where it usually lands, is where most runs would otherwise miss
+//! it. Each watcher window has exactly one hold: a helper that takes the lease
+//! is the only thing that takes it, and its callers hold what it hands back
+//! rather than taking one of their own.
 //!
 //! # The lock is a file lock, and that is what makes it cross-process
 //!
@@ -220,6 +224,8 @@ use std::fs::TryLockError;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::wait::{Budget, FailureKind, Observed, WaitFailure, wait_until};
@@ -504,6 +510,35 @@ pub struct Lease {
     // This holder's own record, or nothing when it could not be published; a
     // waiter then names a holder that recorded nothing about itself.
     record: Option<Record>,
+    // This hold's entry in the registry of holds by taking thread, withdrawn
+    // when the lease drops on whichever thread drops it.
+    taken: Taken,
+}
+
+/// One hold in [`HELD`]: the thread that took it and the lock file it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Taken {
+    thread: ThreadId,
+    lock: PathBuf,
+}
+
+/// Every hold this process has taken and not yet dropped.
+///
+/// A lease is not reentrant (see the module documentation), and a second hold
+/// on the thread that already holds the lease waits for that thread to let go,
+/// which it never does while it waits. Off Linux that is every nested hold, and
+/// on Linux it is a nested hold that meets an exclusive waiter, so it shows up
+/// as a five-minute wait on the platform whose suites run least often. This
+/// registry turns it into an immediate refusal on every platform. A hold is
+/// keyed by the thread that took it: a lease moved to another thread keeps
+/// that entry until it drops, and a second hold its taker attempts meanwhile
+/// is refused as nested.
+static HELD: Mutex<Vec<Taken>> = Mutex::new(Vec::new());
+
+/// The registry, whichever case panicked while holding its lock: an entry is
+/// pushed or removed in one step, so a poisoned list is still a whole one.
+fn held() -> MutexGuard<'static, Vec<Taken>> {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Lease {
@@ -597,6 +632,19 @@ impl Lease {
         let patience = patience.bound();
         let root = root();
         let files = LeaseFiles::under(&root, key);
+        let taken = Taken {
+            thread: thread::current().id(),
+            lock: files.lock.clone(),
+        };
+        // Refused before any wait: a nested hold would only ever be waiting
+        // for the thread that is waiting for it.
+        let nested = held().contains(&taken);
+        assert!(
+            !nested,
+            "the {key} lease is not reentrant: this thread already holds it, so a second hold \
+             here would wait for itself. Hold the lease once per case and pass what the first \
+             hold handed back to whatever needs it."
+        );
         std::fs::create_dir_all(&files.holders).unwrap_or_else(|error| {
             panic!("the lease directory {}: {error}", files.holders.display())
         });
@@ -697,6 +745,7 @@ impl Lease {
         // before the landing and stalled across it can; see the unlock above.
         let record = Record::publish(&files.holders, key, mode);
         drop(turnstile);
+        held().push(taken.clone());
 
         if queued {
             note(&format!(
@@ -708,6 +757,7 @@ impl Lease {
             key: key.to_owned(),
             file,
             record,
+            taken,
         })
     }
 
@@ -729,6 +779,11 @@ impl Drop for Lease {
         // Closing the file would release the lock on its own; unlocking first
         // says so where a reader is looking for the release.
         let _ = self.file.unlock();
+        // After the unlock, so a refusal never names a hold already let go.
+        let mut held = held();
+        if let Some(at) = held.iter().position(|entry| *entry == self.taken) {
+            held.swap_remove(at);
+        }
     }
 }
 
@@ -1081,11 +1136,17 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             const { assert!(ORDINARY_HOLDS_SHARE) };
+            // The second hold is another thread's, as two sharing cases are:
+            // a second hold on the holding thread is refused as reentrant.
             let key = PrivateKey::new("overlap");
             let first = Lease::hold(key.as_str(), budget());
-            let second = Lease::try_hold(key.as_str(), brief()).expect("shared hold");
+            let shared = key.as_str().to_owned();
+            thread::spawn(move || {
+                drop(Lease::try_hold(&shared, brief()).expect("shared hold"));
+            })
+            .join()
+            .expect("the second holder");
             drop(first);
-            drop(second);
         }
 
         let (one, two) = (PrivateKey::new("one"), PrivateKey::new("two"));
@@ -1093,6 +1154,60 @@ mod tests {
         let other = Lease::try_hold_exclusive(two.as_str(), brief()).expect("separate key");
         drop(other);
         drop(watcher);
+    }
+
+    /// What a second hold taken on the holding thread panics with.
+    fn nested_refusal(first: Take, second: Take, label: &str) -> String {
+        let key = PrivateKey::new(label);
+        let held = (first.1)(key.as_str(), budget());
+        let started = Instant::now();
+        let payload = std::panic::catch_unwind(|| (second.1)(key.as_str(), budget()))
+            .map(drop)
+            .expect_err("a second hold on the holding thread is refused");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{label}: the refusal waited {:?} instead of coming at once",
+            started.elapsed()
+        );
+        drop(held);
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_second_hold_on_the_holding_thread_is_refused_at_once() {
+        for (first, second, label) in [
+            (ORDINARY, ORDINARY, "nested-ordinary-ordinary"),
+            (ORDINARY, EXCLUSIVE, "nested-ordinary-exclusive"),
+            (EXCLUSIVE, ORDINARY, "nested-exclusive-ordinary"),
+            (EXCLUSIVE, EXCLUSIVE, "nested-exclusive-exclusive"),
+        ] {
+            let message = nested_refusal(first, second, label);
+            assert!(
+                message.contains("is not reentrant") && message.contains(label),
+                "{label} ({} inside {}): {message:?}",
+                second.0,
+                first.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_released_lease_can_be_taken_again_whichever_thread_released_it() {
+        let key = PrivateKey::new("retake");
+        drop(Lease::hold(key.as_str(), budget()));
+        drop(Lease::try_hold_exclusive(key.as_str(), brief()).expect("released on this thread"));
+
+        // A lease moved to another thread and dropped there leaves its taker
+        // free to take it again.
+        let moved = Lease::hold(key.as_str(), budget());
+        thread::spawn(move || drop(moved))
+            .join()
+            .expect("the releasing thread");
+        drop(Lease::try_hold(key.as_str(), brief()).expect("released on another thread"));
     }
 
     const CHILD_TAKES: &str = "NORN_ISOLATION_CASE_CHILD_TAKES";
@@ -1241,7 +1356,11 @@ mod tests {
             let multi = PrivateKey::new("several");
             let holders = multi.files().holders;
             let first = Lease::hold(multi.as_str(), budget());
-            let second = Lease::hold(multi.as_str(), budget());
+            // Taken on another thread and handed back: a second hold on the
+            // thread holding the first is refused as reentrant.
+            let second =
+                thread::scope(|s| s.spawn(|| Lease::hold(multi.as_str(), budget())).join())
+                    .expect("the second holder");
             write_record(&first.record.as_ref().unwrap().file, "first holder").unwrap();
             write_record(&second.record.as_ref().unwrap().file, "second holder").unwrap();
             assert_eq!(
@@ -1267,8 +1386,13 @@ mod tests {
     fn patience_wall_notices_and_unmoved_clock_arithmetic() {
         // Wall-bounded failure names the holding pid and lease key.
         let key = PrivateKey::new("patience");
+        // The waits run on another thread, as a sibling case's would: a second
+        // hold on the occupying thread is refused as reentrant before it waits.
         let occupier = Lease::hold_exclusive(key.as_str(), budget());
-        let wall_fail = Lease::try_hold(key.as_str(), brief()).unwrap_err();
+        let contested = |take: &(dyn Fn() -> Result<Lease, WaitFailure> + Sync)| {
+            thread::scope(|s| s.spawn(|| take().map(drop)).join()).expect("the contesting thread")
+        };
+        let wall_fail = contested(&|| Lease::try_hold(key.as_str(), brief())).unwrap_err();
         assert_eq!(wall_fail.budget.work(), brief().work());
         assert!(
             wall_fail
@@ -1280,12 +1404,14 @@ mod tests {
         // A holder that never moves ends at the patience bound rather than the wider wall.
         let patience = Duration::from_millis(120);
         let wide_wall = Budget::new(Duration::from_secs(10), Duration::from_millis(500));
-        let patience_fail = Lease::try_hold_under(
-            key.as_str(),
-            Mode::ORDINARY,
-            wide_wall,
-            Patience::Of(patience),
-        )
+        let patience_fail = contested(&|| {
+            Lease::try_hold_under(
+                key.as_str(),
+                Mode::ORDINARY,
+                wide_wall,
+                Patience::Of(patience),
+            )
+        })
         .unwrap_err();
         assert_eq!(patience_fail.budget.work(), patience);
         assert!(

@@ -9551,12 +9551,6 @@ mod tests {
             proj
         };
 
-        let f = Fixture::new("in-db-reload-equiv");
-        populate_vault(&f.vault());
-        let (ops, name) = f.ops(64);
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-
         let schema_rich = r#"version: 1
 fields:
   rating:
@@ -9636,7 +9630,23 @@ rules:
             ("remove-schema", None, false),
         ];
 
-        for &(label, schema, expect_preserve_links) in transitions {
+        // Every oracle is built, and its fixture dropped, before this case
+        // takes its own: each fixture holds the real-watcher lease, and a
+        // second hold on the thread already holding it is refused.
+        let oracles: Vec<_> = transitions
+            .iter()
+            .map(|&(label, schema, _)| {
+                fresh_projection(&format!("in-db-reload-oracle-{label}"), schema)
+            })
+            .collect();
+
+        let f = Fixture::new("in-db-reload-equiv");
+        populate_vault(&f.vault());
+        let (ops, name) = f.ops(64);
+        let progress = ProgressReporter::disconnected();
+        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+
+        for (&(label, schema, expect_preserve_links), oracle) in transitions.iter().zip(&oracles) {
             let schema_file = f.vault().join(".norn/schema.yaml");
             match schema {
                 Some(yaml) => {
@@ -9696,8 +9706,7 @@ rules:
             attachment.store.verify_integrity().unwrap();
             let actual = norn_testkit::equivalence::StoreProjection::read(&mut attachment.store)
                 .expect("reloaded projection");
-            let oracle = fresh_projection(&format!("in-db-reload-oracle-{label}"), schema);
-            actual.assert_equivalent(&oracle, &format!("in-DB schema reload ({label})"));
+            actual.assert_equivalent(oracle, &format!("in-DB schema reload ({label})"));
         }
 
         ops.detach(&name, attachment);
