@@ -9551,12 +9551,6 @@ mod tests {
             proj
         };
 
-        let f = Fixture::new("in-db-reload-equiv");
-        populate_vault(&f.vault());
-        let (ops, name) = f.ops(64);
-        let progress = ProgressReporter::disconnected();
-        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
-
         let schema_rich = r#"version: 1
 fields:
   rating:
@@ -9636,7 +9630,23 @@ rules:
             ("remove-schema", None, false),
         ];
 
-        for &(label, schema, expect_preserve_links) in transitions {
+        // Every oracle is built, and its fixture dropped, before this case
+        // takes its own: each fixture holds the real-watcher lease, and a
+        // second hold on the thread already holding it is refused.
+        let oracles: Vec<_> = transitions
+            .iter()
+            .map(|&(label, schema, _)| {
+                fresh_projection(&format!("in-db-reload-oracle-{label}"), schema)
+            })
+            .collect();
+
+        let f = Fixture::new("in-db-reload-equiv");
+        populate_vault(&f.vault());
+        let (ops, name) = f.ops(64);
+        let progress = ProgressReporter::disconnected();
+        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+
+        for (&(label, schema, expect_preserve_links), oracle) in transitions.iter().zip(&oracles) {
             let schema_file = f.vault().join(".norn/schema.yaml");
             match schema {
                 Some(yaml) => {
@@ -9696,8 +9706,7 @@ rules:
             attachment.store.verify_integrity().unwrap();
             let actual = norn_testkit::equivalence::StoreProjection::read(&mut attachment.store)
                 .expect("reloaded projection");
-            let oracle = fresh_projection(&format!("in-db-reload-oracle-{label}"), schema);
-            actual.assert_equivalent(&oracle, &format!("in-DB schema reload ({label})"));
+            actual.assert_equivalent(oracle, &format!("in-DB schema reload ({label})"));
         }
 
         ops.detach(&name, attachment);
@@ -27597,23 +27606,30 @@ rules:
     fn a_fixture_holds_the_watcher_lease_for_as_long_as_it_lives() {
         let f = Fixture::new("lease-window");
         let brief = Budget::new(Duration::from_millis(50), Duration::from_millis(250));
+        // Whether a hold taken on another thread, as a sibling case's would
+        // be, was refused: a second hold on this thread is refused as
+        // reentrant before it looks.
+        let refused = |exclusive: bool| {
+            std::thread::spawn(move || {
+                let key = norn_testkit::isolation::REAL_WATCHER;
+                if exclusive {
+                    norn_testkit::isolation::Lease::try_hold_exclusive(key, brief).is_err()
+                } else {
+                    norn_testkit::isolation::Lease::try_hold(key, brief).is_err()
+                }
+            })
+            .join()
+            .expect("the contesting thread")
+        };
 
-        let contested = norn_testkit::isolation::Lease::try_hold_exclusive(
-            norn_testkit::isolation::REAL_WATCHER,
-            brief,
-        );
         assert!(
-            contested.is_err(),
+            refused(true),
             "an exclusive hold landed while a fixture was alive, so a watcher-fidelity case runs \
              beside the watcher this fixture attaches"
         );
         if !norn_testkit::isolation::ORDINARY_HOLDS_SHARE {
-            let contested = norn_testkit::isolation::Lease::try_hold(
-                norn_testkit::isolation::REAL_WATCHER,
-                brief,
-            );
             assert!(
-                contested.is_err(),
+                refused(false),
                 "the lease was free while a fixture was alive, so any watcher it attaches runs \
                  beside every sibling's"
             );
