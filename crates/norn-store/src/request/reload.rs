@@ -181,12 +181,15 @@ impl Request<'_> {
             let generation: i64 =
                 norn_db::meta::get_meta(&transaction, ddl::meta::VAULT_SCHEMA_GENERATION)?
                     .unwrap_or_default();
-            let has_unjudged: bool = transaction
-                .prepare_cached(RELOAD_HAS_UNJUDGED_DOCUMENTS_SQL)
-                .and_then(|mut stmt| stmt.query_row(params![generation], |row| row.get(0)))
-                .map_err(|error| {
-                    error::sql("checking for unjudged documents under standing pin", error)
-                })?;
+            let pending_reload: Option<i64> =
+                norn_db::meta::get_meta(&transaction, ddl::meta::VAULT_SCHEMA_RELOAD_PENDING)?;
+            let has_unjudged: bool = pending_reload.is_some()
+                || transaction
+                    .prepare_cached(RELOAD_HAS_UNJUDGED_DOCUMENTS_SQL)
+                    .and_then(|mut stmt| stmt.query_row(params![generation], |row| row.get(0)))
+                    .map_err(|error| {
+                        error::sql("checking for unjudged documents under standing pin", error)
+                    })?;
             if !has_unjudged {
                 return Ok(SchemaReloadPin {
                     pin: SchemaPin {
@@ -201,12 +204,18 @@ impl Request<'_> {
             }
             // A previous reload pinned this schema but failed before
             // `apply_schema_reload` finished. Advance the pin generation (which
-            // also invalidates any stale token), clear schema/link findings and
-            // typed/folded columns idempotently, and return a full refill plan.
+            // also invalidates any stale token), mark the retry pending, clear
+            // schema/link findings and typed/folded columns idempotently, and
+            // return a full refill plan.
             let retry_generation = norn_db::meta::next_generation(&transaction)?;
             norn_db::meta::put_meta(
                 &transaction,
                 ddl::meta::VAULT_SCHEMA_GENERATION,
+                retry_generation,
+            )?;
+            norn_db::meta::put_meta(
+                &transaction,
+                ddl::meta::VAULT_SCHEMA_RELOAD_PENDING,
                 retry_generation,
             )?;
             let mut discarded = transaction
@@ -257,6 +266,11 @@ impl Request<'_> {
             plan.fingerprint,
         )?;
         norn_db::meta::put_meta(&transaction, ddl::meta::VAULT_SCHEMA_GENERATION, generation)?;
+        norn_db::meta::put_meta(
+            &transaction,
+            ddl::meta::VAULT_SCHEMA_RELOAD_PENDING,
+            generation,
+        )?;
 
         let old_matches_pin = pinned_fingerprint.is_some()
             && plan
@@ -403,6 +417,13 @@ impl Request<'_> {
             }
             .into());
         }
+        let pending_generation: Option<i64> =
+            norn_db::meta::get_meta(&transaction, ddl::meta::VAULT_SCHEMA_RELOAD_PENDING)?;
+        if pending_generation != Some(pin.pin.generation) {
+            // Token was already completed and committed; treat replay as a
+            // zero-work no-op without re-evaluating or bumping generations.
+            return Ok(SchemaReloadOutcome::default());
+        }
         let fingerprint = pinned.as_deref().unwrap_or_default();
 
         let derive_generation = norn_db::meta::next_generation(&transaction)?;
@@ -503,6 +524,7 @@ impl Request<'_> {
             None
         };
 
+        norn_db::meta::delete_meta(&transaction, ddl::meta::VAULT_SCHEMA_RELOAD_PENDING)?;
         {
             #[cfg(feature = "induced-failure")]
             let _timing = norn_db::profiling::span("store.commit");
@@ -1092,13 +1114,25 @@ mod tests {
             Err(StoreError::UnpinnedDeclaration { .. })
         ));
 
-        // First pin repins; identical second pin is a no-op and apply_schema_reload
-        // skips evaluation without duplicating findings.
+        // First pin repins; after applying it, an identical second pin is a
+        // no-op and apply_schema_reload skips evaluation without duplicating
+        // findings.
         let pin1 = store
             .begin_request()
             .pin_vault_schema_for_reload(&plan)
             .unwrap();
         assert!(pin1.pin.repinned);
+        store
+            .begin_request()
+            .apply_schema_reload::<std::convert::Infallible>(
+                &model,
+                &pin1,
+                false,
+                false,
+                |_| Ok(Vec::new()),
+                |_| {},
+            )
+            .unwrap();
 
         let pin2 = store
             .begin_request()
@@ -1217,12 +1251,122 @@ mod tests {
             )
         }));
 
-        // Now that all documents are judged past the pin, a repeat pin is a no-op.
+        // Now that all documents are judged past the pin, a repeat pin is a no-op
+        // and replaying the committed `retry_pin` token is also a zero-work no-op.
+        let gen_before_replay = store
+            .begin_request()
+            .stored_document(&doc_path)
+            .unwrap()
+            .unwrap()
+            .generation;
+        let mut replay_calls = 0usize;
+        let replay_outcome = store
+            .begin_request()
+            .apply_schema_reload::<std::convert::Infallible>(
+                &model1,
+                &retry_pin,
+                true,
+                true,
+                |_| {
+                    replay_calls += 1;
+                    Ok(Vec::new())
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(replay_calls, 0);
+        assert_eq!(replay_outcome, SchemaReloadOutcome::default());
+        assert_eq!(
+            store
+                .begin_request()
+                .stored_document(&doc_path)
+                .unwrap()
+                .unwrap()
+                .generation,
+            gen_before_replay,
+            "replaying a committed reload token must not bump document generations"
+        );
+
         let noop_pin = store
             .begin_request()
             .pin_vault_schema_for_reload(&plan1)
             .unwrap();
         assert!(!noop_pin.pin.repinned);
+    }
+
+    #[test]
+    fn vault_file_only_store_resumes_interrupted_same_schema_reload() {
+        let (_scratch, mut store) = open_store("reload-vault-file-only-retry");
+        let model0 = ContentModel::under("fp-0");
+        store
+            .begin_request()
+            .pin_vault_schema(b"v0", "fp-0")
+            .unwrap();
+        let asset = DocumentPath::new("archive/asset.png").unwrap();
+        store
+            .begin_request()
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [Change::FileBirth {
+                    path: asset.clone(),
+                }],
+                &[],
+                &model0,
+            )
+            .unwrap();
+
+        let model1 = ContentModel::under("fp-1")
+            .declare_ambiguity_ignore(norn_wire::Pattern::parse("archive/**").unwrap());
+        let plan1 = SchemaReloadPlan {
+            bytes: b"v1",
+            fingerprint: "fp-1",
+            old_model: Some(&model0),
+            new_model: &model1,
+        };
+        // Pin without applying (simulating an interrupted reload on a
+        // vault containing only non-Markdown files).
+        let pin1 = store
+            .begin_request()
+            .pin_vault_schema_for_reload(&plan1)
+            .unwrap();
+        assert!(pin1.pin.repinned);
+
+        // Retrying the same schema must detect pending work even with zero
+        // documents and update `admitting_segments` + `generation` on `vault_files`.
+        let retry = store
+            .begin_request()
+            .pin_vault_schema_for_reload(&plan1)
+            .unwrap();
+        assert!(retry.pin.repinned);
+        store
+            .begin_request()
+            .apply_schema_reload::<std::convert::Infallible>(
+                &model1,
+                &retry,
+                false,
+                false,
+                |_| Ok(Vec::new()),
+                |_| {},
+            )
+            .unwrap();
+
+        let (admitting, file_gen): (i64, i64) = store
+            .connection()
+            .query_row(
+                "SELECT admitting_segments, generation FROM vault_files WHERE path = ?1",
+                params![asset.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(admitting, 2);
+        assert!(file_gen > retry.pin.generation);
+
+        // Subsequent repeat pin is now a clean no-op.
+        let done = store
+            .begin_request()
+            .pin_vault_schema_for_reload(&plan1)
+            .unwrap();
+        assert!(!done.pin.repinned);
     }
 
     #[test]

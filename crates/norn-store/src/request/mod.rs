@@ -721,6 +721,7 @@ impl<'a> Request<'a> {
             fingerprint,
         )?;
         norn_db::meta::put_meta(&transaction, ddl::meta::VAULT_SCHEMA_GENERATION, generation)?;
+        norn_db::meta::delete_meta(&transaction, ddl::meta::VAULT_SCHEMA_RELOAD_PENDING)?;
 
         let mut directories = BTreeSet::new();
         let discarded = discard_collecting_directories(
