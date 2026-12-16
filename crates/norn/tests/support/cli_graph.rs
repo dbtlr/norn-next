@@ -44,7 +44,7 @@ pub struct Graph {
 }
 
 /// The text a help request printed, which must have been a success.
-fn help_of(fixture: &Fixture, path: &[&str], flag: &str) -> String {
+pub fn help_of(fixture: &Fixture, path: &[&str], flag: &str) -> String {
     let outcome = Run::new(&fixture.sandbox, &fixture.binary)
         .args(path)
         .arg(flag)
