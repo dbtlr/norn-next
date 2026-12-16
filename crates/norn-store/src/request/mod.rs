@@ -97,6 +97,14 @@ use crate::store::Store;
 use crate::write_path::WriteStatement;
 
 mod instrument;
+mod reload;
+use reload::{
+    KEY_FOLDED_VALUE_DISCARD_SQL, KEY_TYPED_VALUE_DISCARD_SQL, RELOAD_KEY_CONTAINER_PAGE_SQL,
+    RELOAD_UNREADABLE_COUNT_SQL,
+};
+pub use reload::{
+    ReloadDocument, SchemaReloadError, SchemaReloadOutcome, SchemaReloadPin, SchemaReloadPlan,
+};
 mod inventory;
 pub use instrument::{ExplainedStatement, POINT_READS, STATEMENTS};
 pub use inventory::InventoryEntry;

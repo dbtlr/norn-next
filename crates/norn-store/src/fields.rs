@@ -653,6 +653,50 @@ impl ContentModel {
             .and_then(|declaration| declaration.order.as_ref())
     }
 
+    /// The typed field type `key` carries when it has a typed order.
+    pub(crate) fn typed_kind(&self, key: &str) -> Option<FieldType> {
+        self.keys
+            .get(key)
+            .filter(|declaration| declaration.order.is_some())
+            .map(|declaration| declaration.field_type)
+    }
+
+    /// The non-carrier folding kind `key` carries (`Tags` or `Link`), or `None`
+    /// for [`TAG_CARRIER`] (whose tag fold is invariant across schemas) and for
+    /// non-folding keys.
+    pub(crate) fn non_carrier_fold_kind(&self, key: &str) -> Option<FieldType> {
+        if key == TAG_CARRIER {
+            return None;
+        }
+        self.keys.get(key).and_then(|declaration| {
+            if declaration.field_type == FieldType::Tags {
+                Some(FieldType::Tags)
+            } else if declaration.link.is_some() {
+                Some(FieldType::Link)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Declared keys that carry a typed order, in key order.
+    pub(crate) fn typed_keys(&self) -> Vec<String> {
+        self.keys
+            .iter()
+            .filter(|(_, declaration)| declaration.order.is_some())
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Declared keys other than [`TAG_CARRIER`] that carry a folding rule, in key order.
+    pub(crate) fn non_carrier_folding_keys(&self) -> Vec<String> {
+        self.keys
+            .iter()
+            .filter(|(key, _)| self.non_carrier_fold_kind(key).is_some())
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
     /// The places the schema keeps out of ambiguity classes.
     pub fn ambiguity_ignore(&self) -> &AmbiguityIgnore {
         &self.ambiguity_ignore

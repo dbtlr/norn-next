@@ -198,6 +198,55 @@ registry! {
     /// The discard a schema pin runs over findings stamped under another
     /// fingerprint.
     DiscardStaleFindings,
+    /// In-DB schema reload: discard schema-derived document findings (rules and
+    /// undeclared tags) under the previous fingerprint.
+    DiscardReloadSchemaFindings,
+    /// In-DB schema reload: discard link-health findings under the previous
+    /// fingerprint when `ambiguity_ignore` changed.
+    DiscardReloadLinkFindings,
+    /// In-DB schema reload: re-stamp schema-independent structural and file
+    /// findings to the new fingerprint and generation in place.
+    RestampPreservedStructuralFindings,
+    /// In-DB schema reload: re-stamp link-health findings to the new
+    /// fingerprint and generation in place when `ambiguity_ignore` is unchanged.
+    RestampPreservedLinkFindings,
+    /// In-DB schema reload: page live documents in primary-key order for rule
+    /// and tag re-evaluation without reading bodies.
+    ReloadDocumentPage,
+    /// In-DB schema reload: read stored tags for one primary-key range of
+    /// documents in document and ordinal order.
+    ReloadDocumentTagsRange,
+    /// In-DB schema reload: advance generation and derived timestamp for one
+    /// primary-key range of documents.
+    ReloadBumpDocumentGenerationRange,
+    /// In-DB schema reload: advance generation and derived timestamp for every
+    /// document past a primary-key floor when no rules or undeclared-tag checks
+    /// need reading rows.
+    ReloadBumpAllDocumentGenerations,
+    /// In-DB schema reload: page live document paths and admitting counts in
+    /// primary-key order when `ambiguity_ignore` changed.
+    ReloadDocumentAdmittingPage,
+    /// In-DB schema reload: update one document's admitting segment count by
+    /// primary key.
+    ReloadUpdateDocumentAdmitting,
+    /// In-DB schema reload: page vault file paths and admitting counts in
+    /// primary-key order when `ambiguity_ignore` changed.
+    ReloadVaultFileAdmittingPage,
+    /// In-DB schema reload: update one vault file's admitting segment count by
+    /// primary key.
+    ReloadUpdateVaultFileAdmitting,
+    /// In-DB schema reload: advance generation for every vault file so warm
+    /// attaches and heals recognize them as judged under the new schema pin.
+    ReloadBumpAllVaultFileGenerations,
+    /// In-DB schema reload: read one document's raw values for one declared
+    /// field key in ordinal order off the primary key.
+    ReloadDocumentKeyRawValues,
+    /// In-DB schema reload: refill one field value row's typed columns by
+    /// primary key.
+    ReloadUpdateFieldTyped,
+    /// In-DB schema reload: refill one field value row's folded column by
+    /// primary key.
+    ReloadUpdateFieldFolded,
     /// The collection of a rule set no finding cites any longer, which the
     /// trigger `findings_collect_rule_set` runs as each finding citing a set
     /// is deleted, the deleted finding's citation bound in place of `?1`.
@@ -452,6 +501,123 @@ impl WriteStatement {
                 "DELETE FROM findings
                  WHERE vault_schema_fingerprint < ?1 OR vault_schema_fingerprint > ?1"
             }
+            Self::DiscardReloadSchemaFindings => {
+                "DELETE FROM findings
+                 WHERE vault_schema_fingerprint = ?1
+                   AND kind IN (
+                       'document/undeclared-tag',
+                       'document/misplaced',
+                       'document/rules-conflict',
+                       'field/required-missing',
+                       'field/forbidden',
+                       'field/not-one-of',
+                       'field/too-long',
+                       'field/type-mismatch',
+                       'field/shape-mismatch',
+                       'field/rules-conflict'
+                   )"
+            }
+            Self::DiscardReloadLinkFindings => {
+                "DELETE FROM findings
+                 WHERE vault_schema_fingerprint = ?1
+                   AND kind IN (
+                       'link/broken',
+                       'link/ambiguous',
+                       'link/missing-anchor',
+                       'link/vault-scheme'
+                   )"
+            }
+            Self::RestampPreservedStructuralFindings => {
+                "UPDATE findings
+                 SET vault_schema_fingerprint = ?2, generation = ?3
+                 WHERE vault_schema_fingerprint = ?1
+                   AND rule_set IS NULL
+                   AND kind IN (
+                       'directory/unreadable',
+                       'document/path-bytes-not-utf8',
+                       'document/path-names-no-document',
+                       'document/body-bytes-not-utf8',
+                       'document/unreadable',
+                       'document/frontmatter-too-large',
+                       'document/frontmatter-unclosed',
+                       'document/frontmatter-unreadable'
+                   )"
+            }
+            Self::RestampPreservedLinkFindings => {
+                "UPDATE findings
+                 SET vault_schema_fingerprint = ?2, generation = ?3
+                 WHERE vault_schema_fingerprint = ?1
+                   AND rule_set IS NULL
+                   AND kind IN (
+                       'link/broken',
+                       'link/ambiguous',
+                       'link/missing-anchor',
+                       'link/vault-scheme'
+                   )"
+            }
+            Self::ReloadDocumentPage => {
+                "SELECT id, path, content_hash IS NOT NULL, frontmatter,
+                        frontmatter_diagnostic_count
+                 FROM documents
+                 WHERE id > ?1
+                 ORDER BY id
+                 LIMIT ?2"
+            }
+            Self::ReloadDocumentTagsRange => {
+                "SELECT document, name, source
+                 FROM document_tags
+                 WHERE document >= ?1 AND document <= ?2
+                 ORDER BY document, ordinal"
+            }
+            Self::ReloadBumpDocumentGenerationRange => {
+                "UPDATE documents
+                 SET generation = ?1, derived_at = ?2
+                 WHERE id >= ?3 AND id <= ?4"
+            }
+            Self::ReloadBumpAllDocumentGenerations => {
+                "UPDATE documents
+                 SET generation = ?1, derived_at = ?2
+                 WHERE id > ?3"
+            }
+            Self::ReloadDocumentAdmittingPage => {
+                "SELECT id, path, admitting_segments
+                 FROM documents
+                 WHERE id > ?1
+                 ORDER BY id
+                 LIMIT ?2"
+            }
+            Self::ReloadUpdateDocumentAdmitting => {
+                "UPDATE documents SET admitting_segments = ?1 WHERE id = ?2"
+            }
+            Self::ReloadVaultFileAdmittingPage => {
+                "SELECT id, path, admitting_segments
+                 FROM vault_files
+                 WHERE id > ?1
+                 ORDER BY id
+                 LIMIT ?2"
+            }
+            Self::ReloadUpdateVaultFileAdmitting => {
+                "UPDATE vault_files SET admitting_segments = ?1 WHERE id = ?2"
+            }
+            Self::ReloadBumpAllVaultFileGenerations => {
+                "UPDATE vault_files SET generation = ?1 WHERE id < 0"
+            }
+            Self::ReloadDocumentKeyRawValues => {
+                "SELECT ordinal, raw
+                 FROM document_fields
+                 WHERE document = ?1 AND key = ?2 AND ordinal > 0 AND raw IS NOT NULL
+                 ORDER BY ordinal"
+            }
+            Self::ReloadUpdateFieldTyped => {
+                "UPDATE document_fields
+                 SET typed = ?1, least_typed = ?2, offset_stated = ?3
+                 WHERE document = ?4 AND key = ?5 AND ordinal = ?6"
+            }
+            Self::ReloadUpdateFieldFolded => {
+                "UPDATE document_fields
+                 SET folded = ?1
+                 WHERE document = ?2 AND key = ?3 AND ordinal = ?4"
+            }
             // The set goes only where no finding cites it any longer, which
             // is one seek of the citation's index.
             Self::CollectRuleSet => {
@@ -494,5 +660,60 @@ mod tests {
         assert_eq!(WriteStatement::InsertLink.parameter_count(), 16);
         assert_eq!(WriteStatement::DiscardStaleFindings.parameter_count(), 1);
         assert_eq!(WriteStatement::PutMeta.parameter_count(), 2);
+        assert_eq!(WriteStatement::ReloadUpdateFieldTyped.parameter_count(), 6);
+        assert_eq!(WriteStatement::ReloadUpdateFieldFolded.parameter_count(), 4);
+    }
+
+    #[test]
+    fn reload_finding_kind_statements_partition_every_finding_kind() {
+        use norn_wire::FindingKind;
+
+        let schema_sql = WriteStatement::DiscardReloadSchemaFindings.sql();
+        let link_discard_sql = WriteStatement::DiscardReloadLinkFindings.sql();
+        let link_restamp_sql = WriteStatement::RestampPreservedLinkFindings.sql();
+        let structural_sql = WriteStatement::RestampPreservedStructuralFindings.sql();
+
+        for kind in FindingKind::ALL {
+            let quoted = format!("'{}'", kind.as_str());
+            let in_schema = schema_sql.contains(&quoted);
+            let in_link_discard = link_discard_sql.contains(&quoted);
+            let in_link_restamp = link_restamp_sql.contains(&quoted);
+            let in_structural = structural_sql.contains(&quoted);
+
+            assert_eq!(
+                in_link_discard, in_link_restamp,
+                "link discard and restamp statements disagree on {kind:?}"
+            );
+            let expected = match kind {
+                FindingKind::UnreadableDirectory
+                | FindingKind::PathBytesNotUtf8
+                | FindingKind::PathNamesNoDocument
+                | FindingKind::BodyBytesNotUtf8
+                | FindingKind::UnreadableDocument
+                | FindingKind::FrontmatterTooLarge
+                | FindingKind::FrontmatterUnclosed
+                | FindingKind::FrontmatterUnreadable => (false, false, true),
+                FindingKind::Broken
+                | FindingKind::Ambiguous
+                | FindingKind::MissingAnchor
+                | FindingKind::VaultScheme => (false, true, false),
+                FindingKind::UndeclaredTag
+                | FindingKind::Misplaced
+                | FindingKind::DocumentRulesConflict
+                | FindingKind::RequiredMissing
+                | FindingKind::Forbidden
+                | FindingKind::NotOneOf
+                | FindingKind::TooLong
+                | FindingKind::TypeMismatch
+                | FindingKind::ShapeMismatch
+                | FindingKind::FieldRulesConflict => (true, false, false),
+                other => panic!("unclassified FindingKind variant: {other:?}"),
+            };
+            assert_eq!(
+                (in_schema, in_link_discard, in_structural),
+                expected,
+                "unexpected reload finding partition for {kind:?}"
+            );
+        }
     }
 }

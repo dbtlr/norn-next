@@ -563,20 +563,10 @@ pub(crate) fn judge_every_link(
     #[cfg(feature = "induced-failure")]
     let _timing = norn_db::profiling::span("store.link_health_once");
     let finished = !store.under_construction();
-    // On a fresh from-zero build, no link-health findings stand yet; probe
-    // `findings_one_per_link` (`ordinal IS NOT NULL`) once in O(1) before
-    // paging so chunks can skip per-chunk `discard_judged` safely while still
-    // discarding when resuming or re-judging a populated store.
-    let prior_link_findings = if finished {
-        true
-    } else {
-        store
-            .database
-            .connection()
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM findings WHERE ordinal IS NOT NULL)")
-            .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, bool>(0)))
-            .map_err(|error| crate::error::sql("probing prior link-health findings", error))?
-    };
+    // Probe `findings_one_per_link` (`ordinal IS NOT NULL`) once in O(1) before
+    // paging so chunks can skip per-chunk `discard_judged` whenever no prior
+    // link-health findings stand.
+    let prior_link_findings = has_prior_link_findings(store.database.connection())?;
     let mut pages = Pages::every();
     let mut summaries = KeySummaries::default();
     while pages.after.is_some() {
@@ -633,6 +623,63 @@ pub(crate) fn judge_every_link(
         checkpoint();
     }
     Ok(())
+}
+
+/// Judge every stored link inside a caller-owned write transaction, filing all
+/// link-health findings under `fingerprint` and `generation` without per-chunk
+/// commits. Used by in-database schema reloads when `ambiguity_ignore` changed.
+pub(crate) fn judge_every_link_in_transaction(
+    transaction: &Transaction<'_>,
+    work: &ReadWork,
+    ignore: &AmbiguityIgnore,
+    fingerprint: &str,
+    generation: i64,
+    checkpoint: &mut impl FnMut(),
+) -> Result<Redecided, StoreError> {
+    #[cfg(feature = "induced-failure")]
+    let _timing = norn_db::profiling::span("store.link_health_once");
+    let prior_link_findings = has_prior_link_findings(transaction)?;
+    let mut pages = Pages::every();
+    let mut summaries = KeySummaries::default();
+    let mut total = Redecided::default();
+    while pages.after.is_some() {
+        let Some(links) = pages.next(
+            &OnWriter {
+                connection: transaction,
+                work,
+            },
+            SuffixKey::Comparison,
+        )?
+        else {
+            break;
+        };
+        let discarded = if prior_link_findings {
+            discard_judged(transaction, &links, fingerprint)?
+        } else {
+            0
+        };
+        let resolved = summaries.keys_resolved();
+        let candidates = summaries.candidates_read();
+        let findings = judge_links(transaction, work, ignore, &links, &mut summaries)?;
+        for finding in &findings {
+            request::write_finding_stamped(transaction, finding, fingerprint, generation)?;
+        }
+        total.links += links.len() as u64;
+        total.discarded += discarded;
+        total.findings += findings.len() as u64;
+        total.keys_resolved += summaries.keys_resolved() - resolved;
+        total.candidates_read += summaries.candidates_read() - candidates;
+        summaries.keep_only_keys_of(&links);
+        checkpoint();
+    }
+    Ok(total)
+}
+
+fn has_prior_link_findings(connection: &Connection) -> Result<bool, StoreError> {
+    connection
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM findings WHERE ordinal IS NOT NULL)")
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, bool>(0)))
+        .map_err(|error| crate::error::sql("probing prior link-health findings", error))
 }
 
 /// What one changeset's link-health re-decision did.

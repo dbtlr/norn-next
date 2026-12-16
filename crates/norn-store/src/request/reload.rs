@@ -1,0 +1,1321 @@
+//! In-database schema reload: pinning a new vault schema while preserving
+//! schema-independent findings and re-deriving only schema-dependent columns
+//! and findings directly from stored rows.
+
+use std::collections::BTreeSet;
+
+use norn_db::rusqlite::{Connection, params};
+
+use crate::counters::Counter;
+use crate::ddl;
+use crate::error::{self, StoreError};
+use crate::facts::{FindingFacts, TagSource};
+use crate::fields::{ContentModel, FieldContainer, OffsetSpelling, TAG_CARRIER};
+use crate::health;
+use crate::increment::refuse_a_declaration_the_store_does_not_pin;
+use crate::path::DocumentPath;
+use crate::write_path::WriteStatement;
+
+use super::{
+    Invalidation, Request, SchemaPin, TYPED_VALUE_DISCARD_SQL, count_redecision,
+    discard_collecting_directories, folded_value_discard_sql, redecide_directories, unix_seconds,
+    write_finding_stamped,
+};
+
+/// Page size when streaming stored documents, vault files, or field presence
+/// rows during an in-DB schema reload, keeping working memory bounded regardless
+/// of vault size.
+const RELOAD_PAGE_SIZE: i64 = 512;
+
+/// Clear the typed columns for one declared field key using the partial
+/// `document_fields_typed` index.
+pub(crate) const KEY_TYPED_VALUE_DISCARD_SQL: &str =
+    "UPDATE document_fields SET typed = NULL, least_typed = 0, offset_stated = NULL
+     WHERE key = ?1 AND typed IS NOT NULL";
+
+/// Clear the folded column for one non-carrier declared field key using the
+/// partial `document_fields_folded` index.
+pub(crate) const KEY_FOLDED_VALUE_DISCARD_SQL: &str = "UPDATE document_fields SET folded = NULL
+     WHERE key = ?1 AND folded IS NOT NULL";
+
+/// Page documents carrying a declared key in one value-bearing container
+/// (`scalar` or `sequence`) off the covering `document_fields_presence` index,
+/// in answer path order, bounded to `RELOAD_PAGE_SIZE` documents per page.
+pub(crate) const RELOAD_KEY_CONTAINER_PAGE_SQL: &str = "SELECT document, path
+     FROM document_fields
+     WHERE key = ?1 AND ordinal = 0 AND container = ?2
+       AND (path, path) > (?3 COLLATE NOCASE, ?4)
+     ORDER BY path COLLATE NOCASE, path
+     LIMIT ?5";
+
+/// Count names-only unreadable document rows (`content_hash IS NULL`) off the
+/// leading `NULL` prefix of `documents_content_hash`.
+pub(crate) const RELOAD_UNREADABLE_COUNT_SQL: &str =
+    "SELECT count(*) FROM documents WHERE content_hash IS NULL";
+
+/// Inputs to [`Request::pin_vault_schema_for_reload`].
+///
+/// `old_model` is the previously pinned model built from the host's canonical
+/// `FieldType` orders and link keys. When present and matching the store's
+/// currently pinned fingerprint, the reload preserves link-health findings if
+/// `ambiguity_ignore` did not change and skips clearing or refilling field keys
+/// whose typed order and fold rule did not change. When `None` (or mismatched),
+/// the reload clears and refills all typed/folding keys and re-judges links.
+pub struct SchemaReloadPlan<'a> {
+    pub bytes: &'a [u8],
+    pub fingerprint: &'a str,
+    pub old_model: Option<&'a ContentModel>,
+    pub new_model: &'a ContentModel,
+}
+
+/// What [`Request::pin_vault_schema_for_reload`] committed and what
+/// [`Request::apply_schema_reload`] still needs to refill.
+#[derive(Clone, Debug)]
+pub struct SchemaReloadPin {
+    pub pin: SchemaPin,
+    /// Whether existing link-health findings were preserved in place because
+    /// `ambiguity_ignore` did not change.
+    pub preserve_link_health: bool,
+    pub(crate) typed_keys_to_fill: Vec<String>,
+    pub(crate) folded_keys_to_fill: Vec<String>,
+}
+
+/// One stored document row handed to the host during [`Request::apply_schema_reload`].
+#[derive(Clone, Debug)]
+pub struct ReloadDocument {
+    pub id: i64,
+    pub path: DocumentPath,
+    /// Whether the document has a readable body/content hash (`false` for
+    /// names-only unreadable document rows).
+    pub readable: bool,
+    pub frontmatter: Option<String>,
+    pub frontmatter_diagnostic_count: u32,
+    pub tags: Vec<(String, TagSource)>,
+}
+
+/// Summary of work performed by [`Request::apply_schema_reload`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SchemaReloadOutcome {
+    pub documents_visited: u64,
+    pub readable_documents: u64,
+    pub findings_written: u64,
+    pub admitting_updated: u64,
+    pub fields_updated: u64,
+}
+
+/// Failure from [`Request::apply_schema_reload`].
+#[derive(Debug)]
+pub enum SchemaReloadError<E> {
+    Store(StoreError),
+    Evaluate(E),
+}
+
+impl<E> From<StoreError> for SchemaReloadError<E> {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl<E> From<norn_db::DbError> for SchemaReloadError<E> {
+    fn from(error: norn_db::DbError) -> Self {
+        Self::Store(StoreError::from(error))
+    }
+}
+
+impl Request<'_> {
+    /// Pin a new vault schema for an in-database reload.
+    ///
+    /// Unlike [`Request::pin_vault_schema`], this preserves schema-independent
+    /// structural/file findings (keeping `directory_marks` and
+    /// `content_quarantines` intact) by re-stamping their fingerprint and
+    /// generation in place, preserves link-health findings when
+    /// `ambiguity_ignore` did not change, and clears only field keys whose
+    /// typed order or non-carrier folding rule changed.
+    ///
+    /// Refused while the store is still under construction or has deferred
+    /// link-health judgment, or when `plan.new_model` does not carry
+    /// `plan.fingerprint`.
+    pub fn pin_vault_schema_for_reload(
+        &mut self,
+        plan: &SchemaReloadPlan<'_>,
+    ) -> Result<SchemaReloadPin, StoreError> {
+        self.refuse_in_db_reload_during_construction("pinning a schema for in-DB reload")?;
+        refuse_a_declaration_the_store_does_not_pin(plan.new_model, Some(plan.fingerprint))?;
+
+        let transaction = self
+            .store
+            .database
+            .immediate_transaction("opening the schema-pin transaction")?;
+
+        let pinned_fingerprint: Option<String> =
+            norn_db::meta::get_meta(&transaction, ddl::meta::VAULT_SCHEMA_FINGERPRINT)?;
+        let pinned_bytes: Option<Vec<u8>> =
+            norn_db::meta::get_meta(&transaction, ddl::meta::VAULT_SCHEMA_BYTES)?;
+        if pinned_fingerprint.as_deref() == Some(plan.fingerprint)
+            && pinned_bytes.as_deref() == Some(plan.bytes)
+        {
+            let generation: i64 =
+                norn_db::meta::get_meta(&transaction, ddl::meta::VAULT_SCHEMA_GENERATION)?
+                    .unwrap_or_default();
+            return Ok(SchemaReloadPin {
+                pin: SchemaPin {
+                    generation,
+                    repinned: false,
+                    invalidated: Invalidation::default(),
+                },
+                preserve_link_health: true,
+                typed_keys_to_fill: Vec::new(),
+                folded_keys_to_fill: Vec::new(),
+            });
+        }
+
+        let generation = norn_db::meta::next_generation(&transaction)?;
+        norn_db::meta::put_meta(&transaction, ddl::meta::VAULT_SCHEMA_BYTES, plan.bytes)?;
+        norn_db::meta::put_meta(
+            &transaction,
+            ddl::meta::VAULT_SCHEMA_FINGERPRINT,
+            plan.fingerprint,
+        )?;
+        norn_db::meta::put_meta(&transaction, ddl::meta::VAULT_SCHEMA_GENERATION, generation)?;
+
+        let old_matches_pin = pinned_fingerprint.is_some()
+            && plan
+                .old_model
+                .is_some_and(|old| old.schema() == pinned_fingerprint.as_deref());
+        let preserve_link_health = old_matches_pin
+            && plan
+                .old_model
+                .is_some_and(|old| old.ambiguity_ignore() == plan.new_model.ambiguity_ignore());
+
+        // Findings filed before any schema was pinned carry the empty
+        // fingerprint `""`, so handle unpinned stores the same way.
+        let old_fp = pinned_fingerprint.as_deref().unwrap_or("");
+        let mut discarded = transaction
+            .prepare_cached(WriteStatement::DiscardReloadSchemaFindings.sql())
+            .and_then(|mut stmt| stmt.execute(params![old_fp]))
+            .map_err(|error| error::sql("discarding schema-derived findings on reload", error))?
+            as u64;
+
+        if preserve_link_health {
+            transaction
+                .prepare_cached(WriteStatement::RestampPreservedStructuralFindings.sql())
+                .and_then(|mut stmt| stmt.execute(params![old_fp, plan.fingerprint, generation]))
+                .map_err(|error| error::sql("re-stamping structural findings on reload", error))?;
+            transaction
+                .prepare_cached(WriteStatement::RestampPreservedLinkFindings.sql())
+                .and_then(|mut stmt| stmt.execute(params![old_fp, plan.fingerprint, generation]))
+                .map_err(|error| error::sql("re-stamping link-health findings on reload", error))?;
+        } else {
+            discarded += transaction
+                .prepare_cached(WriteStatement::DiscardReloadLinkFindings.sql())
+                .and_then(|mut stmt| stmt.execute(params![old_fp]))
+                .map_err(|error| error::sql("discarding link-health findings on reload", error))?
+                as u64;
+            transaction
+                .prepare_cached(WriteStatement::RestampPreservedStructuralFindings.sql())
+                .and_then(|mut stmt| stmt.execute(params![old_fp, plan.fingerprint, generation]))
+                .map_err(|error| error::sql("re-stamping structural findings on reload", error))?;
+        }
+
+        // Safety sweep: if any finding stood under a third fingerprint (or a
+        // structural finding somehow carried a rule set), clear it cleanly so
+        // every surviving finding carries `plan.fingerprint`.
+        let mut directories = BTreeSet::new();
+        let swept = discard_collecting_directories(
+            &transaction,
+            WriteStatement::DiscardStaleFindings.sql(),
+            params![plan.fingerprint],
+            &mut directories,
+        )?;
+        discarded += swept;
+        let redecided = redecide_directories(
+            &transaction,
+            &self.read_work,
+            &directories,
+            self.store.link_health_deferred,
+        )?;
+
+        let (typed_discarded, typed_keys_to_fill, folded_keys_to_fill) = if old_matches_pin {
+            let old = plan.old_model.expect("checked above");
+            clear_changed_field_keys(&transaction, old, plan.new_model)?
+        } else {
+            let cleared = transaction
+                .execute(TYPED_VALUE_DISCARD_SQL, [])
+                .map_err(|error| error::sql("clearing the typed field values", error))?
+                as u64
+                + transaction
+                    .execute(&folded_value_discard_sql(), [])
+                    .map_err(|error| {
+                        error::sql("clearing the declared tag and link keys' folds", error)
+                    })? as u64;
+            (
+                cleared,
+                plan.new_model.typed_keys(),
+                plan.new_model.non_carrier_folding_keys(),
+            )
+        };
+
+        transaction
+            .commit()
+            .map_err(|error| error::sql("committing a schema reload pin", error))?;
+        self.counters.add(Counter::VaultSchemaPins, 1);
+        count_redecision(&mut self.counters, &redecided);
+        self.counters.add(Counter::FindingsDiscarded, discarded);
+        self.counters
+            .add(Counter::TypedValuesDiscarded, typed_discarded);
+
+        Ok(SchemaReloadPin {
+            pin: SchemaPin {
+                generation,
+                repinned: true,
+                invalidated: Invalidation {
+                    findings_discarded: discarded + redecided.discarded,
+                    typed_values_discarded: typed_discarded,
+                },
+            },
+            preserve_link_health,
+            typed_keys_to_fill,
+            folded_keys_to_fill,
+        })
+    }
+
+    /// Re-derive all schema-dependent columns and findings in SQLite from
+    /// stored rows after [`Request::pin_vault_schema_for_reload`].
+    ///
+    /// Runs in a single atomic write transaction: updates `admitting_segments`
+    /// when `ambiguity_ignore` changed, refills changed typed/folded field
+    /// columns in bounded pages, streams documents (without bodies) to
+    /// `evaluate_document`, files returned rule/tag findings, advances
+    /// `documents.generation` and `vault_files.generation`, and runs one
+    /// single-pass link-health judgment when link health was not preserved.
+    ///
+    /// When `pin.pin.repinned` is `false`, returns an empty outcome immediately
+    /// without re-filing duplicate findings.
+    pub fn apply_schema_reload<E>(
+        &mut self,
+        declared: &ContentModel,
+        pin: &SchemaReloadPin,
+        read_frontmatter_and_rules: bool,
+        read_tags: bool,
+        mut evaluate_document: impl FnMut(&ReloadDocument) -> Result<Vec<FindingFacts>, E>,
+        mut on_progress: impl FnMut(u64),
+    ) -> Result<SchemaReloadOutcome, SchemaReloadError<E>> {
+        self.refuse_in_db_reload_during_construction("applying an in-DB schema reload")?;
+        if !pin.pin.repinned {
+            return Ok(SchemaReloadOutcome::default());
+        }
+
+        let transaction = self
+            .store
+            .database
+            .immediate_transaction("opening the schema-reload derivation transaction")?;
+        let pinned: Option<String> =
+            norn_db::meta::get_meta(&transaction, ddl::meta::VAULT_SCHEMA_FINGERPRINT)?;
+        refuse_a_declaration_the_store_does_not_pin(declared, pinned.as_deref())?;
+        let fingerprint = pinned.as_deref().unwrap_or_default();
+
+        let derive_generation = norn_db::meta::next_generation(&transaction)?;
+        let now = unix_seconds();
+
+        let mut outcome = SchemaReloadOutcome::default();
+
+        if !pin.preserve_link_health {
+            outcome.admitting_updated = update_admitting_segments(&transaction, declared)?;
+        }
+
+        // Advance every non-Markdown vault file's generation past the new
+        // schema pin so subsequent warm attaches and heals recognize them as
+        // judged under the active pin.
+        transaction
+            .prepare_cached(WriteStatement::ReloadBumpAllVaultFileGenerations.sql())
+            .and_then(|mut stmt| stmt.execute(params![derive_generation]))
+            .map_err(|error| error::sql("advancing vault_files generations on reload", error))?;
+
+        outcome.fields_updated = refill_changed_field_keys(
+            &transaction,
+            declared,
+            &pin.typed_keys_to_fill,
+            &pin.folded_keys_to_fill,
+        )?;
+
+        if !read_frontmatter_and_rules && !read_tags {
+            let updated = transaction
+                .prepare_cached(WriteStatement::ReloadBumpAllDocumentGenerations.sql())
+                .and_then(|mut stmt| stmt.execute(params![derive_generation, now, 0i64]))
+                .map_err(|error| error::sql("advancing document generations on reload", error))?
+                as u64;
+            let unreadable: u64 = transaction
+                .prepare_cached(RELOAD_UNREADABLE_COUNT_SQL)
+                .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, i64>(0)))
+                .map_err(|error| error::sql("counting unreadable documents on reload", error))?
+                as u64;
+            outcome.documents_visited = updated;
+            outcome.readable_documents = updated.saturating_sub(unreadable);
+            on_progress(outcome.documents_visited);
+        } else {
+            let mut after_id = 0i64;
+            loop {
+                let mut page = read_reload_document_page(&transaction, after_id)?;
+                if page.is_empty() {
+                    break;
+                }
+                let first_id = page.first().expect("non-empty page").id;
+                let last_id = page.last().expect("non-empty page").id;
+                if read_tags {
+                    attach_tags_for_page(&transaction, first_id, last_id, &mut page)?;
+                }
+                for doc in &page {
+                    outcome.documents_visited += 1;
+                    if doc.readable {
+                        outcome.readable_documents += 1;
+                    }
+                    let findings = evaluate_document(doc).map_err(SchemaReloadError::Evaluate)?;
+                    for finding in &findings {
+                        write_finding_stamped(
+                            &transaction,
+                            finding,
+                            fingerprint,
+                            derive_generation,
+                        )?;
+                        outcome.findings_written += 1;
+                    }
+                }
+                transaction
+                    .prepare_cached(WriteStatement::ReloadBumpDocumentGenerationRange.sql())
+                    .and_then(|mut stmt| {
+                        stmt.execute(params![derive_generation, now, first_id, last_id])
+                    })
+                    .map_err(|error| {
+                        error::sql("advancing page document generations on reload", error)
+                    })?;
+                on_progress(outcome.documents_visited);
+                after_id = last_id;
+                if (page.len() as i64) < RELOAD_PAGE_SIZE {
+                    break;
+                }
+            }
+        }
+
+        let link_redecided = if !pin.preserve_link_health {
+            let visited = outcome.documents_visited;
+            let mut checkpoint = || on_progress(visited);
+            Some(health::judge_every_link_in_transaction(
+                &transaction,
+                &self.read_work,
+                declared.ambiguity_ignore(),
+                fingerprint,
+                derive_generation,
+                &mut checkpoint,
+            )?)
+        } else {
+            None
+        };
+
+        {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_db::profiling::span("store.commit");
+            transaction
+                .commit()
+                .map_err(|error| error::sql("committing the schema reload derivation", error))?;
+        }
+
+        self.counters
+            .add(Counter::FindingsWritten, outcome.findings_written);
+        if let Some(judged) = link_redecided {
+            self.counters.add(Counter::LinksJudged, judged.links);
+            self.counters
+                .add(Counter::FindingsDiscarded, judged.discarded);
+            self.counters.add(Counter::FindingsWritten, judged.findings);
+            self.counters
+                .add(Counter::LinkHealthKeysResolved, judged.keys_resolved);
+            self.counters
+                .add(Counter::LinkHealthCandidatesRead, judged.candidates_read);
+        }
+
+        Ok(outcome)
+    }
+
+    fn refuse_in_db_reload_during_construction(
+        &self,
+        operation: &'static str,
+    ) -> Result<(), StoreError> {
+        if self.store.under_construction() || self.store.link_health_deferred {
+            return Err(StoreError::Lifecycle {
+                operation,
+                path: self.store.path().to_path_buf(),
+                message: "in-DB schema reload requires a finished store with all indexes built"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Clear only the `document_fields` keys whose typed order or non-carrier
+/// folding rule changed between `old` and `new`, returning the cleared row
+/// count and the keys that must be refilled under `new`.
+fn clear_changed_field_keys(
+    transaction: &Connection,
+    old: &ContentModel,
+    new: &ContentModel,
+) -> Result<(u64, Vec<String>, Vec<String>), StoreError> {
+    let all_keys: BTreeSet<&str> = old.keys().chain(new.keys()).collect();
+    let mut typed_to_clear = Vec::new();
+    let mut typed_to_fill = Vec::new();
+    let mut folded_to_clear = Vec::new();
+    let mut folded_to_fill = Vec::new();
+
+    for key in all_keys {
+        let old_typed = old.typed_kind(key);
+        let new_typed = new.typed_kind(key);
+        if old_typed != new_typed {
+            if old_typed.is_some() {
+                typed_to_clear.push(key);
+            }
+            if new_typed.is_some() {
+                typed_to_fill.push(key.to_string());
+            }
+        }
+        let old_fold = old.non_carrier_fold_kind(key);
+        let new_fold = new.non_carrier_fold_kind(key);
+        if old_fold != new_fold {
+            if old_fold.is_some() {
+                folded_to_clear.push(key);
+            }
+            if new_fold.is_some() {
+                folded_to_fill.push(key.to_string());
+            }
+        }
+    }
+
+    let mut cleared = 0u64;
+    if !typed_to_clear.is_empty() {
+        let mut stmt = transaction
+            .prepare_cached(KEY_TYPED_VALUE_DISCARD_SQL)
+            .map_err(|error| error::sql("preparing key typed-value clear", error))?;
+        for key in typed_to_clear {
+            cleared += stmt
+                .execute(params![key])
+                .map_err(|error| error::sql("clearing typed field values for a key", error))?
+                as u64;
+        }
+    }
+    if !folded_to_clear.is_empty() {
+        let mut stmt = transaction
+            .prepare_cached(KEY_FOLDED_VALUE_DISCARD_SQL)
+            .map_err(|error| error::sql("preparing key folded-value clear", error))?;
+        for key in folded_to_clear {
+            debug_assert_ne!(key, TAG_CARRIER, "tag carrier folds are schema-independent");
+            cleared += stmt
+                .execute(params![key])
+                .map_err(|error| error::sql("clearing folded field values for a key", error))?
+                as u64;
+        }
+    }
+
+    Ok((cleared, typed_to_fill, folded_to_fill))
+}
+
+/// Update `documents.admitting_segments` and `vault_files.admitting_segments`
+/// where `declared.ambiguity_ignore()` yields a different value.
+fn update_admitting_segments(
+    transaction: &Connection,
+    declared: &ContentModel,
+) -> Result<u64, StoreError> {
+    let ignore = declared.ambiguity_ignore();
+    let mut updated = 0u64;
+
+    // 1. Live documents (positive integer primary keys).
+    let mut after_id = 0i64;
+    loop {
+        let rows: Vec<(i64, String, u64)> = {
+            let mut stmt = transaction
+                .prepare_cached(WriteStatement::ReloadDocumentAdmittingPage.sql())
+                .map_err(|error| error::sql("preparing reload document admitting page", error))?;
+            let mapped = stmt
+                .query_map(params![after_id, RELOAD_PAGE_SIZE], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, u64>(2)?,
+                    ))
+                })
+                .map_err(|error| error::sql("paging documents for admitting update", error))?;
+            let mut batch = Vec::new();
+            for item in mapped {
+                batch.push(
+                    item.map_err(|error| error::sql("reading document admitting row", error))?,
+                );
+            }
+            batch
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let mut update = transaction
+            .prepare_cached(WriteStatement::ReloadUpdateDocumentAdmitting.sql())
+            .map_err(|error| error::sql("preparing document admitting update", error))?;
+        for &(id, ref path, old_admitting) in &rows {
+            let doc_path = DocumentPath::new(path).map_err(|_| StoreError::Damaged {
+                what: format!("stored document path is invalid: {path:?}"),
+            })?;
+            let new_admitting = ignore.admitting_segments(doc_path.as_str()) as u64;
+            if new_admitting != old_admitting {
+                update
+                    .execute(params![new_admitting as i64, id])
+                    .map_err(|error| error::sql("updating document admitting_segments", error))?;
+                updated += 1;
+            }
+        }
+        after_id = rows.last().expect("non-empty batch").0;
+        if (rows.len() as i64) < RELOAD_PAGE_SIZE {
+            break;
+        }
+    }
+
+    // 2. Non-Markdown vault files (negative integer primary keys).
+    let mut after_file_id = i64::MIN;
+    loop {
+        let rows: Vec<(i64, String, u64)> = {
+            let mut stmt = transaction
+                .prepare_cached(WriteStatement::ReloadVaultFileAdmittingPage.sql())
+                .map_err(|error| {
+                    error::sql("preparing reload vault_files admitting page", error)
+                })?;
+            let mapped = stmt
+                .query_map(params![after_file_id, RELOAD_PAGE_SIZE], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, u64>(2)?,
+                    ))
+                })
+                .map_err(|error| error::sql("paging vault_files for admitting update", error))?;
+            let mut batch = Vec::new();
+            for item in mapped {
+                batch.push(
+                    item.map_err(|error| error::sql("reading vault_file admitting row", error))?,
+                );
+            }
+            batch
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let mut update = transaction
+            .prepare_cached(WriteStatement::ReloadUpdateVaultFileAdmitting.sql())
+            .map_err(|error| error::sql("preparing vault_file admitting update", error))?;
+        for &(id, ref path, old_admitting) in &rows {
+            let file_path = DocumentPath::new(path).map_err(|_| StoreError::Damaged {
+                what: format!("stored vault_file path is invalid: {path:?}"),
+            })?;
+            let new_admitting = ignore.admitting_segments(file_path.as_str()) as u64;
+            if new_admitting != old_admitting {
+                update
+                    .execute(params![new_admitting as i64, id])
+                    .map_err(|error| error::sql("updating vault_file admitting_segments", error))?;
+                updated += 1;
+            }
+        }
+        after_file_id = rows.last().expect("non-empty batch").0;
+        if (rows.len() as i64) < RELOAD_PAGE_SIZE {
+            break;
+        }
+    }
+
+    Ok(updated)
+}
+
+/// Refill typed and non-carrier folded columns in `document_fields` for keys
+/// whose schema declaration changed, streaming documents in bounded pages of
+/// `RELOAD_PAGE_SIZE` so working memory stays O(working set).
+fn refill_changed_field_keys(
+    transaction: &Connection,
+    declared: &ContentModel,
+    typed_keys: &[String],
+    folded_keys: &[String],
+) -> Result<u64, StoreError> {
+    let mut updated = 0u64;
+
+    for key in typed_keys {
+        let Some(order) = declared.typed_order(key) else {
+            continue;
+        };
+        for_each_key_document_page(transaction, key, |doc_ids| {
+            let mut read_doc_values = transaction
+                .prepare_cached(WriteStatement::ReloadDocumentKeyRawValues.sql())
+                .map_err(|error| error::sql("preparing reload document raw values read", error))?;
+            let mut update_typed = transaction
+                .prepare_cached(WriteStatement::ReloadUpdateFieldTyped.sql())
+                .map_err(|error| error::sql("preparing reload typed field update", error))?;
+
+            for &doc_id in doc_ids {
+                let values = read_doc_key_raw_values(&mut read_doc_values, doc_id, key)?;
+                if values.is_empty() {
+                    continue;
+                }
+                let parsed: Vec<_> = values
+                    .into_iter()
+                    .map(|(ordinal, raw)| (ordinal, order.read(&raw)))
+                    .collect();
+                // Values arrive in ascending `ordinal` order from the PK seek,
+                // so `min()` breaks ties on the earliest ordinal, matching
+                // `FieldRows::derive`.
+                let least_index = parsed
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, (_, value))| {
+                        value.as_ref().map(|(typed, _)| (typed.as_str(), index))
+                    })
+                    .min()
+                    .map(|(_, index)| index);
+                for (index, (ordinal, value)) in parsed.into_iter().enumerate() {
+                    let Some((typed, offset)) = value else {
+                        continue;
+                    };
+                    let least_typed = i64::from(least_index == Some(index));
+                    let offset_stated = offset.map(|spelling| match spelling {
+                        OffsetSpelling::Stated => 1i64,
+                        OffsetSpelling::Unstated => 0i64,
+                    });
+                    update_typed
+                        .execute(params![
+                            typed,
+                            least_typed,
+                            offset_stated,
+                            doc_id,
+                            key,
+                            i64::from(ordinal),
+                        ])
+                        .map_err(|error| error::sql("updating typed field value", error))?;
+                    updated += 1;
+                }
+            }
+            Ok(())
+        })?;
+    }
+
+    for key in folded_keys {
+        debug_assert_ne!(key, TAG_CARRIER, "tag carrier folds are schema-independent");
+        for_each_key_document_page(transaction, key, |doc_ids| {
+            let mut read_doc_values = transaction
+                .prepare_cached(WriteStatement::ReloadDocumentKeyRawValues.sql())
+                .map_err(|error| error::sql("preparing reload document raw values read", error))?;
+            let mut update_folded = transaction
+                .prepare_cached(WriteStatement::ReloadUpdateFieldFolded.sql())
+                .map_err(|error| error::sql("preparing reload folded field update", error))?;
+
+            for &doc_id in doc_ids {
+                let values = read_doc_key_raw_values(&mut read_doc_values, doc_id, key)?;
+                for (ordinal, raw) in values {
+                    if let Some(folded) = declared.fold(key, &raw) {
+                        update_folded
+                            .execute(params![folded, doc_id, key, i64::from(ordinal)])
+                            .map_err(|error| error::sql("updating folded field value", error))?;
+                        updated += 1;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+
+    Ok(updated)
+}
+
+/// Stream document ids carrying `key` in value-bearing containers (`scalar` and
+/// `sequence`) in bounded pages of `RELOAD_PAGE_SIZE`.
+fn for_each_key_document_page(
+    transaction: &Connection,
+    key: &str,
+    mut on_page: impl FnMut(&[i64]) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    for container in [FieldContainer::Scalar, FieldContainer::Sequence] {
+        let mut after_path = String::new();
+        loop {
+            let (doc_ids, next_path): (Vec<i64>, Option<String>) = {
+                let mut stmt = transaction
+                    .prepare_cached(RELOAD_KEY_CONTAINER_PAGE_SQL)
+                    .map_err(|error| error::sql("preparing reload key presence page", error))?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            key,
+                            container.as_str(),
+                            after_path.as_str(),
+                            after_path.as_str(),
+                            RELOAD_PAGE_SIZE
+                        ],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .map_err(|error| error::sql("paging documents for field key refill", error))?;
+                let mut ids = Vec::new();
+                let mut last_path = None;
+                for item in rows {
+                    let (doc_id, path) =
+                        item.map_err(|error| error::sql("reading field presence row", error))?;
+                    ids.push(doc_id);
+                    last_path = Some(path);
+                }
+                (ids, last_path)
+            };
+            if doc_ids.is_empty() {
+                break;
+            }
+            let full_page = (doc_ids.len() as i64) >= RELOAD_PAGE_SIZE;
+            on_page(&doc_ids)?;
+            if !full_page {
+                break;
+            }
+            after_path = next_path.expect("non-empty page carries a last path");
+        }
+    }
+    Ok(())
+}
+
+fn read_doc_key_raw_values(
+    stmt: &mut norn_db::rusqlite::Statement<'_>,
+    doc_id: i64,
+    key: &str,
+) -> Result<Vec<(u32, String)>, StoreError> {
+    let rows = stmt
+        .query_map(params![doc_id, key], |row| {
+            Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| error::sql("reading document raw field values", error))?;
+    let mut values = Vec::new();
+    for item in rows {
+        values.push(item.map_err(|error| error::sql("decoding document raw field value", error))?);
+    }
+    Ok(values)
+}
+
+fn read_reload_document_page(
+    transaction: &Connection,
+    after_id: i64,
+) -> Result<Vec<ReloadDocument>, StoreError> {
+    let mut stmt = transaction
+        .prepare_cached(WriteStatement::ReloadDocumentPage.sql())
+        .map_err(|error| error::sql("preparing reload document page", error))?;
+    let rows = stmt
+        .query_map(params![after_id, RELOAD_PAGE_SIZE], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, u32>(4)?,
+            ))
+        })
+        .map_err(|error| error::sql("paging documents for schema reload", error))?;
+    let mut page = Vec::new();
+    for item in rows {
+        let (id, path, readable, frontmatter, frontmatter_diagnostic_count) =
+            item.map_err(|error| error::sql("reading reload document row", error))?;
+        let doc_path = DocumentPath::new(&path).map_err(|_| StoreError::Damaged {
+            what: format!("stored document path is invalid: {path:?}"),
+        })?;
+        page.push(ReloadDocument {
+            id,
+            path: doc_path,
+            readable,
+            frontmatter,
+            frontmatter_diagnostic_count,
+            tags: Vec::new(),
+        });
+    }
+    Ok(page)
+}
+
+fn attach_tags_for_page(
+    transaction: &Connection,
+    first_id: i64,
+    last_id: i64,
+    page: &mut [ReloadDocument],
+) -> Result<(), StoreError> {
+    let mut stmt = transaction
+        .prepare_cached(WriteStatement::ReloadDocumentTagsRange.sql())
+        .map_err(|error| error::sql("preparing reload tags range read", error))?;
+    let rows = stmt
+        .query_map(params![first_id, last_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|error| error::sql("reading document tags for schema reload", error))?;
+    let mut doc_index = 0usize;
+    for item in rows {
+        let (doc_id, name, source_str) =
+            item.map_err(|error| error::sql("decoding reload tag row", error))?;
+        let source = TagSource::from_str(&source_str).ok_or_else(|| StoreError::Damaged {
+            what: format!("unrecognized tag source in document_tags: {source_str:?}"),
+        })?;
+        while doc_index < page.len() && page[doc_index].id < doc_id {
+            doc_index += 1;
+        }
+        if doc_index < page.len() && page[doc_index].id == doc_id {
+            page[doc_index].tags.push((name, source));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facts::{DerivationVersion, DocumentFacts, StoredPathOrder};
+    use crate::fields::{FieldDeclaration, FieldRow, LinkKey, TypedOrder};
+    use crate::increment::{Change, DerivedFinding, IncrementProvenance};
+    use crate::json::FrontmatterValue;
+    use crate::store::Store;
+    use norn_wire::{FindingKind, Severity};
+
+    fn number_order() -> TypedOrder {
+        TypedOrder::new(|raw| {
+            let n: i64 = raw.parse().ok()?;
+            Some(format!("{:020}", n + 1_000_000_000))
+        })
+    }
+
+    fn date_order() -> TypedOrder {
+        TypedOrder::dated(|raw| {
+            if let Some(stem) = raw.strip_suffix('Z') {
+                Some((stem.to_string(), OffsetSpelling::Stated))
+            } else if raw.starts_with("2026-") {
+                Some((raw.to_string(), OffsetSpelling::Unstated))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn simple_link_key() -> LinkKey {
+        LinkKey::new(|raw| {
+            raw.strip_prefix("[[")
+                .and_then(|s| s.strip_suffix("]]"))
+                .map(|inner| inner.split('|').next().unwrap_or(inner).to_lowercase())
+        })
+    }
+
+    fn open_store(label: &str) -> (norn_testkit::scratch::Scratch, Store) {
+        let scratch = norn_testkit::scratch::Scratch::new(label);
+        let mut store = Store::open(
+            scratch.join("store.sqlite3"),
+            StoredPathOrder::Sensitive,
+            DerivationVersion::new(1),
+        )
+        .expect("open store");
+        store.finish_construction().expect("finish construction");
+        (scratch, store)
+    }
+
+    #[test]
+    fn reload_apis_refuse_construction_and_mismatched_new_model_and_handle_noop_repins() {
+        // A freshly created store is still under construction until
+        // `finish_construction`, so in-DB reload must refuse it.
+        let scratch = norn_testkit::scratch::Scratch::new("reload-guards");
+        let mut building = Store::open(
+            scratch.join("store.sqlite3"),
+            StoredPathOrder::Sensitive,
+            DerivationVersion::new(1),
+        )
+        .expect("open fresh store");
+
+        let model = ContentModel::under("fp-1");
+        let plan = SchemaReloadPlan {
+            bytes: b"v1",
+            fingerprint: "fp-1",
+            old_model: None,
+            new_model: &model,
+        };
+        assert!(matches!(
+            building.begin_request().pin_vault_schema_for_reload(&plan),
+            Err(StoreError::Lifecycle { .. })
+        ));
+
+        // Finished store: mismatched new_model is refused.
+        let (_scratch2, mut store) = open_store("reload-guards-finished");
+        let wrong_model = ContentModel::under("other-fp");
+        let bad_plan = SchemaReloadPlan {
+            bytes: b"v1",
+            fingerprint: "fp-1",
+            old_model: None,
+            new_model: &wrong_model,
+        };
+        assert!(matches!(
+            store.begin_request().pin_vault_schema_for_reload(&bad_plan),
+            Err(StoreError::UnpinnedDeclaration { .. })
+        ));
+
+        // First pin repins; identical second pin is a no-op and apply_schema_reload
+        // skips evaluation without duplicating findings.
+        let pin1 = store
+            .begin_request()
+            .pin_vault_schema_for_reload(&plan)
+            .unwrap();
+        assert!(pin1.pin.repinned);
+
+        let pin2 = store
+            .begin_request()
+            .pin_vault_schema_for_reload(&plan)
+            .unwrap();
+        assert!(!pin2.pin.repinned);
+        let mut called = 0usize;
+        let outcome = store
+            .begin_request()
+            .apply_schema_reload::<std::convert::Infallible>(
+                &model,
+                &pin2,
+                true,
+                true,
+                |_| {
+                    called += 1;
+                    Ok(Vec::new())
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(called, 0);
+        assert_eq!(outcome, SchemaReloadOutcome::default());
+    }
+
+    #[test]
+    fn unpinned_store_preserves_structural_findings_and_bumps_vault_file_generations() {
+        let (_scratch, mut store) = open_store("reload-unpinned-preserve");
+        let bad_path = DocumentPath::new("bad.md").unwrap();
+        let locked_dir = DocumentPath::new("locked").unwrap();
+        let asset_path = DocumentPath::new("asset.png").unwrap();
+
+        let quarantine = DerivedFinding {
+            facts: FindingFacts {
+                kind: FindingKind::BodyBytesNotUtf8,
+                severity: Severity::Error,
+                message: "not utf8".into(),
+                path: bad_path.clone(),
+                class_keys: BTreeSet::new(),
+                path_keys: BTreeSet::new(),
+                target: None,
+                span: None,
+                ordinal: None,
+                candidates: Vec::new(),
+                candidates_total: 0,
+                detail: None,
+                rules: BTreeSet::new(),
+                value: None,
+            },
+            replaces: None,
+            bytes_hash: Some("hash-bad".into()),
+        };
+        let dir_mark = DerivedFinding {
+            facts: FindingFacts {
+                kind: FindingKind::UnreadableDirectory,
+                severity: Severity::Error,
+                message: "denied".into(),
+                path: locked_dir.clone(),
+                class_keys: BTreeSet::new(),
+                path_keys: BTreeSet::new(),
+                target: None,
+                span: None,
+                ordinal: None,
+                candidates: Vec::new(),
+                candidates_total: 0,
+                detail: None,
+                rules: BTreeSet::new(),
+                value: None,
+            },
+            replaces: None,
+            bytes_hash: None,
+        };
+        let none = ContentModel::none();
+        store
+            .begin_request()
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [Change::FileBirth {
+                    path: asset_path.clone(),
+                }],
+                &[quarantine, dir_mark],
+                &none,
+            )
+            .unwrap();
+
+        let model1 = ContentModel::under("fp-1");
+        let pin1 = store
+            .begin_request()
+            .pin_vault_schema_for_reload(&SchemaReloadPlan {
+                bytes: b"v1",
+                fingerprint: "fp-1",
+                old_model: None,
+                new_model: &model1,
+            })
+            .unwrap();
+        store
+            .begin_request()
+            .apply_schema_reload::<std::convert::Infallible>(
+                &model1,
+                &pin1,
+                false,
+                false,
+                |_| Ok(Vec::new()),
+                |_| {},
+            )
+            .unwrap();
+        store.verify_integrity().unwrap();
+
+        // Both structural findings and the content quarantine survive under `fp-1`.
+        assert_eq!(
+            store
+                .begin_request()
+                .content_quarantine_hash(&bad_path)
+                .unwrap()
+                .as_deref(),
+            Some("hash-bad")
+        );
+        let bad_findings = store.begin_request().stored_findings(&bad_path).unwrap();
+        assert_eq!(bad_findings.len(), 1);
+        assert_eq!(bad_findings[0].vault_schema_fingerprint, "fp-1");
+        let dir_findings = store.begin_request().stored_findings(&locked_dir).unwrap();
+        assert_eq!(dir_findings.len(), 1);
+        assert_eq!(dir_findings[0].vault_schema_fingerprint, "fp-1");
+
+        // Reload again with unchanged ambiguity_ignore and verify vault_files.generation > pin2.
+        let model2 = ContentModel::under("fp-2");
+        let pin2 = store
+            .begin_request()
+            .pin_vault_schema_for_reload(&SchemaReloadPlan {
+                bytes: b"v2",
+                fingerprint: "fp-2",
+                old_model: Some(&model1),
+                new_model: &model2,
+            })
+            .unwrap();
+        assert!(pin2.preserve_link_health);
+        store
+            .begin_request()
+            .apply_schema_reload::<std::convert::Infallible>(
+                &model2,
+                &pin2,
+                false,
+                false,
+                |_| Ok(Vec::new()),
+                |_| {},
+            )
+            .unwrap();
+        let file_gen: i64 = store
+            .connection()
+            .query_row(
+                "SELECT generation FROM vault_files WHERE path = ?1",
+                params![asset_path.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            file_gen > pin2.pin.generation,
+            "vault_files.generation ({file_gen}) must exceed pin generation ({})",
+            pin2.pin.generation
+        );
+    }
+
+    #[test]
+    fn field_refill_handles_carrier_typing_least_typed_ties_offsets_and_mismatched_old_model() {
+        let (_scratch, mut store) = open_store("reload-field-refill");
+        let model0 = ContentModel::under("fp-0");
+        store
+            .begin_request()
+            .pin_vault_schema(b"v0", "fp-0")
+            .unwrap();
+
+        let doc_path = DocumentPath::new("note.md").unwrap();
+        let fm = FrontmatterValue::Map(vec![
+            (
+                "tags".into(),
+                FrontmatterValue::Sequence(vec![
+                    FrontmatterValue::String("#Alpha".into()),
+                    FrontmatterValue::Int(20),
+                    FrontmatterValue::Int(5),
+                    FrontmatterValue::Int(5),
+                ]),
+            ),
+            (
+                "when".into(),
+                FrontmatterValue::Sequence(vec![
+                    FrontmatterValue::String("2026-01-02T09:00:00Z".into()),
+                    FrontmatterValue::String("2026-01-02T08:00:00".into()),
+                ]),
+            ),
+            (
+                "rel".into(),
+                FrontmatterValue::String("[[Target|Alias]]".into()),
+            ),
+        ]);
+        let facts = DocumentFacts::new(doc_path.clone(), "hash-1", "body", 4)
+            .with_frontmatter(Some(fm), &model0);
+
+        store
+            .begin_request()
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [Change::Upsert(facts)],
+                &[],
+                &model0,
+            )
+            .unwrap();
+
+        // Reload declaring `tags` as number (carrier fold must stay intact!),
+        // `when` as date (with both offset spellings), and `rel` as link,
+        // passing a mismatched old_model to exercise the full clear/refill fallback.
+        let stale_old = ContentModel::under("stale-fp");
+        let model1 = ContentModel::under("fp-1")
+            .declare_field("tags", FieldDeclaration::number(number_order()))
+            .declare_field("when", FieldDeclaration::date(date_order()))
+            .declare_field("rel", FieldDeclaration::link(simple_link_key()));
+        let pin1 = store
+            .begin_request()
+            .pin_vault_schema_for_reload(&SchemaReloadPlan {
+                bytes: b"v1",
+                fingerprint: "fp-1",
+                old_model: Some(&stale_old),
+                new_model: &model1,
+            })
+            .unwrap();
+        assert!(!pin1.preserve_link_health);
+        store
+            .begin_request()
+            .apply_schema_reload::<std::convert::Infallible>(
+                &model1,
+                &pin1,
+                false,
+                false,
+                |_| Ok(Vec::new()),
+                |_| {},
+            )
+            .unwrap();
+        store.verify_integrity().unwrap();
+
+        let stored_fields = store
+            .begin_request()
+            .stored_facts(&doc_path)
+            .unwrap()
+            .unwrap()
+            .fields;
+        // Check `tags`: carrier `folded` preserved on all 4 rows, `least_typed`
+        // breaks the 5 vs 5 tie on the earliest ordinal (ordinal 3, not 4).
+        let tag_values: Vec<_> = stored_fields
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                FieldRow::Value {
+                    key,
+                    ordinal,
+                    typed,
+                    folded,
+                    least_typed,
+                    ..
+                } if key == "tags" => {
+                    Some((*ordinal, typed.is_some(), folded.clone(), *least_typed))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tag_values,
+            vec![
+                (1, false, Some("alpha".into()), false),
+                (2, true, Some("20".into()), false),
+                (3, true, Some("5".into()), true),
+                (4, true, Some("5".into()), false),
+            ]
+        );
+
+        // Check `when`: Stated vs Unstated offsets and least_typed on 08:00.
+        let when_values: Vec<_> = stored_fields
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                FieldRow::Value {
+                    key,
+                    ordinal,
+                    offset,
+                    least_typed,
+                    ..
+                } if key == "when" => Some((*ordinal, *offset, *least_typed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            when_values,
+            vec![
+                (1, Some(OffsetSpelling::Stated), false),
+                (2, Some(OffsetSpelling::Unstated), true),
+            ]
+        );
+
+        // Check `rel`: folded to `"target"`.
+        let rel_folded: Vec<_> = stored_fields
+            .rows()
+            .iter()
+            .filter_map(|row| match row {
+                FieldRow::Value { key, folded, .. } if key == "rel" => Some(folded.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rel_folded, vec![Some("target".into())]);
+
+        // Reload again changing `tags` to link & removing `when`/`rel` while
+        // keeping `ambiguity_ignore` equal: carrier `tags` fold stays `alpha`
+        // (not cleared/rewritten as link), `when` typed clears, `rel` fold clears.
+        let model2 = ContentModel::under("fp-2")
+            .declare_field("tags", FieldDeclaration::link(simple_link_key()));
+        let pin2 = store
+            .begin_request()
+            .pin_vault_schema_for_reload(&SchemaReloadPlan {
+                bytes: b"v2",
+                fingerprint: "fp-2",
+                old_model: Some(&model1),
+                new_model: &model2,
+            })
+            .unwrap();
+        assert!(pin2.preserve_link_health);
+        store
+            .begin_request()
+            .apply_schema_reload::<std::convert::Infallible>(
+                &model2,
+                &pin2,
+                false,
+                false,
+                |_| Ok(Vec::new()),
+                |_| {},
+            )
+            .unwrap();
+        store.verify_integrity().unwrap();
+
+        let stored_fields = store
+            .begin_request()
+            .stored_facts(&doc_path)
+            .unwrap()
+            .unwrap()
+            .fields;
+        for row in stored_fields.rows() {
+            if let FieldRow::Value {
+                key,
+                typed,
+                offset,
+                least_typed,
+                folded,
+                ..
+            } = row
+            {
+                assert_eq!(*typed, None, "key {key} should have cleared typed");
+                assert_eq!(*offset, None, "key {key} should have cleared offset");
+                assert!(!*least_typed, "key {key} should have cleared least_typed");
+                if key == "tags" {
+                    assert!(folded.is_some(), "carrier tags fold must stay intact");
+                } else {
+                    assert_eq!(*folded, None, "non-carrier {key} fold should be cleared");
+                }
+            }
+        }
+    }
+}

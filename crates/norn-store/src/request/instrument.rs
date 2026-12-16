@@ -43,9 +43,11 @@ use super::{
     CONTENT_QUARANTINE_HASH_SQL, CONTENT_QUARANTINE_PAGE_SQL, DOCUMENT_BLOCKS_SQL,
     DOCUMENT_FIELDS_SQL, DOCUMENT_HEADINGS_SQL, DOCUMENT_LINK_KEYS_SQL, DOCUMENT_LINKS_SQL,
     DOCUMENT_TAGS_SQL, DiscardScope, DocumentPath, FINDING_ID_CHUNK, FeedCursor, FindingCursor,
-    INDEXED_TERM_PAGE_SQL, INDEXED_TRIGRAM_PAGE_SQL, MAX_PAGE, PATH_DISCARD_SQL, PathKey, Request,
-    RuleSetCursor, STORED_TOMBSTONE_SQL, SUFFIX_KEY_PAGE_SQL, StoreError, StoredPathOrder,
-    SubjectScope, SuffixKey, SuffixProbe, TOMBSTONE_PAGE_SQL, TYPED_VALUE_DISCARD_SQL, TargetClass,
+    INDEXED_TERM_PAGE_SQL, INDEXED_TRIGRAM_PAGE_SQL, KEY_FOLDED_VALUE_DISCARD_SQL,
+    KEY_TYPED_VALUE_DISCARD_SQL, MAX_PAGE, PATH_DISCARD_SQL, PathKey,
+    RELOAD_KEY_CONTAINER_PAGE_SQL, RELOAD_UNREADABLE_COUNT_SQL, Request, RuleSetCursor,
+    STORED_TOMBSTONE_SQL, SUFFIX_KEY_PAGE_SQL, StoreError, StoredPathOrder, SubjectScope,
+    SuffixKey, SuffixProbe, TOMBSTONE_PAGE_SQL, TYPED_VALUE_DISCARD_SQL, TargetClass,
     document_feed_sql, document_page_parameters, document_page_sql, feed_page_parameters,
     finding_candidates_sql, finding_classes_sql, finding_id_parameters, finding_page_parameters,
     finding_page_sql, finding_paths_sql, finding_rules_sql, finding_subject_parameters,
@@ -137,6 +139,10 @@ impl<'a> Request<'a> {
             ExplainedStatement::SubjectDiscard(_, scope) => subject_discard_sql(scope),
             ExplainedStatement::TypedValueDiscard => TYPED_VALUE_DISCARD_SQL.to_string(),
             ExplainedStatement::FoldedValueDiscard => folded_value_discard_sql(),
+            ExplainedStatement::KeyTypedValueDiscard => KEY_TYPED_VALUE_DISCARD_SQL.to_string(),
+            ExplainedStatement::KeyFoldedValueDiscard => KEY_FOLDED_VALUE_DISCARD_SQL.to_string(),
+            ExplainedStatement::ReloadKeyContainerPage => RELOAD_KEY_CONTAINER_PAGE_SQL.to_string(),
+            ExplainedStatement::ReloadUnreadableCount => RELOAD_UNREADABLE_COUNT_SQL.to_string(),
             ExplainedStatement::FindingSubjectsWithoutRows(scope, kinds, order) => {
                 finding_subjects_sql(scope, kinds.len(), order)
             }
@@ -226,6 +232,21 @@ impl<'a> Request<'a> {
             // Nor does the fold clear: every fold it clears is a declared tag
             // or link key's, derived under the schema being replaced.
             ExplainedStatement::FoldedValueDiscard => database.emitted_plan(&sql, []),
+            ExplainedStatement::KeyTypedValueDiscard
+            | ExplainedStatement::KeyFoldedValueDiscard => {
+                database.emitted_plan(&sql, params!["status"])
+            }
+            ExplainedStatement::ReloadKeyContainerPage => database.emitted_plan(
+                &sql,
+                params![
+                    "status",
+                    "scalar",
+                    EXPLAINED_PAGE_CURSOR_LEAF,
+                    EXPLAINED_PAGE_CURSOR_LEAF,
+                    MAX_PAGE as i64
+                ],
+            ),
+            ExplainedStatement::ReloadUnreadableCount => database.emitted_plan(&sql, []),
             ExplainedStatement::FindingSubjectsWithoutRows(scope, kinds, _) => {
                 let cursor = explained_page_cursor(scope);
                 database.emitted_plan(
@@ -564,6 +585,18 @@ pub enum ExplainedStatement<'a> {
     /// The clear [`Request::pin_vault_schema`] runs over the folds of the keys
     /// a schema declares `tags` or `link`, in the pin's transaction.
     FoldedValueDiscard,
+    /// The per-key typed clear [`Request::pin_vault_schema_for_reload`] runs
+    /// when a declared field's typed order changes or is removed.
+    KeyTypedValueDiscard,
+    /// The per-key folded clear [`Request::pin_vault_schema_for_reload`] runs
+    /// when a non-carrier declared field's folding rule changes or is removed.
+    KeyFoldedValueDiscard,
+    /// The bounded page [`Request::apply_schema_reload`] reads off
+    /// `document_fields_presence` to refill a changed field key in O(page) RAM.
+    ReloadKeyContainerPage,
+    /// The count of names-only unreadable documents [`Request::apply_schema_reload`]
+    /// subtracts on the fast path using `documents_content_hash`.
+    ReloadUnreadableCount,
     /// [`Request::finding_subjects_without_rows_after`], which a walk pages its
     /// scope's unaccounted places through.
     FindingSubjectsWithoutRows(SubjectScope<'a>, &'a [FindingKind], StoredPathOrder),
@@ -745,7 +778,7 @@ pub const POINT_READS: usize = 13;
 ///
 /// It is the length of [`ExplainedStatement::all`], which is the enumeration
 /// every other census is checked against.
-pub const STATEMENTS: usize = 57;
+pub const STATEMENTS: usize = 61;
 
 impl<'a> ExplainedStatement<'a> {
     /// Every statement this seam names, in slot order, each bound to a subject
@@ -835,6 +868,10 @@ impl<'a> ExplainedStatement<'a> {
             Self::ConstructionFrontmatterTags,
             Self::ConstructionStructureDocument,
             Self::LinkHealthAnchoredLinks,
+            Self::KeyTypedValueDiscard,
+            Self::KeyFoldedValueDiscard,
+            Self::ReloadKeyContainerPage,
+            Self::ReloadUnreadableCount,
         ]
     }
 
@@ -904,6 +941,10 @@ impl<'a> ExplainedStatement<'a> {
             Self::ConstructionFrontmatterTags => 54,
             Self::ConstructionStructureDocument => 55,
             Self::LinkHealthAnchoredLinks => 56,
+            Self::KeyTypedValueDiscard => 57,
+            Self::KeyFoldedValueDiscard => 58,
+            Self::ReloadKeyContainerPage => 59,
+            Self::ReloadUnreadableCount => 60,
         };
         assert!(
             slot < STATEMENTS,
@@ -965,6 +1006,10 @@ impl<'a> ExplainedStatement<'a> {
             | Self::SubjectDiscard(..)
             | Self::TypedValueDiscard
             | Self::FoldedValueDiscard
+            | Self::KeyTypedValueDiscard
+            | Self::KeyFoldedValueDiscard
+            | Self::ReloadKeyContainerPage
+            | Self::ReloadUnreadableCount
             | Self::FindingSubjectsWithoutRows(..)
             | Self::StoredDocumentPage(..)
             | Self::StoredFindingPage

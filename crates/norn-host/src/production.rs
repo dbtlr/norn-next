@@ -23,8 +23,9 @@ use norn_fs::{
 };
 use norn_store::{
     Change, ContentModel, DerivedFinding, DirectoryPrefix, DocumentPath, FeedRead, FindingFacts,
-    IncrementProvenance, Provenance, RebuildReason, SchemaPin, Store, StoreError, StoredDocument,
-    StoredPathOrder, StoredTarget, SubjectScope,
+    IncrementProvenance, Provenance, RebuildReason, SchemaPin, SchemaReloadError, SchemaReloadPin,
+    SchemaReloadPlan, Store, StoreError, StoredDocument, StoredPathOrder, StoredTarget,
+    SubjectScope,
 };
 use norn_wire::{
     FindingKind, FindingScope, MaintainerIdentity, PlanDocument, UntrustedReason, VaultName,
@@ -34,8 +35,8 @@ use crate::applier::Applier;
 use crate::apply::PlanGround;
 use crate::derivation::{
     Cause, Decided, Declared, Plan, PlannedFinding, Quarantine, SIDES, UNREAD_BLOCK_KINDS,
-    WALKED_KINDS, decodes, document_path, plan_document, plan_quarantine, plan_unreadable,
-    plan_unreadable_directory,
+    WALKED_KINDS, decodes, document_path, plan_document, plan_quarantine, plan_reload_document,
+    plan_unreadable, plan_unreadable_directory,
 };
 use crate::evidence::{
     JobEvidence, count_changeset, count_document_derived, count_increment_work, count_rule_work,
@@ -1385,6 +1386,20 @@ impl ProductionEntryOps {
         }
 
         progress.begin_schema_reload();
+        // A store already built under a valid pinned schema re-derives schema
+        // changes directly in SQLite without walking disk or re-parsing body
+        // Markdown. An unbuilt or under-construction store (for example, a cold
+        // attach whose initial schema was unreadable) still derives from disk.
+        let use_in_db = !attachment.store.under_construction()
+            && !attachment.store.construction_began()
+            && attachment.controls.undeclarable().is_none()
+            && attachment.pinned.content_model().schema().is_some();
+
+        if use_in_db {
+            self.reload_schema_in_db(name, attachment, candidate, progress)?;
+            return Ok(judgment);
+        }
+
         // A pin the store refused without damage leaves the store pinning the
         // schema the entry served under — the pin is one transaction — so the
         // refusal is the schema's to report, and the entry keeps serving: the
@@ -1424,6 +1439,107 @@ impl ProductionEntryOps {
         }
         self.owe_semantic(name, attachment, progress);
         Ok(judgment)
+    }
+
+    /// Pin `candidate` and re-derive all schema-dependent columns and findings
+    /// in SQLite without walking disk or re-parsing Markdown bodies.
+    fn reload_schema_in_db(
+        &self,
+        name: &VaultName,
+        attachment: &mut ProductionAttachment,
+        candidate: ReloadCandidate,
+        progress: &ProgressReporter<ProductionAttachment>,
+    ) -> Result<(), crate::EntryReloadFailure> {
+        let new_fingerprint = candidate.fingerprints().schema.to_string();
+        let new_declared = Declared::pinned(
+            VaultSchema::parse(candidate.schema_bytes()).unwrap_or_default(),
+            new_fingerprint.clone(),
+        );
+        let reload_pin = {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_store::profiling::span("write.reload.pin");
+            let old_model = attachment.pinned.content_model();
+            let mut request = attachment.store.begin_request();
+            let result = request
+                .pin_vault_schema_for_reload(&SchemaReloadPlan {
+                    bytes: candidate.schema_bytes(),
+                    fingerprint: &new_fingerprint,
+                    old_model: Some(old_model),
+                    new_model: new_declared.content_model(),
+                })
+                .map_err(store_effect);
+            let steps = request.read_steps();
+            count_increment_work(&request.finish(), steps);
+            result.map_err(|failure| match failure {
+                JobFailure::Environmental(detail) => {
+                    JobFailure::Reload(ReloadError::SchemaApply(detail))
+                }
+                other => other,
+            })?
+        };
+        // From here the store pins the candidate, matching the disk-heal reload
+        // contract above.
+        attachment.controls = candidate;
+        attachment.read_pinned_model()?;
+        self.dispatch_config(attachment);
+        {
+            #[cfg(feature = "induced-failure")]
+            let _timing = norn_store::profiling::span("write.reload.derive");
+            self.derive_schema_reload_in_db(attachment, &reload_pin, progress)?;
+        }
+        self.owe_semantic(name, attachment, progress);
+        Ok(())
+    }
+
+    fn derive_schema_reload_in_db(
+        &self,
+        attachment: &mut ProductionAttachment,
+        reload_pin: &SchemaReloadPin,
+        progress: &ProgressReporter<ProductionAttachment>,
+    ) -> Result<(), JobFailure> {
+        #[cfg(test)]
+        if tests::take_fail_next_in_db_reload_derive(&attachment.registration.name) {
+            return Err(JobFailure::Environmental(
+                "injected in-DB schema reload derive failure".into(),
+            ));
+        }
+        if !attachment
+            .maintainership
+            .still_current()
+            .map_err(data_dir_effect)?
+        {
+            return Err(JobFailure::LostMaintainership);
+        }
+        let declared = Arc::clone(&attachment.pinned);
+        let case = attachment.store.path_order().glob_case();
+        let read_frontmatter_and_rules = declared.schema().fields().next().is_some()
+            || declared.schema().rules().next().is_some();
+        let read_tags = declared.schema().tags().reports_undeclared();
+        let healing = progress.healing();
+
+        let mut request = attachment.store.begin_request();
+        let outcome = request
+            .apply_schema_reload(
+                declared.content_model(),
+                reload_pin,
+                read_frontmatter_and_rules,
+                read_tags,
+                |doc| {
+                    let (findings, rule_work) = plan_reload_document(doc, &declared, case)?;
+                    count_rule_work(rule_work);
+                    Ok(findings)
+                },
+                |checked| healing.report(checked, None),
+            )
+            .map_err(|error| match error {
+                SchemaReloadError::Store(e) | SchemaReloadError::Evaluate(e) => store_effect(e),
+            })?;
+        let steps = request.read_steps();
+        count_increment_work(&request.finish(), steps);
+        for _ in 0..outcome.readable_documents {
+            count_document_derived();
+        }
+        Ok(())
     }
 
     /// Deliver the config of the controls the attachment holds to every
@@ -6574,6 +6690,24 @@ fn map_incumbent(incumbent: norn_fs::Incumbent) -> MaintainerIdentity {
 #[allow(clippy::disallowed_methods)] // test fixtures impersonate external editors and cleanup.
 mod tests {
     use super::*;
+
+    static FAIL_NEXT_IN_DB_RELOAD_DERIVE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::BTreeSet<String>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+
+    pub(super) fn arm_fail_next_in_db_reload_derive(vault: &VaultName) {
+        FAIL_NEXT_IN_DB_RELOAD_DERIVE
+            .lock()
+            .expect("reload derive fault lock")
+            .insert(vault.as_str().to_string());
+    }
+
+    pub(super) fn take_fail_next_in_db_reload_derive(vault: &VaultName) -> bool {
+        FAIL_NEXT_IN_DB_RELOAD_DERIVE
+            .lock()
+            .expect("reload derive fault lock")
+            .remove(vault.as_str())
+    }
     #[cfg(feature = "induced-failure")]
     use crate::accepted_roots::AcceptedRoots;
     use crate::derivation::{UnreadBlock, map_document};
@@ -9245,6 +9379,370 @@ mod tests {
         }
     }
 
+    /// **In-DB schema reload matches a fresh from-zero build bit-for-bit across
+    /// field type changes, rules, tag facets, `ambiguity_ignore`, schema removal,
+    /// unread blocks, quarantined files, and non-Markdown vault files — without
+    /// walking disk or opening document files.**
+    #[test]
+    fn in_db_schema_reload_matches_fresh_build_and_skips_disk_walks() {
+        let populate_vault = |vault: &Path| {
+            fs::create_dir_all(vault.join("docs")).unwrap();
+            fs::create_dir_all(vault.join("archive")).unwrap();
+            fs::write(
+                vault.join("docs/alpha.md"),
+                "---\nrating: [10, 9]\ncreated: 2026-01-02T09:00:00Z\ndone: true\nrelated: \"[[shared|Alias]]\"\nlabels: [\"#Team\", ops]\ntags: [project, CustomTag]\nstatus: bogus\n---\n# Alpha\n[[shared]] [[asset.png]] [[nowhere]] #body_tag #CustomTag\n",
+            )
+            .unwrap();
+            fs::write(
+                vault.join("docs/beta.md"),
+                "---\nrating: not-a-number\ncreated: 2026-01-02T10:00:00\ndue: 2026-05-01\nstatus: active\nsecret: nope\n---\n# Beta\n[[docs/alpha#Missing]]\n",
+            )
+            .unwrap();
+            fs::write(vault.join("docs/shared.md"), "# Live shared\n").unwrap();
+            fs::write(vault.join("archive/shared.md"), "# Archived shared\n").unwrap();
+            fs::write(vault.join("docs/asset.png"), b"png-bytes").unwrap();
+            fs::write(vault.join("archive/asset.png"), b"png-bytes-2").unwrap();
+            fs::write(vault.join("docs/unread.md"), "---\ntitle: : :\n---\nbody\n").unwrap();
+            // Non-refusing frontmatter diagnostic (stripped YAML tag) still
+            // produces a parsed projection and must still undergo rule judgment.
+            fs::write(
+                vault.join("docs/tagged_fm.md"),
+                "---\nstatus: !custom bogus\n---\n# Tagged\n",
+            )
+            .unwrap();
+            fs::write(vault.join("docs/binary.md"), b"# broken\n\xff").unwrap();
+        };
+
+        let fresh_projection = |label: &str, schema: Option<&str>| {
+            let oracle_fix = Fixture::new(label);
+            populate_vault(&oracle_fix.vault());
+            match schema {
+                Some(yaml) => {
+                    fs::create_dir_all(oracle_fix.vault().join(".norn")).unwrap();
+                    fs::write(oracle_fix.vault().join(".norn/schema.yaml"), yaml).unwrap();
+                }
+                None => {
+                    let _ = fs::remove_file(oracle_fix.vault().join(".norn/schema.yaml"));
+                }
+            }
+            let (oracle_ops, oracle_name) = oracle_fix.ops(64);
+            let progress = ProgressReporter::disconnected();
+            let mut oracle_att = oracle_ops
+                .attach(&oracle_fix.registration(), &progress)
+                .unwrap();
+            oracle_att.store.verify_integrity().unwrap();
+            let proj = norn_testkit::equivalence::StoreProjection::read(&mut oracle_att.store)
+                .expect("oracle projection");
+            oracle_ops.detach(&oracle_name, oracle_att);
+            proj
+        };
+
+        let f = Fixture::new("in-db-reload-equiv");
+        populate_vault(&f.vault());
+        let (ops, name) = f.ops(64);
+        let progress = ProgressReporter::disconnected();
+        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+
+        let schema_rich = r#"version: 1
+fields:
+  rating:
+    type: number
+  created:
+    type: date
+  done:
+    type: boolean
+  related:
+    type: link
+  labels:
+    type: tags
+  status:
+    type: text
+    shape: single
+tags:
+  declared: [project]
+  undeclared: report
+rules:
+  status_rule:
+    match:
+      path: "docs/**"
+    required:
+      status:
+    one_of:
+      status:
+        values: [active, done]
+    forbidden:
+      secret:
+"#;
+        let schema_edit = r#"version: 1
+fields:
+  rating:
+    type: text
+  due:
+    type: date
+  created:
+    type: date
+tags:
+  declared: [project, CustomTag]
+  undeclared: report
+rules:
+  status_rule:
+    match:
+      path: "docs/**"
+    one_of:
+      status:
+        values: [active, bogus]
+"#;
+        let schema_ignore = r#"version: 1
+fields:
+  rating:
+    type: text
+  due:
+    type: date
+  created:
+    type: date
+paths:
+  ambiguity_ignore:
+    - "archive/**"
+tags:
+  declared: [project, CustomTag]
+  undeclared: report
+rules:
+  status_rule:
+    match:
+      path: "docs/**"
+    one_of:
+      status:
+        values: [active, bogus]
+"#;
+
+        let transitions: &[(&str, Option<&str>, bool)] = &[
+            ("rich-same-ignore", Some(schema_rich), true),
+            ("edit-same-ignore", Some(schema_edit), true),
+            ("change-ignore", Some(schema_ignore), false),
+            ("remove-schema", None, false),
+        ];
+
+        for &(label, schema, expect_preserve_links) in transitions {
+            let schema_file = f.vault().join(".norn/schema.yaml");
+            match schema {
+                Some(yaml) => {
+                    fs::create_dir_all(f.vault().join(".norn")).unwrap();
+                    fs::write(&schema_file, yaml).unwrap();
+                }
+                None => {
+                    let _ = fs::remove_file(&schema_file);
+                }
+            }
+            let before = ops.evidence.read();
+            let outcome = ops
+                .reload(&name, &mut attachment, &progress)
+                .expect("in-DB schema reload")
+                .outcome;
+            assert_eq!(outcome, ReloadOutcome::SchemaChanged, "{label}");
+            let after = ops.evidence.read();
+
+            assert_eq!(
+                after.walk_dirents - before.walk_dirents,
+                0,
+                "{label}: in-DB reload must not walk disk"
+            );
+            let expected_opens = u64::from(schema.is_some());
+            assert_eq!(
+                after.document_opens - before.document_opens,
+                expected_opens,
+                "{label}: in-DB reload must open only .norn/schema.yaml (if present), never vault documents"
+            );
+            assert_eq!(
+                after.documents_upserted - before.documents_upserted,
+                0,
+                "{label}: in-DB reload must not rewrite document rows"
+            );
+            assert!(
+                after.documents_derived > before.documents_derived,
+                "{label}: in-DB reload must account derived documents"
+            );
+            if expect_preserve_links {
+                assert_eq!(
+                    after.links_judged - before.links_judged,
+                    0,
+                    "{label}: unchanged ambiguity_ignore must not re-judge links"
+                );
+                assert_eq!(
+                    after.links_redecided - before.links_redecided,
+                    0,
+                    "{label}: unchanged ambiguity_ignore must not re-decide links"
+                );
+            } else {
+                assert!(
+                    after.links_judged > before.links_judged,
+                    "{label}: changed ambiguity_ignore must re-judge links once"
+                );
+            }
+
+            attachment.store.verify_integrity().unwrap();
+            let actual = norn_testkit::equivalence::StoreProjection::read(&mut attachment.store)
+                .expect("reloaded projection");
+            let oracle = fresh_projection(&format!("in-db-reload-oracle-{label}"), schema);
+            actual.assert_equivalent(&oracle, &format!("in-DB schema reload ({label})"));
+        }
+
+        ops.detach(&name, attachment);
+
+        // Warm re-attach after in-DB reload (including non-Markdown vault
+        // files) must perform zero changesets and zero re-derivations.
+        let before_warm = ops.evidence.read();
+        let warm = ops.attach(&f.registration(), &progress).unwrap();
+        let after_warm = ops.evidence.read();
+        assert_eq!(
+            after_warm.changesets_applied - before_warm.changesets_applied,
+            0,
+            "warm re-attach after in-DB reload must not rewrite unchanged documents or vault_files"
+        );
+        assert_eq!(
+            after_warm.documents_derived - before_warm.documents_derived,
+            0,
+            "warm re-attach after in-DB reload must not re-derive unchanged documents"
+        );
+        ops.detach(&name, warm);
+    }
+
+    /// **In-DB schema reload preserves `directory/unreadable` marks and
+    /// `document/unreadable` rows without filing schema-rule findings on
+    /// unreadable documents or losing mark suppression across link re-judgment.**
+    #[cfg(unix)]
+    #[test]
+    fn in_db_schema_reload_preserves_unreadable_directory_marks_and_broken_documents() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePermissions(Vec<(PathBuf, u32)>);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                for (path, mode) in self.0.drain(..).rev() {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+                }
+            }
+        }
+
+        let f = Fixture::new("in-db-reload-unreadable");
+        fs::create_dir_all(f.vault().join("notes")).unwrap();
+        fs::create_dir_all(f.vault().join("locked")).unwrap();
+        fs::write(
+            f.vault().join("notes/ok.md"),
+            "# Ok\n[under](/locked/missing.md)\n[gone](nowhere.md)\n",
+        )
+        .unwrap();
+        let denied_file = f.vault().join("notes/denied.md");
+        fs::write(&denied_file, "secret\n").unwrap();
+        let locked_dir = f.vault().join("locked");
+
+        let mut guard = RestorePermissions(Vec::new());
+        fs::set_permissions(&denied_file, fs::Permissions::from_mode(0o000)).unwrap();
+        guard.0.push((denied_file.clone(), 0o644));
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        guard.0.push((locked_dir.clone(), 0o755));
+        if fs::read(&denied_file).is_ok() || fs::read_dir(&locked_dir).is_ok() {
+            return;
+        }
+
+        let (ops, name) = f.ops(64);
+        let progress = ProgressReporter::disconnected();
+        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+
+        let schema_required = r#"version: 1
+rules:
+  need_status:
+    match:
+      path: "**/*.md"
+    required:
+      status:
+"#;
+        let schema_change_ignore = r#"version: 1
+paths:
+  ambiguity_ignore:
+    - "archive/**"
+rules:
+  need_status:
+    match:
+      path: "**/*.md"
+    required:
+      status:
+"#;
+
+        for (label, yaml) in [
+            ("same-ignore", schema_required),
+            ("change-ignore", schema_change_ignore),
+        ] {
+            fs::create_dir_all(f.vault().join(".norn")).unwrap();
+            fs::write(f.vault().join(".norn/schema.yaml"), yaml).unwrap();
+            assert_eq!(
+                ops.reload(&name, &mut attachment, &progress)
+                    .unwrap()
+                    .outcome,
+                ReloadOutcome::SchemaChanged,
+                "{label}"
+            );
+            attachment.store.verify_integrity().unwrap();
+
+            let pin = attachment
+                .store
+                .begin_request()
+                .vault_schema_pin()
+                .unwrap()
+                .expect("pinned");
+
+            // Unreadable document must keep its unreadable finding under the
+            // new fingerprint and must NOT receive schema-rule findings.
+            let denied_findings = findings_at(&mut attachment.store, "notes/denied.md");
+            assert_eq!(
+                denied_findings
+                    .iter()
+                    .map(|f| (f.kind.as_str(), f.vault_schema_fingerprint.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![(
+                    FindingKind::UnreadableDocument.as_str(),
+                    pin.fingerprint.as_str()
+                )],
+                "{label}: unreadable document findings"
+            );
+
+            // Directory mark must stay stamped under the new fingerprint and
+            // keep suppressing `locked/missing.md` even after link re-judgment.
+            let locked_findings = findings_at(&mut attachment.store, "locked");
+            assert_eq!(
+                locked_findings
+                    .iter()
+                    .map(|f| (f.kind.as_str(), f.vault_schema_fingerprint.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![(
+                    FindingKind::UnreadableDirectory.as_str(),
+                    pin.fingerprint.as_str()
+                )],
+                "{label}: unreadable directory mark"
+            );
+
+            let ok_findings = findings_at(&mut attachment.store, "notes/ok.md");
+            assert!(
+                ok_findings
+                    .iter()
+                    .any(|f| f.kind == FindingKind::RequiredMissing.as_str()),
+                "{label}: readable doc should report missing status"
+            );
+            let broken_targets: Vec<_> = ok_findings
+                .iter()
+                .filter(|f| f.kind == FindingKind::Broken.as_str())
+                .filter_map(|f| f.target.as_deref())
+                .collect();
+            assert_eq!(
+                broken_targets,
+                vec!["nowhere.md"],
+                "{label}: directory mark must keep suppressing links beneath locked/"
+            );
+        }
+
+        ops.detach(&name, attachment);
+        drop(guard);
+    }
+
     #[test]
     fn authored_drift_fingerprints_unparsed_and_reports_unreadable_controls() {
         let f = Fixture::new("authored-drift");
@@ -9803,8 +10301,17 @@ mod tests {
                 3
             );
 
-            // 4. Schema-reload heal owes new documents.
+            // 4. Schema-reload bumps document generations and owes semantic
+            // work; folding a new document before reload (as `Host::reload`'s
+            // `fold_for_reload` does) indexes it without needing a disk walk.
             fs::write(f.vault().join("docs/delta.md"), "delta delta\n").unwrap();
+            let batch = norn_fs::Batch::vault_change(
+                normalizer.normalize(Path::new("docs/delta.md")).unwrap(),
+            );
+            ops.reconcile(&name, &mut attachment, ReconcileWork { batch }, &progress)
+                .unwrap();
+            settle(&engines, &name, &mut attachment);
+            assert!(!engines.owes_work(&name));
             fs::write(
                 f.vault().join(".norn/schema.yaml"),
                 "version: 1\nfields:\n  status:\n    type: text\n",
@@ -10827,16 +11334,14 @@ mod tests {
                 let (host, name, _lease, _armed, _) = overflowing_ready_host(&f);
                 wait_for_engine(&host, &name, caught_up);
 
-                let denied = f.vault().join("zz.md");
-                let exhausted = exhausted_document(&denied);
                 fs::write(
                     f.vault().join(".norn/schema.yaml"),
                     "version: 1\n# edited\n",
                 )
                 .unwrap();
+                super::arm_fail_next_in_db_reload_derive(&name);
                 let refused = host.reload(&name);
                 let (_, engine) = engine_reported(&host, &name);
-                drop(exhausted);
 
                 assert!(matches!(
                     refused,
