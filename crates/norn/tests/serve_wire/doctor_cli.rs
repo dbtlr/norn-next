@@ -208,12 +208,14 @@ fn doctor_explains_what_wants_attention_in_sentences() {
             && !status.contains("vault reload"),
         "{status}"
     );
-    // The untrusted state is the environment refusing: the index is sound,
-    // and the vault's own path is what failed.
+    // The untrusted state names the control file that refused, and the step
+    // is that file's, never the disk's.
     assert!(
-        status.contains("State: untrusted. The system refused the work: ")
-            && status.contains("The index is sound.")
-            && !status.contains("files are sound"),
+        status
+            .contains("State: untrusted. The schema was refused: the vault schema cannot be read")
+            && status
+                .contains("Make the schema readable, then run any command that reads the vault.")
+            && !status.contains("free disk space"),
         "{status}"
     );
     assert!(!status.contains('{'), "{status}");

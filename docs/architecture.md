@@ -3030,6 +3030,10 @@ immediate refusal — a parked or untrusted entry — pass through unchanged. On
 host answers `host/entry-not-ready` because the entry is warming or its coverage is on its
 way back does the route dispatch again, each retry a fresh demand, until the entry answers
 or `ready_wait` (default 30 seconds) has passed; past it the route returns that refusal. A
+retry that finds the vault standing untrusted, because an attempt begun after the request
+arrived failed, answers that refusal instead of dispatching again; a failed attempt begun
+before the request arrived, which the request only joined, is asked past by one more
+dispatch. A
 request that met a detach in flight is attached by its retry's fresh demand. The host's
 read contract is unchanged — a read that settles over a change still waits for the facts
 it met, and an early-admitted read during a build from zero still answers early — and the
@@ -3275,8 +3279,8 @@ counting the second read's own fingerprint and lookup.
 | Counter | Counts |
 |---|---|
 | `serve.token_fingerprints`, `serve.token_file_reads`, `serve.token_lookups` | The token file's fingerprints, its reads, and the lookups by label or by digest |
-| `serve.dispatches` | Host calls: each pool closure that won its claim's `waiting → started` |
-| `serve.ready_retries` | Of those, the readiness retry's re-dispatches |
+| `serve.dispatches` | Host calls: each pool closure that won its claim's `waiting → started`, including a retry answered from where the vault stands |
+| `serve.ready_retries` | Of those, the readiness retry's turns: a re-dispatch, or an answer read from where the vault stands without dispatching a verb |
 | `serve.connections_visited` | Entries of a connection list a request walked; the route keeps none, so it stays zero |
 | `serve.body_bytes_encoded` | Bytes of every wire and `/mcp` answer body, reports, results and refusals alike |
 | `serve.report_bytes` | Bytes of the verb reports among them; for a `/mcp` call, the report's own bytes, not the result's |
@@ -3406,7 +3410,7 @@ class. `ReasonCode::ALL` lists every code, and the class and status tests walk i
 | `Conflict` — state the caller can change, or must re-plan or re-choose against | 409 | `vault/ambiguous-root`; `vault/ambiguous-target`; `host/already-served`; `host/registration-changed`; `host/duplicate-root`; `host/shared-schema`; `vault/cursor-order-changed`; `vault/plan-refused`; `vault/root-changed`; `vault/migration-refused`; `engine/not-enabled`; `serve/drain-refused`; `host/read-failed` with `CountCursorExpired`; `token/label-taken`; `token/last-token` |
 | `TooLarge` | 413 | `serve/request-too-large` |
 | `Unavailable` — the same request, asked again, may succeed | 503 | `host/entry-not-ready`; `host/maintainer-contended`; `host/entry-held`; `host/reader-unavailable`; `vault/reload-busy`; `host/apply-outcome-unknown`; `vault/plan-interrupted`; `serve/outcome-unknown`; `engine/unavailable`; `serve/draining`; `serve/busy`; `host/entry-untrusted` with `WatcherOverflow`, `WatcherLost`, `StoreDamagedRebuilding` or `StoreDamagedAwaitingDemand`; `host/read-failed` with `CountResultCapacity`, `CountResultBusy`, `CountResult`, `Statement` or `UnreadableDocument` |
-| `Operator` — a setting, a file or the environment must change | 500 | `serve/token-file-unreadable`; `host/entry-untrusted` with `EnvironmentalRefusal` or `SchemaUnreadable`; `host/read-failed` with `CountResultTooLarge`; `host/registry-unwritable`; `vault/write-failed`; `vault/reload-failed`; `vault/root-unavailable`; `token/file-unwritable` |
+| `Operator` — a setting, a file or the environment must change | 500 | `serve/token-file-unreadable`; `host/entry-untrusted` with `EnvironmentalRefusal`, `SchemaUnreadable` or `ControlFileRefused`; `host/read-failed` with `CountResultTooLarge`; `host/registry-unwritable`; `vault/write-failed`; `vault/reload-failed`; `vault/root-unavailable`; `token/file-unwritable` |
 | `Defect` — a host defect | 500 | `host/entry-untrusted` with `LegUnwound`; `host/read-failed` with `DeclarationNotPinned`; `engine/failed` |
 
 `host/apply-not-run` takes its cause's class: the apply is worth resending exactly when what
@@ -3476,7 +3480,19 @@ the flag included; the bounded drain calls them ([Stopping](#stopping)).
 
 **The readiness retry** re-dispatches a `host/entry-not-ready` whose detail is
 `NotReady::Warming`, in any phase, and nothing else: `Unattached` and every other code pass
-through at once, and nothing is dispatched after an answer. It pauses 50 ms before its first
+through at once, and nothing is dispatched after an answer. **A request answers the verdict
+of an attempt begun after it arrived, and a retry never restarts an attempt its request saw
+fail.** The host stamps when a demand last began work on an entry — the attach, recovery,
+rebuild or reconcile a demand schedules, or the re-attach a release hands on to. Before each
+re-dispatch, on the pool thread, the retry reads without a demand whether the vault stands
+untrusted from work begun at or after the request arrived (`Host::refusal_of_work_begun_since`);
+where it does, that attempt failed, whichever request's demand began it, and the retry
+answers that `host/entry-untrusted` refusal, with its cause, in place of a dispatch that would
+demand another attempt. Where the failed work began before the request arrived — the first
+dispatch joined an attempt already running, or a reconcile lost its watcher with no demand
+behind it — the retry dispatches again, and that demand begins a fresh attempt or joins one
+begun since, whose verdict the request answers. So a request sees at most two attempts, and
+a request after the cause is fixed never answers a verdict reached before the fix. It pauses 50 ms before its first
 re-dispatch, doubling each pause to a 1 s cap, each an async timer on the I/O runtime, until
 the entry answers or the deadline passes. So a request makes at most as many re-dispatches as
 the pauses 50, 100, 200, 400, 800 ms, then 1 s each, whose running sum stays within
@@ -3833,6 +3849,11 @@ and counters, where a poll is answered with the state itself. An untrusted entry
 recovery it owes demanded by the read, and the read answers under what that work publishes —
 the warming of the recovery, refused as `host/entry-not-ready` — and under the untrusted state
 it found, refused as `host/entry-untrusted` with its reason, only where no work is scheduled.
+That warming is the attempt's prologue, which installs coverage and is where a root that is
+gone or does not list, a control file that refuses, or a watcher that will not start fails;
+entering it moves the entry's stance signal, and so does the move from it to the untrusted
+state its failure publishes, so the route's readiness retry wakes on it and answers the failure with its cause
+rather than demanding another attempt (see the readiness retry under the HTTP surface).
 The one recovery a read does not demand is one only a change to the vault can answer — the
 entry's own declaration withholds trust — while the entry has taken in no fact since the
 attempt that failed; that read is refused as `host/entry-untrusted` with the cause, as the
@@ -4052,9 +4073,12 @@ recovery beneath that, and the reconcile where it owes neither. **A read's deman
 raises nor schedules a recovery only a change to the vault can answer while nothing has
 changed**, as [ADR 0042](decisions/0042-elastic-readers-and-concurrent-retained-results.md)
 rules. A cause is held back when re-reading the vault's own bytes reaches the same verdict
-and the change that heals it is a fact the watcher reports; every other cause retries. That
-recovery is the one owed where the entry's own declaration withholds trust — a vault schema
-this build cannot read.
+and the change that heals it is a fact the watcher reports; every other cause retries, once
+per request through the route's readiness retry. That recovery is the one owed where the
+entry's own declaration withholds trust — a vault schema this build cannot read. A control
+file that could not be read or does not parse is not held back: it is published as its own
+`ControlFileRefused` cause, whichever leg met it, and each request tries it again, so the
+request after the file is fixed answers on its first try.
 The attach, recovery or rebuild that publishes that cause records the entry's position in the
 stream of facts it takes in, unless it took in a fact while it ran; while the position stands
 there, a read is refused as `host/entry-untrusted` with the cause and restarts nothing. No

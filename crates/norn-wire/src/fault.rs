@@ -160,9 +160,9 @@ fn untrusted_class(reason: &UntrustedReason) -> FaultClass {
         | UntrustedReason::WatcherLost { .. }
         | UntrustedReason::StoreDamagedRebuilding { .. }
         | UntrustedReason::StoreDamagedAwaitingDemand { .. } => FaultClass::Unavailable,
-        UntrustedReason::EnvironmentalRefusal { .. } | UntrustedReason::SchemaUnreadable { .. } => {
-            FaultClass::Operator
-        }
+        UntrustedReason::EnvironmentalRefusal { .. }
+        | UntrustedReason::SchemaUnreadable { .. }
+        | UntrustedReason::ControlFileRefused { .. } => FaultClass::Operator,
         UntrustedReason::LegUnwound { .. } => FaultClass::Defect,
     }
 }
@@ -186,6 +186,7 @@ mod tests {
     use crate::error::ReasonCode;
     use crate::error::tests::{a_detail, a_name, a_plan};
     use crate::trust::WatcherLossCause;
+    use crate::{ControlFile, ControlFileFailure, ReloadStage};
 
     fn envelope(detail: ErrorDetail) -> ErrorEnvelope {
         ErrorEnvelope::new("refused", detail)
@@ -273,6 +274,14 @@ mod tests {
             ),
             (
                 UntrustedReason::schema_unreadable("not yaml"),
+                FaultClass::Operator,
+            ),
+            (
+                UntrustedReason::control_file_refused(ControlFileFailure::new(
+                    ControlFile::Config,
+                    ReloadStage::Parse,
+                    "the vault config is invalid",
+                )),
                 FaultClass::Operator,
             ),
             (

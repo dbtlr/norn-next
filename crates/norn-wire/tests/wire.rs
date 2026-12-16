@@ -1370,6 +1370,7 @@ mod schema {
                     "store_damaged_rebuilding",
                     "store_damaged_awaiting_demand",
                     "schema_unreadable",
+                    "control_file_refused",
                     "leg_unwound",
                 ])
             );
@@ -2992,6 +2993,13 @@ mod round_trip {
         ));
         reasons.push(UntrustedReason::schema_unreadable(
             "the vault schema is at version 9 and this build reads 1",
+        ));
+        reasons.push(UntrustedReason::control_file_refused(
+            ControlFileFailure::new(
+                ControlFile::Config,
+                ReloadStage::Parse,
+                "the vault config is invalid: expected `]`",
+            ),
         ));
         reasons.push(UntrustedReason::leg_unwound("the heal panicked"));
         reasons

@@ -1531,6 +1531,7 @@ impl<A: SnapshotSource> Entry<A> {
                 stance_wakes: 0,
                 maintainer_contended: None,
                 duplicate_root: None,
+                demanded_work_began: None,
                 last_demand: Instant::now(),
                 demand_leases: 0,
                 safety_pins: 0,
@@ -1802,6 +1803,15 @@ struct EntryState<A: SnapshotSource> {
     /// set the entry is parked, and a demand an acquisition can follow
     /// withdraws it so that acquisition can classify the root again.
     duplicate_root: Option<AliasConflict>,
+    /// When the work a demand last began on this entry began: the attach,
+    /// recovery, rebuild or reconcile [`schedule_demand`] scheduled, or the
+    /// re-attach a release hands on to. `None` until the first.
+    ///
+    /// **It is what tells a client whose attempt an untrusted state is the
+    /// verdict of** ([`Host::refusal_of_work_begun_since`]): work begun after
+    /// a request arrived is work it waited on, and work begun before it is a
+    /// verdict reached before it asked, which a retry asks past.
+    demanded_work_began: Option<Instant>,
     last_demand: Instant,
     demand_leases: usize,
     /// The legs running against the entry that are between the lock which gave
@@ -1994,12 +2004,18 @@ enum ReadStance {
 /// activation's leg installing the new pool over a settling entry, so a read
 /// whose facts the activation derived answers from that pool as the leg ends,
 /// not at the next commit; a close wakes a read that then answers nothing.
+/// The fourth moves where a scheduled attach or recovery enters the prologue
+/// that installs coverage, and again where it leaves it, whatever it then
+/// publishes: both sides of each move refuse a read, and a client retrying a
+/// warming refusal wakes on the exit to read the attempt's verdict (a wake on
+/// the entry finds the warming and dispatches again).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ReadStanding {
     stance: ReadStance,
     derived_through: u64,
     reader_stands: bool,
     construction_revision: u64,
+    installing_coverage: bool,
 }
 
 #[derive(Default)]
@@ -2044,6 +2060,13 @@ impl<A: SnapshotSource> Stanced for EntryState<A> {
             derived_through: self.pending.derived_through,
             reader_stands: self.reader.is_some(),
             construction_revision: self.construction_revision,
+            installing_coverage: matches!(
+                self.trust,
+                TrustState::Warming {
+                    phase: WarmingPhase::InstallingCoverage,
+                    ..
+                }
+            ),
         }
     }
 
@@ -2117,10 +2140,21 @@ impl<A: SnapshotSource> Stanced for EntryState<A> {
 }
 
 impl<A: SnapshotSource> EntryState<A> {
-    fn record_reload_error(&mut self, error: ReloadError) -> String {
-        let detail = error.to_string();
+    fn record_reload_error(&mut self, error: ReloadError) {
         self.last_reload_error = Some(error);
-        detail
+    }
+
+    /// Withdraw the entry's trust for a control file that refused, and keep
+    /// the refusal as the entry's last reload error.
+    ///
+    /// **Every leg that meets [`JobFailure::Reload`] gives this verdict**, so
+    /// the reason a client reads names the file to fix whichever leg met it,
+    /// and never the environment: the file is what is wrong, and a read
+    /// after it is fixed reads it again.
+    fn withdraw_trust_for_control_file(&mut self, error: ReloadError) {
+        let failure = crate::refusal::control_file_failure(&error);
+        self.record_reload_error(error);
+        self.withdraw_trust(UntrustedReason::control_file_refused(failure));
     }
 
     /// Owe a recovery no lease has asked for yet.
@@ -3330,6 +3364,7 @@ impl DemandedWork {
 fn schedule_demand<A: SnapshotSource>(state: &mut EntryState<A>, name: &VaultName) -> Job {
     let work = DemandedWork::owed_by(state);
     work.publish_scheduled(state);
+    state.demanded_work_began = Some(Instant::now());
     let job = state.claim.schedule(|epoch| work.job(name, epoch));
     if matches!(work, DemandedWork::Attach) && !state.initial_attach_started {
         state.initial_attach_started = true;
@@ -3902,6 +3937,7 @@ fn finish_release<O: EntryOps>(
     }
     if state.demand_leases > 0 && reattach_requested && state.parked().is_none() {
         warm(&mut state.trust, WarmingPhase::InstallingCoverage);
+        state.demanded_work_began = Some(Instant::now());
         let next = state
             .claim
             .hand_on(|epoch| Job::Attach(name.clone(), epoch));
@@ -6486,6 +6522,38 @@ impl<O: EntryOps> Host<O> {
             .answer(name)
     }
 
+    /// The refusal `name` stands on where demanded work begun at or after
+    /// `since` failed: the `host/entry-untrusted` answer [`Host::state`]
+    /// gives, read without a demand. `None` where the entry stands on
+    /// anything else, or where the work it last began on a demand began
+    /// before `since`.
+    ///
+    /// A client retrying a warming refusal reads this with `since` at its
+    /// request's arrival: an untrusted state from work begun since is the
+    /// verdict the request waited on, and one from work begun before it —
+    /// an attempt the request joined, or a loss no demand began — is a
+    /// verdict the request did not ask for, which its next demand asks
+    /// past.
+    pub fn refusal_of_work_begun_since(
+        &self,
+        name: &VaultName,
+        since: Instant,
+    ) -> Option<ErrorEnvelope> {
+        let entry = self.shared.entries.get(name)?;
+        let state = entry.gate.lock().expect("entry gate poisoned");
+        if !state
+            .demanded_work_began
+            .is_some_and(|began| began >= since)
+        {
+            return None;
+        }
+        state
+            .published_demand()
+            .answer(name)
+            .err()
+            .filter(|refusal| *refusal.code() == norn_wire::ReasonCode::HostEntryUntrusted)
+    }
+
     /// The retained internal status facts for one served vault: the trust
     /// state beside the retained reload diagnostics, the read seam's refusal
     /// and the advisories its last attachment met.
@@ -8296,8 +8364,7 @@ fn poll_claimed_entry<O: EntryOps>(
                     state.claim.end_poll(epoch);
                     state.require_recovery_keeping_demands();
                     state.pending.merge(Batch::rescan(RescanScope::Vault));
-                    let detail = state.record_reload_error(error);
-                    state.withdraw_trust(UntrustedReason::environmental_refusal(detail));
+                    state.withdraw_trust_for_control_file(error);
                     state.coverage.park_by(epoch, attachment);
                 }
                 // Damaged derived state is not what a poll retries into.
@@ -8903,8 +8970,7 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                     state.withdraw_trust(UntrustedReason::environmental_refusal(detail));
                 }
                 Err(JobFailure::Reload(error)) => {
-                    let detail = state.record_reload_error(error);
-                    state.withdraw_trust(UntrustedReason::environmental_refusal(detail));
+                    state.withdraw_trust_for_control_file(error);
                 }
                 // An attach runs rung 3 against the database it opened, so
                 // damage reaching here is damage that rung could not resolve.
@@ -9152,8 +9218,7 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                     state.require_recovery();
                     state.pending.merge(Batch::rescan(RescanScope::Vault));
                     state.coverage.park_by(epoch, attachment);
-                    let detail = state.record_reload_error(error);
-                    state.withdraw_trust(UntrustedReason::environmental_refusal(detail));
+                    state.withdraw_trust_for_control_file(error);
                     next = schedule_due_detach(&mut state, &name);
                 }
                 Err(JobFailure::StoreDamaged(detail)) => {
@@ -9671,8 +9736,7 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                     state.claim.release();
                     state.require_recovery();
                     state.pending.merge(Batch::rescan(RescanScope::Vault));
-                    let detail = state.record_reload_error(error);
-                    state.withdraw_trust(UntrustedReason::environmental_refusal(detail));
+                    state.withdraw_trust_for_control_file(error);
                     next = schedule_due_detach(&mut state, &name);
                 }
                 // A maintenance leg's rolling-heal slice writes the store, and
@@ -9812,8 +9876,7 @@ fn end_turn_on_failure<O: EntryOps>(
             state.claim.release();
             state.require_recovery();
             state.pending.merge(Batch::rescan(RescanScope::Vault));
-            let detail = state.record_reload_error(error);
-            state.withdraw_trust(UntrustedReason::environmental_refusal(detail));
+            state.withdraw_trust_for_control_file(error);
             answer_waiting_reload(&mut state);
             let next = schedule_due_detach(&mut state, name);
             drop(state);
@@ -11635,6 +11698,10 @@ mod tests {
         reload_started: std::sync::atomic::AtomicBool,
         reload_release: std::sync::atomic::AtomicBool,
         terminal_attach: std::sync::atomic::AtomicBool,
+        /// The failure every attach ends in while it is set, which is a vault
+        /// whose root or control file stays broken until a case fixes it by
+        /// clearing this. Read after the attach is counted and after any block.
+        failing_attach: Mutex<Option<JobFailure>>,
         terminal_recover: std::sync::atomic::AtomicBool,
         terminal_reconcile: std::sync::atomic::AtomicBool,
         environmental_recover: std::sync::atomic::AtomicBool,
@@ -12192,6 +12259,9 @@ mod tests {
                 return Err(JobFailure::WatcherTerminal(WatchError::Backend(
                     "lost".into(),
                 )));
+            }
+            if let Some(failure) = self.failing_attach.lock().unwrap().clone() {
+                return Err(failure);
             }
             if self.contend_attach.swap(false, Ordering::SeqCst) {
                 return Err(JobFailure::MaintainerContended(
@@ -23545,6 +23615,142 @@ mod tests {
             &hold.reading().published().clone().runless(),
             &Demand::State(TrustState::Ready)
         );
+    }
+
+    /// **An attach that fails in its prologue signals the stance listener.**
+    /// The warming it began under and the untrusted state it ends in both
+    /// refuse a read, and the move between them is still a move a client
+    /// retrying the warming waits on: it wakes to read the verdict at once,
+    /// rather than at its next pause.
+    #[test]
+    fn an_attach_that_fails_in_its_prologue_signals_the_stance_listener() {
+        let ops = Arc::new(FakeOps::default());
+        ops.block_attach.store(true, Ordering::SeqCst);
+        let gone = || JobFailure::Environmental("the vault root is gone".into());
+        *ops.failing_attach.lock().unwrap() = Some(gone());
+        let name = VaultName::new("notes").unwrap();
+        let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+        let lease = host.demand(&name).unwrap();
+        wait_for_flag("attach_started", &ops.attach_started);
+        let (signalled, signals) = mpsc::channel();
+        host.set_stance_listener(Arc::new(move |vault: &VaultName| {
+            let _ = signalled.send(vault.clone());
+        }));
+
+        ops.attach_release.store(true, Ordering::SeqCst);
+        assert_eq!(
+            signals
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the failed attach signalled no stance move"),
+            name
+        );
+        assert_eq!(
+            host.state_without_run(&name),
+            answered(TrustState::untrusted(
+                UntrustedReason::environmental_refusal("the vault root is gone")
+            ))
+        );
+        drop(lease);
+    }
+
+    /// **An untrusted state is the refusal of work begun since a request
+    /// arrived only where a demand began that work after it.** A read that
+    /// lands on an attach already running joins it and begins nothing, so
+    /// the attach's failure is not its verdict: a retry asks past it. A read
+    /// whose demand then begins a fresh attach answers that one's failure.
+    #[test]
+    fn a_failure_is_the_verdict_only_of_requests_that_arrived_before_its_work_began() {
+        let ops = Arc::new(FakeOps::default());
+        ops.block_attach.store(true, Ordering::SeqCst);
+        let gone = || JobFailure::Environmental("the vault root is gone".into());
+        *ops.failing_attach.lock().unwrap() = Some(gone());
+        let name = VaultName::new("notes").unwrap();
+        let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+        let before_the_first = Instant::now();
+        let lease = host.demand(&name).unwrap();
+        wait_for_flag("attach_started", &ops.attach_started);
+
+        let joined = Instant::now();
+        assert!(
+            matches!(host.begin_read(&name), Err(ReadRefusal::NotServing(_))),
+            "a read over a running attach was answered"
+        );
+        assert_eq!(ops.attaches.load(Ordering::SeqCst), 1);
+        ops.attach_release.store(true, Ordering::SeqCst);
+        drop(lease);
+        wait_for_state(
+            &host,
+            &name,
+            TrustState::untrusted(UntrustedReason::environmental_refusal(
+                "the vault root is gone",
+            )),
+        );
+        assert_eq!(host.refusal_of_work_begun_since(&name, joined), None);
+        let refusal = host
+            .refusal_of_work_begun_since(&name, before_the_first)
+            .expect("the attach a request was waiting on failed");
+        assert_eq!(
+            *refusal.code(),
+            norn_wire::ReasonCode::HostEntryUntrusted,
+            "{refusal:?}"
+        );
+
+        assert!(matches!(
+            host.begin_read(&name),
+            Err(ReadRefusal::NotServing(_))
+        ));
+        wait_for_state(
+            &host,
+            &name,
+            TrustState::untrusted(UntrustedReason::environmental_refusal(
+                "the vault root is gone",
+            )),
+        );
+        assert_eq!(ops.attaches.load(Ordering::SeqCst), 2);
+        assert!(
+            host.refusal_of_work_begun_since(&name, joined).is_some(),
+            "the fresh attach's failure is not the joined request's verdict"
+        );
+    }
+
+    /// **An attach whose control file refuses publishes that file as the
+    /// cause**, never the environment: the reason names the file, the
+    /// boundary and the reader's words, and the entry keeps the refusal as
+    /// its last reload error.
+    #[test]
+    fn a_control_file_that_refuses_an_attach_is_the_cause_the_entry_publishes() {
+        let ops = Arc::new(FakeOps::default());
+        let invalid = crate::reload::ReloadError::ConfigParse(
+            norn_config::vault::VaultConfigError::InvalidToml {
+                message: "expected a table key".to_string(),
+            },
+        );
+        let told = invalid.to_string();
+        *ops.failing_attach.lock().unwrap() = Some(JobFailure::Reload(invalid));
+        let name = VaultName::new("notes").unwrap();
+        let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
+
+        let lease = host.demand(&name).unwrap();
+        wait_for_state(
+            &host,
+            &name,
+            TrustState::untrusted(UntrustedReason::control_file_refused(
+                norn_wire::ControlFileFailure::new(
+                    norn_wire::ControlFile::Config,
+                    norn_wire::ReloadStage::Parse,
+                    told,
+                ),
+            )),
+        );
+        let entry = host.shared.entries.get(&name).unwrap();
+        assert!(
+            matches!(
+                entry.gate.lock().unwrap().last_reload_error,
+                Some(crate::reload::ReloadError::ConfigParse(_))
+            ),
+            "the entry did not keep the refusal as its last reload error"
+        );
+        drop(lease);
     }
 
     /// A read holds the entry's demand for its own length, so a vault nothing

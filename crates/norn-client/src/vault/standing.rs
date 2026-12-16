@@ -12,8 +12,8 @@
 //! be shown faithfully (`None`), the step is said in words.
 use norn_console::literal;
 use norn_wire::{
-    Advisory, Attention, ControlFile, ControlFileFailure, Drift, Published, ReloadStage, RollUp,
-    TrustState, UntrustedReason, VaultName,
+    Advisory, Attention, ControlFile, ControlFileFailure, Drift, ErrorDetail, ErrorEnvelope,
+    Published, ReloadStage, RollUp, TrustState, UntrustedReason, VaultName,
 };
 use serde::Serialize;
 
@@ -83,6 +83,38 @@ fn attention_line(attention: &Attention, command: Option<&str>) -> String {
     format!("Attention: {}: {text}\n", literal(name.as_str()))
 }
 
+/// What returns a vault whose root moved or was removed to service: no
+/// read does, so the step names the commands that do. Every refusal that a
+/// root gone or replaced by a file can reach says it.
+macro_rules! root_gone_next {
+    () => {
+        "If the vault's root moved or was removed, restore it, point the registration at its \
+         new place with vault set, or remove the registration with vault unregister."
+    };
+}
+
+/// What returns a vault whose registered root cannot be read to service:
+/// the same step the environment's refusal of an attach says, less the disk,
+/// so a read through the root's directory and a read by the vault's name
+/// agree.
+const ROOT_UNREADABLE_NEXT: &str = concat!(
+    root_gone_next!(),
+    " Otherwise make the path the message names readable, then run any command that reads \
+     the vault."
+);
+
+/// The next step a refusal about where a vault stands says to a person,
+/// where the command refused says none of its own: an untrusted vault's
+/// cause and what returns it to service, and a registered root that cannot
+/// be read. Every other refusal says nothing here.
+pub(crate) fn refusal_next_step(error: &ErrorEnvelope) -> Option<String> {
+    match error.detail() {
+        ErrorDetail::EntryUntrusted { reason, .. } => Some(untrusted_text(reason)),
+        ErrorDetail::RootUnavailable { .. } => Some(ROOT_UNREADABLE_NEXT.to_owned()),
+        _ => None,
+    }
+}
+
 /// What a vault's reads refusing leaves standing, and where to look.
 pub(in crate::vault) const READS_REFUSING_NEXT: &str = "Other commands on the vault still work. \
      See the host log for the cause, and restart the host if reads keep refusing.";
@@ -99,16 +131,23 @@ pub(in crate::vault) fn untrusted_text(reason: &UntrustedReason) -> String {
         UntrustedReason::WatcherLost { detail, .. } => (
             "File watching stopped",
             Some(detail),
-            "If the vault's root is in place, the next command that reads the vault heals \
-             the index. If the root moved or was removed, restore it, point the registration \
-             at its new place with vault set, or remove the registration with vault \
-             unregister.",
+            concat!(
+                "If the vault's root is in place, the next command that reads the vault heals \
+                 the index. ",
+                root_gone_next!()
+            ),
         ),
+        // The refusal reaches a vault never attached, which has no index,
+        // and a root that is gone as well as a disk or a permission, so it
+        // claims nothing about the index and names the root's step first.
         UntrustedReason::EnvironmentalRefusal { detail, .. } => (
             "The system refused the work",
             Some(detail),
-            "The index is sound. Make the path the message names readable, or free disk \
-             space, then run any command that reads the vault.",
+            concat!(
+                root_gone_next!(),
+                " Otherwise make the path the message names readable, or free disk space, then \
+                 run any command that reads the vault."
+            ),
         ),
         UntrustedReason::StoreDamagedRebuilding { detail, .. } => (
             "The index is damaged",
@@ -127,6 +166,17 @@ pub(in crate::vault) fn untrusted_text(reason: &UntrustedReason) -> String {
             "Correct the schema or upgrade norn. The next command that reads the vault reads \
              the schema again.",
         ),
+        UntrustedReason::ControlFileRefused { failure, .. } => {
+            let file = file_name(failure.file);
+            let fix = match failure.stage {
+                ReloadStage::Read => format!("Make the {file} readable"),
+                _ => format!("Fix the {file}"),
+            };
+            return format!(
+                "The {file} was refused: {}. {fix}, then run any command that reads the vault.",
+                control_file_failure(failure)
+            );
+        }
         UntrustedReason::LegUnwound { detail, .. } => (
             "Work on the vault stopped on an internal error",
             Some(detail),
@@ -320,6 +370,8 @@ mod tests {
             json!({"kind": "store_damaged_rebuilding", "detail": "bad page"}),
             json!({"kind": "store_damaged_awaiting_demand", "detail": "bad page"}),
             json!({"kind": "schema_unreadable", "detail": "grammar 9"}),
+            json!({"kind": "control_file_refused", "failure":
+                {"file": "config", "stage": "parse", "detail": "the vault config is invalid"}}),
             json!({"kind": "leg_unwound", "detail": "panicked"}),
         ]
     }
@@ -406,10 +458,11 @@ mod tests {
         let subjects = [
             "missed changes",
             "File watching stopped: inotify gone",
-            "refused the work: disk full. The index is sound. Make the path",
+            "refused the work: disk full. If the vault's root moved or was removed, restore it",
             "damaged: bad page. The vault's files are sound, and the index is being rebuilt",
             "damaged: bad page. The vault's files are sound. The next command",
             "cannot read the vault's schema: grammar 9",
+            "The vault config was refused: the vault config is invalid. Fix the vault config",
             "internal error: panicked",
         ];
         for (reason, subject) in untrusted_reasons().into_iter().zip(subjects) {
@@ -485,6 +538,83 @@ mod tests {
         assert!(
             unknown.contains(reload) && unknown.contains(read),
             "{unknown}"
+        );
+    }
+
+    /// A control file that refused the vault's first attach is the file to
+    /// fix, never the disk or a path's permissions; a file that could not be
+    /// read is made readable. Either way a read picks the fix up.
+    #[test]
+    fn a_refused_control_file_advises_fixing_that_file() {
+        let text = |file: &str, stage: &str| {
+            let reason = json!({"kind": "control_file_refused", "failure":
+                {"file": file, "stage": stage, "detail": "line 1 does not parse"}});
+            untrusted_text(&serde_json::from_value(reason).unwrap())
+        };
+        let config = text("config", "parse");
+        assert_eq!(
+            config,
+            "The vault config was refused: line 1 does not parse. Fix the vault config, then \
+             run any command that reads the vault."
+        );
+        assert_eq!(
+            text("schema", "read"),
+            "The schema was refused: line 1 does not parse. Make the schema readable, then \
+             run any command that reads the vault."
+        );
+    }
+
+    /// A refusal for an untrusted vault says its cause and what returns it
+    /// to service, and one for a root that cannot be read says the same step
+    /// the environment's refusal says. Any other refusal says nothing here.
+    #[test]
+    fn a_refusal_about_where_a_vault_stands_says_the_next_step() {
+        let untrusted: ErrorEnvelope = serde_json::from_value(json!({
+            "code": "host/entry-untrusted", "message": "refused",
+            "detail": {"code": "host/entry-untrusted", "reason":
+                {"kind": "environmental_refusal", "detail": "the root is gone"}}}))
+        .unwrap();
+        let unreadable: ErrorEnvelope = serde_json::from_value(json!({
+            "code": "vault/root-unavailable", "message": "refused",
+            "detail": {"code": "vault/root-unavailable", "name": "notes", "root": "/gone"}}))
+        .unwrap();
+        let untrusted = refusal_next_step(&untrusted).unwrap();
+        assert!(
+            untrusted.starts_with("The system refused the work: the root is gone."),
+            "{untrusted}"
+        );
+        let step = "make the path the message names readable";
+        assert!(untrusted.contains(step), "{untrusted}");
+        let unreadable = refusal_next_step(&unreadable).unwrap();
+        assert!(unreadable.contains(step), "{unreadable}");
+        assert!(unreadable.contains("vault unregister"), "{unreadable}");
+        let busy: ErrorEnvelope = serde_json::from_value(
+            json!({"code": "serve/busy", "message": "busy", "detail": {"code": "serve/busy"}}),
+        )
+        .unwrap();
+        assert_eq!(refusal_next_step(&busy), None);
+    }
+
+    /// **The environment's refusal says only what is true of every case it
+    /// covers**: a root that is gone, is a file or does not list, on a vault
+    /// that never attached and so has no index, as well as a disk or a
+    /// permission. It claims nothing about the index, and it names the step
+    /// for a root that moved or was removed, which no read takes.
+    #[test]
+    fn an_environmental_refusal_claims_no_index_and_says_what_to_do_when_the_root_is_gone() {
+        let reason = json!({"kind": "environmental_refusal",
+            "detail": "reading the directory /v/notes: No such file or directory"});
+        let text = untrusted_text(&serde_json::from_value(reason).unwrap());
+        assert!(!text.contains("index"), "{text}");
+        assert!(
+            text.contains("If the vault's root moved or was removed, restore it")
+                && text.contains("vault set")
+                && text.contains("vault unregister"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Otherwise make the path the message names readable, or free disk"),
+            "{text}"
         );
     }
 

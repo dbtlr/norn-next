@@ -338,6 +338,7 @@
 //! [`UntrustedReason::store_damaged_rebuilding`],
 //! [`UntrustedReason::store_damaged_awaiting_demand`],
 //! [`UntrustedReason::schema_unreadable`],
+//! [`UntrustedReason::control_file_refused`],
 //! [`UntrustedReason::leg_unwound`],
 //! [`NameSet::new`], [`ErrorDetail::duplicate_root`], [`ErrorDetail::shared_schema`],
 //! [`ErrorDetail::entry_untrusted`], [`ErrorDetail::maintainer_contended`],
