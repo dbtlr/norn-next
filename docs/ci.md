@@ -24,11 +24,13 @@ job.
 `norn-host` runs once on PRs, with `induced-failure` on. Every case its
 default-feature run executes also runs with the feature, and its `compile_fail`
 doctests do not depend on the feature. The feature-off build stays proven on
-every PR by compilation: the build job builds the shipped graph, and the
-workspace clippy compiles `norn-host`'s targets with the feature off. The
-nightly `regression.yml` still runs the default-feature suite for the whole
-workspace, `norn-host` included, so a break only the feature-off run shows is
-caught within a day.
+every PR by compilation: the `build` job runs `cargo build --workspace` over
+the shipped graph after its test shard (reusing feature-unchanged `.rlib`
+artifacts from the test build while still compiling and linking the shipped
+binary), and the workspace clippy compiles `norn-host`'s targets with the
+feature off. The nightly `regression.yml` still runs the default-feature suite
+for the whole workspace, `norn-host` included, so a break only the feature-off
+run shows is caught within a day.
 
 The two package shards, `build` and `build-host`, each build tests with the
 whole-workspace feature set, guarded by `norn-testkit --test feature_unification`.
@@ -44,26 +46,40 @@ focused `norn` drain-hold cases.
 The four Linux build, lint and test PR jobs (`build`, `build-host`, `lint`, and
 `host-functional`) build the bundled SQLite (`libsqlite3-sys`) at opt-level 3 by
 passing `--config profile.dev.package.libsqlite3-sys.opt-level=3` to their
-Cargo commands, using the `sqlite-opt3` `rust-cache` key so the optimized
-SQLite object is cached across runs and a cold local `scripts/gate.sh` run
-keeps all four jobs on one opt-level-3 workspace build instead of building the
-workspace twice (only `scripts/gate.sh`'s `norn-gate-steps` helper and the
-`architecture` job still build the 5-crate `libsqlite3-sys` → `rusqlite` →
-`norn-db` → `norn-store` → `norn-testkit` chain at opt-level 0).
+Cargo commands, set `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to
+`line-tables-only` at the job level, and invoke the local composite action
+`.github/actions/setup-linux-linker` (which installs Ubuntu's `mold` package and
+exports `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` with
+`-C link-arg=-fuse-ld=mold -C split-debuginfo=unpacked`, skipped by
+`scripts/gate.sh` because it is a `uses:` step). They share the
+`sqlite-opt3-mold-lt` `rust-cache` key so optimized SQLite and slim debug
+artifacts stay cached across runs and a cold local `scripts/gate.sh` run keeps
+all four jobs on one uniform workspace build instead of rebuilding across jobs
+(in a default local gate run without caller debuginfo env vars,
+`scripts/gate.sh`'s `norn-gate-steps` helper and the `architecture` job stay at
+opt-level 0 with default debuginfo and therefore build `norn-testkit`'s full
+dependency graph separately from the four `line-tables-only` jobs; setting
+`CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
+`CARGO_PROFILE_TEST_DEBUG=line-tables-only` in the caller shell shares the
+non-SQLite third-party crates between them).
 
-Every nightly correctness and measurement lane in `regression.yml`, the macOS
-PR job, and the `architecture` job (which never opens SQLite) run without the
-flag so their builds stay at opt-level 0. The nightly performance script
-instead builds release subjects and verifies their optimized profiles in its
-build receipts.
+The macOS PR job (`platform`) runs `folding_cost`, whose `build_subject` guard
+refuses `CARGO_PROFILE_*` variables and optimization flags, so it keeps
+opt-level 0 and instead sets `RUSTFLAGS: -C debuginfo=line-tables-only` (which
+the guard allows, and `Swatinem/rust-cache@v2` hashes into its cache key). Every
+nightly correctness and measurement lane in `regression.yml` and the
+`architecture` job (which never opens SQLite) run without those flags so their
+builds stay at opt-level 0 with default debuginfo. The nightly performance
+script instead builds release subjects and verifies their optimized profiles in
+its build receipts.
 
 | PR job | Evidence |
 |---|---|
-| Build and test | Workspace build, default tests and doctests except norn-host, norn-testkit and norn-serve (SQLite opt-level 3) |
-| Build and test (norn-host and norn-testkit) | Default norn-testkit and norn-serve tests and doctests (SQLite opt-level 3) |
-| Lint and document | Format, clippy across default/shipped/induced-failure/counters contexts, performance-harness and dogfood-sampler unit tests, wire/MCP counter bars and counters-route unit tests, denied-warning rustdoc (SQLite opt-level 3) |
-| Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness and drain holds (SQLite opt-level 3) |
-| macOS platform | Embedding determinism, filesystem contracts, measuring launcher, early reads, provisional registration, Obsidian parity, exact case-rename and unreadable-document/subtree cases, BSD port probe, folding-root spelling bar |
+| Build and test | Default tests and doctests except norn-host, norn-testkit and norn-serve, followed by shipped-graph `cargo build --workspace` (SQLite opt-level 3, line-tables-only, mold) |
+| Build and test (norn-host and norn-testkit) | Default norn-testkit and norn-serve tests and doctests (SQLite opt-level 3, line-tables-only, mold) |
+| Lint and document | Format, clippy across default/shipped/induced-failure/counters contexts, performance-harness and dogfood-sampler unit tests, wire/MCP counter bars and counters-route unit tests, denied-warning rustdoc (SQLite opt-level 3, line-tables-only, mold) |
+| Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness and drain holds (SQLite opt-level 3, line-tables-only, mold) |
+| macOS platform | Embedding determinism, filesystem contracts, measuring launcher, early reads, provisional registration, Obsidian parity, exact case-rename and unreadable-document/subtree cases, BSD port probe, folding-root spelling bar (line-tables-only via `RUSTFLAGS`) |
 | Architecture | Actionlint and the workspace architecture boundary gate |
 
 `regression.yml` runs the complete nine-job matrix at 02:17 UTC daily and by
@@ -301,9 +317,12 @@ lock. The caller supplies `CARGO_TARGET_DIR`, `TMPDIR`, `CARGO_BUILD_JOBS`, the
 toolchain on `PATH` and any lock that serializes heavy cargo runs, for example
 `flock <lockfile> scripts/gate.sh`. No step of the Linux gate runs the
 build-profile guard: only the ignored lanes of `regression.yml` and the macOS
-job reach it. A caller may therefore set `CARGO_PROFILE_DEV_DEBUG` and
-`CARGO_PROFILE_TEST_DEBUG` to `line-tables-only` for the gate. The guard itself
-refuses any `CARGO_PROFILE_*` variable, an optimization flag in `RUSTFLAGS` or
+job reach it. The four Linux PR jobs in `ci.yml` already set
+`CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to `line-tables-only`
+(which `scripts/gate.sh` inherits); a caller may also export both variables in
+their shell so `norn-gate-steps` and the `architecture` job share third-party
+dependencies with them. The guard itself refuses any
+`CARGO_PROFILE_*` variable, an optimization flag in `RUSTFLAGS` or
 `CARGO_ENCODED_RUSTFLAGS`, a profile table in a cargo config or the workspace
 `Cargo.toml`, and a relative or unresolved `CARGO_HOME`; keep those out of any
 shell that runs the ignored lanes.

@@ -34,11 +34,21 @@ concurrency:
 jobs:
   # The workspace compiles clean; ordinary tests and doctests outside the named
   # shard pass. Bundled SQLite compiles at opt-level 3 so store and semantic
-  # suites run fast without changing any test semantics.
+  # suites run fast without changing any test semantics. Line-tables-only
+  # debuginfo and mold with unpacked split-debuginfo cut CI link time and cache
+  # size without touching Cargo.toml (which build_subject forbids).
+  #
+  # `Test` runs before `Build` so the shipped feature-off `cargo build --workspace`
+  # pass reuses the feature-unchanged `.rlib` artifacts built by the test shard
+  # (compiling only the feature-differing shipped units) while still compiling
+  # and linking the shipped `norn` binary on every PR.
   build:
     name: build and test
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
         with:
@@ -48,13 +58,14 @@ jobs:
         run: |
           rustc --version
           cargo --version
+      - uses: ./.github/actions/setup-linux-linker
       - uses: Swatinem/rust-cache@v2
         with:
-          key: sqlite-opt3
-      - name: Build
-        run: cargo build --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace
+          key: sqlite-opt3-mold-lt
       - name: Test
         run: .github/scripts/flake-tripwire.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace --exclude norn-host --exclude norn-testkit --exclude norn-serve
+      - name: Build
+        run: cargo build --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace
 
   # `build and test (norn-host and norn-testkit)` is a required check in the `main` ruleset,
   # and the name predates the job's current packages: norn-host is tested in
@@ -71,13 +82,17 @@ jobs:
     name: build and test (norn-host and norn-testkit)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-linux-linker
       - uses: Swatinem/rust-cache@v2
         with:
-          key: sqlite-opt3
+          key: sqlite-opt3-mold-lt
       # cargo test builds every selected target before running tests and doctests.
       - name: Test
         run: .github/scripts/flake-tripwire.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-testkit -p norn-serve
@@ -88,13 +103,17 @@ jobs:
     name: lint and document
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-linux-linker
       - uses: Swatinem/rust-cache@v2
         with:
-          key: sqlite-opt3
+          key: sqlite-opt3-mold-lt
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
@@ -158,15 +177,20 @@ jobs:
     name: host functional (induced-failure)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-linux-linker
       # The cache key separates this job's cache from the ones saved before the
-      # flag below, so the optimized SQLite object is saved.
+      # flag below, so the optimized SQLite object and line-tables-only mold
+      # artifacts are saved cleanly.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: sqlite-opt3
+          key: sqlite-opt3-mold-lt
       # `--config profile.dev.package.libsqlite3-sys.opt-level=3` builds the bundled
       # SQLite at opt-level 3 across the four Linux build, lint and test PR jobs.
       # Cargo does not read a per-package profile override from the environment,
@@ -213,10 +237,15 @@ jobs:
   # in regression.yml. The spelling bar stays here as focused PR evidence for
   # stored-name queries on a real folding root, with its account enabled by
   # LANE_FEATURES. Its suite refuses a distinct macOS scratch volume.
+  # The macOS job runs `folding_cost`, which checks `build_subject`: it forbids
+  # `CARGO_PROFILE_*` env vars and optimization flags, but allows `-C debuginfo`
+  # in `RUSTFLAGS`, keeping macOS debuginfo at `line-tables-only`.
   platform:
     name: determinism and filesystem (macOS ARM64)
     runs-on: macos-15
     timeout-minutes: 30
+    env:
+      RUSTFLAGS: -C debuginfo=line-tables-only
     steps:
       - uses: actions/checkout@v7
         with:
