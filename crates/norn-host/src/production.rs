@@ -27606,23 +27606,30 @@ rules:
     fn a_fixture_holds_the_watcher_lease_for_as_long_as_it_lives() {
         let f = Fixture::new("lease-window");
         let brief = Budget::new(Duration::from_millis(50), Duration::from_millis(250));
+        // Whether a hold taken on another thread, as a sibling case's would
+        // be, was refused: a second hold on this thread is refused as
+        // reentrant before it looks.
+        let refused = |exclusive: bool| {
+            std::thread::spawn(move || {
+                let key = norn_testkit::isolation::REAL_WATCHER;
+                if exclusive {
+                    norn_testkit::isolation::Lease::try_hold_exclusive(key, brief).is_err()
+                } else {
+                    norn_testkit::isolation::Lease::try_hold(key, brief).is_err()
+                }
+            })
+            .join()
+            .expect("the contesting thread")
+        };
 
-        let contested = norn_testkit::isolation::Lease::try_hold_exclusive(
-            norn_testkit::isolation::REAL_WATCHER,
-            brief,
-        );
         assert!(
-            contested.is_err(),
+            refused(true),
             "an exclusive hold landed while a fixture was alive, so a watcher-fidelity case runs \
              beside the watcher this fixture attaches"
         );
         if !norn_testkit::isolation::ORDINARY_HOLDS_SHARE {
-            let contested = norn_testkit::isolation::Lease::try_hold(
-                norn_testkit::isolation::REAL_WATCHER,
-                brief,
-            );
             assert!(
-                contested.is_err(),
+                refused(false),
                 "the lease was free while a fixture was alive, so any watcher it attaches runs \
                  beside every sibling's"
             );
