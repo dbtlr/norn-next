@@ -16,8 +16,10 @@ current package list, runs `-p norn-testkit -p norn-serve`. `host functional
 `--workspace --exclude norn-host --exclude norn-testkit --exclude norn-serve`, so new
 crates join it. The package lists must match exactly, and every package's ordinary tests
 and doctests run on PRs in exactly one of the three jobs.
-`norn-serve` sits in the named shard because its tokio and hyper switch features on in
-`mio` and `smallvec`, which `norn-host`'s graph links.
+`norn-serve` runs in `build-host` beside `norn-testkit`, carrying `norn-workspace-hack`
+and the aligned dev-dependencies so the shard stays on the whole-workspace test feature
+set while `norn-testkit` itself stays lean for `norn-gate-steps` and the `architecture`
+job.
 
 `norn-host` runs once on PRs, with `induced-failure` on. Every case its
 default-feature run executes also runs with the feature, and its `compile_fail`

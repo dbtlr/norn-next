@@ -181,12 +181,11 @@ jobs:
       # The drain cases that hold a real `norn serve`'s apply at a write stage
       # arm norn-fs's write seam, which only `norn`'s `induced-failure`
       # feature compiles into the binary; without it they compile to nothing.
-      # `-p norn` resolves its own feature graph, so this step rebuilds the
-      # crates from rusqlite up through norn-serve (about 45 s cold) and shares
-      # the dependency builds it can with the step above. The rest of the package's tests run in
-      # the build job; test-suite.sh rejects a selection that executes no case,
-      # and the shard guard reads a step through it as focused, not as the
-      # job's package step.
+      # `norn-workspace-hack` and aligned dev-dependencies keep `-p norn` on
+      # the same dependency feature set as `-p norn-host` above, so this step
+      # reuses `rusqlite` through `norn-host` and compiles only `norn-serve`
+      # and `norn`. The rest of the package's tests run in the build job;
+      # `test-suite.sh` rejects a selection that executes no case.
       - name: Drain holds on a real host
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features induced-failure --test serve_drain -- --exact sigterm_during_publication_answers_the_apply_unknown_with_its_plan sigterm_before_publication_answers_the_apply_not_run
 
