@@ -669,15 +669,14 @@ impl VaultStatus {
         }
     }
 
-    /// Whether `reason` is the environmental refusal telling this entry's
+    /// Whether `reason` is the refused control file telling this entry's
     /// last reload failure: the untrusted state an entry publishes for a
-    /// control file its leg could not read or apply carries that failure's
-    /// own words.
+    /// control file its leg could not read or apply carries that failure.
     fn tells_last_reload_failure(&self, reason: &UntrustedReason) -> bool {
         matches!(
             (reason, &self.last_reload_failure),
-            (UntrustedReason::EnvironmentalRefusal { detail }, Some(failure))
-                if *detail == failure.detail
+            (UntrustedReason::ControlFileRefused { failure: refused }, Some(failure))
+                if refused == failure
         )
     }
 

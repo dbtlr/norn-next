@@ -41,7 +41,12 @@
 //! same states through [`TrustState::not_ready`] and files them under
 //! `host/entry-not-ready` — as an entry that holds nothing to answer from yet,
 //! or, for a read that waited out its settle bound over a change, as a vault
-//! still indexing that change.
+//! still indexing that change. A warming refusal is the one a route retries;
+//! where an attach or recovery begun after the read arrived fails, the entry
+//! then stands untrusted, and `norn-serve`'s retry answers that refusal, with
+//! its cause, through
+//! [`Host::refusal_of_work_begun_since`](crate::Host::refusal_of_work_begun_since)
+//! rather than dispatching the read again.
 //!
 //! **Two demands reach `host/entry-untrusted`, and deliberately.** An entry
 //! standing untrusted carries the reason its trust state carries. A root the

@@ -580,7 +580,7 @@ impl<R> Link<R> {
         {
             Some(self.guidance.write_check(verb, vault))
         } else {
-            next_step(error)
+            next_step(error).or_else(|| super::vault::refusal_next_step(error))
         };
         let mut message = match next {
             Some(step) => format!("{}. {step}", error.message().trim_end_matches('.')),

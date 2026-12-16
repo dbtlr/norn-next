@@ -473,6 +473,20 @@ impl Dispatch for HostRoute {
     fn stance_receiver(&self) -> Option<tokio::sync::broadcast::Receiver<VaultName>> {
         Some(self.stance.subscribe())
     }
+
+    /// The untrusted state `vault` publishes, read without a demand, where
+    /// the attach or recovery that failed into it began after the request
+    /// arrived. Any other standing, a park included, and a failure of work
+    /// begun before the request arrived, are the next dispatch's to answer.
+    fn standing_refusal(
+        &self,
+        vault: &VaultName,
+        arrived: std::time::Instant,
+    ) -> Option<Dispatched> {
+        self.host
+            .refusal_of_work_begun_since(vault, arrived)
+            .map(Dispatched::Refused)
+    }
 }
 
 #[cfg(test)]

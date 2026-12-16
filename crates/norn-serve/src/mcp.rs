@@ -89,6 +89,28 @@ impl McpCall {
         }
     }
 
+    /// A dispatch's answer as this call replies with it: a report or a
+    /// refusal composed for the tool result, and a warming refusal, a stopped
+    /// worker or an unparsed body passed on as the wire route takes them.
+    fn composed(&self, answer: Dispatched) -> Dispatched {
+        match answer {
+            Dispatched::Report(report) => Dispatched::Composed(Composed {
+                answer: self.reply.report(&report),
+                report_bytes: Some(report.len()),
+            }),
+            Dispatched::Refused(envelope) if !is_warming(&envelope) => {
+                Dispatched::Composed(Composed {
+                    answer: self.reply.failure(&envelope),
+                    report_bytes: None,
+                })
+            }
+            // A warming refusal goes back to the readiness retry, a stopped
+            // worker to the stop trigger, and a body that did not parse to the
+            // route's own message, each as on the wire route.
+            passed => passed,
+        }
+    }
+
     /// The nanoseconds this call spent in translation so far.
     #[cfg(feature = "counters")]
     pub(crate) fn translate_ns(&self) -> u64 {
@@ -121,22 +143,7 @@ impl Dispatch for McpCall {
         drop(body);
         #[cfg(feature = "counters")]
         let started = std::time::Instant::now();
-        let composed = match answer {
-            Dispatched::Report(report) => Dispatched::Composed(Composed {
-                answer: self.reply.report(&report),
-                report_bytes: Some(report.len()),
-            }),
-            Dispatched::Refused(envelope) if !is_warming(&envelope) => {
-                Dispatched::Composed(Composed {
-                    answer: self.reply.failure(&envelope),
-                    report_bytes: None,
-                })
-            }
-            // A warming refusal goes back to the readiness retry, a stopped
-            // worker to the stop trigger, and a body that did not parse to the
-            // route's own message, each as on the wire route.
-            passed => passed,
-        };
+        let composed = self.composed(answer);
         #[cfg(feature = "counters")]
         self.translated(started);
         composed
@@ -144,6 +151,20 @@ impl Dispatch for McpCall {
 
     fn stance_receiver(&self) -> Option<tokio::sync::broadcast::Receiver<norn_wire::VaultName>> {
         self.inner.stance_receiver()
+    }
+
+    fn standing_refusal(
+        &self,
+        vault: &norn_wire::VaultName,
+        arrived: std::time::Instant,
+    ) -> Option<Dispatched> {
+        let standing = self.inner.standing_refusal(vault, arrived)?;
+        #[cfg(feature = "counters")]
+        let started = std::time::Instant::now();
+        let composed = self.composed(standing);
+        #[cfg(feature = "counters")]
+        self.translated(started);
+        Some(composed)
     }
 }
 

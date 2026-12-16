@@ -15,6 +15,22 @@
 //! after 50 ms, doubling to a 1 s cap. `Unattached` and every other answer
 //! pass through at once, and nothing is dispatched after an answer.
 //!
+//! **A request answers the verdict of an attempt that began after it
+//! arrived, and never restarts one it saw fail.** The first dispatch's demand
+//! starts the attempt the vault owes — an attach, or a recovery of an
+//! untrusted entry — or, where one is already running, joins it, and either
+//! way is answered with its warming. Each retry first reads where the vault
+//! now stands, without a demand: where it stands untrusted from an attempt
+//! that began at or after the request arrived, whoever demanded it, the
+//! retry answers that failure with its cause and dispatches nothing, since a
+//! re-dispatch would demand another attempt in place of that verdict. Where
+//! the attempt that failed began before the request arrived — the request
+//! joined it, or the entry fell untrusted from work no demand began — the
+//! retry dispatches again, and that demand begins a fresh attempt or joins
+//! one begun since, whose verdict the request answers. So a request sees at
+//! most two attempts, and the request after an operator fixes the cause
+//! never answers a verdict reached before the fix.
+//!
 //! **At the drain's bound each request still running is answered by its
 //! kind** ([`AtBound`]), each answer the drain's `started → answered`: an
 //! apply answers from its abandonment, which its own pool thread makes within
@@ -92,6 +108,20 @@ pub(crate) trait Dispatch: Send + Sync + 'static {
     fn stance_receiver(&self) -> Option<tokio::sync::broadcast::Receiver<VaultName>> {
         None
     }
+
+    /// The answer a readiness retry gives in place of a dispatch, where
+    /// `vault` now stands on the untrusted state an attempt that began at or
+    /// after `arrived`, when the request arrived, failed into. `None` where
+    /// the vault stands on no such refusal, the failed attempt included one
+    /// that began before the request arrived, and the retry dispatches as
+    /// usual. It records no demand.
+    fn standing_refusal(
+        &self,
+        _vault: &VaultName,
+        _arrived: std::time::Instant,
+    ) -> Option<Dispatched> {
+        None
+    }
 }
 
 /// Which pool a request runs on, and for a mutation the vault whose turn it
@@ -143,9 +173,11 @@ pub(crate) enum Ended {
 /// The route's cumulative counts, read by the counters route.
 #[derive(Debug, Default)]
 pub(crate) struct WireCounters {
-    /// Host calls made: each pool closure that won `waiting → started`.
+    /// Host calls made: each pool closure that won `waiting → started`,
+    /// including a retry answered from where the vault stands.
     pub(crate) dispatches: AtomicU64,
-    /// Of those, the re-dispatches the readiness retry made.
+    /// Of those, the readiness retry's turns: a re-dispatch, or an answer
+    /// read from where the vault stands without dispatching a verb.
     pub(crate) ready_retries: AtomicU64,
     /// Entries of a connection list a request walked. The route keeps no
     /// list of connections and walks none, so this stays zero; it is the
@@ -197,6 +229,9 @@ pub(crate) struct Run {
 struct Held {
     verb: Verb,
     body: Bytes,
+    /// When the request arrived, which an attempt whose verdict a retry
+    /// answers began at or after.
+    arrived: std::time::Instant,
     dispatcher: Arc<dyn Dispatch>,
     admitted: Admitted,
     _slot: InFlight,
@@ -266,6 +301,7 @@ impl Wire {
         dispatcher: Arc<dyn Dispatch>,
         deadline: Instant,
     ) -> Ended {
+        let arrived = std::time::Instant::now();
         let admitted = self.admission.admit();
         let claim = Arc::clone(&admitted.claim);
         let _unanswered = Unanswered {
@@ -306,6 +342,7 @@ impl Wire {
         let held = Arc::new(Held {
             verb,
             body,
+            arrived,
             dispatcher,
             admitted,
             _slot: slot,
@@ -331,8 +368,13 @@ impl Wire {
             if let Some(rx) = stance_rx.as_mut() {
                 *rx = rx.resubscribe();
             }
+            let try_ = if attempts == 0 {
+                Try::First
+            } else {
+                Try::Retry(target_vault.clone())
+            };
             let answer = match self
-                .attempt(pool, &held, swept, deadline, attempts > 0, at_bound)
+                .attempt(pool, &held, swept, deadline, try_, at_bound)
                 .await
             {
                 Attempt::Answered(answer) => answer,
@@ -459,9 +501,13 @@ impl Wire {
         held: &Arc<Held>,
         swept: Notified<'_>,
         deadline: Instant,
-        retry: bool,
+        try_: Try,
         at_bound: AtBound,
     ) -> Attempt {
+        let (retry, standing) = match try_ {
+            Try::First => (false, None),
+            Try::Retry(vault) => (true, vault),
+        };
         let claim = &held.admitted.claim;
         let (answer, answered) = oneshot::channel();
         {
@@ -496,7 +542,9 @@ impl Wire {
                 if retry {
                     counters.ready_retries.fetch_add(1, Ordering::Relaxed);
                 }
-                let dispatched = held.dispatcher.dispatch(held.verb, &held.body);
+                let dispatched = standing
+                    .and_then(|vault| held.dispatcher.standing_refusal(&vault, held.arrived))
+                    .unwrap_or_else(|| held.dispatcher.dispatch(held.verb, &held.body));
                 // The host call has returned: this job's share goes before
                 // the answer, so a request that has its answer holds the
                 // only share left.
@@ -569,6 +617,15 @@ impl Wire {
             }
         }
     }
+}
+
+/// Which dispatch of its request an attempt is.
+enum Try {
+    /// The first, which demands what the vault owes.
+    First,
+    /// A readiness retry, which first reads where the vault it names stands,
+    /// on the pool thread, where it knows the vault.
+    Retry(Option<VaultName>),
 }
 
 enum Attempt {
@@ -806,6 +863,139 @@ mod tests {
             host.calls.load(Ordering::SeqCst),
             4,
             "no dispatch after an answer"
+        );
+    }
+
+    /// A host whose entry warms on a dispatch and then stands on a refusal,
+    /// as an entry does whose attach fails. Its standing refusal is the
+    /// host's: given only where the attempt that failed began at or after
+    /// the request arrived. With `joined` set, the request's first dispatch
+    /// finds an attempt running that began before the request arrived, and
+    /// joins it; every other dispatch begins a fresh attempt, which fails
+    /// unless `fresh_serves` is set. It counts the dispatches and the reads
+    /// of where the vault stands.
+    struct FailingAttempt {
+        vault: VaultName,
+        joined: bool,
+        fresh_serves: bool,
+        /// When the latest attempt began.
+        began: Mutex<std::time::Instant>,
+        dispatches: AtomicUsize,
+        standings: AtomicUsize,
+    }
+
+    impl FailingAttempt {
+        fn new(joined: bool, fresh_serves: bool) -> Arc<FailingAttempt> {
+            let before = std::time::Instant::now() - Duration::from_secs(1);
+            Arc::new(FailingAttempt {
+                vault: VaultName::new("notes").unwrap(),
+                joined,
+                fresh_serves,
+                began: Mutex::new(before),
+                dispatches: AtomicUsize::new(0),
+                standings: AtomicUsize::new(0),
+            })
+        }
+
+        fn untrusted() -> ErrorEnvelope {
+            ErrorEnvelope::new(
+                "untrusted",
+                ErrorDetail::entry_untrusted(norn_wire::UntrustedReason::environmental_refusal(
+                    "the root is gone",
+                )),
+            )
+        }
+    }
+
+    impl Dispatch for FailingAttempt {
+        fn dispatch(&self, _: Verb, _: &[u8]) -> Dispatched {
+            let earlier = self.dispatches.fetch_add(1, Ordering::SeqCst);
+            if !(self.joined && earlier == 0) {
+                *self.began.lock().unwrap() = std::time::Instant::now();
+                if self.fresh_serves {
+                    return Dispatched::Report(b"{}".to_vec());
+                }
+            }
+            Dispatched::Warming {
+                envelope: ErrorEnvelope::new(
+                    "warming",
+                    ErrorDetail::entry_not_ready(NotReady::warming(
+                        WarmingPhase::InstallingCoverage,
+                        0,
+                        None,
+                        0,
+                        None,
+                    )),
+                ),
+                vault: self.vault.clone(),
+            }
+        }
+
+        fn standing_refusal(
+            &self,
+            vault: &VaultName,
+            arrived: std::time::Instant,
+        ) -> Option<Dispatched> {
+            assert_eq!(vault, &self.vault);
+            self.standings.fetch_add(1, Ordering::SeqCst);
+            (*self.began.lock().unwrap() >= arrived).then(|| Dispatched::Refused(Self::untrusted()))
+        }
+    }
+
+    /// **A retry never restarts an attempt its request saw fail.** The first
+    /// dispatch demands an attempt and is answered with its warming; the
+    /// retry reads where the vault stands first, finds the attempt failed,
+    /// and answers that refusal without dispatching again. The first
+    /// dispatch reads nothing of the kind: it is the fresh attempt.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_retry_answers_the_refusal_its_failed_attempt_left_standing() {
+        let host = FailingAttempt::new(false, false);
+        let wire = wire(host.clone(), Duration::from_secs(30), 2);
+        let started = Instant::now();
+        let run = ask(&wire, Verb::Count, Lane::Read).await;
+        let Ended::Dispatched(Dispatched::Refused(envelope)) = run.ended else {
+            panic!("the request ended as {:?}", run.ended);
+        };
+        assert_eq!(envelope, FailingAttempt::untrusted());
+        assert_eq!(host.dispatches.load(Ordering::SeqCst), 1);
+        assert_eq!(host.standings.load(Ordering::SeqCst), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the refusal waited out the readiness window"
+        );
+    }
+
+    /// **A request that joined an attempt begun before it arrived answers a
+    /// fresh attempt, never that one's verdict.** Its retry finds the joined
+    /// attempt failed and dispatches once more, which begins a fresh attempt:
+    /// a fresh attempt that serves answers the request, and one that fails
+    /// answers it with its refusal at the next retry, with no third dispatch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_that_joined_an_earlier_attempt_answers_a_fresh_one() {
+        let host = FailingAttempt::new(true, true);
+        let served = wire(host.clone(), Duration::from_secs(30), 2);
+        let run = ask(&served, Verb::Count, Lane::Read).await;
+        assert!(
+            matches!(run.ended, Ended::Dispatched(Dispatched::Report(_))),
+            "the request ended as {:?}",
+            run.ended
+        );
+        assert_eq!(host.dispatches.load(Ordering::SeqCst), 2);
+        assert_eq!(host.standings.load(Ordering::SeqCst), 1);
+
+        let host = FailingAttempt::new(true, false);
+        let failed = wire(host.clone(), Duration::from_secs(30), 2);
+        let started = Instant::now();
+        let run = ask(&failed, Verb::Count, Lane::Read).await;
+        let Ended::Dispatched(Dispatched::Refused(envelope)) = run.ended else {
+            panic!("the request ended as {:?}", run.ended);
+        };
+        assert_eq!(envelope, FailingAttempt::untrusted());
+        assert_eq!(host.dispatches.load(Ordering::SeqCst), 2);
+        assert_eq!(host.standings.load(Ordering::SeqCst), 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the refusal waited out the readiness window"
         );
     }
 

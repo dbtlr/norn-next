@@ -1952,6 +1952,11 @@ impl ProductionEntryOps {
         if !admit(&derived.join(STORE_FILE))? {
             return Ok(None);
         }
+        // A root that is gone, is not a directory, or does not list is the
+        // environment refusing the attach, which the operator answers by
+        // restoring the root or its permissions. It is read here, before the
+        // watch, so it is not reported as a watcher that failed to start.
+        norn_fs::readable_directory(registration.root.as_path()).map_err(effect)?;
         // The lock and the shadow home are two mechanisms of one maintainership,
         // so both are keyed by the coordinates the derived directory is keyed
         // by: the lock by sitting in that directory, the home by carrying the
@@ -7865,7 +7870,10 @@ mod tests {
             let _lease = host.demand(&name).unwrap();
             let reason = wait_untrusted(&host, &name);
             assert!(
-                matches!(reason, norn_wire::UntrustedReason::WatcherLost { .. }),
+                matches!(
+                    reason,
+                    norn_wire::UntrustedReason::EnvironmentalRefusal { .. }
+                ),
                 "{reason:?}"
             );
             assert!(!residue.exists(), "the failed attach left the residue");
@@ -7919,6 +7927,47 @@ mod tests {
                 diagnostic.contains(&residue.display().to_string()),
                 "later failure absent: {diagnostic}"
             );
+        }
+    }
+
+    /// **A root that is gone, is a regular file, or does not list refuses
+    /// the attach as the environment, naming the root**, never as a watcher
+    /// that failed to start: the operator restores the root or its
+    /// permissions, and nothing about the watcher is at fault.
+    #[test]
+    fn an_unreadable_root_refuses_the_attach_as_the_environment() {
+        let refusal = |f: &Fixture| {
+            let (ops, _) = f.ops(2);
+            match ops.attach(&f.registration(), &ProgressReporter::disconnected()) {
+                Ok(_) => panic!("an unreadable root attached"),
+                Err(JobFailure::Environmental(detail)) => detail,
+                Err(other) => panic!("an unreadable root refused as {other:?}"),
+            }
+        };
+        let removed = Fixture::watcherless("attach-removed-root");
+        fs::remove_dir_all(removed.vault()).unwrap();
+        let detail = refusal(&removed);
+        assert!(
+            detail.contains(&removed.vault().display().to_string())
+                && detail.contains("No such file or directory"),
+            "{detail}"
+        );
+        let replaced = Fixture::watcherless("attach-file-root");
+        fs::remove_dir_all(replaced.vault()).unwrap();
+        fs::write(replaced.vault(), b"not a directory").unwrap();
+        assert!(
+            refusal(&replaced).contains("Not a directory"),
+            "a root replaced by a file"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = Fixture::watcherless("attach-unlistable-root");
+            let mode = |mode| fs::Permissions::from_mode(mode);
+            fs::set_permissions(locked.vault(), mode(0o000)).unwrap();
+            let detail = refusal(&locked);
+            fs::set_permissions(locked.vault(), mode(0o755)).unwrap();
+            assert!(detail.contains("Permission denied"), "{detail}");
         }
     }
 
@@ -7981,10 +8030,15 @@ mod tests {
         assert_eq!(error.file(), crate::ReloadFile::Config);
         assert_eq!(error.stage(), crate::ReloadStage::Parse);
         let inspection = host.inspect(&name).expect("the served vault");
-        assert!(matches!(
-            inspection.trust,
-            norn_wire::TrustState::Untrusted { .. }
-        ));
+        let norn_wire::TrustState::Untrusted {
+            reason: UntrustedReason::ControlFileRefused { failure, .. },
+            ..
+        } = &inspection.trust
+        else {
+            panic!("a refused config published {:?}", inspection.trust);
+        };
+        assert_eq!(failure.file, norn_wire::ControlFile::Config);
+        assert_eq!(failure.stage, norn_wire::ReloadStage::Parse);
         assert_eq!(inspection.active_fingerprints, None);
 
         fs::write(f.vault().join(".norn/config.toml"), "").unwrap();

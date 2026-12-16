@@ -99,6 +99,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::ControlFileFailure;
+
 /// A vault entry's trust state.
 ///
 /// On the wire the state is an object tagged `state`: `{"state":"ready"}`,
@@ -125,7 +127,10 @@ pub enum TrustState {
     /// `host/entry-not-ready`, except where a park answers for the entry
     /// under the park's own code, and where the read waited out its bound on
     /// another read holding the entry's connection, which is refused under
-    /// `host/reader-unavailable`.
+    /// `host/reader-unavailable`. Within one request, the route's readiness
+    /// retry answers a failure of work begun after the request arrived under
+    /// `host/entry-untrusted` in place of a further attempt; a client that
+    /// sends a new request gets a fresh attempt.
     #[non_exhaustive]
     Warming {
         /// The kind of work the entry is doing.
@@ -527,6 +532,17 @@ pub enum UntrustedReason {
         /// reason's `kind` is what a client branches on.
         detail: String,
     },
+    /// One of the vault's control files, its config or its schema, could not
+    /// be read or was refused when the entry read it, so nothing is derived
+    /// under it. The vault's documents are untouched and the file is what
+    /// stands in the way; an entry that never attached has no derived state
+    /// yet. The entry reads its control files again when a client
+    /// demands it, so a corrected file is what returns it to service.
+    #[non_exhaustive]
+    ControlFileRefused {
+        /// Which file refused, at which boundary, and why.
+        failure: ControlFileFailure,
+    },
     /// The run of work over this vault ended in a panic. It reached no verdict
     /// about the vault or about the derived state, so neither is said to be at
     /// fault; what it was holding is given back unread. The entry holds nothing
@@ -578,6 +594,12 @@ impl UntrustedReason {
         UntrustedReason::SchemaUnreadable {
             detail: detail.into(),
         }
+    }
+
+    /// One of the vault's control files refused when the entry read it, as
+    /// `failure` describes.
+    pub fn control_file_refused(failure: ControlFileFailure) -> Self {
+        UntrustedReason::ControlFileRefused { failure }
     }
 
     /// The run of work over the vault ended in a panic, described by `detail`.

@@ -1206,3 +1206,197 @@ fn a_cli_command_preserves_the_directory_registration_between_requests() {
     }
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// How long a refusal naming a first attach's cause may take. It is well
+/// under the host's 30 s `ready_wait`, which is what a read once waited out
+/// before it answered `host/entry-not-ready`, and generous against a loaded
+/// machine: the attach that fails does so in its prologue.
+const PROMPT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run `args` with `--format json`, expecting `exit`, and answer the refusal
+/// it wrote, having checked it arrived within [`PROMPT`].
+fn prompt_refusal(fixture: &Fixture, port: u16, args: &[&str], exit: i32) -> Value {
+    let mut args = args.to_vec();
+    args.extend(["--format", "json"]);
+    let started = std::time::Instant::now();
+    let out = cli(fixture, port, &args, exit);
+    let waited = started.elapsed();
+    assert!(waited < PROMPT, "{args:?} answered after {waited:?}");
+    json_err(&out)
+}
+
+/// Assert `refusal` is the untrusted entry `kind` names, filed for the
+/// operator to fix. Its exit, 25, is what [`prompt_refusal`] expected.
+fn assert_untrusted_for_the_operator(refusal: &Value, kind: &str) {
+    assert_eq!(refusal["class"], "operator", "{refusal}");
+    assert_eq!(
+        refusal["error"]["code"], "host/entry-untrusted",
+        "{refusal}"
+    );
+    assert_eq!(
+        refusal["error"]["detail"]["reason"]["kind"], kind,
+        "{refusal}"
+    );
+}
+
+/// A registered vault whose root is removed before its first attach: a read
+/// by name refuses at once with the environment's cause, for the operator,
+/// as a read through the root's directory does under its own code. Once the
+/// root is back, the next read answers on its first try.
+#[test]
+fn a_first_attach_over_a_removed_root_refuses_with_the_cause_at_once() {
+    let (fixture, served, port, _bearer) = host("cli-first-attach-removed", "");
+    let root = a_vault(&fixture, "notes");
+    cli(
+        &fixture,
+        port,
+        &["vault", "register", path_arg(&root), "--name", "notes"],
+        0,
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    let count = ["--vault", "notes", "count", "--by", "status"];
+    let by_name = prompt_refusal(&fixture, port, &count, 25);
+    assert_untrusted_for_the_operator(&by_name, "environmental_refusal");
+    let detail = by_name["error"]["detail"]["reason"]["detail"]
+        .as_str()
+        .unwrap();
+    assert!(
+        detail.contains(path_arg(&root)) && detail.contains("No such file or directory"),
+        "{by_name}"
+    );
+    let through_directory = ["-C", path_arg(&root), "count", "--by", "status"];
+    let by_directory = prompt_refusal(&fixture, port, &through_directory, 25);
+    assert_eq!(by_directory["error"]["code"], "vault/root-unavailable");
+    assert_eq!(by_directory["class"], by_name["class"]);
+    // The two codes differ, and the step each says next is the same one: a
+    // root that moved or was removed is restored, set or unregistered. The
+    // vault never attached, so nothing is said about an index it lacks.
+    let status = ["vault", "status", "--vault", "notes"];
+    let human_texts = [
+        cli(&fixture, port, &count, 25).stderr_text(),
+        cli(&fixture, port, &through_directory, 25).stderr_text(),
+        cli(&fixture, port, &status, 0).stdout_text(),
+        cli(&fixture, port, &["doctor"], 0).stdout_text(),
+    ];
+    for human in human_texts {
+        assert!(
+            human.contains("If the vault's root moved or was removed, restore it, point the ")
+                && human.contains("with vault set, or remove the registration with vault ")
+                && human.contains("Otherwise make the path the message names readable, ")
+                && human.contains("then run any command that reads the vault."),
+            "{human}"
+        );
+        assert!(!human.contains("index is sound"), "{human}");
+    }
+
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("alpha.md"), "---\nstatus: draft\n---\n").unwrap();
+    let report = json_out(&cli(
+        &fixture,
+        port,
+        &[&count[..], &["--format", "json"]].concat(),
+        0,
+    ));
+    assert_eq!(report["reading"]["trust"]["state"], "ready", "{report}");
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// A registered root this process may not list, and a root replaced by a
+/// regular file, still resolve as the registration through `-C` (only a root
+/// nothing can stat is unavailable there). The attach a read schedules over
+/// either refuses at once with the environment's cause, for the operator,
+/// whether the read names the vault or its directory.
+#[cfg(unix)]
+#[test]
+fn a_first_attach_over_an_unlistable_or_file_root_refuses_with_the_cause_at_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fixture, served, port, _bearer) = host("cli-first-attach-unlistable", "");
+    let locked = a_vault(&fixture, "locked");
+    let replaced = a_vault(&fixture, "replaced");
+    for (root, name) in [(&locked, "locked"), (&replaced, "replaced")] {
+        cli(
+            &fixture,
+            port,
+            &["vault", "register", path_arg(root), "--name", name],
+            0,
+        );
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::remove_dir_all(&replaced).unwrap();
+    std::fs::write(&replaced, "not a directory\n").unwrap();
+
+    for args in [
+        &["--vault", "locked", "count", "--by", "status"][..],
+        &["-C", path_arg(&locked), "count", "--by", "status"],
+        &["--vault", "replaced", "count", "--by", "status"],
+    ] {
+        let refusal = prompt_refusal(&fixture, port, args, 25);
+        assert_untrusted_for_the_operator(&refusal, "environmental_refusal");
+    }
+    let locked_detail = prompt_refusal(
+        &fixture,
+        port,
+        &["--vault", "locked", "count", "--by", "status"],
+        25,
+    );
+    assert!(
+        locked_detail["error"]["detail"]["reason"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Permission denied"),
+        "{locked_detail}"
+    );
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cli(
+        &fixture,
+        port,
+        &["--vault", "locked", "count", "--by", "status"],
+        0,
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// A vault whose config does not parse, registered and never attached: a
+/// read and a migration dry run each refuse at once with the config as the
+/// cause, and `vault status` says to fix the config rather than the disk.
+#[test]
+fn a_first_attach_over_a_broken_config_names_the_config() {
+    let (fixture, served, port, _bearer) = host("cli-first-attach-config", "");
+    let root = a_vault(&fixture, "notes");
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    std::fs::write(root.join(".norn/config.toml"), "[broken\n").unwrap();
+    cli(
+        &fixture,
+        port,
+        &["vault", "register", path_arg(&root), "--name", "notes"],
+        0,
+    );
+    for args in [
+        &["vault", "migrate", "--vault", "notes", "--dry-run"][..],
+        &["--vault", "notes", "count", "--by", "status"],
+    ] {
+        let refusal = prompt_refusal(&fixture, port, args, 25);
+        assert_untrusted_for_the_operator(&refusal, "control_file_refused");
+        let failure = &refusal["error"]["detail"]["reason"]["failure"];
+        assert_eq!(failure["file"], "config", "{refusal}");
+        assert_eq!(failure["stage"], "parse", "{refusal}");
+    }
+    let status = cli(&fixture, port, &["vault", "status", "--vault", "notes"], 0).stdout_text();
+    assert!(
+        status.contains(
+            "State: untrusted. The vault config was refused: the vault config is invalid"
+        ) && status.contains("Fix the vault config, then run any command that reads the vault."),
+        "{status}"
+    );
+    assert!(!status.contains("free disk space"), "{status}");
+
+    std::fs::write(root.join(".norn/config.toml"), "").unwrap();
+    cli(
+        &fixture,
+        port,
+        &["--vault", "notes", "count", "--by", "status"],
+        0,
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

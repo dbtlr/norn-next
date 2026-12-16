@@ -37,7 +37,7 @@ use super::{Globals, usage};
 mod migrate;
 mod standing;
 
-pub(super) use standing::{engine_stopped_text, follow_up, roll_up_lines};
+pub(super) use standing::{engine_stopped_text, follow_up, refusal_next_step, roll_up_lines};
 
 const GLOBALS: &str = "See norn --help for global options.";
 
