@@ -91,8 +91,7 @@ impl Described {
 /// What one describe read, by kind.
 ///
 /// **The step counters are the observed-field statement's cost as SQLite ran
-/// it**, read off its own status once its rows are read — never the
-/// fingerprint read. A declared facet runs no statement, so it adds nothing
+/// it**, read off its own status once its rows are read. A declared facet runs no statement, so it adds nothing
 /// to them. A pair of describes over two vaults reads whether a page's work
 /// follows the vault by comparing them.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -139,7 +138,7 @@ impl DescribeWork {
 #[derive(Clone, Debug)]
 pub struct DescribePlan {
     /// The statement, named by the builder that names it: the observed-field
-    /// page, or the fingerprint read the find builder names.
+    /// page.
     pub statement: ReadStatement,
     pub plan: EmittedPlan,
 }
