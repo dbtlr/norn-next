@@ -884,8 +884,9 @@ pub enum ErrorDetail {
         name: VaultName,
     },
     /// The detail of `host/already-served`: the name already in service,
-    /// and, unless the request repeats the registration that name already
-    /// stands for, the one the host suggests registering under instead.
+    /// and, unless the request's root is already reached under a recorded
+    /// name, which would refuse any other name as a duplicate, the one the
+    /// host suggests registering under instead.
     #[serde(rename = "host/already-served")]
     #[non_exhaustive]
     AlreadyServed {

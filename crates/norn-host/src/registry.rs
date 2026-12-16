@@ -185,10 +185,11 @@ impl<O: EntryOps> Host<O> {
     /// A name the host serves, and a name the registry file already records
     /// — another writer's registration, which the file keeps as it is — are
     /// each refused `host/already-served`. The refusal carries an alternative
-    /// name chosen by [`VaultName::suggested`], unless the request repeats the
-    /// root that name serves or the file records under it. A root a served vault already
-    /// reaches is refused `host/duplicate-root` naming
-    /// every such vault beside this one, before anything is written — so an
+    /// name chosen by [`VaultName::suggested`], unless a recorded name, served
+    /// or recorded only in the file, already reaches the requested root. A
+    /// root a served vault or a name the file records already reaches is
+    /// refused `host/duplicate-root` naming every such vault beside this one,
+    /// before anything is written — so an
     /// incumbent serving that root goes on serving it. That read is
     /// best-effort: the classification the join runs is the authority, and
     /// where the filesystem moved between the two and the join parks the
@@ -532,13 +533,23 @@ pub(crate) fn unshared_schema(
 pub enum RecordRefusal {
     /// The file already records a registration under the name. The file is
     /// the durable record, so a registration another writer put there is not
-    /// replaced. The names and the root the file records under the name come
-    /// from the same locked read as the refusal.
+    /// replaced. The names, and the names whose root reaches the requested
+    /// one, come from the same locked read as the refusal.
     AlreadyRecorded {
         /// Every name the file records.
         names: Vec<VaultName>,
-        /// The root the file records under the refused name.
-        root: VaultRoot,
+        /// Every name the file records, the refused one included, whose root
+        /// reaches the directory the request names. Empty means the request is
+        /// for a root the file does not record, so another name suits it.
+        reaching: BTreeSet<VaultName>,
+    },
+    /// The file records another name whose root reaches the requested root,
+    /// and a second name for one directory is refused before anything is
+    /// written. Every name here reaches it; the requested name is not among
+    /// them.
+    RootRecorded {
+        /// The recorded names reaching the root.
+        reaching: BTreeSet<VaultName>,
     },
     /// The file could not be read or written.
     Unwritable(RegistryUnwritable),
@@ -636,7 +647,7 @@ pub(crate) enum HeldBy {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RegistrationRefusal {
     /// The set serves the name already, and suggests registering under this
-    /// name instead, unless the request repeats the root the name serves.
+    /// name instead, unless a recorded name already reaches the requested root.
     AlreadyServed(Option<VaultName>),
     /// Something beyond the entry's own attachment holds it, or the detach
     /// that releases that attachment did not end in time.
@@ -648,8 +659,8 @@ pub(crate) enum RegistrationRefusal {
     /// The name no longer serves the registration selected by the request.
     Changed,
     /// The registry file already records the name, and the host suggests
-    /// registering under this name instead, unless the request repeats the
-    /// root the file records.
+    /// registering under this name instead, unless a recorded name already
+    /// reaches the requested root.
     AlreadyRecorded(Option<VaultName>),
     /// Another registration already reaches the root. Every name here reaches
     /// it, the one asked for among them.
@@ -707,11 +718,26 @@ pub(crate) fn reaching<'a>(
     identities.remove(&identity).unwrap_or_default()
 }
 
-/// Whether `requested` is a root that `standing` already names, by the
-/// identity of the directory each reaches and not by spelling. A standing root
-/// the filesystem cannot answer for repeats nothing.
-pub(crate) fn repeats_root(requested: Identity, standing: &VaultRoot) -> bool {
-    readable_root(standing).is_ok_and(|identity| identity == requested)
+/// Every name the registry file records whose root reaches the directory
+/// `registration`'s root names, judged by identity and not by spelling.
+///
+/// `recorded` is the file as one read found it: locked where the write that
+/// follows depends on it, as in `record`. A root that cannot be
+/// read reaches nothing, so a registration whose own root is unreadable has
+/// no recorded name reaching it.
+pub(crate) fn recorded_reaching<'a>(
+    registration: &Entry,
+    recorded: impl IntoIterator<Item = &'a Entry>,
+) -> BTreeSet<VaultName> {
+    let Ok(identity) = readable_root(&registration.root) else {
+        return BTreeSet::new();
+    };
+    reaching(
+        recorded
+            .into_iter()
+            .map(|entry| (&entry.name, entry.root.as_path())),
+        identity,
+    )
 }
 
 /// The name suggested in place of `refused`, a name a registration took:

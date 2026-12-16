@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -772,6 +772,16 @@ pub trait EntryOps: Send + Sync + 'static {
         Err(RecordRefusal::Unwritable(RegistryUnwritable::new(
             "this host keeps no registry file to write",
         )))
+    }
+    /// Every name other than `name` the registry file records whose root
+    /// reaches `root`, read from the file as it stands.
+    ///
+    /// A move of `name`'s root is refused where one is found, so the file
+    /// never records two names for one directory. The default keeps no
+    /// registry file and finds none.
+    fn recorded_reaching(&self, name: &VaultName, root: &Registration) -> BTreeSet<VaultName> {
+        let _ = (name, root);
+        BTreeSet::new()
     }
     /// Retire `registration`: take it out of the registry file, and discard
     /// the derived state its vault leaves unless `keep_state` keeps it.
@@ -6054,8 +6064,8 @@ impl<O: EntryOps> Host<O> {
     /// schema file already in use is refused naming every registration that
     /// uses it. Write the file unless it already records the name, then
     /// change the set. Both name conflicts suggest an alternative under the
-    /// same lock, unless the request repeats the root the name serves or the
-    /// file records under it. A refusal leaves the registry file and the serving set
+    /// same lock, unless a recorded name, served or recorded only in the
+    /// file, already reaches the requested root. A refusal leaves the registry file and the serving set
     /// unchanged. Two registrations of one root cannot both find it unserved.
     /// The read of the served roots is best-effort — the classification the
     /// join runs is the authority, and what it finds is in the demand this answers.
@@ -6072,16 +6082,18 @@ impl<O: EntryOps> Host<O> {
                 shared.entries.names().into_iter().chain(recorded),
             )
         };
-        // A repeat of the registration a name already stands for is answered
-        // without a suggestion: another name for the same root would be
-        // refused as a duplicate. A request whose root cannot be admitted
-        // repeats nothing.
-        let repeats = |standing: &norn_config::registry::VaultRoot| {
-            crate::registry::admitted(registration.clone())
-                .is_ok_and(|(_, identity)| crate::registry::repeats_root(identity, standing))
-        };
-        if let Some(serving) = shared.entries.get(&name) {
-            let suggestion = (!repeats(&serving.registration.root)).then(|| instead(Vec::new()));
+        // A taken name is answered with a suggestion only where the request
+        // names a root no recorded name reaches: another name for a root some
+        // name already reaches, this one's own included, would be refused as a
+        // duplicate when followed. A request whose root cannot be admitted
+        // reaches nothing.
+        if shared.entries.get(&name).is_some() {
+            let reached =
+                crate::registry::admitted(registration).is_ok_and(|(admitted, identity)| {
+                    !shared.entries.reaching(identity).is_empty()
+                        || !shared.ops.recorded_reaching(&name, &admitted).is_empty()
+                });
+            let suggestion = (!reached).then(|| instead(Vec::new()));
             return Err(RegistrationRefusal::AlreadyServed(suggestion));
         }
         let (admitted, identity) = crate::registry::admitted(registration)?;
@@ -6091,11 +6103,15 @@ impl<O: EntryOps> Host<O> {
             .ops
             .record(&admitted)
             .map_err(|refused| match refused {
-                RecordRefusal::AlreadyRecorded { names, root } => {
+                RecordRefusal::AlreadyRecorded { names, reaching } => {
                     RegistrationRefusal::AlreadyRecorded(
-                        (!crate::registry::repeats_root(identity, &root)).then(|| instead(names)),
+                        reaching.is_empty().then(|| instead(names)),
                     )
                 }
+                RecordRefusal::RootRecorded { reaching } => RegistrationRefusal::DuplicateRoot(
+                    AliasConflict::new(reaching.into_iter().chain([name.clone()]))
+                        .expect("a recorded name reaches the root beside the name asked for"),
+                ),
                 RecordRefusal::Unwritable(unwritable) => {
                     RegistrationRefusal::RegistryUnwritable(unwritable)
                 }
@@ -6271,6 +6287,18 @@ impl<O: EntryOps> Host<O> {
             if root != current.root {
                 let identity = crate::registry::readable_root(&root)?;
                 unclaimed_by_another(shared, name, identity)?;
+                // A root only the registry file records is as taken as a
+                // served one: the move is refused before anything is written.
+                let probe = Registration::new(name.clone(), root.clone());
+                if let Ok(conflict) = AliasConflict::new(
+                    shared
+                        .ops
+                        .recorded_reaching(name, &probe)
+                        .into_iter()
+                        .chain([name.clone()]),
+                ) {
+                    return Err(RegistrationRefusal::DuplicateRoot(conflict));
+                }
                 amended.root = root;
             }
         }
@@ -12749,14 +12777,26 @@ mod tests {
                 )));
             }
             let mut registry = self.registry.lock().expect("registry poisoned");
-            if let Some(recorded) = registry.get(&registration.name) {
+            let reaching = crate::registry::recorded_reaching(registration, registry.values());
+            if registry.contains_key(&registration.name) {
                 return Err(RecordRefusal::AlreadyRecorded {
                     names: registry.keys().cloned().collect(),
-                    root: recorded.root.clone(),
+                    reaching,
                 });
+            }
+            if !reaching.is_empty() {
+                return Err(RecordRefusal::RootRecorded { reaching });
             }
             registry.insert(registration.name.clone(), registration.clone());
             Ok(())
+        }
+
+        fn recorded_reaching(&self, name: &VaultName, root: &Registration) -> BTreeSet<VaultName> {
+            let registry = self.registry.lock().expect("registry poisoned");
+            crate::registry::recorded_reaching(
+                root,
+                registry.values().filter(|entry| &entry.name != name),
+            )
         }
 
         fn retire(
@@ -30255,6 +30295,128 @@ mod tests {
             }
         }
 
+        /// A root the registry file records under one name, and the host does
+        /// not serve, refuses a second name before anything is written, naming
+        /// the recorded name; the file is left as it was.
+        #[test]
+        fn register_refuses_second_name_for_root_only_the_file_records() {
+            let ops = Arc::new(FakeOps::default());
+            let scratch = temp_base("register-file-only-root");
+            let root = scratch.root().join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Created(&[]), 2);
+            let filed = VaultName::new("filed").unwrap();
+            let second = VaultName::new("second").unwrap();
+            let theirs = RegistryEntry::new(filed.clone(), VaultRoot::new(&root).unwrap());
+            ops.registry
+                .lock()
+                .unwrap()
+                .insert(filed.clone(), theirs.clone());
+
+            let refusal =
+                register(&host, &second, &root).expect_err("a second name reached a recorded root");
+            assert_eq!(
+                refusal.detail(),
+                &ErrorDetail::duplicate_root(colliding(&second, &filed))
+            );
+            assert_eq!(recorded(&ops, &second), None);
+            assert_eq!(recorded(&ops, &filed), Some(theirs));
+            assert_eq!(ops.registry.lock().unwrap().len(), 1);
+            assert_eq!(listed(&host), Vec::<VaultName>::new());
+        }
+
+        /// A taken name over a root another name serves is refused without a
+        /// suggestion, since any other name would be a duplicate root; a taken
+        /// name over a different root keeps its suggestion.
+        #[test]
+        fn register_suggests_no_name_where_the_root_is_reached_under_another() {
+            let ops = Arc::new(FakeOps::default());
+            let scratch = temp_base("register-suggestion");
+            let notes_root = scratch.root().join("notes");
+            let other_root = scratch.root().join("other");
+            let free_root = scratch.root().join("free");
+            for root in [&notes_root, &other_root, &free_root] {
+                std::fs::create_dir_all(root).unwrap();
+            }
+            let notes = VaultName::new("notes").unwrap();
+            let other = VaultName::new("other").unwrap();
+            let host = host_over_roots(
+                Arc::clone(&ops),
+                &[
+                    (&notes, notes_root.as_path()),
+                    (&other, other_root.as_path()),
+                ],
+                2,
+            );
+
+            // The root is served under `other`: no name would be free to take it.
+            let refusal =
+                register(&host, &notes, &other_root).expect_err("a taken name was registered over");
+            assert_eq!(
+                refusal.detail(),
+                &ErrorDetail::already_served(notes.clone(), None)
+            );
+
+            // A different root under the taken name keeps its suggestion.
+            let refusal =
+                register(&host, &notes, &free_root).expect_err("a taken name was registered over");
+            assert_eq!(
+                refusal.detail(),
+                &ErrorDetail::already_served(
+                    notes.clone(),
+                    Some(VaultName::new("notes-2").unwrap())
+                )
+            );
+
+            // The file records the name, and another recorded name reaches
+            // the requested root: no suggestion, and nothing is written.
+            let filed = VaultName::new("filed").unwrap();
+            let ghost = VaultName::new("ghost").unwrap();
+            let ghost_root = scratch.root().join("ghost");
+            let filed_root = scratch.root().join("filed");
+            std::fs::create_dir_all(&ghost_root).unwrap();
+            std::fs::create_dir_all(&filed_root).unwrap();
+            let theirs = RegistryEntry::new(filed.clone(), VaultRoot::new(&filed_root).unwrap());
+            {
+                let mut file = ops.registry.lock().unwrap();
+                file.insert(filed.clone(), theirs.clone());
+                file.insert(
+                    ghost.clone(),
+                    RegistryEntry::new(ghost.clone(), VaultRoot::new(&ghost_root).unwrap()),
+                );
+            }
+            let refusal = register(&host, &filed, &ghost_root)
+                .expect_err("a recorded name was registered over");
+            assert_eq!(
+                refusal.detail(),
+                &ErrorDetail::already_served(filed.clone(), None)
+            );
+            assert_eq!(recorded(&ops, &filed), Some(theirs));
+
+            // A served name over a root only the file records: no suggestion,
+            // since following one would be refused as a duplicate root.
+            let refusal = register(&host, &notes, &ghost_root)
+                .expect_err("a served name was registered over");
+            assert_eq!(
+                refusal.detail(),
+                &ErrorDetail::already_served(notes.clone(), None)
+            );
+            let followed = register(&host, &VaultName::new("notes-2").unwrap(), &ghost_root)
+                .expect_err("a second name was registered over a recorded root");
+            assert_eq!(followed.code(), &ReasonCode::HostDuplicateRoot);
+
+            // Over a root nothing recorded reaches, the suggestion stands.
+            let refusal = register(&host, &filed, &free_root)
+                .expect_err("a recorded name was registered over");
+            assert_eq!(
+                refusal.detail(),
+                &ErrorDetail::already_served(
+                    filed.clone(),
+                    Some(VaultName::new("filed-2").unwrap())
+                )
+            );
+        }
+
         /// Registration refuses an alias of a served root (leaving the incumbent
         /// serving) and refuses missing, non-directory, or unreadable roots.
         #[cfg(unix)]
@@ -31990,6 +32152,41 @@ mod tests {
                 .expect("non-schema edit admitted");
                 assert_eq!(report.registration.poll_backend, Some(PollBackend::Poll));
             }
+        }
+
+        /// A root move onto a directory only the registry file records under
+        /// another name is refused naming that name, and nothing is amended.
+        #[test]
+        fn vault_set_root_move_refuses_a_root_only_the_file_records() {
+            let ops = Arc::new(FakeOps::default());
+            let scratch = temp_base("set-file-only-root");
+            let (old, taken) = (scratch.root().join("old"), scratch.root().join("taken"));
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::create_dir_all(&taken).unwrap();
+            let name = VaultName::new("notes").unwrap();
+            let filed = VaultName::new("filed").unwrap();
+            let host = host_without_ambient_polling(
+                Arc::clone(&ops),
+                Roots::Created(&[(&name, old.as_path())]),
+                2,
+            );
+            record_startup(&host, &ops, &name);
+            ops.registry.lock().unwrap().insert(
+                filed.clone(),
+                RegistryEntry::new(filed.clone(), VaultRoot::new(&taken).unwrap()),
+            );
+
+            let refusal = set(
+                &host,
+                VaultSetParams::new(name.clone())
+                    .with_root(VaultReplace::set(VaultRoot::new(&taken).unwrap())),
+            )
+            .expect_err("a root the file records was moved onto");
+            assert_eq!(
+                refusal.detail(),
+                &ErrorDetail::duplicate_root(colliding(&name, &filed))
+            );
+            assert!(ops.amendments.lock().unwrap().is_empty());
         }
 
         /// `vault set` root moves canonicalize symlinks, allow respelling a
