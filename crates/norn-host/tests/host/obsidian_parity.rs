@@ -16,10 +16,8 @@
 //! and the delta applied before the vault is attached.
 //!
 //! [ADR 0040]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0040-a-link-resolves-as-obsidian-resolves-it.md
-#![cfg(unix)]
-#![allow(clippy::disallowed_methods)] // Harness scaffolding: this suite's own installed tree.
 
-mod attach;
+use crate::attach;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

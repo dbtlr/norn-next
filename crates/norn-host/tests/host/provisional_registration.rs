@@ -2,8 +2,6 @@
 //! with no store at registration lets its first read wait for its from-zero
 //! build, while a reused, foreign or inaccessible store, and a registration
 //! made or replaced over one, refuses its reads at once.
-#![cfg(all(unix, feature = "induced-failure"))]
-#![allow(clippy::disallowed_methods)]
 use norn_config::ConfigDirs;
 use norn_config::registry::VaultRoot;
 use norn_host::{

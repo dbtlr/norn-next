@@ -12,7 +12,7 @@
 //! macOS configures `127.0.0.1` alone unless an alias is added.
 #![allow(clippy::disallowed_methods)] // Harness scaffolding: the token files a case arranges.
 
-mod support;
+use crate::support;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};

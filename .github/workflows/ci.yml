@@ -190,7 +190,7 @@ jobs:
       # package's tests run in the build job; `test-suite.sh` rejects a
       # selection that executes no case.
       - name: Drain holds on a real host
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features induced-failure --test serve_drain -- --exact sigterm_during_publication_answers_the_apply_unknown_with_its_plan sigterm_before_publication_answers_the_apply_not_run
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features induced-failure --test serve -- --exact serve_drain::sigterm_during_publication_answers_the_apply_unknown_with_its_plan serve_drain::sigterm_before_publication_answers_the_apply_not_run
 
   # A targeted second-architecture gate. The three Linux test jobs above cover
   # the full workspace on x86_64; this job holds contracts whose answers can
@@ -237,16 +237,16 @@ jobs:
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-testkit --lib process
       # test-suite.sh judges one libtest target's summary, so each target is its own step.
       - name: Early host reads
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-host --features induced-failure --test early_reads
+        run: '.github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-host --features induced-failure --test host early_reads::'
       - name: Provisional host registration
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-host --features induced-failure --test provisional_registration
+        run: '.github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-host --features induced-failure --test host provisional_registration::'
       - name: Obsidian parity
-        run: .github/scripts/flake-tripwire.sh cargo test --locked -p norn-host --features induced-failure --test obsidian_parity
+        run: '.github/scripts/flake-tripwire.sh cargo test --locked -p norn-host --features induced-failure --test host obsidian_parity::'
       # --exact alone succeeds on a typo. test-suite.sh rejects zero matches.
       - name: Case-only rename convergence
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-host --features induced-failure --test churn a_case_flip_converges_on_a_build_from_zero -- --exact --include-ignored
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-host --features induced-failure --test host churn::a_case_flip_converges_on_a_build_from_zero -- --exact --include-ignored
       - name: Parent rename over a save
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-host --features induced-failure --test churn a_case_renamed_parent_over_a_save_converges_on_a_build_from_zero -- --exact --include-ignored
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-host --features induced-failure --test host churn::a_case_renamed_parent_over_a_save_converges_on_a_build_from_zero -- --exact --include-ignored
       - name: Unreadable document recovery
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-host --features induced-failure --test lockdown an_unreadable_document_is_marked_broken_and_the_heal_reaches_ready -- --exact --include-ignored
       - name: Unreadable subtree is withheld and marked
@@ -259,9 +259,9 @@ jobs:
       - name: Port probe on macOS
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-serve --lib -- --exact start::tests::the_probe_refuses_a_listener_on_loopback_or_the_wildcard start::tests::the_probe_passes_a_socket_in_time_wait
       - name: Wildcard-held port refuses the start
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn --test serve a_port_held_on_the_wildcard_address_refuses_the_start -- --exact
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn --test serve lifecycle::a_port_held_on_the_wildcard_address_refuses_the_start -- --exact
       - name: Loopback-held port refuses the start
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn --test serve_hello a_foreign_loopback_holder_refuses_a_real_start -- --exact
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn --test serve serve_hello::a_foreign_loopback_holder_refuses_a_real_start -- --exact
       - name: Folding-root spelling bar
         run: .github/scripts/flake-tripwire.sh .github/scripts/lane-suite.sh norn-host folding_cost --nocapture --test-threads=1
         env:

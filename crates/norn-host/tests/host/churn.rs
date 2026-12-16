@@ -62,10 +62,8 @@
 //! time.
 //!
 //! Each generated tree sits in a testkit sandbox, which is a unix-only harness.
-#![cfg(unix)]
-#![allow(clippy::disallowed_methods)] // Harness scaffolding: this suite's own generated tree.
 
-mod attach;
+use crate::attach;
 mod tree;
 
 use std::collections::{BTreeMap, BTreeSet};

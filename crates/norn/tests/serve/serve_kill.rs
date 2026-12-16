@@ -8,7 +8,7 @@
 //! proof, `norn-host`'s `kill_recovery.rs`, is unchanged.
 #![allow(clippy::disallowed_methods)] // Harness scaffolding: the vault a case serves and reads back.
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::io::Write;
