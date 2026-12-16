@@ -213,6 +213,9 @@ registry! {
     /// In-DB schema reload: page live documents in primary-key order for rule
     /// and tag re-evaluation without reading bodies.
     ReloadDocumentPage,
+    /// In-DB schema reload: page live documents in primary-key order when only
+    /// undeclared-tag evaluation is needed, skipping frontmatter columns.
+    ReloadDocumentPageTagOnly,
     /// In-DB schema reload: read stored tags for one primary-key range of
     /// documents in document and ordinal order.
     ReloadDocumentTagsRange,
@@ -238,9 +241,6 @@ registry! {
     /// In-DB schema reload: advance generation for every vault file so warm
     /// attaches and heals recognize them as judged under the new schema pin.
     ReloadBumpAllVaultFileGenerations,
-    /// In-DB schema reload: read one document's raw values for one declared
-    /// field key in ordinal order off the primary key.
-    ReloadDocumentKeyRawValues,
     /// In-DB schema reload: refill one field value row's typed columns by
     /// primary key.
     ReloadUpdateFieldTyped,
@@ -563,6 +563,13 @@ impl WriteStatement {
                  ORDER BY id
                  LIMIT ?2"
             }
+            Self::ReloadDocumentPageTagOnly => {
+                "SELECT id, path, content_hash IS NOT NULL
+                 FROM documents
+                 WHERE id > ?1
+                 ORDER BY id
+                 LIMIT ?2"
+            }
             Self::ReloadDocumentTagsRange => {
                 "SELECT document, name, source
                  FROM document_tags
@@ -601,12 +608,6 @@ impl WriteStatement {
             }
             Self::ReloadBumpAllVaultFileGenerations => {
                 "UPDATE vault_files SET generation = ?1 WHERE id < 0"
-            }
-            Self::ReloadDocumentKeyRawValues => {
-                "SELECT ordinal, raw
-                 FROM document_fields
-                 WHERE document = ?1 AND key = ?2 AND ordinal > 0 AND raw IS NOT NULL
-                 ORDER BY ordinal"
             }
             Self::ReloadUpdateFieldTyped => {
                 "UPDATE document_fields

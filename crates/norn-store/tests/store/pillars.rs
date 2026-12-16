@@ -1019,7 +1019,9 @@ fn barred_by(statement: ExplainedStatement<'_>) -> &'static str {
         ExplainedStatement::TypedValueDiscard
         | ExplainedStatement::KeyTypedValueDiscard
         | ExplainedStatement::ReloadKeyContainerPage
-        | ExplainedStatement::ReloadUnreadableCount => {
+        | ExplainedStatement::ReloadUnreadableCount
+        | ExplainedStatement::ReloadHasUnjudgedDocuments
+        | ExplainedStatement::ReloadKeyRawValues => {
             "a_pins_typed_value_clear_reads_only_the_rows_that_hold_one"
         }
         ExplainedStatement::FoldedValueDiscard | ExplainedStatement::KeyFoldedValueDiscard => {
@@ -1472,6 +1474,8 @@ fn every_findings_maintenance_statement_searches_the_index_its_parameters_are_bo
         ExplainedStatement::KeyFoldedValueDiscard,
         ExplainedStatement::ReloadKeyContainerPage,
         ExplainedStatement::ReloadUnreadableCount,
+        ExplainedStatement::ReloadHasUnjudgedDocuments,
+        ExplainedStatement::ReloadKeyRawValues,
         ExplainedStatement::FindingSubjectsWithoutRows(
             norn_store::SubjectScope::Vault,
             &[FindingKind::PathNamesNoDocument],
@@ -1836,6 +1840,8 @@ fn point_read_bar(statement: ExplainedStatement<'_>) -> Option<PointReadBar> {
         | ExplainedStatement::KeyFoldedValueDiscard
         | ExplainedStatement::ReloadKeyContainerPage
         | ExplainedStatement::ReloadUnreadableCount
+        | ExplainedStatement::ReloadHasUnjudgedDocuments
+        | ExplainedStatement::ReloadKeyRawValues
         | ExplainedStatement::FindingSubjectsWithoutRows(..)
         | ExplainedStatement::StoredDocumentPage(..)
         | ExplainedStatement::StoredFindingPage
@@ -2026,6 +2032,41 @@ fn a_pins_typed_value_clear_reads_only_the_rows_that_hold_one() {
         "reload unreadable count must seek documents_content_hash: {:?}\nemitted SQL: {}",
         unreadable_count.rows(),
         unreadable_count.sql()
+    );
+
+    let unjudged = plan(
+        store
+            .begin_request()
+            .emitted_plan(ExplainedStatement::ReloadHasUnjudgedDocuments)
+            .expect("a query plan for reload unjudged check"),
+    );
+    assert!(
+        unjudged.table_scans().is_empty()
+            && unjudged.rows().iter().any(|row| {
+                row.access() == Some(Access::Index("documents_change_feed"))
+                    && row.constraint() == Some("(generation<?)")
+            }),
+        "reload unjudged check must seek documents_change_feed: {:?}\nemitted SQL: {}",
+        unjudged.rows(),
+        unjudged.sql()
+    );
+
+    let raw_batch = plan(
+        store
+            .begin_request()
+            .emitted_plan(ExplainedStatement::ReloadKeyRawValues)
+            .expect("a query plan for batched reload raw field values"),
+    );
+    raw_batch.assert_no_temp_btree();
+    assert!(
+        raw_batch.table_scans().is_empty()
+            && raw_batch.rows().iter().any(|row| {
+                row.access() == Some(Access::PrimaryKey)
+                    && row.constraint() == Some("(document=? AND key=? AND ordinal>?)")
+            }),
+        "batched reload raw field read must seek document_fields PK without sorting: {:?}\nemitted SQL: {}",
+        raw_batch.rows(),
+        raw_batch.sql()
     );
 
     induced_failure::execute_out_of_band(&mut store, "DROP INDEX document_fields_typed")
@@ -4823,9 +4864,10 @@ fn write_bar(statement: WriteStatement) -> WriteBar {
             Access::Index("findings_fingerprint_kind_nocase"),
             "(vault_schema_fingerprint=? AND kind=?)",
         )],
-        ReloadDocumentPage | ReloadDocumentAdmittingPage | ReloadBumpAllDocumentGenerations => {
-            &[("documents", Access::RowId, "(rowid>?)")]
-        }
+        ReloadDocumentPage
+        | ReloadDocumentPageTagOnly
+        | ReloadDocumentAdmittingPage
+        | ReloadBumpAllDocumentGenerations => &[("documents", Access::RowId, "(rowid>?)")],
         ReloadDocumentTagsRange => &[(
             "document_tags",
             Access::Index("document_tags_document_ordinal"),
@@ -4838,11 +4880,6 @@ fn write_bar(statement: WriteStatement) -> WriteBar {
         ReloadVaultFileAdmittingPage => &[("vault_files", Access::RowId, "(rowid>?)")],
         ReloadUpdateVaultFileAdmitting => &[("vault_files", Access::RowId, "(rowid=?)")],
         ReloadBumpAllVaultFileGenerations => &[("vault_files", Access::RowId, "(rowid<?)")],
-        ReloadDocumentKeyRawValues => &[(
-            "document_fields",
-            Access::PrimaryKey,
-            "(document=? AND key=? AND ordinal>?)",
-        )],
         ReloadUpdateFieldTyped | ReloadUpdateFieldFolded => &[(
             "document_fields",
             Access::PrimaryKey,

@@ -99,8 +99,9 @@ use crate::write_path::WriteStatement;
 mod instrument;
 mod reload;
 use reload::{
-    KEY_FOLDED_VALUE_DISCARD_SQL, KEY_TYPED_VALUE_DISCARD_SQL, RELOAD_KEY_CONTAINER_PAGE_SQL,
-    RELOAD_UNREADABLE_COUNT_SQL,
+    KEY_FOLDED_VALUE_DISCARD_SQL, KEY_TYPED_VALUE_DISCARD_SQL, RELOAD_HAS_UNJUDGED_DOCUMENTS_SQL,
+    RELOAD_KEY_CONTAINER_PAGE_SQL, RELOAD_KEY_RAW_CHUNK, RELOAD_UNREADABLE_COUNT_SQL,
+    reload_key_raw_values_sql,
 };
 pub use reload::{
     ReloadDocument, SchemaReloadError, SchemaReloadOutcome, SchemaReloadPin, SchemaReloadPlan,
