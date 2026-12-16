@@ -50,6 +50,12 @@ pub(crate) const VAULT_SCHEMA_FINGERPRINT: &str = "vault_schema_fingerprint";
 /// The write generation the vault schema was pinned at.
 pub(crate) const VAULT_SCHEMA_GENERATION: &str = "vault_schema_generation";
 
+/// The pin generation of an in-DB schema reload whose derivation transaction
+/// has not yet committed. Present only between `pin_vault_schema_for_reload`
+/// and the atomic commit of `apply_schema_reload`, then deleted so a finished
+/// store carries no extra `meta` keys.
+pub(crate) const VAULT_SCHEMA_RELOAD_PENDING: &str = "vault_schema_reload_pending";
+
 /// Whether this store's file outlives the store — durable or throwaway.
 ///
 /// The values and what a disagreement between the recorded one and the one an

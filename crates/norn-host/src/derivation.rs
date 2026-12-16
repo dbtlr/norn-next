@@ -49,9 +49,9 @@ use norn_config::schema::{
 };
 use norn_store::{
     AnchorReadings, BlockFact, Change, ContentModel, DerivationVersion, DiscardScope,
-    DocumentFacts, DocumentPath, FieldDeclaration, FrontmatterValue, HeadingFact, HeldBlock,
-    LinkAnchor, LinkFact, LinkFamily, LinkKey, OffsetSpelling, Provenance, Span, TagFact,
-    TagSource, TypedOrder,
+    DocumentFacts, DocumentPath, FieldDeclaration, FindingFacts, FrontmatterValue, HeadingFact,
+    HeldBlock, LinkAnchor, LinkFact, LinkFamily, LinkKey, OffsetSpelling, Provenance,
+    ReloadDocument, Span, StoreError, TagFact, TagSource, TypedOrder,
 };
 use norn_text::{BlockRefusal, Document, SourceSpan, Value};
 use norn_wire::{
@@ -943,6 +943,27 @@ impl PlannedFinding {
             identity: None,
         }
     }
+
+    /// Convert this planned document finding into the store's `FindingFacts`
+    /// row, preserving exact message, detail, target, rules, and value.
+    pub(crate) fn into_finding_facts(self) -> FindingFacts {
+        FindingFacts {
+            kind: self.cause.kind(),
+            severity: self.severity,
+            message: self.cause.message(&self.subject),
+            path: self.subject,
+            class_keys: BTreeSet::new(),
+            path_keys: BTreeSet::new(),
+            target: self.target,
+            span: None,
+            ordinal: None,
+            candidates: Vec::new(),
+            candidates_total: 0,
+            detail: Some(self.detail),
+            rules: self.rules,
+            value: self.value,
+        }
+    }
 }
 
 /// One document's planned outcome: a change and a finding, each present when
@@ -1159,6 +1180,63 @@ fn plan_mapped_document(
             rule_work: RuleWork::default(),
         },
     }
+}
+
+/// Re-evaluate one stored document's schema rules and undeclared-tag findings
+/// in-database during a schema reload, without reading disk or re-parsing body
+/// Markdown.
+pub(crate) fn plan_reload_document(
+    doc: &ReloadDocument,
+    declared: &Declared,
+    case: CaseFold,
+) -> Result<(Vec<FindingFacts>, RuleWork), StoreError> {
+    if !doc.readable {
+        return Ok((Vec::new(), RuleWork::default()));
+    }
+    let mut findings = Vec::new();
+    let mut rule_work = RuleWork::default();
+
+    // Unread frontmatter blocks (`frontmatter IS NULL` with diagnostics) keep
+    // their preserved structural finding and skip rule judgment, matching
+    // `plan_mapped_document` and `HeldBlock`. Documents with non-refusing
+    // frontmatter diagnostics carry a parsed projection (`frontmatter.is_some()`)
+    // and still undergo rule judgment.
+    if (doc.frontmatter.is_some() || doc.frontmatter_diagnostic_count == 0)
+        && (declared.schema().fields().next().is_some()
+            || declared.schema().rules().next().is_some())
+    {
+        let frontmatter = doc
+            .frontmatter
+            .as_deref()
+            .map(norn_store::frontmatter_of_projection)
+            .transpose()?;
+        let (judged, work) = plan_rule_judgment(
+            Path::new(doc.path.as_str()),
+            &doc.path,
+            frontmatter.as_ref(),
+            declared.schema(),
+            case,
+        );
+        findings.extend(judged.into_iter().map(PlannedFinding::into_finding_facts));
+        rule_work = work;
+    }
+
+    if declared.schema().tags().reports_undeclared() {
+        let tag_findings = plan_tag_facet_entries(
+            &doc.path,
+            doc.tags
+                .iter()
+                .map(|(name, source)| (name.as_str(), *source)),
+            declared.schema(),
+        );
+        findings.extend(
+            tag_findings
+                .into_iter()
+                .map(PlannedFinding::into_finding_facts),
+        );
+    }
+
+    Ok((findings, rule_work))
 }
 
 /// Judge a document's frontmatter and path against the vault schema's field
@@ -1576,22 +1654,32 @@ fn plan_tag_facet(
     facts: &DocumentFacts,
     declared: &VaultSchema,
 ) -> Vec<PlannedFinding> {
+    plan_tag_facet_entries(
+        subject,
+        facts.tags.iter().map(|tag| (tag.name.as_str(), tag.source)),
+        declared,
+    )
+}
+
+fn plan_tag_facet_entries<'a>(
+    subject: &DocumentPath,
+    tags: impl IntoIterator<Item = (&'a str, TagSource)>,
+    declared: &VaultSchema,
+) -> Vec<PlannedFinding> {
     let facet = declared.tags();
     if !facet.reports_undeclared() {
         return Vec::new();
     }
     let mut seen = BTreeSet::new();
-    facts
-        .tags
-        .iter()
-        .filter(|tag| !facet.admits(&tag.name))
-        .filter(|tag| seen.insert(fold_tag(&tag.name)))
-        .map(|tag| {
+    tags.into_iter()
+        .filter(|(name, _)| !facet.admits(name))
+        .filter(|(name, _)| seen.insert(fold_tag(name)))
+        .map(|(name, tag_source)| {
             PlannedFinding::of(
                 subject.clone(),
                 Cause::TagBreach(TagBreach::Undeclared),
-                format!("`#{}`, written in the {}", tag.name, source(tag.source)),
-                Some(tag.name.clone()),
+                format!("`#{name}`, written in the {}", source(tag_source)),
+                Some(name.to_string()),
             )
         })
         .collect()

@@ -151,6 +151,8 @@ const WARM_OP_LABELS: &[&str] = &[
     "write.migrate.plan",
     "write.reload.pin",
     "write.reload.derive",
+    "host.heal",
+    "host.document_read",
     "host.document_plan",
     "host.schema_plan",
     "host.parse_map",
@@ -160,6 +162,7 @@ const WARM_OP_LABELS: &[&str] = &[
     "store.upsert",
     "store.document_row",
     "store.link_health",
+    "store.link_health_once",
     "store.commit",
     "store.prepare_read",
     "store.write_finding",
@@ -319,8 +322,17 @@ fn performance_worker() {
             break;
         }
         let mut counters = BTreeMap::new();
+        if op == "reload"
+            && let Some(schema_yaml) = command["schema_yaml"].as_str()
+        {
+            let dir = root.join("vault/.norn");
+            std::fs::create_dir_all(&dir).expect("create .norn dir");
+            std::fs::write(dir.join("schema.yaml"), schema_yaml).expect("write schema.yaml");
+        }
         #[cfg(feature = "induced-failure")]
         let op_before = profile_ops.then(norn_store::perf_counters);
+        #[cfg(feature = "induced-failure")]
+        let evidence_before = profile_ops.then(|| host.evidence());
         #[cfg(feature = "induced-failure")]
         let op_recording = profile_ops.then(|| {
             norn_store::profiling::start_filtering(WARM_OP_LABELS)
@@ -434,6 +446,17 @@ fn performance_worker() {
                     elapsed,
                 )
             }
+            "reload" => {
+                let began = Instant::now();
+                let answer = host.reload(vault.name()).expect("reload applied");
+                let elapsed = began.elapsed();
+                (
+                    json!({
+                        "outcome": format!("{:?}", answer.outcome),
+                    }),
+                    elapsed,
+                )
+            }
             _ => panic!("unknown performance operation {op}"),
         };
         #[cfg(feature = "induced-failure")]
@@ -441,6 +464,8 @@ fn performance_worker() {
             let report = recording.finish();
             let after = norn_store::perf_counters();
             let before = op_before.expect("paired perf counter reading");
+            let ev_after = host.evidence();
+            let ev_before = evidence_before.expect("paired job evidence reading");
             let entries: Vec<Value> = report
                 .entries
                 .iter()
@@ -469,6 +494,15 @@ fn performance_worker() {
                 "perf": {
                     "statements_prepared_uncached": after.statements_prepared_uncached.saturating_sub(before.statements_prepared_uncached),
                     "statements_prepared_cached": after.statements_prepared_cached.saturating_sub(before.statements_prepared_cached),
+                    "document_opens": ev_after.document_opens.saturating_sub(ev_before.document_opens),
+                    "walk_dirents": ev_after.walk_dirents.saturating_sub(ev_before.walk_dirents),
+                    "documents_derived": ev_after.documents_derived.saturating_sub(ev_before.documents_derived),
+                    "documents_upserted": ev_after.documents_upserted.saturating_sub(ev_before.documents_upserted),
+                    "findings_written": ev_after.findings_written.saturating_sub(ev_before.findings_written),
+                    "findings_discarded": ev_after.findings_discarded.saturating_sub(ev_before.findings_discarded),
+                    "links_redecided": ev_after.links_redecided.saturating_sub(ev_before.links_redecided),
+                    "links_judged": ev_after.links_judged.saturating_sub(ev_before.links_judged),
+                    "full_text_rows_indexed": ev_after.full_text_rows_indexed.saturating_sub(ev_before.full_text_rows_indexed),
                 },
             })
         } else {

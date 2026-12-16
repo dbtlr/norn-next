@@ -97,6 +97,15 @@ use crate::store::Store;
 use crate::write_path::WriteStatement;
 
 mod instrument;
+mod reload;
+use reload::{
+    KEY_FOLDED_VALUE_DISCARD_SQL, KEY_TYPED_VALUE_DISCARD_SQL, RELOAD_HAS_UNJUDGED_DOCUMENTS_SQL,
+    RELOAD_KEY_CONTAINER_PAGE_SQL, RELOAD_KEY_RAW_CHUNK, RELOAD_UNREADABLE_COUNT_SQL,
+    reload_key_raw_values_sql,
+};
+pub use reload::{
+    ReloadDocument, SchemaReloadError, SchemaReloadOutcome, SchemaReloadPin, SchemaReloadPlan,
+};
 mod inventory;
 pub use instrument::{ExplainedStatement, POINT_READS, STATEMENTS};
 pub use inventory::InventoryEntry;
@@ -712,6 +721,7 @@ impl<'a> Request<'a> {
             fingerprint,
         )?;
         norn_db::meta::put_meta(&transaction, ddl::meta::VAULT_SCHEMA_GENERATION, generation)?;
+        norn_db::meta::delete_meta(&transaction, ddl::meta::VAULT_SCHEMA_RELOAD_PENDING)?;
 
         let mut directories = BTreeSet::new();
         let discarded = discard_collecting_directories(

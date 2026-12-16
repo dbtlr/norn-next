@@ -251,7 +251,8 @@ pub use path::{
 };
 pub use request::{
     DiscardScope, ExplainedStatement, FINDING_ID_CHUNK, FeedCursor, FindingCursor, InventoryEntry,
-    MAX_PAGE, POINT_READS, Request, RuleSetCursor, STATEMENTS, SubjectScope,
+    MAX_PAGE, POINT_READS, ReloadDocument, Request, RuleSetCursor, STATEMENTS, SchemaReloadError,
+    SchemaReloadOutcome, SchemaReloadPin, SchemaReloadPlan, SubjectScope,
 };
 pub use resolve::{AmbiguityIgnore, TargetClass};
 pub use search::{

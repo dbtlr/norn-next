@@ -1016,10 +1016,15 @@ fn barred_by(statement: ExplainedStatement<'_>) -> &'static str {
         | ExplainedStatement::FindingSubjectsWithoutRows(..) => {
             "every_findings_maintenance_statement_searches_the_index_its_parameters_are_bounds_for"
         }
-        ExplainedStatement::TypedValueDiscard => {
+        ExplainedStatement::TypedValueDiscard
+        | ExplainedStatement::KeyTypedValueDiscard
+        | ExplainedStatement::ReloadKeyContainerPage
+        | ExplainedStatement::ReloadUnreadableCount
+        | ExplainedStatement::ReloadHasUnjudgedDocuments
+        | ExplainedStatement::ReloadKeyRawValues => {
             "a_pins_typed_value_clear_reads_only_the_rows_that_hold_one"
         }
-        ExplainedStatement::FoldedValueDiscard => {
+        ExplainedStatement::FoldedValueDiscard | ExplainedStatement::KeyFoldedValueDiscard => {
             "a_pins_fold_clear_reads_only_the_declared_tag_keys_folds"
         }
         ExplainedStatement::StoredDocumentPage(..) => {
@@ -1465,6 +1470,12 @@ fn every_findings_maintenance_statement_searches_the_index_its_parameters_are_bo
         ExplainedStatement::SubjectDiscard(&subject, DiscardScope::EveryKind),
         ExplainedStatement::TypedValueDiscard,
         ExplainedStatement::FoldedValueDiscard,
+        ExplainedStatement::KeyTypedValueDiscard,
+        ExplainedStatement::KeyFoldedValueDiscard,
+        ExplainedStatement::ReloadKeyContainerPage,
+        ExplainedStatement::ReloadUnreadableCount,
+        ExplainedStatement::ReloadHasUnjudgedDocuments,
+        ExplainedStatement::ReloadKeyRawValues,
         ExplainedStatement::FindingSubjectsWithoutRows(
             norn_store::SubjectScope::Vault,
             &[FindingKind::PathNamesNoDocument],
@@ -1825,6 +1836,12 @@ fn point_read_bar(statement: ExplainedStatement<'_>) -> Option<PointReadBar> {
         | ExplainedStatement::SubjectDiscard(..)
         | ExplainedStatement::TypedValueDiscard
         | ExplainedStatement::FoldedValueDiscard
+        | ExplainedStatement::KeyTypedValueDiscard
+        | ExplainedStatement::KeyFoldedValueDiscard
+        | ExplainedStatement::ReloadKeyContainerPage
+        | ExplainedStatement::ReloadUnreadableCount
+        | ExplainedStatement::ReloadHasUnjudgedDocuments
+        | ExplainedStatement::ReloadKeyRawValues
         | ExplainedStatement::FindingSubjectsWithoutRows(..)
         | ExplainedStatement::StoredDocumentPage(..)
         | ExplainedStatement::StoredFindingPage
@@ -1965,6 +1982,93 @@ fn a_pins_typed_value_clear_reads_only_the_rows_that_hold_one() {
         read.sql()
     );
 
+    let key_read = plan(
+        store
+            .begin_request()
+            .emitted_plan(ExplainedStatement::KeyTypedValueDiscard)
+            .expect("a query plan for the per-key typed clear"),
+    );
+    assert!(
+        key_read.table_scans().is_empty()
+            && key_read.rows().iter().any(|row| {
+                row.access() == Some(Access::Index("document_fields_typed"))
+                    && row.constraint() == Some("(key=? AND typed>?)")
+            }),
+        "the per-key typed clear must seek document_fields_typed by key: {:?}\nemitted SQL: {}",
+        key_read.rows(),
+        key_read.sql()
+    );
+
+    let key_page = plan(
+        store
+            .begin_request()
+            .emitted_plan(ExplainedStatement::ReloadKeyContainerPage)
+            .expect("a query plan for reload key presence paging"),
+    );
+    key_page.assert_no_temp_btree();
+    assert!(
+        key_page.table_scans().is_empty()
+            && key_page.rows().iter().any(|row| {
+                row.access() == Some(Access::Index("document_fields_presence"))
+                    && row.constraint() == Some("(key=? AND container=? AND (path,path)>(?,?))")
+            }),
+        "reload key presence paging must seek document_fields_presence without sorting: {:?}\nemitted SQL: {}",
+        key_page.rows(),
+        key_page.sql()
+    );
+
+    let unreadable_count = plan(
+        store
+            .begin_request()
+            .emitted_plan(ExplainedStatement::ReloadUnreadableCount)
+            .expect("a query plan for reload unreadable count"),
+    );
+    assert!(
+        unreadable_count.table_scans().is_empty()
+            && unreadable_count.rows().iter().any(|row| {
+                row.access() == Some(Access::Index("documents_content_hash"))
+                    && row.constraint() == Some("(content_hash=?)")
+            }),
+        "reload unreadable count must seek documents_content_hash: {:?}\nemitted SQL: {}",
+        unreadable_count.rows(),
+        unreadable_count.sql()
+    );
+
+    let unjudged = plan(
+        store
+            .begin_request()
+            .emitted_plan(ExplainedStatement::ReloadHasUnjudgedDocuments)
+            .expect("a query plan for reload unjudged check"),
+    );
+    assert!(
+        unjudged.table_scans().is_empty()
+            && unjudged.rows().iter().any(|row| {
+                row.access() == Some(Access::Index("documents_change_feed"))
+                    && row.constraint() == Some("(generation<?)")
+            }),
+        "reload unjudged check must seek documents_change_feed: {:?}\nemitted SQL: {}",
+        unjudged.rows(),
+        unjudged.sql()
+    );
+
+    let raw_batch = plan(
+        store
+            .begin_request()
+            .emitted_plan(ExplainedStatement::ReloadKeyRawValues)
+            .expect("a query plan for batched reload raw field values"),
+    );
+    raw_batch.assert_no_temp_btree();
+    assert!(
+        raw_batch.table_scans().is_empty()
+            && raw_batch.rows().iter().any(|row| {
+                row.access() == Some(Access::PrimaryKey)
+                    && row.constraint() == Some("(document=? AND key=? AND ordinal>?)")
+            }),
+        "batched reload raw field read must seek document_fields PK without sorting: {:?}\nemitted SQL: {}",
+        raw_batch.rows(),
+        raw_batch.sql()
+    );
+
     induced_failure::execute_out_of_band(&mut store, "DROP INDEX document_fields_typed")
         .expect("dropping the typed index");
     let unindexed = judge(&mut store);
@@ -2011,6 +2115,23 @@ fn a_pins_fold_clear_reads_only_the_declared_tag_keys_folds() {
         "the fold clear reads something other than the fold index: {:?}\nemitted SQL: {}",
         read.rows(),
         read.sql()
+    );
+
+    let key_read = plan(
+        store
+            .begin_request()
+            .emitted_plan(ExplainedStatement::KeyFoldedValueDiscard)
+            .expect("a query plan for the per-key fold clear"),
+    );
+    assert!(
+        key_read.table_scans().is_empty()
+            && key_read.rows().iter().any(|row| {
+                row.access() == Some(Access::Index("document_fields_folded"))
+                    && row.constraint() == Some("(key=? AND folded>?)")
+            }),
+        "the per-key fold clear must seek document_fields_folded by key: {:?}\nemitted SQL: {}",
+        key_read.rows(),
+        key_read.sql()
     );
 
     induced_failure::execute_out_of_band(&mut store, "DROP INDEX document_fields_folded")
@@ -4726,6 +4847,44 @@ fn write_bar(statement: WriteStatement) -> WriteBar {
                 "(vault_schema_fingerprint>?)",
             ),
         ],
+        DiscardReloadSchemaFindings | DiscardReloadLinkFindings => &[
+            (
+                "findings",
+                Access::Index("findings_fingerprint_kind_nocase"),
+                "(vault_schema_fingerprint=? AND kind=?)",
+            ),
+            ("finding_candidates", Access::PrimaryKey, "(finding=?)"),
+            ("finding_rules", Access::PrimaryKey, "(finding=?)"),
+            ("directory_marks", Access::RowId, "(rowid=?)"),
+            ("finding_paths", Access::PrimaryKey, "(finding=?)"),
+            ("finding_classes", Access::PrimaryKey, "(finding=?)"),
+        ],
+        RestampPreservedStructuralFindings | RestampPreservedLinkFindings => &[(
+            "findings",
+            Access::Index("findings_fingerprint_kind_nocase"),
+            "(vault_schema_fingerprint=? AND kind=?)",
+        )],
+        ReloadDocumentPage
+        | ReloadDocumentPageTagOnly
+        | ReloadDocumentAdmittingPage
+        | ReloadBumpAllDocumentGenerations => &[("documents", Access::RowId, "(rowid>?)")],
+        ReloadDocumentTagsRange => &[(
+            "document_tags",
+            Access::Index("document_tags_document_ordinal"),
+            "(document>? AND document<?)",
+        )],
+        ReloadBumpDocumentGenerationRange => {
+            &[("documents", Access::RowId, "(rowid>? AND rowid<?)")]
+        }
+        ReloadUpdateDocumentAdmitting => &[("documents", Access::RowId, "(rowid=?)")],
+        ReloadVaultFileAdmittingPage => &[("vault_files", Access::RowId, "(rowid>?)")],
+        ReloadUpdateVaultFileAdmitting => &[("vault_files", Access::RowId, "(rowid=?)")],
+        ReloadBumpAllVaultFileGenerations => &[("vault_files", Access::RowId, "(rowid<?)")],
+        ReloadUpdateFieldTyped | ReloadUpdateFieldFolded => &[(
+            "document_fields",
+            Access::PrimaryKey,
+            "(document=? AND key=? AND ordinal=?)",
+        )],
         // The collection a deleted finding's trigger runs: the set by its row
         // id, and another citer through the index on the citation.
         CollectRuleSet => &[
@@ -5044,7 +5203,13 @@ fn every_write_path_statement_scans_no_table_and_each_keyed_one_seeks() {
         ),
         // Two indexes lead with the fingerprint, so both go.
         (
-            &[WriteStatement::DiscardStaleFindings],
+            &[
+                WriteStatement::DiscardStaleFindings,
+                WriteStatement::DiscardReloadSchemaFindings,
+                WriteStatement::DiscardReloadLinkFindings,
+                WriteStatement::RestampPreservedStructuralFindings,
+                WriteStatement::RestampPreservedLinkFindings,
+            ],
             &[
                 "findings_fingerprint_kind_nocase",
                 "findings_fingerprint_kind_severity_nocase",
