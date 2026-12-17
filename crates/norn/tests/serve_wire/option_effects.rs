@@ -1084,6 +1084,7 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("timeout", &["a_token_change_past_its_deadline_exits_7_and_is_not_replayed"]),
     ("no-input", &["explicit_modes_ci_and_no_input_never_prompt_and_a_no_op_needs_no_approval"]),
     ("help", &["bad_read_syntax_exits_two_before_any_dispatch_and_help_needs_no_host"]),
+    ("version", &["version_reports_the_build_without_a_host_or_settings"]),
     ("eq", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
     ("not-eq", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
     ("where", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),

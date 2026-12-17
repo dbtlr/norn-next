@@ -8,6 +8,12 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+# The live channel: the released binary's directories (`norn`), default port
+# and hello channel. `scripts/release/build.py` turns it on; nothing else
+# does, so a development build, a test run and a plain `--release` build all
+# stay on the dev channel. It reaches `norn-config/channel-live` through
+# `norn-serve`, since the composition root has no edge to `norn-config`.
+channel-live = ["norn-serve/channel-live"]
 # A build of the binary that serves `GET /v1/debug/counters`, for the token
 # counter bar and the nightly subject, and whose client appends its dialing
 # counts where `NORN_CLIENT_COUNTERS` names. Shipped builds leave it off.

@@ -19,3 +19,6 @@ qualification-record.json
 
 # Local implementation experiments and proving logs.
 /.scratch/
+
+# Bytecode the script suites leave beside their modules.
+__pycache__/
