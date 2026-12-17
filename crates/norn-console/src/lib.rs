@@ -25,6 +25,13 @@ pub fn literal(value: &str) -> String {
     escape(&escape_control_characters(value))
 }
 
+/// The view for a file another program reads, such as a completion script
+/// or a manual page: its bytes exactly, with Loom's markup delimiters
+/// escaped so none is resolved, and no newline added.
+pub fn generated_text() -> View<String> {
+    View::new(|text: &String, _context: &ViewContext| escape(text))
+}
+
 /// Whether the terminal can show this word without replacing any characters.
 /// The shell cannot recover an original path from display escapes.
 pub fn copyable(value: &str) -> bool {

@@ -2,7 +2,7 @@
 
 `SKILL.md` teaches a coding agent to work in a Markdown vault with the `norn`
 CLI: selecting a vault, reading with filters, previewing and applying changes,
-and reading exit statuses. It covers all 29 commands of the current command
+and reading exit statuses. It covers every command of the current command
 set and is written from the command graph, so it describes what the tool does
 today.
 

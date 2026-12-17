@@ -444,8 +444,8 @@ Supply `--config` and `--port` before or after the command to
 override the endpoint. `--vault NAME` also goes before or after the command,
 on the commands that address one vault, and a command's `-h` lists it only
 there. `serve`, `mcp`, `doctor`, `vault register`, `vault list`,
-`vault resolve` and the `token` commands select no vault and refuse it with
-exit 2. Before the first word or after the command's name, the refusal names
+`vault resolve`, the `token` commands, `completions` and `manpage` select no
+vault and refuse it with exit 2. Before the first word or after the command's name, the refusal names
 the command and says why. The `vault` group also accepts `--vault` between
 its name and the subcommand, as in `norn vault --vault NAME status`, and
 hands it to a subcommand that takes one; the group's help does not list it.
@@ -471,6 +471,38 @@ starting the host included. A host started in the background logs to
 which rotates at 5 MiB and keeps one previous file. Development builds use
 the `norn-dev` directory under the same state base. A host started with
 `norn serve` logs to its terminal.
+
+## Shell completions and the manual page
+
+`norn completions SHELL` prints a completion script for `bash`, `zsh` or
+`fish`, and `norn manpage` prints the `norn(1)` manual page in roff. Both are
+generated from the command graph of the binary that prints them, so they
+offer and document exactly the commands, options and fixed values `--help`
+lists, and nothing help hides. They read no settings, start no host, write no
+file and take no `--vault`. The same binary prints the same bytes, so print
+them again after an update. Redirect each to the location your shell or
+`man` reads for your user, creating the directory first if it is missing:
+
+```sh
+norn completions bash > ~/.local/share/bash-completion/completions/norn
+norn completions zsh > ~/.zfunc/_norn
+norn completions fish > ~/.config/fish/completions/norn.fish
+norn manpage > ~/.local/share/man/man1/norn.1
+```
+
+Bash loads the file through the bash-completion package. Zsh loads `_norn`
+from a directory on `fpath`, so add `fpath=(~/.zfunc $fpath)` before
+`compinit` in `~/.zshrc`. Fish loads it from its completions directory. Start
+a new shell afterward. To try a script in the current shell only, run
+`source <(norn completions bash)`, `source <(norn completions zsh)` after
+`compinit`, or `norn completions fish | source`. Where `man` does not search
+`~/.local/share/man`, add it to `MANPATH`; `norn manpage | man -l -` shows the
+page without installing it.
+
+A script completes command names, option names and the fixed values an option
+or argument accepts, such as `--format json` or `--watch poll`. It never runs
+`norn` while completing, so it offers no vault names or document paths; a
+free value falls back to the shell's file completion.
 
 ## Development process recovery
 

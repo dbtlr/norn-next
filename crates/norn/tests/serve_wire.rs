@@ -967,3 +967,6 @@ mod skill_cli;
 
 #[path = "serve_wire/option_effects.rs"]
 mod option_effects;
+
+#[path = "serve_wire/generated_cli.rs"]
+mod generated_cli;

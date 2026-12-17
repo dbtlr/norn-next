@@ -337,6 +337,15 @@ comments outside the diff.
 
 ## Local runs
 
+The Linux build jobs in PR and full regression CI install Bash, Zsh, Fish
+and groff. They require the `serve_wire` tests to check shell syntax, completion
+suggestions and rendered manual output. Local runs skip only checks whose
+external programs are missing. To require all of them locally, run
+
+```sh
+NORN_REQUIRE_GENERATED_TOOLS=1 cargo test --locked -p norn --test serve_wire generated_cli
+```
+
 `scripts/gate.sh` runs what a pull request's Linux CI runs. It executes each
 `run:` step of every job in `.github/workflows/ci.yml` whose `runs-on` is
 `ubuntu-*`, in file order, with the environment the workflow layers over each

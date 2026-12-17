@@ -18,7 +18,7 @@ const GUIDE: &str = "docs/cli.md";
 /// The root help's order of commands: the contract's job grouping. Read,
 /// change documents, set up and diagnose, registrations, host and bridge,
 /// credentials.
-const ROOT_ORDER: [&str; 20] = [
+const ROOT_ORDER: [&str; 22] = [
     "find",
     "search",
     "get",
@@ -39,6 +39,8 @@ const ROOT_ORDER: [&str; 20] = [
     "serve",
     "mcp",
     "token",
+    "completions",
+    "manpage",
 ];
 
 /// A file of this repository, by its path from the root.
@@ -219,8 +221,8 @@ fn table_commands(skill: &str) -> Vec<String> {
 }
 
 /// **The skill covers exactly the command set.** The commands the binary
-/// declares are the commands the wire registry serves plus the two that run
-/// locally; the root help lists every one of them (a group by its name) in the
+/// declares are the commands the wire registry serves plus the ones that run
+/// locally, whatever their number; the root help lists every one of them (a group by its name) in the
 /// contract's job order and nothing else; the skill's table names each once
 /// and no other; and every command has at least one example in the skill.
 #[test]
@@ -229,7 +231,6 @@ fn the_skill_and_the_root_help_name_exactly_the_commands_the_graph_declares() {
     let graph = Graph::read(&fixture);
     let expected = expected_cli_paths();
     assert_eq!(graph.paths(), expected, "the graph and the registry differ");
-    assert_eq!(expected.len(), 29, "the CLI is the 29-command set");
 
     assert_eq!(
         graph.root_order, ROOT_ORDER,
@@ -302,7 +303,7 @@ fn skill_vault(root: &Path) {
 /// example meet the state it assumes: a vault is registered before it is
 /// read, and nothing is unregistered or revoked before its use. `serve` is
 /// the host every one of them runs against.
-const RUN_ORDER: [&str; 28] = [
+const RUN_ORDER: [&str; 30] = [
     "vault register",
     "vault set",
     "find",
@@ -330,6 +331,8 @@ const RUN_ORDER: [&str; 28] = [
     "token list",
     "token revoke",
     "mcp",
+    "completions",
+    "manpage",
     "vault unregister",
 ];
 
@@ -376,7 +379,13 @@ fn a_representative_skill_example_of_each_command_runs_on_a_disposable_host() {
             found.stdout,
             found.stderr
         );
-        if let Some(file) = &example.stdout_file {
+        // A saved JSON preview feeds the plan recipe; a generated file the
+        // skill redirects to a user's home is not written into the sandbox.
+        if let Some(file) = example
+            .stdout_file
+            .as_ref()
+            .filter(|file| file.ends_with(".json"))
+        {
             std::fs::write(work.join(file), &found.stdout).unwrap();
             // The recipe's next step: `report.plan` of the saved preview,
             // kept intact as `plan.json`.
