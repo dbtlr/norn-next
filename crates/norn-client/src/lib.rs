@@ -46,7 +46,10 @@ mod set;
 mod token;
 mod validate;
 mod vault;
+mod version;
 mod wait;
+
+pub use version::Build;
 
 /// The only arguments that cross from the client to the host entry.
 #[derive(Clone)]
@@ -236,9 +239,10 @@ fn serve_command(result: Arc<OnceLock<ServeArgs>>) -> Command<HostOptions> {
 /// Return the host arguments after dropping the CLI runtime, or the finished
 /// client's exit code. No worker or signal listener runs before routing.
 pub fn run(
-    build: &'static str,
+    release: Build,
     restore: impl Fn() -> io::Result<()> + Send + Sync + 'static,
 ) -> Result<ServeArgs, ExitCode> {
+    let build = release.identity;
     let status = Arc::new(OnceLock::new());
     let host = Arc::new(OnceLock::new());
     let counters = Arc::default();
@@ -287,6 +291,8 @@ pub fn run(
     let app = Application::new("norn")
         .plugins((
             norn_console::format(),
+            // Before routing, so `--version` answers without a command.
+            version::plugin(release),
             expansion.plugin(),
             routing,
             norn_console::help(),
@@ -296,6 +302,7 @@ pub fn run(
             grammar::field_flags(),
         ))
         .description("Query and maintain Markdown vaults.")
+        .version(release.version)
         .extend([HELP_COMMAND.value(root_help)])
         .globals::<Globals>()
         // Held while routing and bound to the command it reaches, which

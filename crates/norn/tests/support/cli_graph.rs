@@ -163,8 +163,8 @@ impl Graph {
     }
 }
 
-/// An option no command declares. Ending a command line with it guarantees a
-/// refusal (exit 2) before anything runs: the parser reports the first
+/// An option no command declares. Except for early help and version output,
+/// it guarantees refusal (exit 2) before any action. The parser reports the first
 /// fault in word order, so an earlier word's fault wins over it.
 const SENTINEL: &str = "--no-such-option-ends-the-parse";
 
@@ -181,6 +181,11 @@ pub fn accepts(fixture: &Fixture, port: &str, args: &[&str], spelling: &str) -> 
         .wait()
         .expect("running norn");
     let stderr = outcome.stderr_text();
+    if matches!(spelling, "--version" | "-V") {
+        return outcome.status == RunStatus::Exited(0)
+            && outcome.stdout_text().starts_with("norn ")
+            && stderr.is_empty();
+    }
     let help = matches!(spelling, "--help" | "-h");
     if !help {
         assert_eq!(

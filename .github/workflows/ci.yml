@@ -122,6 +122,8 @@ jobs:
         run: cargo clippy --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace --test performance -- -D warnings
       - name: Test the performance harness
         run: python3 -m unittest discover -s scripts/performance -v
+      - name: Test the release driver
+        run: python3 -m unittest discover -s scripts/release -v
       - name: Test the dogfood sampler
         run: python3 -m unittest discover -s scripts/dogfood -v
       # Check shipped libraries with fault features off, plus induced-failure

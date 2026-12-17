@@ -10,6 +10,8 @@ license: MIT
 
 Work in this order: select the vault, read with the filters you need, preview a change, apply the plan you previewed, then read the exit status.
 
+Use `norn --version --format json` to check the installed version, commit, target and channel without starting a host.
+
 ## Select the vault
 
 - `--vault NAME` selects a registered vault by name.

@@ -2958,7 +2958,11 @@ Placement notes:
   any socket. **The release artifact must be built with `channel-live` enabled** — a
   released binary built without it serves the development tree under the development port,
   which is the failure this separation exists to prevent and the one place it depends on
-  the build rather than on the code.
+  the build rather than on the code. The [release driver](release.md) builds with
+  `norn/channel-live`, forwarded through `norn-serve` to `norn-config`. It supplies
+  `NORN_RELEASE_VERSION`, checks the shipped feature graph, and inspects the executable
+  under private channel roots and networking. The local `--version` control prints the
+  full commit, target, channel defaults and build identity without dialing a host.
 - Auth binds the exact resolved loopback address with a bearer token the host mints at its first start, verified by
   middleware-shaped auth that every norn dialer (the CLI, the stdio-MCP shim, a starting
   host's takeover dial and self-update's takeover) meets only after the hello has verified

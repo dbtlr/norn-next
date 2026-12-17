@@ -64,6 +64,9 @@ jobs:
       - name: Test the performance harness
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: python3 -m unittest discover -s scripts/performance -v
+      - name: Test the release driver
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
+        run: python3 -m unittest discover -s scripts/release -v
       - name: Test the dogfood sampler
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: python3 -m unittest discover -s scripts/dogfood -v

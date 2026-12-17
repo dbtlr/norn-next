@@ -2,7 +2,7 @@
 //! launcher, run as real processes.
 //!
 //! Groups the serve lifecycle, token, hello, drain, kill, launcher,
-//! regression-identity and soak-canary suites into one test binary. The counter,
+//! regression-identity, version and soak-canary suites into one test binary. The counter,
 //! memory, soak, wire and MCP suites stay separate: each is a dedicated CI or
 //! scheduled lane with its own feature set and filters.
 
@@ -17,3 +17,4 @@ mod serve_hello;
 mod serve_kill;
 mod serve_tokens;
 mod soak_canary;
+mod version;

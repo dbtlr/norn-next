@@ -8,6 +8,10 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+# The live channel, forwarded from `norn`'s own `channel-live`: the path a
+# release build names. Feature unification carries it to every crate that
+# reads `norn-config`'s compiled channel, the client included.
+channel-live = ["norn-config/channel-live"]
 # `GET /v1/debug/counters`: the server's cumulative `serve.*` counters behind
 # the bearer, for the counter bars a test or nightly build of the binary reads.
 # Off by default, so no shipped build serves it.

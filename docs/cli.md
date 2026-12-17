@@ -434,6 +434,10 @@ uses the normal preview and approval rules. Changing host settings with
 
 ## Help and connections
 
+Run `norn --version` or `norn -V` to see the version, commit, target and channel.
+This works offline even when settings cannot be read. Use `norn --version --format json`
+to compare the fields with a [release receipt](release.md).
+
 Run `norn -h` for a summary and `norn vault --help` to list vault commands.
 For examples, run `norn count --help` or `norn vault register --help`.
 Supply `--config` and `--port` before or after the command to
