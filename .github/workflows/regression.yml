@@ -49,6 +49,8 @@ jobs:
           cargo --version
       - uses: Swatinem/rust-cache@v2
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
+      - uses: ./.github/actions/setup-generated-tools
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
       - name: Format
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: cargo fmt --all --check

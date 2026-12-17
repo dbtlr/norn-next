@@ -715,7 +715,8 @@ fn help_lists_the_same_options_short_and_long_and_describes_a_shared_option_once
 
 /// The commands that address one registered vault, and so declare `--vault`.
 /// Every other command selects none: `serve`, `mcp` and `doctor` serve or
-/// read the whole installation, `vault register` names a new registration,
+/// read the whole installation, `completions` and `manpage` generate files
+/// that cover every vault, `vault register` names a new registration,
 /// `vault list` and `vault resolve` read the registry, and the token commands
 /// act on the installation's credentials.
 const TAKES_VAULT: [&str; 20] = [

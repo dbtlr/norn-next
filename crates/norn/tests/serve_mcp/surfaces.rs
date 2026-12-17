@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use norn_mcp::{NATIVE_ONLY, ToolList};
 
 use super::*;
-use crate::support::cli_graph::{Graph, cli_path_of, expected_cli_paths};
+use crate::support::cli_graph::{Graph, LOCAL_COMMANDS, cli_path_of, expected_cli_paths};
 
 /// The tool names the pure derivation gives for every verb the registry
 /// lists: each served verb's tool but the native-only ones, a mode verb's
@@ -34,9 +34,9 @@ fn names(tools: &[Value]) -> Vec<String> {
 /// from `Verb::ALL`; the command graph from the binary's help; the MCP tools
 /// from a live host in both revisions. Then:
 ///
-/// - the commands are the served verbs' commands plus `serve` and `mcp`
-///   (local to the CLI), with `doctor` the composite whose registry half is
-///   the `doctor_registry` verb;
+/// - the commands are the served verbs' commands plus the local ones
+///   (`serve`, `mcp`, `completions` and `manpage`), with `doctor` the
+///   composite whose registry half is the `doctor_registry` verb;
 /// - the tools are the served verbs' tools and previews, less exactly the
 ///   three names `norn_mcp::NATIVE_ONLY` holds, which have commands;
 /// - a verb that takes a mode has `--dry-run` and `--yes` on its command and
@@ -48,7 +48,7 @@ fn the_cli_and_the_mcp_tools_follow_the_wire_registry_with_only_the_named_differ
     let graph = Graph::read(&fixture);
 
     // Commands against verbs.
-    let local = ["serve", "mcp"];
+    let local = LOCAL_COMMANDS;
     let commands: Vec<String> = graph.paths();
     let mut served_commands: Vec<String> = Verb::ALL.into_iter().map(cli_path_of).collect();
     served_commands.sort();

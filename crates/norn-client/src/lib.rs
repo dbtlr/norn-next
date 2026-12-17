@@ -23,6 +23,7 @@ use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 
 mod alias;
 mod apply;
+mod completions;
 mod connect;
 mod count;
 mod describe;
@@ -30,11 +31,13 @@ mod dispatch;
 mod doctor;
 mod edit;
 mod find;
+mod findable;
 mod get;
 mod grammar;
 pub mod hello;
 mod init;
 mod links;
+mod manpage;
 mod mcp;
 mod new;
 mod plan;
@@ -147,7 +150,7 @@ const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach 
 
 /// Why each command that selects no registered vault declares no `--vault`:
 /// the hint under Loom's unknown-option refusal, by command path.
-const NO_VAULT: [(&str, &str); 9] = [
+const NO_VAULT: [(&str, &str); 11] = [
     ("serve", "The host serves every registration."),
     ("mcp", mcp::NO_VAULT),
     ("doctor", doctor::NO_VAULT),
@@ -157,6 +160,8 @@ const NO_VAULT: [(&str, &str); 9] = [
     ("token add", token::NO_VAULT),
     ("token list", token::NO_VAULT),
     ("token revoke", token::NO_VAULT),
+    ("completions", completions::NO_VAULT),
+    ("manpage", manpage::NO_VAULT),
 ];
 
 /// Name the command that refused `--vault` and say why, in both the human
@@ -277,6 +282,8 @@ pub fn run(
             vault list, refuse --vault. \
             An alias from [client.aliases] in the channel config.toml runs the command it names, \
             including any --yes it holds. \
+            The completions and manpage commands print files generated from this command \
+            graph; they read no settings and start no host. \
             Use --help after a command for examples.",
         )
         .examples([
@@ -327,7 +334,9 @@ pub fn run(
         .command(vault::command(client()))
         .command(serve_command(host.clone()))
         .command(mcp::command(client()))
-        .command(token::command(client()));
+        .command(token::command(client()))
+        .command(completions::command())
+        .command(manpage::command());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

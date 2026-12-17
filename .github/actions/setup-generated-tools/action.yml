@@ -1,0 +1,12 @@
+name: Install command output checkers
+description: Require native shell and roff checks in the Linux build job.
+runs:
+  using: composite
+  steps:
+    - name: Install shells and groff
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends bash zsh fish groff-base
+        echo 'NORN_REQUIRE_GENERATED_TOOLS=1' >> "$GITHUB_ENV"

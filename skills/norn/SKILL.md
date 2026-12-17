@@ -1,6 +1,6 @@
 ---
 name: norn
-description: Use when the task reads, searches, validates or changes a Markdown vault (folders of notes with YAML frontmatter and wikilinks), when the user names `norn`, or when a directory is a registered norn vault. Teaches the `norn` CLI's 29 commands, filters, the preview-then-apply plan flow, output formats and exit statuses.
+description: Use when the task reads, searches, validates or changes a Markdown vault (folders of notes with YAML frontmatter and wikilinks), when the user names `norn`, or when a directory is a registered norn vault. Teaches the `norn` CLI's commands, filters, the preview-then-apply plan flow, output formats and exit statuses.
 license: MIT
 ---
 
@@ -57,6 +57,8 @@ Each command has its own `-h` (options) and `--help` (constraints and examples).
 | `token add` | Credentials: mint a bearer token under a label. |
 | `token list` | Credentials: list stored tokens by label. |
 | `token revoke` | Credentials: revoke a token by label. |
+| `completions` | Local: print a Bash, Zsh or Fish completion script. |
+| `manpage` | Local: print the `norn(1)` manual page. |
 
 ## Read
 
@@ -229,6 +231,17 @@ norn token revoke laptop
 ```
 
 Tokens are named by label: lowercase letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 64 bytes. The host mints and stores each token in the channel's token file; no command prints a secret. Read a new secret from the token file and hand it to a client through an environment variable. Revocation applies from the next request. The last remaining token cannot be revoked. These commands run on the native route only: MCP clients neither list nor call them, and any holder of a token can call them on the native route.
+
+## Shell completions and the manual page
+
+```sh
+norn completions bash > ~/.local/share/bash-completion/completions/norn
+norn completions zsh > ~/.zfunc/_norn
+norn completions fish > ~/.config/fish/completions/norn.fish
+norn manpage > ~/.local/share/man/man1/norn.1
+```
+
+Both commands print a file generated from this binary's command graph, so it names exactly the commands and options `--help` lists. They read no settings, start no host, take no `--vault` and are not MCP tools. Create the destination directory first if it is missing. Zsh needs `~/.zfunc` on `fpath` before `compinit`; `man` may need `~/.local/share/man` on `MANPATH`. Print both again after updating norn.
 
 ## Output
 

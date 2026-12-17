@@ -411,11 +411,15 @@ pub fn cli_path_of(verb: Verb) -> String {
     name.replace('_', "-")
 }
 
-/// The commands the CLI must have: one per served verb, and the two that run
-/// locally. `help` is not a command; a bare `norn` and `--help` serve it.
+/// The commands that serve no verb: the host entry, the stdio MCP bridge,
+/// and the machine-local generators. None of them is an MCP tool.
+pub const LOCAL_COMMANDS: [&str; 4] = ["serve", "mcp", "completions", "manpage"];
+
+/// The commands the CLI must have: one per served verb, and the ones that
+/// run locally. `help` is not a command; a bare `norn` and `--help` serve it.
 pub fn expected_cli_paths() -> Vec<String> {
     let mut paths: Vec<String> = Verb::ALL.into_iter().map(cli_path_of).collect();
-    paths.extend(["serve".to_owned(), "mcp".to_owned()]);
+    paths.extend(LOCAL_COMMANDS.map(str::to_owned));
     paths.sort();
     paths
 }
