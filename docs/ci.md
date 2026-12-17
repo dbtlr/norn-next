@@ -2,8 +2,9 @@
 
 Ordinary functional tests remain required on pull requests, including doctests and
 feature-enabled host cases. Stable counts and structure are correctness evidence.
-Clocks and trends use nightly and dispatch-only measurement lanes under
-[ADR 0004](decisions/0004-two-tier-measurement-and-authored-baselines.md).
+Clocks and trends use scheduled and dispatched measurement lanes under
+[ADR 0055](decisions/0055-stable-releases-require-regression-and-soak-evidence-for-the-exact-source.md),
+which also names the evidence a stable release needs.
 
 ## PR and full-regression coverage
 
@@ -96,12 +97,8 @@ The dormant pinned-candidate soak/certification campaign (`certify.yml`,
 retired; the workspace boundary architecture gate (`norn-testkit --test architecture`)
 remains required on every PR and nightly run.
 
-`serve-soak.yml` is a separate `workflow_dispatch`-only real-process evidence
-run. Its lane-script step enables `counters,induced-failure` and runs the
-ignored `serve_soak` target for 3,600 seconds. The 90-minute job guard covers
-compilation and attachment as well as load. Local runs can override
-`NORN_SOAK_DURATION_SECS`. The one-watch `stream=fails` dose and its seam record
-prove recovery occurred.
+`serve-soak.yml` is the separate hour-long real-process soak, described under
+[The serving soak](#the-serving-soak).
 
 Fault, counter, and memory cases live in ignored lane targets adopted wholesale
 through `lane-suite.sh` with the features each target needs. Exact macOS native
@@ -221,6 +218,84 @@ Verify all of the following before accepting release evidence:
 The full matrix includes all build, lint, documentation and architecture checks;
 PR merge-ref results are not substituted for exact-candidate evidence.
 
+A stable release also needs a qualifying hour of the serving soak for the same
+candidate; see [The serving soak](#the-serving-soak). The two runs are independent
+and may run concurrently.
+
+## The serving soak
+
+`serve-soak.yml` runs the ignored `serve_soak` target for 3,600 seconds: one real
+`norn serve` built with `counters,induced-failure` works the ≥5k `soak` profile
+under file churn and MCP reads, with one `stream=fails` watcher dose that it must
+recover from. The instrumented host is evidence about the source, never about a
+distributed executable, and it is Linux and glibc only. The 90-minute job guard
+is a runaway bound over compilation, attachment and the hour of load. Local runs
+can shorten the load with `NORN_SOAK_DURATION_SECS`; such a run never qualifies.
+
+It starts two ways:
+
+- **Scheduled canary.** At 03:43 UTC daily, the `select canary commit` job takes
+  the commit the schedule captured from main and asks the API for this
+  workflow's completed runs of it. When the latest attempt of one of them holds
+  a completed `serve soak` job whose `MCP real process soak` step passed or
+  failed, the canary skips that commit. A skipped run supplies no evidence.
+  Compilation and attachment happen inside that step, so their failures also
+  count as failed attempts. Diagnose a failure and dispatch the commit again
+  when ready. A failure before the step, a missed schedule, a cancelled or
+  timed-out soak, or a skipped step leaves the commit due at the next check
+  if main has not moved. Runs
+  of the workflow from before this contract named their job `serve-soak` and do
+  not count. Neither result gates a pull request or a nightly.
+- **Manual dispatch.** A dispatch always soaks, and its required `candidate`
+  input asserts the exact commit as in full regression; it never selects a
+  different checkout. A mismatched candidate fails the `select` job, so it never
+  counts as a tested commit:
+
+  ```sh
+  gh workflow run serve-soak.yml --ref <branch-or-tag> -f candidate=<full-candidate-sha>
+  ```
+
+One scheduled check runs at a time and GitHub may replace a pending one; each
+dispatched candidate has a concurrency group of its own, so a canary never
+replaces a release request.
+
+`.github/scripts/serve-soak.py` holds the contract. Both jobs refuse a checkout,
+event, workflow and candidate that disagree on the full SHA. After the soak
+step the job attempts to record evidence even on failure. A cancellation or
+timeout can prevent recording or uploading it.
+
+`evidence.json` carries the schema version, suite contract `serve-soak-v1`,
+identity receipt, job, run ID, attempt, event, repository ID, workflow ref and
+path, declared features, OS, architecture and step outcome. The test prints a
+`soak_evidence` line before judging the final limits. It includes configured and
+actual load seconds, ticks, warm reads and successful warm calls, recoveries and
+dose hits, null readings, peak and high water above the null, four quarter means,
+slope and whether it was judged, initial, peak and final descriptors, descriptor
+growth, final-write settle time and the corresponding limits. An earlier abort
+can leave the measurements null. The job uploads `serve-soak-<attempt>` with the evidence, the
+identity receipt and the full log for 90 days. Its last step verifies the
+evidence, so a run that does not qualify fails even when the test step passed.
+
+To use a soak as release evidence, find the run for the candidate and confirm
+that its latest attempt concluded success with a successful `serve soak` job,
+then download that attempt's artifact and verify it:
+
+```sh
+gh run list --workflow serve-soak.yml --json databaseId,headSha,event,attempt,status,conclusion,url
+gh run view <run-id> --json headSha,attempt,jobs,conclusion,url
+gh run download <run-id> --name serve-soak-<attempt> --dir <evidence-directory>
+python3 .github/scripts/serve-soak.py verify <evidence-directory>/evidence.json \
+  --candidate <full-candidate-sha> --run-id <run-id> --attempt <attempt> \
+  --repository-id <repository-id>
+```
+
+Verification refuses evidence for another commit, run, attempt or repository, a
+job or workflow other than this one, a step outcome other than success, a
+configured or actual load under 3,600 seconds, an unjudged slope, a dose that did
+not fire exactly once or produced no recovery, a missing measurement, and any
+reading above the limit recorded beside it. A run whose soak job was skipped has
+no artifact and supplies nothing. Expired evidence needs a new dispatch.
+
 ## Failure response and adoption
 
 Ordinary full-regression failures block releases and require a tracked, owned fix.
@@ -228,7 +303,8 @@ Unrelated feature merges may continue after their own required checks pass.
 Confirmed corruption, loss of authored bytes or violated write/refusal safety can
 stop merges; triage records that classification and what clears it. Diagnose red
 runs before rerunning. A runner failure or missed nightly supplies no positive
-regression evidence. Repairs may dispatch a full run immediately.
+regression evidence. A failed serving soak is triaged the same way: it blocks a
+stable release of its commit and gates no nightly. Repairs may dispatch a full run immediately.
 
 The `main` ruleset requires these checks:
 

@@ -27,10 +27,12 @@ document's concern; the comments in `.github/workflows/` are the in-repo operati
 Ordinary functional coverage and cheap structure checks gate per PR, alongside focused
 macOS native contracts and the folding-root spelling bar. Dedicated counter, memory,
 fault and compiled-audit lanes run in full nightly/manual regression. **Clocks and trends
-live in the soak lane and never fail a pull request.** [CI coverage](ci.md)
-defines candidate identity, release verification and failure response. [ADR
-0004](decisions/0004-two-tier-measurement-and-authored-baselines.md) records why evidence
-kind, rather than observed runtime, owns that division. A review-held judgment has no lane
+live in the scheduled and dispatched measurement lanes, the hour-long serving soak among
+them, and never fail a pull request.** [CI coverage](ci.md) defines candidate identity,
+release verification and failure response. [ADR
+0055](decisions/0055-stable-releases-require-regression-and-soak-evidence-for-the-exact-source.md)
+records why evidence kind, rather than observed runtime, owns that division, and which
+evidence a stable release needs. A review-held judgment has no lane
 at all, which is why each section says so where it applies — a review-held invariant rots
 quietly.
 
@@ -52,36 +54,33 @@ The invariant is *measured*, not asserted:
   residency, and one whose mappings are not wholly resident fails. In-process, a separate
   bar holds a null child's peak above its code, the fixed cost of a host and an empty
   attach. The attach and read pairs carry a byte bar on the larger profile's peak above
-  the smaller's. The soak lane's ceilings are still whole-process peaks.
-- The scheduled soak lane records three peak-memory readings each run, and they
-  are separate gates with separate ceilings. One is what generating the ≥5k
-  profile's tree costs, and its ceiling is authored. The second is the host's
-  own: the highest resident set the load's process reaches while working that
-  tree, sampled from the moment the attachment is ready, so it is the peak the
-  hour sustains and not the attach's. **The third covers the attach and the
-  heal**, which are ahead of that first sample and which the full-regression attach
-  ceiling bars only at 2k: the kernel's high-water mark for the whole run, read
-  once when the load ends, so it answers for the run from its first instruction
-  rather than for the ticks a sampler happened to take — the first attach, its
-  heal, and the deliberate recovery's re-attach alike. That third reading is
-  the Linux measurement lane's, which is the lane that gates, because the mark
-  is published there beside the resident set the samples come from. Each
-  ceiling is authored off calibration runs of the scheduled lane per [ADR
-  0007](decisions/0007-authored-measurement-thresholds.md), and the
-  qualification ledger refuses a qualifying verdict while any named exit bar
-  sits unauthored — so a lane running under an unauthored ceiling records its
-  readings without its green runs counting toward lockdown's five. Every named
-  exit bar is authored: the high-water ceiling is 40 MiB, read off three
-  hour-long hosted runs whose mark equalled the sampled peak in each. A
+  the smaller's.
+- The serving soak (`serve-soak.yml`) records two peak-memory readings each run
+  on a real `norn serve` working the ≥5k profile's tree, both above the least of
+  three null servers, and they are separate gates with separate ceilings. The
+  first is the host's own: the highest anonymous memory, resident or swapped,
+  the process reaches while working that tree, sampled from the moment the
+  attachment is ready, so it is the peak the hour sustains and not the attach's.
+  **The second covers the attach and the heal**, which are ahead of that first
+  sample and which the full-regression attach ceiling bars only at 2k: the
+  kernel's high-water mark for the whole run, read once when the load ends, so
+  it answers for the run from its first instruction rather than for the ticks a
+  sampler happened to take — the first attach, its heal, and the deliberate
+  recovery's re-attach alike. Each ceiling is authored off a full hosted hour
+  per [ADR 0007](decisions/0007-authored-measurement-thresholds.md), and the
+  run's evidence records each reading beside the ceiling it was judged by, so
+  release verification refuses a run whose readings breach them. A
   baseline moves only by a reviewed edit, and the downward direction of that movement is
   review-held rather than mechanized — nothing here fails a raised baseline, so
   this is a place this section's own rule applies: a review-held invariant rots
   quietly.
 - The mechanized form is a flat-slope requirement, and it runs in the same
-  lane: a host attaches the ≥5k profile's vault and works it under a nightly
-  mixed load while sampling its own resident set, and the run compares the
-  first quartile's mean against the last. That comparison is one the run makes
-  against itself, so no recorded history decides it.
+  lane: the host attaches the ≥5k profile's vault and works it for an hour
+  under file churn and MCP reads while the run samples its anonymous memory,
+  and the run compares the second quarter's mean against the last, leaving the
+  warm-up quarter out. That comparison is one the run makes against itself, so
+  no recorded history decides it. A run shorter than half an hour reports its
+  slope without judging it, and such a run never qualifies as release evidence.
 
 Superlinear payloads are defects, and bounded ones stay bounded on the wire and at rest
 alike — see the [bounded candidate head of 5](#the-crates) in the `norn-wire` membership
@@ -241,7 +240,8 @@ reaches everything it states, and the induced-failure suite reaches every row of
 Each suite below says how. The former dormant pinned-candidate certification harness
 (`certify.yml`, `soak.yml`, `norn-testkit::certification`, `norn-testkit::corpus`, and
 `norn-testkit::regression`) has been retired in favor of the active PR (`ci.yml`) and
-nightly (`regression.yml`) suites plus `serve-soak.yml`.
+nightly (`regression.yml`) suites plus `serve-soak.yml`, the hour-long serving soak that
+runs as a scheduled canary on changed main and by dispatch on an exact candidate.
 
 Rung 1 is the **churn suite**'s — bursts, atomic replaces, branch flips, mid-mutation
 edits — whose bar is convergence-to-equivalence with a from-scratch build. Its settle
@@ -321,10 +321,9 @@ compare against, and that walk is inside every reading, so the ceiling says the 
 finishes inside one vault walk with headroom: at 5 seconds the smallest regression it
 catches is about 3.5 seconds on the slowest observed runner and about 4.2 on the fastest.
 The constant's safety rationale states why three times the widest leg is the multiple. Deriving the census from the workload script instead of walking it is what sharpens
-the bar, and re-authoring the value is part of that change. Un-authoring a ceiling back to
-`None` is the recalibration state, and the ledger's exit-bar registry names every bar, which
-types every run taken under an unauthored one non-qualifying so a calibration window never
-counts toward lockdown's five.
+the bar, and re-authoring the value is part of that change. Setting the ceiling to
+`None` for recalibration prevents the serving soak from qualifying. The test
+requires an authored settle ceiling before it can report a passing run.
 
 Rungs 2 and 3 are the **induced-failure suite**'s, whose fault lane runs in full
 nightly/manual regression. The unreadable-document and unreadable-subtree lockdown
@@ -1698,8 +1697,8 @@ Two mechanisms carry trust, and both are contract:
   changes neither trust nor the refusal vocabulary.
 
 Their pairing makes fidelity observable: watcher misses are reported in vault status.
-Capturing the comparison telemetry in the soak lane remains deferred until that lane is
-revived. The rolling heal does not depend on the soak lane.
+The serving soak does not capture the comparison telemetry; that capture remains
+deferred. The rolling heal does not depend on the soak lane.
 
 **Hash authority.** Only a content hash concludes "unchanged" **about a document** — anywhere
 in the system. A stat fingerprint may prioritize work or raise suspicion; it may never
@@ -1718,8 +1717,8 @@ Fidelity telemetry and hash authority sit in different lanes. Detection-to-conve
 the [churn suite](#2-the-heal-ladder)'s bar — convergence-to-equivalence with a
 from-scratch build, which a watcher that under-reports fails — and that bar binds today:
 the suite runs the warm path per pull request, and a report a watcher never made is a
-census that never converges. Watcher-miss counts are status facts. Comparing their trend belongs to the dormant soak
-lane and never fails a pull request. The rolling-heal correctness and work-counter tests
+census that never converges. Watcher-miss counts are status facts. Comparing their trend belongs to the soak lane, which
+does not record it yet, and never fails a pull request. The rolling-heal correctness and work-counter tests
 run per pull request through the whole-package feature-enabled host job. Hash
 authority itself is **review-held**: no lint or suite yet forbids a stat comparison from
 reaching a conclusion, so the invariant holds by review until one binds it, which is exactly
@@ -1761,7 +1760,7 @@ contract.
 | `norn-client` | **Everything outside the host** — argv → wire params; loopback routing to the channel endpoint `norn-config` resolves — the channel default or `config.toml`'s `[endpoint]`, or a `--port` or `--config` for one invocation — with no endpoint file and no discovery handshake; the token read via `norn-config`; the hello, run as the first exchange of every connection it opens and verified before it sends a bearer; auto-launch (connect-or-spawn of `norn serve` with the auto-launch marker — the same artifact's one host entry point, always a separate process — dialing again after a lost launch race); projections of wire reports onto `norn-console` conventions; the stdio-MCP shim (JSON-RPC framing only; the MCP rendering lives in `norn-mcp`; every connection it reopens runs the hello again); the token commands (`norn token add`, `list` and `revoke`), each a request to the host, which mints, on the native route only; and the machine-local verbs: self-update (which takes over an older auto-launched host and asks for an older explicit one to be restarted), service install (whose unit runs `norn serve` and touches no token), `completions`, `manpage`. The CLI provides `serve`, the document reads `find`, `search`, `get`, `describe`, grouped `count` and `validate`, the [document plan commands](#cli-plan-approval-and-recovery), the eight vault management commands described below, [`doctor`](#cli-doctor), and the [token commands](#the-endpoint-the-bearer-token-and-the-hello), over the connection lifecycle described in [Connecting, launching and waiting](#connecting-launching-and-waiting): auto-launch, re-dial, progress checks, the stall interval and `--timeout`. The client declares them in one Rust Loom grammar, translates inputs directly to wire types and projects answers through `norn-console`. It also provides `mcp`, the [stdio MCP bridge](#the-stdio-mcp-bridge). The other client commands are still to come. Its third-party dependencies for the hello — the random source its nonce is drawn from (`getrandom`), the HMAC it checks (`hmac` over the workspace's `sha2`), and the HTTP client stack it dials over, hyper 1's low-level `client::conn::http1` on tokio with `hyper-util` and `http-body-util`, one connection per dial and no pool — are declared with a rationale in its manifest; they are not workspace edges. | The always-routed enforcement seam (see boundary invariant 1). |
 | `norn` (bin) | **Composition root only** — wires `norn-serve` and `norn-client` into the single shipped artifact. `norn-client` parses argv; a `serve` command is handed to `norn-serve`'s entry, which runs the host process in this process — a process entry, not a request — and every other command runs in `norn-client`. The two crates share no type, so the parsed `serve` arguments cross here field by field. Its build script captures the build identity — the package version and the source commit, `-dirty` when the work tree had changes, `+unknown` without git — which the bin hands to `norn-serve` as a string for `norn-serve` to wrap in `norn-wire`'s `BuildIdentity`; `norn-client` takes it the same way once the CLI's dialer compares the hello's build. Its `counters` feature turns on `norn-serve/counters`, so a test or nightly build of the binary serves the counters route; a shipped build leaves it off. Its `induced-failure` feature forwards to `norn-serve` so process tests can hold an apply at a write stage, pause after directory resolution or exercise test migration steps. Shipped builds leave it off. | Distribution: one artifact for self-update, service install and auto-launch alike, each of which runs `norn serve`. |
 | `norn-fixtures` (dev) | **The deterministic vault generator** — the same `(profile, seed)` produces the same tree, byte for byte, up to the filesystem's own filename normalization. Six realism knobs: body-length distribution, ambiguity-class size `k`, link density, directory shape (tree depth and fan-out, root placement, placement skew, leaf-name shape), non-Markdown clutter, symbolic links by species (in-vault file, in-vault directory, dangling, outbound); heading density is a field of body shape, and document count is the profile's own scale. A profile asking for symbolic links **refuses to generate** where one cannot be created — asked of the build before the target is touched, and of the filesystem under the output directory before the tree is written — rather than emitting a tree without them. Self-contained leaf; its writer is its own. See [ADR 0002](decisions/0002-fixture-determinism-and-calibration.md). | Shared by tests, per-PR gates, and the soak lane; never ships. Writing temp trees is its job, so (with testkit) it holds use-site allows for the filesystem rule. |
-| `norn-testkit` (dev) | **Assertion helpers and harness scaffolding** — counter, `EXPLAIN`, work-bar and size-independence assertions; the two-store equivalence comparator and the operational-validity leg beside it, with the fidelity seam a comparison's verdict is recorded through; the derived-rows digest a pinned corpus derived from zero is held to beside the derivation version; the churn driver, whose seeded workload families a host suite applies to a live tree; corpus activation gating; regression-registry loading and its dormancy gate; the Layer 2 certification machinery — the case inventory and its reconciliation, the suite-manifest digest, the reader that turns a lane's suite logs into a record's case lines, and the qualification record's type; the architecture gate; the build-subject guard, whose build script records testkit's own OPT_LEVEL and effective rustflags as the workspace proxy and whose runtime scan refuses profile and optimization overrides. It also owns the non-shipping `norn-process` command. That command registers one development process group before it releases the workload and removes the group on every controlled end. Suites execute as integration tests in the crates they exercise, and a suite whose subject is workspace-wide data lives with that data in the `norn` bin package: the argv corpus, which additionally needs the built binary cargo only makes reachable there, the regression registry, and the certification inventory. | Enforcement machinery lives once: helpers here, suites with the subjects they exercise. |
+| `norn-testkit` (dev) | **Assertion helpers and harness scaffolding** — counter, `EXPLAIN`, work-bar and size-independence assertions; the two-store equivalence comparator and the operational-validity leg beside it, with the fidelity seam a comparison's verdict is recorded through; the derived-rows digest a pinned corpus derived from zero is held to beside the derivation version; the churn driver, whose seeded workload families a host suite applies to a live tree; the architecture gate; the build-subject guard, whose build script records testkit's own OPT_LEVEL and effective rustflags as the workspace proxy and whose runtime scan refuses profile and optimization overrides. It also owns the non-shipping `norn-process` command. That command registers one development process group before it releases the workload and removes the group on every controlled end. Suites execute as integration tests in the crates they exercise, and a suite whose subject is workspace-wide data lives with that data in the `norn` bin package: the argv corpus, which additionally needs the built binary cargo only makes reachable there. | Enforcement machinery lives once: helpers here, suites with the subjects they exercise. |
 | `norn-workspace-hack` (dev) | **Development feature-unification crate** — an empty library whose off-by-default `unify` feature declares the third-party target and build/proc-macro features unified across `cargo test --workspace`. Referenced only from `[dev-dependencies]`, with zero workspace edges and zero default dependencies, so shipped builds and `--lib` checks activate nothing from it. | Eliminates zero-edit Cargo feature-unification rebuilds between `--workspace` and `-p <crate>` test invocations without polluting shipped `[dependencies]` or `[workspace.dependencies]`. |
 
 Two membership rules deserve emphasis because they are the ones most often eroded by
@@ -2057,7 +2056,7 @@ membership rule binds.
 | `norn-embed` | *Reserved.* The opt-in weight fetch and load, which is not built; the crate reaches no filesystem today |
 | `norn-host` | Its suites' scaffolding, which is the whole of the crate's contact today: generated trees, subprocess probes, and fixtures impersonating external editors and retargets. *Reserved* beside it: the one-shot legacy-cache janitor, which is not built |
 | `norn-client` | Machine-local inputs include reading an explicit plan file and checking that an unregistered working directory exists before offering setup. The host owns vault admission and all schema access. Self-update binary replacement and service-unit install remain reserved. |
-| `norn-fixtures`, `norn-testkit` (dev) | Temp trees and harness scaffolding: generated and scratch trees, the Obsidian link probe installed into a vault a person names on the command line or into a scratch tree, the sandbox a process case runs in and the artifact installed into it, this crate's own cross-process lease file, one owner-only process-registry file per supervised run, the process reaper's lock and append-only audit file, the run's output files and the job-summary file a workflow names, and the workspace's own files a gate is the reader of — `clippy.toml`, this document, the regression registry and the corpus data, Cargo configuration files inside the workspace and outside it (workspace ancestors and Cargo home) read by the build-subject guard, and the workspace's own files the suite-manifest digest closes over — the lane, toolchain and lockfile bytes, the certification suites, the recorded baselines and the qualification rules — plus the case probe a qualification record's platform facts are read from, and kernel state under `/proc` (process identity and boot id, recovery counts, cleanup's group-member scan, this process's own executable and descriptor listing, and the host's processor ticks) |
+| `norn-fixtures`, `norn-testkit` (dev) | Temp trees and harness scaffolding: generated and scratch trees, the Obsidian link probe installed into a vault a person names on the command line or into a scratch tree, the sandbox a process case runs in and the artifact installed into it, this crate's own cross-process lease file, one owner-only process-registry file per supervised run, the process reaper's lock and append-only audit file, the run's output files and the job-summary file a workflow names, and the workspace's own files a gate is the reader of — `clippy.toml`, this document, and Cargo configuration files inside the workspace and outside it (workspace ancestors and Cargo home) read by the build-subject guard — and kernel state under `/proc` (process identity and boot id, recovery counts, cleanup's group-member scan, this process's own executable and descriptor listing, and the host's processor ticks) |
 
 Two notes on that table:
 
@@ -6172,11 +6171,10 @@ Four contracts inside that flow carry weight:
 - [`glossary.md`](glossary.md) — canonical project-specific language, organized by concept
   rather than by the task, ADR, or contract that introduced it.
 - `.github/workflows/` — the CI lanes: ordinary functional PR/main coverage and focused
-  native contracts in `ci.yml`, and full nightly/manual regression in `regression.yml`;
-  clocks trend in the scheduled
-  tier, and that tier's two jobs — the Linux measurement lane and the macOS certification
-  lane — each run the certification cases and emit the qualification record they leave
-  behind. Lane tables and workflow guards hold ignored fault, audit, counter and memory
+  native contracts in `ci.yml`, full nightly/manual regression in `regression.yml`, and
+  the hour-long serving soak in `serve-soak.yml`, a scheduled canary on changed main and a
+  dispatch on an exact candidate, whose job records its identity, outcome and
+  measurements as evidence through `.github/scripts/serve-soak.py`. Lane tables and workflow guards hold ignored fault, audit, counter and memory
   cases to their adopters. Every PR and full-regression suite step runs through
   `.github/scripts/flake-tripwire.sh`, which matches a failing run's output against the
   ruled-on entries in `.github/flake-ledger` and writes each match into the run as an
@@ -6188,11 +6186,3 @@ Four contracts inside that flow carry weight:
   that breached both is not cleared by its starved probe: the work-bound breach is its own
   reading, so the run's class-A annotations and summary blocks all say it is not a
   non-qualifying evidence source.
-- `crates/norn-testkit/src/certification/` — the Layer 2 certification machinery: the
-  inventory of required cases and the table of trust-transition arms nothing reaches at the
-  production path — empty as it stands, and kept as the shape the next one arrives in — the
-  suite-manifest digest, the reader that turns a lane's suite logs into case lines, the
-  host-health preflight that decides whether a machine is an evidence source, and the
-  qualification record with the validator a campaign counts through. What makes a run qualifying is stated there in code; the suite that holds
-  the inventory to the built suites, prints the unreached arms, and pins what the digest
-  covers is `crates/norn/tests/certification.rs`.
