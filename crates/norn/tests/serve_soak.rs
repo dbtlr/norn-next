@@ -1,6 +1,6 @@
 //! A real serving process under bounded file churn and MCP reads.
-// The dose is mandatory on this lane; its runner rejects an empty build if
-// either feature is omitted, as the library soak's runner does.
+// The dose is mandatory. The lane runner rejects a build that runs no tests
+// because either required feature was omitted.
 #![cfg(all(feature = "counters", feature = "induced-failure", target_os = "linux"))]
 #![allow(clippy::disallowed_methods)] // Isolated generated fixture and owned child /proc readings.
 
@@ -22,7 +22,7 @@ use support::{Fixture, free_port};
 // caches and the allocator filled, then by 1.46 MB between the second and last
 // quarters' means (19,548,282 and 21,008,733 bytes: 1075 per mille). The slope
 // therefore compares the last quarter with the second, leaving the warm-up
-// quarter out, and its ceiling is the library soak's 1150 per mille, twice the
+// quarter out, and its ceiling is 1150 per mille, twice the
 // growth this run showed. A run shorter than SOAK_SLOPE_MIN_SECS cannot
 // separate warm-up from growth, so it reports its slope without judging it.
 const SOAK_PEAK_RSS_CEILING_BYTES: u64 = 36 * 1024 * 1024;
@@ -367,22 +367,20 @@ fn mcp_process_soak() {
         tick += 1;
         std::thread::sleep(Duration::from_secs(1));
     }
+    let load_secs = began.elapsed().as_secs();
     assert!(
         recovering.is_none(),
         "recovery remained in flight at the end"
     );
-    if dose {
-        let records = std::fs::read_to_string(&hits).expect("the stream dose fired");
-        assert_eq!(
-            records
-                .lines()
-                .filter(|line| line.contains("seam=norn-fs/watch stage=stream answer=fails"))
-                .count(),
-            1,
-            "{records}"
-        );
-        assert!(recoveries >= native_bars::SOAK_RECOVERY_DOSE);
-    }
+    // Counted, not asserted, here: the summary below records the actual dose
+    // whether or not it held, and the judgments after it refuse a wrong one.
+    let dose_hits = std::fs::read_to_string(&hits).map_or(0, |records| {
+        eprintln!("dose records:\n{records}");
+        records
+            .lines()
+            .filter(|line| line.contains("seam=norn-fs/watch stage=stream answer=fails"))
+            .count()
+    });
     eprintln!("recoveries={recoveries} successful_warm_calls={warm_calls}");
     let stopped = Instant::now();
     // Prove reconciliation saw the last write, rather than measuring an idle watcher.
@@ -391,11 +389,85 @@ fn mcp_process_soak() {
         let answer = call(port, &bearer, "get", get(&target));
         answer.to_string().contains(&format!("Churn {}", tick - 1))
     });
-    assert!(
-        stopped.elapsed()
-            <= native_bars::SOAK_SETTLE_CEILING.expect("the native settle bar is authored"),
-        "settle exceeded five seconds"
+    let settle = stopped.elapsed();
+    let settle_ceiling =
+        native_bars::SOAK_SETTLE_CEILING.expect("the native settle bar is authored");
+    let quarter = slope_samples.len() / 4;
+    assert!(quarter > 0);
+    let mean = |samples: &[u64]| samples.iter().sum::<u64>() / quarter as u64;
+    // The memory trend by quarter. The last quarter is the tail, so a sample
+    // count that is not a multiple of four leaves out middle samples only.
+    let quarters = [
+        mean(&slope_samples[..quarter]),
+        mean(&slope_samples[quarter..2 * quarter]),
+        mean(&slope_samples[2 * quarter..3 * quarter]),
+        mean(&slope_samples[slope_samples.len() - quarter..]),
+    ];
+    // The second quarter, not the first: the first is warm-up.
+    let (first, last) = (quarters[1], quarters[3]);
+    let slope = last * 1000 / first.max(1);
+    let peak = *rss.iter().max().unwrap();
+    let hwm = memory(pid, "VmHWM:").saturating_sub(null_hwm);
+    let growth = descriptors.last().unwrap().saturating_sub(descriptors[0]);
+    let initial_fds = descriptors[0];
+    let retention =
+        native_bars::SOAK_QUIESCENT_FD_RETENTION.expect("the native retention bar is authored");
+    // Keep the last observation even on a breach so the failed hour retains
+    // its measurements. Judge that same sample after emitting the summary.
+    let deadline = Instant::now() + support::START_WITHIN;
+    let final_fds = loop {
+        let observed = fds(pid);
+        if observed <= initial_fds + retention || Instant::now() >= deadline {
+            break observed;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    eprintln!(
+        "soak duration={duration} ticks={tick} warm_reads={warm_reads} null_rss={null_rss} null_hwm={null_hwm} peak={peak} hwm={hwm} first={first} last={last} slope_per_mille={slope} fd_growth={growth}"
     );
+    // The one machine-read summary of this hour, printed before any limit is
+    // judged so a failing run keeps its measurements. serve-soak.yml records
+    // the last such line as evidence (.github/scripts/serve-soak.py), and the
+    // limits travel with it so the evidence is judged by this suite's bars.
+    eprintln!(
+        "soak_evidence {}",
+        json!({
+            "configured_duration_secs": duration,
+            "load_secs": load_secs,
+            "ticks": tick,
+            "warm_reads": warm_reads,
+            "warm_calls": warm_calls,
+            "recoveries": recoveries,
+            "dose_hits": dose_hits,
+            "null_rss_bytes": null_rss,
+            "null_hwm_bytes": null_hwm,
+            "peak_rss_above_null_bytes": peak,
+            "high_water_above_null_bytes": hwm,
+            "quarter_mean_bytes": quarters,
+            "slope_per_mille": slope,
+            "slope_judged": duration >= SOAK_SLOPE_MIN_SECS,
+            "initial_descriptors": initial_fds,
+            "peak_descriptors": descriptors.iter().max(),
+            "final_descriptors": final_fds,
+            "descriptor_growth": growth,
+            "settle_ms": u64::try_from(settle.as_millis()).unwrap_or(u64::MAX),
+            "limits": {
+                "peak_rss_above_null_bytes": SOAK_PEAK_RSS_CEILING_BYTES,
+                "high_water_above_null_bytes": SOAK_HIGH_WATER_RSS_CEILING_BYTES,
+                "slope_per_mille": SOAK_RSS_SLOPE_PER_MILLE,
+                "slope_min_secs": SOAK_SLOPE_MIN_SECS,
+                "descriptor_growth": native_bars::SOAK_FD_GROWTH_ALLOWANCE,
+                "quiescent_descriptor_retention": retention,
+                "settle_ms": u64::try_from(settle_ceiling.as_millis()).unwrap_or(u64::MAX),
+                "recovery_dose": native_bars::SOAK_RECOVERY_DOSE,
+            },
+        })
+    );
+    if dose {
+        assert_eq!(dose_hits, 1, "the stream dose fired once");
+        assert!(recoveries >= native_bars::SOAK_RECOVERY_DOSE);
+    }
+    assert!(settle <= settle_ceiling, "settle exceeded five seconds");
     let before = counters(port, &bearer);
     call(port, &bearer, "find", find());
     let after = counters(port, &bearer);
@@ -403,27 +475,9 @@ fn mcp_process_soak() {
         after["host.jobs.documents_derived"],
         before["host.jobs.documents_derived"]
     );
-    let quarter = slope_samples.len() / 4;
-    assert!(quarter > 0);
-    // The second quarter, not the first: the first is warm-up.
-    let first = slope_samples[quarter..2 * quarter].iter().sum::<u64>() / quarter as u64;
-    let last = slope_samples[slope_samples.len() - quarter..]
-        .iter()
-        .sum::<u64>()
-        / quarter as u64;
-    let slope = last * 1000 / first.max(1);
-    let peak = *rss.iter().max().unwrap();
-    let hwm = memory(pid, "VmHWM:").saturating_sub(null_hwm);
-    let growth = descriptors.last().unwrap().saturating_sub(descriptors[0]);
-    let initial_fds = descriptors[0];
-    support::eventually("soak quiescent descriptors", || {
-        fds(pid)
-            <= initial_fds
-                + native_bars::SOAK_QUIESCENT_FD_RETENTION
-                    .expect("the native retention bar is authored")
-    });
-    eprintln!(
-        "soak duration={duration} ticks={tick} warm_reads={warm_reads} null_rss={null_rss} null_hwm={null_hwm} peak={peak} hwm={hwm} first={first} last={last} slope_per_mille={slope} fd_growth={growth}"
+    assert!(
+        final_fds <= initial_fds + retention,
+        "quiescent descriptors: {final_fds} after starting at {initial_fds}, allowance {retention}"
     );
     assert!(growth <= native_bars::SOAK_FD_GROWTH_ALLOWANCE);
     assert!(peak <= SOAK_PEAK_RSS_CEILING_BYTES);

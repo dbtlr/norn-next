@@ -1,4 +1,4 @@
-# Complete active regression coverage; separate from the dormant soak campaign.
+# Full regression runs independently of the serving soak in serve-soak.yml.
 # Dedicated deep lanes run here beside complete ordinary functional coverage.
 # Every job tests the captured workflow commit. The optional input asserts its
 # identity rather than choosing a different checkout. See docs/ci.md.
@@ -177,11 +177,9 @@ jobs:
   # the full build job reaches three of them. norn-fs and norn-store each turn their
   # own on through a self dev-dependency, and norn-store forwards it to norn-db,
   # so those crates' lockdown and environment suites run there already.
-  # norn-host's is a feature a caller asks for, and nothing there asks: its
-  # crash-convergence proof (kill_recovery.rs), its lockdown suite and its soak
-  # load (host_soak.rs, whose case the scheduled lane runs) are whole files
-  # behind it and compile to zero tests without it. This job is scoped to that
-  # crate for that reason. Its ordinary package run is followed by explicit
+  # norn-host requires explicit activation. Without it, kill_recovery.rs
+  # and the lockdown suite compile to zero tests. This job enables the
+  # feature for that crate and follows the ordinary package run with explicit
   # fault-lane runs, since lockdown and kill_recovery are now ignored by a
   # plain package run. Keeping this job independent of the full build job
   # preserves its evidence even when another job fails.

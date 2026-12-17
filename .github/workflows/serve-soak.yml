@@ -1,17 +1,114 @@
+# The real serving soak: one instrumented Linux host for an hour under file
+# churn, MCP reads and one induced watcher failure. The scheduled canary soaks
+# changed main; a manual dispatch soaks one exact candidate for release
+# evidence. Neither gates a pull request or a nightly. See ADR 0055 and
+# docs/ci.md. Workflow inputs reach scripts only through the environment, and
+# serve-soak.py validates every one before use.
 name: serve soak
+run-name: Serve soak ${{ inputs.candidate || github.sha }}
+
 on:
+  schedule:
+    - cron: '43 3 * * *'
   workflow_dispatch:
-permissions:
-  contents: read
+    inputs:
+      candidate:
+        description: Expected full commit SHA; select the workflow branch or tag separately.
+        type: string
+        required: true
+
+permissions: {}
+
+# A scheduled check waits behind a running one; GitHub may replace it while
+# pending, and the next check then owes the same commit. A dispatch has a group
+# of its own, so a scheduled check never replaces a release request.
+concurrency:
+  group: ${{ github.event_name == 'schedule' && 'serve-soak-canary' || format('serve-soak-dispatch-{0}', inputs.candidate) }}
+  cancel-in-progress: false
+
+env:
+  NORN_SOAK_CANDIDATE: ${{ inputs.candidate || github.sha }}
+  NORN_SOAK_EVENT_SHA: ${{ github.sha }}
+  NORN_SOAK_WORKFLOW_SHA: ${{ github.workflow_sha }}
+
 jobs:
-  serve-soak:
+  # Decides before any runner spends an hour: a scheduled check skips a main
+  # commit a completed soak job already tested, passed or failed, and owes one
+  # that was missed or cancelled. A dispatch always runs, but a mismatched
+  # candidate fails here, so it never counts as a tested commit.
+  select:
+    name: select canary commit
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check candidate identity
+        run: python3 .github/scripts/serve-soak.py identity "$RUNNER_TEMP/identity.json"
+      - name: Read completed soaks of this commit
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/serve-soak.py history --repository "$GITHUB_REPOSITORY" --candidate "$NORN_SOAK_CANDIDATE" > "$RUNNER_TEMP/history.json"
+      - name: Decide
+        id: decide
+        run: python3 .github/scripts/serve-soak.py decide --event "$GITHUB_EVENT_NAME" --candidate "$NORN_SOAK_CANDIDATE" --repository-id "$GITHUB_REPOSITORY_ID" --history "$RUNNER_TEMP/history.json" >> "$GITHUB_OUTPUT"
+
+  # The job name is the identity serve-soak.py counts; keep it unique here.
+  soak:
+    name: serve soak
+    needs: select
+    if: needs.select.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    # A runaway bound over compilation, attachment and the hour of load.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check candidate identity
+        id: identity
+        run: |
+          mkdir -p "$RUNNER_TEMP/soak"
+          python3 .github/scripts/serve-soak.py identity "$RUNNER_TEMP/soak/identity.json"
       - name: Show repository toolchain
+        if: steps.identity.outcome == 'success'
         run: rustc --version
       - name: MCP real process soak
+        id: soak
+        if: steps.identity.outcome == 'success'
+        shell: bash
         env:
           LANE_FEATURES: counters,induced-failure
-        run: .github/scripts/lane-suite.sh norn serve_soak --nocapture
+        run: .github/scripts/lane-suite.sh norn serve_soak --nocapture 2>&1 | tee "$RUNNER_TEMP/soak/soak.log"
+      # Preserve partial measurements on failure. A stopped runner may
+      # leave no evidence, which can never qualify a release.
+      - name: Record soak evidence
+        id: record
+        if: always() && steps.identity.outcome != 'skipped'
+        env:
+          NORN_SOAK_OUTCOME: ${{ steps.soak.outcome }}
+          LANE_FEATURES: counters,induced-failure
+        run: python3 .github/scripts/serve-soak.py record --identity "$RUNNER_TEMP/soak/identity.json" --log "$RUNNER_TEMP/soak/soak.log" --output "$RUNNER_TEMP/soak/evidence.json"
+      - name: Upload soak evidence
+        if: always() && steps.record.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: serve-soak-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/soak/evidence.json
+            ${{ runner.temp }}/soak/identity.json
+            ${{ runner.temp }}/soak/soak.log
+          if-no-files-found: error
+          retention-days: 90
+      - name: Verify soak evidence
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
+        run: python3 .github/scripts/serve-soak.py verify "$RUNNER_TEMP/soak/evidence.json" --candidate "$NORN_SOAK_CANDIDATE" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --repository-id "$GITHUB_REPOSITORY_ID"

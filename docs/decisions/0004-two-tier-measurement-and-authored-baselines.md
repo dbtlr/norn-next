@@ -1,5 +1,6 @@
 ---
-status: accepted
+status: superseded
+superseded-by: 0055-stable-releases-require-regression-and-soak-evidence-for-the-exact-source.md
 date: 2026-07-27
 ---
 
