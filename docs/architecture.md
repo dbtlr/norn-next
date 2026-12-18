@@ -18,6 +18,7 @@ none of these questions.
 | Authored documents, vault schema and configuration | These are the inputs. Protect the original files and the author’s formatting. Rebuilding an index gives no permission to rewrite them. |
 | Machine settings, registrations and credentials | The Markdown tree cannot tell us which vaults to serve, which external schema to read or who has access. Keep these decisions separate from rebuildable data. |
 | Current names, headings, fields, links, findings and full-text index | A fresh build over the same readable files and rules is the reference for incremental updates. A parser change can make old rows wrong even when the files are unchanged. |
+| Version-change records | Which build last opened each vault, and what a prepared version change approved or left owing. No database can say whether the build that wrote it has judged it since, so keep these beside the registrations, outside every rebuildable database, where a rebuild cannot erase an obligation. |
 | Semantic embeddings | Keep costly vectors in an independent database. After rebuilding the main index, reuse a compatible vector when its path, body, model and model version still match. Editing only frontmatter leaves the body unchanged. |
 | Evidence of past changes | Today’s files cannot always tell us where a deleted file went. Retained evidence can help repair follow a move. A rebuild can lose that suggestion. A repair must still justify its proposed change against the present vault. |
 | Retained counts | A caller can page through one fixed result while the vault changes. If it expires, the caller starts again. Silently continuing from newer data could skip or duplicate answers. |
@@ -30,6 +31,16 @@ Rebuilding the main index loses no authored work. Discarding an enabled
 engine’s existing embeddings calls for a decision. If the risk cannot be
 assessed because a database is unreadable, the check blocks the switch.
 See [compatibility before a version change](cli.md#check-compatibility-before-a-version-change).
+
+The check is a snapshot, and the files can change before the new build
+starts. So the first build to open a vault after a version change judges
+it again, with its own readers, before it opens either database. A lossless
+change proceeds with a notice. A discard proceeds only on an approval tied
+to that vault, its root and the build it was prepared for. Anything else
+is withheld with its cause, and the other vaults keep serving. Record an
+obligation before switching, and clear it only after a safe open. An
+approval prepared for the next build is never used up by the build still
+serving. See [the first use after a version change](cli.md#the-first-use-after-a-version-change).
 
 ## How a change travels
 
@@ -147,7 +158,7 @@ never require a second parser in the database.
 8. **Limit vault access.** File effects pass through `norn-fs`. Main-index access passes through `norn-store`. The semantic engine owns only its separate database.
 9. **Keep the watcher factual.** It reports possible filesystem changes. The host decides what those changes mean.
 10. **Use one document grammar.** A query, a repair and a rewrite must recognize the same passage through `norn-text`.
-11. **Separate registry storage from registration policy.** `norn-config` owns machine settings, credentials and registry storage. Only the host uses its registry API to decide which vaults are served.
+11. **Separate registry storage from registration policy.** `norn-config` owns machine settings, credentials, registry storage and the version-change records. Only the host uses its registry and version-change APIs to decide which vaults are served and opened.
 12. **Give inference read-only access to committed facts.** The semantic engine reads the store’s change feed and writes its own index. Its predictions cannot determine findings or plans. The embedder sees only text and model inputs.
 13. **Keep protocols outside the host.** The host can explain a refusal without knowing whether the caller speaks HTTP or MCP.
 

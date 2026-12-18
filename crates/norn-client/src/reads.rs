@@ -11,7 +11,7 @@ use loomcli_core::{Context, Error, ValueResult};
 use norn_console::literal;
 use norn_wire::{
     AnswerAdvisory, CandidateHead, ComparedBy, Cursor, ErrorDetail, FieldValue, Moved, RUNG_DEPTH,
-    RungSkipReason, Unsatisfied, VaultAddress, VaultAnswer, Verb,
+    RungSkipReason, TransitionDirection, Unsatisfied, VaultAddress, VaultAnswer, Verb,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -244,7 +244,30 @@ fn advisory_text(advisory: &AnswerAdvisory) -> String {
              matches were absent from this vault snapshot. Retry the search.",
             json!(rung)
         ),
+        AnswerAdvisory::VersionTransition {
+            previous,
+            current,
+            direction,
+            ..
+        } => format!(
+            "This vault was last opened by norn {}; norn {} is {}. The answer comes from an \
+             attachment that has not yet stood ready under this build.",
+            literal(previous),
+            literal(current),
+            direction_phrase(*direction)
+        ),
         other => json!(other).to_string(),
+    }
+}
+
+/// How a build relates to the one that last opened a vault, ending a
+/// sentence about the newer build.
+pub(crate) fn direction_phrase(direction: TransitionDirection) -> &'static str {
+    match direction {
+        TransitionDirection::Upgrade => "an upgrade of it",
+        TransitionDirection::Downgrade => "a downgrade of it",
+        TransitionDirection::SameVersion => "the same version",
+        TransitionDirection::Unknown => "a build that cannot be ordered against it",
     }
 }
 
@@ -346,6 +369,58 @@ mod tests {
                     "27 of 1024",
                     "absent from this vault snapshot",
                     "Retry the search.",
+                ],
+            ),
+            (
+                AnswerAdvisory::version_transition(
+                    "0.1.0+abc",
+                    "0.2.0+def",
+                    TransitionDirection::Upgrade,
+                ),
+                [
+                    "Warning: This vault",
+                    "last opened by norn 0.1.0+abc",
+                    "norn 0.2.0+def is an upgrade",
+                    "stood ready",
+                ],
+            ),
+            (
+                AnswerAdvisory::version_transition(
+                    "0.2.0+abc",
+                    "0.1.0+def",
+                    TransitionDirection::Downgrade,
+                ),
+                [
+                    "Warning: This vault",
+                    "last opened by norn 0.2.0+abc",
+                    "norn 0.1.0+def is a downgrade",
+                    "stood ready",
+                ],
+            ),
+            (
+                AnswerAdvisory::version_transition(
+                    "0.1.0+abc",
+                    "0.1.0+def",
+                    TransitionDirection::SameVersion,
+                ),
+                [
+                    "Warning: This vault",
+                    "last opened by norn 0.1.0+abc",
+                    "is the same version",
+                    "stood ready",
+                ],
+            ),
+            (
+                AnswerAdvisory::version_transition(
+                    "unknown",
+                    "0.1.0+def",
+                    TransitionDirection::Unknown,
+                ),
+                [
+                    "Warning: This vault",
+                    "last opened by norn unknown",
+                    "cannot be ordered",
+                    "stood ready",
                 ],
             ),
         ] {

@@ -296,6 +296,15 @@ mod verbs {
                 params: serde_json::to_value(Verb::TokenRevoke.params_schema()).unwrap(),
                 report: schema_of::<TokenRevokeReport>(),
             },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::TransitionPrepare,
+                params_type: "TransitionRequest",
+                report_type: "TransitionReceipt",
+                report_rows: None,
+                params: serde_json::to_value(Verb::TransitionPrepare.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::TransitionReceipt>(),
+            },
         ]
     }
 
@@ -1237,6 +1246,11 @@ mod schema {
                     "token/unknown-label",
                     "token/last-token",
                     "token/file-unwritable",
+                    "host/transition-ledger-refused",
+                    "vault/transition-withheld",
+                    "host/transition-unapproved",
+                    "serve/report-stale",
+                    "serve/host-unprepared",
                 ])
             );
         }
@@ -1303,6 +1317,11 @@ mod schema {
                     "token/unknown-label",
                     "token/last-token",
                     "token/file-unwritable",
+                    "host/transition-ledger-refused",
+                    "vault/transition-withheld",
+                    "host/transition-unapproved",
+                    "serve/report-stale",
+                    "serve/host-unprepared",
                 ])
             );
         }
@@ -2925,9 +2944,9 @@ mod round_trip {
         Addressing, AdvisoriesOmitted, Advisory, AdvisoryValueType, AmbiguousEnd, Anchor,
         AnswerAdvisory, AnswerReading, AnswerShape, AppliedTarget, ApplyMode, ApplyParams,
         ApplyReport, Attention, AuthorCondition, AuthoredPlan, AuthoredValue, BlockRow, BodyText,
-        BuildStep, CANDIDATE_HEAD, Candidate, CandidateHead, ChangesetOutcome, Citation,
-        CitedFinding, Collection, CollectionPage, CollectionSelector, Column, ComparedBy,
-        ComputedAdvisories, Confidence, ConflictingDefault, ContainerKind, ContentHash,
+        BuildStep, CANDIDATE_HEAD, Candidate, CandidateHead, ChangesetOutcome, CheckFinding,
+        CheckLevel, Citation, CitedFinding, Collection, CollectionPage, CollectionSelector, Column,
+        ComparedBy, ComputedAdvisories, Confidence, ConflictingDefault, ContainerKind, ContentHash,
         ControlFile, ControlFileFailure, CountParams, Cursor, CursorKey, CursorOrderChanged,
         DefaultCandidate, DeleteParams, DescribeParams, Direction, Directory, DoctorRegistryParams,
         DoctorRegistryReport, DocumentEdit, DocumentPath, DocumentPathHead, DocumentRow, Drift,
@@ -2942,23 +2961,24 @@ mod round_trip {
         MalformedLadder, MigrateParams, MigrateReport, MigrationRefusal, ModelIdentity, MoveParams,
         MoveSubject, Moved, NameSet, NewParams, NewSubject, NoProblems, NoRetrievalRung,
         NonFiniteScore, NotReady, Operation, OperationId, OperationKind, Page, PagedRows,
-        PathProblem, PathRuleKind, PlanCondition, PlanDocument, PlanFault, PollBackend, Predicate,
-        Provenance, Published, ReadFailure, ReasonCode, RefusedCheck, RegisterParams,
-        RegisterReport, Registration, RegistryProblem, RegistrySanity, ReloadFailure,
-        ReloadOutcome, ReloadParams, ReloadReport, ReloadStage, RepairAdvisories, RepairAdvisory,
-        RepairParams, RequestBound, RequestPart, RequestScope, RequiredField, RequiredFieldHead,
-        ResolutionTarget, ResolveParams, ResolveReport, ResolvedPlan, Resolves,
-        RewriteWikilinkParams, RollUp, RootIdentity, RuleAllowedPaths, RuleClosedSet, RuleExclude,
-        RuleForbiddenFix, RuleMatch, RuleSet, Rung, RungReport, RungSelection, RungSet,
-        RungSkipReason, SchemaHygiene, SchemaRule, SchemaSource, SchemaViolation, Score,
-        SearchParams, SearchReport, SetParams, Severity, ShapeUse, SidecarRevision, SkipReason,
-        SkippedCandidates, SkippedFinding, Snapshot, Sort, SortKey, Span, SpellingUse,
-        StatusParams, StatusReport, TagRow, TagSource, TagStance, Tally, TargetResult,
-        TotalBelowHead, Transition, TrustState, TypeUse, UnknownPollBackend, UnregisterParams,
-        UnregisterReport, UnresolvedOperation, UnresolvedReason, Unsatisfied, UntrustedReason,
-        VALUE_HEAD_BYTES, ValidateParams, ValidateReport, ValueCandidate, ValueCandidateHead,
-        ValueHead, ValueMap, Variables, VaultAddress, VaultAnswer, VaultChange, VaultName,
-        VaultReplace, VaultRoot, VaultSetParams, VaultSetReport, VaultStatus, Verb, WarmingPhase,
+        PathProblem, PathRuleKind, PendingTransition, PlanCondition, PlanDocument, PlanFault,
+        PlannedWork, PollBackend, Predicate, Provenance, Published, ReadFailure, ReasonCode,
+        RefusedCheck, RegisterParams, RegisterReport, Registration, RegistryProblem,
+        RegistrySanity, ReloadFailure, ReloadOutcome, ReloadParams, ReloadReport, ReloadStage,
+        RepairAdvisories, RepairAdvisory, RepairParams, RequestBound, RequestPart, RequestScope,
+        RequiredField, RequiredFieldHead, ResolutionTarget, ResolveParams, ResolveReport,
+        ResolvedPlan, Resolves, RewriteWikilinkParams, RollUp, RootIdentity, RuleAllowedPaths,
+        RuleClosedSet, RuleExclude, RuleForbiddenFix, RuleMatch, RuleSet, Rung, RungReport,
+        RungSelection, RungSet, RungSkipReason, SchemaHygiene, SchemaRule, SchemaSource,
+        SchemaViolation, Score, SearchParams, SearchReport, SetParams, Severity, ShapeUse,
+        SidecarRevision, SkipReason, SkippedCandidates, SkippedFinding, Snapshot, Sort, SortKey,
+        Span, SpellingUse, StatusParams, StatusReport, TagRow, TagSource, TagStance, Tally,
+        TargetResult, TotalBelowHead, Transition, TransitionDirection, TransitionWithheld,
+        TrustState, TypeUse, UnknownPollBackend, UnregisterParams, UnregisterReport,
+        UnresolvedOperation, UnresolvedReason, Unsatisfied, UntrustedReason, VALUE_HEAD_BYTES,
+        ValidateParams, ValidateReport, ValueCandidate, ValueCandidateHead, ValueHead, ValueMap,
+        Variables, VaultAddress, VaultAnswer, VaultChange, VaultName, VaultReplace, VaultRoot,
+        VaultSetParams, VaultSetReport, VaultStatus, VaultTransition, Verb, WarmingPhase,
         WatcherLossCause, WriteTarget, is_refused_character, is_refused_segment, leaf_stem,
     };
     use serde::de::value::{Error as ValueError, F64Deserializer};
@@ -3098,6 +3118,11 @@ mod round_trip {
             ReasonCode::TokenUnknownLabel,
             ReasonCode::TokenLastToken,
             ReasonCode::TokenFileUnwritable,
+            ReasonCode::HostTransitionLedgerRefused,
+            ReasonCode::VaultTransitionWithheld,
+            ReasonCode::HostTransitionUnapproved,
+            ReasonCode::ServeReportStale,
+            ReasonCode::ServeHostUnprepared,
         ]
     }
 
@@ -3275,6 +3300,32 @@ mod round_trip {
             ErrorDetail::token_unknown_label(norn_wire::TokenLabel::new("laptop").unwrap()),
             ErrorDetail::token_last_token(norn_wire::TokenLabel::default_label()),
             ErrorDetail::token_file_unwritable("the config directory is read-only"),
+            ErrorDetail::transition_ledger_refused(
+                "/config/transitions.toml",
+                "remove the file or restore a readable one",
+            ),
+            ErrorDetail::transition_withheld(
+                name("notes"),
+                TransitionWithheld::regeneration_unapproved(
+                    "the semantic sidecar's embeddings",
+                    vec![CheckFinding::new(
+                        CheckLevel::Warning,
+                        "sidecar",
+                        "would be rebuilt",
+                    )],
+                ),
+            ),
+            ErrorDetail::transition_withheld(
+                name("notes"),
+                TransitionWithheld::blocked(vec![
+                    CheckFinding::new(CheckLevel::Refusal, "config", "unreadable")
+                        .at(".norn/config.toml")
+                        .remedy("migrate the config"),
+                ]),
+            ),
+            ErrorDetail::transition_unapproved(vec![name("notes"), name("work")]),
+            ErrorDetail::report_stale("the report was made for another build"),
+            ErrorDetail::host_unprepared("0.1.0+abc"),
         ]);
         details.extend(migration_refusals().into_iter().flat_map(|reason| {
             [ControlFile::Schema, ControlFile::Config]
@@ -3609,6 +3660,26 @@ mod round_trip {
             ),
             AnswerAdvisory::rung_depth_reached(Rung::Vector),
             AnswerAdvisory::rung_short_of_depth(Rung::Vector, 1000),
+            AnswerAdvisory::version_transition(
+                "0.1.0+abc",
+                "0.2.0+def",
+                TransitionDirection::Upgrade,
+            ),
+            AnswerAdvisory::version_transition(
+                "0.2.0+def",
+                "0.1.0+abc",
+                TransitionDirection::Downgrade,
+            ),
+            AnswerAdvisory::version_transition(
+                "0.1.0+abc",
+                "0.1.0+def",
+                TransitionDirection::SameVersion,
+            ),
+            AnswerAdvisory::version_transition(
+                "unknown",
+                "0.1.0+abc",
+                TransitionDirection::Unknown,
+            ),
         ]
     }
 
@@ -4297,6 +4368,14 @@ mod round_trip {
             Advisory::tmp_fallback_in_use("/home/person/notes/.norn/tmp", false),
             Advisory::symlink_skipped("/home/person/notes/elsewhere"),
             Advisory::schema_absent(".norn/schema.yaml"),
+            Advisory::version_transition(
+                "0.1.0+abc",
+                "0.2.0+def",
+                TransitionDirection::Upgrade,
+                vec![PlannedWork::RebuildIndex {
+                    reason: "the schema moved".into(),
+                }],
+            ),
         ]
     }
 
@@ -4321,6 +4400,16 @@ mod round_trip {
                 .map(|failure| Attention::reload_failed(name("notes"), failure)),
         );
         attentions.push(Attention::reload_pending(name("notes")));
+        attentions.push(Attention::transition_pending(
+            name("notes"),
+            "0.2.0+def",
+            false,
+        ));
+        attentions.push(Attention::transition_pending(
+            name("notes"),
+            "0.2.0+def",
+            true,
+        ));
         attentions.push(Attention::engine_self_disabled(
             name("notes"),
             "the slot took itself out of service",
@@ -4365,6 +4454,29 @@ mod round_trip {
                     section,
                 ));
             }
+        }
+        for pending in [None, Some(false), Some(true)] {
+            statuses.push(
+                VaultStatus::new(
+                    registrations().remove(0),
+                    Published::state(TrustState::Ready),
+                    Drift::current(),
+                    EngineStatus::off(),
+                    EngineSection::absent(),
+                )
+                .with_transition(VaultTransition::new(
+                    Some("0.1.0+abc".to_string()),
+                    pending.map(|offline| {
+                        PendingTransition::new(
+                            Some("0.1.0+abc".to_string()),
+                            "0.2.0+def",
+                            TransitionDirection::Upgrade,
+                            offline,
+                            offline,
+                        )
+                    }),
+                )),
+            );
         }
         for failure in control_file_failures() {
             statuses.push(
@@ -6275,6 +6387,18 @@ mod round_trip {
                 round_trip(&ReloadReport::new(outcome, fingerprints().remove(0)).validated());
             }
             round_trip(&DoctorRegistryParams::new());
+            round_trip(
+                &DoctorRegistryReport::new(
+                    RollUp::of(&vault_statuses()),
+                    RegistrySanity::sound(),
+                    [],
+                )
+                .with_machine_findings(vec![
+                    CheckFinding::new(CheckLevel::Refusal, "transitions", "unreadable")
+                        .at("/config/transitions.toml")
+                        .remedy("remove the file"),
+                ]),
+            );
             for sanity in registry_sanities() {
                 round_trip(&DoctorRegistryReport::new(
                     RollUp::of(&vault_statuses()),
@@ -6374,7 +6498,8 @@ mod round_trip {
                     r#""path":"/home/person/notes/elsewhere"}],"#,
                     r#""rolling_heal":{"pass":{"phase":"healing","entries_enumerated":80,"entries_checked":64},"#,
                     r#""last_completed_unix_seconds":100,"next_due_unix_seconds":3700,"#,
-                    r#""watcher_misses":{"changed":1,"created":2,"deleted":3}}}"#
+                    r#""watcher_misses":{"changed":1,"created":2,"deleted":3}},"#,
+                    r#""transition":null}"#
                 )
             );
         }

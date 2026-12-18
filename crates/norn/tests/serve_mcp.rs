@@ -200,8 +200,14 @@ fn typed_notes() -> VaultAddress {
     VaultAddress::name(VaultName::new("notes").unwrap())
 }
 
-/// The token commands: served on the native route, and never MCP tools.
-const NATIVE_ONLY: [&str; 3] = ["token_add", "token_list", "token_revoke"];
+/// The token commands and `transition_prepare`: served on the native route,
+/// and never MCP tools.
+const NATIVE_ONLY: [&str; 4] = [
+    "token_add",
+    "token_list",
+    "token_revoke",
+    "transition_prepare",
+];
 
 /// The tool names the round-trip test walks: every served verb but the
 /// native-only token commands, each mode verb followed by its preview.
@@ -446,10 +452,11 @@ fn every_served_mcp_tool_is_enrolled() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
-/// **The token commands are not MCP tools, at the service.** Both revisions'
-/// `tools/list` omit `token_add`, `token_list` and `token_revoke`, and a
-/// `tools/call` naming each is refused as an unknown tool (`-32602`) with no
-/// token change; the same host serves them on the native route.
+/// **The token commands and `transition_prepare` are not MCP tools, at the
+/// service.** Both revisions' `tools/list` omit `token_add`, `token_list`,
+/// `token_revoke` and `transition_prepare`, and a `tools/call` naming each is
+/// refused as an unknown tool (`-32602`) with no token change and no ledger
+/// written; the same host serves them on the native route.
 #[test]
 fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
     let (fixture, served, port, bearer) = host("serve-mcp-token-exception");
@@ -477,6 +484,10 @@ fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
             ("token_add", json!({"label": "agent"})),
             ("token_list", json!({})),
             ("token_revoke", json!({"label": "default"})),
+            (
+                "transition_prepare",
+                json!({"target": "0.0.1+a", "registrations": []}),
+            ),
         ] {
             let (reply, value) = client.exchange(
                 "tools/call",
@@ -489,6 +500,14 @@ fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
         }
     }
     assert_eq!(labels(), ["default"], "a refused call changed the tokens");
+    assert!(
+        !fixture
+            .dirs()
+            .config_dir()
+            .join("transitions.toml")
+            .exists(),
+        "a refused call wrote the transition ledger"
+    );
     let native = support::exchange(port, "POST", "/v1/wire/token_list", Some(&bearer), b"{}");
     assert_eq!(native.status, 200, "{}", native.body_text());
     assert_eq!(served.terminate().0.code(), Some(0));

@@ -635,6 +635,7 @@ mod status;
 mod tag;
 mod target;
 mod token;
+mod transition;
 mod trust;
 mod vault;
 mod vault_path;
@@ -651,8 +652,8 @@ pub use apply::{
 pub use build::BuildIdentity;
 pub use compatibility::{
     CheckCost, CheckFinding, CheckLevel, CheckVerdict, Compatibility, CompatibilityReport,
-    EngineSetting, MachineCheck, PlannedWork, RegistrationCheck, RegistryFileState, TargetBuild,
-    TokenFileState,
+    EngineSetting, LedgerFileState, MachineCheck, PlannedWork, RegistrationCheck,
+    RegistryFileState, TargetBuild, TokenFileState,
 };
 pub use cursor::{
     Cursor, CursorKey, CursorOrderChanged, FacetKind, HitResume, Moved, NonFiniteScore, OrderPair,
@@ -742,6 +743,10 @@ pub use target::{Anchor, IllegalTarget, ResolutionTarget};
 pub use token::{
     IllegalTokenLabel, TokenAddParams, TokenAddReport, TokenEntry, TokenLabel, TokenListParams,
     TokenListReport, TokenRevokeParams, TokenRevokeReport,
+};
+pub use transition::{
+    PendingTransition, PreparedRecord, TransitionDirection, TransitionReceipt,
+    TransitionRegistration, TransitionRequest, TransitionWithheld, VaultTransition, discard_of,
 };
 pub use trust::{BuildStep, NotReady, TrustState, UntrustedReason, WarmingPhase, WatcherLossCause};
 pub use vault::list::{ListParams, ListReport};

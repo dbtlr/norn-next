@@ -39,8 +39,8 @@ fn plan() -> ResolvedPlan {
 
 /// One representative detail for each code whose class is its own, and one
 /// for each variant of the detail enums a class depends on, beside the
-/// status the fault-class table puts it at. Written out here rather than
-/// derived through `fault_class`, so the table is checked, not echoed.
+/// status its fault class maps to. Written out here rather than derived
+/// through `fault_class`, so the mapping is checked, not echoed.
 pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
     use StatusCode as S;
     let not_run = |cause: ErrorDetail| {
@@ -297,6 +297,39 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
             ErrorDetail::token_file_unwritable("read-only"),
             S::INTERNAL_SERVER_ERROR,
         ),
+        (
+            ErrorDetail::transition_ledger_refused(
+                "/config/transitions.toml",
+                "move the file aside",
+            ),
+            S::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            ErrorDetail::transition_withheld(
+                VaultName::new("notes").unwrap(),
+                norn_wire::TransitionWithheld::regeneration_unapproved("another model", Vec::new()),
+            ),
+            S::CONFLICT,
+        ),
+        (
+            ErrorDetail::transition_withheld(
+                VaultName::new("notes").unwrap(),
+                norn_wire::TransitionWithheld::blocked(Vec::new()),
+            ),
+            S::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            ErrorDetail::transition_unapproved(vec![VaultName::new("notes").unwrap()]),
+            S::CONFLICT,
+        ),
+        (
+            ErrorDetail::report_stale("the report names another build"),
+            S::CONFLICT,
+        ),
+        (
+            ErrorDetail::host_unprepared("0.1.0+aaaaaaaa"),
+            S::INTERNAL_SERVER_ERROR,
+        ),
     ]
 }
 
@@ -470,7 +503,7 @@ fn once_the_drain_has_begun_a_new_request_is_draining() {
 }
 
 /// **A host-death error has a code, and stops the host**, apart from the
-/// fault-class table: a stopped worker is answered 503
+/// fault classes: a stopped worker is answered 503
 /// `serve/outcome-unknown`, and the first one triggers the process stop.
 #[test]
 fn a_stopped_worker_is_answered_outcome_unknown_and_stops_the_host() {

@@ -47,6 +47,7 @@ use crate::finding_row::CandidateHead;
 use crate::predicate::quoted_list;
 use crate::reading::{AnswerReading, Rung};
 use crate::target::ResolutionTarget;
+use crate::transition::TransitionDirection;
 
 /// One part of a request that could not be applied to the answer.
 ///
@@ -344,6 +345,19 @@ pub enum AnswerAdvisory {
         /// How many candidates it delivered: fewer than `RUNG_DEPTH`.
         delivered: u32,
     },
+    /// The attachment this answer was read from was activated by another
+    /// build. Each answer read from it carries this until the attachment
+    /// first stands Ready, so a reader sees that the version changed under the
+    /// vault while it was still being brought up.
+    #[non_exhaustive]
+    VersionTransition {
+        /// The build identity that last activated the attachment.
+        previous: String,
+        /// The build identity serving the answer.
+        current: String,
+        /// The direction from `previous` to `current`.
+        direction: TransitionDirection,
+    },
 }
 
 impl AnswerAdvisory {
@@ -370,6 +384,20 @@ impl AnswerAdvisory {
     /// scored rows past those it held.
     pub const fn rung_short_of_depth(rung: Rung, delivered: u32) -> Self {
         AnswerAdvisory::RungShortOfDepth { rung, delivered }
+    }
+
+    /// The attachment was activated by `previous` and is served by `current`,
+    /// a change in `direction`.
+    pub fn version_transition(
+        previous: impl Into<String>,
+        current: impl Into<String>,
+        direction: TransitionDirection,
+    ) -> Self {
+        AnswerAdvisory::VersionTransition {
+            previous: previous.into(),
+            current: current.into(),
+            direction,
+        }
     }
 }
 

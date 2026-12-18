@@ -2744,3 +2744,57 @@ fn unsupported_shapes_writes_and_deadline_refusals() {
     let written = std::fs::read_to_string(fixture.root.join("doc03.md")).unwrap();
     assert!(written.contains("33") && !written.contains("rank: 3\n"));
 }
+
+/// **An attach that proceeds across a version change says so in every
+/// answer read from it until it first stands `Ready`**, early reads of its
+/// from-zero build included: each carries the `version_transition` answer
+/// advisory naming both builds. An answer read once it stands `Ready`
+/// carries none.
+#[test]
+fn early_answers_carry_the_version_transition_until_ready() {
+    let fixture = Fixture::new("early-version-transition");
+    let previous = "0.1.0+aaaaaaaa";
+    let mut record = norn_config::transitions::Record::new(VaultRoot::new(&fixture.root).unwrap());
+    record.activated = Some(previous.to_string());
+    norn_config::transitions::mutate(&fixture.dirs, |ledger| {
+        ledger.insert(name(), record);
+        Ok(())
+    })
+    .unwrap();
+    let construction = Probe::new([
+        LoadingBoundary::StepComplete(Step::Names),
+        LoadingBoundary::CanonicalPage,
+        LoadingBoundary::TargetReady,
+    ]);
+    let host = fixture.host(construction.clone());
+    let notice = norn_wire::AnswerAdvisory::version_transition(
+        previous,
+        norn_host::UNNAMED_BUILD,
+        norn_wire::TransitionDirection::Downgrade,
+    );
+    std::thread::scope(|scope| {
+        let _release = Release(&construction);
+        let _demand = host.demand(&name()).unwrap();
+        construction.wait(LoadingBoundary::StepComplete(Step::Names));
+        construction.release();
+        construction.wait(LoadingBoundary::CanonicalPage);
+        let held = spawn_get(scope, &host, get("/first"));
+        waits(&host, 1);
+        construction.release();
+        construction.wait(LoadingBoundary::TargetReady);
+        let early = held
+            .recv_timeout(BUDGET.work())
+            .unwrap()
+            .unwrap_or_else(|refusal| panic!("the early read refused: {refusal:?}"));
+        assert!(warming(&early.answer.reading.trust), "an early answer");
+        assert_eq!(early.answer.advisories, std::slice::from_ref(&notice));
+        construction.release();
+    });
+    ready(&host);
+    let answered = host.get(&get("/first")).unwrap();
+    assert!(
+        answered.answer.advisories.is_empty(),
+        "{:?}",
+        answered.answer.advisories
+    );
+}

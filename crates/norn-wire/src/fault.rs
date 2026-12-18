@@ -8,11 +8,13 @@
 //! disagree about whether a failure is worth asking again.
 //!
 //! **The class follows from the code and the detail together.** Most codes
-//! carry one class whatever their detail. Three do not: an untrusted entry is
+//! carry one class whatever their detail. Four do not: an untrusted entry is
 //! worth asking about again when its watcher or store is being rebuilt, and is
 //! not when the environment refused it or its schema does not read; a failed
 //! read is retryable when shared count storage was busy and is a defect when
-//! the declaration was not the pinned one; and an apply that did not run takes
+//! the declaration was not the pinned one; a registration withheld across a
+//! version change is a conflict while only an approval is missing and an
+//! operator matter when the build is blocked; and an apply that did not run takes
 //! the class of the cause that kept it from running. So the class is decided
 //! here, by a match over [`ErrorDetail`] — which carries exactly one variant
 //! per code — and over the detail enums the class depends on, with no wildcard
@@ -29,6 +31,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorDetail, ErrorEnvelope, ReadFailure};
+use crate::transition::TransitionWithheld;
 use crate::trust::UntrustedReason;
 
 /// What a refusal asks of the caller.
@@ -119,7 +122,9 @@ impl ErrorDetail {
             | ErrorDetail::EngineNotEnabled { .. }
             | ErrorDetail::DrainRefused {}
             | ErrorDetail::TokenLabelTaken { .. }
-            | ErrorDetail::TokenLastToken { .. } => FaultClass::Conflict,
+            | ErrorDetail::TokenLastToken { .. }
+            | ErrorDetail::TransitionUnapproved { .. }
+            | ErrorDetail::ReportStale { .. } => FaultClass::Conflict,
             ErrorDetail::RequestTooLarge {} => FaultClass::TooLarge,
             ErrorDetail::EntryNotReady { .. }
             | ErrorDetail::MaintainerContended { .. }
@@ -142,7 +147,10 @@ impl ErrorDetail {
             | ErrorDetail::TokenFileUnwritable { .. }
             | ErrorDetail::WriteFailed { .. }
             | ErrorDetail::ReloadFailed { .. }
-            | ErrorDetail::RootUnavailable { .. } => FaultClass::Operator,
+            | ErrorDetail::RootUnavailable { .. }
+            | ErrorDetail::TransitionLedgerRefused { .. }
+            | ErrorDetail::HostUnprepared { .. } => FaultClass::Operator,
+            ErrorDetail::TransitionWithheld { withheld, .. } => transition_withheld_class(withheld),
             ErrorDetail::EngineFailed { .. } => FaultClass::Defect,
             ErrorDetail::EntryUntrusted { reason } => untrusted_class(reason),
             ErrorDetail::ReadFailed { failure, .. } => read_failure_class(failure),
@@ -167,6 +175,15 @@ fn untrusted_class(reason: &UntrustedReason) -> FaultClass {
     }
 }
 
+fn transition_withheld_class(withheld: &TransitionWithheld) -> FaultClass {
+    match withheld {
+        // The caller changes the state by approving the discard or rebuilding.
+        TransitionWithheld::RegenerationUnapproved { .. } => FaultClass::Conflict,
+        // A rebuild cannot repair what blocks; a file or setting must change.
+        TransitionWithheld::Blocked { .. } => FaultClass::Operator,
+    }
+}
+
 fn read_failure_class(failure: &ReadFailure) -> FaultClass {
     match failure {
         ReadFailure::CountCursorExpired {} => FaultClass::Conflict,
@@ -185,6 +202,7 @@ mod tests {
     use super::*;
     use crate::error::ReasonCode;
     use crate::error::tests::{a_detail, a_name, a_plan};
+    use crate::transition::TransitionWithheld;
     use crate::trust::WatcherLossCause;
     use crate::{ControlFile, ControlFileFailure, ReloadStage};
 
@@ -192,10 +210,11 @@ mod tests {
         ErrorEnvelope::new("refused", detail)
     }
 
-    /// The class each code's members fall in, as the table states it, for the
+    /// The class each code's members fall in, written out independently of
+    /// `fault_class`, for the
     /// codes whose class does not depend on their detail. The match carries
     /// no wildcard, so a code minted without a row here does not compile; the
-    /// three whose class depends on the detail answer `None` and are walked
+    /// four whose class depends on the detail answer `None` and are walked
     /// variant by variant below.
     fn stated(code: &ReasonCode) -> Option<FaultClass> {
         use FaultClass::*;
@@ -226,7 +245,9 @@ mod tests {
             | ReasonCode::EngineNotEnabled
             | ReasonCode::ServeDrainRefused
             | ReasonCode::TokenLabelTaken
-            | ReasonCode::TokenLastToken => Conflict,
+            | ReasonCode::TokenLastToken
+            | ReasonCode::HostTransitionUnapproved
+            | ReasonCode::ServeReportStale => Conflict,
             ReasonCode::ServeRequestTooLarge => TooLarge,
             ReasonCode::HostEntryNotReady
             | ReasonCode::HostMaintainerContended
@@ -244,11 +265,14 @@ mod tests {
             | ReasonCode::TokenFileUnwritable
             | ReasonCode::VaultWriteFailed
             | ReasonCode::VaultReloadFailed
-            | ReasonCode::VaultRootUnavailable => Operator,
+            | ReasonCode::VaultRootUnavailable
+            | ReasonCode::HostTransitionLedgerRefused
+            | ReasonCode::ServeHostUnprepared => Operator,
             ReasonCode::EngineFailed => Defect,
             ReasonCode::HostEntryUntrusted
             | ReasonCode::HostReadFailed
-            | ReasonCode::HostApplyNotRun => return None,
+            | ReasonCode::HostApplyNotRun
+            | ReasonCode::VaultTransitionWithheld => return None,
         })
     }
 
@@ -336,6 +360,23 @@ mod tests {
                 envelope(ErrorDetail::read_failed(failure.clone(), "refused")).fault_class(),
                 class,
                 "{failure:?}"
+            );
+        }
+        for (withheld, class) in [
+            (
+                TransitionWithheld::regeneration_unapproved("the embeddings", Vec::new()),
+                FaultClass::Conflict,
+            ),
+            (
+                TransitionWithheld::blocked(Vec::new()),
+                FaultClass::Operator,
+            ),
+        ] {
+            assert_eq!(
+                envelope(ErrorDetail::transition_withheld(a_name(), withheld.clone()))
+                    .fault_class(),
+                class,
+                "{withheld:?}"
             );
         }
         let causes = [

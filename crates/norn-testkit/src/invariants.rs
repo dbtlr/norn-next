@@ -153,6 +153,18 @@ pub const LINT_RULES: &[LintRule] = &[
         ],
     },
     LintRule {
+        name: "no norn-config transition-ledger use outside norn-host",
+        state: LintState::Live,
+        prefixes: &[("disallowed-methods", "norn_config::transitions::")],
+        // The ledger is the registry's sibling and is held to the same shape
+        // of rule: reaching the file is the act, so its subject is the two
+        // functions, not the module's types.
+        required: &[
+            ("disallowed-methods", "norn_config::transitions::read"),
+            ("disallowed-methods", "norn_config::transitions::mutate"),
+        ],
+    },
+    LintRule {
         name: "no norn-fs write entry point outside the one applier",
         state: LintState::Live,
         // Staging and publication are how a plan reaches the vault, and the
@@ -337,10 +349,11 @@ pub const INVARIANTS: &[Invariant] = &[
     Invariant {
         number: 11,
         claim: "machine-local state has one owner: norn-config owns config-directory bytes, and \
-                its registry surface is host-only",
+                its registry and transition-ledger surfaces are host-only",
         mechanisms: &[
             Mechanism::Lint("std::fs disallowed workspace-wide"),
             Mechanism::Lint("no norn-config registry-surface use outside norn-host"),
+            Mechanism::Lint("no norn-config transition-ledger use outside norn-host"),
         ],
     },
     Invariant {

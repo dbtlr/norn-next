@@ -11,9 +11,12 @@
 //! (`Globals::invocation`), so it reaches the same host; where those cannot
 //! be shown faithfully (`None`), the step is said in words.
 use norn_console::literal;
+
+use crate::check::work_words;
 use norn_wire::{
     Advisory, Attention, ControlFile, ControlFileFailure, Drift, ErrorDetail, ErrorEnvelope,
-    Published, ReloadStage, RollUp, TrustState, UntrustedReason, VaultName,
+    Published, ReloadStage, RollUp, TransitionDirection, TrustState, UntrustedReason, VaultName,
+    VaultTransition,
 };
 use serde::Serialize;
 
@@ -73,6 +76,25 @@ fn attention_line(attention: &Attention, command: Option<&str>) -> String {
             format!(
                 "search engine stopped. {}",
                 engine_stopped_text(&literal(detail))
+            ),
+        ),
+        Attention::TransitionPending {
+            name,
+            target,
+            offline,
+            ..
+        } => (
+            name,
+            format!(
+                "transition pending. A transition to norn {} is prepared and no safe attach \
+                 has consumed it yet.{} Run {} for the record.",
+                literal(target),
+                if *offline {
+                    " The root was unavailable when it was prepared."
+                } else {
+                    ""
+                },
+                follow_up(command, "vault status", name)
             ),
         ),
         Attention::Advisory { name, advisory, .. } => {
@@ -302,6 +324,32 @@ pub(in crate::vault) fn advisory_text(
              the link with the files it points to if they belong in the vault.",
             literal(path)
         ),
+        Advisory::VersionTransition {
+            previous,
+            current,
+            direction,
+            work,
+            ..
+        } => {
+            let work = match work.is_empty() {
+                true => "No work is planned for its first use.".to_owned(),
+                false => format!(
+                    "On its first use norn will {}.",
+                    work.iter().map(work_words).collect::<Vec<_>>().join("; ")
+                ),
+            };
+            format!(
+                "norn {} opened this vault after norn {}, {}. {work}",
+                literal(current),
+                literal(previous),
+                match direction {
+                    TransitionDirection::Upgrade => "an upgrade",
+                    TransitionDirection::Downgrade => "a downgrade",
+                    TransitionDirection::SameVersion => "the same version",
+                    TransitionDirection::Unknown => "a change that cannot be ordered",
+                }
+            )
+        }
         Advisory::SchemaAbsent { path, .. } => format!(
             "The vault has no schema at {}, so no fields or rules are declared. Run {} to \
              write a starter schema.",
@@ -310,6 +358,42 @@ pub(in crate::vault) fn advisory_text(
         ),
         other => data(other),
     }
+}
+
+/// What a vault's transition ledger record says: the build that last opened
+/// it safely, and a prepared transition not yet consumed. One line each.
+pub(in crate::vault) fn transition_lines(transition: &VaultTransition) -> String {
+    let mut text = match &transition.activated {
+        Some(build) => format!("Last opened by: norn {}\n", literal(build)),
+        None => "Last opened by: no build has recorded one\n".to_owned(),
+    };
+    if let Some(pending) = &transition.pending {
+        let previous = match &pending.previous {
+            Some(build) => format!("norn {}", literal(build)),
+            None => "an unknown build".to_owned(),
+        };
+        let direction = match pending.direction {
+            TransitionDirection::Upgrade => "an upgrade",
+            TransitionDirection::Downgrade => "a downgrade",
+            TransitionDirection::SameVersion => "the same version",
+            TransitionDirection::Unknown => "a change that cannot be ordered",
+        };
+        text.push_str(&format!(
+            "Transition pending: from {previous} to norn {}, {direction}.{}{}\n",
+            literal(&pending.target),
+            if pending.offline {
+                " The root was unavailable when it was prepared."
+            } else {
+                ""
+            },
+            if pending.consent_stands {
+                " Regeneration consent stands."
+            } else {
+                " No regeneration consent stands."
+            },
+        ));
+    }
+    text
 }
 
 /// A vault's search engine took itself out of service, with the engine's
@@ -479,6 +563,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_transition_record_says_the_last_build_and_the_pending_step() {
+        let record: VaultTransition = serde_json::from_value(json!({
+            "activated": "0.1.0+abc",
+            "pending": {"previous": "0.1.0+abc", "target": "0.2.0+def", "direction": "upgrade",
+                        "offline": true, "consent_stands": false}
+        }))
+        .unwrap();
+        let text = transition_lines(&record);
+        for part in [
+            "Last opened by: norn 0.1.0+abc",
+            "Transition pending: from norn 0.1.0+abc to norn 0.2.0+def, an upgrade.",
+            "root was unavailable",
+            "No regeneration consent stands.",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let bare = transition_lines(&VaultTransition::new(None, None));
+        assert!(
+            bare.contains("no build has recorded one") && !bare.contains("pending"),
+            "{bare}"
+        );
+    }
+
+    #[test]
+    fn a_version_transition_advisory_and_pending_attention_are_sentences() {
+        let advisory = serde_json::from_value(json!({
+            "kind": "version_transition", "previous": "0.2.0+abc", "current": "0.1.0+def",
+            "direction": "downgrade", "work": [{"work": "build_index"}]
+        }))
+        .unwrap();
+        let text = advisory_text(&name(), &advisory, COMMAND);
+        for part in [
+            "norn 0.1.0+def opened this vault after norn 0.2.0+abc",
+            "a downgrade",
+            "build the index",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let line = attention_line(
+            &serde_json::from_value(json!({
+                "attention": "transition_pending", "name": "notes",
+                "target": "0.2.0+def", "offline": false
+            }))
+            .unwrap(),
+            COMMAND,
+        );
+        assert!(
+            line.starts_with("Attention: notes: transition pending."),
+            "{line}"
+        );
+        assert!(
+            line.contains("norn 0.2.0+def") && line.contains("vault status --vault notes"),
+            "{line}"
+        );
+    }
     #[test]
     fn every_drift_and_control_file_stage_is_a_sentence() {
         for (drift, subject) in [

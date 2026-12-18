@@ -9,11 +9,15 @@
 //! params type and the typed `norn-host` method that answers it: parse, call,
 //! encode. The token commands are the exception to `norn-host`: they are
 //! answered from the channel's token file by `token_verbs`, since the host
-//! process is the mint site and `norn-host` holds no credential. [`lane`]
-//! says which pool a verb runs on — reads on the read pool, and mutations
-//! (every write verb, the registration verbs, `init`, `vault migrate` and
-//! `vault reload`) on the mutation pool, keyed by the vault whose turn they
-//! take; a token change runs on the mutation pool under no vault's turn. Because [`Verb`] is `#[non_exhaustive]` to this
+//! process is the mint site and `norn-host` holds no credential.
+//! `transition_prepare` is not among them: it is routed to `norn-host`'s
+//! preparation like any verb. [`lane`] says which pool a verb runs on —
+//! reads on the read pool, and mutations (every write verb, the registration
+//! verbs, `init`, `vault migrate` and `vault reload`) on the mutation pool,
+//! keyed by the vault whose turn they take; a token change and
+//! `transition_prepare` run on the mutation pool under no vault's turn, since
+//! their files' own locks (and, for preparation, the registration lock)
+//! serialize them. Because [`Verb`] is `#[non_exhaustive]` to this
 //! crate, each match over it needs a wildcard arm, so a new verb is caught by
 //! a test rather than the compiler: the route table's test walks [`Verb::ALL`]
 //! and holds each verb to being routed or on [`NOT_SERVED`], whose verbs answer
@@ -53,8 +57,8 @@ use norn_wire::{
     DoctorRegistryParams, EditParams, ErrorEnvelope, FindParams, GetParams, InitParams, ListParams,
     MigrateParams, MoveParams, NewParams, RegisterParams, ReloadParams, RepairParams,
     ResolveParams, RewriteWikilinkParams, SearchParams, SetParams, StatusParams, TokenAddParams,
-    TokenListParams, TokenRevokeParams, UnregisterParams, ValidateParams, VaultAddress, VaultName,
-    VaultSetParams, Verb,
+    TokenListParams, TokenRevokeParams, TransitionRequest, UnregisterParams, ValidateParams,
+    VaultAddress, VaultName, VaultSetParams, Verb,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -98,6 +102,14 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
     if NOT_SERVED.contains(&verb) {
         return None;
     }
+    // A host of a build before the verb, for the process suite: the route
+    // answers `transition_prepare` as it answers any verb it does not serve.
+    #[cfg(feature = "induced-failure")]
+    if verb == Verb::TransitionPrepare
+        && std::env::var("NORN_TEST_PREPARE_UNSERVED").as_deref() == Ok("1")
+    {
+        return None;
+    }
     match verb {
         Verb::Find
         | Verb::Search
@@ -125,7 +137,8 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
         | Verb::VaultReload
         | Verb::VaultMigrate
         | Verb::TokenAdd
-        | Verb::TokenRevoke => Some(Runs::Mutation),
+        | Verb::TokenRevoke
+        | Verb::TransitionPrepare => Some(Runs::Mutation),
         // A verb minted after this table; its test fails until it is routed
         // or listed as not served.
         _ => None,
@@ -134,8 +147,9 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
 
 /// What the drain does with `verb` still running at its bound: a read's
 /// connection closes with the process, an apply is abandoned, and a
-/// synchronous mutation — the registration verbs, the token changes, `init`,
-/// `vault migrate` and an activating `vault reload` — is answered
+/// synchronous mutation — the registration verbs, the token changes,
+/// `transition_prepare`, `init`, `vault migrate` and an activating
+/// `vault reload` — is answered
 /// `serve/outcome-unknown`. A
 /// dry-run reload and a `init` or `vault migrate` preview change nothing, so
 /// each is cut off as a read is.
@@ -177,7 +191,8 @@ pub(crate) fn at_bound_as(verb: Verb, body: &[u8], mode: Option<ApplyMode>) -> A
             | Verb::VaultUnregister
             | Verb::VaultSet
             | Verb::TokenAdd
-            | Verb::TokenRevoke => AtBound::OutcomeUnknown,
+            | Verb::TokenRevoke
+            | Verb::TransitionPrepare => AtBound::OutcomeUnknown,
             Verb::VaultReload => {
                 if serde_json::from_slice::<DryRun>(body).is_ok_and(|reload| reload.dry_run) {
                     AtBound::CloseWithProcess
@@ -325,6 +340,12 @@ pub(crate) fn dispatch(
         Verb::TokenRevoke => call(body, |params: TokenRevokeParams| {
             encoded(token_verbs::revoke(dirs, &params))
         }),
+        Verb::TransitionPrepare => call(body, |params: TransitionRequest| {
+            let receipt = host.transition_prepare(&params);
+            #[cfg(feature = "induced-failure")]
+            lose_the_answer();
+            encoded(receipt)
+        }),
         // Not routed: `lane` refuses it before any dispatch, so nothing
         // reaches here but a verb minted after this table.
         _ => Dispatched::Refused(ErrorEnvelope::new(
@@ -335,18 +356,21 @@ pub(crate) fn dispatch(
 }
 
 /// The process suite can finish a registration change while the old
-/// resolution is in hand. The rendezvous carries no request or credential.
+/// resolution is in hand.
 #[cfg(feature = "induced-failure")]
 fn pause_after_resolution() {
-    use std::io::Read;
-    let Ok(port) = std::env::var("NORN_TEST_RESOLVED_PORT") else {
-        return;
-    };
-    let address = (std::net::Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap()).into();
-    let timeout = std::time::Duration::from_secs(30);
-    let mut gate = std::net::TcpStream::connect_timeout(&address, timeout).unwrap();
-    gate.set_read_timeout(Some(timeout)).unwrap();
-    gate.read_exact(&mut [0]).unwrap();
+    crate::induced_gate("NORN_TEST_RESOLVED_PORT");
+}
+
+/// The process suite's lost acknowledgment: with
+/// `NORN_TEST_PREPARE_LOSE_ANSWER=1` the host exits once preparation has
+/// written, before its answer is sent, so the connection drops under the
+/// caller.
+#[cfg(feature = "induced-failure")]
+fn lose_the_answer() {
+    if std::env::var("NORN_TEST_PREPARE_LOSE_ANSWER").as_deref() == Ok("1") {
+        crate::sys::exit_now(1);
+    }
 }
 
 /// Parse `body` as `P`, then answer it with `answer`.
@@ -535,6 +559,7 @@ mod tests {
                 Verb::VaultMigrate,
                 Verb::TokenAdd,
                 Verb::TokenRevoke,
+                Verb::TransitionPrepare,
             ]
         );
     }
@@ -555,7 +580,8 @@ mod tests {
                 | Verb::VaultMigrate
                 | Verb::VaultReload
                 | Verb::TokenAdd
-                | Verb::TokenRevoke => AtBound::OutcomeUnknown,
+                | Verb::TokenRevoke
+                | Verb::TransitionPrepare => AtBound::OutcomeUnknown,
                 Verb::Apply
                 | Verb::Set
                 | Verb::Edit
@@ -778,6 +804,7 @@ mod report_tests {
             Verb::TokenAdd => token(token_verbs::add),
             Verb::TokenList => token(token_verbs::list),
             Verb::TokenRevoke => token(token_verbs::revoke),
+            Verb::TransitionPrepare => encoded(ServedHost::transition_prepare),
             _ => panic!("`{verb}` is served, and its report is not listed here"),
         }
     }

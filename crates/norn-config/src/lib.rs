@@ -89,6 +89,7 @@ pub mod machine;
 pub mod migration;
 pub mod registry;
 pub mod schema;
+pub mod transitions;
 pub mod vault;
 
 use std::ffi::OsString;
@@ -121,6 +122,9 @@ const REGISTRY_FILE: &str = "registry.toml";
 
 /// The token file's name inside the config directory.
 const TOKENS_FILE: &str = "tokens.toml";
+
+/// The transition ledger's name inside the config directory.
+const TRANSITIONS_FILE: &str = "transitions.toml";
 
 /// The directory under the config directory holding machine-local schema
 /// files — the ones a registry entry points at when the vault does not carry
@@ -261,6 +265,12 @@ impl ConfigDirs {
     /// [`ConfigDirs::registry_file`].
     pub(crate) fn tokens_file(&self) -> PathBuf {
         self.config.join(TOKENS_FILE)
+    }
+
+    /// Where the transition ledger sits. In-crate only, on the same terms as
+    /// [`ConfigDirs::registry_file`].
+    pub(crate) fn transitions_file(&self) -> PathBuf {
+        self.config.join(TRANSITIONS_FILE)
     }
 
     /// Where machine-local schema files sit — the vault schemas kept outside

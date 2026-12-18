@@ -445,7 +445,9 @@ norn serve --check --format json
 ```
 
 The check reads the settings file, the config directory, the token file's
-format (never a token) and the registry. For every registration it reads the
+format (never a token), the registry and the transition ledger. A ledger this
+build refuses (a mode open to others, a later format version, a key it does
+not read, bytes that do not parse) blocks, and the finding names its path. For every registration it reads the
 root, the schema source, including an external one, the vault's
 `.norn/config.toml` and the engine settings, and it judges the derived store
 and semantic sidecar by their metadata. It reads no notes, computes no
@@ -477,6 +479,87 @@ needs only `lossless_work`, 8 when nothing blocks but a decision is needed
 (embeddings to discard or an offline root), and 9 when anything blocks. The
 report also names the binary's build identity and how many files and
 databases the check read.
+
+## Prepare a version change
+
+After reviewing the check's report, run the binary you are about to install
+once more with `--prepare`, before you replace the installed one. It records
+the change in the transition ledger, so the new build's first use of each
+vault finds the approvals you gave:
+
+```sh
+norn serve --check --format json > report.json
+norn serve --prepare --report report.json
+norn serve --prepare --report report.json --approve-regeneration notes
+```
+
+`--report -` reads the report from stdin. `--approve-regeneration NAME`
+approves, for that vault only, the embeddings discard the report names; give
+it once per vault. `--allow-offline` approves marking unavailable roots on a
+downgrade or on a change from an unknown build; an upgrade marks them without
+it. No other flag approves a discard.
+
+The step first runs this binary's check again. It refuses with
+`serve/report-stale` (exit 22) when another build made the report, or when
+any vault's registration, class or planned work has changed since: check
+again and review the new report. A blocked report refuses before anything is
+written, in the blocking finding's own code, and so does a discard left
+unapproved, with `host/transition-unapproved` (exit 22) naming each vault.
+
+Then the step writes the records through whichever host serves the channel.
+With none running, it takes the channel lock and writes them itself, binding
+no port and starting nothing; a host started meanwhile waits for it. With a
+host running, it asks that host. A host of a build that cannot prepare is
+refused with `serve/host-unprepared` (exit 25), naming its build: stop that
+host and run the step again. Nothing is written in either refusal.
+
+It prints a receipt naming each vault, the build the change leaves and the
+direction of the change, and exits 0. The build the change leaves is the
+running host's, since that is the build installed; with no host running, it
+is the build that last opened the vault, or unknown where none has. An
+answer lost after the request was sent exits 7: check `norn vault status
+--vault NAME` before running the step again, which writes the same records. When it can neither take the channel
+lock nor reach a verified host it exits 1. `--format` applies with `--check`
+or `--prepare`, and the preparation flags only with `--prepare`.
+
+## The first use after a version change
+
+The host records which build last opened each vault safely, in
+`transitions.toml` beside the registry. When a different build first opens a
+vault, or a build opens a vault whose index an earlier build wrote, the host
+runs the check's own judgment over that vault before it opens anything:
+
+- A `compatible` or `lossless_work` vault opens. `norn vault status --vault
+  NAME` shows a `version_transition` warning naming both builds and the work,
+  and each answer read before the vault first stands ready carries the same
+  warning on stderr.
+- An `embeddings_discarded` vault is refused with `vault/transition-withheld`
+  (`regeneration_unapproved`, exit 22) unless consent for that discard was
+  prepared for this build. The remedies are an agent-assisted migration, or
+  approving the regeneration with the installed build: run `norn serve
+  --check --format json > report.json`, then `norn serve --prepare --report
+  report.json --approve-regeneration NAME`, then restart the host so it opens
+  the vault again. This build has no `norn vault rebuild`; it arrives in a
+  later release.
+- A `blocked` vault is refused with `vault/transition-withheld` (`blocked`,
+  exit 25), naming the file and the remedy. After repairing it, restart the
+  host, or run `norn init --vault NAME`, which asks the host to open the vault
+  again (a vault whose schema stands is reported as already set up, and
+  nothing is written). A read alone does not open it again.
+- An `offline` root fails as an unavailable root always does, and the vault is
+  judged again when the root returns.
+
+A transition ledger this build refuses (a mode open to others, a later format
+version, a key it does not read, bytes that do not parse) refuses every vault
+with `host/transition-ledger-refused` (exit 25), naming the file and the
+remedy. The host still starts and answers `vault status`, `doctor` and the
+token commands, and `doctor` names the ledger as a machine finding.
+
+`vault status` shows each vault's transition record: the build that last
+opened it, and a prepared transition's builds, direction, offline marker and
+whether its consent stands. `doctor` lists a vault with a prepared transition,
+an offline marker or a withheld transition as needing attention. `vault set`
+and `vault unregister` are accepted over a withheld vault.
 
 ## Command aliases
 

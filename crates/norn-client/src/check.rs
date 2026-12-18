@@ -19,7 +19,7 @@ use loomcli_core::{Error, ViewContext};
 use norn_console::{literal, record};
 use norn_wire::{
     CheckFinding, CheckLevel, CheckVerdict, Compatibility, CompatibilityReport, EngineSetting,
-    PlannedWork, RegistrationCheck, RegistryFileState, TokenFileState,
+    LedgerFileState, PlannedWork, RegistrationCheck, RegistryFileState, TokenFileState,
 };
 
 /// What `serve --check` hands the check entry: the settings file and port a
@@ -56,6 +56,7 @@ pub(crate) fn checked(report: &CompatibilityReport, ctx: &ViewContext) -> Result
         ),
         ("Token file", token_words(machine.tokens).to_owned()),
         ("Registry", registry_words(machine.registry)),
+        ("Transition ledger", ledger_words(machine.ledger)),
     ];
     let mut text = String::from("Installation check\n");
     text.push_str(&record("Target build", &entries, ctx)?);
@@ -103,6 +104,15 @@ fn registry_words(state: RegistryFileState) -> String {
     }
 }
 
+fn ledger_words(state: LedgerFileState) -> String {
+    match state {
+        LedgerFileState::Read { records: 1 } => "1 record".to_owned(),
+        LedgerFileState::Read { records } => format!("{records} records"),
+        LedgerFileState::Refused => "refused".to_owned(),
+        LedgerFileState::Unread => "not read".to_owned(),
+    }
+}
+
 fn class_words(class: Compatibility) -> &'static str {
     match class {
         Compatibility::Compatible => "compatible",
@@ -143,7 +153,7 @@ fn registration_lines(registration: &RegistrationCheck) -> String {
     text
 }
 
-fn work_words(work: &PlannedWork) -> String {
+pub(crate) fn work_words(work: &PlannedWork) -> String {
     match work {
         PlannedWork::BuildIndex => "build the index from the vault".to_owned(),
         PlannedWork::RebuildIndex { reason } => {
@@ -156,7 +166,7 @@ fn work_words(work: &PlannedWork) -> String {
     }
 }
 
-fn finding_lines(finding: &CheckFinding, indent: &str) -> String {
+pub(crate) fn finding_lines(finding: &CheckFinding, indent: &str) -> String {
     let level = match finding.level {
         CheckLevel::Warning => "warning",
         CheckLevel::Ignored => "ignored",

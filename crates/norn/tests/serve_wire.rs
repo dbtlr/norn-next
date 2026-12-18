@@ -14,8 +14,8 @@ use norn_wire::{
     ApplyParams, CountParams, DeleteParams, DescribeParams, DoctorRegistryParams, EditParams,
     FindParams, GetParams, InitParams, ListParams, MigrateParams, MoveParams, NewParams,
     RegisterParams, ReloadParams, RepairParams, ResolveParams, RewriteWikilinkParams, SearchParams,
-    SetParams, StatusParams, TokenAddParams, TokenListParams, TokenRevokeParams, UnregisterParams,
-    ValidateParams, VaultSetParams, Verb,
+    SetParams, StatusParams, TokenAddParams, TokenListParams, TokenRevokeParams, TransitionRequest,
+    UnregisterParams, ValidateParams, VaultSetParams, Verb,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -397,6 +397,17 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
             &bearer,
             Verb::TokenRevoke,
             &json!({ "label": "laptop" }),
+        ),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
+    // Preparation, on the installation's transition ledger.
+    let reply = answered(
+        Verb::TransitionPrepare,
+        call::<TransitionRequest>(
+            port,
+            &bearer,
+            Verb::TransitionPrepare,
+            &json!({ "target": "0.0.1+aaaaaaaa", "registrations": [] }),
         ),
     );
     assert_eq!(reply.status, 200, "{}", reply.body_text());
@@ -973,3 +984,9 @@ mod generated_cli;
 
 #[path = "serve_wire/check_cli.rs"]
 mod check_cli;
+
+#[path = "serve_wire/transition_cli.rs"]
+mod transition_cli;
+
+#[path = "serve_wire/prepare_cli.rs"]
+mod prepare_cli;

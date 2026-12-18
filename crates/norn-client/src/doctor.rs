@@ -40,6 +40,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::Globals;
+use super::check::finding_lines;
 use super::connect::Reach;
 use super::dispatch::{self, Client, Effect, Unreachable};
 use super::vault::{data, engine_stopped_text, follow_up, roll_up_lines};
@@ -485,6 +486,10 @@ fn registry_lines(registry: &RegistryHalf, command: Option<&str>) -> String {
         }
         _ => text.push_str(&format!("Registry: {}\n", data(&value["registry"]))),
     }
+    for finding in &report.machine {
+        text.push_str("Machine: ");
+        text.push_str(finding_lines(finding, "").trim_start());
+    }
     for engine in &report.engines {
         text.push_str(&engine_line(engine, command));
     }
@@ -591,6 +596,29 @@ fn engine_line(engine: &EngineHealth, command: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machine_findings_name_the_file_and_the_remedy() {
+        use norn_wire::{CheckFinding, CheckLevel, RollUp};
+        let report = DoctorRegistryReport::new(RollUp::of(&[]), RegistrySanity::sound(), [])
+            .with_machine_findings(vec![
+                CheckFinding::new(
+                    CheckLevel::Refusal,
+                    "transitions",
+                    "the ledger is unreadable",
+                )
+                .at("/config/transitions.toml")
+                .remedy("remove the file"),
+            ]);
+        let text = registry_lines(&RegistryHalf::Reported { report }, None);
+        for part in [
+            "Machine: refused (transitions): the ledger is unreadable",
+            "at /config/transitions.toml",
+            "next: remove the file",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
 
     fn unreached() -> Doctor {
         Doctor {

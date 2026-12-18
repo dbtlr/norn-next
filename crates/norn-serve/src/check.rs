@@ -12,8 +12,8 @@
 use norn_config::ConfigDirs;
 use norn_config::machine::settings::{ServingSettings, SettingsSource};
 use norn_wire::{
-    CheckCost, CheckFinding, CheckLevel, CompatibilityReport, MachineCheck, RegistryFileState,
-    TokenFileState,
+    CheckCost, CheckFinding, CheckLevel, CompatibilityReport, LedgerFileState, MachineCheck,
+    RegistryFileState, TokenFileState,
 };
 
 use crate::{Serve, policy};
@@ -33,6 +33,7 @@ pub fn check(build: &str, serve: &Serve) -> CompatibilityReport {
                     data_directory: None,
                     tokens: TokenFileState::Unread,
                     registry: RegistryFileState::Unread,
+                    ledger: LedgerFileState::Unread,
                     findings: vec![finding],
                 },
                 [],
@@ -46,7 +47,7 @@ pub fn check(build: &str, serve: &Serve) -> CompatibilityReport {
 /// The serving settings as a start reads them: each warning a warning, a
 /// file that does not read a refusal, and settings the host's policies
 /// refuse a refusal.
-fn settings_findings(dirs: &ConfigDirs, serve: &Serve) -> Vec<CheckFinding> {
+pub(crate) fn settings_findings(dirs: &ConfigDirs, serve: &Serve) -> Vec<CheckFinding> {
     let source = serve
         .config
         .as_deref()

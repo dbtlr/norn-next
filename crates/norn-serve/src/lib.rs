@@ -25,6 +25,13 @@
 //! them and validated into the host's policies, then the host's installation
 //! check, returning a typed report. No lock, bind, mint, log thread or host.
 //!
+//! **`norn serve --prepare` is the host-owned step a version change runs**
+//! ([`prepare()`], `prepare.rs`): it checks the reviewed report against this
+//! build's own check, then writes the transition ledger's pending records
+//! through whichever host owns the channel — `norn-host`'s preparation in
+//! this process under `serve.lock` where none serves, or `transition_prepare`
+//! to the verified host that does. No port, mint, watcher or attach.
+//!
 //! **Every stop is one bounded drain** (`lifecycle.rs`, `drain.rs`): the
 //! listener closes, new requests are refused, in-flight ones get
 //! `drain_bound` to finish, the ones still running are answered by kind, every
@@ -83,6 +90,7 @@ mod mcp;
 mod mint;
 mod policy;
 mod pool;
+mod prepare;
 mod request;
 mod signals;
 mod start;
@@ -95,6 +103,7 @@ pub use check::check;
 use exit::HardExit;
 use lifecycle::{Lifecycle, REFUSED, StopReason};
 use log::log;
+pub use prepare::{Prepare, Prepared, prepare};
 
 /// What `norn serve` was asked to do.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -235,6 +244,23 @@ pub fn run(
     }
 }
 
+/// The process suite's rendezvous: where `var` names a loopback port,
+/// connect there and wait for one byte, so the suite can act at this exact
+/// point. The gate carries no request or credential; unset, it does
+/// nothing.
+#[cfg(feature = "induced-failure")]
+pub(crate) fn induced_gate(var: &str) {
+    use std::io::Read;
+    let Ok(port) = std::env::var(var) else {
+        return;
+    };
+    let address = (std::net::Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap()).into();
+    let timeout = std::time::Duration::from_secs(30);
+    let mut gate = std::net::TcpStream::connect_timeout(&address, timeout).unwrap();
+    gate.set_read_timeout(Some(timeout)).unwrap();
+    gate.read_exact(&mut [0]).unwrap();
+}
+
 fn refused(refusal: &Refusal) -> ExitCode {
     log(format_args!("refused: {}", refusal.reason));
     log::flush_within(LAST_LINES_WAIT);
@@ -332,7 +358,7 @@ async fn serve_on_runtime(
     let request_log = settings.request_log;
     let (host, watched) = {
         let dirs = dirs.clone();
-        tokio::task::spawn_blocking(move || construct(dirs, &settings))
+        tokio::task::spawn_blocking(move || construct(dirs, &settings, build))
             .await
             .map_err(|error| Refusal::new(format!("constructing the host failed: {error}")))??
     };
@@ -566,6 +592,7 @@ fn port_held(
 fn construct(
     dirs: ConfigDirs,
     settings: &ServingSettings,
+    build: BuildIdentity,
 ) -> Result<(Host<ProductionEntryOps>, WatchedTokens), Refusal> {
     entering(format_args!(
         "taking the token file's lock to mint or read the token"
@@ -590,7 +617,9 @@ fn construct(
     entering(format_args!("constructing the host"));
     let host = Host::new(
         registry,
-        ProductionEntryOps::new(dirs, production),
+        // The host records its activations in the transition ledger under the
+        // identity its hello carries.
+        ProductionEntryOps::new(dirs, production).with_build(build.as_str()),
         policy::lifecycle(settings),
     )
     .map_err(|error| Refusal::new(format!("the serving settings are not usable: {error}")))?;

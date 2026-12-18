@@ -23,7 +23,8 @@ use norn_embed::{Embedder, StubEmbedder};
 use norn_store::AtRest;
 use norn_wire::{
     CheckCost, CheckFinding, CheckLevel, Compatibility, CompatibilityReport, EngineSetting,
-    MachineCheck, PlannedWork, RegistrationCheck, RegistryFileState, TokenFileState,
+    LedgerFileState, MachineCheck, PlannedWork, RegistrationCheck, RegistryFileState,
+    TokenFileState,
 };
 
 use crate::Registration;
@@ -42,6 +43,35 @@ pub fn check_installation(
     dirs: &ConfigDirs,
     settings: Vec<CheckFinding>,
 ) -> CompatibilityReport {
+    judge_installation(build, dirs, settings).0
+}
+
+/// [`check_installation`], with the identity each registration's root
+/// answered with, in the report's order and `None` where the root was
+/// unavailable: what `norn serve --prepare` carries in its request, so the
+/// host that writes the records confirms it is the root the check judged.
+pub fn check_installation_with_identities(
+    build: &str,
+    dirs: &ConfigDirs,
+    settings: Vec<CheckFinding>,
+) -> (CompatibilityReport, Vec<Option<norn_wire::RootIdentity>>) {
+    let (report, identities) = judge_installation(build, dirs, settings);
+    let identities = identities
+        .into_iter()
+        .map(|identity| {
+            identity.map(|identity| {
+                norn_wire::RootIdentity::from_device_and_inode(identity.dev, identity.ino)
+            })
+        })
+        .collect();
+    (report, identities)
+}
+
+fn judge_installation(
+    build: &str,
+    dirs: &ConfigDirs,
+    settings: Vec<CheckFinding>,
+) -> (CompatibilityReport, Vec<Option<norn_fs::Identity>>) {
     let mut findings = settings;
     let mut cost = CheckCost::default();
     let tokens = match norn_config::machine::tokens::presence(dirs) {
@@ -68,26 +98,49 @@ pub fn check_installation(
             (RegistryFileState::Refused, Vec::new())
         }
     };
-    let checks: Vec<RegistrationCheck> = registrations
+    // The ledger is the host's file, read here with the host's reader and
+    // never locked or written: the check reports what a start would meet.
+    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
+    let ledger = match norn_config::transitions::read(dirs) {
+        Ok(ledger) => LedgerFileState::Read {
+            records: ledger.records().count() as u64,
+        },
+        Err(error) => {
+            findings.push(
+                machine_refusal(crate::transition::LEDGER_SUBJECT, &error).at(
+                    crate::transition::ledger_path(dirs)
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            );
+            LedgerFileState::Refused
+        }
+    };
+    let (checks, identities): (Vec<RegistrationCheck>, Vec<_>) = registrations
         .iter()
-        .map(|registration| check_registration(dirs, registration, &mut cost))
-        .collect();
-    CompatibilityReport::new(
+        .map(|registration| judge_registration(dirs, registration, &mut cost))
+        .unzip();
+    let report = CompatibilityReport::new(
         build,
         MachineCheck {
             config_directory: Some(dirs.config_dir().to_string_lossy().into_owned()),
             data_directory: Some(dirs.data_dir().to_string_lossy().into_owned()),
             tokens,
             registry,
+            ledger,
             findings,
         },
         checks,
         cost,
-    )
+    );
+    (report, identities)
 }
 
 /// A machine file this build refuses, with the remedy its refusal calls for.
-fn machine_refusal(subject: &str, error: &ConfigError) -> CheckFinding {
+///
+/// The first-use guard parks every registration on a refused ledger with the
+/// remedy named here, so the check and the park say one thing.
+pub(crate) fn machine_refusal(subject: &str, error: &ConfigError) -> CheckFinding {
     let remedy = match error {
         ConfigError::VersionAhead { .. } => {
             "a later build wrote this file: keep that build, or move the file aside for this \
@@ -95,6 +148,10 @@ fn machine_refusal(subject: &str, error: &ConfigError) -> CheckFinding {
         }
         ConfigError::InsecurePermissions { .. } => {
             "restrict it to its owner (chmod 600 for a file, chmod 700 for a directory)"
+        }
+        _ if subject == crate::transition::LEDGER_SUBJECT => {
+            "repair the ledger file, or move it aside: its registrations then attach as ones no \
+             build has activated, and the first-use guard judges each again"
         }
         _ if subject == "registry" => {
             "repair the registry file, or move it aside to start with no vaults"
@@ -123,11 +180,19 @@ impl Judgment {
     }
 }
 
-fn check_registration(
+/// Judge one registration as the check judges each: its class, findings and
+/// planned work, with the identity its root answered with where it stands.
+///
+/// **The one per-registration judgment.** The installation check runs it over
+/// every registration; the first-use guard runs it over the one registration
+/// an attach is about to open, under that vault's maintainer lock, so a
+/// judgment made before an executable was replaced is never what the open
+/// trusts.
+pub(crate) fn judge_registration(
     dirs: &ConfigDirs,
     registration: &Registration,
     cost: &mut CheckCost,
-) -> RegistrationCheck {
+) -> (RegistrationCheck, Option<norn_fs::Identity>) {
     cost.registrations += 1;
     let root = registration.root.as_path();
     let schema_path = SchemaSite::of(registration).file_at(root);
@@ -136,14 +201,14 @@ fn check_registration(
         findings: Vec::new(),
         work: Vec::new(),
     };
-    let semantic = judge_inputs(registration, &mut judgment, cost);
+    let (semantic, root_identity) = judge_inputs(registration, &mut judgment, cost);
     if !matches!(
         judgment.compatibility,
         Compatibility::Offline | Compatibility::Blocked
     ) {
         judge_derived(dirs, registration, &semantic, &mut judgment, cost);
     }
-    RegistrationCheck {
+    let check = RegistrationCheck {
         name: registration.name.clone(),
         root: registration.root.clone(),
         schema_source: registration.schema_source.clone(),
@@ -153,19 +218,21 @@ fn check_registration(
         compatibility: judgment.compatibility,
         findings: judgment.findings,
         work: judgment.work,
-    }
+    };
+    (check, root_identity)
 }
 
-/// The root and the authored control files, read as an attach reads them.
+/// The root and the authored control files, read as an attach reads them,
+/// with the identity the root answered with where it stands.
 fn judge_inputs(
     registration: &Registration,
     judgment: &mut Judgment,
     cost: &mut CheckCost,
-) -> EngineSetting {
+) -> (EngineSetting, Option<norn_fs::Identity>) {
     let root = registration.root.as_path();
     cost.roots_listed += 1;
-    match norn_fs::readable_directory(root) {
-        Ok(_) => {}
+    let identity = match norn_fs::readable_directory(root) {
+        Ok(identity) => identity,
         Err(norn_fs::Refusal::Environment {
             kind: ErrorKind::NotFound,
             ..
@@ -183,7 +250,7 @@ fn judge_inputs(
                      again when it returns",
                 ),
             );
-            return EngineSetting::Unread;
+            return (EngineSetting::Unread, None);
         }
         Err(refusal) => {
             judgment.refuse(
@@ -195,9 +262,9 @@ fn judge_inputs(
                 .at(path_text(root))
                 .remedy("make the root a directory this user can list, then check again"),
             );
-            return EngineSetting::Unread;
+            return (EngineSetting::Unread, None);
         }
-    }
+    };
     cost.control_files_read += 2;
     let candidate = match ReloadCandidate::read_at(registration, root) {
         Ok(candidate) => candidate,
@@ -216,7 +283,7 @@ fn judge_inputs(
                          build does not serve the vault until it reads"
                     )),
             );
-            return EngineSetting::Unread;
+            return (EngineSetting::Unread, Some(identity));
         }
     };
     if let Some(why) = candidate.undeclarable() {
@@ -249,7 +316,7 @@ fn judge_inputs(
         }
     }
     let Some(section) = candidate.config().engine(SEMANTIC_ENGINE) else {
-        return EngineSetting::Absent;
+        return (EngineSetting::Absent, Some(identity));
     };
     for key in norn_semantic::Settings::unread_keys(section.table()) {
         judgment.findings.push(ignored(
@@ -257,7 +324,7 @@ fn judge_inputs(
             &format!("`engine.{SEMANTIC_ENGINE}.{key}` is a key this build does not read"),
         ));
     }
-    match norn_semantic::Settings::from_section(section.table()) {
+    let setting = match norn_semantic::Settings::from_section(section.table()) {
         Ok(settings) if settings.enabled => EngineSetting::Enabled,
         Ok(_) => EngineSetting::Disabled,
         Err(error) => {
@@ -276,7 +343,8 @@ fn judge_inputs(
                 reason: error.to_string(),
             }
         }
-    }
+    };
+    (setting, Some(identity))
 }
 
 fn ignored(path: &str, message: &str) -> CheckFinding {
@@ -776,5 +844,54 @@ mod tests {
             )
         );
         assert_eq!(report.verdict, CheckVerdict::Blocked);
+    }
+
+    /// The transition ledger is judged read-only: absent and readable ledgers
+    /// leave the verdict alone, and one this build refuses blocks, naming the
+    /// file, with its bytes untouched.
+    #[test]
+    fn the_transition_ledger_is_classified_and_refusals_block() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let installation = Installation::new("ledger");
+        installation.vault("notes", 1, None, None);
+        let ledger = installation.dirs.config_dir().join("transitions.toml");
+        let report = installation.check();
+        assert_eq!(report.machine.ledger, LedgerFileState::Read { records: 0 });
+        assert_ne!(report.verdict, CheckVerdict::Blocked);
+        assert!(!ledger.exists(), "the check created the ledger");
+
+        let write = |text: &str, mode: u32| {
+            std::fs::write(&ledger, text).unwrap();
+            std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write("version = 1\n[vaults.notes]\nroot = \"/n\"\n", 0o600);
+        let report = installation.check();
+        assert_eq!(report.machine.ledger, LedgerFileState::Read { records: 1 });
+        assert!(report.machine.findings.is_empty(), "{report:?}");
+
+        for (text, mode) in [
+            ("version = 2\n", 0o600),
+            ("version = 1\n", 0o644),
+            ("\u{0} not toml [[[", 0o600),
+        ] {
+            write(text, mode);
+            let report = installation.check();
+            assert_eq!(report.machine.ledger, LedgerFileState::Refused, "{text:?}");
+            assert_eq!(report.verdict, CheckVerdict::Blocked, "{text:?}");
+            let finding = report
+                .machine
+                .findings
+                .iter()
+                .find(|finding| finding.subject == "transition ledger")
+                .expect("a ledger finding");
+            assert_eq!(finding.level, CheckLevel::Refusal);
+            assert!(
+                finding.message.contains(ledger.to_str().unwrap()),
+                "{finding:?}"
+            );
+            assert!(finding.remedy.is_some());
+            assert_eq!(report.registrations.len(), 1, "registrations still judged");
+        }
     }
 }

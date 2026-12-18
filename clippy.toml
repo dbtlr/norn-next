@@ -123,6 +123,11 @@ disallowed-methods = [
     # which erases the use-site marker this rule exists to leave.
     { path = "norn_config::registry::read", reason = "the registry surface is norn-host's; the machine surface is what a client reads" },
     { path = "norn_config::registry::mutate", reason = "the registry surface is norn-host's; the machine surface is what a client reads" },
+    # The transition ledger is the registry's sibling and the host's alone: no
+    # client, installer or other crate reads or writes it. Same two-function
+    # subject as the registry rule, for the same reason.
+    { path = "norn_config::transitions::read", reason = "the transition ledger is norn-host's; nothing else reads or writes it" },
+    { path = "norn_config::transitions::mutate", reason = "the transition ledger is norn-host's; nothing else reads or writes it" },
     # No norn-fs write entry point outside the one applier (invariant 4). The
     # kernel's staging and publication are how a plan reaches the vault, and
     # the applier in norn-host is the one caller: a second caller is a second

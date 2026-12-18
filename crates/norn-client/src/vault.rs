@@ -575,6 +575,9 @@ fn standing(answer: &Standing, _: &ViewContext) -> Result<String, Error> {
                     standing::reload_failed_text(name, failure, Some(published), command)
                 ));
             }
+            if let Some(transition) = &status.transition {
+                text.push_str(&standing::transition_lines(transition));
+            }
             for advisory in &status.advisories {
                 text.push_str(&format!(
                     "Warning: {}\n",
