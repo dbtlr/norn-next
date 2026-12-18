@@ -19,11 +19,13 @@ norn vault status --vault notes
 `vault resolve` shows which registration contains the working directory, or
 the name the host suggests for it. `vault set` changes a registration's root,
 schema file or watch backend, `vault reload` activates edited control files
-(`--dry-run` only validates them), and `vault unregister` removes a
-registration without touching its documents. `vault status` without
+(`--dry-run` only validates them), `vault rebuild` builds a vault's index
+again from its documents, and `vault unregister` removes a registration
+without touching its documents. `vault status` without
 `--vault` summarizes every registration.
 
-`vault set` and `vault unregister` work on a vault that a read left attached:
+`vault set`, `vault unregister` and `vault rebuild` work on a vault that a
+read left attached:
 the host detaches it first. Routine work the host does on its own, such as a
 watcher poll, a maintenance pass or taking in an edit, does not stop them:
 they wait up to five seconds for it to end. They stop with `host/entry-held`
@@ -536,11 +538,9 @@ runs the check's own judgment over that vault before it opens anything:
 - An `embeddings_discarded` vault is refused with `vault/transition-withheld`
   (`regeneration_unapproved`, exit 22) unless consent for that discard was
   prepared for this build. The remedies are an agent-assisted migration, or
-  approving the regeneration with the installed build: run `norn serve
-  --check --format json > report.json`, then `norn serve --prepare --report
-  report.json --approve-regeneration NAME`, then restart the host so it opens
-  the vault again. This build has no `norn vault rebuild`; it arrives in a
-  later release.
+  approving the regeneration with `norn vault rebuild --vault NAME`, as
+  [Rebuild a vault](#rebuild-a-vault) describes. The rebuild needs no
+  restart, and the vault serves once it finishes.
 - A `blocked` vault is refused with `vault/transition-withheld` (`blocked`,
   exit 25), naming the file and the remedy. After repairing it, restart the
   host, or run `norn init --vault NAME`, which asks the host to open the vault
@@ -560,6 +560,53 @@ opened it, and a prepared transition's builds, direction, offline marker and
 whether its consent stands. `doctor` lists a vault with a prepared transition,
 an offline marker or a withheld transition as needing attention. `vault set`
 and `vault unregister` are accepted over a withheld vault.
+
+## Rebuild a vault
+
+`norn vault rebuild` discards a vault's index and builds it again from its
+documents, even when the vault is healthy. It is also the recovery for a
+vault that the first use after a version change withheld. It never writes a
+note or a control file, and it keeps the vault's embeddings: those of
+unchanged documents are reused.
+
+```sh
+norn vault rebuild --vault notes --dry-run
+norn vault rebuild --vault notes
+```
+
+`--dry-run` reports the work, what happens to the embeddings and why the
+rebuild runs, and changes nothing. A rebuild that starts says so and exits
+0 while the host builds the index; follow it with `norn vault status --vault
+NAME`. It works on a vault no read has attached, and on one a version change
+withheld, whose park it withdraws. While a request or a job holds the vault
+it stops with `host/entry-held` (exit 24), as `vault set` does.
+
+Where this build would discard the embeddings, because another build or
+model wrote them, the rebuild runs only with the approval the dry run
+prints:
+
+```sh
+norn vault rebuild --vault notes --dry-run
+norn vault rebuild --vault notes --approve-regeneration regenerate-0123456789abcdef
+```
+
+Semantic search over the vault covers nothing until the regeneration
+finishes. The approval binds the vault, its root, the build that answers and
+the discard. Without it the rebuild is refused with `vault/rebuild-refused`
+(`regeneration_unapproved`, exit 22), naming the approval; with one that no
+longer matches, because the root, the build or the discard changed since
+the dry run, it is refused as `approval_stale` (exit 22): run the dry run
+again and review it. `--yes` and `--force` never approve a regeneration.
+
+A rebuild cannot repair what this build cannot read. Authored config or a
+schema it cannot read is refused as `blocked` (exit 25), naming the file and
+the remedy; nothing is discarded, and a vault that was serving goes on
+serving. An embedding model that is not installed is refused as
+`regeneration_unavailable` (exit 25); Norn never downloads one. An
+unavailable root is `vault/root-unavailable`. A regeneration that fails
+after the rebuild started leaves the old embeddings in place and the vault
+serving its index; `vault status` shows the engine's failure, and the same
+approved rebuild runs it again.
 
 ## Command aliases
 

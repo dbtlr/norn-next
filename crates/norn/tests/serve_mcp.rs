@@ -20,6 +20,9 @@ mod stdio;
 #[path = "serve_mcp/surfaces.rs"]
 mod surfaces;
 
+#[path = "serve_mcp/rebuild.rs"]
+mod rebuild;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -391,6 +394,8 @@ fn every_served_mcp_tool_is_enrolled() {
         answered(tool, json!({"vault": notes()}));
     }
     answered("vault_reload", json!({"vault": notes(), "dry_run": false}));
+    answered("vault_rebuild", json!({"vault": notes(), "dry_run": true}));
+    answered("vault_rebuild", json!({"vault": notes(), "dry_run": false}));
     answered(
         "vault_set",
         serde_json::to_value(norn_wire::VaultSetParams::new(

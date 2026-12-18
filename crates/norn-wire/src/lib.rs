@@ -751,6 +751,9 @@ pub use transition::{
 pub use trust::{BuildStep, NotReady, TrustState, UntrustedReason, WarmingPhase, WatcherLossCause};
 pub use vault::list::{ListParams, ListReport};
 pub use vault::migrate::{MigrateParams, MigrateReport, MigrationRefusal};
+pub use vault::rebuild::{
+    RebuildParams, RebuildReason, RebuildRefusal, RebuildReport, Regeneration, VectorImpact,
+};
 pub use vault::register::{RegisterParams, RegisterReport};
 pub use vault::reload::{ReloadOutcome, ReloadParams, ReloadReport};
 pub use vault::resolve::{ResolveParams, ResolveReport};

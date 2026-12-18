@@ -11,6 +11,13 @@
 //! takes no `--yes`. `--dry-run` sends `dry_run = true`, which validates and
 //! activates nothing, so an answer that never arrives is unavailable (24)
 //! rather than an unknown write (7).
+//!
+//! `vault rebuild` is not a plan command either, and is spelled as a reload
+//! is: it runs without a prompt, takes no `--yes`, and `--dry-run` changes
+//! nothing. A discard of embeddings is approved only by
+//! `--approve-regeneration` with the approval a dry run printed, which the
+//! client passes through unread: the host alone judges whether it still
+//! matches.
 
 use std::path::PathBuf;
 
@@ -21,11 +28,12 @@ use norn_console::{
     table,
 };
 use norn_wire::{
-    Directory, ErrorDetail, ErrorEnvelope, ListParams, ListReport, PollBackend, Published,
-    RegisterParams, RegisterReport, Registration, ReloadOutcome, ReloadParams, ReloadReport,
-    ResolveParams, ResolveReport, SchemaSource, StatusParams, StatusReport, TrustState,
-    UnregisterParams, UnregisterReport, VaultAddress, VaultChange, VaultName, VaultReplace,
-    VaultRoot, VaultSetParams, VaultSetReport, Verb,
+    Directory, ErrorDetail, ErrorEnvelope, ListParams, ListReport, PlannedWork, PollBackend,
+    Published, RebuildParams, RebuildReason, RebuildReport, RegisterParams, RegisterReport,
+    Registration, ReloadOutcome, ReloadParams, ReloadReport, ResolveParams, ResolveReport,
+    SchemaSource, StatusParams, StatusReport, TrustState, UnregisterParams, UnregisterReport,
+    VaultAddress, VaultChange, VaultName, VaultReplace, VaultRoot, VaultSetParams, VaultSetReport,
+    VectorImpact, Verb,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -61,6 +69,7 @@ pub(super) fn command(client: Client) -> GroupCommand {
         .command(resolve(client.clone()))
         .command(status(client.clone()))
         .command(reload(client.clone()))
+        .command(rebuild(client.clone()))
         .command(migrate::command(client))
 }
 
@@ -663,6 +672,153 @@ fn reloaded(selected: &SelectedReload, _: &ViewContext) -> Result<String, Error>
     } else {
         format!("Dry run for \"{name}\". {schema}. Nothing was activated.\n")
     })
+}
+
+// ---- rebuild -----------------------------------------------------------
+
+#[derive(Inputs)]
+struct Rebuild {
+    #[inputs(flatten)]
+    vault: VaultOption,
+    /// Report what a rebuild would do, and the approval a regeneration
+    /// needs, without doing it.
+    #[option]
+    dry_run: bool,
+    /// Approve the regeneration a dry run reported, by its approval.
+    #[option(name = "approve-regeneration")]
+    approve_regeneration: Option<String>,
+}
+
+/// Keep the selected name and the follow-up commands' prefix for display
+/// without adding them to the wire report.
+#[derive(Serialize)]
+struct SelectedRebuild {
+    name: VaultName,
+    #[serde(skip)]
+    invocation: Option<String>,
+    report: RebuildReport,
+}
+
+fn rebuild(client: Client) -> Command<Rebuild, ValueResult<SelectedRebuild>> {
+    Command::new("rebuild")
+        .description("Build one vault's index again from its documents.")
+        .extend([HELP_COMMAND.value(help(
+            "A rebuild discards the vault's index and builds it again from the documents, even \
+             for a healthy vault, and recovers a vault a version change withheld. It never \
+             writes a note or a control file, and it keeps the embeddings. Where this build \
+             would discard them, it runs only with --approve-regeneration and the approval \
+             --dry-run reports, which binds the vault, its root, this build and the discard; \
+             --yes and --force never approve it. A started rebuild runs in the host: follow it \
+             with vault status.",
+            &[
+                "vault rebuild --vault notes --dry-run",
+                "vault rebuild --vault notes",
+                "vault rebuild --vault notes --approve-regeneration regenerate-0123456789abcdef",
+            ],
+        ))])
+        .inputs::<Rebuild>()
+        .result(report_views(rebuilt, |selected: &SelectedRebuild| {
+            selected.report.clone()
+        }))
+        .action(move |ctx: Context<Rebuild, ValueResult<SelectedRebuild>>| {
+            let client = client.clone();
+            async move {
+                let globals = ctx.globals::<Globals>()?;
+                let selection = Selection::of(&ctx, &ctx.inputs.vault, &globals)?;
+                let mut link = client.connect(&ctx, &globals).await?;
+                let address = selection.resolve(&mut link).await?.into_address();
+                let name = address.registered_name().clone();
+                let mut params = RebuildParams::new(address);
+                if let Some(approval) = &ctx.inputs.approve_regeneration {
+                    params = params.approving(approval.clone());
+                }
+                let (params, effect) = if ctx.inputs.dry_run {
+                    (params.dry_run(), Effect::Reads)
+                } else {
+                    (params, Effect::of(Verb::VaultRebuild))
+                };
+                let report: RebuildReport = link
+                    .call(Verb::VaultRebuild, &params, Some(&params.vault), effect)
+                    .await?;
+                ctx.out
+                    .results(SelectedRebuild {
+                        name,
+                        invocation: globals.invocation(),
+                        report,
+                    })
+                    .await?;
+                client.finish(&ctx, 0).await?;
+                Ok(())
+            }
+        })
+}
+
+fn rebuilt(selected: &SelectedRebuild, _: &ViewContext) -> Result<String, Error> {
+    let name = literal(selected.name.as_str());
+    let report = &selected.report;
+    let index = if report
+        .work
+        .first()
+        .is_some_and(|work| matches!(work, PlannedWork::BuildIndex))
+    {
+        "the index is built from the vault's documents"
+    } else {
+        "the index is built again from the vault's documents"
+    };
+    let vectors = match report.vectors {
+        VectorImpact::None => "the vault runs no semantic engine".to_owned(),
+        VectorImpact::Kept => "its embeddings are kept".to_owned(),
+        VectorImpact::Computed => "its embeddings are computed".to_owned(),
+        VectorImpact::Regenerated => match &report.regeneration {
+            Some(regeneration) => format!(
+                "its embeddings are discarded ({}) and computed again, and semantic search \
+                 covers nothing until that finishes",
+                literal(&regeneration.discard)
+            ),
+            None => "its embeddings are discarded and computed again".to_owned(),
+        },
+        _ => "the embeddings are handled as the host reports".to_owned(),
+    };
+    let transition = if report.reason == RebuildReason::VersionTransition {
+        " This is the first use of the vault by this build."
+    } else {
+        ""
+    };
+    // A follow-up runs on this invocation's endpoint, or is told in words
+    // where that endpoint cannot be shown faithfully.
+    let invocation = selected.invocation.as_deref().map(literal);
+    let command = invocation.as_deref();
+    let next = |verb: &str, extra: &str| {
+        let step = follow_up(command, verb, &selected.name);
+        match (command, extra) {
+            (Some(_), _) => format!("`{step}{extra}`"),
+            (None, "") => step,
+            (None, _) => format!("{step} and{extra}"),
+        }
+    };
+    if report.started {
+        return Ok(format!(
+            "Rebuilding \"{name}\": {index}, and {vectors}.{transition} Follow it with {}.\n",
+            next("vault status", "")
+        ));
+    }
+    let approval = match &report.regeneration {
+        Some(regeneration) => format!(
+            " To approve exactly this regeneration, run {}.",
+            next(
+                "vault rebuild",
+                &format!(
+                    " --approve-regeneration {}",
+                    literal(&regeneration.approval)
+                )
+            )
+        ),
+        None => String::new(),
+    };
+    Ok(format!(
+        "Dry run for \"{name}\": {index}, and {vectors}.{transition} Nothing was \
+         discarded.{approval}\n"
+    ))
 }
 
 // ---- shared human lines -------------------------------------------------

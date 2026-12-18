@@ -304,7 +304,7 @@ impl Guidance {
                 vault.registered_name()
             );
         }
-        if let (Verb::VaultReload, Some(vault)) = (verb, vault) {
+        if let (Verb::VaultReload | Verb::VaultRebuild, Some(vault)) = (verb, vault) {
             let name = vault.registered_name();
             return match &self.invocation {
                 Some(command) => {
@@ -1004,6 +1004,22 @@ mod tests {
         assert!(!advice.contains("norn "));
     }
 
+    /// A lost rebuild points at the selected vault's status, as a lost
+    /// reload does.
+    #[test]
+    fn rebuild_recovery_checks_the_selected_vault_on_the_same_host() {
+        let guidance = Guidance {
+            invocation: Some("norn --port 47001".into()),
+            timeout: None,
+        };
+        let vault = VaultAddress::name(VaultName::new("inner").unwrap());
+        let advice = guidance.write_check(Verb::VaultRebuild, Some(&vault));
+        assert!(
+            advice.contains("norn --port 47001 vault status --vault inner"),
+            "{advice}"
+        );
+    }
+
     /// A lost token change points at `token list`, the read that shows
     /// whether it landed, never at sending it again.
     #[test]
@@ -1066,6 +1082,7 @@ mod tests {
             Verb::VaultUnregister,
             Verb::VaultSet,
             Verb::VaultReload,
+            Verb::VaultRebuild,
             Verb::TokenAdd,
             Verb::TokenRevoke,
         ] {

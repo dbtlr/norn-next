@@ -6,16 +6,16 @@ use super::cli::cli;
 use super::*;
 
 /// A build before any this suite runs as.
-const OLD: &str = "0.0.1+aaaaaaaa";
+pub(super) const OLD: &str = "0.0.1+aaaaaaaa";
 
 /// The transition ledger in the fixture's config directory.
-fn ledger(fixture: &Fixture) -> PathBuf {
+pub(super) fn ledger(fixture: &Fixture) -> PathBuf {
     fixture.dirs().config_dir().join("transitions.toml")
 }
 
 /// Rewrite the ledger's `activated` builds to `build`, as a host of that
 /// build would have left them.
-fn activated_by(fixture: &Fixture, build: &str) {
+pub(super) fn activated_by(fixture: &Fixture, build: &str) {
     let text = std::fs::read_to_string(ledger(fixture)).unwrap();
     let rewritten = text
         .lines()

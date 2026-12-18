@@ -12,8 +12,8 @@
 //! [`Verb::addressing`](crate::Verb::addressing) says the same thing, and the
 //! verb table holds the two together.
 //!
-//! **`vault status`, `vault reload` and `vault migrate` carry a vault
-//! address.** All three are vault-scope requests, and every vault-scope params type in the vocabulary
+//! **`vault status`, `vault reload`, `vault rebuild` and `vault migrate`
+//! carry a vault address.** All four are vault-scope requests, and every vault-scope params type in the vocabulary
 //! names its vault by a [`VaultAddress`](crate::VaultAddress) —
 //! [`Addressing`](crate::Addressing) says so for every verb that carries one.
 //!
@@ -38,6 +38,7 @@
 
 pub(crate) mod list;
 pub(crate) mod migrate;
+pub(crate) mod rebuild;
 pub(crate) mod register;
 pub(crate) mod reload;
 pub(crate) mod resolve;

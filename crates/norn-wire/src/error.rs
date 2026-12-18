@@ -102,6 +102,7 @@ use crate::token::TokenLabel;
 use crate::transition::TransitionWithheld;
 use crate::trust::{NotReady, UntrustedReason};
 use crate::vault::migrate::MigrationRefusal;
+use crate::vault::rebuild::RebuildRefusal;
 
 /// Who holds a contended maintainer lock, as far as its diagnostic says.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -695,6 +696,13 @@ pub enum ReasonCode {
     /// running build.
     #[serde(rename = "serve/host-unprepared")]
     ServeHostUnprepared,
+    /// `vault/rebuild-refused` — a rebuild's judgment of the vault refused
+    /// it: authored state this build cannot read, embeddings it would discard
+    /// without approval, an approval that no longer matches what stands, or a
+    /// regeneration whose resources are not available locally. Nothing was
+    /// discarded and nothing started. The detail is the vault and why.
+    #[serde(rename = "vault/rebuild-refused")]
+    VaultRebuildRefused,
 }
 
 impl ReasonCode {
@@ -704,7 +712,7 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 55] = [
+    pub const ALL: [ReasonCode; 56] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
@@ -760,6 +768,7 @@ impl ReasonCode {
         ReasonCode::HostTransitionUnapproved,
         ReasonCode::ServeReportStale,
         ReasonCode::ServeHostUnprepared,
+        ReasonCode::VaultRebuildRefused,
     ];
 }
 
@@ -1355,6 +1364,16 @@ pub enum ErrorDetail {
         /// The build identity of the host that does not know the verb.
         build: String,
     },
+    /// The detail of `vault/rebuild-refused`: the vault and why its rebuild
+    /// was refused.
+    #[serde(rename = "vault/rebuild-refused")]
+    #[non_exhaustive]
+    RebuildRefused {
+        /// The vault, echoed back as the typed name.
+        name: VaultName,
+        /// Why the rebuild was refused.
+        refused: RebuildRefusal,
+    },
 }
 
 impl ErrorDetail {
@@ -1732,6 +1751,12 @@ impl ErrorDetail {
         }
     }
 
+    /// The detail of `vault/rebuild-refused`, for the vault `name` whose
+    /// rebuild was refused for `refused`.
+    pub const fn rebuild_refused(name: VaultName, refused: RebuildRefusal) -> Self {
+        ErrorDetail::RebuildRefused { name, refused }
+    }
+
     /// The detail of `serve/host-unprepared`, for the running `build`.
     pub fn host_unprepared(build: impl Into<String>) -> Self {
         ErrorDetail::HostUnprepared {
@@ -1797,6 +1822,7 @@ impl ErrorDetail {
             ErrorDetail::TransitionUnapproved { .. } => ReasonCode::HostTransitionUnapproved,
             ErrorDetail::ReportStale { .. } => ReasonCode::ServeReportStale,
             ErrorDetail::HostUnprepared { .. } => ReasonCode::ServeHostUnprepared,
+            ErrorDetail::RebuildRefused { .. } => ReasonCode::VaultRebuildRefused,
         }
     }
 }
@@ -2003,6 +2029,7 @@ pub(crate) mod tests {
             ReasonCode::HostTransitionUnapproved => "host/transition-unapproved",
             ReasonCode::ServeReportStale => "serve/report-stale",
             ReasonCode::ServeHostUnprepared => "serve/host-unprepared",
+            ReasonCode::VaultRebuildRefused => "vault/rebuild-refused",
         }
     }
 
@@ -2162,6 +2189,10 @@ pub(crate) mod tests {
                 ErrorDetail::report_stale("the report was made for another build")
             }
             ReasonCode::ServeHostUnprepared => ErrorDetail::host_unprepared("0.1.0+abc"),
+            ReasonCode::VaultRebuildRefused => ErrorDetail::rebuild_refused(
+                a_name(),
+                RebuildRefusal::regeneration_unavailable("the embedding model is not installed"),
+            ),
         }
     }
 

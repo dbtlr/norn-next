@@ -118,6 +118,12 @@ pub(crate) const SIDECAR_FILE: &str = "semantic.sqlite3";
 /// `[engine.semantic]`: the one engine this composition registers.
 pub(crate) const SEMANTIC_ENGINE: &str = "semantic";
 
+/// The model this composition embeds with, as `id/version`: the stub
+/// embedder's, the one model an engine opens with.
+pub(crate) fn embedding_model() -> String {
+    norn_embed::Embedder::model(&StubEmbedder::new()).to_string()
+}
+
 /// One vault's engine, or the typed reason it is not running.
 enum Slot {
     /// The delivered section enables the engine and none is open yet. The
@@ -1451,8 +1457,16 @@ impl SemanticEngines {
         serial: u64,
     ) -> BackgroundUnit {
         // The slot was delivered enabling settings, and the stub is the one
-        // embedder this composition opens an engine with.
-        let embedder: Arc<dyn norn_embed::Embedder> = Arc::new(StubEmbedder::new());
+        // embedder this composition opens an engine with. A model setup that
+        // refuses opens nothing, so the sidecar stands as it was: what a
+        // regeneration that failed before it began leaves behind.
+        let setup: Result<Arc<dyn norn_embed::Embedder>, String> =
+            Ok(Arc::new(StubEmbedder::new()));
+        #[cfg(test)]
+        let setup = setup.and_then(|embedder| match self.hooks.model_setup_refusal() {
+            Some(detail) => Err(detail),
+            None => Ok(embedder),
+        });
         #[cfg(test)]
         self.hooks.run_before_install();
         let sidecar = self.dirs.derived_dir(vault).join(SIDECAR_FILE);
@@ -1461,15 +1475,21 @@ impl SemanticEngines {
             let current =
                 engine_slot.current() == Some(serial) && matches!(&*held.slot, Slot::Preparing);
             if current {
-                *held.slot = match Engine::open(&sidecar, embedder) {
-                    Ok(engine) => Slot::Running {
+                *held.slot = match setup.map(|embedder| Engine::open(&sidecar, embedder)) {
+                    Ok(Ok(engine)) => Slot::Running {
                         engine: Some(Box::new(engine)),
                         last_drain_error: None,
                     },
-                    Err(error) => Slot::SelfDisabled {
+                    Ok(Err(error)) => Slot::SelfDisabled {
                         detail: format!(
                             "the sidecar did not open: {}",
                             engine_refusal_told(&error)
+                        ),
+                    },
+                    Err(detail) => Slot::SelfDisabled {
+                        detail: format!(
+                            "the embedding model could not be set up, so the sidecar was left \
+                             as it stands: {detail}"
                         ),
                     },
                 };
@@ -1914,6 +1934,8 @@ pub(crate) mod tests {
         /// While set, the lane takes a slot lock without yielding to the
         /// searches already waiting for it.
         lane_skips_its_yield: std::sync::atomic::AtomicBool,
+        /// While set, every initialization's model setup refuses for it.
+        model_setup_refused: Mutex<Option<String>>,
     }
 
     fn run(arranged: &Mutex<Option<Arranged>>) {
@@ -1932,6 +1954,10 @@ pub(crate) mod tests {
         pub(super) fn lane_skips_its_yield(&self) -> bool {
             self.lane_skips_its_yield
                 .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(super) fn model_setup_refusal(&self) -> Option<String> {
+            tolerant(&self.model_setup_refused).clone()
         }
 
         pub(super) fn run_inside_drain(&self) {
@@ -1976,6 +2002,12 @@ pub(crate) mod tests {
     }
 
     impl SemanticEngines {
+        /// Refuse every initialization's model setup for `detail` from here
+        /// on, or, with `None`, set models up again.
+        pub(crate) fn refuse_model_setup(&self, detail: Option<&str>) {
+            *tolerant(&self.hooks.model_setup_refused) = detail.map(str::to_owned);
+        }
+
         /// Make the next step fail after reading its snapshot, without damaging the sidecar.
         pub(crate) fn fail_next_step(&self) {
             self.hooks

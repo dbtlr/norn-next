@@ -22,6 +22,7 @@ pub mod migration_fixture;
 mod planner;
 mod production;
 mod read;
+mod rebuild;
 mod refusal;
 mod registry;
 mod reload;
@@ -99,6 +100,7 @@ pub use production::{
     WATCH_SYNCHRONIZATION_DEADLINE, WORKER_SLOTS, stored_path_order,
 };
 pub use read::Answered;
+pub use rebuild::RegenerationResources;
 pub use registry::{AliasConflict, RecordRefusal, RegistryRead, RegistryUnwritable, RetireRefusal};
 pub use reload::{
     ActiveFingerprints, AuthoredDrift, ConfigFingerprint, EngineConfigReceiver, ReloadError,

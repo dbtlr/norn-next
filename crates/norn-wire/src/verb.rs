@@ -254,6 +254,9 @@ pub enum Verb {
     VaultStatus,
     /// Re-read one vault's control files and apply what changed.
     VaultReload,
+    /// Build one vault's main index again from its source, keeping its
+    /// embeddings unless a regeneration is approved.
+    VaultRebuild,
     /// Bring one vault's control files up to the versions this build reads.
     VaultMigrate,
     /// The findings standing over the registry itself.
@@ -306,6 +309,7 @@ impl Verb {
             Self::VaultResolve => VerbEffect::Reads,
             Self::VaultStatus => VerbEffect::Reads,
             Self::VaultReload => VerbEffect::Administers { destructive: false },
+            Self::VaultRebuild => VerbEffect::Administers { destructive: true },
             Self::VaultMigrate => VerbEffect::Administers { destructive: true },
             Self::DoctorRegistry => VerbEffect::Reads,
             Self::TokenAdd => VerbEffect::Administers { destructive: false },
@@ -340,6 +344,7 @@ impl Verb {
             Self::VaultResolve => false,
             Self::VaultStatus => false,
             Self::VaultReload => false,
+            Self::VaultRebuild => false,
             Self::VaultMigrate => true,
             Self::DoctorRegistry => false,
             Self::TokenAdd => false,
@@ -384,6 +389,9 @@ impl Verb {
                 "Where one vault's entry stands and what it is serving from, or, naming no vault, where every entry this installation serves stands."
             }
             Self::VaultReload => "Re-read one vault's control files and apply what changed.",
+            Self::VaultRebuild => {
+                "Build one vault's main index again from its source, keeping its embeddings unless a regeneration is approved."
+            }
             Self::VaultMigrate => {
                 "Bring one vault's control files up to the versions this build reads."
             }
@@ -422,6 +430,7 @@ impl Verb {
             Self::VaultResolve => schemars::schema_for!(crate::ResolveParams),
             Self::VaultStatus => schemars::schema_for!(crate::StatusParams),
             Self::VaultReload => schemars::schema_for!(crate::ReloadParams),
+            Self::VaultRebuild => schemars::schema_for!(crate::RebuildParams),
             Self::VaultMigrate => schemars::schema_for!(crate::MigrateParams),
             Self::DoctorRegistry => schemars::schema_for!(crate::DoctorRegistryParams),
             Self::TokenAdd => schemars::schema_for!(crate::TokenAddParams),
@@ -436,7 +445,7 @@ impl Verb {
     /// Reading a verb back and enumerating the registry both walk this list,
     /// so a variant absent here is unreadable and unadvertisable — the schema
     /// suite holds this list equal to the enum itself.
-    pub const ALL: [Verb; 28] = [
+    pub const ALL: [Verb; 29] = [
         Verb::Find,
         Verb::Search,
         Verb::Get,
@@ -459,6 +468,7 @@ impl Verb {
         Verb::VaultResolve,
         Verb::VaultStatus,
         Verb::VaultReload,
+        Verb::VaultRebuild,
         Verb::VaultMigrate,
         Verb::DoctorRegistry,
         Verb::TokenAdd,
@@ -492,6 +502,7 @@ impl Verb {
             Verb::VaultResolve => "vault_resolve",
             Verb::VaultStatus => "vault_status",
             Verb::VaultReload => "vault_reload",
+            Verb::VaultRebuild => "vault_rebuild",
             Verb::VaultMigrate => "vault_migrate",
             Verb::DoctorRegistry => "doctor_registry",
             Verb::TokenAdd => "token_add",
@@ -529,6 +540,7 @@ impl Verb {
             | Verb::Repair
             | Verb::Init
             | Verb::VaultReload
+            | Verb::VaultRebuild
             | Verb::VaultMigrate => Addressing::Required,
             // No vault address is carried; the request is answered from the
             // serving set and the registry, naming no entry to be held.

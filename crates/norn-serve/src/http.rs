@@ -831,6 +831,11 @@ fn still_running(verb: Verb) -> &'static str {
              known; send it again, which reloads the same control files, or read the vault's \
              state back with vault status"
         }
+        Verb::VaultRebuild => {
+            "the host stopped while this rebuild was starting, so whether it discarded the index \
+             is not known; read the vault's state back with vault status, or preview the \
+             rebuild again with --dry-run before asking again"
+        }
         Verb::TokenAdd | Verb::TokenRevoke => {
             "the host stopped while this token change was running, so whether it took effect is \
              not known; check the stored tokens with token list before asking again"

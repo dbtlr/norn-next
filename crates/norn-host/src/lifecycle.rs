@@ -572,6 +572,39 @@ pub trait EntryOps: Send + Sync + 'static {
             norn_wire::ErrorDetail::unknown_verb(),
         ))
     }
+    /// Judge `registration` for `vault rebuild`, with `approval` the
+    /// regeneration approval the request gave back, and answer what the
+    /// rebuild does (the `rebuild` module).
+    ///
+    /// Without `start` this changes nothing: it is a dry run's answer, and
+    /// the early judgment a rebuild refuses by before its entry is withdrawn.
+    /// `gate` holds that judgment to the approval and the regeneration's
+    /// resources as well: a rebuild's early judgment gates, so a refused
+    /// approval leaves a serving vault serving, and a dry run's does not.
+    /// With `start` it is called by `Host::rebuild_entry` with the entry
+    /// withdrawn and detached: it takes the vault's maintainer lock, judges
+    /// again, refuses an approval that does not match what stands, discards
+    /// the main index and records approved consent, and answers the report
+    /// started. A refusal before the discard leaves the derived state as it
+    /// found it. One as the index is discarded, or after it where the
+    /// approved consent cannot be recorded in the transition ledger, leaves
+    /// the index for the next attach to build again, and in the latter case
+    /// the approval to be given again.
+    ///
+    /// The default keeps no derived state, and refuses as a host that does
+    /// not serve the verb.
+    fn rebuild_registration(
+        &self,
+        _registration: &Registration,
+        _approval: Option<&str>,
+        _gate: bool,
+        _start: bool,
+    ) -> Result<norn_wire::RebuildReport, ErrorEnvelope> {
+        Err(ErrorEnvelope::new(
+            "this host keeps no derived state to rebuild",
+            norn_wire::ErrorDetail::unknown_verb(),
+        ))
+    }
     /// Account for what a leg's reader mint ran against the database while
     /// the entry gate was held.
     ///
@@ -6501,6 +6534,72 @@ impl<O: EntryOps> Host<O> {
         drop(entry);
         let published = serve_in_place(shared, amended.clone(), moved);
         Ok((amended, published))
+    }
+
+    /// The registration the vault `address` names, as the set serves it:
+    /// `host/unknown-vault` for a name it does not serve, and
+    /// `host/registration-changed` where the address carries a resolved
+    /// registration other than the one standing.
+    pub(crate) fn selected_registration(
+        &self,
+        address: &VaultAddress,
+    ) -> Result<Registration, ErrorEnvelope> {
+        self.selected_entry(address)
+            .map(|entry| entry.registration.clone())
+    }
+
+    /// Rebuild the vault `address` names: withdraw its entry, run `rebuild`
+    /// over its registration, and serve a fresh entry for the same
+    /// registration in its place, whose attach a demand starts at once.
+    ///
+    /// Everything up to the fresh entry runs under the registration lock, as
+    /// a registration edit does, and the entry is withdrawn as an edit
+    /// withdraws it ([`Withdrawal::begin_unparked`]): an entry a request or
+    /// work holds is refused as held, one on a registry park in that park's
+    /// terms, and the first-use guard's park is admitted, since a rebuild is
+    /// among its remedies. The address is checked against the registration
+    /// standing under the same lock, so a directory selection that went stale
+    /// is refused rather than rebuilding another vault. `rebuild` runs with
+    /// the entry withdrawn and detached, so nothing in this process holds
+    /// the vault's maintainer lock.
+    ///
+    /// **A refusal puts the entry back in service as it stood**, unattached
+    /// where it had been attached, as a refused edit does. Otherwise the set
+    /// serves a fresh entry at an epoch past every job the old one left —
+    /// its park, store reading and advisories leave with it — and a demand
+    /// asks for the acquisition, so the attach that builds the index begins
+    /// now; the lease goes back at once, and the attach runs to its end as
+    /// any does. The root stands, so nothing about any root is classified
+    /// again.
+    pub(crate) fn rebuild_entry<T>(
+        &self,
+        address: &VaultAddress,
+        rebuild: impl FnOnce(&Registration) -> Result<T, ErrorEnvelope>,
+    ) -> Result<Result<T, ErrorEnvelope>, HostError> {
+        let shared = &self.shared;
+        let name = address.registered_name();
+        let rebuilt = {
+            let _changing = registration_gate(shared);
+            let entry = match self.selected_entry(address) {
+                Ok(entry) => entry,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let withdrawal = match Withdrawal::begin_unparked(shared, &entry) {
+                Ok(withdrawal) => withdrawal,
+                Err(refused) => return Ok(Err(refused.answer(name))),
+            };
+            let rebuilt = match rebuild(&entry.registration) {
+                Ok(rebuilt) => rebuilt,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            withdrawal.commit();
+            let registration = entry.registration.clone();
+            drop(entry);
+            serve_in_place(shared, registration, false);
+            rebuilt
+        };
+        drop(self.demand(name)?);
+        Ok(Ok(rebuilt))
     }
 
     pub fn new(

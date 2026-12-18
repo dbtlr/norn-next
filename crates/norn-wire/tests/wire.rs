@@ -3,8 +3,8 @@
 mod verbs {
     use norn_wire::{
         Addressing, ApplyReport, CountReport, DescribeReport, DoctorRegistryReport, FindReport,
-        GetReport, InitReport, ListReport, MigrateReport, RegisterReport, ReloadReport,
-        ResolveReport, SearchReport, StatusReport, TokenAddReport, TokenListReport,
+        GetReport, InitReport, ListReport, MigrateReport, RebuildReport, RegisterReport,
+        ReloadReport, ResolveReport, SearchReport, StatusReport, TokenAddReport, TokenListReport,
         TokenRevokeReport, UnregisterReport, ValidateReport, VaultSetReport, Verb,
     };
     use serde_json::Value;
@@ -250,6 +250,15 @@ mod verbs {
                 report_rows: None,
                 params: serde_json::to_value(Verb::VaultReload.params_schema()).unwrap(),
                 report: schema_of::<ReloadReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::VaultRebuild,
+                params_type: "RebuildParams",
+                report_type: "RebuildReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::VaultRebuild.params_schema()).unwrap(),
+                report: schema_of::<RebuildReport>(),
             },
             Spelling {
                 vault_at: VaultAt::Params,
@@ -1251,6 +1260,7 @@ mod schema {
                     "host/transition-unapproved",
                     "serve/report-stale",
                     "serve/host-unprepared",
+                    "vault/rebuild-refused",
                 ])
             );
         }
@@ -1322,6 +1332,7 @@ mod schema {
                     "host/transition-unapproved",
                     "serve/report-stale",
                     "serve/host-unprepared",
+                    "vault/rebuild-refused",
                 ])
             );
         }
@@ -3123,6 +3134,7 @@ mod round_trip {
             ReasonCode::HostTransitionUnapproved,
             ReasonCode::ServeReportStale,
             ReasonCode::ServeHostUnprepared,
+            ReasonCode::VaultRebuildRefused,
         ]
     }
 
@@ -3327,11 +3339,59 @@ mod round_trip {
             ErrorDetail::report_stale("the report was made for another build"),
             ErrorDetail::host_unprepared("0.1.0+abc"),
         ]);
+        details.extend(
+            rebuild_refusals()
+                .into_iter()
+                .map(|refused| ErrorDetail::rebuild_refused(name("notes"), refused)),
+        );
         details.extend(migration_refusals().into_iter().flat_map(|reason| {
             [ControlFile::Schema, ControlFile::Config]
                 .map(|file| ErrorDetail::migration_refused(file, reason.clone()))
         }));
         details
+    }
+
+    /// The judgment a rebuild report carries.
+    fn registration_check() -> norn_wire::RegistrationCheck {
+        norn_wire::RegistrationCheck {
+            name: name("notes"),
+            root: norn_wire::VaultRoot::new("/vaults/notes").unwrap(),
+            schema_source: None,
+            schema_path: "/vaults/notes/.norn/schema.yaml".into(),
+            poll_backend: None,
+            semantic: norn_wire::EngineSetting::Enabled,
+            compatibility: norn_wire::Compatibility::EmbeddingsDiscarded,
+            findings: Vec::new(),
+            work: vec![PlannedWork::DiscardEmbeddings {
+                reason: "another model".into(),
+            }],
+        }
+    }
+
+    /// A regeneration a rebuild would need approved.
+    fn regeneration() -> norn_wire::Regeneration {
+        norn_wire::Regeneration::new(
+            "0.2.0+bbbbbbbb",
+            "/data/vaults/notes/semantic.db",
+            "the sidecar was written for model other/9",
+            "regenerate-0123456789abcdef",
+        )
+    }
+
+    /// Every reason a rebuild is refused for.
+    fn rebuild_refusals() -> Vec<norn_wire::RebuildRefusal> {
+        use norn_wire::RebuildRefusal;
+        vec![
+            RebuildRefusal::blocked(vec![
+                CheckFinding::new(CheckLevel::Refusal, "config", "unreadable")
+                    .at(".norn/config.toml")
+                    .remedy("repair the config"),
+            ]),
+            RebuildRefusal::regeneration_unapproved(regeneration()),
+            RebuildRefusal::approval_stale(Some(regeneration())),
+            RebuildRefusal::approval_stale(None),
+            RebuildRefusal::regeneration_unavailable("the model other/9 is not installed"),
+        ]
     }
 
     /// Every reason a migration is refused for.
@@ -6380,7 +6440,38 @@ mod round_trip {
             for address in vault_addresses() {
                 round_trip(&StatusParams::new().with_vault(address.clone()));
                 round_trip(&ReloadParams::new(address.clone()));
-                round_trip(&ReloadParams::new(address).dry_run());
+                round_trip(&ReloadParams::new(address.clone()).dry_run());
+                round_trip(&norn_wire::RebuildParams::new(address.clone()));
+                round_trip(&norn_wire::RebuildParams::new(address.clone()).dry_run());
+                round_trip(&norn_wire::RebuildParams::new(address).approving("regenerate-0a1b"));
+            }
+            for (vectors, regeneration) in [
+                (norn_wire::VectorImpact::None, None),
+                (norn_wire::VectorImpact::Kept, None),
+                (norn_wire::VectorImpact::Computed, None),
+                (norn_wire::VectorImpact::Regenerated, Some(regeneration())),
+            ] {
+                for reason in [
+                    norn_wire::RebuildReason::Requested,
+                    norn_wire::RebuildReason::VersionTransition,
+                ] {
+                    let report = norn_wire::RebuildReport::new(
+                        registration_check(),
+                        reason,
+                        vec![
+                            PlannedWork::RebuildIndex {
+                                reason: "requested".into(),
+                            },
+                            PlannedWork::DiscardEmbeddings {
+                                reason: "another model".into(),
+                            },
+                        ],
+                        vectors,
+                        regeneration.clone(),
+                    );
+                    round_trip(&report);
+                    round_trip(&report.started());
+                }
             }
             for outcome in reload_outcomes() {
                 round_trip(&ReloadReport::new(outcome, fingerprints().remove(1)));

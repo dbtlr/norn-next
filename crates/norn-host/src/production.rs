@@ -354,6 +354,12 @@ pub struct ProductionEntryOps {
     /// What the first-use guard's judgments have read, summed over every
     /// attach the guard ran for: the installation check's own counts.
     guard_cost: Mutex<norn_wire::CheckCost>,
+    /// What a rebuild's judgments have read, summed over every rebuild and
+    /// dry run: the installation check's own counts.
+    rebuild_cost: Mutex<norn_wire::CheckCost>,
+    /// Whether a regeneration's resources are here, which a rebuild verifies
+    /// before it accepts a discard of embeddings.
+    regeneration_resources: crate::RegenerationResources,
     /// Fail the next attach between its main store's open and the activation
     /// write, as a crash there would leave it.
     #[cfg(any(test, feature = "induced-failure"))]
@@ -866,6 +872,8 @@ impl ProductionEntryOps {
             watch_waker: Mutex::new(None),
             build: UNNAMED_BUILD.to_string(),
             guard_cost: Mutex::new(norn_wire::CheckCost::default()),
+            rebuild_cost: Mutex::new(norn_wire::CheckCost::default()),
+            regeneration_resources: crate::RegenerationResources::Available,
             #[cfg(any(test, feature = "induced-failure"))]
             interrupt_before_activation: std::sync::atomic::AtomicBool::new(false),
         }
@@ -888,6 +896,26 @@ impl ProductionEntryOps {
             .guard_cost
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What a rebuild's judgments have read so far, dry runs included: one
+    /// stat and listing per root, the control files and the database
+    /// metadata, never a document.
+    pub fn rebuild_cost(&self) -> norn_wire::CheckCost {
+        *self
+            .rebuild_cost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Verify a regeneration's resources as `resources` says they stand,
+    /// where this build embeds with no local model to verify: how a case
+    /// stands a missing model in.
+    #[cfg(any(test, feature = "induced-failure"))]
+    #[must_use]
+    pub fn with_regeneration_resources(mut self, resources: crate::RegenerationResources) -> Self {
+        self.regeneration_resources = resources;
+        self
     }
 
     /// Fail the next attach after its main store has opened and before its
@@ -2904,6 +2932,79 @@ impl EntryOps for ProductionEntryOps {
         request: &norn_wire::TransitionRequest,
     ) -> Result<norn_wire::TransitionReceipt, norn_wire::ErrorEnvelope> {
         crate::transition::prepare(&self.dirs, standing, Some(&self.build), request)
+    }
+
+    /// A dry run, and the judgment a rebuild refuses by early, read the
+    /// vault at rest and take no lock. A started rebuild takes the maintainer
+    /// lock an attach takes, judges again under it, gives back the engine
+    /// slot, discards the store and its journal, and records the approved
+    /// regeneration's consent; the sidecar, the shadow homes and the lock
+    /// file stay (the `rebuild` module).
+    fn rebuild_registration(
+        &self,
+        registration: &Registration,
+        approval: Option<&str>,
+        gate: bool,
+        start: bool,
+    ) -> Result<norn_wire::RebuildReport, norn_wire::ErrorEnvelope> {
+        let judge = |gate: bool| {
+            let mut cost = norn_wire::CheckCost::default();
+            let judged = crate::rebuild::judge(
+                &self.dirs,
+                &self.build,
+                registration,
+                approval,
+                gate,
+                self.regeneration_resources,
+                &mut cost,
+            );
+            let mut total = self
+                .rebuild_cost
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            total.registrations += cost.registrations;
+            total.roots_listed += cost.roots_listed;
+            total.control_files_read += cost.control_files_read;
+            total.databases_inspected += cost.databases_inspected;
+            judged
+        };
+        if !start {
+            return judge(gate).map(|judged| judged.report);
+        }
+        let name = &registration.name;
+        #[cfg(test)]
+        crate::child_gate::await_spawns_in_flight();
+        let _maintainership = match try_acquire(&self.derived(name).join(MAINTAINER_LOCK_FILE)) {
+            Ok(Acquisition::Acquired(guard)) => guard,
+            Ok(Acquisition::Contended { incumbent }) => {
+                return Err(crate::registry::RegistrationRefusal::MaintainerContended(
+                    map_incumbent(incumbent),
+                )
+                .answer(name));
+            }
+            Err(refused) => {
+                return Err(unrebuilt(
+                    name,
+                    &crate::refusal::data_dir_refusal_told(&refused),
+                ));
+            }
+        };
+        let judged = judge(true)?;
+        // The slot goes back before the store it reads from is discarded.
+        self.discard(name);
+        Store::discard_at(&self.derived(name).join(STORE_FILE))
+            .map_err(|refused| unrebuilt(name, &crate::refusal::store_refusal_told(&refused)))?;
+        if let Some((identity, discard)) = &judged.consent {
+            crate::transition::consent_for_rebuild(
+                &self.dirs,
+                &self.build,
+                registration,
+                *identity,
+                discard,
+            )
+            .map_err(|refused| unrebuilt(name, &refused))?;
+        }
+        Ok(judged.report.started())
     }
 
     /// The version change's advisory, where the attach proceeded across one;
@@ -6944,6 +7045,19 @@ fn watcher(error: WatchError) -> JobFailure {
     JobFailure::WatcherTerminal(error)
 }
 
+/// A started rebuild the environment refused, before or as it discarded
+/// the index, or after it, when the approved consent could not be recorded
+/// in the transition ledger: `detail` is the environment's account, which
+/// names no file. The index is derived state the next attach builds again
+/// either way; where the consent went unrecorded, the first-use guard parks
+/// the vault again at that attach.
+fn unrebuilt(name: &VaultName, detail: &str) -> norn_wire::ErrorEnvelope {
+    norn_wire::ErrorEnvelope::new(
+        format!("`{name}` could not be rebuilt: {detail}"),
+        norn_wire::ErrorDetail::entry_untrusted(UntrustedReason::environmental_refusal(detail)),
+    )
+}
+
 fn map_incumbent(incumbent: norn_fs::Incumbent) -> MaintainerIdentity {
     match incumbent {
         norn_fs::Incumbent::Named {
@@ -7623,11 +7737,13 @@ mod tests {
     }
 
     /// The first-use guard over a production host: when it runs, what it
-    /// decides, what the ledger records and what status and doctor report.
+    /// decides, what the ledger records and what status and doctor report;
+    /// and `vault rebuild`, its recovery command, over the same cases.
     #[allow(clippy::disallowed_methods)] // The cases arrange and read the host's ledger.
     mod transition_cases {
         use super::*;
         include!("production/transition_tests.rs");
+        include!("production/rebuild_tests.rs");
     }
 
     /// The death prune as a unit of a maintenance leg: its clock and due

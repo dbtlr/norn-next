@@ -231,7 +231,7 @@ Also:
 
 `tools/list` returns every verb the host serves as a tool, in one page, except the
 token commands (`token_add`, `token_list` and `token_revoke`), which are served only
-on the native route. There are 34 tools, named for the verbs. The list depends only on the build, so it is the same
+on the native route. There are 35 tools, named for the verbs. The list depends only on the build, so it is the same
 for every caller and changes only when the host restarts. Under 2026-07-28 it
 carries `ttlMs: 300000`, which tells a client it may reuse the list for five minutes.
 After a restart onto a new build, a client may see the old list for up to that long.
@@ -295,7 +295,7 @@ which tools a caller may see.
 | `write` | `new` | false | false (it only creates) |
 | `write` | `apply`, `set`, `edit`, `move`, `delete`, `rewrite_wikilink`, `repair` | false | true |
 | `admin` | `vault_register`, `vault_reload`, `init` | false | false |
-| `admin` | `vault_unregister`, `vault_set`, `vault_migrate` | false | true |
+| `admin` | `vault_unregister`, `vault_set`, `vault_migrate`, `vault_rebuild` | false | true |
 
 Every tool sets `openWorldHint: false`. No tool sets `idempotentHint`. A preview
 tool is in the `read` group even when its verb writes, because it writes nothing.
@@ -325,6 +325,23 @@ that schema, it refuses the request. A registration with a separate schema
 source returns `schema_elsewhere`. Both `already_set_up` and `schema_elsewhere`
 can precede the plan comparison, so neither confirms that the preview still
 matches.
+
+`vault_rebuild` builds a vault's index again from its documents, and takes
+`dry_run` as `vault_reload` does: `true` reports what the rebuild would do and
+changes nothing. It is the recovery for a vault refused with
+`vault/transition-withheld`, and needs no attach. It keeps the vault's
+embeddings. Where it would discard them, the report's `vectors` is
+`regenerated` and its `regeneration` names the sidecar, the discard and an
+`approval`. Show the user what would be discarded, and only with their
+approval call `vault_rebuild` again with that `approval` as
+`approve_regeneration`. The approval binds the vault, its root, the build
+and the discard: one that no longer matches is refused with
+`vault/rebuild-refused` (`approval_stale`, class `conflict`), so preview
+again. Without it the call is refused as `regeneration_unapproved`, naming
+the same approval. `blocked` (class `operator`) names a file to repair, and
+`regeneration_unavailable` a model that is not installed; Norn never
+downloads one. A report with `started: true` says the rebuild began, not that
+it finished: follow it with the verb `observe` names, `vault_status`.
 
 `vault_resolve` refuses a directory at or under the recorded root of a
 registration whose root is missing or cannot be reached with `vault/root-unavailable` (class

@@ -1164,6 +1164,10 @@ fn a_directory_selection_cannot_follow_a_reassigned_name() {
             Verb::VaultReload,
             json!({"vault":selected,"dry_run":dry_run}),
         );
+        refused(
+            Verb::VaultRebuild,
+            json!({"vault":selected,"dry_run":dry_run}),
+        );
     }
     let activated = json_out(&cli(
         &fixture,

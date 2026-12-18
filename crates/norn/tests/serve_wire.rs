@@ -315,16 +315,25 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
             Verb::VaultReload,
             json!({ "vault": notes, "dry_run": false }),
         ),
+        (
+            Verb::VaultRebuild,
+            json!({ "vault": notes, "dry_run": false }),
+        ),
     ] {
         let reply = match verb {
             Verb::Repair => call::<RepairParams>(port, &bearer, verb, &body),
             Verb::Init => call::<InitParams>(port, &bearer, verb, &body),
             Verb::VaultMigrate => call::<MigrateParams>(port, &bearer, verb, &body),
+            Verb::VaultRebuild => call::<norn_wire::RebuildParams>(port, &bearer, verb, &body),
             _ => call::<ReloadParams>(port, &bearer, verb, &body),
         };
         let reply = answered(verb, reply);
+        // A rebuild withdraws the entry as a registration change does, so
+        // one the host's own work still holds is refused as held.
         assert!(
-            reply.status == 200 || reply.code().starts_with("vault/"),
+            reply.status == 200
+                || reply.code().starts_with("vault/")
+                || (verb == Verb::VaultRebuild && reply.code() == "host/entry-held"),
             "`{verb}`: {} {}",
             reply.status,
             reply.body_text()
@@ -990,3 +999,6 @@ mod transition_cli;
 
 #[path = "serve_wire/prepare_cli.rs"]
 mod prepare_cli;
+
+#[path = "serve_wire/rebuild_cli.rs"]
+mod rebuild_cli;
