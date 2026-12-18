@@ -65,11 +65,9 @@ use norn_wire::{
 /// rebuilt from zero.
 ///
 /// **It names the whole derivation**, not this module alone: every crate's
-/// contribution to the rows a store holds, as [ADR 0026] states the scope. It
+/// contribution to the rows a store holds. It
 /// moves whenever any of that writes different rows for the same vault bytes,
 /// and only then; a refactor that writes the same rows leaves it where it is.
-///
-/// [ADR 0026]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0026-a-derived-store-records-the-derivation-that-wrote-it.md
 ///
 /// **The digest in `tests/derivation.rs` forces it.** That suite derives a
 /// pinned corpus from zero and digests every derived row, pinned beside the
@@ -399,9 +397,8 @@ impl Decided {
 /// classification below holds every kind the registry advertises to exactly one
 /// of this list and [`KINDS_NO_CAUSE_CARRIES`]; and the scope agreement beside
 /// it holds each cause to a kind that stands where that cause leaves a row or
-/// leaves none. A cause minted under a kind an older cause already carries is
-/// reached by neither side, and the ADR that closes both cause sets is what
-/// stands in front of one.
+/// leaves none. None of these checks catches a new cause that reuses an
+/// existing kind. Review additions to `CAUSES` explicitly.
 const CAUSES: [Cause; 18] = [
     Cause::Undecodable(Undecodable::PathBytes),
     Cause::Undecodable(Undecodable::PathSpelling),
@@ -428,7 +425,7 @@ const CAUSES: [Cause; 18] = [
 /// Quarantine, the unread block, the tag facet and rule judgment are the
 /// producers recording findings today. Link health's four kinds — broken,
 /// ambiguous, missing anchor, vault scheme — are named here because they have no cause in
-/// this crate: ADR 0052 rules the store to judge link health in SQL and file
+/// this crate. The store judges link health in SQL and files
 /// those findings itself — inside the changeset, or once over every stored link
 /// on a from-zero build — over per-document facts this
 /// crate's derivation already writes, so no per-document act here ever
@@ -2335,7 +2332,7 @@ mod tests {
     /// reserved `vault` protocol is read from the vault root as a rooted name
     /// in both families, every other protocol addresses no document, and a
     /// target written without one is read by its form alike in both
-    /// families (ADR 0040) — a suffix address unprefixed, a path from the
+    /// families — a suffix address unprefixed, a path from the
     /// holder's folder after `./` or `../`, a path from the root after `/` —
     /// or addresses no document where a Markdown destination opens with a URI
     /// scheme. An empty target names the holding document under either

@@ -97,7 +97,7 @@ pub enum Change {
     /// standing means no document row stands (an insert clears it), so the
     /// delete this entry runs finds nothing to hash. The write's
     /// replace-with-newer arm is therefore vacuous, kept as a defensive
-    /// contract. The death prune ([ADR 0052]) also removes standing tombstones,
+    /// contract. The death prune also removes standing tombstones,
     /// in a transaction of its own, never between two entries of a changeset.
     ///
     /// A death is news about a row, so every producer — a watcher removal, a
@@ -109,8 +109,6 @@ pub enum Change {
     /// at, whose bytes never decoded, is left by [`Change::Vacated`], which
     /// ends its quarantine. A row whose bytes stop decoding does die, as a
     /// [`Provenance::Quarantine`].
-    ///
-    /// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
     Death {
         path: DocumentPath,
         provenance: Provenance,
@@ -126,7 +124,7 @@ pub enum Change {
     /// the place holds is a quarantine finding — its bytes are not a document —
     /// and when an act empties the place that finding is about nothing. Ending
     /// it in the act's own transaction is what keeps a read seeing the whole
-    /// state before the act or the whole state after it (ADR 0037), and what
+    /// state before the act or the whole state after it, and what
     /// makes the store equal a build from zero over the emptied tree.
     ///
     /// **It takes the content findings only**
@@ -237,7 +235,7 @@ pub struct IncrementOutcome {
     /// was about.
     ///
     /// **Every entry names its class but an in-place rewrite that moves no
-    /// anchor value** ([ADR 0052]): a readable document written over a
+    /// anchor value**: a readable document written over a
     /// readable row it matches in its path, kind, keys and admitting count,
     /// holding the same heading readings, heading slugs and block ids. No
     /// link another document holds reads anything such a rewrite moved, so
@@ -250,8 +248,6 @@ pub struct IncrementOutcome {
     /// The subject axis carries no field beside it: the paths whose findings
     /// went are the changeset's own entries, which the caller processed one by
     /// one to build it, an in-place rewrite included.
-    ///
-    /// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
     pub affected_classes: BTreeSet<ClassKey>,
     /// Every path whose names the changeset moved, as the path key it is,
     /// spelled in the same key space as
@@ -1516,9 +1512,7 @@ fn upsert(
 }
 
 /// What a link another document holds may read of one entry's write, and so
-/// which links the changeset re-decides for it ([ADR 0052]).
-///
-/// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
+/// which links the changeset re-decides for it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Reach {
     /// The entry moved the names at its path, or cannot tell: the changeset

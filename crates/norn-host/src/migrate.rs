@@ -9,7 +9,7 @@
 //! A file at the version this build reads plans nothing, and so does a file
 //! that is not there: a migration never creates one. Each file behind is one
 //! `write_control_file` of its rewritten text, which lands where the file was
-//! read, a `schema_source` outside the vault included (ADR 0034), and where
+//! read, a `schema_source` outside the vault included, and where
 //! the vault's shadow home cannot publish into that source's folder the plan
 //! does not resolve, naming why. The rewrites of both files are one plan,
 //! previewed through the one `apply` seam as an apply would plan and judge

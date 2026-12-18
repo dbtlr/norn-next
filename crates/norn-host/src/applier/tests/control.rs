@@ -159,8 +159,8 @@ fn invalid_resolved_control_file_plans_are_refused() {
     assert_eq!(fixture.read(SCHEMA).as_deref(), Some("version: 1\n"));
 }
 
-/// **A schema write lands where the registration reads the schema** (ADR
-/// 0034): at a source outside the vault (with no own-write ledger entry and
+/// **A schema write lands where the registration reads the schema**: at a
+/// source outside the vault (with no own-write ledger entry and
 /// drift reported at the role path) or at a custom path inside the vault
 /// (recorded as an own write at the source path).
 #[test]
@@ -245,7 +245,7 @@ fn source_at(folder: &Path) -> Option<String> {
     std::fs::read_to_string(folder.join("schema.yaml")).ok()
 }
 
-/// **Outside schema source failure boundaries** (ADR 0034): a source folder
+/// **Outside schema source failure boundaries**: a source folder
 /// replaced before publication fails naming that folder without writing, one
 /// removed before staging stops as drift (replace) or failure (create), and
 /// the in-vault fallback shadow home refuses to resolve an outside schema write.

@@ -17,8 +17,8 @@
 //!   candidates agree only as one written value, as the fixpoint's do: `1`
 //!   and `1.0` write different bytes, so they disagree. Repair fills that one
 //!   field and cascades nothing: a default whose fill brings in a rule
-//!   requiring another field does not fill that field too (ADR 0035's
-//!   fixpoint is `new`'s and inbox capture's alone);
+//!   requiring another field does not fill that field too (the fixpoint is
+//!   `new`'s and inbox capture's alone);
 //! - a value outside a closed set (`field/not-one-of`) is replaced by the
 //!   member a rule's synonym for it maps to ([`closed_set`]), the candidates
 //!   agreeing as the field's typed equality reads them;

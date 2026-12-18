@@ -411,7 +411,7 @@ fn link_warnings(text: &mut String, plan: &ResolvedPlan, forecast: &Forecast) {
 }
 
 // The wire's schema path names a role. Only a resolved registration
-// tells us which file the role actually addresses (ADR 0034).
+// tells us which file the role actually addresses.
 fn target_name(plan: &ResolvedPlan, path: &DocumentPath) -> String {
     if path.as_str() == norn_config::IN_VAULT_SCHEMA_PATH {
         let VaultAddress::Resolved { registration, .. } = &plan.vault else {

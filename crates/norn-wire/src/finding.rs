@@ -16,11 +16,11 @@
 //! selecting it do not allow. `field/…` is a fact about one frontmatter field a
 //! document derived whole holds or lacks, judged against the type and shape
 //! the schema declares the field with or against the combined constraint of
-//! the schema rules selecting the document, per ADR 0035; the field is the
+//! the schema rules selecting the document; the field is the
 //! finding's `target`. `link/…` is a fact about one link a document holds —
 //! broken, ambiguous, missing the heading or block its target names, or
-//! resolving through a `vault://` scheme Obsidian cannot open — per ADR 0052
-//! and ADR 0040; the document it stands in still derives whole.
+//! resolving through a `vault://` scheme Obsidian cannot open.
+//! The document it stands in still derives whole.
 //!
 //! **Rule judgment in derivation files the schema-judged kinds.** The nine
 //! kinds — the seven `field/…` kinds, `document/misplaced` and
@@ -190,7 +190,7 @@ pub enum FindingKind {
     /// `link/vault-scheme` — a link in the document resolves through
     /// `vault://`, a scheme Obsidian cannot open; the `/` form names the same
     /// document in both. It is filed for a `vault://` link of either family
-    /// that names exactly one document, per ADR 0040, and it is the link's
+    /// that names exactly one document, and it is the link's
     /// only finding: a broken or ambiguous `vault://` link keeps that kind,
     /// and one whose target lacks its `#heading` or `#^block` files
     /// `link/missing-anchor` alone, because the store holds one finding per
@@ -352,11 +352,11 @@ impl FindingKind {
     }
 
     /// The severity a producer files this kind at when it holds no severity of
-    /// its own to state: warning for every link-health kind, per ADR 0052;
+    /// its own to state: warning for every link-health kind;
     /// warning for every kind judged against the schema rules, which is the
     /// severity a rule stating none is reported at — a finding citing rules
-    /// that state one is reported at the highest of theirs instead, per ADR
-    /// 0035; warning for a type or shape mismatch, which no rule states a
+    /// that state one is reported at the highest of theirs instead; warning for
+    /// a type or shape mismatch, which no rule states a
     /// severity for; and otherwise the one severity every current producer of
     /// that kind uses.
     pub const fn default_severity(&self) -> Severity {

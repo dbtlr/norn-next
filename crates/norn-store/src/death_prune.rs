@@ -1,5 +1,5 @@
 //! The death prune: the claim-bound unit that removes every death neither lane
-//! 2 nor a broken link needs, and raises the death floor ([ADR 0052]).
+//! 2 nor a broken link needs, and raises the death floor.
 //!
 //! # What a death is kept for
 //!
@@ -71,8 +71,6 @@
 //! When a pass is due, its clock, the leg it runs in, and the read-through
 //! generation it hands each unit are the host's: the store accepts that
 //! generation as a plain value and registers no consumer.
-//!
-//! [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -96,7 +94,7 @@ use crate::store::StoreReading;
 /// 13 ms at 10,000 documents. A removing unit is held to
 /// [`DEATH_PRUNE_UNIT_REMOVALS`] as well. A write-ahead-log checkpoint that
 /// SQLite runs inside a unit's commit is not counted: it lands in whichever
-/// writer's commit crosses the log's threshold (ADR 0052).
+/// writer's commit crosses the log's threshold.
 ///
 /// **Measured on a release build** (2026-11-10, shared host), over 10,000 live
 /// documents, 1,000 of them holding a broken link, and 13,500 deaths, 1,500 of
@@ -394,7 +392,7 @@ pub struct DeathPruneUnit {
 }
 
 /// What the host reads off the store to decide whether a death-prune pass is
-/// owed ([ADR 0052]'s due cases): where the store's writes stand, how new its
+/// owed: where the store's writes stand, how new its
 /// newest death is, and how the broken-link set under the pinned fingerprint
 /// stands.
 ///
@@ -405,8 +403,6 @@ pub struct DeathPruneUnit {
 /// with no filing the set can only shrink. Each is one statement, and only the
 /// count's cost follows anything: the broken findings, which a pass marks
 /// anyway.
-///
-/// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeathPruneMarks {
     /// The store's write generation: a pass begun now fixes this as its

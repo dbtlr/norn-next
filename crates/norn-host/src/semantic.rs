@@ -214,7 +214,7 @@ pub struct SemanticAnswer {
 /// that completed after the hold was established, trails by nothing.
 ///
 /// **An engine that has not read through the reading's death floor is
-/// rescanning** ([ADR 0052]), whatever its watermarks say: the death prune
+/// rescanning**, whatever its watermarks say: the death prune
 /// removed deaths it had not read, so it reconciles before it reads on. The
 /// judgment reads the engine's own read-through generation in the reading's
 /// store epoch, never its death watermark alone, which a drain part way
@@ -224,8 +224,6 @@ pub struct SemanticAnswer {
 /// answer is taken under; the report `vault status` and `doctor` give a
 /// vault's engine is its other caller, with the store reading
 /// the vault's entry recorded where its last leg's lane-1 work committed.
-///
-/// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 pub fn freshness(
     watermarks: &Watermarks,
     read_through: &ReadThroughs,
@@ -1333,7 +1331,7 @@ impl SemanticEngines {
     }
 
     /// How far `vault`'s engine has read the death feed of the store epoch
-    /// `store_epoch`, as one death-prune unit is handed it ([ADR 0052]): the
+    /// `store_epoch`, as one death-prune unit is handed it: the
     /// lower of its two readers' read-through generations, read from the
     /// report the slot's last hold left, never from the sidecar.
     ///
@@ -1354,8 +1352,6 @@ impl SemanticEngines {
     /// The map lock, then the report's leaf lock: the order a publication
     /// takes them in under the entry gate, so this is read under the gate
     /// too, and never waits behind a unit.
-    ///
-    /// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
     pub(crate) fn read_through(&self, vault: &VaultName, store_epoch: &str) -> Option<ReadThrough> {
         let vaults = tolerant(&self.vaults);
         let Some(delivery) = vaults.get(vault) else {
@@ -2371,7 +2367,7 @@ mod freshness_tests {
     }
 
     /// **An engine that has not read through the death floor is rescanning,
-    /// and one that has reads its lag from the watermarks** (ADR 0052). The
+    /// and one that has reads its lag from the watermarks**. The
     /// judgment is the engine's own read-through generation in the reading's
     /// epoch against the reading's floor: a death watermark below the floor
     /// alone is not rescanning, and a read-through generation in another

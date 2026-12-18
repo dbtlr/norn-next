@@ -1,6 +1,6 @@
 //! **The Obsidian parity corpus**: norn's answer for each link case the probe in
 //! `tests/fixtures/obsidian-links` recorded Obsidian 1.14.5 (iOS) resolving, as
-//! a real host attached over the probe's vault reads it ([ADR 0040]).
+//! a real host attached over the probe's vault reads it.
 //!
 //! Two things are asserted per case. Norn's answer equals the expectation
 //! authored here, and that expectation is compatible with what Obsidian was
@@ -14,8 +14,6 @@
 //! delta applied, so the probe is installed as a person installs it — through
 //! `install.json`'s renames to the decomposed names a checkout cannot keep —
 //! and the delta applied before the vault is attached.
-//!
-//! [ADR 0040]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0040-a-link-resolves-as-obsidian-resolves-it.md
 
 use crate::attach;
 

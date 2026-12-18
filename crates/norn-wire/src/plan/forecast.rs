@@ -239,8 +239,8 @@ pub enum LinkAdvisory {
     /// The plan changes what the link resolves to without rewriting it: it
     /// was ambiguous — a delete leaving one of its candidates, say — or it
     /// named one document and names another after the plan, as a document
-    /// appearing at or leaving a suffix link's exact vault path makes it
-    /// (ADR 0040). A link still naming its document where a move carries it,
+    /// appearing at or leaving a suffix link's exact vault path makes it.
+    /// A link still naming its document where a move carries it,
     /// or already naming what a rewriting delete or a wikilink rewrite names,
     /// is not retargeted.
     #[non_exhaustive]

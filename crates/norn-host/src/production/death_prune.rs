@@ -1,5 +1,5 @@
 //! The death prune's clock, its pass and its accounting, as the attachment
-//! holds them ([ADR 0052]).
+//! holds them.
 //!
 //! The store runs a unit and holds the kept set; what is the host's is when a
 //! pass is owed, the leg it runs in and the read-through generation each unit
@@ -29,8 +29,6 @@
 //! and reads the store's [`DeathPruneMarks`] only when the clock is due; the
 //! third reads the engine's report. Neither reading does I/O under the entry
 //! gate: the marks are read in the leg, holding the claim.
-//!
-//! [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

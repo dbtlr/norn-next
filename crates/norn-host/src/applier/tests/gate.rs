@@ -1,6 +1,6 @@
 //! The write gate over the schema rules: a plan refuses exactly the
 //! violations it introduces, each told apart by its kind, field, offending
-//! value and combined constraint (ADR 0037).
+//! value and combined constraint.
 
 use norn_wire::{
     AuthoredValue, ErrorDetail, FindingKind, Operation, OperationKind, RefusedCheck, RuleSet,

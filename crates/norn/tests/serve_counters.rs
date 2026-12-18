@@ -1147,7 +1147,7 @@ fn write_into(fixture: &Fixture, files: &[(String, String)]) {
 /// statement, no VM step, no filesystem read and no serving-set entry, and an
 /// answer from constants costs no host request and no dispatch: the round-trip
 /// floor and nothing more, in counts. The floor's clock is the nightly's MCP
-/// overhead report, not this suite's (ADR 0004).
+/// overhead report, not this suite's.
 ///
 /// **Freshness is off the request path, and costs nothing per unowned entry.**
 /// The same vault is served beside a dot-led subtree of one entry and of 256,

@@ -336,11 +336,9 @@ mod determinism {
     /// is what does: a value here is **read from a reviewed diff, never derived**,
     /// so a revision that changes what a pair produces arrives as an edit somebody
     /// made and a reviewer read rather than as a silent change of subject. The
-    /// identity it holds is scoped to a build, per [ADR 0002][identity] — the
+    /// identity it holds is scoped to a build — the
     /// table says what this generator produces today, not what any build of it
     /// must produce.
-    ///
-    /// [identity]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0002-fixture-determinism-and-calibration.md
     const PINNED_TREE_DIGESTS: &[(&str, u64, &str)] = &[
         (
             "tiny",

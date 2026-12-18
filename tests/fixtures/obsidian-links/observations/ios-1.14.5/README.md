@@ -31,4 +31,4 @@ These observations cannot separate application normalization from filesystem or 
 The other 49 cases have no captured rename source text.
 All six link-creation setting combinations remain unobserved.
 These limits do not turn unobserved behavior into a confirmed result.
-The resolution ADR can use this record while distinguishing its observations from assumptions that need other evidence.
+Distinguish the recorded behavior from assumptions that need other evidence.

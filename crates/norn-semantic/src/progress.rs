@@ -64,7 +64,7 @@ pub struct SidecarRevision {
 
 /// A write generation at or below which one reader of the death feed has read
 /// every death of one store epoch, or accounted for it by a reconcile, with
-/// the store epoch it is a position in ([ADR 0052]).
+/// the store epoch it is a position in.
 ///
 /// It is the highest of what the reader has recorded in that epoch: the
 /// generation before its death cursor's own, its last completed drain of the
@@ -73,8 +73,6 @@ pub struct SidecarRevision {
 /// read on its first page. While a reconcile or recount runs, its death cursor
 /// counts toward none of these, and the value is the one its records gave
 /// when it began.
-///
-/// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReadThroughGeneration {
     /// The store epoch the generation is a position in.

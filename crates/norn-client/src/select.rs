@@ -15,7 +15,7 @@
 //!
 //! An explicit `--vault NAME` selects that registration with no lookup.
 //! Otherwise the host resolves the working directory, or the `-C DIR`
-//! directory, on the command's verified connection (ADR 0033). The client
+//! directory, on the command's verified connection. The client
 //! never reads the registry or a vault to decide: it sends the directory as
 //! the process sees it, and the host judges containment on canonical paths.
 //!

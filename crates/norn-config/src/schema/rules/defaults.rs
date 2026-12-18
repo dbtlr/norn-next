@@ -128,7 +128,7 @@ impl std::error::Error for RuleDefaultsRefusal {}
 impl VaultSchema {
     /// The rule defaults a document created at `path` with `frontmatter` —
     /// the caller's values, then its creation rule's defaults — takes, in
-    /// the order filled; or why they do not settle ([ADR 0035]). See
+    /// the order filled; or why they do not settle. See
     /// [`VaultSchema::selects`] for `case`.
     ///
     /// **Only an absent field is filled.** A key `frontmatter` holds is its
@@ -190,8 +190,6 @@ impl VaultSchema {
     /// **Its consumer is every creation**: `new` by a creation rule, inbox
     /// capture and `new` at a bare path, which `norn-host`'s planner fills
     /// from it, its refusals answered as structured unresolved reasons.
-    ///
-    /// [ADR 0035]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0035-a-schema-rule-selects-documents-by-their-frontmatter.md
     pub fn fill_rule_defaults(
         &self,
         frontmatter: &ValueMap,

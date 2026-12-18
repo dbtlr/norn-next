@@ -1760,8 +1760,8 @@ fn measured(vault: &mut Vault, changes: Vec<Change>) -> (DerivationCounters, u64
     (request.finish(), steps)
 }
 
-/// **In-place rewrite work follows only its own links and moved anchors**
-/// (ADR 0052). Without moved anchors, steps are identical beside 10 vs 100
+/// **In-place rewrite work follows only its own links and moved anchors**.
+/// Without moved anchors, steps are identical beside 10 vs 100
 /// holders; with a moved heading, steps grow with holders naming that heading
 /// and are identical beside 5 vs 50 holders naming other anchors or another
 /// document in the same class.
@@ -1874,7 +1874,7 @@ fn in_place_rewrite_work_follows_only_own_and_moved_anchor_links() {
 }
 
 /// **In-place anchor moves, marked readings, and links reached by multiple
-/// arms each re-decide once** (ADR 0052).
+/// arms each re-decide once**.
 #[test]
 fn in_place_anchor_moves_and_multi_arm_reach_redecide_once() {
     // Anchor-value moves: heading rename, addition, reading-only, slug-only,
@@ -2130,7 +2130,7 @@ fn redecided_by(vault: &mut Vault, changes: Vec<Change>, findings: &[DerivedFind
 }
 
 /// **Multi-page hub rewrites and changesets crossing the 256-key occupancy
-/// chunk boundary both equal a from-zero rebuild** (ADR 0052).
+/// chunk boundary both equal a from-zero rebuild**.
 #[test]
 fn multi_page_hub_rewrites_and_multi_chunk_key_changesets_equal_rebuild() {
     let links = [
@@ -2249,7 +2249,7 @@ fn multi_page_hub_rewrites_and_multi_chunk_key_changesets_equal_rebuild() {
 }
 
 /// **Non-in-place writes and admitting-count moves reach every link to their
-/// names** (ADR 0052).
+/// names**.
 #[test]
 fn non_in_place_writes_and_admitting_count_changes_reach_all_links() {
     const HOLDERS: u64 = 4;
@@ -2647,8 +2647,8 @@ fn mixed_step(
     (changes, said.join("; "), anchors_moved)
 }
 
-/// **Narrowing in-place rewrites leaves the findings a rebuild files**
-/// (ADR 0052). A seeded script of changesets of exactly one, two, five and
+/// **Narrowing in-place rewrites leaves the findings a rebuild files**.
+/// A seeded script of changesets of exactly one, two, five and
 /// sixteen entries — mostly bodies rewritten with their anchors kept, beside
 /// anchors moved, fresh writes, deaths, renames, documents left with their
 /// names alone and read again, and now and then a pin that moves the

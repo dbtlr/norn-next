@@ -53,8 +53,7 @@
 //! the record of how a path died is deliberately present-tense, and a death
 //! the path recovered from is not retained for diagnosis.
 //!
-//! **A death that never comes back is kept only while a reader needs it**
-//! ([ADR 0052]).
+//! **A death that never comes back is kept only while a reader needs it**.
 //! It stands while the vault's semantic engine or its census has not read
 //! past it in the death feed, up to one unread death per live document, or
 //! while it is one of the at most two deaths the move-following reads return
@@ -63,8 +62,6 @@
 //! the highest generation removed as the death floor in the same transaction.
 //! A healthy or ambiguous link keeps no death, and no link keeps a quarantine
 //! death, which move-following never reads. See [`crate::Request::death_prune_unit`].
-//!
-//! [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 //!
 //! `path` here means the stored spelling. The store never folds case — see
 //! [`crate::ddl::documents`] — so on a folding volume one vault *place* can

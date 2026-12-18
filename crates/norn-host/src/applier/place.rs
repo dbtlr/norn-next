@@ -1,6 +1,6 @@
 //! Where each target of a plan lands: beneath the vault root at its own
 //! path, or, for the vault schema, at the file the registration reads it
-//! from ([ADR 0034]).
+//! from.
 //!
 //! **A schema transition names its role, not its file.** It keeps naming
 //! the default schema's path, and every phase that touches it — staging,
@@ -11,8 +11,6 @@
 //! own folder: that folder's identity is read when the target is staged, and
 //! the kernel holds publication to it as it holds every other target to the
 //! vault root's.
-//!
-//! [ADR 0034]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0034-a-schema-write-lands-where-the-registration-reads-the-schema.md
 
 use std::path::Path;
 

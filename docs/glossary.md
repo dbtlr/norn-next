@@ -161,13 +161,6 @@ The host's runtime state for one attached vault, including the resources and tru
 The lifecycle that associates a vault with a vault entry and establishes trustworthy derived state before requests are served.
 _Avoid_: Attach (as a noun)
 
-**Coverage corpus**:
-Historical command invocations carried as inert input and output evidence with no authority over Norn's behavior.
-
-**Corpus activation**:
-The explicit human approval that permits one command's coverage-corpus cases to run after judging their recorded behavior independently.
-_Avoid_: Activation (unqualified)
-
 **Enforcement posture**:
 How a boundary invariant is currently carried: by a withheld dependency edge, an executable lint, or an explicit review judgment. A planned rule is not enforcement until it exists.
 
@@ -197,20 +190,6 @@ The same operation run at two fixture scales with structural counters compared b
 
 **Authored threshold**:
 A checked-in range, ceiling, or baseline changed only by a reviewed edit with stated grounds. Observations may justify changing it but never redefine it automatically.
-
-**Regression stratum**:
-The set of regression obligations retained from prior defects as properties that the current line must continue to satisfy.
-
-**Regression case**:
-One named, falsifiable property in the regression stratum. Multiple historical incidents may contribute provenance to the same case.
-
-**Binding venue**:
-The earliest system layer at which a real test can carry a regression case.
-_Avoid_: Venue (unqualified)
-
-**Regression binding**:
-The deliberate association of a regression case with the tests that carry its property. A case is dormant before that association and bound afterward.
-_Avoid_: Activation, bound (unqualified)
 
 **Pillar**:
 One named body of derived state the store maintains and heals as a unit.

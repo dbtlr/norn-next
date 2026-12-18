@@ -1111,7 +1111,7 @@ impl OwnWrites {
     ///
     /// The act's path is read as vault-relative, or absolute beneath the
     /// watched vault root, so the act must come from a publication anchored at
-    /// that root: a schema published outside the vault (ADR 0034) lands at a
+    /// that root: a schema published outside the vault lands at a
     /// name relative to its own folder, and is not this ledger's to record. An
     /// absolute path outside the root is refused as [`PathError::Absolute`].
     pub fn acted(&self, act: &Act<'_>) -> Result<(), PathError> {

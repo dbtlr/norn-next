@@ -6,9 +6,15 @@ known-answer fixtures, executable identity, and a self-contained HTML report.
 
 These measurements describe the selected workflows. They are not acceptance
 thresholds, correctness oracles, CLI measurements, or long-duration leak tests.
-Reads that meet a from-zero build use production early admission under
-[ADR 0052](decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md). The baseline uses an
+During a from-zero build, a read can run as soon as the data it needs
+is complete and trustworthy. The baseline uses the same admission rules in an
 opt-in integration-test worker, which adds no product dependency or API.
+
+Compare the same known answers, fixtures and timing boundaries on both
+builds. Pair elapsed time with work counts. A query can return identical
+rows while scanning the entire vault. Change an acceptance limit only by
+a reviewed edit that explains why the new limit is appropriate. Recent
+measurements never reset it automatically.
 
 ## Build and run
 

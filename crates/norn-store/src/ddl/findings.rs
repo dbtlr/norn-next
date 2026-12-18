@@ -102,7 +102,7 @@
 //! # A finding cites its rules by one set, held once per fingerprint
 //!
 //! A finding judged against the schema rules cites every rule contributing to
-//! the constraint it breaches (ADR 0035). `findings.rule_set` names the set by
+//! the constraint it breaches. `findings.rule_set` names the set by
 //! one integer, so a finding row's bytes do not grow with the rules it cites.
 //! `rule_sets` holds each set once per vault-schema fingerprint as its
 //! canonical spelling — the names in byte order, each once, as a JSON list —
@@ -161,7 +161,7 @@
 //!
 //! # The death prune reads the broken findings in the order they were filed
 //!
-//! The death prune ([ADR 0052]) keeps the at most two deaths the
+//! The death prune keeps the at most two deaths the
 //! move-following reads return for each link holding a current `link/broken`
 //! finding. It marks them from the broken findings under the pinned
 //! fingerprint in `(generation, path, position)` order, and before every unit
@@ -187,8 +187,6 @@
 //! findings, so 2,000 entries in this index, took a median of 53 ms with the
 //! index and 48 ms with it dropped, over six alternating rounds whose
 //! samples spread from 43 to 64 ms either way.
-//!
-//! [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 //!
 //! # The bounded head of five, at rest as on the wire
 //!

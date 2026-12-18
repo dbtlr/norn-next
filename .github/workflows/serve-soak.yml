@@ -1,8 +1,8 @@
 # The real serving soak: one instrumented Linux host for an hour under file
 # churn, MCP reads and one induced watcher failure. The scheduled canary soaks
 # changed main; a manual dispatch soaks one exact candidate for release
-# evidence. Neither gates a pull request or a nightly. See ADR 0055 and
-# docs/ci.md. Workflow inputs reach scripts only through the environment, and
+# evidence. Neither gates a pull request or a nightly. See docs/ci.md.
+# Workflow inputs reach scripts only through the environment, and
 # serve-soak.py validates every one before use.
 name: serve soak
 run-name: Serve soak ${{ inputs.candidate || github.sha }}

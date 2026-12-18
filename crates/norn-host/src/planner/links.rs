@@ -5,7 +5,7 @@
 //!
 //! **One computation, two callers.** The planner records the set a plan
 //! resolves to, and the applier computes it again, after its intake, from the
-//! resolved plan alone and refuses on any difference (ADR 0037): an entry the
+//! resolved plan alone and refuses on any difference: an entry the
 //! plan records that the set computed again does not hold, or holds with
 //! other values, and an entry the set computed again holds that the plan
 //! does not record. Both compute it here, from the same inputs — the plan's
@@ -1139,7 +1139,7 @@ pub(crate) fn left_behind<'l>(
 /// **Whether a link names another document after the plan**: it resolved
 /// before the plan to exactly one document, and after it resolves to anything
 /// but that document, where it stood or where a move of the plan carries it
-/// — none, several, or one other. With the exact path first (ADR 0040), a
+/// — none, several, or one other. With the exact path first, a
 /// document appearing at a suffix link's exact path, or leaving it, moves the
 /// link between documents without breaking it; a link that still names its
 /// document, followed or left in place, does not.

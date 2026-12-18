@@ -14,8 +14,8 @@
 //! rows mean.
 //!
 //! Its verbs translate cleanly to SQL and carry no business logic beyond how a
-//! query is composed, save two exceptions. One is the rule [ADR 0052] rules
-//! into it: link health, judged in SQL and filed inside every changeset
+//! query is composed, save two exceptions. One is link health, judged in SQL
+//! and filed inside every changeset
 //! ([`Request::apply_increment`]), save a from-zero build's, which judges every
 //! stored link once after its facts have landed. The other is the similarity measure
 //! ([`similarity`]): the stem fold, the padded trigram set, the Jaccard score,
@@ -25,8 +25,6 @@
 //! beside the index, and the index and the score cannot disagree about what a
 //! trigram is. The store takes **typed facts rather than documents**: parsing
 //! is orchestration's job, so nothing here reads document text.
-//!
-//! [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 //!
 //! # Where to start
 //!
@@ -93,8 +91,8 @@
 //!   content hash. Their `*_plans` methods explain what ran.
 //!   [`Snapshot::followed_tombstones`] is the one routine that turns a stored
 //!   link into those reads, which repair and the death prune both run.
-//! - [`Request::death_prune_unit`] — one unit of the death prune ADR 0052
-//!   rules: a death is kept only while lane 2 has not read it, up to one
+//! - [`Request::death_prune_unit`] — one unit of the death prune.
+//!   It keeps a death only while lane 2 has not read it, up to one
 //!   unread death per live document, or while the move-following reads return
 //!   it for a link that is broken now. A [`DeathPrunePass`] holds a pass's
 //!   cursors between units, and [`Request::death_floor`] the highest

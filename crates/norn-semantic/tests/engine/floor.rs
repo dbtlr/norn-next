@@ -1,4 +1,4 @@
-//! The death floor ADR 0052 rules for lane 2: a reader that has not read
+//! The death floor for lane 2: a reader that has not read
 //! through the floor reconciles against current state instead of seeking, a
 //! reconcile and a census recount record the G0 their first page read and
 //! never start over because of the floor, and each reader's read-through

@@ -837,8 +837,7 @@ pub(crate) enum ResolveRefusal {
 /// against the directory's [`canonical_spelling`] by whole components, and
 /// where it is a prefix the answer is [`ResolveRefusal::RootUnavailable`],
 /// unless a readable root found for the directory is more specific. A
-/// directory no recorded root reaches is none, as ADR 0033's absence rule has
-/// it.
+/// directory no recorded root reaches is none.
 ///
 /// The cost is one stat per registered root, one resolution of the directory,
 /// and one stat per ancestor walked until one is a root — none of them taken

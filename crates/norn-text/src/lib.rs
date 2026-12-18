@@ -87,7 +87,7 @@
 //! **Dispatch is protocol-first, form-second.** A recognized `protocol://`
 //! prefix shadows the family, because the family says which grammar the author
 //! wrote and the protocol says what the address is; a protocol-free target is
-//! read by its form, alike in both families (ADR 0040): `./` and `../` from
+//! read by its form, alike in both families: `./` and `../` from
 //! the containing document's folder, `/` from the vault root, and anything
 //! else as a path suffix. A wikilink
 //! `#anchor` is written as heading *text* and a Markdown `#fragment` as a
