@@ -21,7 +21,20 @@ const BUILD: norn_client::Build = norn_client::Build {
 
 fn main() -> ExitCode {
     norn_serve::run(BUILD.identity, |restore| {
-        let serve = norn_client::run(BUILD, restore)?;
+        // The check entry: `serve --check` runs the serving side's startup
+        // validation in this process and renders the typed report it returns.
+        let check: norn_client::CheckEntry =
+            std::sync::Arc::new(|args: &norn_client::CheckArgs| {
+                norn_serve::check(
+                    BUILD.identity,
+                    &norn_serve::Serve {
+                        port: args.port,
+                        config: args.config.clone(),
+                        launch: norn_serve::Launch::Explicit,
+                    },
+                )
+            });
+        let serve = norn_client::run(BUILD, restore, check)?;
         Ok(norn_serve::Serve {
             port: serve.port,
             config: serve.config,

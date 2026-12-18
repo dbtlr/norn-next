@@ -970,3 +970,6 @@ mod option_effects;
 
 #[path = "serve_wire/generated_cli.rs"]
 mod generated_cli;
+
+#[path = "serve_wire/check_cli.rs"]
+mod check_cli;

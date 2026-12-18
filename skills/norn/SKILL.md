@@ -185,10 +185,12 @@ norn -C notes init --dry-run
 norn -C notes init --yes --name notes
 norn init --vault notes --yes
 norn doctor
+norn serve --check
 ```
 
 - `init` before registration: a preview (always for `--dry-run`, or with no terminal) exits 0, names the directory and suggested name, prints the exact next command and says the schema is not evaluated yet. Nothing is registered or written. `--yes` registers the directory under `--name` exactly, or the suggested name, then writes the starter and reports the name used. At a terminal it asks once; an empty answer exits 5 and changes nothing. The directory must exist.
 - `init` after registration: writes `.norn/schema.yaml` when none stands, from a plan you can preview. It never overwrites a schema. Next, turn the starter's commented field hints into declarations.
+- `serve --check` asks the binary you run whether it can take over this installation, using its own readers: run the new binary before a version change. It reads the settings, the token file's format, the registry, and each vault's root, schema, `.norn/config.toml` and derived-index metadata. It reads no notes, starts and asks no host, and changes nothing. Each vault is `compatible`, `lossless_work` (the index is rebuilt; embeddings kept), `embeddings_discarded`, `offline` or `blocked`, with the path and next step for each finding. It exits 0 when ready, 8 when a decision is needed (embeddings to discard or an offline root) and 9 when anything blocks.
 - `doctor` checks the config directory, the token file, whether the auto-launched host's private log could be opened (the place to look after a failed command, whose stderr stays one line) and whether a verified host answers, then adds the registry report. It works with no host running, never starts one, takes no `--vault`, and exits 24 with the installation results plus the reason when the registry is unreachable.
 
 ## Manage registrations
@@ -246,13 +248,14 @@ Both commands print a file generated from this binary's command graph, so it nam
 ## Output
 
 - Default: human text (`--format table`), the same on terminals, pipes and files. `--format json` is one report object (the host's report as MCP returns it as structured content). `--format jsonl` depends on the report. A paged read (`find`, `search`, `count`, `validate` and the other row-listing reads) prints one `{"type":"row",...}` line per row, then exactly one `{"type":"meta",...}` line holding the rest (continuation, advisories, unsatisfied parts); a stream of rows with no meta line is incomplete, so do not trust it. Every other report (a token or registry listing, `doctor`, a plan preview or result) is one JSON object on one line with no meta line, and is complete as printed.
-- A successful report that needs attention keeps its report on stdout and signals through the exit status (3 or 4).
+- A successful report that needs attention keeps its report on stdout and signals through the exit status (3 or 4, or 8 for `serve --check`).
 - Warnings (such as an ignored local setting) go to stderr, one per setting: human text, or `{"type":"warning",...}` lines in machine formats. stdout stays the report.
-- A failed machine command writes one JSON line to stderr, in one of two shapes (`doctor` is the exception, below). Tell them apart by `class`, which only a host refusal has.
+- A failed machine command writes one JSON line to stderr, in one of two shapes (`doctor` and `serve --check` are the exceptions, below). Tell them apart by `class`, which only a host refusal has.
   - A host refusal: `{"error":{"code":...,"message":...,"detail":...},"class":...}`. It keeps the host's full error.
   - A local failure (a usage error, a `--timeout` that ran out, a lost connection): `{"error":{"code":...,"exitCode":...,"message":...,"hints":[...]}}`, with no `class`. It has no `detail`, except on exit 7 after a resolved plan was submitted, where `detail.plan` holds that plan.
 - A failed command leaves stdout empty, with one exception: a command with two stages keeps a completed first stage there. When `init` registers a directory and then fails, stdout holds the registration and stderr the error.
 - `doctor` reports on stdout even when it fails: with the registry unreachable it exits 24, prints its installation report on stdout in every format, and writes nothing to stderr. Read stdout.
+- `serve --check` reports on stdout at every exit: a blocked check (exit 9) prints its whole report on stdout and writes nothing to stderr. Read stdout.
 - Absent values and the literal text `null` display differently in human output; trust the typed JSON when it matters.
 
 ## Exit statuses
@@ -267,6 +270,8 @@ Both commands print a file generated from this binary's command graph, so it nam
 | 5 | Declined | Nothing was written. |
 | 6 | Write interrupted; some changes landed | Read `error.detail.landed` and `.cause`; save `error.detail.plan`, preview it with `norn apply FILE --dry-run`, then finish with `--yes`. |
 | 7 | Write outcome unknown | For a document write, never repeat the operation. Recover the plan from `.error.detail.plan` (JSON or JSONL stderr), inspect the targets, then `norn apply FILE --dry-run` and `norn apply FILE --yes`. A resolved plan you submitted is always there. After raw operations (a direct `set --yes`, for example) a local failure carries no plan, so inspect the vault first; a host refusal `host/apply-outcome-unknown` carries the plan the host resolved. For `token add`, `token revoke` and a registration change there is no plan: check with `norn token list` or `norn vault list`, and ask again only if the change is absent. |
+| 8 | `serve --check`: a decision is needed | Embeddings would be discarded or a vault root is offline. Report the affected vaults to the user. |
+| 9 | `serve --check`: blocked | Read stdout: each finding with level `refusal` (shown as `refused` in text), its `path` and its `remedy`. Do not replace the installed binary. |
 | 20 | Unauthorized | The token file or `--config` does not match the host. Run `norn doctor`. |
 | 21 | Missing | Unknown vault, a directory outside every registration, or a token label that is not stored. Run the setup command printed, or fix the name. |
 | 22 | Conflict | The current state refuses the request: in a vault, a taken path, backlinks, a drifted target or an unresolved operation, so re-preview and choose again; for tokens, a label already taken or an attempt to revoke the last token. |

@@ -1,0 +1,350 @@
+//! `serve --check` as a real process: the invoked binary judges the
+//! installation with its own readers, never asks the host already serving
+//! it, and changes nothing — no file, token, database or host.
+use std::collections::BTreeMap;
+
+use norn_testkit::process::{Run, RunStatus};
+
+use super::cli::cli;
+use super::*;
+
+/// Every path under `root` with a digest of its bytes, for a file; a
+/// database's shared-memory file only by presence, since a host serving it
+/// moves it. The installed binary and the harness's captures are left out.
+fn tree(root: &Path) -> BTreeMap<PathBuf, Option<u64>> {
+    use std::hash::{Hash, Hasher};
+    let mut seen = BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        if metadata.is_dir() {
+            if path.file_name().is_some_and(|name| name == "bin") {
+                continue;
+            }
+            for entry in std::fs::read_dir(&path).unwrap() {
+                pending.push(entry.unwrap().path());
+            }
+            seen.insert(path, None);
+        } else if path.parent() == Some(root)
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("run-"))
+        {
+            // The harness's own capture of each run's streams.
+            continue;
+        } else if path.to_string_lossy().ends_with("-shm") {
+            seen.insert(path, None);
+        } else {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::fs::read(&path).ok().hash(&mut hasher);
+            seen.insert(path, Some(hasher.finish()));
+        }
+    }
+    seen
+}
+
+/// The paths whose presence or bytes differ between two trees.
+fn changed(
+    before: &BTreeMap<PathBuf, Option<u64>>,
+    after: &BTreeMap<PathBuf, Option<u64>>,
+) -> Vec<PathBuf> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// A check run with no `--port`, as an installer runs one, exiting `exit`.
+fn check(fixture: &Fixture, args: &[&str], exit: i32) -> norn_testkit::process::Outcome {
+    let output = Run::new(&fixture.sandbox, &fixture.binary)
+        .args(["serve", "--check"])
+        .args(args)
+        .wait()
+        .unwrap();
+    assert_eq!(
+        output.status,
+        RunStatus::Exited(exit),
+        "{args:?}: {} {}",
+        output.stdout_text(),
+        output.stderr_text()
+    );
+    output
+}
+
+/// **The target judges with its own readers.** A host serves a vault under
+/// the declaration it activated; the schema on disk then changes to one this
+/// build cannot read. `serve --check` reports the vault blocked over the
+/// schema on disk, while the running host stays the same process on the
+/// same port, still answering, still serving the vault as it did, and the
+/// vault, the token file, the registry and the derived databases keep their
+/// bytes. The host was not asked: its status reads the same after.
+#[test]
+fn serve_check_judges_with_its_own_readers_and_leaves_a_running_host_untouched() {
+    let (fixture, mut served, port, bearer) = host("cli-check-running", "");
+    let root = a_vault(&fixture, "notes");
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let count = json!({"vault":address("notes"),"by":[],"predicates":[],"limit":null,"after":null});
+    support::eventually("the vault to attach", || {
+        call::<CountParams>(port, &bearer, Verb::Count, &count).status == 200
+    });
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    std::fs::write(root.join(".norn/schema.yaml"), "version: 99\n").unwrap();
+    let status = || {
+        json_of(&call::<StatusParams>(
+            port,
+            &bearer,
+            Verb::VaultStatus,
+            &json!({"vault": address("notes")}),
+        ))
+    };
+    support::eventually("the host to see the schema change as pending", || {
+        status().to_string().contains("reload_pending")
+    });
+    let status_before = status();
+    let pid = served.child.id();
+    let before = tree(fixture.sandbox.root());
+
+    let out = check(&fixture, &["--format", "json"], 9);
+    assert!(out.stderr.is_empty(), "{}", out.stderr_text());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verdict"], "blocked", "{report}");
+    let notes = &report["registrations"][0];
+    assert_eq!(notes["name"], "notes");
+    assert_eq!(notes["compatibility"], "blocked");
+    let finding = &notes["findings"][0];
+    assert_eq!(finding["subject"], "schema", "{report}");
+    assert_eq!(
+        finding["path"],
+        root.join(".norn/schema.yaml").to_str().unwrap()
+    );
+    assert!(
+        finding["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("this build cannot act on the vault schema: "),
+        "{finding}"
+    );
+    assert_eq!(report["machine"]["tokens"], "ready");
+    // A blocked registration's derived state is not judged: nothing it
+    // holds could unblock it.
+    assert_eq!(
+        report["cost"],
+        json!({"registrations": 1, "roots_listed": 1, "control_files_read": 2,
+            "databases_inspected": 0})
+    );
+
+    // Nothing the check could reach changed, and the host never heard of it.
+    assert_eq!(
+        changed(&before, &tree(fixture.sandbox.root())),
+        Vec::<PathBuf>::new()
+    );
+    assert!(served.running(), "the check stopped the running host");
+    assert_eq!(served.child.id(), pid);
+    assert_eq!(support::hello(port, "default").status, 200);
+    assert_eq!(status(), status_before);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// With no host, a check starts none and writes nothing: no token is
+/// minted, no lock, log, data directory or store appears. Its exit status is
+/// its verdict — ready, a decision for an offline root, blocked over a
+/// config this build cannot read — in every format, and the human view
+/// says the verdict in words.
+#[test]
+fn serve_check_exits_by_its_verdict_and_creates_nothing() {
+    let fixture = Fixture::new("cli-check-verdicts");
+    let notes = a_vault(&fixture, "notes");
+    let gone = fixture.sandbox.work_dir().join("gone");
+    let registry = fixture.config_dir().join("registry.toml");
+    std::fs::write(
+        &registry,
+        format!(
+            "version = 1\n\n[vaults.notes]\nroot = {:?}\n",
+            notes.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let before = tree(fixture.sandbox.root());
+
+    let out = check(&fixture, &[], 0);
+    let human = out.stdout_text();
+    assert!(human.contains("ready (exit 0)"), "{human}");
+    assert!(human.contains("notes: lossless work"), "{human}");
+    assert!(
+        human.contains("work: build the index from the vault"),
+        "{human}"
+    );
+    let out = check(&fixture, &["--format", "json"], 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verdict"], "ready");
+    assert_eq!(report["machine"]["tokens"], "absent");
+    assert_eq!(report["registrations"][0]["work"][0]["work"], "build_index");
+    let out = check(&fixture, &["--format", "jsonl"], 0);
+    assert_eq!(out.stdout_text().lines().count(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        report
+    );
+    assert_eq!(
+        changed(&before, &tree(fixture.sandbox.root())),
+        Vec::<PathBuf>::new(),
+        "the check wrote something"
+    );
+    assert!(!fixture.tokens_file().exists());
+
+    std::fs::write(
+        &registry,
+        format!(
+            "version = 1\n\n[vaults.notes]\nroot = {:?}\n\n[vaults.gone]\nroot = {:?}\n",
+            notes.to_str().unwrap(),
+            gone.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let out = check(&fixture, &["--format", "json"], 8);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verdict"], "decision_needed");
+    assert_eq!(report["registrations"][0]["name"], "gone");
+    assert_eq!(report["registrations"][0]["compatibility"], "offline");
+
+    std::fs::create_dir_all(notes.join(".norn")).unwrap();
+    std::fs::write(notes.join(".norn/config.toml"), "engine = 3\n").unwrap();
+    let out = check(&fixture, &[], 9);
+    let human = out.stdout_text();
+    assert!(human.contains("blocked (exit 9)"), "{human}");
+    assert!(
+        human.contains("the vault config is invalid: `engine` is integer, and it must be a table"),
+        "{human}"
+    );
+    assert!(!fixture.tokens_file().exists());
+    assert!(
+        !fixture.dirs().data_dir().exists(),
+        "the check made derived state"
+    );
+}
+
+/// The check is a `serve` option: it takes no `--vault`, and an automatically
+/// launched host cannot be asked to check.
+#[test]
+fn serve_check_refuses_what_serve_refuses() {
+    let fixture = Fixture::new("cli-check-usage");
+    let out = check(&fixture, &["--vault", "notes"], 2);
+    assert!(
+        out.stderr_text().contains("serve takes no --vault."),
+        "{}",
+        out.stderr_text()
+    );
+    let out = check(&fixture, &["--auto-launched"], 2);
+    assert!(
+        out.stderr_text()
+            .contains("An automatically launched host cannot run --check."),
+        "{}",
+        out.stderr_text()
+    );
+    // The help states the check and its exit statuses.
+    let out = cli(&fixture, support::free_port(), &["serve", "--help"], 0);
+    let help = out.stdout_text();
+    assert!(help.contains("--check"), "{help}");
+    assert!(help.contains("serve --check --format json"), "{help}");
+}
+
+/// **The running host's own counters say the check did nothing to it.**
+///
+/// A counters build of the binary serves its host's cumulative job account:
+/// every attach, re-attach, heal, reconcile, recovery, rebuild and from-zero
+/// build counts the documents it opened and read, the stats and directory
+/// entries it walked, the documents it derived, the changesets it applied,
+/// the rows it wrote and the recoveries, rebuilds and builds it ran
+/// (`host.jobs.*`). The probe is a sentinel note the suite writes and waits
+/// to see counted: the watcher delivers changes in order, so once the
+/// sentinel is counted, anything the vault met before it has been
+/// reconciled. The probe is measured once on the settled host; the same
+/// probe after `serve --check` must move every job counter by exactly that
+/// much, so a check that touched the vault or its derived state shows as job
+/// work. Request counters move with the polling, so they are not compared.
+///
+/// The shipped host composes no semantic engine, so no vector or embedding
+/// counter exists on its route to compare; the check builds no embedder.
+#[cfg(feature = "counters")]
+#[test]
+fn serve_check_moves_no_counter_of_the_running_host() {
+    type Counters = BTreeMap<String, u64>;
+    let (fixture, mut served, port, bearer) = host("cli-check-counters", "");
+    let root = a_vault(&fixture, "notes");
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let count = json!({"vault":address("notes"),"by":[],"predicates":[],"limit":null,"after":null});
+    let counted = || {
+        let reply = call::<CountParams>(port, &bearer, Verb::Count, &count);
+        (reply.status == 200)
+            .then(|| {
+                let answer = json_of(&reply);
+                answer
+                    .pointer("/report/rows/0/count")
+                    .or_else(|| answer.pointer("/rows/0/count"))
+                    .and_then(Value::as_u64)
+            })
+            .flatten()
+    };
+    support::eventually("the vault to attach", || counted() == Some(3));
+    let jobs = || -> Counters {
+        let reply = support::get(port, "/v1/debug/counters", Some(&bearer));
+        assert_eq!(reply.status, 200, "{}", reply.body_text());
+        let all: Counters =
+            serde_json::from_slice(&reply.body).expect("one object of name to integer");
+        all.into_iter()
+            .filter(|(name, _)| name.starts_with("host.jobs."))
+            .collect()
+    };
+    let probe = |sentinel: &str, documents: u64| {
+        std::fs::write(root.join(sentinel), "# Sentinel\n\nbody\n").unwrap();
+        support::eventually("the sentinel to be counted", || {
+            counted().is_some_and(|count| count >= documents)
+        });
+        jobs()
+    };
+    let delta = |before: &Counters, after: &Counters| -> Counters {
+        after
+            .iter()
+            .map(|(name, value)| (name.clone(), value - before.get(name).copied().unwrap_or(0)))
+            .collect()
+    };
+    // The attach was counted, so these counters move when a host works.
+    let settled = jobs();
+    for name in [
+        "host.jobs.document_opens",
+        "host.jobs.walk_dirents",
+        "host.jobs.documents_derived",
+        "host.jobs.from_zero_builds",
+    ] {
+        assert!(
+            settled[name] > 0,
+            "{name} did not count the attach: {settled:?}"
+        );
+    }
+    let before = probe("sentinel-1.md", 4);
+    let ordinary = delta(&settled, &before);
+    assert!(ordinary["host.jobs.documents_derived"] > 0, "{ordinary:?}");
+    let pid = served.child.id();
+
+    let out = check(&fixture, &["--format", "json"], 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["registrations"][0]["compatibility"], "compatible",
+        "{report}"
+    );
+
+    let after = probe("sentinel-2.md", 5);
+    assert_eq!(
+        delta(&before, &after),
+        ordinary,
+        "the check moved the running host's job counters"
+    );
+    assert_eq!(counted(), Some(5), "the check changed what the vault holds");
+    assert_eq!(served.child.id(), pid);
+    assert!(served.running());
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

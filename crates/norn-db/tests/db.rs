@@ -778,6 +778,166 @@ mod ceremony {
             }
         }
     }
+
+    /// The bytes at the database's name and at each file SQLite keeps beside
+    /// it, `None` where nothing stands.
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: observing the files a check must leave alone.
+    fn files_at(database: &Path) -> Vec<Option<Vec<u8>>> {
+        ["", "-wal", "-shm", "-journal"]
+            .iter()
+            .map(|suffix| {
+                let mut name = database.as_os_str().to_os_string();
+                name.push(suffix);
+                std::fs::read(PathBuf::from(name)).ok()
+            })
+            .collect()
+    }
+
+    /// The at-rest inspection reaches the verdict an open would, and changes
+    /// nothing: a database the client keeps is `Kept`, one at another version
+    /// or one the client would rebuild is `Rebuilt` with the open's reason, an
+    /// absent name is `Absent` and stays absent, and no write-ahead log or
+    /// shared-memory file appears beside a database at rest.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: whether the inspection made a file.
+    fn an_at_rest_inspection_judges_as_an_open_would_and_writes_nothing() {
+        let scratch = Scratch::new("at-rest");
+        let database = scratch.database();
+        let absent =
+            norn_db::inspect_at_rest(&database, &schema(), &TrialClient::new(Answer::Keep));
+        assert_eq!(
+            absent.expect("an absent name inspects"),
+            norn_db::AtRest::Absent
+        );
+        assert!(!database.exists(), "an inspection created the database");
+
+        let (connection, _) = open(&database, Answer::Keep).expect("a first open");
+        drop(connection);
+        let before = files_at(&database);
+        assert!(before[0].is_some() && before[1].is_none() && before[2].is_none());
+
+        let keep = TrialClient::new(Answer::Keep);
+        assert_eq!(
+            norn_db::inspect_at_rest(&database, &schema(), &keep).expect("a kept database"),
+            norn_db::AtRest::Kept
+        );
+        assert_eq!(
+            keep.adoptions.get(),
+            1,
+            "the client's verdict was not asked"
+        );
+        assert_eq!(
+            norn_db::inspect_at_rest(&database, &schema(), &TrialClient::new(Answer::Rebuild))
+                .expect("a client rebuild"),
+            norn_db::AtRest::Rebuilt(RebuildReason::Client {
+                detail: "the trial client wants a fresh database".to_string()
+            })
+        );
+        // A later build's schema version is discarded by an open, so it is a
+        // rebuild here too, naming what the file records.
+        assert_eq!(
+            norn_db::inspect_at_rest(
+                &database,
+                &schema_at(2, "CREATE TABLE notes (path TEXT PRIMARY KEY)"),
+                &TrialClient::new(Answer::Keep)
+            )
+            .expect("another version"),
+            norn_db::AtRest::Rebuilt(RebuildReason::StoreSchemaVersion {
+                expected: 2,
+                found: Some(1)
+            })
+        );
+        assert_eq!(
+            files_at(&database),
+            before,
+            "an inspection changed the files"
+        );
+    }
+
+    /// The files a crashed writer leaves (a write-ahead log and a
+    /// shared-memory file no connection holds) are read where they stand:
+    /// the inspection judges the database and leaves every byte, the
+    /// shared-memory file's included, as it found them.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: copying a live writer's files out of band, as a crash leaves them.
+    fn an_at_rest_inspection_leaves_a_crashed_writers_files_unchanged() {
+        let live = Scratch::new("at-rest-live");
+        let crashed = Scratch::new("at-rest-crashed");
+        let source = live.database();
+        let database = crashed.database();
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        let (connection, _) = open(&source, Answer::Keep).expect("a first open");
+        for suffix in ["", "-wal", "-shm"] {
+            let mut from = source.as_os_str().to_os_string();
+            from.push(suffix);
+            let mut to = database.as_os_str().to_os_string();
+            to.push(suffix);
+            std::fs::copy(PathBuf::from(from), PathBuf::from(to)).expect("a live writer's file");
+        }
+        drop(connection);
+        let before = files_at(&database);
+        assert!(
+            before[1].is_some() && before[2].is_some(),
+            "the copy is not a crash remnant"
+        );
+        assert_eq!(
+            norn_db::inspect_at_rest(&database, &schema(), &TrialClient::new(Answer::Keep))
+                .expect("a crash remnant inspects"),
+            norn_db::AtRest::Kept
+        );
+        assert_eq!(
+            files_at(&database),
+            before,
+            "an inspection rewrote a crashed writer's files"
+        );
+    }
+
+    /// A file that is not a database is the damage an open would rebuild over,
+    /// and the inspection says so without rebuilding it; a write-ahead log
+    /// with content and no shared-memory file is refused rather than read
+    /// without the log.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging a foreign file out of band.
+    fn an_at_rest_inspection_names_damage_and_refuses_an_unrecovered_log() {
+        let scratch = Scratch::new("at-rest-damage");
+        let database = scratch.database();
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        std::fs::write(
+            &database,
+            b"not a database, and long enough to be read as one",
+        )
+        .unwrap();
+        let before = files_at(&database);
+        let judged =
+            norn_db::inspect_at_rest(&database, &schema(), &TrialClient::new(Answer::Keep));
+        assert!(
+            matches!(
+                judged,
+                Ok(norn_db::AtRest::Rebuilt(RebuildReason::Damaged { .. }))
+            ),
+            "{judged:?}"
+        );
+        assert_eq!(files_at(&database), before);
+
+        let (connection, _) = {
+            std::fs::remove_file(&database).unwrap();
+            open(&database, Answer::Keep).expect("a database")
+        };
+        drop(connection);
+        let mut log = database.as_os_str().to_os_string();
+        log.push("-wal");
+        std::fs::write(PathBuf::from(&log), b"an unrecovered log").unwrap();
+        let refused =
+            norn_db::inspect_at_rest(&database, &schema(), &TrialClient::new(Answer::Keep));
+        match refused {
+            Err(TrialError::Db(DbError::Lifecycle { message, .. })) => assert_eq!(
+                message,
+                "the database has a write-ahead log and no shared-memory file, which only a \
+                 writable open recovers"
+            ),
+            other => panic!("an unrecovered log was read past: {other:?}"),
+        }
+    }
 }
 
 mod temporary {

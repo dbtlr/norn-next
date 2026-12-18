@@ -59,6 +59,20 @@ We use the `documentation` skill for recording important decisions as well as gl
 - **Validate before timing.** Use [known-answer workloads](docs/performance.md#workloads) or assert the expected result in a custom probe. Use the same fixture, driver and timing boundary on both builds. Remeasure paths changed in review.
 - **A measured human-scale loss, warm or cold, is a defect to diagnose, not a trade-off to recommend.** Compare each clock with the best known time on current main and, where available, legacy Norn 0.48.3. Legacy reports no first reads and built 10,000 documents in about 3.8 s. Even in prototypes, the maintainer decides what users receive and when.
 
+## Format evolution
+
+- Authored config, schemas, machine files and derived databases change additively
+  and compatibly where they can. Do not change what an existing field means.
+- The first incompatible change to an authored or machine format ships a tested,
+  lossless reverse step, or documents why a downgrade across it must stop. Do not
+  write speculative reverse steps ahead of that change.
+- Rewriting authored files goes through its own preview and approval under the plan
+  and applier rules, with drift and comment preservation and the registered schema
+  source.
+- `norn serve --check` must classify every format a change touches, and a newer
+  format than the reader knows must fail closed or rebuild only reproducible state
+  ([the installation check](docs/architecture.md#the-installation-check)).
+
 ## Public material
 
 - norn is a generic Markdown vault tool. Committed and public material (docs, examples, fixtures, skill templates, package text, commit messages and PR text) never names a maintainer's private vault or its notes. Use generic field and folder names. Public agent harnesses, such as Claude Code, Codex, OpenCode, OpenClaw, Hermes and Pi, may be named as example consumers.

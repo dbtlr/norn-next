@@ -11,8 +11,8 @@
 use std::path::{Path, PathBuf};
 
 use norn_store::{
-    DerivationVersion, OpenOutcome, RebuildReason, Store, StoreError, StoreMode, StoredPathOrder,
-    ddl, induced_failure,
+    AtRest, DerivationVersion, OpenOutcome, RebuildReason, Store, StoreError, StoreMode,
+    StoredPathOrder, ddl, induced_failure,
 };
 
 use crate::common::{DERIVATION, Scratch, document, path, write_document, write_documents};
@@ -1228,4 +1228,56 @@ fn unfinished_construction_rebuilds_any_mark_and_refuses_throwaway() {
             reopened.open_outcome()
         );
     }
+}
+
+/// **The installation check's reading of a store.** A finished store at this
+/// derivation is kept, one another derivation wrote and one whose
+/// construction never finished are rebuilt with the open's own reason, and an
+/// absent store is absent — each judged without writing a byte or making a
+/// file beside the database.
+#[test]
+fn an_at_rest_inspection_reaches_the_open_s_verdict_and_writes_nothing() {
+    let scratch = Scratch::new("at-rest");
+    let database = scratch.database();
+    assert_eq!(
+        Store::inspect_at_rest(&database, DERIVATION).expect("an absent store"),
+        AtRest::Absent
+    );
+    assert!(!exists(&database), "an inspection created the store");
+
+    let unfinished =
+        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("creating a store");
+    unfinished.close().expect("closing an unfinished store");
+    let at_rest = |derivation| Store::inspect_at_rest(&database, derivation).expect("inspecting");
+    assert_eq!(
+        at_rest(DERIVATION),
+        AtRest::Rebuilt(RebuildReason::Client {
+            detail: "the store's construction never finished, so its rows are a partial \
+                     derivation"
+                .to_string()
+        })
+    );
+
+    let mut store =
+        Store::open(&database, StoredPathOrder::Sensitive, DERIVATION).expect("rebuilding");
+    store.finish_construction().expect("finishing construction");
+    store.close().expect("closing a finished store");
+    let before = read_file(&database);
+    assert!(!exists(&sidecar(&database, "-wal")) && !exists(&sidecar(&database, "-shm")));
+
+    assert_eq!(at_rest(DERIVATION), AtRest::Kept);
+    assert_eq!(
+        at_rest(DerivationVersion::new(2)),
+        AtRest::Rebuilt(RebuildReason::Client {
+            detail: "the store's rows were written by derivation version `1` and this build \
+                     derives under `2`"
+                .to_string()
+        })
+    );
+    assert_eq!(
+        read_file(&database),
+        before,
+        "an inspection wrote the store"
+    );
+    assert!(!exists(&sidecar(&database, "-wal")) && !exists(&sidecar(&database, "-shm")));
 }

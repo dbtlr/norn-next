@@ -1,0 +1,780 @@
+//! The installation check's judgment: what this build's own readers make of
+//! the installation it would inherit (`norn serve --check`, `docs/architecture.md`,
+//! "The installation check").
+//!
+//! **Read only, and bounded by registrations.** Each registration costs one
+//! stat and listing of its root, the two control files an attach reads, and
+//! the pinned metadata of its store and, where its engine is enabled, its
+//! sidecar — never a document and never an embedding. Nothing here takes a
+//! lock, starts a watcher, opens a database writably or writes a file: the
+//! databases are judged at rest (`norn_db::inspect_at_rest`), and the control
+//! files through [`ReloadCandidate::read_at`], the reader an attach uses, so
+//! the check judges with the readers the build would serve with.
+//!
+//! The classes are the contract's: a read failure is never an empty vault,
+//! only an unavailable root is offline, a missing default file is its
+//! default, and optional settings keep the severity an attach gives them.
+
+use std::io::ErrorKind;
+use std::path::Path;
+
+use norn_config::{ConfigDirs, ConfigError};
+use norn_embed::{Embedder, StubEmbedder};
+use norn_store::AtRest;
+use norn_wire::{
+    CheckCost, CheckFinding, CheckLevel, Compatibility, CompatibilityReport, EngineSetting,
+    MachineCheck, PlannedWork, RegistrationCheck, RegistryFileState, TokenFileState,
+};
+
+use crate::Registration;
+use crate::planner::control::SchemaSite;
+use crate::production::STORE_FILE;
+use crate::reload::ReloadCandidate;
+use crate::semantic::{SEMANTIC_ENGINE, SIDECAR_FILE};
+
+/// Judge the installation under `dirs`, as `build` would inherit it.
+///
+/// `settings` are the findings the serving settings' reading left, taken by
+/// the process entry exactly as a start reads them; a refusal among them
+/// blocks the verdict as every machine refusal does.
+pub fn check_installation(
+    build: &str,
+    dirs: &ConfigDirs,
+    settings: Vec<CheckFinding>,
+) -> CompatibilityReport {
+    let mut findings = settings;
+    let mut cost = CheckCost::default();
+    let tokens = match norn_config::machine::tokens::presence(dirs) {
+        Ok(norn_config::machine::tokens::Presence::Absent) => TokenFileState::Absent,
+        Ok(norn_config::machine::tokens::Presence::Empty) => TokenFileState::Empty,
+        Ok(norn_config::machine::tokens::Presence::Ready) => TokenFileState::Ready,
+        Err(error) => {
+            findings.push(machine_refusal("tokens", &error));
+            TokenFileState::Refused
+        }
+    };
+    let (registry, registrations) = match crate::RegistryRead::load(dirs) {
+        Ok(registry) => {
+            let entries: Vec<Registration> = registry.into_entries().collect();
+            (
+                RegistryFileState::Read {
+                    registrations: entries.len() as u64,
+                },
+                entries,
+            )
+        }
+        Err(error) => {
+            findings.push(machine_refusal("registry", &error));
+            (RegistryFileState::Refused, Vec::new())
+        }
+    };
+    let checks: Vec<RegistrationCheck> = registrations
+        .iter()
+        .map(|registration| check_registration(dirs, registration, &mut cost))
+        .collect();
+    CompatibilityReport::new(
+        build,
+        MachineCheck {
+            config_directory: Some(dirs.config_dir().to_string_lossy().into_owned()),
+            data_directory: Some(dirs.data_dir().to_string_lossy().into_owned()),
+            tokens,
+            registry,
+            findings,
+        },
+        checks,
+        cost,
+    )
+}
+
+/// A machine file this build refuses, with the remedy its refusal calls for.
+fn machine_refusal(subject: &str, error: &ConfigError) -> CheckFinding {
+    let remedy = match error {
+        ConfigError::VersionAhead { .. } => {
+            "a later build wrote this file: keep that build, or move the file aside for this \
+             build to start without it"
+        }
+        ConfigError::InsecurePermissions { .. } => {
+            "restrict it to its owner (chmod 600 for a file, chmod 700 for a directory)"
+        }
+        _ if subject == "registry" => {
+            "repair the registry file, or move it aside to start with no vaults"
+        }
+        _ => "repair or restore the file; this check never rewrites it",
+    };
+    CheckFinding::new(CheckLevel::Refusal, subject, error.to_string()).remedy(remedy)
+}
+
+/// What one registration's class and findings come to, gathered as the
+/// check goes.
+struct Judgment {
+    compatibility: Compatibility,
+    findings: Vec<CheckFinding>,
+    work: Vec<PlannedWork>,
+}
+
+impl Judgment {
+    fn raise(&mut self, to: Compatibility) {
+        self.compatibility = self.compatibility.max(to);
+    }
+
+    fn refuse(&mut self, finding: CheckFinding) {
+        self.raise(Compatibility::Blocked);
+        self.findings.push(finding);
+    }
+}
+
+fn check_registration(
+    dirs: &ConfigDirs,
+    registration: &Registration,
+    cost: &mut CheckCost,
+) -> RegistrationCheck {
+    cost.registrations += 1;
+    let root = registration.root.as_path();
+    let schema_path = SchemaSite::of(registration).file_at(root);
+    let mut judgment = Judgment {
+        compatibility: Compatibility::Compatible,
+        findings: Vec::new(),
+        work: Vec::new(),
+    };
+    let semantic = judge_inputs(registration, &mut judgment, cost);
+    if !matches!(
+        judgment.compatibility,
+        Compatibility::Offline | Compatibility::Blocked
+    ) {
+        judge_derived(dirs, registration, &semantic, &mut judgment, cost);
+    }
+    RegistrationCheck {
+        name: registration.name.clone(),
+        root: registration.root.clone(),
+        schema_source: registration.schema_source.clone(),
+        schema_path: schema_path.to_string_lossy().into_owned(),
+        poll_backend: registration.poll_backend,
+        semantic,
+        compatibility: judgment.compatibility,
+        findings: judgment.findings,
+        work: judgment.work,
+    }
+}
+
+/// The root and the authored control files, read as an attach reads them.
+fn judge_inputs(
+    registration: &Registration,
+    judgment: &mut Judgment,
+    cost: &mut CheckCost,
+) -> EngineSetting {
+    let root = registration.root.as_path();
+    cost.roots_listed += 1;
+    match norn_fs::readable_directory(root) {
+        Ok(_) => {}
+        Err(norn_fs::Refusal::Environment {
+            kind: ErrorKind::NotFound,
+            ..
+        }) => {
+            judgment.raise(Compatibility::Offline);
+            judgment.findings.push(
+                CheckFinding::new(
+                    CheckLevel::Warning,
+                    "root",
+                    "nothing stands at the vault root, so the vault is offline",
+                )
+                .at(path_text(root))
+                .remedy(
+                    "reconnect or restore the root and check again; the vault is checked \
+                     again when it returns",
+                ),
+            );
+            return EngineSetting::Unread;
+        }
+        Err(refusal) => {
+            judgment.refuse(
+                CheckFinding::new(
+                    CheckLevel::Refusal,
+                    "root",
+                    format!("the vault root is not a readable directory: {refusal}"),
+                )
+                .at(path_text(root))
+                .remedy("make the root a directory this user can list, then check again"),
+            );
+            return EngineSetting::Unread;
+        }
+    }
+    cost.control_files_read += 2;
+    let candidate = match ReloadCandidate::read_at(registration, root) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            let (subject, path) = match error.file() {
+                crate::ReloadFile::Schema => ("schema", SchemaSite::of(registration).file_at(root)),
+                crate::ReloadFile::Config => {
+                    ("config", root.join(norn_config::IN_VAULT_CONFIG_PATH))
+                }
+            };
+            judgment.refuse(
+                CheckFinding::new(CheckLevel::Refusal, subject, error.to_string())
+                    .at(path_text(&path))
+                    .remedy(format!(
+                        "restore or correct the {subject} file this registration reads; this \
+                         build does not serve the vault until it reads"
+                    )),
+            );
+            return EngineSetting::Unread;
+        }
+    };
+    if let Some(why) = candidate.undeclarable() {
+        judgment.refuse(
+            CheckFinding::new(
+                CheckLevel::Refusal,
+                "schema",
+                format!("this build cannot act on the vault schema: {why}"),
+            )
+            .at(path_text(&SchemaSite::of(registration).file_at(root)))
+            .remedy(
+                "migrate the schema to a version and grammar this build reads, or keep the \
+                 installed build",
+            ),
+        );
+    }
+    let config_path = path_text(&root.join(norn_config::IN_VAULT_CONFIG_PATH));
+    for key in candidate.ignored_config_keys() {
+        judgment.findings.push(ignored(
+            &config_path,
+            &format!("`{key}` is a key this build does not read"),
+        ));
+    }
+    for name in candidate.config().engine_names() {
+        if name != SEMANTIC_ENGINE {
+            judgment.findings.push(ignored(
+                &config_path,
+                &format!("`engine.{name}` names no engine this build runs"),
+            ));
+        }
+    }
+    let Some(section) = candidate.config().engine(SEMANTIC_ENGINE) else {
+        return EngineSetting::Absent;
+    };
+    for key in norn_semantic::Settings::unread_keys(section.table()) {
+        judgment.findings.push(ignored(
+            &config_path,
+            &format!("`engine.{SEMANTIC_ENGINE}.{key}` is a key this build does not read"),
+        ));
+    }
+    match norn_semantic::Settings::from_section(section.table()) {
+        Ok(settings) if settings.enabled => EngineSetting::Enabled,
+        Ok(_) => EngineSetting::Disabled,
+        Err(error) => {
+            // An attach serves the vault with the engine off over a refused
+            // section, so the refusal is a warning here too.
+            judgment.findings.push(
+                CheckFinding::new(
+                    CheckLevel::Warning,
+                    "engine.semantic",
+                    format!("{error}; the vault serves with semantic search off"),
+                )
+                .at(config_path.clone())
+                .remedy("correct the `[engine.semantic]` section to turn semantic search on"),
+            );
+            EngineSetting::Refused {
+                reason: error.to_string(),
+            }
+        }
+    }
+}
+
+fn ignored(path: &str, message: &str) -> CheckFinding {
+    CheckFinding::new(CheckLevel::Ignored, "config", message)
+        .at(path)
+        .remedy("a later build may read it; remove it if it is not meant for one")
+}
+
+/// The derived store and, where the engine runs, its sidecar, judged by
+/// their metadata as an open would judge them.
+fn judge_derived(
+    dirs: &ConfigDirs,
+    registration: &Registration,
+    semantic: &EngineSetting,
+    judgment: &mut Judgment,
+    cost: &mut CheckCost,
+) {
+    let derived = dirs.derived_dir(&registration.name);
+    let store = derived.join(STORE_FILE);
+    cost.databases_inspected += 1;
+    match norn_store::Store::inspect_at_rest(&store, crate::DERIVATION_VERSION) {
+        Ok(AtRest::Kept) => {}
+        Ok(AtRest::Absent | AtRest::Empty) => {
+            judgment.raise(Compatibility::LosslessWork);
+            judgment.work.push(PlannedWork::BuildIndex);
+        }
+        Ok(AtRest::Rebuilt(reason)) => {
+            judgment.raise(Compatibility::LosslessWork);
+            judgment.work.push(PlannedWork::RebuildIndex {
+                reason: reason.to_string(),
+            });
+        }
+        Err(error) => judgment.refuse(unreadable("store", &store, &error.to_string())),
+    }
+    if *semantic != EngineSetting::Enabled {
+        return;
+    }
+    let sidecar = derived.join(SIDECAR_FILE);
+    cost.databases_inspected += 1;
+    // The embedder this composition opens an engine with.
+    let model = StubEmbedder::new().model().clone();
+    match norn_semantic::Engine::inspect_at_rest(&sidecar, &model) {
+        Ok(AtRest::Kept) => {}
+        Ok(AtRest::Absent | AtRest::Empty) => judgment.work.push(PlannedWork::ComputeEmbeddings),
+        Ok(AtRest::Rebuilt(reason)) => {
+            judgment.raise(Compatibility::EmbeddingsDiscarded);
+            judgment.work.push(PlannedWork::DiscardEmbeddings {
+                reason: reason.to_string(),
+            });
+        }
+        Err(error) => judgment.refuse(unreadable("sidecar", &sidecar, &error.to_string())),
+    }
+}
+
+/// Derived state that could not be read, so its risk is unknown.
+fn unreadable(subject: &str, path: &Path, error: &str) -> CheckFinding {
+    CheckFinding::new(
+        CheckLevel::Refusal,
+        subject,
+        format!(
+            "the derived state could not be read, so what an open would do is unknown: {error}"
+        ),
+    )
+    .at(path_text(path))
+    .remedy("restore read access to the data directory, then check again")
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: the vaults, control files and derived state a check judges.
+mod tests {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroUsize;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use norn_embed::Model;
+    use norn_store::{DerivationVersion, Store, StoredPathOrder};
+    use norn_testkit::scratch::Scratch;
+    use norn_wire::{CheckVerdict, SchemaSource, VaultName, VaultRoot};
+
+    use super::*;
+
+    /// One installation under a scratch tree: config and data directories,
+    /// and a work directory the vaults live in.
+    struct Installation {
+        scratch: Scratch,
+        dirs: ConfigDirs,
+    }
+
+    impl Installation {
+        fn new(label: &str) -> Self {
+            let scratch = Scratch::new(&format!("installation-check-{label}"));
+            let dirs = ConfigDirs::new(scratch.join("config"), scratch.join("data")).unwrap();
+            Installation { scratch, dirs }
+        }
+
+        /// A vault of `documents` notes, with `schema` and `config` as its
+        /// control files where given.
+        fn vault(&self, name: &str, documents: usize, schema: Option<&str>, config: Option<&str>) {
+            let root = self.root(name);
+            std::fs::create_dir_all(root.join(".norn")).unwrap();
+            for index in 0..documents {
+                std::fs::write(root.join(format!("note-{index}.md")), "# Note\n\nbody\n").unwrap();
+            }
+            if let Some(schema) = schema {
+                std::fs::write(root.join(".norn/schema.yaml"), schema).unwrap();
+            }
+            if let Some(config) = config {
+                std::fs::write(root.join(".norn/config.toml"), config).unwrap();
+            }
+            self.register(name, None);
+        }
+
+        fn root(&self, name: &str) -> PathBuf {
+            self.scratch.join("vaults").join(name)
+        }
+
+        fn register(&self, name: &str, schema_source: Option<PathBuf>) {
+            let mut entry = Registration::new(
+                VaultName::new(name).unwrap(),
+                VaultRoot::new(self.root(name)).unwrap(),
+            );
+            entry.schema_source = schema_source.map(|path| SchemaSource::new(path).unwrap());
+            norn_config::registry::mutate(&self.dirs, |registry| {
+                registry.insert(entry);
+                Ok(())
+            })
+            .unwrap();
+        }
+
+        fn derived(&self, name: &str) -> PathBuf {
+            self.dirs.derived_dir(&VaultName::new(name).unwrap())
+        }
+
+        /// A finished store for `name`, written by `derivation`.
+        fn store(&self, name: &str, derivation: DerivationVersion) {
+            let mut store = Store::open(
+                self.derived(name).join(STORE_FILE),
+                StoredPathOrder::Sensitive,
+                derivation,
+            )
+            .unwrap();
+            store.finish_construction().unwrap();
+            store.close().unwrap();
+        }
+
+        /// A sidecar for `name`, written for `model`.
+        fn sidecar(&self, name: &str, model: Model) {
+            let embedder = if model == the_model() {
+                StubEmbedder::new()
+            } else {
+                StubEmbedder::with_model(model, NonZeroUsize::new(8).unwrap()).unwrap()
+            };
+            drop(
+                norn_semantic::Engine::open(
+                    self.derived(name).join(SIDECAR_FILE),
+                    Arc::new(embedder),
+                )
+                .unwrap(),
+            );
+        }
+
+        /// Run the check, holding the whole tree's bytes to what they were.
+        fn check(&self) -> CompatibilityReport {
+            let before = tree(&self.scratch.join(""));
+            let report = check_installation("0.0.0+test", &self.dirs, Vec::new());
+            assert_eq!(
+                tree(&self.scratch.join("")),
+                before,
+                "the check changed the tree"
+            );
+            report
+        }
+    }
+
+    /// Every path under `root`, with its bytes for a file.
+    fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut seen = BTreeMap::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(path) = pending.pop() {
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            if metadata.is_dir() {
+                for entry in std::fs::read_dir(&path).unwrap() {
+                    pending.push(entry.unwrap().path());
+                }
+                seen.insert(path, None);
+            } else {
+                seen.insert(path.clone(), std::fs::read(&path).ok());
+            }
+        }
+        seen
+    }
+
+    fn only(report: &CompatibilityReport) -> &RegistrationCheck {
+        assert_eq!(report.registrations.len(), 1, "{report:?}");
+        &report.registrations[0]
+    }
+
+    fn the_model() -> Model {
+        StubEmbedder::new().model().clone()
+    }
+
+    const ENABLED: &str = "[engine.semantic]\nenabled = true\n";
+
+    /// A vault whose store and sidecar this build wrote, for the model it
+    /// embeds with, is compatible and owes no work; the check reads one root,
+    /// two control files and two databases.
+    #[test]
+    fn derived_state_this_build_wrote_is_compatible() {
+        let installation = Installation::new("compatible");
+        installation.vault("notes", 3, Some("version: 1\n"), Some(ENABLED));
+        installation.store("notes", crate::DERIVATION_VERSION);
+        installation.sidecar("notes", the_model());
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::Compatible, "{notes:?}");
+        assert_eq!(notes.semantic, EngineSetting::Enabled);
+        assert!(
+            notes.work.is_empty() && notes.findings.is_empty(),
+            "{notes:?}"
+        );
+        assert_eq!(report.verdict, CheckVerdict::Ready);
+        assert_eq!(
+            report.cost,
+            CheckCost {
+                registrations: 1,
+                roots_listed: 1,
+                control_files_read: 2,
+                databases_inspected: 2,
+            }
+        );
+    }
+
+    /// **The cost follows registrations, never documents**: a vault a hundred
+    /// times larger costs the same reads.
+    #[test]
+    fn the_cost_does_not_grow_with_the_documents() {
+        let cost = |documents| {
+            let installation = Installation::new(&format!("bounded-{documents}"));
+            installation.vault("notes", documents, Some("version: 1\n"), Some(ENABLED));
+            installation.store("notes", crate::DERIVATION_VERSION);
+            installation.sidecar("notes", the_model());
+            installation.check().cost
+        };
+        assert_eq!(cost(3), cost(300));
+    }
+
+    /// A sidecar written for another model is rebuilt from zero by an open,
+    /// so its embeddings are discarded: a decision, with the reason the open
+    /// gives.
+    #[test]
+    fn a_model_mismatch_discards_the_embeddings() {
+        let installation = Installation::new("model");
+        installation.vault("notes", 1, None, Some(ENABLED));
+        installation.store("notes", crate::DERIVATION_VERSION);
+        installation.sidecar("notes", Model::new("other", "9"));
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::EmbeddingsDiscarded);
+        let model = the_model();
+        assert_eq!(
+            notes.work,
+            [PlannedWork::DiscardEmbeddings {
+                reason: format!(
+                    "the sidecar was written for model other/9 and this engine embeds with {}/{}",
+                    model.id(),
+                    model.version()
+                )
+            }]
+        );
+        assert_eq!(report.verdict, CheckVerdict::DecisionNeeded);
+    }
+
+    /// A store a later derivation wrote is rebuilt from the vault, which is
+    /// lossless; with no sidecar the enabled engine computes embeddings.
+    #[test]
+    fn a_later_store_derivation_is_a_lossless_rebuild() {
+        let installation = Installation::new("future-store");
+        installation.vault("notes", 1, None, Some(ENABLED));
+        let later = DerivationVersion::new(crate::DERIVATION_VERSION.get() + 1);
+        installation.store("notes", later);
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::LosslessWork);
+        assert_eq!(
+            notes.work,
+            [
+                PlannedWork::RebuildIndex {
+                    reason: format!(
+                        "the store's rows were written by derivation version `{later}` and this \
+                         build derives under `{}`",
+                        crate::DERIVATION_VERSION
+                    )
+                },
+                PlannedWork::ComputeEmbeddings,
+            ]
+        );
+        assert_eq!(report.verdict, CheckVerdict::Ready);
+    }
+
+    /// Missing default control files are their defaults and no finding; with
+    /// no store yet the index is built.
+    #[test]
+    fn missing_defaults_follow_normal_semantics() {
+        let installation = Installation::new("defaults");
+        installation.vault("notes", 1, None, None);
+        let report = installation.check();
+        let notes = only(&report);
+        assert!(notes.findings.is_empty(), "{notes:?}");
+        assert_eq!(notes.semantic, EngineSetting::Absent);
+        assert_eq!(notes.work, [PlannedWork::BuildIndex]);
+        assert_eq!(notes.compatibility, Compatibility::LosslessWork);
+        assert_eq!(report.machine.tokens, TokenFileState::Absent);
+        assert_eq!(report.verdict, CheckVerdict::Ready);
+    }
+
+    /// Derived state that cannot be read leaves the risk unknown, which
+    /// blocks rather than reading as no store.
+    #[test]
+    fn unreadable_metadata_blocks() {
+        let installation = Installation::new("unreadable");
+        installation.vault("notes", 1, None, None);
+        std::fs::create_dir_all(installation.derived("notes").join(STORE_FILE)).unwrap();
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::Blocked);
+        let finding = &notes.findings[0];
+        assert_eq!(finding.subject, "store");
+        assert_eq!(finding.level, CheckLevel::Refusal);
+        assert_eq!(
+            finding.path.as_deref(),
+            Some(
+                installation
+                    .derived("notes")
+                    .join(STORE_FILE)
+                    .to_str()
+                    .unwrap()
+            )
+        );
+        assert!(
+            finding.message.starts_with(
+                "the derived state could not be read, so what an open would do is unknown: "
+            ),
+            "{finding:?}"
+        );
+        assert_eq!(report.verdict, CheckVerdict::Blocked);
+    }
+
+    /// The registered schema source is the one read: an external source that
+    /// names nothing blocks, naming that path, and once it stands it is the
+    /// schema the report names.
+    #[test]
+    fn the_registered_schema_source_is_the_one_judged() {
+        let installation = Installation::new("schema-source");
+        installation.vault("notes", 1, Some("version: 1\n"), None);
+        let external = installation.scratch.join("schemas").join("notes.yaml");
+        installation.register("notes", Some(external.clone()));
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::Blocked);
+        assert_eq!(notes.findings[0].subject, "schema");
+        assert_eq!(
+            notes.findings[0].path.as_deref(),
+            Some(external.to_str().unwrap())
+        );
+        assert_eq!(notes.schema_path, external.to_str().unwrap());
+
+        std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+        std::fs::write(&external, "version: 1\n").unwrap();
+        let report = installation.check();
+        let notes = only(&report);
+        assert!(notes.findings.is_empty(), "{notes:?}");
+        assert_eq!(
+            notes.schema_source.as_ref().map(|source| source.as_path()),
+            Some(external.as_path())
+        );
+    }
+
+    /// Authored state this build cannot read blocks with the path and a
+    /// remedy: a config that does not parse, and a schema stating a later
+    /// version.
+    #[test]
+    fn incompatible_authored_state_blocks() {
+        let installation = Installation::new("incompatible-config");
+        installation.vault("notes", 1, None, Some("engine = 3\n"));
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::Blocked);
+        assert_eq!(notes.findings[0].subject, "config");
+        assert_eq!(
+            notes.findings[0].message,
+            "the vault config is invalid: `engine` is integer, and it must be a table"
+        );
+        assert_eq!(notes.semantic, EngineSetting::Unread);
+
+        let installation = Installation::new("future-schema");
+        installation.vault("notes", 1, Some("version: 2\n"), None);
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::Blocked);
+        assert_eq!(notes.findings[0].subject, "schema");
+        assert!(
+            notes.findings[0]
+                .message
+                .starts_with("this build cannot act on the vault schema: "),
+            "{:?}",
+            notes.findings[0]
+        );
+        assert!(notes.findings[0].remedy.is_some());
+    }
+
+    /// Optional settings keep their severity: a refused engine section warns
+    /// and blocks nothing, and keys this build reads past are reported as
+    /// ignored.
+    #[test]
+    fn optional_settings_warn_and_ignored_settings_are_named() {
+        let installation = Installation::new("optional");
+        installation.vault(
+            "notes",
+            1,
+            None,
+            Some("layout = \"wide\"\n[engine.semantic]\nenabled = \"yes\"\n[engine.other]\n"),
+        );
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(
+            notes.compatibility,
+            Compatibility::LosslessWork,
+            "{notes:?}"
+        );
+        let said: Vec<(CheckLevel, &str)> = notes
+            .findings
+            .iter()
+            .map(|finding| (finding.level, finding.message.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (
+                    CheckLevel::Ignored,
+                    "`layout` is a key this build does not read"
+                ),
+                (
+                    CheckLevel::Ignored,
+                    "`engine.other` names no engine this build runs"
+                ),
+                (
+                    CheckLevel::Warning,
+                    "the engine section is refused: `enabled` holds a string, and this engine \
+                     reads it as a boolean; the vault serves with semantic search off"
+                ),
+            ]
+        );
+    }
+
+    /// Only an absent root is offline; a root that stands and is not a
+    /// directory blocks.
+    #[test]
+    fn only_an_absent_root_is_offline() {
+        let installation = Installation::new("offline");
+        installation.vault("notes", 1, None, None);
+        std::fs::remove_dir_all(installation.root("notes")).unwrap();
+        let report = installation.check();
+        assert_eq!(only(&report).compatibility, Compatibility::Offline);
+        assert_eq!(only(&report).findings[0].level, CheckLevel::Warning);
+        assert_eq!(report.verdict, CheckVerdict::DecisionNeeded);
+        assert_eq!(report.cost.databases_inspected, 0);
+
+        std::fs::write(installation.root("notes"), "a file, not a root").unwrap();
+        let report = installation.check();
+        assert_eq!(only(&report).compatibility, Compatibility::Blocked);
+        assert_eq!(only(&report).findings[0].subject, "root");
+    }
+
+    /// A registry file a later build wrote is refused, not read as empty: the
+    /// whole check blocks and names the file.
+    #[test]
+    fn a_later_registry_format_blocks_the_machine() {
+        let installation = Installation::new("future-registry");
+        installation.vault("notes", 1, None, None);
+        let registry = installation.dirs.config_dir().join("registry.toml");
+        std::fs::write(&registry, "version = 2\n").unwrap();
+        let report = installation.check();
+        assert_eq!(report.machine.registry, RegistryFileState::Refused);
+        assert!(report.registrations.is_empty());
+        let finding = &report.machine.findings[0];
+        assert_eq!(finding.subject, "registry");
+        assert_eq!(
+            finding.message,
+            format!(
+                "{} is at schema version 2 and this build reads 1",
+                registry.display()
+            )
+        );
+        assert_eq!(report.verdict, CheckVerdict::Blocked);
+    }
+}

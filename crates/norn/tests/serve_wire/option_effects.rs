@@ -1080,6 +1080,7 @@ fn the_human_and_machine_formats_render_one_report() {
 const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("config", &["endpoint_overrides_only_connect_and_give_a_quoted_start_command"]),
     ("port", &["endpoint_overrides_only_connect_and_give_a_quoted_start_command"]),
+    ("check", &["serve_check_refuses_what_serve_refuses"]),
     ("vault", &["named_count_reads_one_page_through_the_verified_host", "vault_selects_the_same_registration_before_after_and_attached"]),
     ("C", &["the_working_directory_selects_the_most_specific_registration"]),
     ("timeout", &["a_token_change_past_its_deadline_exits_7_and_is_not_replayed"]),

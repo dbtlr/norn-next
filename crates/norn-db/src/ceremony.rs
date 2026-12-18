@@ -276,6 +276,66 @@ pub trait Client {
     fn armed_failure(&self, _connection: &Connection) -> Option<rusqlite::Error> {
         None
     }
+
+    /// Judge the client's own keys as [`Client::adopt`] does, over a sealed
+    /// read-only connection, for [`inspect_at_rest`]: the verdict an open
+    /// would reach, with nothing written. A client whose adoption writes
+    /// (records a value it adopts) answers here without the write.
+    fn judge_at_rest(&self, connection: &Connection, path: &Path) -> Result<Adoption, Self::Error> {
+        self.adopt(connection, path)
+    }
+}
+
+/// What [`open`] would do with the database at a path, judged by
+/// [`inspect_at_rest`] without doing it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AtRest {
+    /// Nothing stands at the path: an open would create the database.
+    Absent,
+    /// The file holds no schema: an open would create one in it.
+    Empty,
+    /// An open would keep the database as it stands.
+    Kept,
+    /// An open would remove the database and create it again, for this reason.
+    Rebuilt(RebuildReason),
+}
+
+/// Judge the database at `path` as [`open`] would, and change nothing.
+///
+/// The mechanics verdict and the client's own run in the order an open runs
+/// them, over a connection that only reads and makes no file beside the
+/// database (`connect_at_rest`), so a database a host is serving is read as a
+/// reader reads it and one at rest stays byte for byte as it was. A file that
+/// is not a database is [`AtRest::Rebuilt`] as damage, as an open meets it;
+/// an environment that refuses the reading is the error, never a verdict.
+pub fn inspect_at_rest<C: Client>(
+    path: &Path,
+    schema: &Schema,
+    client: &C,
+) -> Result<AtRest, C::Error> {
+    let Some(connection) = crate::database::connect_at_rest(path)? else {
+        return Ok(AtRest::Absent);
+    };
+    Ok(
+        match inspect(&connection, schema, client.unfinished_build_key())? {
+            Verdict::Fresh => AtRest::Empty,
+            verdict @ (Verdict::Usable | Verdict::ClientFirst) => {
+                match client.judge_at_rest(&connection, path)? {
+                    Adoption::Keep => match verdict {
+                        Verdict::ClientFirst => match inspect(&connection, schema, None)? {
+                            Verdict::Rebuild(reason) => AtRest::Rebuilt(reason),
+                            _ => AtRest::Kept,
+                        },
+                        _ => AtRest::Kept,
+                    },
+                    Adoption::Rebuild { detail } => {
+                        AtRest::Rebuilt(RebuildReason::Client { detail })
+                    }
+                }
+            }
+            Verdict::Rebuild(reason) => AtRest::Rebuilt(reason),
+        },
+    )
 }
 
 /// Open, or create, the database at `path` under `schema`.

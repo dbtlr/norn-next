@@ -408,6 +408,52 @@ is unavailable and exits 24. A lost connection after verification keeps the
 installation results and reports why the registry check failed. A reported
 registry exits 0 even when it names problems.
 
+## Check compatibility before a version change
+
+`norn serve --check` asks this `norn` binary whether it can take over the
+installation it would inherit. Run the binary you are about to install, not
+the one already installed: the check uses the invoked binary's own readers and
+never asks a running host, so a host already serving keeps serving untouched.
+
+```sh
+norn serve --check
+norn serve --check --format json
+```
+
+The check reads the settings file, the config directory, the token file's
+format (never a token) and the registry. For every registration it reads the
+root, the schema source, including an external one, the vault's
+`.norn/config.toml` and the engine settings, and it judges the derived store
+and semantic sidecar by their metadata. It reads no notes, computes no
+embeddings, starts no host, binds no port, writes no token and changes no
+file or database.
+
+Each registration gets one class:
+
+- `compatible`: the vault opens as it stands.
+- `lossless_work`: the index is built or rebuilt from the vault. Embeddings
+  are kept.
+- `embeddings_discarded`: the semantic index was written for another model or
+  format and is computed again, so semantic search coverage is lost until then.
+- `offline`: nothing stands at the root's path.
+- `blocked`: a control file or schema cannot be read or parsed, the schema
+  states a version this build cannot read, the root is not a readable
+  directory, or derived state cannot be read. Each finding names the path and
+  the remedy.
+
+A missing `.norn/schema.yaml` or `.norn/config.toml` is the empty default and
+no finding. A refused `[engine.semantic]` section is a warning, because the
+vault still serves with the engine off. Vault config keys this build does not read
+are reported as `ignored` findings, since a newer build may use them. Unknown
+keys in the machine settings are `warning` findings, and an unknown key in a
+registry entry is not reported.
+
+The exit status is the verdict: 0 when every registration is `compatible` or
+needs only `lossless_work`, 8 when nothing blocks but a decision is needed
+(embeddings to discard or an offline root), and 9 when anything blocks. The
+report also names the binary's build identity and how many files and
+databases the check read.
+
 ## Command aliases
 
 Define shortcuts in the channel's `config.toml`. Each array element is one
