@@ -253,3 +253,66 @@ fn malformed_illegal_name_and_relative_paths_refused_on_read() {
         assert!(reason.contains(needle), "`{body}` -> `{reason}`");
     }
 }
+
+const HAND_EDITED_REGISTRY: &str = "version = 1\n\n# my comment about ccc\n[vaults.zzz]\nroot = \"/vaults/zzz\"\nfuture_key = \"kept?\"\n\n[vaults.aaa]\nroot = \"/vaults/aaa\"\n";
+
+#[test]
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: the bytes and inode of a hand-edited file.
+fn a_mutation_with_no_logical_change_leaves_a_hand_edited_file_untouched() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = Scratch::new("registry-hand-edited-noop");
+    scratch.place(&scratch.registry_file(), HAND_EDITED_REGISTRY);
+    let inode = std::fs::metadata(scratch.registry_file()).unwrap().ino();
+
+    // Nothing changed, and a refusal the caller reports through its own
+    // channel rather than as an error: both end with the registry as read.
+    registry::mutate(scratch.dirs(), |_| Ok(())).unwrap();
+    registry::mutate(scratch.dirs(), |r| {
+        let _ = r.get(&name("zzz"));
+        r.remove(&name("absent"));
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(
+        scratch.text_at(&scratch.registry_file()),
+        HAND_EDITED_REGISTRY
+    );
+    assert_eq!(
+        std::fs::metadata(scratch.registry_file()).unwrap().ino(),
+        inode
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: the bytes and inode of a hand-edited file.
+fn a_real_change_to_a_hand_edited_file_still_writes() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = Scratch::new("registry-hand-edited-change");
+    scratch.place(&scratch.registry_file(), HAND_EDITED_REGISTRY);
+    let inode = std::fs::metadata(scratch.registry_file()).unwrap().ino();
+    registry::mutate(scratch.dirs(), |r| {
+        r.insert(entry("mmm", "/vaults/mmm"));
+        Ok(())
+    })
+    .unwrap();
+    assert_ne!(
+        std::fs::metadata(scratch.registry_file()).unwrap().ino(),
+        inode
+    );
+    let read = registry::read(scratch.dirs()).unwrap();
+    assert_eq!(read.entries().count(), 3);
+    assert!(
+        scratch
+            .text_at(&scratch.registry_file())
+            .contains("future_key")
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: asking whether the file was created.
+fn an_absent_file_is_still_created_by_a_mutation_that_changes_nothing() {
+    let scratch = Scratch::new("registry-noop-creates");
+    registry::mutate(scratch.dirs(), |_| Ok(())).unwrap();
+    assert!(std::fs::exists(scratch.registry_file()).unwrap());
+}

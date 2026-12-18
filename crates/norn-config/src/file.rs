@@ -164,14 +164,21 @@ pub(crate) struct Stored<S> {
     capped: bool,
     load: Load<S>,
     render: fn(&mut S, &Path) -> Result<String, ConfigError>,
+    /// Whether two readings hold the same content: everything `apply` can
+    /// change, unmodelled keys in an entry included. The document's top level
+    /// (its own unmodelled keys and the version stamp) is out of `apply`'s
+    /// reach, so no comparator reads it. A float in an unmodelled key compares
+    /// by value, so a `nan` there never reads as the same.
+    same: fn(&S, &S) -> bool,
 }
 
-impl<S> Stored<S> {
+impl<S: Clone> Stored<S> {
     pub(crate) fn new(
         path: PathBuf,
         sensitivity: Sensitivity,
         load: Load<S>,
         render: fn(&mut S, &Path) -> Result<String, ConfigError>,
+        same: fn(&S, &S) -> bool,
     ) -> Self {
         Stored {
             path,
@@ -179,6 +186,7 @@ impl<S> Stored<S> {
             capped: false,
             load,
             render,
+            same,
         }
     }
 
@@ -220,7 +228,15 @@ impl<S> Stored<S> {
     /// was read, which is what makes a refused mutation — a duplicate label, a
     /// name the caller decided against — safe to attempt. So is a mutation
     /// that changes nothing: bytes identical to the ones read are not written
-    /// back.
+    /// back. A file that is there is also left alone, byte for byte and inode
+    /// for inode, when `apply` leaves the value as it read it — a refusal a
+    /// caller reports through its own channel, or a change that finds nothing
+    /// to change — so a hand-edited file's comments, ordering and unmodelled
+    /// layout survive a mutation that decides nothing is to change. A render
+    /// of an unchanged value is not the file's own text, so the bytes alone
+    /// cannot tell this case. An absent file is still created. The one
+    /// exception is a `nan` in an unmodelled key, which never compares equal
+    /// to itself: such a file is rendered and written back.
     ///
     /// **`apply` must not mutate this file again.** The lock is exclusive and
     /// held for the whole call, so a nested mutation would wait on its own
@@ -237,7 +253,11 @@ impl<S> Stored<S> {
 
         let bytes = read(&self.path, self.sensitivity, self.capped)?;
         let mut state = (self.load)(&self.path, bytes.as_deref(), self.sensitivity)?;
+        let read = state.clone();
         let outcome = apply(&mut state)?;
+        if bytes.is_some() && (self.same)(&read, &state) {
+            return Ok(outcome);
+        }
         let rendered = (self.render)(&mut state, &self.path)?;
         if self.capped && rendered.len() as u64 > READ_CAP {
             // Refused before anything lands: a file past the cap is one every
@@ -1121,6 +1141,7 @@ mod tests {
             Sensitivity::Shared,
             |_, bytes, _| Ok(String::from_utf8(bytes.unwrap_or_default().to_vec()).expect("text")),
             |state: &mut String, _| Ok(state.clone()),
+            |a: &String, b: &String| a == b,
         );
         stored
             .mutate(|state| {

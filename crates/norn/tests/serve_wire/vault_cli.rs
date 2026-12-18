@@ -493,6 +493,54 @@ fn a_second_name_for_a_root_only_the_file_records_is_refused_across_a_restart() 
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// A hand-edited registry file keeps its bytes and its inode through a
+/// refused registration, whether the conflict is a name or a root, and whether
+/// the entry it conflicts with was recorded by this host or only by the file.
+#[test]
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: the bytes and inode of a hand-edited file.
+fn a_refused_registration_leaves_a_hand_edited_registry_byte_for_byte() {
+    use std::os::unix::fs::MetadataExt;
+    let (fixture, served, port, _bearer) = host("cli-hand-edited-registry", "");
+    let filed = a_vault(&fixture, "filed");
+    let other = a_vault(&fixture, "other");
+    let registry = fixture.config_dir().join("registry.toml");
+    // The file is hand-edited after the host started: a comment, tables out of
+    // order and a key this build does not model.
+    let hand_edited = format!(
+        "version = 1\n\n# my comment about filed\n[vaults.zzz]\nroot = {zzz:?}\n\n[vaults.filed]\nroot = {root:?}\nfuture_key = \"kept?\"\n",
+        zzz = path_arg(&other.canonicalize().unwrap().join("elsewhere")),
+        root = path_arg(&filed.canonicalize().unwrap()),
+    );
+    std::fs::write(&registry, &hand_edited).unwrap();
+    let inode = std::fs::metadata(&registry).unwrap().ino();
+
+    let register = |root: &Path, name: &str, code: i32| {
+        cli(
+            &fixture,
+            port,
+            &[
+                "vault",
+                "register",
+                path_arg(root),
+                "--name",
+                name,
+                "--format",
+                "json",
+            ],
+            code,
+        )
+    };
+    // A name conflict with a file-only entry, then a root conflict with one.
+    let refusal = json_err(&register(&other, "filed", 22));
+    assert_eq!(refusal["error"]["code"], "host/already-served", "{refusal}");
+    let refusal = json_err(&register(&filed, "second", 22));
+    assert_eq!(refusal["error"]["code"], "host/duplicate-root", "{refusal}");
+
+    assert_eq!(std::fs::read_to_string(&registry).unwrap(), hand_edited);
+    assert_eq!(std::fs::metadata(&registry).unwrap().ino(), inode);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 /// Two registrations over one root make resolution fail. That refusal, and
 /// an unreachable host, are never reported as an unregistered directory.
 #[test]

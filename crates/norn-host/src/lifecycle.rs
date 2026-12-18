@@ -6220,8 +6220,9 @@ impl<O: EntryOps> Host<O> {
     /// uses it. Write the file unless it already records the name, then
     /// change the set. Both name conflicts suggest an alternative under the
     /// same lock, unless a recorded name, served or recorded only in the
-    /// file, already reaches the requested root. A refusal leaves the registry file and the serving set
-    /// unchanged. Two registrations of one root cannot both find it unserved.
+    /// file, already reaches the requested root. A refusal leaves the serving
+    /// set unchanged and the registry file untouched: the same bytes and the
+    /// same inode, a hand-edited file's comments and ordering included. Two registrations of one root cannot both find it unserved.
     /// The read of the served roots is best-effort — the classification the
     /// join runs is the authority, and what it finds is in the demand this answers.
     pub(crate) fn register(

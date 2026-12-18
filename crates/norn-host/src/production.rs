@@ -3206,8 +3206,10 @@ impl EntryOps for ProductionEntryOps {
         let recorded = norn_config::registry::mutate(&self.dirs, |registry| {
             // The same locked read that refuses the write rules out every name
             // recorded since this host started: the name itself, and any name
-            // whose root reaches the directory asked for. Keep the refusal
-            // even if re-rendering the file fails to sync.
+            // whose root reaches the directory asked for. A refusal changes
+            // nothing in the registry, so the locked change writes nothing and
+            // leaves the file as it was read, byte for byte. The refusal is
+            // kept apart from the change's own result as defence in depth.
             let reaching = crate::registry::recorded_reaching(registration, registry.entries());
             if registry.get(&registration.name).is_some() {
                 conflict = Some(RecordRefusal::AlreadyRecorded {
