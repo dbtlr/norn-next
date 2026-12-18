@@ -356,18 +356,10 @@ pub(crate) fn dispatch(
 }
 
 /// The process suite can finish a registration change while the old
-/// resolution is in hand. The rendezvous carries no request or credential.
+/// resolution is in hand.
 #[cfg(feature = "induced-failure")]
 fn pause_after_resolution() {
-    use std::io::Read;
-    let Ok(port) = std::env::var("NORN_TEST_RESOLVED_PORT") else {
-        return;
-    };
-    let address = (std::net::Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap()).into();
-    let timeout = std::time::Duration::from_secs(30);
-    let mut gate = std::net::TcpStream::connect_timeout(&address, timeout).unwrap();
-    gate.set_read_timeout(Some(timeout)).unwrap();
-    gate.read_exact(&mut [0]).unwrap();
+    crate::induced_gate("NORN_TEST_RESOLVED_PORT");
 }
 
 /// The process suite's lost acknowledgment: with

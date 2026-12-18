@@ -456,6 +456,46 @@ needs only `lossless_work`, 8 when nothing blocks but a decision is needed
 report also names the binary's build identity and how many files and
 databases the check read.
 
+## Prepare a version change
+
+After reviewing the check's report, run the binary you are about to install
+once more with `--prepare`, before you replace the installed one. It records
+the change in the transition ledger, so the new build's first use of each
+vault finds the approvals you gave:
+
+```sh
+norn serve --check --format json > report.json
+norn serve --prepare --report report.json
+norn serve --prepare --report report.json --approve-regeneration notes
+```
+
+`--report -` reads the report from stdin. `--approve-regeneration NAME`
+approves, for that vault only, the embeddings discard the report names; give
+it once per vault. `--allow-offline` approves marking unavailable roots on a
+downgrade or on a change from an unknown build; an upgrade marks them without
+it. No other flag approves a discard.
+
+The step first runs this binary's check again. It refuses with
+`serve/report-stale` (exit 22) when another build made the report, or when
+any vault's registration, class or planned work has changed since: check
+again and review the new report. A blocked report refuses before anything is
+written, in the blocking finding's own code, and so does a discard left
+unapproved, with `host/transition-unapproved` (exit 22) naming each vault.
+
+Then the step writes the records through whichever host serves the channel.
+With none running, it takes the channel lock and writes them itself, binding
+no port and starting nothing; a host started meanwhile waits for it. With a
+host running, it asks that host. A host of a build that cannot prepare is
+refused with `serve/host-unprepared` (exit 25), naming its build: stop that
+host and run the step again. Nothing is written in either refusal.
+
+It prints a receipt naming each vault, the build that last opened it and the
+direction of the change, and exits 0. An answer lost after the request was
+sent exits 7: check `norn vault status --vault NAME` before running the step
+again, which writes the same records. When it can neither take the channel
+lock nor reach a verified host it exits 1. `--format` applies with `--check`
+or `--prepare`, and the preparation flags only with `--prepare`.
+
 ## The first use after a version change
 
 The host records which build last opened each vault safely, in

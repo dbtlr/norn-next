@@ -573,8 +573,15 @@ pub(crate) fn prepare(
         .map(|asked| confirmed(standing, asked))
         .collect::<Result<Vec<_>, _>>()?;
     let target = request.target.as_str();
-    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
-    let outcome = transitions::mutate(dirs, |ledger| {
+    if confirmed.is_empty() {
+        // Nothing to record, so no ledger is made for it.
+        return Ok(TransitionReceipt::new(target, Vec::new()));
+    }
+    // Decided once over the ledger as read, so a refusal writes nothing, not
+    // even the empty ledger a mutation of an absent file would leave; and
+    // again under the ledger's lock, where the records are computed from
+    // what stands.
+    let decide = |ledger: &Ledger| {
         let mut unapproved = Vec::new();
         let mut planned = Vec::new();
         for confirmed in &confirmed {
@@ -588,9 +595,20 @@ pub(crate) fn prepare(
             }
             planned.push((name.clone(), next, receipt));
         }
-        if !unapproved.is_empty() {
-            return Ok(Err(unapproved));
+        if unapproved.is_empty() {
+            Ok(planned)
+        } else {
+            Err(unapproved)
         }
+    };
+    let read = read_ledger(dirs).map_err(TransitionPark::answer)?;
+    decide(&read).map_err(unapproved)?;
+    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
+    let outcome = transitions::mutate(dirs, |ledger| {
+        let planned = match decide(ledger) {
+            Ok(planned) => planned,
+            Err(vaults) => return Ok(Err(vaults)),
+        };
         let mut records = Vec::with_capacity(planned.len());
         for (name, next, receipt) in planned {
             match ledger.get_mut(&name) {
@@ -605,24 +623,27 @@ pub(crate) fn prepare(
         Ok(Ok(records))
     })
     .map_err(|error| refused(dirs, &error).answer())?;
-    match outcome {
-        Ok(records) => Ok(TransitionReceipt::new(target, records)),
-        Err(vaults) => {
-            let names = vaults
-                .iter()
-                .map(|name| format!("`{name}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            Err(ErrorEnvelope::new(
-                format!(
-                    "the root of {names} is unavailable, and preparing a downgrade or a \
-                     transition from an unknown build would mark it dirty; approve that with \
-                     --allow-offline, or make the root available and check again"
-                ),
-                ErrorDetail::transition_unapproved(vaults),
-            ))
-        }
-    }
+    outcome
+        .map(|records| TransitionReceipt::new(target, records))
+        .map_err(unapproved)
+}
+
+/// The refusal of a preparation that would mark the unavailable roots of
+/// `vaults` dirty without `--allow-offline`.
+fn unapproved(vaults: Vec<VaultName>) -> ErrorEnvelope {
+    let names = vaults
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ErrorEnvelope::new(
+        format!(
+            "the root of {names} is unavailable, and preparing a downgrade or a transition from \
+             an unknown build would mark it dirty; approve that with --allow-offline, or make \
+             the root available and check again"
+        ),
+        ErrorDetail::transition_unapproved(vaults),
+    )
 }
 
 /// The stopped-host step of `norn serve --prepare`: [`prepare`] over the

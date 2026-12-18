@@ -150,7 +150,7 @@ pub(crate) async fn take_channel(start: &Start<'_>) -> Result<ChannelLock, Ended
 }
 
 /// One try of `serve.lock`: held is `None`; a refusal ends the start.
-fn try_lock(dirs: &ConfigDirs) -> Result<Option<ChannelLock>, Ended> {
+pub(crate) fn try_lock(dirs: &ConfigDirs) -> Result<Option<ChannelLock>, Ended> {
     ChannelLock::try_take(dirs).map_err(|error| {
         Ended::refused(format!(
             "the channel lock {} could not be taken: {error}",
@@ -315,6 +315,51 @@ async fn wait_on_held_lock(start: &Start<'_>, pace: Pace) -> Result<ChannelLock,
         } else {
             tokio::time::sleep_until(tokio::time::Instant::from_std(rest)).await;
         }
+    }
+}
+
+/// Who owns the channel, as `norn serve --prepare` finds it: the lock this
+/// process now holds, or a verified host serving behind it.
+pub(crate) enum Owner {
+    /// `serve.lock` was taken: no host serves the channel.
+    Lock(ChannelLock),
+    /// A verified `serving` host answers at the endpoint, on this
+    /// connection.
+    Serving(Box<Verified>),
+}
+
+/// **Preparation's steps 1 and 2**: the channel's one owner, found as a
+/// start finds it. Each poll, then the poll interval: try `serve.lock`, and
+/// dial the endpoint within the dial bound with the start's own
+/// verification. A verified `serving` host is the owner; a verified
+/// `draining` one, or no verified answer, is polled again, and a verified
+/// `draining` answer resets the deadline to now + the release bound, never
+/// past the takeover cap. When the deadline or the cap passes with the lock
+/// held, the wait ends with step 4's report of what it observed. It never
+/// drains a host: preparation goes to whichever host owns the channel.
+pub(crate) async fn find_owner(start: &Start<'_>, pace: Pace) -> Result<Owner, Ended> {
+    let began = Instant::now();
+    let cap = began + pace.cap;
+    let mut deadline = began + pace.release;
+    let mut tokens = WatchedTokens::read(start.dirs);
+    let mut facts = Facts::default();
+    loop {
+        if let Some(lock) = try_lock(start.dirs)? {
+            return Ok(Owner::Lock(lock));
+        }
+        let now = Instant::now();
+        if now >= deadline || now >= cap {
+            return Err(Ended::refused(facts.report(start.endpoint, now >= cap)));
+        }
+        if let Dialed::Verified(verified) = dial_once(start, pace, &mut tokens, &mut facts).await {
+            if verified.answer().facts().state() == HelloState::Draining {
+                facts.last_verified_draining = true;
+                deadline = (Instant::now() + pace.release).min(cap);
+            } else {
+                return Ok(Owner::Serving(verified));
+            }
+        }
+        tokio::time::sleep(pace.poll).await;
     }
 }
 
@@ -913,5 +958,109 @@ mod tests {
         ] {
             assert!(ended.line.contains(fact), "{fact}: {}", ended.line);
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    //! Preparation's search for the channel's owner, at the held-lock
+    //! wait's small scale.
+    use std::time::Duration;
+
+    use norn_config::machine::tokens::{self, TokenLabel};
+    use norn_testkit::scratch::Scratch;
+
+    use super::*;
+
+    const SMALL: Pace = Pace {
+        release: Duration::from_millis(400),
+        cap: Duration::from_millis(800),
+        dial: Duration::from_millis(100),
+        drain_dial: Duration::from_millis(100),
+        poll: Duration::from_millis(20),
+        lock_try: Duration::from_millis(2),
+    };
+
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: the base the token file lives under.
+    fn channel_dirs(scratch: &Scratch) -> ConfigDirs {
+        std::fs::create_dir_all(scratch.join("config")).expect("a config base");
+        let dirs = ConfigDirs::new(scratch.join("config"), scratch.join("data")).expect("bases");
+        tokens::mutate(&dirs, |tokens| {
+            tokens.add(&TokenLabel::default_label(), b"the secret")
+        })
+        .expect("a token");
+        dirs
+    }
+
+    fn found(dirs: &ConfigDirs, endpoint: SocketAddr) -> Result<Owner, Ended> {
+        let start = Start {
+            dirs,
+            endpoint,
+            channel: HelloChannel::Dev,
+            launch: Launch::Explicit,
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(find_owner(&start, SMALL))
+    }
+
+    fn nothing_listens() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    /// **A free lock is the owner**: the step takes it, and no host is
+    /// dialed.
+    #[test]
+    fn a_free_lock_is_taken() {
+        let scratch = Scratch::new("norn-serve-owner-free");
+        let dirs = channel_dirs(&scratch);
+        assert!(matches!(
+            found(&dirs, nothing_listens()),
+            Ok(Owner::Lock(_))
+        ));
+    }
+
+    /// **A held lock with nothing verified answering** ends at the release
+    /// bound with step 4's report, and never drains anything.
+    #[test]
+    fn a_held_lock_with_no_verified_answer_ends_with_the_facts() {
+        let scratch = Scratch::new("norn-serve-owner-held");
+        let dirs = channel_dirs(&scratch);
+        let _held = ChannelLock::try_take(&dirs).unwrap().unwrap();
+        let began = Instant::now();
+        let Err(ended) = found(&dirs, nothing_listens()) else {
+            panic!("an owner was found");
+        };
+        assert!(began.elapsed() >= SMALL.release);
+        assert_eq!(ended.status, REFUSED);
+        assert!(
+            ended
+                .line
+                .contains("the channel lock is held and nothing verified answers"),
+            "{}",
+            ended.line
+        );
+    }
+
+    /// **A lock freed during the wait is taken** on the next poll.
+    #[test]
+    fn a_lock_freed_during_the_wait_is_taken() {
+        let scratch = Scratch::new("norn-serve-owner-freed");
+        let dirs = channel_dirs(&scratch);
+        let held = ChannelLock::try_take(&dirs).unwrap().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        assert!(matches!(
+            found(&dirs, nothing_listens()),
+            Ok(Owner::Lock(_))
+        ));
+        release.join().unwrap();
     }
 }

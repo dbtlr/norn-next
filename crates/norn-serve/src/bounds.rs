@@ -54,6 +54,12 @@ pub(crate) const RELEASE_BOUND: Duration = Duration::from_secs(40);
 /// deadline resets: twice the release bound.
 pub(crate) const TAKEOVER_CAP: Duration = Duration::from_secs(80);
 
+/// The longest `norn serve --prepare` waits for `transition_prepare`'s
+/// answer once it has sent it. A host that begins draining meanwhile answers
+/// at its drain bound, so this outlasts the drain cap and the shutdown
+/// margin; past it the outcome is unknown.
+pub(crate) const PREPARE_ANSWER_BOUND: Duration = Duration::from_secs(40);
+
 /// How often a serving host compares its lock file's name with the
 /// descriptor it holds.
 pub(crate) const LOCK_RECHECK: Duration = Duration::from_secs(5);
@@ -101,5 +107,12 @@ mod tests {
     #[test]
     fn a_takeover_tries_the_lock_several_times_a_poll() {
         assert!(LOCK_TRY_INTERVAL * 5 <= POLL_INTERVAL);
+    }
+
+    /// A host that begins draining after preparation sent its request still
+    /// answers, at its drain bound, before preparation stops waiting.
+    #[test]
+    fn preparation_outwaits_a_drain_that_answers_its_request() {
+        assert!(PREPARE_ANSWER_BOUND > DRAIN_CAP + SHUTDOWN_MARGIN);
     }
 }

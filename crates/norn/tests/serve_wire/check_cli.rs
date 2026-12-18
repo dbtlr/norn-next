@@ -320,7 +320,7 @@ fn serve_check_refuses_what_serve_refuses() {
     let out = check(&fixture, &["--auto-launched"], 2);
     assert!(
         out.stderr_text()
-            .contains("An automatically launched host cannot run --check."),
+            .contains("An automatically launched host cannot run --check or --prepare."),
         "{}",
         out.stderr_text()
     );

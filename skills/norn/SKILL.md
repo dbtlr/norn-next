@@ -186,11 +186,13 @@ norn -C notes init --yes --name notes
 norn init --vault notes --yes
 norn doctor
 norn serve --check
+norn serve --prepare --report report.json
 ```
 
 - `init` before registration: a preview (always for `--dry-run`, or with no terminal) exits 0, names the directory and suggested name, prints the exact next command and says the schema is not evaluated yet. Nothing is registered or written. `--yes` registers the directory under `--name` exactly, or the suggested name, then writes the starter and reports the name used. At a terminal it asks once; an empty answer exits 5 and changes nothing. The directory must exist.
 - `init` after registration: writes `.norn/schema.yaml` when none stands, from a plan you can preview. It never overwrites a schema. Next, turn the starter's commented field hints into declarations.
 - `serve --check` asks the binary you run whether it can take over this installation, using its own readers: run the new binary before a version change. It reads the settings, the token file's format, the registry, and each vault's root, schema, `.norn/config.toml` and derived-index metadata. It reads no notes, starts and asks no host, and changes nothing. Each vault is `compatible`, `lossless_work` (the index is rebuilt; embeddings kept), `embeddings_discarded`, `offline` or `blocked`, with the path and next step for each finding. It exits 0 when ready, 8 when a decision is needed (embeddings to discard or an offline root) and 9 when anything blocks.
+- `serve --prepare --report FILE` (`-` for stdin), run with the new binary after the user reviewed its `serve --check --format json` report, records the version change for that build's first use, through the running host or, with none, by itself. Approvals are explicit: `--approve-regeneration NAME` once per vault whose embeddings the report would discard, and `--allow-offline` to mark unavailable roots on a downgrade. Only pass them when the user approved. A stale report (`serve/report-stale`) means check again; `serve/host-unprepared` means the running host must be stopped first. It exits 0 with a receipt and 7 when the outcome is unknown: inspect `vault status` before running it again.
 - `doctor` checks the config directory, the token file, whether the auto-launched host's private log could be opened (the place to look after a failed command, whose stderr stays one line) and whether a verified host answers, then adds the registry report. It works with no host running, never starts one, takes no `--vault`, and exits 24 with the installation results plus the reason when the registry is unreachable.
 
 ## Manage registrations

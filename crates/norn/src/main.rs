@@ -34,7 +34,33 @@ fn main() -> ExitCode {
                     },
                 )
             });
-        let serve = norn_client::run(BUILD, restore, check)?;
+        // The preparation entry: `serve --prepare` runs the serving side's
+        // preparation in this process, through whichever host owns the
+        // channel, and renders the receipt or refusal it returns.
+        let prepare: norn_client::PrepareEntry =
+            std::sync::Arc::new(|args: &norn_client::PrepareArgs| {
+                match norn_serve::prepare(
+                    BUILD.identity,
+                    &norn_serve::Prepare {
+                        port: args.port,
+                        config: args.config.clone(),
+                        report: args.report.clone(),
+                        allow_offline: args.allow_offline,
+                        approve_regeneration: args.approve_regeneration.clone(),
+                    },
+                ) {
+                    norn_serve::Prepared::Receipt(receipt) => {
+                        norn_client::PrepareOutcome::Receipt(receipt)
+                    }
+                    norn_serve::Prepared::Refused(refusal) => {
+                        norn_client::PrepareOutcome::Refused(refusal)
+                    }
+                    norn_serve::Prepared::Unreached(line) => {
+                        norn_client::PrepareOutcome::Unreached(line)
+                    }
+                }
+            });
+        let serve = norn_client::run(BUILD, restore, check, prepare)?;
         Ok(norn_serve::Serve {
             port: serve.port,
             config: serve.config,

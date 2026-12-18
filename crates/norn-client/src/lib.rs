@@ -9,9 +9,9 @@ use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 
 use loomcli_core::{
-    Activation, Application, Command, Context, Error, FailureHookContext, FatalError, InputError,
-    InputSchema, Inputs, Issue, MiddlewareContext, Next, NoOptions, OptionSetInputs, Plugin,
-    UnknownOptionError, ValidationContext, Validator, ValueResult,
+    Activation, Application, Command, Content, Context, Error, FailureHookContext, FatalError,
+    InputError, InputSchema, Inputs, Issue, MiddlewareContext, Next, NoOptions, OptionSetInputs,
+    Plugin, UnknownOptionError, ValidationContext, Validator, ValueResult, ViewContext,
 };
 use loomcli_validators::{duration, path, port};
 use norn_config::ConfigDirs;
@@ -42,6 +42,7 @@ mod manpage;
 mod mcp;
 mod new;
 mod plan;
+mod prepare;
 mod reads;
 mod repair;
 mod search;
@@ -54,6 +55,7 @@ mod version;
 mod wait;
 
 pub use check::{CheckArgs, CheckEntry};
+pub use prepare::{PrepareArgs, PrepareEntry, PrepareOutcome};
 pub use version::Build;
 
 /// The only arguments that cross from the client to the host entry.
@@ -125,7 +127,45 @@ struct HostOptions {
     /// without serving or changing anything.
     #[option]
     check: bool,
+    /// Prepare the version change a reviewed --check report describes, for
+    /// this binary, and exit without serving.
+    #[option]
+    prepare: bool,
+    /// The reviewed --check report in JSON, or - for piped stdin.
+    #[option(validate = NativePath::AsWritten)]
+    report: Option<PathBuf>,
+    /// A piped report when --report is -.
+    #[stdin]
+    input: Option<Content>,
+    /// Approve marking unavailable roots for a downgrade or a change from an
+    /// unknown build.
+    #[option(name = "allow-offline")]
+    allow_offline: bool,
+    /// Approve the embeddings discard the report names for this vault; give
+    /// it once per vault.
+    #[option(name = "approve-regeneration")]
+    approve_regeneration: Vec<String>,
 }
+
+/// What `serve` reports: the installation check's report, or the receipt
+/// of a preparation. Each machine form is the value itself.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(untagged)]
+enum Served {
+    Checked(norn_wire::CompatibilityReport),
+    Prepared(norn_wire::TransitionReceipt),
+}
+
+fn served_text(served: &Served, ctx: &ViewContext) -> Result<String, Error> {
+    match served {
+        Served::Checked(report) => check::checked(report, ctx),
+        Served::Prepared(receipt) => prepare::prepared(receipt, ctx),
+    }
+}
+
+/// Why the preparation flags are refused without `--prepare`.
+const PREPARE_ONLY: &str =
+    "--report, --allow-offline and --approve-regeneration apply only with --prepare.";
 
 pub(crate) fn usage(message: impl Into<String>) -> Error {
     Error::from_failure(InputError::new(message.into(), vec![]))
@@ -156,6 +196,13 @@ const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach 
     and exits: it starts no host, asks no running host, and changes no file. It exits 0 when \
     every vault is compatible or needs only lossless work, 8 when a decision is needed \
     (embeddings to discard or an offline root) and 9 when anything blocks. \
+    With --prepare --report FILE, the binary about to be installed records the version change \
+    the reviewed report describes, through the host that serves this channel or, with none \
+    running, by itself; it serves nothing. It refuses a report another build made or that no \
+    longer describes the vaults, a blocked report, and an embeddings discard without \
+    --approve-regeneration NAME for that vault. --allow-offline approves marking unavailable \
+    roots on a downgrade. It exits 0 with a receipt, 7 when the outcome is unknown, and 1 \
+    when no host could be reached; a refusal exits by its class. \
     See norn --help for global options.";
 
 /// Why each command that selects no registered vault declares no `--vault`:
@@ -225,44 +272,111 @@ fn siblings_taking_vault(context: &FailureHookContext) -> String {
 
 fn serve_command(
     check: CheckEntry,
+    prepare: PrepareEntry,
     status: Arc<OnceLock<u8>>,
-) -> Command<HostOptions, ValueResult<norn_wire::CompatibilityReport>> {
+) -> Command<HostOptions, ValueResult<Served>> {
     Command::new("serve")
         .description("Run this channel's host in the foreground.")
         .extend([
             HELP_COMMAND.value(HelpCommandFacts::new().details(SERVE_HELP).examples([
                 CommandExample::new("serve --port 4100"),
                 CommandExample::new("serve --check --format json"),
+                CommandExample::new("serve --prepare --report report.json"),
             ])),
         ])
         .inputs::<HostOptions>()
-        .result(norn_console::report_views(
-            check::checked,
-            norn_wire::CompatibilityReport::clone,
-        ))
+        .result(norn_console::report_views(served_text, Served::clone))
         // A start never reaches this action: the routing middleware takes it
         // first (`run`), because a host prints no result and `serve`
-        // declares the check's.
-        .action(
-            move |context: Context<HostOptions, ValueResult<norn_wire::CompatibilityReport>>| {
-                let check = Arc::clone(&check);
-                let status = Arc::clone(&status);
-                async move {
-                    let globals = context.globals::<Globals>()?;
-                    if context.inputs.auto_launched {
-                        return Err(usage("An automatically launched host cannot run --check."));
+        // declares the check's and the preparation's.
+        .action(move |context: Context<HostOptions, ValueResult<Served>>| {
+            let check = Arc::clone(&check);
+            let prepare = Arc::clone(&prepare);
+            let status = Arc::clone(&status);
+            async move {
+                let globals = context.globals::<Globals>()?;
+                let inputs = &context.inputs;
+                if inputs.auto_launched {
+                    return Err(usage(
+                        "An automatically launched host cannot run --check or --prepare.",
+                    ));
+                }
+                if inputs.check && inputs.prepare {
+                    return Err(usage("Choose --check or --prepare, not both."));
+                }
+                let port = globals.port.and_then(NonZeroU16::new);
+                if !inputs.prepare {
+                    if inputs.report.is_some()
+                        || inputs.allow_offline
+                        || !inputs.approve_regeneration.is_empty()
+                    {
+                        return Err(usage(PREPARE_ONLY));
                     }
                     // The serving side's startup validation, in this process
                     // and stopped before a start: no host is started or asked.
                     let report = check(&CheckArgs {
                         config: globals.config,
-                        port: globals.port.and_then(NonZeroU16::new),
+                        port,
                     });
                     let _ = status.set(report.verdict.exit_status());
-                    context.out.results(report).await
+                    return context.out.results(Served::Checked(report)).await;
                 }
-            },
-        )
+                let report = reviewed_report(inputs).await?;
+                let approve_regeneration = inputs
+                    .approve_regeneration
+                    .iter()
+                    .map(|name| {
+                        norn_wire::VaultName::new(name).map_err(|error| {
+                            usage(norn_console::literal(&format!(
+                                "--approve-regeneration {name}: {error}"
+                            )))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                // The serving side's preparation, in this process: it writes
+                // the ledger through the host that owns the channel.
+                let outcome = prepare(&PrepareArgs {
+                    config: globals.config,
+                    port,
+                    report,
+                    allow_offline: inputs.allow_offline,
+                    approve_regeneration,
+                });
+                let receipt = prepare::finished(outcome, &status)?;
+                context.out.results(Served::Prepared(receipt)).await
+            }
+        })
+}
+
+/// The `--report` the operator reviewed, from its file or piped stdin. A
+/// report that does not read is a usage error, as a plan that does not is.
+async fn reviewed_report(inputs: &HostOptions) -> Result<norn_wire::CompatibilityReport, Error> {
+    let bytes = match inputs.report.as_deref() {
+        None => {
+            return Err(usage(
+                "--prepare needs --report FILE, the reviewed serve --check --format json report.",
+            ));
+        }
+        Some(file) if file.as_os_str() != "-" => tokio::fs::read(file).await.map_err(|e| {
+            usage(norn_console::literal(&format!(
+                "Cannot read report {}: {e}",
+                file.display()
+            )))
+        })?,
+        Some(_) => {
+            inputs
+                .input
+                .as_ref()
+                .ok_or_else(|| usage("Pipe the report to stdin, or name its file in --report."))?
+                .bytes()
+                .await?
+        }
+    };
+    serde_json::from_slice(&bytes).map_err(|e| {
+        usage(norn_console::literal(&format!(
+            "Expected the JSON report of serve --check --format json. {e}"
+        )))
+    })
 }
 
 /// A start, as `serve` without `--check` asks for one: the arguments that
@@ -287,8 +401,21 @@ fn start_arguments(ctx: &MiddlewareContext<NoOptions>) -> Result<ServeArgs, Erro
         })
     {
         return Err(usage(
-            "serve prints no report while it serves; --format applies with --check.",
+            "serve prints no report while it serves; --format applies with --check or --prepare.",
         ));
+    }
+    if ctx.request.as_ref().is_some_and(|request| {
+        matches!(request.values.option::<bool>("allow-offline"), Ok(true))
+            || matches!(
+                request.values.option::<Option<PathBuf>>("report"),
+                Ok(Some(_))
+            )
+            || matches!(
+                request.values.option::<Vec<String>>("approve-regeneration"),
+                Ok(names) if !names.is_empty()
+            )
+    }) {
+        return Err(usage(PREPARE_ONLY));
     }
     Ok(ServeArgs {
         config: ctx.option::<Option<PathBuf>>("config")?,
@@ -303,6 +430,7 @@ pub fn run(
     release: Build,
     restore: impl Fn() -> io::Result<()> + Send + Sync + 'static,
     check: CheckEntry,
+    prepare: PrepareEntry,
 ) -> Result<ServeArgs, ExitCode> {
     let build = release.identity;
     let status = Arc::new(OnceLock::new());
@@ -312,12 +440,15 @@ pub fn run(
     let routing = Plugin::new("norn/routing").middleware(
         Activation::Always,
         move |ctx: MiddlewareContext<NoOptions>, next: Next| {
-            // A check runs as a client does: it serves nothing.
+            // A check and a preparation run as a client does: they serve
+            // nothing.
             let is_host = ctx.command.name.as_deref() == Some("serve")
                 && ctx.request.is_some()
                 && !matches!(ctx.option::<Option<bool>>("help"), Ok(Some(true)))
                 && !ctx.request.as_ref().is_some_and(|request| {
-                    matches!(request.values.option::<bool>("check"), Ok(true))
+                    ["check", "prepare"]
+                        .into_iter()
+                        .any(|flag| matches!(request.values.option::<bool>(flag), Ok(true)))
                 });
             let restored = if is_host { Ok(()) } else { restore() };
             // A start is taken here rather than by the `serve` action, which
@@ -403,7 +534,7 @@ pub fn run(
         .command(init::command(client()))
         .command(doctor::command(client()))
         .command(vault::command(client()))
-        .command(serve_command(check, status.clone()))
+        .command(serve_command(check, prepare, status.clone()))
         .command(mcp::command(client()))
         .command(token::command(client()))
         .command(completions::command())
