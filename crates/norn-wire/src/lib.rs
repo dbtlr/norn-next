@@ -635,6 +635,7 @@ mod status;
 mod tag;
 mod target;
 mod token;
+mod transition;
 mod trust;
 mod vault;
 mod vault_path;
@@ -743,6 +744,7 @@ pub use token::{
     IllegalTokenLabel, TokenAddParams, TokenAddReport, TokenEntry, TokenLabel, TokenListParams,
     TokenListReport, TokenRevokeParams, TokenRevokeReport,
 };
+pub use transition::{PendingTransition, TransitionDirection, TransitionWithheld, VaultTransition};
 pub use trust::{BuildStep, NotReady, TrustState, UntrustedReason, WarmingPhase, WatcherLossCause};
 pub use vault::list::{ListParams, ListReport};
 pub use vault::migrate::{MigrateParams, MigrateReport, MigrationRefusal};

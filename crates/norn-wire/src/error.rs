@@ -99,6 +99,7 @@ use crate::reading::Rung;
 use crate::reload::{ControlFile, ReloadFailure};
 use crate::target::ResolutionTarget;
 use crate::token::TokenLabel;
+use crate::transition::TransitionWithheld;
 use crate::trust::{NotReady, UntrustedReason};
 use crate::vault::migrate::MigrationRefusal;
 
@@ -662,6 +663,38 @@ pub enum ReasonCode {
     /// refused and what refused it, and never a secret.
     #[serde(rename = "token/file-unwritable")]
     TokenFileUnwritable,
+    /// `host/transition-ledger-refused` — the host's transition ledger is a
+    /// file this build refuses to read: a version it does not know, a key it
+    /// does not read, a mode open to others, or bytes that do not parse. Every
+    /// registration is parked under it and none is opened until the file is
+    /// repaired. The detail is the ledger's path and the remedy.
+    #[serde(rename = "host/transition-ledger-refused")]
+    HostTransitionLedgerRefused,
+    /// `vault/transition-withheld` — an attach across a version change
+    /// withheld the registration: the build would discard embeddings without
+    /// approval, or cannot establish that opening it is safe. Nothing was
+    /// opened. The detail is the registration and why it was withheld.
+    #[serde(rename = "vault/transition-withheld")]
+    VaultTransitionWithheld,
+    /// `host/transition-unapproved` — a preparation named registrations whose
+    /// transition needs an approval the request did not carry: a discard of
+    /// embeddings without regeneration approval, or an unavailable root on a
+    /// downgrade without approval for offline roots. Nothing was prepared.
+    /// The detail is the names of those registrations.
+    #[serde(rename = "host/transition-unapproved")]
+    HostTransitionUnapproved,
+    /// `serve/report-stale` — the check's report the preparation was handed
+    /// does not describe what stands: its target build is not this build, or a
+    /// registration's identity, class or planned work differs from the check
+    /// run again. Nothing was prepared. The detail says what moved.
+    #[serde(rename = "serve/report-stale")]
+    ServeReportStale,
+    /// `serve/host-unprepared` — the host that owns the channel does not know
+    /// the preparation verb, so it cannot be prepared while it runs. Nothing
+    /// was written; stop that host and run the step again. The detail is the
+    /// running build.
+    #[serde(rename = "serve/host-unprepared")]
+    ServeHostUnprepared,
 }
 
 impl ReasonCode {
@@ -671,7 +704,7 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 50] = [
+    pub const ALL: [ReasonCode; 55] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
@@ -722,6 +755,11 @@ impl ReasonCode {
         ReasonCode::TokenUnknownLabel,
         ReasonCode::TokenLastToken,
         ReasonCode::TokenFileUnwritable,
+        ReasonCode::HostTransitionLedgerRefused,
+        ReasonCode::VaultTransitionWithheld,
+        ReasonCode::HostTransitionUnapproved,
+        ReasonCode::ServeReportStale,
+        ReasonCode::ServeHostUnprepared,
     ];
 }
 
@@ -1273,6 +1311,50 @@ pub enum ErrorDetail {
         /// never a secret. Clients never match on it.
         detail: String,
     },
+    /// The detail of `host/transition-ledger-refused`: the ledger file this
+    /// build refuses, and what to do about it.
+    #[serde(rename = "host/transition-ledger-refused")]
+    #[non_exhaustive]
+    TransitionLedgerRefused {
+        /// The ledger file's path.
+        path: String,
+        /// What the operator does to make the file readable, in words.
+        remedy: String,
+    },
+    /// The detail of `vault/transition-withheld`: the registration and why
+    /// the attach withheld it.
+    #[serde(rename = "vault/transition-withheld")]
+    #[non_exhaustive]
+    TransitionWithheld {
+        /// The registration, echoed back as the typed name.
+        name: VaultName,
+        /// Why it was withheld.
+        withheld: TransitionWithheld,
+    },
+    /// The detail of `host/transition-unapproved`: the registrations whose
+    /// transition needs an approval the request did not carry.
+    #[serde(rename = "host/transition-unapproved")]
+    #[non_exhaustive]
+    TransitionUnapproved {
+        /// The registrations, each as the registry names it.
+        vaults: Vec<VaultName>,
+    },
+    /// The detail of `serve/report-stale`: how the report no longer describes
+    /// what stands.
+    #[serde(rename = "serve/report-stale")]
+    #[non_exhaustive]
+    ReportStale {
+        /// What moved, in words, for a person reading a message or a log.
+        /// Clients never match on it.
+        reason: String,
+    },
+    /// The detail of `serve/host-unprepared`: the running host's build.
+    #[serde(rename = "serve/host-unprepared")]
+    #[non_exhaustive]
+    HostUnprepared {
+        /// The build identity of the host that does not know the verb.
+        build: String,
+    },
 }
 
 impl ErrorDetail {
@@ -1622,6 +1704,41 @@ impl ErrorDetail {
         }
     }
 
+    /// The detail of `host/transition-ledger-refused`, for the ledger at
+    /// `path` and the `remedy` that makes it readable.
+    pub fn transition_ledger_refused(path: impl Into<String>, remedy: impl Into<String>) -> Self {
+        ErrorDetail::TransitionLedgerRefused {
+            path: path.into(),
+            remedy: remedy.into(),
+        }
+    }
+
+    /// The detail of `vault/transition-withheld`, for the registration `name`
+    /// withheld for `withheld`.
+    pub const fn transition_withheld(name: VaultName, withheld: TransitionWithheld) -> Self {
+        ErrorDetail::TransitionWithheld { name, withheld }
+    }
+
+    /// The detail of `host/transition-unapproved`, for the registrations
+    /// `vaults` whose transition needs an approval.
+    pub const fn transition_unapproved(vaults: Vec<VaultName>) -> Self {
+        ErrorDetail::TransitionUnapproved { vaults }
+    }
+
+    /// The detail of `serve/report-stale`, for what moved, in `reason`.
+    pub fn report_stale(reason: impl Into<String>) -> Self {
+        ErrorDetail::ReportStale {
+            reason: reason.into(),
+        }
+    }
+
+    /// The detail of `serve/host-unprepared`, for the running `build`.
+    pub fn host_unprepared(build: impl Into<String>) -> Self {
+        ErrorDetail::HostUnprepared {
+            build: build.into(),
+        }
+    }
+
     /// The code this detail is the payload of.
     pub const fn code(&self) -> ReasonCode {
         match self {
@@ -1675,6 +1792,11 @@ impl ErrorDetail {
             ErrorDetail::TokenUnknownLabel { .. } => ReasonCode::TokenUnknownLabel,
             ErrorDetail::TokenLastToken { .. } => ReasonCode::TokenLastToken,
             ErrorDetail::TokenFileUnwritable { .. } => ReasonCode::TokenFileUnwritable,
+            ErrorDetail::TransitionLedgerRefused { .. } => ReasonCode::HostTransitionLedgerRefused,
+            ErrorDetail::TransitionWithheld { .. } => ReasonCode::VaultTransitionWithheld,
+            ErrorDetail::TransitionUnapproved { .. } => ReasonCode::HostTransitionUnapproved,
+            ErrorDetail::ReportStale { .. } => ReasonCode::ServeReportStale,
+            ErrorDetail::HostUnprepared { .. } => ReasonCode::ServeHostUnprepared,
         }
     }
 }
@@ -1876,6 +1998,11 @@ pub(crate) mod tests {
             ReasonCode::TokenUnknownLabel => "token/unknown-label",
             ReasonCode::TokenLastToken => "token/last-token",
             ReasonCode::TokenFileUnwritable => "token/file-unwritable",
+            ReasonCode::HostTransitionLedgerRefused => "host/transition-ledger-refused",
+            ReasonCode::VaultTransitionWithheld => "vault/transition-withheld",
+            ReasonCode::HostTransitionUnapproved => "host/transition-unapproved",
+            ReasonCode::ServeReportStale => "serve/report-stale",
+            ReasonCode::ServeHostUnprepared => "serve/host-unprepared",
         }
     }
 
@@ -2017,6 +2144,24 @@ pub(crate) mod tests {
             ReasonCode::TokenFileUnwritable => {
                 ErrorDetail::token_file_unwritable("the config directory is read-only")
             }
+            ReasonCode::HostTransitionLedgerRefused => ErrorDetail::transition_ledger_refused(
+                "/config/transitions.toml",
+                "remove the file or restore a readable one, then ask again",
+            ),
+            ReasonCode::VaultTransitionWithheld => ErrorDetail::transition_withheld(
+                a_name(),
+                TransitionWithheld::regeneration_unapproved(
+                    "the semantic sidecar's embeddings",
+                    Vec::new(),
+                ),
+            ),
+            ReasonCode::HostTransitionUnapproved => {
+                ErrorDetail::transition_unapproved(vec![a_name()])
+            }
+            ReasonCode::ServeReportStale => {
+                ErrorDetail::report_stale("the report was made for another build")
+            }
+            ReasonCode::ServeHostUnprepared => ErrorDetail::host_unprepared("0.1.0+abc"),
         }
     }
 

@@ -153,7 +153,7 @@ fn registration_lines(registration: &RegistrationCheck) -> String {
     text
 }
 
-fn work_words(work: &PlannedWork) -> String {
+pub(crate) fn work_words(work: &PlannedWork) -> String {
     match work {
         PlannedWork::BuildIndex => "build the index from the vault".to_owned(),
         PlannedWork::RebuildIndex { reason } => {
@@ -166,7 +166,7 @@ fn work_words(work: &PlannedWork) -> String {
     }
 }
 
-fn finding_lines(finding: &CheckFinding, indent: &str) -> String {
+pub(crate) fn finding_lines(finding: &CheckFinding, indent: &str) -> String {
     let level = match finding.level {
         CheckLevel::Warning => "warning",
         CheckLevel::Ignored => "ignored",

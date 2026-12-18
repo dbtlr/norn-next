@@ -60,10 +60,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::address::{PollBackend, SchemaSource, VaultRoot};
+use crate::compatibility::PlannedWork;
 use crate::error::{ErrorEnvelope, ReasonCode};
 use crate::name::VaultName;
 use crate::reading::{EngineSection, Freshness};
 use crate::reload::ControlFileFailure;
+use crate::transition::{TransitionDirection, VaultTransition};
 use crate::trust::{TrustState, UntrustedReason};
 
 /// One registered vault, as the registry holds it.
@@ -365,6 +367,20 @@ pub enum Advisory {
         /// The default schema path, vault-relative.
         path: String,
     },
+    /// Another build activated this registration and this build opened it:
+    /// the version changed under the vault. `work` is what the check planned
+    /// for the first use, as the guard judged it.
+    #[non_exhaustive]
+    VersionTransition {
+        /// The build identity that last activated the registration.
+        previous: String,
+        /// The build identity that opened it now.
+        current: String,
+        /// The direction from `previous` to `current`.
+        direction: TransitionDirection,
+        /// The work this build did or will do on first use.
+        work: Vec<PlannedWork>,
+    },
 }
 
 impl Advisory {
@@ -377,12 +393,17 @@ impl Advisory {
     /// not ignore does, because that tooling commits and syncs what is staged
     /// there. A link that was not walked does, because nothing behind it is
     /// served. The match carries no wildcard, so an advisory minted without a
-    /// stance here does not compile.
+    /// stance here does not compile. A version transition wants none: it
+    /// proceeded, and what still wants attention is named by the vault's
+    /// pending transition and by a park, so the advisory only reports it.
     pub const fn wants_attention(&self) -> bool {
         match self {
             Advisory::TmpFallbackInUse { gitignored, .. } => !*gitignored,
             Advisory::SymlinkSkipped { .. } => true,
             Advisory::SchemaAbsent { .. } => true,
+            // The transition proceeded; what still wants attention is named by
+            // the pending record and by a park, so this only reports it.
+            Advisory::VersionTransition { .. } => false,
         }
     }
 
@@ -404,6 +425,22 @@ impl Advisory {
     /// served under the empty declaration.
     pub fn schema_absent(path: impl Into<String>) -> Self {
         Advisory::SchemaAbsent { path: path.into() }
+    }
+
+    /// The registration was activated by `previous` and opened by `current`,
+    /// a change in `direction`, with `work` planned for first use.
+    pub fn version_transition(
+        previous: impl Into<String>,
+        current: impl Into<String>,
+        direction: TransitionDirection,
+        work: Vec<PlannedWork>,
+    ) -> Self {
+        Advisory::VersionTransition {
+            previous: previous.into(),
+            current: current.into(),
+            direction,
+            work,
+        }
     }
 }
 
@@ -466,6 +503,17 @@ pub enum Attention {
         /// Clients never match on it.
         detail: String,
     },
+    /// A transition is prepared for the vault and no safe activation has
+    /// consumed it yet.
+    #[non_exhaustive]
+    TransitionPending {
+        /// The vault.
+        name: VaultName,
+        /// The build the transition was prepared for.
+        target: String,
+        /// Whether the root was unavailable when it was prepared.
+        offline: bool,
+    },
     /// The vault carries an advisory that wants attention.
     #[non_exhaustive]
     Advisory {
@@ -516,6 +564,16 @@ impl Attention {
     /// The vault `name` carries `advisory`.
     pub const fn advisory(name: VaultName, advisory: Advisory) -> Self {
         Attention::Advisory { name, advisory }
+    }
+
+    /// A transition to `target` is prepared for the vault `name`, prepared
+    /// `offline` or not.
+    pub fn transition_pending(name: VaultName, target: impl Into<String>, offline: bool) -> Self {
+        Attention::TransitionPending {
+            name,
+            target: target.into(),
+            offline,
+        }
     }
 }
 
@@ -587,6 +645,11 @@ pub struct VaultStatus {
     /// Absent until this entry has established an attachment.
     #[serde(default)]
     pub rolling_heal: Option<RollingHealStatus>,
+    /// The registration's transition ledger record: the build that last
+    /// opened it safely and the transition prepared for it. Absent where the
+    /// ledger holds no record for it or could not be read.
+    #[serde(default)]
+    pub transition: Option<VaultTransition>,
 }
 
 impl VaultStatus {
@@ -603,6 +666,7 @@ impl VaultStatus {
     ) -> Self {
         VaultStatus {
             rolling_heal: None,
+            transition: None,
             registration,
             published,
             fingerprints: None,
@@ -619,6 +683,13 @@ impl VaultStatus {
     #[must_use]
     pub fn with_rolling_heal(mut self, reading: RollingHealStatus) -> Self {
         self.rolling_heal = Some(reading);
+        self
+    }
+
+    /// The status carrying the registration's transition ledger record.
+    #[must_use]
+    pub fn with_transition(mut self, transition: VaultTransition) -> Self {
+        self.transition = Some(transition);
         self
     }
 
@@ -733,6 +804,17 @@ impl VaultStatus {
                     Attention::advisory(self.registration.name.clone(), advisory.clone())
                 }),
         );
+        if let Some(pending) = self
+            .transition
+            .as_ref()
+            .and_then(|transition| transition.pending.as_ref())
+        {
+            attention.push(Attention::transition_pending(
+                self.registration.name.clone(),
+                pending.target.clone(),
+                pending.offline,
+            ));
+        }
         attention
     }
 }

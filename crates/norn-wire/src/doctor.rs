@@ -36,6 +36,7 @@ use std::fmt;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
+use crate::compatibility::CheckFinding;
 use crate::error::{NameSet, ReasonCode};
 use crate::name::VaultName;
 use crate::reading::EngineSection;
@@ -323,6 +324,10 @@ pub struct DoctorRegistryReport {
     /// What each vault's engine is doing. A producer emits them ascending by
     /// name, and a reader accepts whatever order they arrive in.
     pub engines: Vec<EngineHealth>,
+    /// Findings about the host's machine files a doctor names, such as a
+    /// transition ledger this build refuses.
+    #[serde(default)]
+    pub machine: Vec<CheckFinding>,
 }
 
 impl DoctorRegistryReport {
@@ -350,6 +355,14 @@ impl DoctorRegistryReport {
             roll_up,
             registry,
             engines,
+            machine: Vec::new(),
         }
+    }
+
+    /// The report carrying `findings` about the host's machine files.
+    #[must_use]
+    pub fn with_machine_findings(mut self, findings: Vec<CheckFinding>) -> Self {
+        self.machine = findings;
+        self
     }
 }

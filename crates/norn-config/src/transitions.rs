@@ -97,36 +97,19 @@ const PENDING_KEYS: [&str; 6] = [
 ];
 const CONSENT_KEYS: [&str; 3] = [TARGET_KEY, ROOT_IDENTITY_KEY, DISCARD_KEY];
 
-/// How a prepared build relates to the one that last opened the registration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Direction {
-    Upgrade,
-    Downgrade,
-    SameVersion,
-    /// The two builds cannot be ordered, or the previous one is not known.
-    Unknown,
-}
+/// How a prepared build relates to the one that last opened the registration:
+/// the wire's own vocabulary, spelled in the file as on the wire.
+pub use norn_wire::TransitionDirection as Direction;
 
-impl Direction {
-    /// The spelling the file uses.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Direction::Upgrade => "upgrade",
-            Direction::Downgrade => "downgrade",
-            Direction::SameVersion => "same_version",
-            Direction::Unknown => "unknown",
-        }
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        Some(match text {
-            "upgrade" => Direction::Upgrade,
-            "downgrade" => Direction::Downgrade,
-            "same_version" => Direction::SameVersion,
-            "unknown" => Direction::Unknown,
-            _ => return None,
-        })
-    }
+fn parse_direction(text: &str) -> Option<Direction> {
+    [
+        Direction::Upgrade,
+        Direction::Downgrade,
+        Direction::SameVersion,
+        Direction::Unknown,
+    ]
+    .into_iter()
+    .find(|direction| direction.as_str() == text)
 }
 
 /// The spelling of a check class in the file: the wire's own snake_case.
@@ -359,7 +342,7 @@ fn read_pending(path: &Path, context: &str, table: &Table) -> Result<Pending, Co
     };
     let direction_text = document::required_string(path, context, table, DIRECTION_KEY)?;
     let direction =
-        Direction::parse(&direction_text).ok_or_else(|| named(DIRECTION_KEY, &direction_text))?;
+        parse_direction(&direction_text).ok_or_else(|| named(DIRECTION_KEY, &direction_text))?;
     let class_text = document::required_string(path, context, table, CLASS_KEY)?;
     let class = parse_class(&class_text).ok_or_else(|| named(CLASS_KEY, &class_text))?;
     let offline = match table.get(OFFLINE_KEY) {
