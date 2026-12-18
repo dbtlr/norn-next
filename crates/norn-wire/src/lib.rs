@@ -651,8 +651,8 @@ pub use apply::{
 pub use build::BuildIdentity;
 pub use compatibility::{
     CheckCost, CheckFinding, CheckLevel, CheckVerdict, Compatibility, CompatibilityReport,
-    EngineSetting, MachineCheck, PlannedWork, RegistrationCheck, RegistryFileState, TargetBuild,
-    TokenFileState,
+    EngineSetting, LedgerFileState, MachineCheck, PlannedWork, RegistrationCheck,
+    RegistryFileState, TargetBuild, TokenFileState,
 };
 pub use cursor::{
     Cursor, CursorKey, CursorOrderChanged, FacetKind, HitResume, Moved, NonFiniteScore, OrderPair,

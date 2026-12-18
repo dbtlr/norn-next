@@ -186,6 +186,21 @@ pub enum RegistryFileState {
     Unread,
 }
 
+/// What the transition ledger holds.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LedgerFileState {
+    /// The file reads, holding this many registration records; an absent file
+    /// reads as none.
+    Read { records: u64 },
+    /// The target refuses the file; a finding says why.
+    Refused,
+    /// The directories did not resolve, so the file was not read. Also what a
+    /// report written before the ledger existed reads as.
+    #[default]
+    Unread,
+}
+
 /// What the check made of the machine-level files.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct MachineCheck {
@@ -195,6 +210,10 @@ pub struct MachineCheck {
     pub data_directory: Option<String>,
     pub tokens: TokenFileState,
     pub registry: RegistryFileState,
+    /// Additive: a report written before the ledger existed has none, and
+    /// reads as [`LedgerFileState::Unread`].
+    #[serde(default)]
+    pub ledger: LedgerFileState,
     pub findings: Vec<CheckFinding>,
 }
 
@@ -281,6 +300,7 @@ mod tests {
             data_directory: None,
             tokens: TokenFileState::Absent,
             registry: RegistryFileState::Read { registrations: 0 },
+            ledger: LedgerFileState::Read { records: 0 },
             findings,
         }
     }
@@ -387,5 +407,19 @@ mod tests {
                 "blocked"
             ]
         );
+    }
+
+    /// A report written before the ledger existed has no `ledger` key, and
+    /// reads it as unread.
+    #[test]
+    fn a_report_without_a_ledger_reads_it_as_unread() {
+        let mut written = serde_json::to_value(machine(Vec::new())).unwrap();
+        assert_eq!(
+            written["ledger"],
+            serde_json::json!({"state": "read", "records": 0})
+        );
+        written.as_object_mut().unwrap().remove("ledger");
+        let read: MachineCheck = serde_json::from_value(written).unwrap();
+        assert_eq!(read.ledger, LedgerFileState::Unread);
     }
 }

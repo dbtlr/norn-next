@@ -421,7 +421,9 @@ norn serve --check --format json
 ```
 
 The check reads the settings file, the config directory, the token file's
-format (never a token) and the registry. For every registration it reads the
+format (never a token), the registry and the transition ledger. A ledger this
+build refuses (a mode open to others, a later format version, a key it does
+not read, bytes that do not parse) blocks, and the finding names its path. For every registration it reads the
 root, the schema source, including an external one, the vault's
 `.norn/config.toml` and the engine settings, and it judges the derived store
 and semantic sidecar by their metadata. It reads no notes, computes no

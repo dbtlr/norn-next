@@ -23,7 +23,8 @@ use norn_embed::{Embedder, StubEmbedder};
 use norn_store::AtRest;
 use norn_wire::{
     CheckCost, CheckFinding, CheckLevel, Compatibility, CompatibilityReport, EngineSetting,
-    MachineCheck, PlannedWork, RegistrationCheck, RegistryFileState, TokenFileState,
+    LedgerFileState, MachineCheck, PlannedWork, RegistrationCheck, RegistryFileState,
+    TokenFileState,
 };
 
 use crate::Registration;
@@ -68,6 +69,18 @@ pub fn check_installation(
             (RegistryFileState::Refused, Vec::new())
         }
     };
+    // The ledger is the host's file, read here with the host's reader and
+    // never locked or written: the check reports what a start would meet.
+    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
+    let ledger = match norn_config::transitions::read(dirs) {
+        Ok(ledger) => LedgerFileState::Read {
+            records: ledger.records().count() as u64,
+        },
+        Err(error) => {
+            findings.push(machine_refusal("transition ledger", &error));
+            LedgerFileState::Refused
+        }
+    };
     let checks: Vec<RegistrationCheck> = registrations
         .iter()
         .map(|registration| check_registration(dirs, registration, &mut cost))
@@ -79,6 +92,7 @@ pub fn check_installation(
             data_directory: Some(dirs.data_dir().to_string_lossy().into_owned()),
             tokens,
             registry,
+            ledger,
             findings,
         },
         checks,
@@ -95,6 +109,10 @@ fn machine_refusal(subject: &str, error: &ConfigError) -> CheckFinding {
         }
         ConfigError::InsecurePermissions { .. } => {
             "restrict it to its owner (chmod 600 for a file, chmod 700 for a directory)"
+        }
+        _ if subject == "transition ledger" => {
+            "repair the ledger file, or move it aside: its registrations then attach as ones no \
+             build has activated, and the first-use guard judges each again"
         }
         _ if subject == "registry" => {
             "repair the registry file, or move it aside to start with no vaults"
@@ -776,5 +794,54 @@ mod tests {
             )
         );
         assert_eq!(report.verdict, CheckVerdict::Blocked);
+    }
+
+    /// The transition ledger is judged read-only: absent and readable ledgers
+    /// leave the verdict alone, and one this build refuses blocks, naming the
+    /// file, with its bytes untouched.
+    #[test]
+    fn the_transition_ledger_is_classified_and_refusals_block() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let installation = Installation::new("ledger");
+        installation.vault("notes", 1, None, None);
+        let ledger = installation.dirs.config_dir().join("transitions.toml");
+        let report = installation.check();
+        assert_eq!(report.machine.ledger, LedgerFileState::Read { records: 0 });
+        assert_ne!(report.verdict, CheckVerdict::Blocked);
+        assert!(!ledger.exists(), "the check created the ledger");
+
+        let write = |text: &str, mode: u32| {
+            std::fs::write(&ledger, text).unwrap();
+            std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write("version = 1\n[vaults.notes]\nroot = \"/n\"\n", 0o600);
+        let report = installation.check();
+        assert_eq!(report.machine.ledger, LedgerFileState::Read { records: 1 });
+        assert!(report.machine.findings.is_empty(), "{report:?}");
+
+        for (text, mode) in [
+            ("version = 2\n", 0o600),
+            ("version = 1\n", 0o644),
+            ("\u{0} not toml [[[", 0o600),
+        ] {
+            write(text, mode);
+            let report = installation.check();
+            assert_eq!(report.machine.ledger, LedgerFileState::Refused, "{text:?}");
+            assert_eq!(report.verdict, CheckVerdict::Blocked, "{text:?}");
+            let finding = report
+                .machine
+                .findings
+                .iter()
+                .find(|finding| finding.subject == "transition ledger")
+                .expect("a ledger finding");
+            assert_eq!(finding.level, CheckLevel::Refusal);
+            assert!(
+                finding.message.contains(ledger.to_str().unwrap()),
+                "{finding:?}"
+            );
+            assert!(finding.remedy.is_some());
+            assert_eq!(report.registrations.len(), 1, "registrations still judged");
+        }
     }
 }

@@ -227,6 +227,85 @@ fn serve_check_exits_by_its_verdict_and_creates_nothing() {
     );
 }
 
+/// **The transition ledger is judged and never touched.** An absent ledger
+/// and a readable one leave the verdict alone; a ledger this build refuses
+/// blocks (exit 9) naming its path, and the ledger's bytes, like every other
+/// byte in the tree, are what they were.
+#[test]
+fn serve_check_judges_the_transition_ledger_and_never_writes_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new("cli-check-ledger");
+    let notes = a_vault(&fixture, "notes");
+    std::fs::write(
+        fixture.config_dir().join("registry.toml"),
+        format!(
+            "version = 1\n\n[vaults.notes]\nroot = {:?}\n",
+            notes.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let ledger = fixture.config_dir().join("transitions.toml");
+
+    let out = check(&fixture, &["--format", "json"], 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["machine"]["ledger"],
+        json!({"state": "read", "records": 0})
+    );
+    assert!(!ledger.exists(), "the check created the ledger");
+    let human = check(&fixture, &[], 0).stdout_text();
+    assert!(human.contains("0 records"), "{human}");
+
+    let place = |text: &str, mode: u32| {
+        std::fs::write(&ledger, text).unwrap();
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    place("version = 1\n[vaults.notes]\nroot = \"/n\"\n", 0o600);
+    let out = check(&fixture, &["--format", "json"], 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["machine"]["ledger"],
+        json!({"state": "read", "records": 1})
+    );
+
+    for (text, mode) in [
+        ("version = 2\n", 0o600),
+        ("version = 1\n", 0o644),
+        ("\u{0} not toml [[[", 0o600),
+    ] {
+        place(text, mode);
+        let before = tree(fixture.sandbox.root());
+        let bytes = std::fs::read(&ledger).unwrap();
+        let out = check(&fixture, &["--format", "json"], 9);
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["verdict"], "blocked", "{text:?}");
+        assert_eq!(report["machine"]["ledger"], json!({"state": "refused"}));
+        let finding = report["machine"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["subject"] == "transition ledger")
+            .unwrap_or_else(|| panic!("{report}"));
+        assert!(
+            finding["message"]
+                .as_str()
+                .unwrap()
+                .contains(ledger.to_str().unwrap()),
+            "{finding}"
+        );
+        assert!(finding["remedy"].is_string());
+        assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
+        assert_eq!(
+            changed(&before, &tree(fixture.sandbox.root())),
+            Vec::<PathBuf>::new(),
+            "the check wrote something"
+        );
+        let human = check(&fixture, &[], 9).stdout_text();
+        assert!(human.contains("refused"), "{human}");
+    }
+}
+
 /// The check is a `serve` option: it takes no `--vault`, and an automatically
 /// launched host cannot be asked to check.
 #[test]
