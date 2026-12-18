@@ -35,10 +35,12 @@ fn names(tools: &[Value]) -> Vec<String> {
 /// from a live host in both revisions. Then:
 ///
 /// - the commands are the served verbs' commands plus the local ones
-///   (`serve`, `mcp`, `completions` and `manpage`), with `doctor` the
-///   composite whose registry half is the `doctor_registry` verb;
+///   (`mcp`, `completions` and `manpage`), with `doctor` the composite
+///   whose registry half is the `doctor_registry` verb, and `serve` the host
+///   entry whose `--prepare` is `transition_prepare`;
 /// - the tools are the served verbs' tools and previews, less exactly the
-///   three names `norn_mcp::NATIVE_ONLY` holds, which have commands;
+///   four names `norn_mcp::NATIVE_ONLY` holds, which have commands
+///   (`transition_prepare`'s is `serve --prepare`);
 /// - a verb that takes a mode has `--dry-run` and `--yes` on its command and
 ///   a `_preview` twin as a tool, the two spellings of one choice; no other
 ///   verb has either, except `vault reload`, whose `--dry-run` validates.
@@ -88,19 +90,24 @@ fn the_cli_and_the_mcp_tools_follow_the_wire_registry_with_only_the_named_differ
         assert!(!legacy.contains(&local.to_owned()), "{local} is no tool");
     }
 
-    // The exception is exactly the three named verbs, which keep their
+    // The exception is exactly the four named verbs, which keep their
     // commands: every other served verb, the registry's administrative ones
     // included, is a tool.
     assert_eq!(
         NATIVE_ONLY.map(|verb| verb.as_str()),
-        ["token_add", "token_list", "token_revoke"]
+        [
+            "token_add",
+            "token_list",
+            "token_revoke",
+            "transition_prepare"
+        ]
     );
     for verb in Verb::ALL {
         let is_tool = legacy.contains(&verb.as_str().to_owned());
         assert_eq!(
             is_tool,
             !NATIVE_ONLY.contains(&verb),
-            "`{verb}`: only the named token verbs are exempt from being a tool"
+            "`{verb}`: only the named native-only verbs are exempt from being a tool"
         );
         assert!(
             graph.commands.contains_key(&cli_path_of(verb)),
@@ -178,9 +185,9 @@ fn modern_rpc(id: u64, method: &str, mut params: Value) -> Value {
     rpc(id, method, params)
 }
 
-/// **Through the stdio bridge, the token verbs are not tools in either
-/// revision.** `tools/list` omits `token_add`, `token_list` and
-/// `token_revoke` and lists the very tools the registry derives, and a
+/// **Through the stdio bridge, the native-only verbs are not tools in either
+/// revision.** `tools/list` omits `token_add`, `token_list`, `token_revoke`
+/// and `transition_prepare` and lists the very tools the registry derives, and a
 /// `tools/call` of each is refused as an unknown tool (`-32602`) with no
 /// token change. The same host serves the verbs on the native route the CLI
 /// uses. (HTTP `/mcp`: `the_token_commands_are_neither_listed_nor_callable_over_mcp`;
@@ -194,6 +201,10 @@ fn the_token_verbs_are_unknown_tools_through_the_stdio_bridge_in_both_revisions(
         ("token_add", json!({"label": "agent"})),
         ("token_list", json!({})),
         ("token_revoke", json!({"label": "default"})),
+        (
+            "transition_prepare",
+            json!({"target": "0.0.1+a", "registrations": []}),
+        ),
     ];
     let mut lines = vec![
         rpc(

@@ -14,16 +14,25 @@
 //!
 //! What a record means is decided here and nowhere else: when the guard runs,
 //! whether consent still matches, what an activation leaves of a pending
-//! record, and what `vault status` reports of a record. `norn-config` owns only
-//! the file's shape and its locked read-modify-write.
+//! record, what preparation writes, and what `vault status` reports of a
+//! record. `norn-config` owns only the file's shape and its locked
+//! read-modify-write.
+//!
+//! **Preparation** ([`prepare`]) is the one function both a serving host's
+//! `transition_prepare` and the stopped-host step of `norn serve --prepare`
+//! run: it revalidates each registration a reviewed report described, and
+//! writes every `pending` record in one ledger mutation. It judges no
+//! format, so a host of an older build that knows the verb prepares for a
+//! newer one without reading its formats.
 
 use std::path::{Path, PathBuf};
 
-use norn_config::transitions::{self, Ledger, Pending, Record};
+use norn_config::transitions::{self, Consent, Ledger, Pending, Record};
 use norn_config::{ConfigDirs, ConfigError};
 use norn_wire::{
     CheckCost, CheckFinding, Compatibility, ErrorDetail, ErrorEnvelope, PendingTransition,
-    PlannedWork, TransitionDirection, TransitionWithheld, VaultName, VaultTransition,
+    PlannedWork, PreparedRecord, RootIdentity, TransitionDirection, TransitionReceipt,
+    TransitionRegistration, TransitionRequest, TransitionWithheld, VaultName, VaultTransition,
 };
 
 use crate::Registration;
@@ -256,16 +265,10 @@ pub(crate) fn guard(
             offline: true,
         }),
         Compatibility::EmbeddingsDiscarded => {
-            let discard = check
-                .work
-                .iter()
-                .find_map(|work| match work {
-                    PlannedWork::DiscardEmbeddings { reason } => Some(reason.as_str()),
-                    PlannedWork::BuildIndex
-                    | PlannedWork::RebuildIndex { .. }
-                    | PlannedWork::ComputeEmbeddings => None,
-                })
-                .unwrap_or("the semantic sidecar would be rebuilt from zero");
+            // The one spelling of the discard, which preparation records
+            // consent under too.
+            let discard = check.discard().unwrap_or_default().to_owned();
+            let discard = discard.as_str();
             let identity = root_identity.map(identity_text);
             let consented = record.as_ref().is_some_and(|record| {
                 consent_stands(
@@ -419,6 +422,231 @@ pub(crate) fn amended(dirs: &ConfigDirs, registration: &Registration) {
         }
         Ok(())
     });
+}
+
+/// The wire's spelling of a root identity.
+fn root_identity(identity: norn_fs::Identity) -> RootIdentity {
+    RootIdentity::from_device_and_inode(identity.dev, identity.ino)
+}
+
+/// A registration of the request, confirmed against the one standing under
+/// its name, with the identity its root answers with now.
+struct Confirmed<'a> {
+    asked: &'a TransitionRegistration,
+    registration: &'a Registration,
+    identity: Option<norn_fs::Identity>,
+}
+
+/// Confirm that `asked` still describes a registration among `standing`: a
+/// name no longer registered is `host/unknown-vault`, one registered with
+/// other fields `host/registration-changed`, and a root whose identity is
+/// not the one the request carries `vault/root-changed`. A root unavailable
+/// now carries no identity to differ, and is prepared as offline.
+fn confirmed<'a>(
+    standing: &'a [Registration],
+    asked: &'a TransitionRegistration,
+) -> Result<Confirmed<'a>, ErrorEnvelope> {
+    let name = &asked.name;
+    let registration = standing
+        .iter()
+        .find(|registration| registration.name == *name)
+        .ok_or_else(|| crate::refusal::unknown_vault(name))?;
+    if registration.root != asked.root
+        || registration.schema_source != asked.schema_source
+        || registration.poll_backend != asked.poll_backend
+    {
+        return Err(crate::refusal::registration_changed(name));
+    }
+    let identity = norn_fs::readable_directory(registration.root.as_path()).ok();
+    if let (Some(expected), Some(found)) = (&asked.root_identity, identity.map(root_identity))
+        && *expected != found
+    {
+        return Err(ErrorEnvelope::new(
+            format!(
+                "the root of `{name}` is another directory than the one the check judged; \
+                 run the check again and review its report"
+            ),
+            ErrorDetail::root_changed(expected.clone(), found),
+        ));
+    }
+    Ok(Confirmed {
+        asked,
+        registration,
+        identity,
+    })
+}
+
+/// The record preparation leaves of `record` for `confirmed`, prepared for
+/// `target`, and the receipt line naming it. `previous` is the record's
+/// `activated`, or, where it has none, the build of the host `answering`;
+/// the stopped-host step has none, and leaves it unknown.
+fn prepared(
+    target: &str,
+    answering: Option<&str>,
+    confirmed: &Confirmed<'_>,
+    record: Option<&Record>,
+) -> (Record, PreparedRecord) {
+    let Confirmed {
+        asked,
+        registration,
+        identity,
+    } = confirmed;
+    let previous = record
+        .and_then(|record| record.activated.clone())
+        .or_else(|| answering.map(str::to_owned));
+    let direction = previous
+        .as_deref()
+        .map_or(TransitionDirection::Unknown, |previous| {
+            TransitionDirection::between(previous, target)
+        });
+    let identity = identity.map(identity_text);
+    let consent = match (&asked.discard, &identity) {
+        (Some(discard), Some(identity)) if asked.regeneration_approved => Some(Consent {
+            target: target.to_owned(),
+            root_identity: identity.clone(),
+            discard: discard.clone(),
+        }),
+        _ => None,
+    };
+    let mut next = record
+        .cloned()
+        .unwrap_or_else(|| Record::new(registration.root.clone()));
+    // A record written for something else is refreshed to the registration,
+    // so the consent written beside it is not void on arrival.
+    if record.is_none_or(|record| !matches(record, registration)) {
+        next.root = registration.root.clone();
+        next.schema_source = registration.schema_source.clone();
+        next.poll_backend = registration.poll_backend;
+        next.root_identity = identity.clone();
+    }
+    let offline = identity.is_none();
+    let receipt = PreparedRecord::new(
+        registration.name.clone(),
+        previous.clone(),
+        target,
+        direction,
+        offline,
+        consent.is_some(),
+    );
+    next.pending = Some(Pending {
+        previous,
+        target: target.to_owned(),
+        direction,
+        class: asked.class,
+        offline,
+        consent,
+    });
+    (next, receipt)
+}
+
+/// Whether marking an unavailable root dirty for a transition in
+/// `direction` needs `--allow-offline`: a downgrade or an unknown one does,
+/// and an upgrade marks it without approval.
+fn offline_needs_approval(direction: TransitionDirection) -> bool {
+    matches!(
+        direction,
+        TransitionDirection::Downgrade | TransitionDirection::Unknown
+    )
+}
+
+/// **Preparation**: write the `pending` record `request` asks for, for each
+/// registration it describes, against the registrations `standing` now.
+///
+/// Called under the registration lock by a serving host, whose build is
+/// `answering`, and under `serve.lock` by the stopped-host step, which
+/// passes `None`. Each registration is revalidated first ([`confirmed`]),
+/// and nothing is written for any when one refuses. The records are then
+/// computed from the ledger as it stands under its lock, `activated` kept,
+/// and an unavailable root on a downgrade or unknown transition without
+/// approval refuses every write as `host/transition-unapproved`, naming
+/// each such vault. Otherwise every record lands in one ledger mutation; a
+/// run that changes nothing, as an identical re-run does, writes nothing.
+pub(crate) fn prepare(
+    dirs: &ConfigDirs,
+    standing: &[Registration],
+    answering: Option<&str>,
+    request: &TransitionRequest,
+) -> Result<TransitionReceipt, ErrorEnvelope> {
+    let confirmed = request
+        .registrations
+        .iter()
+        .map(|asked| confirmed(standing, asked))
+        .collect::<Result<Vec<_>, _>>()?;
+    let target = request.target.as_str();
+    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
+    let outcome = transitions::mutate(dirs, |ledger| {
+        let mut unapproved = Vec::new();
+        let mut planned = Vec::new();
+        for confirmed in &confirmed {
+            let name = &confirmed.asked.name;
+            let (next, receipt) = prepared(target, answering, confirmed, ledger.get(name));
+            if receipt.offline
+                && offline_needs_approval(receipt.direction)
+                && !confirmed.asked.allow_offline
+            {
+                unapproved.push(name.clone());
+            }
+            planned.push((name.clone(), next, receipt));
+        }
+        if !unapproved.is_empty() {
+            return Ok(Err(unapproved));
+        }
+        let mut records = Vec::with_capacity(planned.len());
+        for (name, next, receipt) in planned {
+            match ledger.get_mut(&name) {
+                // In place, so keys this build does not model stay.
+                Some(record) => *record = next,
+                None => {
+                    ledger.insert(name, next);
+                }
+            }
+            records.push(receipt);
+        }
+        Ok(Ok(records))
+    })
+    .map_err(|error| refused(dirs, &error).answer())?;
+    match outcome {
+        Ok(records) => Ok(TransitionReceipt::new(target, records)),
+        Err(vaults) => {
+            let names = vaults
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(ErrorEnvelope::new(
+                format!(
+                    "the root of {names} is unavailable, and preparing a downgrade or a \
+                     transition from an unknown build would mark it dirty; approve that with \
+                     --allow-offline, or make the root available and check again"
+                ),
+                ErrorDetail::transition_unapproved(vaults),
+            ))
+        }
+    }
+}
+
+/// The stopped-host step of `norn serve --prepare`: [`prepare`] over the
+/// registry file, run under `serve.lock`, which the caller holds, so no
+/// host serves the channel and none can change the registry meanwhile. No
+/// host answers, so a record that has no `activated` records `previous` as
+/// unknown.
+///
+/// A registry this build cannot read is refused `host/registry-unwritable`,
+/// naming the file; nothing is written.
+pub fn prepare_stopped(
+    dirs: &ConfigDirs,
+    request: &TransitionRequest,
+) -> Result<TransitionReceipt, ErrorEnvelope> {
+    let standing: Vec<Registration> = crate::RegistryRead::load(dirs)
+        .map_err(|error| {
+            ErrorEnvelope::new(
+                format!("the registry cannot be read, so nothing was prepared: {error}"),
+                ErrorDetail::registry_unwritable(error.to_string()),
+            )
+        })?
+        .into_entries()
+        .collect();
+    prepare(dirs, &standing, None, request)
 }
 
 /// The ledger as `vault status` and `doctor` report it, read once for a

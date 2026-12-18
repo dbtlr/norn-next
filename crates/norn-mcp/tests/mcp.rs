@@ -415,14 +415,20 @@ mod messages {
         assert_error(&answer, 200, -32602, Some(json!(1)), &[MODERN]);
     }
 
-    /// **The token commands are never tools.** The named exception to the
-    /// served-verb rule is exactly `token_add`, `token_list` and
-    /// `token_revoke`: derived from every verb, the list holds every other
+    /// **The token commands and `transition_prepare` are never tools.** The
+    /// named exception to the served-verb rule is exactly `token_add`,
+    /// `token_list`, `token_revoke` and `transition_prepare`: derived from
+    /// every verb, the list holds every other
     /// verb's tool and none of theirs, and a call naming one is refused as an
     /// unknown tool in both revisions, with no wire code in the answer.
     #[test]
     fn the_token_commands_are_left_out_of_the_tools_and_refused_as_unknown() {
-        let token_verbs = ["token_add", "token_list", "token_revoke"];
+        let token_verbs = [
+            "token_add",
+            "token_list",
+            "token_revoke",
+            "transition_prepare",
+        ];
         assert_eq!(norn_mcp::NATIVE_ONLY.map(|verb| verb.as_str()), token_verbs);
         let named: std::collections::BTreeSet<&str> = prepared()
             .tools

@@ -558,6 +558,20 @@ pub trait EntryOps: Send + Sync + 'static {
     fn transition_ledger(&self) -> crate::transition::LedgerReading {
         crate::transition::LedgerReading::default()
     }
+    /// Write the pending transition records `request` asks for, against the
+    /// registrations `standing`, as the host's preparation does; called
+    /// under the registration lock. The default keeps no ledger, and
+    /// refuses as a host that does not serve the verb.
+    fn prepare_transition(
+        &self,
+        _standing: &[Registration],
+        _request: &norn_wire::TransitionRequest,
+    ) -> Result<norn_wire::TransitionReceipt, ErrorEnvelope> {
+        Err(ErrorEnvelope::new(
+            "this host keeps no transition ledger",
+            norn_wire::ErrorDetail::unknown_verb(),
+        ))
+    }
     /// Account for what a leg's reader mint ran against the database while
     /// the entry gate was held.
     ///
@@ -6262,6 +6276,25 @@ impl<O: EntryOps> Host<O> {
              under it",
         );
         Ok((admitted, published))
+    }
+
+    /// Answer `transition_prepare`: the pending records a reviewed
+    /// installation check describes, written for the build about to be
+    /// installed (`docs/architecture.md`, "Version transitions and first
+    /// use").
+    ///
+    /// Runs under the registration lock, so each registration is revalidated
+    /// against the serving set as no registration change can move it, and
+    /// the ledger's own lock serializes the write. It attaches, demands and
+    /// withdraws nothing, and a record that has no `activated` records this
+    /// host's build as `previous`.
+    pub fn transition_prepare(
+        &self,
+        request: &norn_wire::TransitionRequest,
+    ) -> Result<norn_wire::TransitionReceipt, ErrorEnvelope> {
+        let _changing = registration_gate(&self.shared);
+        let standing = self.shared.entries.registrations();
+        self.shared.ops.prepare_transition(&standing, request)
     }
 
     /// Both registry mutations call this under the registration lock,

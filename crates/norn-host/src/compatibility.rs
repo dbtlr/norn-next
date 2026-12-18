@@ -43,6 +43,35 @@ pub fn check_installation(
     dirs: &ConfigDirs,
     settings: Vec<CheckFinding>,
 ) -> CompatibilityReport {
+    judge_installation(build, dirs, settings).0
+}
+
+/// [`check_installation`], with the identity each registration's root
+/// answered with, in the report's order and `None` where the root was
+/// unavailable: what `norn serve --prepare` carries in its request, so the
+/// host that writes the records confirms it is the root the check judged.
+pub fn check_installation_with_identities(
+    build: &str,
+    dirs: &ConfigDirs,
+    settings: Vec<CheckFinding>,
+) -> (CompatibilityReport, Vec<Option<norn_wire::RootIdentity>>) {
+    let (report, identities) = judge_installation(build, dirs, settings);
+    let identities = identities
+        .into_iter()
+        .map(|identity| {
+            identity.map(|identity| {
+                norn_wire::RootIdentity::from_device_and_inode(identity.dev, identity.ino)
+            })
+        })
+        .collect();
+    (report, identities)
+}
+
+fn judge_installation(
+    build: &str,
+    dirs: &ConfigDirs,
+    settings: Vec<CheckFinding>,
+) -> (CompatibilityReport, Vec<Option<norn_fs::Identity>>) {
     let mut findings = settings;
     let mut cost = CheckCost::default();
     let tokens = match norn_config::machine::tokens::presence(dirs) {
@@ -81,11 +110,11 @@ pub fn check_installation(
             LedgerFileState::Refused
         }
     };
-    let checks: Vec<RegistrationCheck> = registrations
+    let (checks, identities): (Vec<RegistrationCheck>, Vec<_>) = registrations
         .iter()
-        .map(|registration| judge_registration(dirs, registration, &mut cost).0)
-        .collect();
-    CompatibilityReport::new(
+        .map(|registration| judge_registration(dirs, registration, &mut cost))
+        .unzip();
+    let report = CompatibilityReport::new(
         build,
         MachineCheck {
             config_directory: Some(dirs.config_dir().to_string_lossy().into_owned()),
@@ -97,7 +126,8 @@ pub fn check_installation(
         },
         checks,
         cost,
-    )
+    );
+    (report, identities)
 }
 
 /// A machine file this build refuses, with the remedy its refusal calls for.

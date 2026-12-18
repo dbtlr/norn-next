@@ -722,3 +722,197 @@ fn an_edit_over_a_park_voids_consent_and_an_unregistration_forgets_the_record() 
     .expect("an unregistration is admitted over a transition park");
     assert_eq!(case.record(), None);
 }
+
+/// What the case's registration is, judged by this build's own check: the
+/// registration a reviewed report describes, with the identity its root
+/// answered with.
+fn described(case: &Case) -> norn_wire::TransitionRegistration {
+    let mut cost = CheckCost::default();
+    let (check, identity) =
+        crate::compatibility::judge_registration(&case.dirs, &case.f.registration(), &mut cost);
+    norn_wire::TransitionRegistration::of(
+        &check,
+        identity.map(|identity| {
+            norn_wire::RootIdentity::from_device_and_inode(identity.dev, identity.ino)
+        }),
+    )
+}
+
+fn request(registrations: Vec<norn_wire::TransitionRegistration>) -> norn_wire::TransitionRequest {
+    norn_wire::TransitionRequest::new(NEWER, registrations)
+}
+
+/// **A serving host prepares from the record's `activated`, and from its
+/// own build where the record has none**: the receipt names the previous
+/// build and the direction, the pending record is written with `activated`
+/// kept, and nothing attaches.
+#[test]
+fn a_serving_host_prepares_from_the_recorded_build_or_its_own() {
+    let case = Case::new("prepare-serving");
+    let name = case.name();
+    let (host, _) = case.host(THIS);
+
+    let receipt = host.transition_prepare(&request(vec![described(&case)])).unwrap();
+    let record = &receipt.records[0];
+    assert_eq!(record.previous.as_deref(), Some(THIS), "the host's own build");
+    assert_eq!(record.direction, Direction::Upgrade);
+    assert!(!record.offline && !record.consent);
+    let written = case.record().unwrap();
+    assert_eq!(written.activated, None);
+    let pending = written.pending.unwrap();
+    assert_eq!(pending.previous.as_deref(), Some(THIS));
+    assert_eq!(pending.target, NEWER);
+    assert_eq!(pending.class, Compatibility::LosslessWork);
+    assert!(!case.derived().join(STORE_FILE).exists(), "nothing attached");
+
+    norn_config::transitions::mutate(&case.dirs, |ledger| {
+        ledger.get_mut(&name).unwrap().activated = Some(NEWER.to_string());
+        Ok(())
+    })
+    .unwrap();
+    let mut downgrade = request(vec![described(&case)]);
+    downgrade.target = OLD.to_string();
+    let receipt = host.transition_prepare(&downgrade).unwrap();
+    assert_eq!(receipt.records[0].previous.as_deref(), Some(NEWER));
+    assert_eq!(receipt.records[0].direction, Direction::Downgrade);
+    let written = case.record().unwrap();
+    assert_eq!(written.activated.as_deref(), Some(NEWER), "activated is kept");
+    assert_eq!(written.pending.unwrap().target, OLD);
+}
+
+/// **The stopped-host step knows no answering build**: a record with no
+/// `activated` is prepared from an unknown build, in an unknown direction.
+#[test]
+fn the_stopped_step_records_an_unknown_previous_build() {
+    let case = Case::new("prepare-stopped");
+    let receipt = crate::transition::prepare(
+        &case.dirs,
+        &[case.f.registration()],
+        None,
+        &request(vec![described(&case)]),
+    )
+    .unwrap();
+    assert_eq!(receipt.records[0].previous, None);
+    assert_eq!(receipt.records[0].direction, Direction::Unknown);
+    let pending = case.record().unwrap().pending.unwrap();
+    assert_eq!(pending.previous, None);
+    assert_eq!(pending.direction, Direction::Unknown);
+}
+
+/// **Running preparation again with the same request writes the same
+/// records**, and, the bytes being equal, writes nothing at all.
+#[test]
+fn an_identical_rerun_writes_identical_records() {
+    let case = Case::new("prepare-rerun");
+    let (host, _) = case.host(THIS);
+    let asked = request(vec![described(&case)]);
+    let first = host.transition_prepare(&asked).unwrap();
+    let written = case.ledger_file().unwrap();
+    let again = host.transition_prepare(&asked).unwrap();
+    assert_eq!(again, first);
+    assert_eq!(case.ledger_file(), Some(written), "the same bytes, at the same inode");
+}
+
+/// **Each registration is revalidated, and nothing is written for any when
+/// one refuses**: an unregistered name is `host/unknown-vault`, other fields
+/// `host/registration-changed`, and another root identity
+/// `vault/root-changed`.
+#[test]
+fn revalidation_refuses_whole_requests_in_the_registration_codes() {
+    let case = Case::new("prepare-revalidate");
+    let (host, _) = case.host(THIS);
+    let good = described(&case);
+
+    let mut unregistered = good.clone();
+    unregistered.name = VaultName::new("gone").unwrap();
+    let mut changed = good.clone();
+    changed.poll_backend = Some(norn_config::registry::PollBackend::Poll);
+    let mut moved = good.clone();
+    moved.root_identity = Some(norn_wire::RootIdentity::from_device_and_inode(1, 1));
+    for (why, refused, code) in [
+        ("unregistered", unregistered, ReasonCode::HostUnknownVault),
+        ("changed", changed, ReasonCode::HostRegistrationChanged),
+        ("moved", moved, ReasonCode::VaultRootChanged),
+    ] {
+        // The good registration first, so a partial write would show.
+        let refusal = host
+            .transition_prepare(&request(vec![good.clone(), refused]))
+            .unwrap_err();
+        assert_eq!(refusal.code(), &code, "{why}: {refusal:?}");
+        assert_eq!(case.ledger_file(), None, "{why}: nothing was written");
+    }
+}
+
+/// **An unavailable root on a downgrade or an unknown transition needs
+/// approval**, which the host decides from the record: without it nothing is
+/// written and the vault is named under `host/transition-unapproved`; with
+/// it the record is marked offline. An upgrade marks it without approval.
+#[test]
+fn an_offline_root_needs_approval_only_where_the_direction_is_not_an_upgrade() {
+    let case = Case::new("prepare-offline");
+    let name = case.name();
+    let described = described(&case);
+    case.arrange(|record| record.activated = Some(NEWER.to_string()));
+    fs::rename(case.f.vault(), case.f.root.join("away")).unwrap();
+    let before = case.ledger_file().unwrap();
+    let mut downgrade = request(vec![described.clone()]);
+    downgrade.target = OLD.to_string();
+    let (host, _) = case.host(THIS);
+
+    let refusal = host.transition_prepare(&downgrade).unwrap_err();
+    assert_eq!(refusal.code(), &ReasonCode::HostTransitionUnapproved);
+    assert_eq!(
+        refusal.detail(),
+        &ErrorDetail::transition_unapproved(vec![name.clone()])
+    );
+    assert_eq!(case.ledger_file(), Some(before));
+
+    downgrade.registrations[0].allow_offline = true;
+    let receipt = host.transition_prepare(&downgrade).unwrap();
+    assert!(receipt.records[0].offline);
+    assert!(case.record().unwrap().pending.unwrap().offline);
+
+    norn_config::transitions::mutate(&case.dirs, |ledger| {
+        ledger.get_mut(&name).unwrap().activated = Some(OLD.to_string());
+        Ok(())
+    })
+    .unwrap();
+    let receipt = host.transition_prepare(&request(vec![described])).unwrap();
+    assert_eq!(receipt.records[0].direction, Direction::Upgrade);
+    assert!(receipt.records[0].offline, "an upgrade marks it unapproved");
+}
+
+/// **End to end with the guard**: a discard prepared with consent by a host
+/// of the old build is left intact by that host's own attach, and a host of
+/// the target build then attaches and proceeds, consuming the record.
+#[test]
+fn prepared_consent_lets_the_target_build_proceed_and_the_old_build_leaves_it() {
+    let case = Case::new("prepare-consent");
+    let name = case.name();
+    case.foreign_sidecar();
+    case.arrange(|record| record.activated = Some(OLD.to_string()));
+    // The target's own check, as its reviewed report described it.
+    let mut asked = described(&case);
+    assert_eq!(asked.class, Compatibility::EmbeddingsDiscarded);
+    asked.regeneration_approved = true;
+    let mut prepared = request(vec![asked]);
+    prepared.target = THIS.to_string();
+    {
+        let (old, _) = case.host(OLD);
+        let receipt = old.transition_prepare(&prepared).unwrap();
+        assert_eq!(receipt.records[0].previous.as_deref(), Some(OLD));
+        assert_eq!(receipt.records[0].direction, Direction::Upgrade);
+        assert!(receipt.records[0].consent);
+        let pending = case.record().unwrap().pending;
+        ready(&old, &name);
+        assert_eq!(case.record().unwrap().pending, pending, "the old build kept it");
+        assert_eq!(case.record().unwrap().activated.as_deref(), Some(OLD));
+    }
+    // The old build embeds with another model than the target does.
+    case.foreign_sidecar();
+    let (host, _) = case.host(THIS);
+    ready(&host, &name);
+    let record = case.record().unwrap();
+    assert_eq!(record.activated.as_deref(), Some(THIS));
+    assert_eq!(record.pending, None, "the target consumed its record");
+}

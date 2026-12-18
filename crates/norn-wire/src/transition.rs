@@ -12,7 +12,9 @@ use std::cmp::Ordering;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::compatibility::CheckFinding;
+use crate::compatibility::{CheckFinding, Compatibility, PlannedWork, RegistrationCheck};
+use crate::plan::root::RootIdentity;
+use crate::{PollBackend, SchemaSource, VaultName, VaultRoot};
 
 /// Whether a transition moves to a newer build, an older one, or neither.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -243,6 +245,179 @@ impl TransitionWithheld {
     }
 }
 
+/// What `transition_prepare` asks of the host that owns the channel: one
+/// pending record per registration, for the build `target`, as the reviewed
+/// `serve --check` report described each.
+///
+/// The host judges no format here: it confirms that each registration still
+/// stands as described, and writes what the approvals grant.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct TransitionRequest {
+    /// The build identity the transition is prepared for.
+    pub target: String,
+    /// Every registration the report described, in its order.
+    pub registrations: Vec<TransitionRegistration>,
+}
+
+impl TransitionRequest {
+    /// A request to prepare `registrations` for the build `target`.
+    pub fn new(target: impl Into<String>, registrations: Vec<TransitionRegistration>) -> Self {
+        TransitionRequest {
+            target: target.into(),
+            registrations,
+        }
+    }
+}
+
+/// One registration of a [`TransitionRequest`]: its fields as the registry
+/// spells them, the root identity the check met, the class the check
+/// reported and the approvals given for it.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct TransitionRegistration {
+    pub name: VaultName,
+    pub root: VaultRoot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_source: Option<SchemaSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_backend: Option<PollBackend>,
+    /// The root's identity when the check ran, and `null` where the root
+    /// was unavailable.
+    pub root_identity: Option<RootIdentity>,
+    /// The class the target's check reported.
+    pub class: Compatibility,
+    /// What the check said would be discarded, where it said anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discard: Option<String>,
+    /// Whether an unavailable root may be marked dirty on a downgrade or an
+    /// unknown transition.
+    #[serde(default)]
+    pub allow_offline: bool,
+    /// Whether the discard the report named is approved for this
+    /// registration.
+    #[serde(default)]
+    pub regeneration_approved: bool,
+}
+
+impl TransitionRegistration {
+    /// The registration `check` describes, met at `root_identity`, with no
+    /// approval given.
+    pub fn of(check: &RegistrationCheck, root_identity: Option<RootIdentity>) -> Self {
+        TransitionRegistration {
+            name: check.name.clone(),
+            root: check.root.clone(),
+            schema_source: check.schema_source.clone(),
+            poll_backend: check.poll_backend,
+            root_identity,
+            class: check.compatibility,
+            discard: check.discard().map(str::to_owned),
+            allow_offline: false,
+            regeneration_approved: false,
+        }
+    }
+
+    /// This registration, with an unavailable root approved for marking.
+    #[must_use]
+    pub fn allowing_offline(mut self, allow: bool) -> Self {
+        self.allow_offline = allow;
+        self
+    }
+
+    /// This registration, with the discard its report named approved.
+    #[must_use]
+    pub fn approving_regeneration(mut self, approve: bool) -> Self {
+        self.regeneration_approved = approve;
+        self
+    }
+}
+
+impl RegistrationCheck {
+    /// What opening this registration would discard, in the words consent
+    /// is given and matched in: the reason the check gave for discarding
+    /// its embeddings, and a fixed sentence where a class of
+    /// `embeddings_discarded` named none. `None` for every other class.
+    pub fn discard(&self) -> Option<&str> {
+        discard_of(self.compatibility, &self.work)
+    }
+}
+
+/// The discard a check of class `class` with planned `work` names: the one
+/// derivation both the first-use guard and preparation read consent's
+/// discard from, so the two always spell it alike.
+pub fn discard_of(class: Compatibility, work: &[PlannedWork]) -> Option<&str> {
+    if class != Compatibility::EmbeddingsDiscarded {
+        return None;
+    }
+    Some(
+        work.iter()
+            .find_map(|work| match work {
+                PlannedWork::DiscardEmbeddings { reason } => Some(reason.as_str()),
+                PlannedWork::BuildIndex
+                | PlannedWork::RebuildIndex { .. }
+                | PlannedWork::ComputeEmbeddings => None,
+            })
+            .unwrap_or("the semantic sidecar would be rebuilt from zero"),
+    )
+}
+
+/// What `transition_prepare` answers with: each record it wrote.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct TransitionReceipt {
+    /// The build the records were prepared for.
+    pub target: String,
+    /// One entry per record written, in the request's order.
+    pub records: Vec<PreparedRecord>,
+}
+
+impl TransitionReceipt {
+    /// The receipt of `records`, prepared for `target`.
+    pub fn new(target: impl Into<String>, records: Vec<PreparedRecord>) -> Self {
+        TransitionReceipt {
+            target: target.into(),
+            records,
+        }
+    }
+}
+
+/// One pending record preparation wrote.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct PreparedRecord {
+    pub name: VaultName,
+    /// The build the transition leaves, and `null` where none is known.
+    pub previous: Option<String>,
+    /// The build the transition is prepared for.
+    pub target: String,
+    pub direction: TransitionDirection,
+    /// Whether the root was unavailable, so the record marks it dirty.
+    pub offline: bool,
+    /// Whether regeneration consent was recorded.
+    pub consent: bool,
+}
+
+impl PreparedRecord {
+    /// The record prepared for `name`, from `previous` to `target`.
+    pub fn new(
+        name: VaultName,
+        previous: Option<String>,
+        target: impl Into<String>,
+        direction: TransitionDirection,
+        offline: bool,
+        consent: bool,
+    ) -> Self {
+        PreparedRecord {
+            name,
+            previous,
+            target: target.into(),
+            direction,
+            offline,
+            consent,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,6 +572,83 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<VaultTransition>(&json).expect("a transition back"),
             transition
+        );
+    }
+
+    fn check(class: Compatibility, work: Vec<PlannedWork>) -> RegistrationCheck {
+        RegistrationCheck {
+            name: VaultName::new("notes").unwrap(),
+            root: VaultRoot::new("/vaults/notes").unwrap(),
+            schema_source: None,
+            schema_path: "/vaults/notes/.norn/schema.yaml".into(),
+            poll_backend: Some(PollBackend::Poll),
+            semantic: crate::compatibility::EngineSetting::Enabled,
+            compatibility: class,
+            findings: Vec::new(),
+            work,
+        }
+    }
+
+    /// Consent's discard is the check's own reason, a fixed sentence where
+    /// an `embeddings_discarded` class named none, and nothing for any
+    /// other class.
+    #[test]
+    fn the_discard_is_named_only_for_a_discarding_class() {
+        let reason = PlannedWork::DiscardEmbeddings {
+            reason: "model other/9".into(),
+        };
+        assert_eq!(
+            check(Compatibility::EmbeddingsDiscarded, vec![reason.clone()]).discard(),
+            Some("model other/9")
+        );
+        assert_eq!(
+            check(Compatibility::EmbeddingsDiscarded, Vec::new()).discard(),
+            Some("the semantic sidecar would be rebuilt from zero")
+        );
+        assert_eq!(
+            check(Compatibility::LosslessWork, vec![reason]).discard(),
+            None
+        );
+    }
+
+    /// A request carries each registration as its check described it, with
+    /// the approvals given, and round-trips; so does a receipt.
+    #[test]
+    fn a_request_and_a_receipt_round_trip() {
+        let described = check(
+            Compatibility::EmbeddingsDiscarded,
+            vec![PlannedWork::DiscardEmbeddings { reason: "r".into() }],
+        );
+        let registration =
+            TransitionRegistration::of(&described, Some(RootIdentity::from_device_and_inode(1, 2)))
+                .approving_regeneration(true);
+        assert_eq!(registration.poll_backend, Some(PollBackend::Poll));
+        assert_eq!(registration.discard.as_deref(), Some("r"));
+        assert!(registration.regeneration_approved);
+        assert!(!registration.allow_offline);
+        let request = TransitionRequest::new("0.2.0+b", vec![registration]);
+        let json = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TransitionRequest>(&json).unwrap(),
+            request
+        );
+        let receipt = TransitionReceipt::new(
+            "0.2.0+b",
+            vec![PreparedRecord::new(
+                VaultName::new("notes").unwrap(),
+                None,
+                "0.2.0+b",
+                TransitionDirection::Unknown,
+                true,
+                false,
+            )],
+        );
+        let json = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(json["records"][0]["previous"], serde_json::Value::Null);
+        assert_eq!(json["records"][0]["direction"], "unknown");
+        assert_eq!(
+            serde_json::from_value::<TransitionReceipt>(json).unwrap(),
+            receipt
         );
     }
 

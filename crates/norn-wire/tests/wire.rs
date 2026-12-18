@@ -296,6 +296,15 @@ mod verbs {
                 params: serde_json::to_value(Verb::TokenRevoke.params_schema()).unwrap(),
                 report: schema_of::<TokenRevokeReport>(),
             },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::TransitionPrepare,
+                params_type: "TransitionRequest",
+                report_type: "TransitionReceipt",
+                report_rows: None,
+                params: serde_json::to_value(Verb::TransitionPrepare.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::TransitionReceipt>(),
+            },
         ]
     }
 

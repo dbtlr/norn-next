@@ -35,7 +35,7 @@ mod transition;
 mod verification;
 
 pub use apply::PlanGround;
-pub use compatibility::check_installation;
+pub use compatibility::{check_installation, check_installation_with_identities};
 pub use derivation::DERIVATION_VERSION;
 pub use evidence::{
     EarlyReadsServed, LinkJudgmentCost, PlanningHoldCost, ReadReading, ReadsSince,
@@ -110,7 +110,7 @@ pub use semantic::{
     freshness,
 };
 pub use status::AttachmentAdvisory;
-pub use transition::{LedgerReading, TransitionPark, VersionTransition};
+pub use transition::{LedgerReading, TransitionPark, VersionTransition, prepare_stopped};
 pub use verification::VerificationReading;
 
 // Shared harness source; neither the helper nor its testkit dependency ships.

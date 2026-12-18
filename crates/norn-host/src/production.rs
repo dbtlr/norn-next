@@ -2906,6 +2906,14 @@ impl EntryOps for ProductionEntryOps {
         crate::transition::LedgerReading::of(&self.dirs)
     }
 
+    fn prepare_transition(
+        &self,
+        standing: &[Registration],
+        request: &norn_wire::TransitionRequest,
+    ) -> Result<norn_wire::TransitionReceipt, norn_wire::ErrorEnvelope> {
+        crate::transition::prepare(&self.dirs, standing, Some(&self.build), request)
+    }
+
     fn advisories(&self, attachment: &Self::Attachment) -> Vec<AttachmentAdvisory> {
         let schema_absent =
             attachment

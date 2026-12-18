@@ -17,8 +17,9 @@
 //! **`Installation` is the token commands' scope.** `token_add`, `token_list`
 //! and `token_revoke` act on the channel's token file, so their addressing is
 //! [`Addressing::Installation`]: they name no vault and carry no answer
-//! reading. Phase 6.4's self-update, service install, completions and manpage
-//! extend this same registry under the same scope, which is also the only one
+//! reading. `transition_prepare`, which writes the transition ledger a
+//! version change consumes, shares the scope. Phase 6.4's self-update,
+//! service install, completions and manpage extend this same registry under the same scope, which is also the only one
 //! permitted to reach the external network.
 //!
 //! **A verb's addressing is answered where the verbs are written.** The match
@@ -263,6 +264,9 @@ pub enum Verb {
     TokenList,
     /// Remove the bearer token stored under a label.
     TokenRevoke,
+    /// Write the pending transition records a reviewed installation check
+    /// describes, for the build about to be installed.
+    TransitionPrepare,
 }
 
 /// What applying a verb changes.
@@ -307,6 +311,7 @@ impl Verb {
             Self::TokenAdd => VerbEffect::Administers { destructive: false },
             Self::TokenList => VerbEffect::Reads,
             Self::TokenRevoke => VerbEffect::Administers { destructive: true },
+            Self::TransitionPrepare => VerbEffect::Administers { destructive: false },
         }
     }
 
@@ -340,6 +345,7 @@ impl Verb {
             Self::TokenAdd => false,
             Self::TokenList => false,
             Self::TokenRevoke => false,
+            Self::TransitionPrepare => false,
         }
     }
 
@@ -385,6 +391,9 @@ impl Verb {
             Self::TokenAdd => "Mint a bearer token under a label and store it in the token file.",
             Self::TokenList => "Every stored bearer token, by label.",
             Self::TokenRevoke => "Remove the bearer token stored under a label.",
+            Self::TransitionPrepare => {
+                "Write the pending transition records a reviewed installation check describes, for the build about to be installed."
+            }
         }
     }
 
@@ -418,6 +427,7 @@ impl Verb {
             Self::TokenAdd => schemars::schema_for!(crate::TokenAddParams),
             Self::TokenList => schemars::schema_for!(crate::TokenListParams),
             Self::TokenRevoke => schemars::schema_for!(crate::TokenRevokeParams),
+            Self::TransitionPrepare => schemars::schema_for!(crate::TransitionRequest),
         }
     }
 
@@ -426,7 +436,7 @@ impl Verb {
     /// Reading a verb back and enumerating the registry both walk this list,
     /// so a variant absent here is unreadable and unadvertisable — the schema
     /// suite holds this list equal to the enum itself.
-    pub const ALL: [Verb; 27] = [
+    pub const ALL: [Verb; 28] = [
         Verb::Find,
         Verb::Search,
         Verb::Get,
@@ -454,6 +464,7 @@ impl Verb {
         Verb::TokenAdd,
         Verb::TokenList,
         Verb::TokenRevoke,
+        Verb::TransitionPrepare,
     ];
 
     /// The verb as the string it is on the wire.
@@ -486,6 +497,7 @@ impl Verb {
             Verb::TokenAdd => "token_add",
             Verb::TokenList => "token_list",
             Verb::TokenRevoke => "token_revoke",
+            Verb::TransitionPrepare => "transition_prepare",
         }
     }
 
@@ -530,8 +542,11 @@ impl Verb {
             // that entry; naming none reports the serving set.
             Verb::VaultStatus => Addressing::Optional,
             // No vault address is carried, and the request acts on the
-            // installation itself: the token file, not the serving set.
-            Verb::TokenAdd | Verb::TokenList | Verb::TokenRevoke => Addressing::Installation,
+            // installation itself: the token file or the transition ledger,
+            // not the serving set.
+            Verb::TokenAdd | Verb::TokenList | Verb::TokenRevoke | Verb::TransitionPrepare => {
+                Addressing::Installation
+            }
         }
     }
 }

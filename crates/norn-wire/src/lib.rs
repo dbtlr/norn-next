@@ -744,7 +744,10 @@ pub use token::{
     IllegalTokenLabel, TokenAddParams, TokenAddReport, TokenEntry, TokenLabel, TokenListParams,
     TokenListReport, TokenRevokeParams, TokenRevokeReport,
 };
-pub use transition::{PendingTransition, TransitionDirection, TransitionWithheld, VaultTransition};
+pub use transition::{
+    PendingTransition, PreparedRecord, TransitionDirection, TransitionReceipt,
+    TransitionRegistration, TransitionRequest, TransitionWithheld, VaultTransition, discard_of,
+};
 pub use trust::{BuildStep, NotReady, TrustState, UntrustedReason, WarmingPhase, WatcherLossCause};
 pub use vault::list::{ListParams, ListReport};
 pub use vault::migrate::{MigrateParams, MigrateReport, MigrationRefusal};

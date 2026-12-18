@@ -190,7 +190,7 @@ fn root_refused(refusal: String) -> ErrorEnvelope {
 
 /// The envelope a name the host serves no entry under is refused with,
 /// echoing the name that was asked for.
-fn unknown_vault(name: &VaultName) -> ErrorEnvelope {
+pub(crate) fn unknown_vault(name: &VaultName) -> ErrorEnvelope {
     ErrorEnvelope::new(
         format!("this host serves no vault under the name `{name}`"),
         ErrorDetail::unknown_vault(name.clone()),
