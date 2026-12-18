@@ -105,6 +105,9 @@ pub const ISOLATED_VARIABLES: &[&str] = &[
     "XDG_STATE_HOME",
 ];
 
+/// The sandbox directory holding the fake service managers.
+const MANAGERS: &str = "managers";
+
 /// On macOS the kernel reports a maximum resident set in bytes; elsewhere in
 /// kilobytes.
 const MAX_RSS_IN_BYTES: bool = cfg!(any(target_os = "macos", target_os = "ios"));
@@ -132,6 +135,9 @@ impl Sandbox {
         ] {
             std::fs::create_dir_all(tree.join(directory))?;
         }
+        // First on every run's PATH: no run reaches the real user's
+        // service manager (`crate::service_manager`).
+        crate::service_manager::ServiceManager::install(&tree.join(MANAGERS))?;
         Ok(Sandbox {
             tree,
             runs: AtomicU64::new(0),
@@ -140,6 +146,11 @@ impl Sandbox {
 
     pub fn root(&self) -> &Path {
         self.tree.root()
+    }
+
+    /// The fake service managers a run finds first on its `PATH`.
+    pub fn service_manager(&self) -> crate::service_manager::ServiceManager {
+        crate::service_manager::ServiceManager::at(&self.tree.join(MANAGERS))
     }
 
     /// The directory a run starts in.
@@ -172,9 +183,14 @@ impl Sandbox {
             crate::isolation::ISOLATION_ROOT.to_string(),
             crate::isolation::root().into(),
         );
-        if let Some(path) = std::env::var_os("PATH") {
-            environment.insert("PATH".to_string(), path);
+        // The fake service managers come first, so a `norn service` run in
+        // a sandbox never reaches the real user's manager.
+        let mut path = OsString::from(self.tree.join(MANAGERS));
+        if let Some(parent) = std::env::var_os("PATH") {
+            path.push(":");
+            path.push(parent);
         }
+        environment.insert("PATH".to_string(), path);
         environment
     }
 
@@ -642,10 +658,23 @@ mod tests {
         let names: BTreeSet<&str> = environment.keys().map(String::as_str).collect();
         let mut expected: BTreeSet<&str> = ISOLATED_VARIABLES.iter().copied().collect();
         expected.insert(crate::isolation::ISOLATION_ROOT);
-        if std::env::var_os("PATH").is_some() {
-            expected.insert("PATH");
-        }
+        expected.insert("PATH");
         assert_eq!(names, expected);
+        // The fake service managers come first on the parent's PATH.
+        let path = environment
+            .get("PATH")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (first, rest) = path.split_once(':').unwrap_or((&path, ""));
+        assert_eq!(Path::new(first), sandbox.service_manager().dir());
+        assert_eq!(rest, std::env::var("PATH").unwrap_or_default());
+        for program in ["systemctl", "launchctl"] {
+            let path = sandbox.service_manager().dir().join(program);
+            #[allow(clippy::disallowed_methods)] // Harness scaffolding: the sandbox's own fakes.
+            let installed = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
+            assert!(installed, "{}", path.display());
+        }
 
         for name in ISOLATED_VARIABLES {
             let value = environment.get(*name).unwrap();

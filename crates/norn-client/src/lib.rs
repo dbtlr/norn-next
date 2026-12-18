@@ -48,6 +48,7 @@ mod reads;
 mod repair;
 mod search;
 mod select;
+mod service;
 mod set;
 mod token;
 mod validate;
@@ -209,7 +210,7 @@ const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach 
 
 /// Why each command that selects no registered vault declares no `--vault`:
 /// the hint under Loom's unknown-option refusal, by command path.
-const NO_VAULT: [(&str, &str); 12] = [
+const NO_VAULT: [(&str, &str); 18] = [
     ("serve", "The host serves every registration."),
     ("mcp", mcp::NO_VAULT),
     ("doctor", doctor::NO_VAULT),
@@ -219,6 +220,12 @@ const NO_VAULT: [(&str, &str); 12] = [
     ("token add", token::NO_VAULT),
     ("token list", token::NO_VAULT),
     ("token revoke", token::NO_VAULT),
+    ("service install", service::NO_VAULT),
+    ("service uninstall", service::NO_VAULT),
+    ("service start", service::NO_VAULT),
+    ("service stop", service::NO_VAULT),
+    ("service restart", service::NO_VAULT),
+    ("service status", service::NO_VAULT),
     ("completions", completions::NO_VAULT),
     ("manpage", manpage::NO_VAULT),
     ("install", install::NO_VAULT),
@@ -485,6 +492,7 @@ pub fn run(
             the registered vault containing the working directory; -C DIR resolves DIR \
             instead. Commands that select no registered vault, such as serve, doctor and \
             vault list, refuse --vault. \
+            The service commands run this channel's host as a user service at login. \
             An alias from [client.aliases] in the channel config.toml runs the command it names, \
             including any --yes it holds. \
             The completions and manpage commands print files generated from this command \
@@ -538,16 +546,13 @@ pub fn run(
         .command(init::command(client()))
         .command(doctor::command(client()))
         .command(vault::command(client()))
-        .command(serve_command(
-            Arc::clone(&check),
-            Arc::clone(&prepare),
-            status.clone(),
-        ))
+        .command(serve_command(check, prepare, status.clone()))
+        .command(service::command(client()))
         .command(mcp::command(client()))
         .command(token::command(client()))
         .command(completions::command())
         .command(manpage::command())
-        .command(install::command(release, check, prepare, status.clone()));
+        .command(install::command(release, status.clone()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

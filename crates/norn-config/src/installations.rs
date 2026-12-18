@@ -3,7 +3,8 @@
 //!
 //! **Separate from the host's files.** The receipts are what `norn install`
 //! (and later `norn self-update`) knows about the copies it put on this
-//! machine. The host never reads them, and they grant nothing: no vault is
+//! machine. The host's installation check reads the file only to classify its
+//! format, no serving decision reads it, and the receipts grant nothing: no vault is
 //! approved, opened or marked by a receipt. The installer in turn never reads
 //! the registry or the transition ledger; what it knows about shared state it
 //! learns from the target build's installation check.

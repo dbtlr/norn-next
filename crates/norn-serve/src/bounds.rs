@@ -94,6 +94,14 @@ mod tests {
         assert_eq!(TAKEOVER_CAP, RELEASE_BOUND * 2);
     }
 
+    /// A service manager's stop timeout outlasts the longest drain and its
+    /// margin, so a managed stop is always the host's own drain and never
+    /// the manager's kill.
+    #[test]
+    fn a_managed_stop_outlasts_every_drain() {
+        assert!(norn_config::machine::service::STOP_TIMEOUT > DRAIN_CAP + SHUTDOWN_MARGIN);
+    }
+
     /// No setting stretches a stop past the cap the inequality is over.
     #[test]
     fn a_drain_bound_past_the_cap_is_held_to_it() {

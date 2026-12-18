@@ -748,6 +748,57 @@ fn write_atomically(
         .map_err(|error| unconfirmed("syncing the directory of", path, error))
 }
 
+/// The bytes of a small machine file at `path`, `None` when nothing is there,
+/// refused past [`READ_CAP`] and at a link, as every read here refuses one.
+/// For a file another program reads and nothing here locks: a service
+/// definition.
+pub(crate) fn read_unlocked(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
+    read(path, Sensitivity::Shared, true)
+}
+
+/// Replace `path` with `bytes` at `0644`, creating its directory owner-only
+/// when absent, with no lock beside it. For a file another program reads from
+/// a directory it owns, where a lock file would be a stray: a service
+/// definition. Two writers racing write the same bytes, so the last rename
+/// wins with nothing lost.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Machine-local service definition: this crate owns its format.
+pub(crate) fn replace_unlocked(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    let directory = parent_of(path)?;
+    dangling_ancestor(path)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(DIRECTORY_MODE)
+        .create(directory)
+        .map_err(|error| io("creating", directory, error))?;
+    write_atomically(path, bytes, Sensitivity::Shared)
+}
+
+/// Remove the file at `path`; `false` when nothing was there. A link at the
+/// name is refused rather than removed, as a write refuses one.
+#[allow(clippy::disallowed_methods)] // Machine-local service definition: this crate owns its format.
+pub(crate) fn remove_unlocked(path: &Path) -> Result<bool, ConfigError> {
+    match name_metadata(path)? {
+        None => Ok(false),
+        Some(metadata) if metadata.file_type().is_symlink() => Err(symlink_refusal(path)),
+        Some(_) => {
+            std::fs::remove_file(path).map_err(|error| io("removing", path, error))?;
+            Ok(true)
+        }
+    }
+}
+
+/// Create `directory` owner-only when absent, and leave one that stands as
+/// it is. For the state directory a service manager writes a log into.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Machine-local state directory: this crate owns it.
+pub(crate) fn create_private_directory(directory: &Path) -> Result<(), ConfigError> {
+    dangling_ancestor(&directory.join("."))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(DIRECTORY_MODE)
+        .create(directory)
+        .map_err(|error| io("creating", directory, error))
+}
+
 /// Put `bytes` in the temporary file and get them onto the disk.
 #[allow(clippy::disallowed_types)] // Config-directory bytes: this crate owns them.
 fn fill(file: &mut std::fs::File, bytes: &[u8], temporary: &Path) -> Result<(), ConfigError> {

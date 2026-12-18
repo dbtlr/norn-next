@@ -89,8 +89,8 @@ host's authenticated native route. That route treats every stored token alike, s
 any client that holds a valid token can send the same requests there. Give a token
 only to a client you would trust to manage tokens.
 
-The local commands `serve`, `mcp`, `completions`, `manpage` and `install` have
-no MCP tools. `completions` and `manpage` generate files from the CLI grammar,
+The local commands `serve`, `mcp`, `service`, `completions`, `manpage` and
+`install` have no MCP tools. `completions` and `manpage` generate files from the CLI grammar,
 and `install` replaces this machine's executable.
 
 You can also add a table by hand. A table needs all of its fields:

@@ -34,6 +34,33 @@ pub struct Build {
     pub target: &'static str,
 }
 
+/// The variable a `test-roots` build takes its hello identity from.
+#[cfg(feature = "test-roots")]
+pub const TEST_BUILD_IDENTITY: &str = "NORN_TEST_BUILD_IDENTITY";
+
+impl Build {
+    /// The facts this process runs as: the compiled ones.
+    ///
+    /// A build with the `test-roots` feature, which only test builds turn on
+    /// and the release driver refuses, takes its identity from
+    /// `NORN_TEST_BUILD_IDENTITY` where that is set. The installer suite's
+    /// disposable releases carry a small script that runs the test build as
+    /// the release their manifest names, so `norn install` can be shown to
+    /// check and prepare with the staged release rather than with itself.
+    #[must_use]
+    pub fn reported(self) -> Build {
+        #[cfg(feature = "test-roots")]
+        if let Some(identity) = std::env::var_os(TEST_BUILD_IDENTITY) {
+            // Leaked once per process: every side holds the identity for the
+            // process's whole life, as it holds the compiled one.
+            let identity: &'static str =
+                Box::leak(identity.to_string_lossy().into_owned().into_boxed_str());
+            return Build { identity, ..self };
+        }
+        self
+    }
+}
+
 /// The report, in the field order its JSON form keeps.
 #[derive(Clone, Debug, Serialize)]
 struct Report {

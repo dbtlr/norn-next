@@ -16,5 +16,7 @@ mod serve_drain;
 mod serve_hello;
 mod serve_kill;
 mod serve_tokens;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod service;
 mod soak_canary;
 mod version;

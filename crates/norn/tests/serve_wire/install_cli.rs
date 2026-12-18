@@ -10,8 +10,12 @@
 //! launcher's `curl` is a stub serving the case's release directory.
 //!
 //! The executable a release carries is a small script that prints its
-//! release, so what was installed is visible by running it; the binary under
-//! test is the installer that runs, never the bytes installed.
+//! release, so what was installed is visible by running it, and hands
+//! `serve` to the binary under test running as the release's build
+//! (`NORN_TEST_BUILD_IDENTITY`, the `test-roots` feature). `norn install`
+//! runs the staged release for the installation check and the preparation,
+//! so each release judges as itself while its bytes stay a few lines; the
+//! binary under test running `install` is never the release installed.
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::Command;
@@ -126,9 +130,24 @@ impl Release {
     }
 }
 
-/// The script a release installs: it prints its release when it runs.
-fn script(version: &str) -> Vec<u8> {
-    format!("#!/bin/sh\necho \"norn release {version}\"\n").into_bytes()
+/// The variable the binary under test takes its build identity from.
+const BUILD_IDENTITY: &str = "NORN_TEST_BUILD_IDENTITY";
+
+/// The build a release's manifest names.
+fn build_of(version: &str) -> String {
+    format!("{version}+{}", &SOURCE[..8])
+}
+
+/// The script a release installs: it prints its release when it runs, and
+/// runs `serve` as the binary under test with the release's build.
+fn script(fixture: &Fixture, version: &str) -> Vec<u8> {
+    format!(
+        "#!/bin/sh\nif [ \"$1\" = serve ]; then\n    {BUILD_IDENTITY}='{}' exec '{}' \"$@\"\nfi\n\
+         echo \"norn release {version}\"\n",
+        build_of(version),
+        fixture.binary.display()
+    )
+    .into_bytes()
 }
 
 /// Publish `version` with `executable` as its `norn`, signed by `signer`,
@@ -180,8 +199,8 @@ fn publish_with(
     let mut manifest = format!(
         "norn-release-manifest 1\nproduct norn\norigin https://github.com/dbtlr/norn/releases\n\
          repository-id 1314137500\nclass {class}\nversion {version}\ntag v{version}\n\
-         source {SOURCE}\nbuild {version}+{}\n",
-        &SOURCE[..8]
+         source {SOURCE}\nbuild {}\n",
+        build_of(version)
     );
     for target in TARGETS {
         let bytes = if target == this_target() {
@@ -213,7 +232,7 @@ fn publish(fixture: &Fixture, signers: &Signers, version: &str) -> Release {
         fixture,
         signers.for_version(version),
         version,
-        &script(version),
+        &script(fixture, version),
         |_| {},
     )
 }
@@ -517,7 +536,13 @@ fn an_unauthenticated_or_malformed_release_installs_nothing() {
     let bin = fixture.sandbox.work_dir().join("bin");
     let bin_dir = bin.to_str().unwrap();
     let stranger = Identity::new();
-    let forged = publish_with(&fixture, &stranger, "0.51.0", &script("0.51.0"), |_| {});
+    let forged = publish_with(
+        &fixture,
+        &stranger,
+        "0.51.0",
+        &script(&fixture, "0.51.0"),
+        |_| {},
+    );
     let out = install(&fixture, &signers, &forged, &["--bin-dir", bin_dir], 10);
     assert_eq!(refusal(&out)["error"]["code"], "install/untrusted");
 
@@ -525,7 +550,7 @@ fn an_unauthenticated_or_malformed_release_installs_nothing() {
         &fixture,
         &signers.stable,
         "0.52.0",
-        &script("0.52.0"),
+        &script(&fixture, "0.52.0"),
         |dir| {
             std::os::unix::fs::symlink("/etc/passwd", dir.join("LICENSE")).unwrap();
         },
@@ -535,7 +560,7 @@ fn an_unauthenticated_or_malformed_release_installs_nothing() {
         &fixture,
         &signers.stable,
         "0.53.0",
-        &script("0.53.0"),
+        &script(&fixture, "0.53.0"),
         |dir| {
             std::fs::write(dir.join("postinstall.sh"), "#!/bin/sh\n").unwrap();
         },
@@ -1058,6 +1083,44 @@ fn a_downgrade_needs_the_confirmed_latest_stable_return() {
         "{message}"
     );
     assert!(!fresh.join("norn").exists());
+
+    // The same bytes unpacked there by hand: enrolment is judged the same.
+    std::fs::create_dir_all(&fresh).unwrap();
+    std::fs::write(fresh.join("norn"), &stable.executable).unwrap();
+    let fresh_dir = fresh.to_str().unwrap();
+    let receipts = std::fs::read_to_string(installations(&fixture)).unwrap();
+    let out = install(&fixture, &signers, &stable, &["--bin-dir", fresh_dir], 22);
+    assert_eq!(refusal(&out)["error"]["code"], "install/downgrade-refused");
+    let out = install(
+        &fixture,
+        &signers,
+        &stable,
+        &["--bin-dir", fresh_dir, "--latest"],
+        22,
+    );
+    assert_eq!(
+        refusal(&out)["error"]["code"],
+        "install/downgrade-unconfirmed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(installations(&fixture)).unwrap(),
+        receipts,
+        "no receipt for the unconfirmed copy"
+    );
+    let out = install(
+        &fixture,
+        &signers,
+        &stable,
+        &[
+            "--bin-dir",
+            fresh_dir,
+            "--latest",
+            "--confirm-downgrade",
+            "0.51.0",
+        ],
+        0,
+    );
+    assert_eq!(report(&out)["outcome"], "enrolled");
 }
 
 /// **Offline roots and regeneration need their own approvals.** On a
@@ -1152,6 +1215,256 @@ fn offline_roots_and_regeneration_take_distinct_approvals() {
             .unwrap()
             .contains("notes")
     );
+}
+
+/// **The release judges as itself.** The reviewed reproduction: `norn
+/// install` run by a build other than the release, here the binary under
+/// test with its own development build, as a bare `norn install` from `PATH`
+/// runs the installed copy. The staged release checks and prepares, so the
+/// receipt's build, the prepared transition and the ledger's pending record
+/// all name the release's build, and the change is judged from the vault's
+/// last build to it.
+#[test]
+fn the_staged_release_checks_and_prepares_for_its_own_build() {
+    let fixture = Fixture::new("install-own-build");
+    let signers = Signers::new();
+    let bin = fixture.sandbox.work_dir().join("bin");
+    let notes = a_vault(&fixture, "notes");
+    registered(&fixture, &[("notes", &notes)]);
+    activated(&fixture, &[("notes", &notes)], "0.50.0+aaaaaaaa");
+    let release = publish(&fixture, &signers, "0.51.0");
+
+    let out = install(
+        &fixture,
+        &signers,
+        &release,
+        &["--bin-dir", bin.to_str().unwrap()],
+        0,
+    );
+    let installed = report(&out);
+    let build = build_of("0.51.0");
+    assert_eq!(installed["build"], build.as_str(), "{installed}");
+    assert_eq!(installed["transition"]["target"], build.as_str());
+    let record = &installed["transition"]["records"][0];
+    assert_eq!(record["name"], "notes", "{installed}");
+    assert_eq!(record["previous"], "0.50.0+aaaaaaaa");
+    assert_eq!(record["target"], build.as_str());
+    assert_eq!(record["direction"], "upgrade");
+    let ledger = ledger_text(&fixture);
+    assert!(
+        ledger.contains(&format!("target = \"{build}\"")),
+        "{ledger}"
+    );
+}
+
+/// **The staged release's verdict decides.** A release whose own check
+/// blocks is refused with exit 9 and its report, though the build running
+/// `install` finds the same installation ready; nothing reaches the
+/// destination and no transition is prepared.
+#[test]
+fn a_release_whose_own_check_blocks_is_refused_though_the_installer_passes() {
+    let fixture = Fixture::new("install-staged-blocks");
+    let signers = Signers::new();
+    let bin = fixture.sandbox.work_dir().join("bin");
+    let notes = a_vault(&fixture, "notes");
+    registered(&fixture, &[("notes", &notes)]);
+    activated(&fixture, &[("notes", &notes)], "0.50.0+aaaaaaaa");
+    let ledger = ledger_text(&fixture);
+    let own = Run::new(&fixture.sandbox, &fixture.binary)
+        .args(["serve", "--check", "--format", "json"])
+        .wait()
+        .unwrap();
+    assert_eq!(own.status, RunStatus::Exited(0), "{}", own.stdout_text());
+
+    // A release whose readers block what this build's accept.
+    let binary = fixture.binary.display();
+    let strict = format!(
+        "#!/bin/sh\nexport {BUILD_IDENTITY}='{}'\nif [ \"$1 $2\" = 'serve --check' ]; then\n    \
+         '{binary}' \"$@\" | sed 's/\"verdict\": \"[a-z_]*\"/\"verdict\": \"blocked\"/'\n    \
+         exit 9\nfi\nexec '{binary}' \"$@\"\n",
+        build_of("0.51.0")
+    );
+    let release = publish_with(
+        &fixture,
+        &signers.stable,
+        "0.51.0",
+        strict.as_bytes(),
+        |_| {},
+    );
+    let out = install(
+        &fixture,
+        &signers,
+        &release,
+        &["--bin-dir", bin.to_str().unwrap()],
+        9,
+    );
+    let refused = refusal(&out);
+    assert_eq!(refused["error"]["code"], "install/blocked", "{refused}");
+    let detail = &refused["error"]["detail"];
+    assert_eq!(detail["verdict"], "blocked", "{refused}");
+    assert_eq!(detail["target"]["identity"], build_of("0.51.0").as_str());
+    assert!(!bin.join("norn").exists());
+    assert!(staged_leftovers(&bin).is_empty());
+    assert_eq!(ledger_text(&fixture), ledger);
+    assert!(!installations(&fixture).exists());
+}
+
+/// **An executable that is not its manifest's build, or cannot check,
+/// installs nothing.** One that reports another build than the signed
+/// manifest names is refused with exit 10; one that gives no report is
+/// refused with exit 9 and what it said. Neither reaches the destination,
+/// and no transition is prepared.
+#[test]
+fn a_staged_executable_that_is_another_build_or_cannot_check_installs_nothing() {
+    let fixture = Fixture::new("install-staged-other");
+    let signers = Signers::new();
+    let bin = fixture.sandbox.work_dir().join("bin");
+    let bin_dir = bin.to_str().unwrap();
+    let notes = a_vault(&fixture, "notes");
+    registered(&fixture, &[("notes", &notes)]);
+    activated(&fixture, &[("notes", &notes)], "0.50.0+aaaaaaaa");
+    let ledger = ledger_text(&fixture);
+
+    // The binary under test as itself: a development build, not 0.51.0's.
+    let other = format!("#!/bin/sh\nexec '{}' \"$@\"\n", fixture.binary.display());
+    let release = publish_with(
+        &fixture,
+        &signers.stable,
+        "0.51.0",
+        other.as_bytes(),
+        |_| {},
+    );
+    let out = install(&fixture, &signers, &release, &["--bin-dir", bin_dir], 10);
+    let refused = refusal(&out);
+    assert_eq!(
+        refused["error"]["code"], "install/build-mismatch",
+        "{refused}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&build_of("0.51.0")),
+        "{refused}"
+    );
+
+    let broken = "#!/bin/sh\necho 'unknown command serve' >&2\nexit 3\n";
+    let release = publish_with(
+        &fixture,
+        &signers.stable,
+        "0.52.0",
+        broken.as_bytes(),
+        |_| {},
+    );
+    let out = install(&fixture, &signers, &release, &["--bin-dir", bin_dir], 9);
+    let refused = refusal(&out);
+    assert_eq!(
+        refused["error"]["code"], "install/check-failed",
+        "{refused}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown command serve"),
+        "{refused}"
+    );
+
+    assert!(!bin.join("norn").exists());
+    assert!(staged_leftovers(&bin).is_empty());
+    assert_eq!(ledger_text(&fixture), ledger);
+    assert!(!installations(&fixture).exists());
+}
+
+/// **A vault opened between the check and the preparation.** Another build's
+/// host opens the vault after the staged check reported it, standing here in
+/// the release's own script: the preparation finds the report stale and
+/// refuses with exit 22, so the upgrade the check judged never becomes an
+/// unconfirmed downgrade. Nothing is installed and no transition recorded.
+#[test]
+fn a_vault_opened_after_the_check_makes_the_report_stale() {
+    let fixture = Fixture::new("install-opened-between");
+    let signers = Signers::new();
+    let bin = fixture.sandbox.work_dir().join("bin");
+    let notes = a_vault(&fixture, "notes");
+    registered(&fixture, &[("notes", &notes)]);
+    activated(&fixture, &[("notes", &notes)], "0.53.0+aaaaaaaa");
+    let opened = fixture.sandbox.work_dir().join("opened.toml");
+    std::fs::write(&opened, ledger_text(&fixture)).unwrap();
+    activated(&fixture, &[("notes", &notes)], "0.50.0+aaaaaaaa");
+    let ledger = fixture.config_dir().join("transitions.toml");
+
+    let binary = fixture.binary.display();
+    let opening = format!(
+        "#!/bin/sh\nexport {BUILD_IDENTITY}='{}'\nif [ \"$1 $2\" = 'serve --check' ]; then\n    \
+         '{binary}' \"$@\"\n    status=$?\n    cat '{}' > '{}'\n    exit $status\nfi\n\
+         exec '{binary}' \"$@\"\n",
+        build_of("0.51.0"),
+        opened.display(),
+        ledger.display()
+    );
+    let release = publish_with(
+        &fixture,
+        &signers.stable,
+        "0.51.0",
+        opening.as_bytes(),
+        |_| {},
+    );
+    let out = install(
+        &fixture,
+        &signers,
+        &release,
+        &["--bin-dir", bin.to_str().unwrap()],
+        22,
+    );
+    let refused = refusal(&out);
+    assert_eq!(refused["error"]["code"], "serve/report-stale", "{refused}");
+    assert!(!bin.join("norn").exists());
+    assert!(!ledger_text(&fixture).contains("pending"));
+}
+
+/// **A preparation stopped by a signal has an unknown outcome.** The staged
+/// release's preparation runs, then a signal ends it: whether it recorded the
+/// transition is not known, so the install exits 7 and says to check `vault
+/// status`; nothing is replaced.
+#[test]
+fn a_preparation_ended_by_a_signal_is_an_unknown_outcome() {
+    let fixture = Fixture::new("install-prepare-signal");
+    let signers = Signers::new();
+    let bin = fixture.sandbox.work_dir().join("bin");
+    let notes = a_vault(&fixture, "notes");
+    registered(&fixture, &[("notes", &notes)]);
+    activated(&fixture, &[("notes", &notes)], "0.50.0+aaaaaaaa");
+
+    let binary = fixture.binary.display();
+    let killed = format!(
+        "#!/bin/sh\nexport {BUILD_IDENTITY}='{}'\nif [ \"$1 $2\" = 'serve --prepare' ]; then\n    \
+         '{binary}' \"$@\"\n    kill -KILL $$\nfi\nexec '{binary}' \"$@\"\n",
+        build_of("0.51.0")
+    );
+    let release = publish_with(
+        &fixture,
+        &signers.stable,
+        "0.51.0",
+        killed.as_bytes(),
+        |_| {},
+    );
+    let out = install(
+        &fixture,
+        &signers,
+        &release,
+        &["--bin-dir", bin.to_str().unwrap()],
+        7,
+    );
+    let refused = refusal(&out);
+    assert_eq!(
+        refused["error"]["code"], "serve/outcome-unknown",
+        "{refused}"
+    );
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("norn vault status"), "{message}");
+    assert!(!bin.join("norn").exists());
+    assert!(!installations(&fixture).exists());
 }
 
 /// **A running host keeps its build until restarted.** The install prepares
@@ -1352,12 +1665,14 @@ esac
     }
 }
 
-/// The executable a launcher release carries: it hands its arguments to
-/// the binary under test, and leaves a marker whenever it runs.
-fn agent(fixture: &Fixture, marker: &Path) -> Vec<u8> {
+/// The executable a launcher release of `version` carries: it hands its
+/// arguments to the binary under test running as the release's build, and
+/// leaves a marker whenever it runs.
+fn agent(fixture: &Fixture, marker: &Path, version: &str) -> Vec<u8> {
     format!(
-        "#!/bin/sh\necho ran >> '{}'\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\necho ran >> '{}'\n{BUILD_IDENTITY}='{}' exec '{}' \"$@\"\n",
         marker.display(),
+        build_of(version),
         fixture.binary.display()
     )
     .into_bytes()
@@ -1377,7 +1692,7 @@ fn the_launcher_verifies_before_it_runs_anything_and_installs_the_latest_stable(
         &fixture,
         &signers.stable,
         "0.51.0",
-        &agent(&fixture, &marker),
+        &agent(&fixture, &marker, "0.51.0"),
         |_| {},
     );
     let launcher = Launcher::new(&fixture, &signers, "0.51.0");
@@ -1406,7 +1721,7 @@ fn the_launcher_verifies_before_it_runs_anything_and_installs_the_latest_stable(
         &fixture,
         &stranger,
         "0.52.0",
-        &agent(&fixture, &marker),
+        &agent(&fixture, &marker, "0.52.0"),
         |_| {},
     );
     let out = launcher.run(
