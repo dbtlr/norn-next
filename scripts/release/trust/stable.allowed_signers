@@ -1,0 +1,8 @@
+# Production allowed signers for stable release manifests (OpenSSH allowed_signers
+# format). The release owner supplies each line; crates/norn-trust/src/policy.rs
+# pins the same keys, and its tests hold the two lists equal. Each line is:
+#
+#   norn-stable namespaces="norn-release-manifest" ssh-ed25519 <base64 key> <comment>
+#
+# No key is pinned until the owner provisions the stable signing identity, so
+# every stable verification refuses with a missing production root.

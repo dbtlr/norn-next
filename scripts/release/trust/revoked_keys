@@ -1,0 +1,3 @@
+# Revoked release-signing keys, one OpenSSH public key line each
+# (`ssh-ed25519 <base64 key> <comment>`). A revoked key is never trusted for
+# either class. crates/norn-trust/src/policy.rs pins the same keys.

@@ -2,8 +2,8 @@
 
 A release candidate is a `norn` binary built for the live channel from a clean commit,
 with a receipt that binds its bytes to its version, source commit, target and channel.
-This page describes how to build one and what the build checks. Packaging, signing and
-publication are later steps and are not described here.
+This page describes how to build one, what the build checks, and how a published release
+is authenticated. Packaging and publication are later steps and are not described here.
 
 ## Build a candidate
 
@@ -35,8 +35,11 @@ The driver stops before it builds when:
   `NORN_RELEASE_VERSION`;
 - the shipped feature graph is not the live channel alone. The only workspace feature a
   shipped crate may carry is `channel-live`, on `norn`, `norn-serve` and `norn-config`.
-  The graph must hold no `counters`, `evidence`, `induced-failure`, `test-support` or other
-  development feature, and no `norn-testkit`, `norn-fixtures` or `norn-workspace-hack`.
+  The graph must hold no `counters`, `evidence`, `induced-failure`, `test-support`,
+  `test-roots` or other development feature, and no `norn-testkit`, `norn-fixtures` or
+  `norn-workspace-hack`;
+- a release-signing key is pinned for both stable and nightly, or a pin in
+  `scripts/release/trust/` is not an `ssh-ed25519` key.
 
 It builds with `cargo build --locked --release -p norn --target <triple> --features norn/channel-live`,
 with `NORN_RELEASE_VERSION` set to the version. The tracked workspace version stays
@@ -61,7 +64,8 @@ The driver checks the following conditions.
 - the host stops cleanly on SIGTERM.
 
 The receipt records the expected facts, the binary's SHA-256 and size, the build command,
-the `Cargo.lock` digest, the toolchain, the selected feature graph and the observed facts.
+the `Cargo.lock` digest, the toolchain, the selected feature graph, the release-signing
+keys pinned in `scripts/release/trust/` and the observed facts.
 
 The driver resolves Cargo and rustc with rustup using the repository pin. Both the
 graph and the build use the same explicit target directory and compiler, empty
@@ -90,3 +94,189 @@ the dev default port. A build from a tree with changes reports `dirty: true`, an
 identity ends in `-dirty`. A build without git reports commit `unknown`. A plain
 `cargo build --release` is still a development build: only `norn/channel-live` selects the
 live channel.
+
+## Release authentication
+
+A published release is believed only through one signed manifest. The manifest names
+the release and the four archives; an OpenSSH signature over its exact bytes, made by
+the signing identity of the release's class, authenticates it. `crates/norn-trust`
+implements the verification for the installer and `norn self-update`.
+`scripts/release/bootstrap-verify.sh` implements it independently for the first install.
+Both read the same format and the same pins, and one test suite holds them to the same
+verdict.
+
+### The manifest, format 1
+
+The manifest is ASCII text with a line feed after every line, the last included. Each
+line is a key, one space and a value. The manifest has exactly these 13 lines, in this
+order:
+
+```text
+norn-release-manifest 1
+product norn
+origin https://github.com/dbtlr/norn/releases
+repository-id 1314137500
+class stable
+version 0.49.0
+tag v0.49.0
+source 0123456789abcdef0123456789abcdef01234567
+build 0.49.0+01234567
+archive norn-aarch64-apple-darwin.tar.xz 4718592 <sha256>
+archive norn-x86_64-apple-darwin.tar.xz 4915200 <sha256>
+archive norn-x86_64-unknown-linux-musl.tar.xz 5242880 <sha256>
+archive norn-aarch64-unknown-linux-musl.tar.xz 5046272 <sha256>
+```
+
+| Line | Value |
+|---|---|
+| `norn-release-manifest` | The format version. A verifier refuses a version it does not know. |
+| `product` | Always `norn`. |
+| `origin` | Always `https://github.com/dbtlr/norn/releases`. |
+| `repository-id` | The immutable GitHub repository ID of the rewrite, `1314137500`. It is pinned apart from the repository name, which changes when the rewrite takes over the release address. The legacy repository's ID, `1242282804`, is always refused. |
+| `class` | `stable` or `nightly`. The class decides which signing identity is valid. A stable version has no prerelease; a nightly version is a `-nightly.` prerelease. |
+| `version` | `MAJOR.MINOR.PATCH[-PRE]`, without build metadata. |
+| `tag` | The immutable tag, `v<version>`. |
+| `source` | The full 40-digit source commit. |
+| `build` | The build identity, `<version>+<first 8 digits of source>`, as `norn --version` reports it. |
+| `archive` | One record for each target, in the order above: the file name, the byte length in decimal and the lowercase SHA-256 digest. |
+
+A verifier refuses any other spelling: a carriage return, a missing final line feed, an
+unknown, missing or repeated field, a second header, two spaces, fields out of order, an
+archive for an unknown target, two records for one target, or a missing target.
+
+### The signature
+
+The manifest's signature is an armored SSH signature (`ssh-keygen -Y sign` output,
+`SSHSIG`), published beside the manifest as `<manifest>.sig`. It must be:
+
+- an Ed25519 signature with the SHA-512 message hash;
+- made under the namespace `norn-release-manifest`, so a signature the same key made for
+  anything else cannot be replayed as a manifest signature;
+- made by a key pinned for the release's class, and not revoked.
+
+To sign a manifest with an identity (on the signing machine only):
+
+```sh
+ssh-keygen -Y sign -n norn-release-manifest -f <private key> manifest
+```
+
+### Verification order
+
+The caller decides what it expects before it downloads anything: the class (from the
+channel preference), the exact version and tag it selected, its own target, and the lowest
+version it accepts, so that an unexpected regression is refused. Then it checks, in this
+order:
+
+1. The signature over the exact manifest bytes, under the roots pinned for the expected
+   class. A key that arrives with the release confers no trust.
+2. The manifest's fields against the format, the fixed product, origin and repository ID,
+   and the expected class, version and tag.
+3. The expected target's archive: its byte length, then its SHA-256 digest.
+
+Nothing is extracted, executed or replaced until all three pass, and a refusal at any step
+leaves the installed executable untouched.
+
+### Trust roots
+
+Stable and nightly releases are signed by two separate Ed25519 identities. The public
+keys are pinned in two places that a test holds equal:
+
+- `crates/norn-trust/src/policy.rs`: `STABLE_ROOTS`, `NIGHTLY_ROOTS` and `REVOKED`,
+  compiled into the verifier.
+- `scripts/release/trust/`: `stable.allowed_signers`, `nightly.allowed_signers` and
+  `revoked_keys`, read by the bootstrap verifier.
+
+No workflow input, release attachment, environment variable or command option can add a
+root. Verification refuses:
+
+- a class with no pinned root (the missing production root);
+- a key pinned for both classes;
+- a signature by the other class's key;
+- a revoked key, even if a root list still names it.
+
+The production root lists are empty until the release owner provisions the identities.
+Until then, every production verification refuses with a missing production root.
+Candidate qualification, a later step, must refuse a missing, shared or test root; today
+a build stops only on a shared or non-Ed25519 pin.
+
+#### Provision the production identities
+
+The release owner does these steps on a machine outside the build and test
+infrastructure.
+
+1. Generate each identity on its own signing machine or hardware token:
+   `ssh-keygen -t ed25519 -C norn-stable -f norn-stable` for stable, and the same with
+   `norn-nightly` for nightly. Never generate both on one machine with one credential.
+2. Keep each private key with its signing authority. A private key is never committed,
+   never stored as a build or test secret, and never available to a pull-request job.
+3. Record each public key's fingerprint: `ssh-keygen -l -E sha256 -f norn-stable.pub`.
+4. Supply each public key line and fingerprint to the repository through a reviewed
+   pull request, by a channel separate from the one the key file came through. The pull
+   request adds the key and its fingerprint to the class's list in `policy.rs` and the
+   key to the class's `allowed_signers` file, as
+   `norn-stable namespaces="norn-release-manifest" ssh-ed25519 <key> <comment>`.
+5. The reviewer compares the fingerprint in the pull request with the one supplied
+   out of band. The verifier refuses a pin whose fingerprint does not match its key.
+
+The stable signing authority is isolated from the automatic workflow and its
+credentials: only the manual stable promotion signs a stable manifest. The nightly key
+may sign from the scheduled publication workflow, in a protected environment that no
+build or test job can reach. Build and test jobs never hold either production credential.
+
+#### Rotate a root
+
+Rotate through an already-trusted update with an overlap period:
+
+1. Provision the new identity as above.
+2. Release a version that pins both the old and the new key for the class. Sign it with
+   the old key, so every installation can verify it.
+3. Keep both keys pinned through an overlap period long enough for installations to take
+   that update. Sign new releases with the new key.
+4. Release a version that removes the old key. To withdraw a key at once, as after a
+   compromise, add it to the revocation lists. A revoked key is refused for both classes.
+
+#### Recover when trust cannot be established
+
+When an installation cannot verify any available release (its pins were all rotated
+away or revoked, or its copy is damaged), it stops and does not replace anything. It
+prints reinstall instructions: download the bootstrap verifier from its independently
+trusted, version-pinned location, verify the current release with it, and install that
+release. An installation never runs an untrusted binary to recover.
+
+### Bootstrap verification
+
+`scripts/release/bootstrap-verify.sh` verifies a downloaded release before anything in it
+is extracted or run:
+
+```sh
+sh bootstrap-verify.sh --class stable --version 0.49.0 --target x86_64-unknown-linux-musl \
+  --manifest manifest --signature manifest.sig --archive norn-x86_64-unknown-linux-musl.tar.xz
+```
+
+It uses only the keys in the `trust/` directory beside it, checks the signature with
+`ssh-keygen -Y verify`, then every manifest line, then the archive's length and digest.
+It exits 0 when the release is verified, 2 when it refuses, and 64 on a usage error. It
+reads the archive's bytes and does nothing else with them. The installer, a later task,
+is planned to build on it.
+
+The verifier must come from an independently trusted, version-pinned path, such as a
+tagged checkout of this repository. A copy downloaded beside the release it checks
+proves nothing.
+
+Prerequisites:
+
+| Platform | Requirements |
+|---|---|
+| Linux | POSIX `sh`, `awk`, `od`, `tail`, `wc`, `sha256sum` (GNU coreutils or BusyBox), and OpenSSH 8.1 or newer for `ssh-keygen -Y verify`. |
+| macOS | The system `sh`, `awk`, `od`, `tail`, `wc`, `shasum` and `ssh-keygen`. Every supported macOS release ships OpenSSH 8.1 or newer. |
+
+### Test identities
+
+Tests use disposable Ed25519 identities, generated from fresh randomness when the test
+runs. No private key is committed. The test policy is built with
+`TrustPolicy::for_tests`, which compiles only with `norn-trust`'s `test-roots` feature.
+Only the crate's own tests enable that feature, and the release driver refuses a shipped
+graph that carries it. `cargo test -p norn-trust` runs every refusal through both
+verifiers and an archive whose executable leaves a marker when it runs. A refused
+release is never extracted or run, and the destination keeps its bytes. CI runs this
+suite on Linux and macOS.
