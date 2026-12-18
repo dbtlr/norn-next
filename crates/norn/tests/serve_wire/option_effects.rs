@@ -638,10 +638,13 @@ fn a_vault_a_path_a_field_and_a_kind_are_spelled_one_way_in_every_command() {
 /// Every option description that two commands give must be the same words:
 /// the same option is spelled one way in help. The named exceptions are
 /// options whose meaning differs by command.
-const DESCRIBED_DIFFERENTLY: [&str; 5] = [
-    "dry-run", // `vault reload` validates; the others preview.
-    "set",     // `new` fills a rule's field; `set` assigns.
-    "set-json", "name",   // `init` registers under it; `vault register` names the vault.
+const DESCRIBED_DIFFERENTLY: [&str; 6] = [
+    "dry-run", // `vault reload` validates, `vault rebuild` reports; the others preview.
+    // `serve --prepare` names a vault; `vault rebuild` gives back an approval.
+    "approve-regeneration",
+    "set", // `new` fills a rule's field; `set` assigns.
+    "set-json",
+    "name",   // `init` registers under it; `vault register` names the vault.
     "schema", // `vault register` reads a file instead of the default; `vault set` reads this file.
 ];
 
@@ -719,7 +722,7 @@ fn help_lists_the_same_options_short_and_long_and_describes_a_shared_option_once
 /// that cover every vault, `vault register` names a new registration,
 /// `vault list` and `vault resolve` read the registry, and the token commands
 /// act on the installation's credentials.
-const TAKES_VAULT: [&str; 20] = [
+const TAKES_VAULT: [&str; 21] = [
     "apply",
     "count",
     "delete",
@@ -736,6 +739,7 @@ const TAKES_VAULT: [&str; 20] = [
     "set",
     "validate",
     "vault migrate",
+    "vault rebuild",
     "vault reload",
     "vault set",
     "vault status",
@@ -868,7 +872,8 @@ fn help_lists_only_options_the_command_accepts_and_vault_only_where_it_selects_o
 fn vault_between_group_and_a_command_without_it_says_which_commands_take_it() {
     let fixture = Fixture::new("opt-group-hint");
     let port = free_port();
-    let takers = "vault unregister, vault set, vault status, vault reload, vault migrate";
+    let takers =
+        "vault unregister, vault set, vault status, vault reload, vault rebuild, vault migrate";
     for (command, why) in [
         ("list", "It lists every registration."),
         (
@@ -1084,7 +1089,7 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("prepare", &["a_stopped_channel_is_prepared_under_the_lock_and_nothing_listens"]),
     ("report", &["a_stopped_channel_is_prepared_under_the_lock_and_nothing_listens"]),
     ("allow-offline", &["an_offline_root_needs_approval_on_an_unknown_transition"]),
-    ("approve-regeneration", &["the_preparation_flags_are_refused_outside_their_mode"]),
+    ("approve-regeneration", &["the_preparation_flags_are_refused_outside_their_mode", "a_withheld_vault_recovers_through_the_approval_its_preview_printed"]),
     ("vault", &["named_count_reads_one_page_through_the_verified_host", "vault_selects_the_same_registration_before_after_and_attached"]),
     ("C", &["the_working_directory_selects_the_most_specific_registration"]),
     ("timeout", &["a_token_change_past_its_deadline_exits_7_and_is_not_replayed"]),

@@ -555,7 +555,7 @@ mod messages {
             LEGACY,
             "ListToolsResult",
         );
-        assert_eq!(result["tools"].as_array().unwrap().len(), 34);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 35);
         assert!(result.get("nextCursor").is_none());
         // `params` may be absent on a 2025-era request.
         let bare = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
@@ -568,7 +568,7 @@ mod messages {
             MODERN,
             "ListToolsResult",
         );
-        assert_eq!(result["tools"].as_array().unwrap().len(), 34);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 35);
         assert_eq!(result["ttlMs"], 300_000);
         assert_eq!(result["cacheScope"], "public");
     }
@@ -825,7 +825,7 @@ mod tools {
     #[test]
     fn every_schema_preserves_root_fields_and_validates_against_both_revisions() {
         let list = ToolList::derive(Verb::ALL).unwrap();
-        assert_eq!(list.tools.len(), 34);
+        assert_eq!(list.tools.len(), 35);
         for revision in ["2025-11-25", "2026-07-28"] {
             let tool_validator = official(revision, "Tool");
             for tool in &list.tools {
@@ -905,14 +905,14 @@ mod tools {
                     .as_array()
                     .unwrap()
                     .len(),
-                34
+                35
             );
             assert_eq!(
                 serde_json::from_slice::<Value>(&prepared.modern_body).unwrap()["tools"]
                     .as_array()
                     .unwrap()
                     .len(),
-                34
+                35
             );
         }
     }
@@ -998,6 +998,12 @@ mod tools {
                 return serde_json::to_value(StatusParams::new().with_vault(vault)).unwrap();
             }
             Verb::VaultReload => return serde_json::to_value(ReloadParams::new(vault)).unwrap(),
+            Verb::VaultRebuild => {
+                return serde_json::to_value(
+                    RebuildParams::new(vault).approving("regenerate-0123456789abcdef"),
+                )
+                .unwrap();
+            }
             Verb::DoctorRegistry => {
                 return serde_json::to_value(DoctorRegistryParams::new()).unwrap();
             }
@@ -1134,6 +1140,10 @@ mod tools {
                 serde_json::to_value(serde_json::from_value::<ReloadParams>(params).unwrap())
                     .unwrap()
             }
+            Verb::VaultRebuild => {
+                serde_json::to_value(serde_json::from_value::<RebuildParams>(params).unwrap())
+                    .unwrap()
+            }
             Verb::VaultMigrate => {
                 serde_json::to_value(serde_json::from_value::<MigrateParams>(params).unwrap())
                     .unwrap()
@@ -1213,6 +1223,7 @@ mod tools {
                 Verb::VaultResolve => parse_equal::<ResolveParams>(&body, native),
                 Verb::VaultStatus => parse_equal::<StatusParams>(&body, native),
                 Verb::VaultReload => parse_equal::<ReloadParams>(&body, native),
+                Verb::VaultRebuild => parse_equal::<RebuildParams>(&body, native),
                 Verb::VaultMigrate => parse_equal::<MigrateParams>(&body, native),
                 Verb::DoctorRegistry => parse_equal::<DoctorRegistryParams>(&body, native),
                 _ => panic!("new verb needs a representative"),
@@ -1327,7 +1338,7 @@ mod tools {
             prepared.legacy_body.len(),
             prepared.modern_body.len()
         );
-        assert_eq!(list.tools.len(), 34);
+        assert_eq!(list.tools.len(), 35);
     }
 
     #[test]
@@ -1346,7 +1357,9 @@ mod tools {
                     "set" | "edit" | "move" | "delete" | "rewrite_wikilink" | "repair"
                     | "apply" => ("write", Some(true)),
                     "vault_register" | "vault_reload" | "init" => ("admin", Some(false)),
-                    "vault_unregister" | "vault_set" | "vault_migrate" => ("admin", Some(true)),
+                    "vault_unregister" | "vault_set" | "vault_migrate" | "vault_rebuild" => {
+                        ("admin", Some(true))
+                    }
                     name => panic!("unclassified tool {name}"),
                 }
             };

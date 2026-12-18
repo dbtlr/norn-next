@@ -304,7 +304,7 @@ fn skill_vault(root: &Path) {
 /// example meet the state it assumes: a vault is registered before it is
 /// read, and nothing is unregistered or revoked before its use. `serve` is
 /// the host every one of them runs against.
-const RUN_ORDER: [&str; 30] = [
+const RUN_ORDER: [&str; 31] = [
     "vault register",
     "vault set",
     "find",
@@ -327,6 +327,7 @@ const RUN_ORDER: [&str; 30] = [
     "vault resolve",
     "vault status",
     "vault reload",
+    "vault rebuild",
     "vault migrate",
     "token add",
     "token list",

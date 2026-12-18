@@ -64,3 +64,8 @@ jsonschema = { version = "0.46", default-features = false }
 norn-host = { path = "../norn-host" }
 # Parent-side fixture generation stays outside the measured serving process.
 norn-fixtures = { path = "../norn-fixtures" }
+# The rebuild suites stand a sidecar another model wrote beside a vault, as a
+# build with another embedding model leaves one: the engine's own open writes
+# it, so the suites never spell its format.
+norn-embed = { path = "../norn-embed" }
+norn-semantic = { path = "../norn-semantic" }

@@ -330,6 +330,39 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
             ErrorDetail::host_unprepared("0.1.0+aaaaaaaa"),
             S::INTERNAL_SERVER_ERROR,
         ),
+        (
+            ErrorDetail::rebuild_refused(
+                VaultName::new("notes").unwrap(),
+                norn_wire::RebuildRefusal::regeneration_unapproved(norn_wire::Regeneration::new(
+                    "0.2.0+bbbbbbbb",
+                    "/data/vaults/notes/semantic.sqlite3",
+                    "another model",
+                    "regenerate-0123456789abcdef",
+                )),
+            ),
+            S::CONFLICT,
+        ),
+        (
+            ErrorDetail::rebuild_refused(
+                VaultName::new("notes").unwrap(),
+                norn_wire::RebuildRefusal::approval_stale(None),
+            ),
+            S::CONFLICT,
+        ),
+        (
+            ErrorDetail::rebuild_refused(
+                VaultName::new("notes").unwrap(),
+                norn_wire::RebuildRefusal::blocked(Vec::new()),
+            ),
+            S::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            ErrorDetail::rebuild_refused(
+                VaultName::new("notes").unwrap(),
+                norn_wire::RebuildRefusal::regeneration_unavailable("no model"),
+            ),
+            S::INTERNAL_SERVER_ERROR,
+        ),
     ]
 }
 

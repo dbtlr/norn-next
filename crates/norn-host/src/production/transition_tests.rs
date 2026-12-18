@@ -52,10 +52,22 @@ impl Case {
         build: &str,
         registrations: Vec<Registration>,
     ) -> (crate::Host<ProductionEntryOps>, Arc<SemanticEngines>) {
+        self.host_configured(build, registrations, |ops| ops)
+    }
+
+    /// [`Case::host_with`], its ops as `configure` leaves them.
+    fn host_configured(
+        &self,
+        build: &str,
+        registrations: Vec<Registration>,
+        configure: impl FnOnce(ProductionEntryOps) -> ProductionEntryOps,
+    ) -> (crate::Host<ProductionEntryOps>, Arc<SemanticEngines>) {
         let engines = SemanticEngines::new(self.dirs.clone());
-        let ops = ProductionEntryOps::new(self.dirs.clone(), ProductionPolicy::new(64, 2).unwrap())
-            .with_semantic(Arc::clone(&engines))
-            .with_build(build);
+        let ops = configure(
+            ProductionEntryOps::new(self.dirs.clone(), ProductionPolicy::new(64, 2).unwrap())
+                .with_semantic(Arc::clone(&engines))
+                .with_build(build),
+        );
         let host = crate::Host::new(
             crate::RegistryRead::from_entries(registrations),
             ops,

@@ -51,6 +51,7 @@ Each command has its own `-h` (options) and `--help` (constraints and examples).
 | `vault resolve` | Registry: which vault holds the working directory. |
 | `vault status` | Registry: where one vault stands, or every vault. |
 | `vault reload` | Registry: re-read control files and activate what changed. |
+| `vault rebuild` | Registry: build a vault's index again from its documents; recovers a vault a version change withheld. |
 | `vault migrate` | Registry: bring schema and configuration files up to date. |
 | `serve` | Host: run this channel's host in the foreground. |
 | `mcp` | Host: bridge a stdio MCP client to the host. |
@@ -206,13 +207,16 @@ norn vault resolve -C notes
 norn vault set --vault notes --watch poll
 norn find --vault notes --limit 1
 norn vault reload --vault notes --dry-run
+norn vault rebuild --vault notes --dry-run
 norn vault migrate --vault notes --dry-run
 norn vault unregister --vault scratch --keep-state
 ```
 
 `vault register [ROOT] --name NAME` (root defaults to the working directory; `--schema FILE` reads the schema from another file). `vault set` changes only the fields you pass: `--root`, `--schema FILE`, `--default-schema`, `--watch native|poll`. `vault reload` activates edited control files without asking; `--dry-run` validates them. `vault migrate` follows the plan flow above and reports "already current" when nothing is outdated. `vault status` without `--vault` is the roll-up. Unregistering never touches documents.
 
-`vault set` and `vault unregister` detach an attached vault themselves, so they work right after a read. The host's routine work on the vault, such as a watcher poll, does not stop them: they wait up to five seconds for it. They stop with `host/entry-held` (exit 24) while a request is in flight, while a job such as an attach, a rebuild, an apply or a reload runs on the vault, or when routine work or an idle detach the host had already begun does not finish within five seconds; the message names which. Retry once that work has finished, or once more after work or a detach that did not finish; do not retry in a tight loop.
+`vault set`, `vault unregister` and `vault rebuild` detach an attached vault themselves, so they work right after a read. The host's routine work on the vault, such as a watcher poll, does not stop them: they wait up to five seconds for it. They stop with `host/entry-held` (exit 24) while a request is in flight, while a job such as an attach, a rebuild, an apply or a reload runs on the vault, or when routine work or an idle detach the host had already begun does not finish within five seconds; the message names which. Retry once that work has finished, or once more after work or a detach that did not finish; do not retry in a tight loop.
+
+`vault rebuild` builds the vault's index again from its documents and keeps its embeddings. It never writes a note or a control file, needs no attached vault, and is the recovery for a read refused with `vault/transition-withheld` (`regeneration_unapproved`). Where it would discard embeddings it is refused with `vault/rebuild-refused` (exit 22) until you pass `--approve-regeneration` with the approval its `--dry-run` prints; that approval binds the vault, its root, this build and the discard, and one that no longer matches is refused as `approval_stale`, so run the dry run again. Pass it only when the user approved the regeneration; `--yes` and `--force` never approve it. A `blocked` refusal (exit 25) names a file to repair, which a rebuild cannot fix. A started rebuild runs in the host: follow it with `vault status`.
 
 `vault reload` is the opposite: it needs an attached vault. On a vault nothing has read yet it exits 24 ("not ready"), and asking again does not help. Read the vault once, as the `find` line above does, then reload.
 

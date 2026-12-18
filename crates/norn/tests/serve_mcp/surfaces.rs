@@ -132,8 +132,9 @@ fn the_cli_and_the_mcp_tools_follow_the_wire_registry_with_only_the_named_differ
             );
             assert_eq!(
                 has("dry-run"),
-                verb == Verb::VaultReload,
-                "`{verb}`: only `vault reload` has a --dry-run that is not a mode"
+                matches!(verb, Verb::VaultReload | Verb::VaultRebuild),
+                "`{verb}`: only `vault reload` and `vault rebuild` have a --dry-run that is not \
+                 a mode"
             );
         }
     }

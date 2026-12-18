@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ErrorDetail, ErrorEnvelope, ReadFailure};
 use crate::transition::TransitionWithheld;
 use crate::trust::UntrustedReason;
+use crate::vault::rebuild::RebuildRefusal;
 
 /// What a refusal asks of the caller.
 ///
@@ -151,6 +152,7 @@ impl ErrorDetail {
             | ErrorDetail::TransitionLedgerRefused { .. }
             | ErrorDetail::HostUnprepared { .. } => FaultClass::Operator,
             ErrorDetail::TransitionWithheld { withheld, .. } => transition_withheld_class(withheld),
+            ErrorDetail::RebuildRefused { refused, .. } => rebuild_refused_class(refused),
             ErrorDetail::EngineFailed { .. } => FaultClass::Defect,
             ErrorDetail::EntryUntrusted { reason } => untrusted_class(reason),
             ErrorDetail::ReadFailed { failure, .. } => read_failure_class(failure),
@@ -181,6 +183,20 @@ fn transition_withheld_class(withheld: &TransitionWithheld) -> FaultClass {
         TransitionWithheld::RegenerationUnapproved { .. } => FaultClass::Conflict,
         // A rebuild cannot repair what blocks; a file or setting must change.
         TransitionWithheld::Blocked { .. } => FaultClass::Operator,
+    }
+}
+
+fn rebuild_refused_class(refused: &RebuildRefusal) -> FaultClass {
+    match refused {
+        // The caller changes the outcome by approving, or by previewing
+        // again and approving what stands.
+        RebuildRefusal::RegenerationUnapproved { .. } | RebuildRefusal::ApprovalStale { .. } => {
+            FaultClass::Conflict
+        }
+        // A file, a setting or an installed model must change first.
+        RebuildRefusal::Blocked { .. } | RebuildRefusal::RegenerationUnavailable { .. } => {
+            FaultClass::Operator
+        }
     }
 }
 
@@ -272,7 +288,8 @@ mod tests {
             ReasonCode::HostEntryUntrusted
             | ReasonCode::HostReadFailed
             | ReasonCode::HostApplyNotRun
-            | ReasonCode::VaultTransitionWithheld => return None,
+            | ReasonCode::VaultTransitionWithheld
+            | ReasonCode::VaultRebuildRefused => return None,
         })
     }
 
@@ -377,6 +394,29 @@ mod tests {
                     .fault_class(),
                 class,
                 "{withheld:?}"
+            );
+        }
+        let regeneration = crate::Regeneration::new("0.2.0+b", "/sidecar", "the model", "token");
+        for (refused, class) in [
+            (
+                RebuildRefusal::regeneration_unapproved(regeneration.clone()),
+                FaultClass::Conflict,
+            ),
+            (
+                RebuildRefusal::approval_stale(Some(regeneration)),
+                FaultClass::Conflict,
+            ),
+            (RebuildRefusal::approval_stale(None), FaultClass::Conflict),
+            (RebuildRefusal::blocked(Vec::new()), FaultClass::Operator),
+            (
+                RebuildRefusal::regeneration_unavailable("no model"),
+                FaultClass::Operator,
+            ),
+        ] {
+            assert_eq!(
+                envelope(ErrorDetail::rebuild_refused(a_name(), refused.clone())).fault_class(),
+                class,
+                "{refused:?}"
             );
         }
         let causes = [

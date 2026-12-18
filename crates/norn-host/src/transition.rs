@@ -109,7 +109,10 @@
 //! read withdraws neither, as it withdraws no park. A registration edit and an unregistration
 //! are admitted over a transition park, unlike the registry's parks, because they are among
 //! its remedies: an edit to the schema source answers a `blocked` park whose source names
-//! nothing.
+//! nothing. So is `vault rebuild` ([`crate::rebuild`]), the recovery the park names: it judges
+//! the registration with the same judgment, refuses what the guard would block, and otherwise
+//! serves a fresh entry in place of the parked one and asks for its acquisition at once,
+//! having recorded the regeneration it was approved for as consent this build's guard honors.
 //!
 //! **Preparation.** `norn serve --prepare --report FILE` is the host-owned step a version change
 //! runs after the operator has reviewed `serve --check`'s report and before the executable is
@@ -215,6 +218,7 @@
 //! | Host startup, `vault status` and `doctor` (`norn-host`) | The file and each record, to report it | Nothing |
 //! | Preparation (`norn-host`, in a serving host or under `serve.lock`) | Every record it writes | `pending` and its consent, in one mutation |
 //! | Unregistration and `vault set` (`norn-host`) | The registration's record | Its removal, or, keeping the derived state, its pending record's removal; or its refreshed fields and voided consent; under the registration lock |
+//! | `vault rebuild` (`norn-host`) | The ledger, to judge and report the rebuild | Where the attach it starts runs the guard, a `pending` record for this build carrying the consent the approval named, under the vault's maintainer lock ([`consent_for_rebuild`]) |
 //! | The installation check (`norn-host`) | The file's mode, version, keys and bytes | Nothing |
 //! | `norn-client`, an installer, `norn-mcp`, `norn-serve` | Nothing | Nothing |
 //!
@@ -638,6 +642,100 @@ pub(crate) fn amended(dirs: &ConfigDirs, registration: &Registration) {
         }
         Ok(())
     });
+}
+
+/// Whether the attach a rebuild of `registration` by `build` starts meets
+/// the vault's state for the first time: whether the guard runs for it, over
+/// the derived state the rebuild keeps. The rebuild discards the store, never
+/// the sidecar, so derived state that stands now still stands then.
+pub(crate) fn rebuild_meets_its_first_use(
+    dirs: &ConfigDirs,
+    build: &str,
+    registration: &Registration,
+    ledger: &Ledger,
+) -> bool {
+    let derived = dirs.derived_dir(&registration.name);
+    guard_runs(build, ledger.get(&registration.name), || {
+        holds_derived_state(&derived)
+    })
+}
+
+/// Record the regeneration a rebuild was approved for as consent for
+/// `build`, where the attach the rebuild starts runs the guard: one ledger
+/// mutation, under the vault's maintainer lock, which the rebuild holds.
+///
+/// The record left is the one preparation would have written for `build`
+/// with `--approve-regeneration`: a `pending` record whose `target` is this
+/// build, carrying consent bound to the root's identity now and to the
+/// `discard` the approval named, so the guard's own test of consent
+/// ([`consent_stands`]) is what lets the attach proceed, and the activation
+/// that follows consumes it. Its `previous` is the previous of a record
+/// already pending for this build, and otherwise the build that activated the
+/// registration. A record written for other registration fields is refreshed
+/// to the registration first, as preparation refreshes it.
+///
+/// Where the guard will not run — this build activated the registration and
+/// nothing is pending for it — nothing is written: the attach opens as an
+/// ordinary attach, and a record pending for a successor stays as prepared,
+/// since a build equal to its `previous` never rewrites it.
+pub(crate) fn consent_for_rebuild(
+    dirs: &ConfigDirs,
+    build: &str,
+    registration: &Registration,
+    identity: norn_fs::Identity,
+    discard: &str,
+) -> Result<(), String> {
+    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
+    transitions::mutate(dirs, |ledger| {
+        let current = ledger.get(&registration.name);
+        if !guard_runs(build, current, || true) {
+            return Ok(());
+        }
+        let mut next = current
+            .cloned()
+            .unwrap_or_else(|| Record::new(registration.root.clone()));
+        if current.is_none_or(|record| !matches(record, registration)) {
+            next.root = registration.root.clone();
+            next.schema_source = registration.schema_source.clone();
+            next.poll_backend = registration.poll_backend;
+            next.root_identity = Some(identity_text(identity));
+        }
+        let previous = match &next.pending {
+            Some(pending) if pending.target == build => pending.previous.clone(),
+            _ => next.activated.clone(),
+        };
+        let direction = previous
+            .as_deref()
+            .map_or(TransitionDirection::Unknown, |previous| {
+                TransitionDirection::between(previous, build)
+            });
+        next.pending = Some(Pending {
+            previous,
+            target: build.to_owned(),
+            direction,
+            class: Compatibility::EmbeddingsDiscarded,
+            offline: false,
+            consent: Some(Consent {
+                target: build.to_owned(),
+                root_identity: identity_text(identity),
+                discard: discard.to_owned(),
+            }),
+        });
+        match ledger.get_mut(&registration.name) {
+            // In place, so keys this build does not model stay.
+            Some(record) => *record = next,
+            None => {
+                ledger.insert(registration.name.clone(), next);
+            }
+        }
+        Ok(())
+    })
+    .map_err(|error| {
+        format!(
+            "the approved regeneration could not be recorded in {}: {error}",
+            ledger_path(dirs).display()
+        )
+    })
 }
 
 /// The wire's spelling of a root identity.

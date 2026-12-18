@@ -234,6 +234,7 @@ fn every_shape_has_one_step() {
         (Verb::VaultResolve, Boundary::Ready),
         (Verb::VaultStatus, Boundary::Ready),
         (Verb::VaultReload, Boundary::Ready),
+        (Verb::VaultRebuild, Boundary::Ready),
         (Verb::VaultMigrate, Boundary::Ready),
         (Verb::DoctorRegistry, Boundary::Ready),
         (Verb::TokenAdd, Boundary::Ready),

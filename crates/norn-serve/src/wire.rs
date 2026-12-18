@@ -55,10 +55,10 @@ use norn_host::{Host, HostError, PendingApply, ProductionEntryOps};
 use norn_wire::{
     Addressing, ApplyMode, ApplyParams, CountParams, DeleteParams, DescribeParams,
     DoctorRegistryParams, EditParams, ErrorEnvelope, FindParams, GetParams, InitParams, ListParams,
-    MigrateParams, MoveParams, NewParams, RegisterParams, ReloadParams, RepairParams,
-    ResolveParams, RewriteWikilinkParams, SearchParams, SetParams, StatusParams, TokenAddParams,
-    TokenListParams, TokenRevokeParams, TransitionRequest, UnregisterParams, ValidateParams,
-    VaultAddress, VaultName, VaultSetParams, Verb,
+    MigrateParams, MoveParams, NewParams, RebuildParams, RegisterParams, ReloadParams,
+    RepairParams, ResolveParams, RewriteWikilinkParams, SearchParams, SetParams, StatusParams,
+    TokenAddParams, TokenListParams, TokenRevokeParams, TransitionRequest, UnregisterParams,
+    ValidateParams, VaultAddress, VaultName, VaultSetParams, Verb,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -135,6 +135,7 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
         | Verb::VaultUnregister
         | Verb::VaultSet
         | Verb::VaultReload
+        | Verb::VaultRebuild
         | Verb::VaultMigrate
         | Verb::TokenAdd
         | Verb::TokenRevoke
@@ -148,11 +149,10 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
 /// What the drain does with `verb` still running at its bound: a read's
 /// connection closes with the process, an apply is abandoned, and a
 /// synchronous mutation — the registration verbs, the token changes,
-/// `transition_prepare`, `init`, `vault migrate` and an activating
-/// `vault reload` — is answered
-/// `serve/outcome-unknown`. A
-/// dry-run reload and a `init` or `vault migrate` preview change nothing, so
-/// each is cut off as a read is.
+/// `transition_prepare`, `init`, `vault migrate`, an activating
+/// `vault reload` and a started `vault rebuild` — is answered
+/// `serve/outcome-unknown`. A dry-run reload or rebuild and an `init` or
+/// `vault migrate` preview change nothing, so each is cut off as a read is.
 pub(crate) fn at_bound(verb: Verb, body: &[u8]) -> AtBound {
     at_bound_as(verb, body, None)
 }
@@ -160,8 +160,8 @@ pub(crate) fn at_bound(verb: Verb, body: &[u8]) -> AtBound {
 /// [`at_bound`] for a body that carries no `mode` of its own, with `mode`
 /// standing in for it: an MCP tool's arguments, whose tool name fixes the
 /// mode. With `None` the body's own `mode` is read, as on the wire route.
-/// Everything else — `vault reload`'s `dry_run` included — is read from the
-/// body either way.
+/// Everything else — the `dry_run` of `vault reload` and `vault rebuild`
+/// included — is read from the body either way.
 pub(crate) fn at_bound_as(verb: Verb, body: &[u8], mode: Option<ApplyMode>) -> AtBound {
     #[derive(Deserialize)]
     struct DryRun {
@@ -193,8 +193,8 @@ pub(crate) fn at_bound_as(verb: Verb, body: &[u8], mode: Option<ApplyMode>) -> A
             | Verb::TokenAdd
             | Verb::TokenRevoke
             | Verb::TransitionPrepare => AtBound::OutcomeUnknown,
-            Verb::VaultReload => {
-                if serde_json::from_slice::<DryRun>(body).is_ok_and(|reload| reload.dry_run) {
+            Verb::VaultReload | Verb::VaultRebuild => {
+                if serde_json::from_slice::<DryRun>(body).is_ok_and(|asked| asked.dry_run) {
                     AtBound::CloseWithProcess
                 } else {
                     AtBound::OutcomeUnknown
@@ -315,6 +315,9 @@ pub(crate) fn dispatch(
         }),
         Verb::VaultReload => call(body, |params: ReloadParams| {
             host_answered(host.vault_reload(&params))
+        }),
+        Verb::VaultRebuild => call(body, |params: RebuildParams| {
+            host_answered(host.vault_rebuild(&params))
         }),
         Verb::VaultMigrate => call(body, |params: MigrateParams| {
             #[cfg(feature = "induced-failure")]
@@ -556,6 +559,7 @@ mod tests {
                 Verb::VaultUnregister,
                 Verb::VaultSet,
                 Verb::VaultReload,
+                Verb::VaultRebuild,
                 Verb::VaultMigrate,
                 Verb::TokenAdd,
                 Verb::TokenRevoke,
@@ -579,6 +583,7 @@ mod tests {
                 | Verb::VaultSet
                 | Verb::VaultMigrate
                 | Verb::VaultReload
+                | Verb::VaultRebuild
                 | Verb::TokenAdd
                 | Verb::TokenRevoke
                 | Verb::TransitionPrepare => AtBound::OutcomeUnknown,
@@ -594,14 +599,18 @@ mod tests {
             };
             assert_eq!(kind, expected, "{verb}");
         }
-        assert_eq!(
-            at_bound(Verb::VaultReload, br#"{"vault":{},"dry_run":true}"#),
-            AtBound::CloseWithProcess
-        );
-        assert_eq!(
-            at_bound(Verb::VaultReload, br#"{"vault":{},"dry_run":false}"#),
-            AtBound::OutcomeUnknown
-        );
+        for verb in [Verb::VaultReload, Verb::VaultRebuild] {
+            assert_eq!(
+                at_bound(verb, br#"{"vault":{},"dry_run":true}"#),
+                AtBound::CloseWithProcess,
+                "{verb} dry run"
+            );
+            assert_eq!(
+                at_bound(verb, br#"{"vault":{},"dry_run":false}"#),
+                AtBound::OutcomeUnknown,
+                "{verb}"
+            );
+        }
         for verb in [Verb::Init, Verb::VaultMigrate] {
             assert_eq!(
                 at_bound(verb, br#"{"vault":{},"mode":"preview"}"#),
@@ -799,6 +808,7 @@ mod report_tests {
             Verb::VaultResolve => encoded(ServedHost::vault_resolve),
             Verb::VaultStatus => encoded(ServedHost::vault_status),
             Verb::VaultReload => behind_host_death(ServedHost::vault_reload),
+            Verb::VaultRebuild => behind_host_death(ServedHost::vault_rebuild),
             Verb::VaultMigrate => encoded(ServedHost::vault_migrate),
             Verb::DoctorRegistry => infallible(ServedHost::doctor_registry),
             Verb::TokenAdd => token(token_verbs::add),
