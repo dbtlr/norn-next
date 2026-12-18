@@ -54,7 +54,21 @@ impl Settings {
         };
         Ok(Settings { enabled })
     }
+
+    /// The keys of a delivered section this engine does not read, ascending:
+    /// the keys [`Settings::from_section`] passes over as a later build's, which
+    /// an installation check reports as ignored.
+    pub fn unread_keys(section: &toml::Table) -> Vec<String> {
+        section
+            .keys()
+            .filter(|key| !READ_KEYS.contains(&key.as_str()))
+            .cloned()
+            .collect()
+    }
 }
+
+/// Every key of the section [`Settings::from_section`] reads.
+const READ_KEYS: [&str; 1] = ["enabled"];
 
 #[cfg(test)]
 mod tests {
@@ -67,6 +81,15 @@ mod tests {
             Settings::from_section(&section),
             Ok(Settings { enabled: true })
         );
+    }
+
+    #[test]
+    fn the_unread_keys_are_every_key_but_the_ones_the_section_reader_reads() {
+        let section: toml::Table =
+            toml::from_str("enabled = true\nchunking = \"none\"\nmodel = \"x\"\n").unwrap();
+        assert_eq!(Settings::unread_keys(&section), ["chunking", "model"]);
+        let read: toml::Table = toml::from_str("enabled = false\n").unwrap();
+        assert!(Settings::unread_keys(&read).is_empty());
     }
 
     #[test]

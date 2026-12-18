@@ -1065,6 +1065,77 @@ pub fn remove_database(path: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
+/// A connection over the database at `path` that reads it as it stands and
+/// creates nothing, or `None` where nothing stands at the name.
+///
+/// **Nothing appears beside the file.** A read-only open of a database in
+/// write-ahead logging makes the `-wal` and `-shm` files where they are
+/// missing, so where no shared-memory file stands the database is opened
+/// immutable: no lock is taken and no file is made, which is sound because a
+/// database without a shared-memory file has no connection writing it. A
+/// shared-memory file that stands is opened with `readonly_shm`, so it is
+/// never written: a host serving the database is joined as a reader, and the
+/// remnant a crashed host left, which no connection holds, is read through a
+/// wal-index SQLite builds in memory instead of rebuilding it into the file.
+/// A write-ahead log with content and no
+/// shared-memory file is a crash remnant only a writable open recovers, and
+/// reading the main file alone would miss what it holds, so it is refused
+/// rather than misread.
+///
+/// The connection is sealed as every read-only connection is: it can only
+/// read rows.
+#[allow(clippy::disallowed_methods)] // The substrate seam: this is the one place a SQLite connection is opened, and the stats of its own files.
+pub(crate) fn connect_at_rest(path: &Path) -> Result<Option<Connection>, DbError> {
+    const OPERATION: &str = "inspecting the database at rest";
+    refuse_a_name_that_is_not_a_file(OPERATION, path)?;
+    let lifecycle = |message: String| DbError::Lifecycle {
+        operation: OPERATION,
+        path: path.to_path_buf(),
+        message,
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(lifecycle(
+                "the name holds something that is not a file".into(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(lifecycle(error.to_string())),
+    }
+    let present = |suffix: &str| match std::fs::symlink_metadata(sidecar(path, suffix)) {
+        Ok(metadata) => Ok(Some(metadata.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(lifecycle(error.to_string())),
+    };
+    let shared = present("-shm")?;
+    let log = present("-wal")?;
+    let uri = if shared.is_some() {
+        format!("{}?readonly_shm=1", uri_filename(path))
+    } else if log.is_some_and(|bytes| bytes > 0) {
+        return Err(lifecycle(
+            "the database has a write-ahead log and no shared-memory file, which only a \
+             writable open recovers"
+                .into(),
+        ));
+    } else {
+        format!("{}?immutable=1", uri_filename(path))
+    };
+    let connection =
+        Connection::open_with_flags(uri, READ_ONLY_FLAGS.union(OpenFlags::SQLITE_OPEN_URI))
+            .map_err(|error| lifecycle(error.to_string()))?;
+    connection
+        .busy_timeout(BUSY_TIMEOUT)
+        .map_err(|error| error::sql("setting the busy timeout", error))?;
+    connection
+        .pragma_update(None, "query_only", true)
+        .map_err(|error| error::sql("making the connection read-only", error))?;
+    connection
+        .authorizer(Some(refuse_everything_but_reading))
+        .map_err(|error| error::sql("sealing the read-only connection", error))?;
+    Ok(Some(connection))
+}
+
 /// Current byte length of `path`'s write-ahead log (`-wal`), or `0` if absent
 /// or unreadable.
 #[allow(clippy::disallowed_methods)] // Substrate-owned WAL file telemetry beside remove_database.

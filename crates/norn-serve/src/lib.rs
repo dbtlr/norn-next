@@ -20,6 +20,11 @@
 //! While it serves it rechecks its lock's name every 5 s (`lock_watch.rs`),
 //! and an auto-launched host exits after `auto_exit_after` idle.
 //!
+//! **`norn serve --check` is the start's validation and nothing after it**
+//! ([`check()`], `check.rs`): the directories and settings read as step 1 reads
+//! them and validated into the host's policies, then the host's installation
+//! check, returning a typed report. No lock, bind, mint, log thread or host.
+//!
 //! **Every stop is one bounded drain** (`lifecycle.rs`, `drain.rs`): the
 //! listener closes, new requests are refused, in-flight ones get
 //! `drain_bound` to finish, the ones still running are answered by kind, every
@@ -64,6 +69,7 @@ use tokio::net::{TcpListener, TcpSocket};
 
 mod admission;
 mod bounds;
+mod check;
 mod connection;
 mod credentials;
 pub mod dial;
@@ -85,6 +91,7 @@ mod sys;
 mod token_verbs;
 mod wire;
 
+pub use check::check;
 use exit::HardExit;
 use lifecycle::{Lifecycle, REFUSED, StopReason};
 use log::log;

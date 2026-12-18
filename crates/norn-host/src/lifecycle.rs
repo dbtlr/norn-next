@@ -1440,6 +1440,24 @@ pub enum LifecyclePolicyError {
     ZeroWatchPollInterval,
 }
 
+impl LifecyclePolicy {
+    /// Whether this policy describes a host [`Host::new`] can build: the
+    /// judgment a start takes before it constructs one, which the
+    /// installation check takes without constructing one.
+    pub fn validate(&self) -> Result<(), LifecyclePolicyError> {
+        if self.worker_slots == 0 {
+            return Err(LifecyclePolicyError::NoWorkerSlots);
+        }
+        if self.background_threads == 0 {
+            return Err(LifecyclePolicyError::NoBackgroundThreads);
+        }
+        if self.watch_poll_interval.is_zero() {
+            return Err(LifecyclePolicyError::ZeroWatchPollInterval);
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Display for LifecyclePolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -6370,15 +6388,7 @@ impl<O: EntryOps> Host<O> {
         ops: O,
         policy: LifecyclePolicy,
     ) -> Result<Self, LifecyclePolicyError> {
-        if policy.worker_slots == 0 {
-            return Err(LifecyclePolicyError::NoWorkerSlots);
-        }
-        if policy.background_threads == 0 {
-            return Err(LifecyclePolicyError::NoBackgroundThreads);
-        }
-        if policy.watch_poll_interval.is_zero() {
-            return Err(LifecyclePolicyError::ZeroWatchPollInterval);
-        }
+        policy.validate()?;
         // Startup takes the same seam a later registration does: every vault in
         // the set arrived through one insertion, so a vault gained while the
         // host runs is served exactly as a vault read at startup is.

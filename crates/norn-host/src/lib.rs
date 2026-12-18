@@ -11,6 +11,7 @@ mod apply;
 #[cfg(test)]
 mod child_gate;
 mod clock;
+mod compatibility;
 mod derivation;
 mod evidence;
 mod init;
@@ -33,6 +34,7 @@ mod text;
 mod verification;
 
 pub use apply::PlanGround;
+pub use compatibility::check_installation;
 pub use derivation::DERIVATION_VERSION;
 pub use evidence::{
     EarlyReadsServed, LinkJudgmentCost, PlanningHoldCost, ReadReading, ReadsSince,

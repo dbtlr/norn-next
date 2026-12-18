@@ -194,7 +194,8 @@ fn every_command_line_in_the_skill_and_the_guide_parses_against_the_grammar() {
             // of `--vault` means every earlier word parsed.
             let accepted = if example.args.iter().any(|word| word == "serve") {
                 found.code == Some(2)
-                    && found.stderr.contains("Unknown option \"--vault\"")
+                    && (found.stderr.contains("Unknown option \"--vault\"")
+                        || found.stderr.contains(r#"Unknown option \"--vault\""#))
                     && found.stderr.contains("serve takes no --vault.")
             } else {
                 found.code != Some(2)

@@ -1694,6 +1694,34 @@ impl Store {
         remove_with_its_copy(path)
     }
 
+    /// What [`Store::open`] would do with the database at `path` under the
+    /// derivation `derivation`, judged without doing it: the installation
+    /// check's reading of a vault's derived store.
+    ///
+    /// The open's own verdicts run, in its order — the schema version, the DDL
+    /// fingerprint, the schema digest and the epoch, then an unfinished
+    /// construction and the derivation that wrote the rows — over a connection
+    /// that only reads and makes no file beside the database. Two of the
+    /// open's acts are not taken: the mode an adoption records is not written,
+    /// and the path order is not judged, since only the watch coverage an
+    /// attach installs proves the order a root has. A moved order is a rebuild
+    /// from zero, so leaving it out can understate a rebuild and never hides
+    /// a loss: everything this database holds is derived from the vault.
+    pub fn inspect_at_rest(
+        path: &Path,
+        derivation: DerivationVersion,
+    ) -> Result<norn_db::AtRest, StoreError> {
+        norn_db::inspect_at_rest(
+            path,
+            &store_schema(),
+            &StoreClient {
+                mode: StoreMode::Durable,
+                order: StoredPathOrder::Sensitive,
+                derivation,
+            },
+        )
+    }
+
     /// Discard the database and open a store on the one that replaces it — heal
     /// rung 3 for damage found after the open.
     ///
@@ -1918,6 +1946,27 @@ impl norn_db::Client for StoreClient {
 
     fn unfinished_build_key(&self) -> Option<&'static str> {
         Some(ddl::meta::UNDER_CONSTRUCTION)
+    }
+
+    /// The adoption's rebuild inputs that do not need the root: an unfinished
+    /// construction and the derivation. The mode is not recorded, because the
+    /// inspection writes nothing, and the path order is the attach's to judge
+    /// ([`Store::inspect_at_rest`]).
+    fn judge_at_rest(&self, connection: &Connection, _path: &Path) -> Result<Adoption, StoreError> {
+        let details: Vec<String> = [
+            construction_unfinished(connection)?,
+            self.derivation_moved(connection)?,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        Ok(if details.is_empty() {
+            Adoption::Keep
+        } else {
+            Adoption::Rebuild {
+                detail: details.join("; "),
+            }
+        })
     }
 
     /// Judge the mode, path order and derivation version.

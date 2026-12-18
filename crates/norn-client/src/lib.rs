@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use loomcli_core::{
     Activation, Application, Command, Context, Error, FailureHookContext, FatalError, InputError,
     InputSchema, Inputs, Issue, MiddlewareContext, Next, NoOptions, OptionSetInputs, Plugin,
-    UnknownOptionError, ValidationContext, Validator,
+    UnknownOptionError, ValidationContext, Validator, ValueResult,
 };
 use loomcli_validators::{duration, path, port};
 use norn_config::ConfigDirs;
@@ -23,6 +23,7 @@ use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 
 mod alias;
 mod apply;
+mod check;
 mod completions;
 mod connect;
 mod count;
@@ -52,6 +53,7 @@ mod vault;
 mod version;
 mod wait;
 
+pub use check::{CheckArgs, CheckEntry};
 pub use version::Build;
 
 /// The only arguments that cross from the client to the host entry.
@@ -119,6 +121,10 @@ pub(crate) struct Globals {
 struct HostOptions {
     #[option(name = "auto-launched", hidden)]
     auto_launched: bool,
+    /// Check whether this binary can take over the installation, and exit
+    /// without serving or changing anything.
+    #[option]
+    check: bool,
 }
 
 pub(crate) fn usage(message: impl Into<String>) -> Error {
@@ -146,6 +152,10 @@ fn resolve_endpoint(
 const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach an option-like \
     path with --config=-settings.toml. The host serves every registration, so serve takes no \
     --vault. Stop with Ctrl-C to drain active requests. \
+    With --check, this binary judges the installation it would inherit with its own readers \
+    and exits: it starts no host, asks no running host, and changes no file. It exits 0 when \
+    every vault is compatible or needs only lossless work, 8 when a decision is needed \
+    (embeddings to discard or an offline root) and 9 when anything blocks. \
     See norn --help for global options.";
 
 /// Why each command that selects no registered vault declares no `--vault`:
@@ -213,32 +223,78 @@ fn siblings_taking_vault(context: &FailureHookContext) -> String {
     }
 }
 
-fn serve_command(result: Arc<OnceLock<ServeArgs>>) -> Command<HostOptions> {
+fn serve_command(
+    check: CheckEntry,
+    status: Arc<OnceLock<u8>>,
+) -> Command<HostOptions, ValueResult<norn_wire::CompatibilityReport>> {
     Command::new("serve")
         .description("Run this channel's host in the foreground.")
-        .extend([HELP_COMMAND.value(
-            HelpCommandFacts::new()
-                .details(SERVE_HELP)
-                .examples([CommandExample::new("serve --port 4100")]),
-        )])
+        .extend([
+            HELP_COMMAND.value(HelpCommandFacts::new().details(SERVE_HELP).examples([
+                CommandExample::new("serve --port 4100"),
+                CommandExample::new("serve --check --format json"),
+            ])),
+        ])
         .inputs::<HostOptions>()
-        .action(move |context: Context<HostOptions>| {
-            let result = result.clone();
-            async move {
-                let globals = context.globals::<Globals>()?;
-                if context.inputs.auto_launched && globals.port.is_some() {
-                    return Err(usage(
-                        "An automatically launched host cannot override --port.",
-                    ));
+        .result(norn_console::report_views(
+            check::checked,
+            norn_wire::CompatibilityReport::clone,
+        ))
+        // A start never reaches this action: the routing middleware takes it
+        // first (`run`), because a host prints no result and `serve`
+        // declares the check's.
+        .action(
+            move |context: Context<HostOptions, ValueResult<norn_wire::CompatibilityReport>>| {
+                let check = Arc::clone(&check);
+                let status = Arc::clone(&status);
+                async move {
+                    let globals = context.globals::<Globals>()?;
+                    if context.inputs.auto_launched {
+                        return Err(usage("An automatically launched host cannot run --check."));
+                    }
+                    // The serving side's startup validation, in this process
+                    // and stopped before a start: no host is started or asked.
+                    let report = check(&CheckArgs {
+                        config: globals.config,
+                        port: globals.port.and_then(NonZeroU16::new),
+                    });
+                    let _ = status.set(report.verdict.exit_status());
+                    context.out.results(report).await
                 }
-                let _ = result.set(ServeArgs {
-                    config: globals.config,
-                    port: globals.port.and_then(NonZeroU16::new),
-                    auto_launched: context.inputs.auto_launched,
-                });
-                Ok(())
-            }
+            },
+        )
+}
+
+/// A start, as `serve` without `--check` asks for one: the arguments that
+/// cross to the host entry, or the usage refusal.
+fn start_arguments(ctx: &MiddlewareContext<NoOptions>) -> Result<ServeArgs, Error> {
+    let auto_launched = match &ctx.request {
+        Some(request) => request.values.option::<bool>("auto-launched")?,
+        None => false,
+    };
+    let port = ctx.option::<Option<u16>>("port")?;
+    if auto_launched && port.is_some() {
+        return Err(usage(
+            "An automatically launched host cannot override --port.",
+        ));
+    }
+    if ctx.spellings.get("format").is_some()
+        || ctx.request.as_ref().is_some_and(|request| {
+            matches!(
+                request.values.option::<Option<String>>("format"),
+                Ok(Some(_))
+            )
         })
+    {
+        return Err(usage(
+            "serve prints no report while it serves; --format applies with --check.",
+        ));
+    }
+    Ok(ServeArgs {
+        config: ctx.option::<Option<PathBuf>>("config")?,
+        port: port.and_then(NonZeroU16::new),
+        auto_launched,
+    })
 }
 
 /// Return the host arguments after dropping the CLI runtime, or the finished
@@ -246,24 +302,39 @@ fn serve_command(result: Arc<OnceLock<ServeArgs>>) -> Command<HostOptions> {
 pub fn run(
     release: Build,
     restore: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+    check: CheckEntry,
 ) -> Result<ServeArgs, ExitCode> {
     let build = release.identity;
     let status = Arc::new(OnceLock::new());
     let host = Arc::new(OnceLock::new());
+    let host_slot = Arc::clone(&host);
     let counters = Arc::default();
     let routing = Plugin::new("norn/routing").middleware(
         Activation::Always,
         move |ctx: MiddlewareContext<NoOptions>, next: Next| {
+            // A check runs as a client does: it serves nothing.
             let is_host = ctx.command.name.as_deref() == Some("serve")
                 && ctx.request.is_some()
-                && !matches!(ctx.option::<Option<bool>>("help"), Ok(Some(true)));
+                && !matches!(ctx.option::<Option<bool>>("help"), Ok(Some(true)))
+                && !ctx.request.as_ref().is_some_and(|request| {
+                    matches!(request.values.option::<bool>("check"), Ok(true))
+                });
             let restored = if is_host { Ok(()) } else { restore() };
+            // A start is taken here rather than by the `serve` action, which
+            // owes the check's result: the arguments cross to the host entry
+            // and the chain ends with nothing printed.
+            let start = is_host.then(|| start_arguments(&ctx));
+            let host = Arc::clone(&host_slot);
             async move {
                 restored.map_err(|e| {
                     Error::from_failure(FatalError::new(format!(
                         "Cannot prepare the client process: {e}"
                     )))
                 })?;
+                if let Some(start) = start {
+                    let _ = host.set(start?);
+                    return Ok(());
+                }
                 next.run().await?;
                 Ok(())
             }
@@ -332,7 +403,7 @@ pub fn run(
         .command(init::command(client()))
         .command(doctor::command(client()))
         .command(vault::command(client()))
-        .command(serve_command(host.clone()))
+        .command(serve_command(check, status.clone()))
         .command(mcp::command(client()))
         .command(token::command(client()))
         .command(completions::command())

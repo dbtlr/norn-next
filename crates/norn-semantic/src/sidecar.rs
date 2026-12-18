@@ -41,6 +41,17 @@ pub(crate) fn rebuild(path: &Path, model: &Model) -> Result<Connection, EngineEr
     norn_db::rebuild(path, &sidecar_schema(), &SidecarClient { model })
 }
 
+impl crate::Engine {
+    /// What an engine's open under `model` would do with the sidecar at
+    /// `path`, judged without doing it: keep it, create it, or rebuild it from
+    /// zero and so discard the embeddings it holds — for the installation
+    /// check, which must change nothing. The open's own verdicts run over a
+    /// connection that only reads and makes no file beside the sidecar.
+    pub fn inspect_at_rest(path: &Path, model: &Model) -> Result<norn_db::AtRest, EngineError> {
+        norn_db::inspect_at_rest(path, &sidecar_schema(), &SidecarClient { model })
+    }
+}
+
 /// The statement list this build writes, and what the ceremony calls it.
 fn sidecar_schema() -> norn_db::Schema {
     norn_db::Schema {
@@ -148,5 +159,45 @@ fn read_model_key(connection: &Connection, key: &str) -> Reading {
             Ok(detail) => Reading::Damaged(detail),
             Err(refused) => Reading::Refused(refused.into()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use norn_testkit::scratch::Scratch;
+
+    /// The installation check's reading of a sidecar: kept under the model
+    /// that wrote it, rebuilt with the open's own reason under another, and
+    /// absent where none stands — and the file is left byte for byte as it
+    /// was, with no log or shared-memory file beside it.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: observing the files the inspection must leave alone.
+    fn an_at_rest_inspection_names_a_model_change_and_writes_nothing() {
+        let scratch = Scratch::new("semantic-at-rest");
+        let path = scratch.join("semantic.sqlite3");
+        let model = Model::new("stub", "1");
+        let other = Model::new("stub", "2");
+        assert_eq!(
+            crate::Engine::inspect_at_rest(&path, &model).unwrap(),
+            norn_db::AtRest::Absent
+        );
+        drop(open(&path, &model).unwrap());
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            crate::Engine::inspect_at_rest(&path, &model).unwrap(),
+            norn_db::AtRest::Kept
+        );
+        assert_eq!(
+            crate::Engine::inspect_at_rest(&path, &other).unwrap(),
+            norn_db::AtRest::Rebuilt(norn_db::RebuildReason::Client {
+                detail: "the sidecar was written for model stub/1 and this engine embeds with \
+                         stub/2"
+                    .to_string()
+            })
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!scratch.join("semantic.sqlite3-wal").exists());
+        assert!(!scratch.join("semantic.sqlite3-shm").exists());
     }
 }

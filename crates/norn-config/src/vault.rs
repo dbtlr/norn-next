@@ -14,8 +14,18 @@ pub struct VaultConfig {
 impl VaultConfig {
     /// Parses an optional config file image.
     pub fn parse(bytes: Option<&[u8]>) -> Result<Self, VaultConfigError> {
+        Self::parse_reporting_ignored(bytes).map(|(config, _)| config)
+    }
+
+    /// Parses an optional config file image as [`VaultConfig::parse`] does,
+    /// and names the top-level keys it passes over, ascending: every key but
+    /// `engine`, which a later build may give a meaning this one does not
+    /// read. The installation check reports them as ignored.
+    pub fn parse_reporting_ignored(
+        bytes: Option<&[u8]>,
+    ) -> Result<(Self, Vec<String>), VaultConfigError> {
         let Some(bytes) = bytes else {
-            return Ok(Self::default());
+            return Ok((Self::default(), Vec::new()));
         };
         let text = std::str::from_utf8(bytes).map_err(|error| VaultConfigError::InvalidUtf8 {
             message: error.to_string(),
@@ -25,8 +35,10 @@ impl VaultConfig {
                 .map_err(|error: toml::de::Error| VaultConfigError::InvalidToml {
                     message: error.to_string(),
                 })?;
-        let Some(engine) = document.remove("engine") else {
-            return Ok(Self::default());
+        let engine = document.remove("engine");
+        let ignored: Vec<String> = document.keys().cloned().collect();
+        let Some(engine) = engine else {
+            return Ok((Self::default(), ignored));
         };
         let Value::Table(engine) = engine else {
             return Err(VaultConfigError::InvalidEngineTable {
@@ -43,7 +55,12 @@ impl VaultConfig {
                 }),
             })
             .collect::<Result<_, _>>()?;
-        Ok(VaultConfig { engines })
+        Ok((VaultConfig { engines }, ignored))
+    }
+
+    /// The names of the engine sections the file supplies, ascending.
+    pub fn engine_names(&self) -> impl Iterator<Item = &str> {
+        self.engines.keys().map(String::as_str)
     }
 
     /// The section for `name`, if the file supplies one.
@@ -96,3 +113,22 @@ impl fmt::Display for VaultConfigError {
 }
 
 impl std::error::Error for VaultConfigError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parse names every top-level key but `engine` as passed over, and
+    /// keeps the sections it reads exactly as [`VaultConfig::parse`] does.
+    #[test]
+    fn the_parse_names_the_top_level_keys_it_passes_over() {
+        let bytes = b"theme = \"dark\"\n[engine.semantic]\nenabled = true\n[later]\nkey = 1\n";
+        let (config, ignored) = VaultConfig::parse_reporting_ignored(Some(bytes)).unwrap();
+        assert_eq!(ignored, ["later", "theme"]);
+        assert_eq!(config, VaultConfig::parse(Some(bytes)).unwrap());
+        assert_eq!(config.engine_names().collect::<Vec<_>>(), ["semantic"]);
+        let (absent, none) = VaultConfig::parse_reporting_ignored(None).unwrap();
+        assert_eq!(absent, VaultConfig::default());
+        assert!(none.is_empty());
+    }
+}

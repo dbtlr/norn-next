@@ -51,7 +51,7 @@ use crate::{
 };
 
 /// The derived database's file, inside the vault's derived directory.
-const STORE_FILE: &str = "store.sqlite3";
+pub(crate) const STORE_FILE: &str = "store.sqlite3";
 
 /// The maintainer lock's file, inside the vault's derived directory. It is
 /// never removed: see [`norn_fs::Maintainership`].

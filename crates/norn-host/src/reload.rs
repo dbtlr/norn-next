@@ -339,6 +339,9 @@ pub(crate) struct ReloadCandidate {
     fingerprints: ActiveFingerprints,
     undeclarable: Option<String>,
     schema_absent: bool,
+    /// The config's top-level keys the parse passes over, for the
+    /// installation check to report as ignored.
+    ignored_config_keys: Vec<String>,
 }
 
 /// The schema a candidate is read from: its bytes and their fingerprint, and
@@ -412,8 +415,9 @@ impl ReloadCandidate {
         let config =
             norn_fs::read_if_present_and_hash(covered_root, Path::new(IN_VAULT_CONFIG_PATH))
                 .map_err(ReloadError::ConfigRead)?;
-        let parsed = VaultConfig::parse(config.as_ref().map(norn_fs::ReadAndHash::bytes))
-            .map_err(ReloadError::ConfigParse)?;
+        let (parsed, ignored_config_keys) =
+            VaultConfig::parse_reporting_ignored(config.as_ref().map(norn_fs::ReadAndHash::bytes))
+                .map_err(ReloadError::ConfigParse)?;
         let fingerprints = fingerprints(schema.fingerprint, config.as_ref());
         Ok(Self {
             schema_bytes: schema.bytes,
@@ -421,7 +425,13 @@ impl ReloadCandidate {
             fingerprints,
             undeclarable,
             schema_absent: schema.absent,
+            ignored_config_keys,
         })
+    }
+
+    /// The config's top-level keys this build's parse passes over, ascending.
+    pub(crate) fn ignored_config_keys(&self) -> &[String] {
+        &self.ignored_config_keys
     }
 
     /// Whether the candidate's schema is the empty file the vault's absent

@@ -114,6 +114,10 @@ use crate::reload::EngineConfigReceiver;
 /// derived directory.
 pub(crate) const SIDECAR_FILE: &str = "semantic.sqlite3";
 
+/// The engine name the semantic engine's config section is keyed by,
+/// `[engine.semantic]`: the one engine this composition registers.
+pub(crate) const SEMANTIC_ENGINE: &str = "semantic";
+
 /// One vault's engine, or the typed reason it is not running.
 enum Slot {
     /// The delivered section enables the engine and none is open yet. The
@@ -1810,7 +1814,7 @@ enum Retiring {
 
 impl EngineConfigReceiver for SemanticEngines {
     fn name(&self) -> &str {
-        "semantic"
+        SEMANTIC_ENGINE
     }
 
     /// Delivery validates the section and records what it asks for; it
