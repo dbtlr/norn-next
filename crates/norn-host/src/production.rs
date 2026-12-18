@@ -2888,13 +2888,6 @@ impl EntryOps for ProductionEntryOps {
             .map(|detail| UntrustedReason::schema_unreadable(detail.to_string()))
     }
 
-    /// The absent schema's advisory, where the controls the attachment serves
-    /// under read the default schema as absent, after the version change its
-    /// attach proceeded across where there was one; the shadow placement's, where
-    /// the fallback is in use; and one advisory per link the last walk of the
-    /// whole vault passed over, in path order. All are held on the
-    /// attachment, read when its controls and coverage were installed and when
-    /// a walk of the whole vault ran.
     fn version_transition(
         &self,
         attachment: &Self::Attachment,
@@ -2914,6 +2907,13 @@ impl EntryOps for ProductionEntryOps {
         crate::transition::prepare(&self.dirs, standing, Some(&self.build), request)
     }
 
+    /// The version change's advisory, where the attach proceeded across one;
+    /// the absent schema's, where the controls the attachment serves under
+    /// read the default schema as absent; the shadow placement's, where the
+    /// fallback is in use; and one advisory per link the last walk of the
+    /// whole vault passed over, in path order. All are held on the
+    /// attachment, read when its controls and coverage were installed and when
+    /// a walk of the whole vault ran.
     fn advisories(&self, attachment: &Self::Attachment) -> Vec<AttachmentAdvisory> {
         let schema_absent =
             attachment
@@ -3266,7 +3266,7 @@ impl EntryOps for ProductionEntryOps {
             registry.remove(&registration.name);
         })?;
         // The registry change is made, so the name's record goes with it.
-        crate::transition::forget(&self.dirs, &registration.name);
+        crate::transition::forget(&self.dirs, &registration.name, keep_state);
         Ok(())
     }
 

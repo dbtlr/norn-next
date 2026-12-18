@@ -3830,11 +3830,13 @@ The host's preparation revalidates each registration against the registry under 
 registration lock: a name no longer registered is `host/unknown-vault`, a name registered
 with other fields `host/registration-changed`, a root whose identity is not the one the
 request carries `vault/root-changed`, and nothing is written for any registration when one
-refuses. It derives each registration's `previous` build from the record's `activated`, or,
-where the record has none, from the build of the host answering the request; the stopped-host
-step has no such host, and records `previous` as unknown. `direction` compares the package
-versions of `previous` and `target` as semantic versions, and an unknown `previous` is
-`unknown`. An unavailable root on a `downgrade` or `unknown` transition without
+refuses. It derives each registration's `previous` build from the build of the host
+answering the request where one answers, since that is the build installed, so that build's
+own attach never takes the record for a third build's; otherwise from the record's
+`activated`; otherwise `previous` is unknown. Only the stopped-host step has no such host.
+`direction` compares the package versions of `previous` and `target` as semantic versions,
+and an unknown `previous` is `unknown`. An unavailable root on a `downgrade` or `unknown`
+transition without
 `--allow-offline` refuses as `host/transition-unapproved`, since the preparation, not the
 client, reads the record that decides the direction. It writes every `pending` record in one
 ledger mutation, keeping `activated`, and answers a `TransitionReceipt` naming each record it
@@ -3859,9 +3861,11 @@ record prepared for a replacement that never landed grants the build still insta
 nothing, and an explicit host that kept serving the old build attaches as before. A newer
 version arriving while a record is pending leaves the obligation standing: that build's
 guard runs, the consent is void for it, and an unavailable root stays dirty until a safe
-check supersedes it. An unregistration removes the registration's record, and a `vault set`
-refreshes its registration fields and voids its consent, each as its own ledger mutation
-under the registration lock, after the registry change it follows.
+check supersedes it. An unregistration removes the registration's record, except that one
+keeping the derived state keeps the activated build and drops the pending record, since the
+state it keeps is the activated build's; a `vault set` refreshes its registration fields and
+voids its consent. Each is its own ledger mutation under the registration lock, after the
+registry change it follows.
 
 **This build is the oldest downgrade destination.** A build before the ledger ignores it, so it
 cannot honor a dirty marker or withhold a discard. The downgrade flow refuses any destination
@@ -3890,7 +3894,7 @@ its path.
 | An attach (`norn-host`) | The registration's record, under the maintainer lock | `activated`, the registration fields and root identity, and removal of `pending` where this build may remove it, after a safe open |
 | Host startup, `vault status` and `doctor` (`norn-host`) | The file and each record, to report it | Nothing |
 | Preparation (`norn-host`, in a serving host or under `serve.lock`) | Every record it writes | `pending` and its consent, in one mutation |
-| Unregistration and `vault set` (`norn-host`) | The registration's record | Its removal, or its refreshed fields and voided consent, under the registration lock |
+| Unregistration and `vault set` (`norn-host`) | The registration's record | Its removal, or, keeping the derived state, its pending record's removal; or its refreshed fields and voided consent; under the registration lock |
 | The installation check (`norn-host`) | The file's mode, version, keys and bytes | Nothing |
 | `norn-client`, an installer, `norn-mcp`, `norn-serve` | Nothing | Nothing |
 

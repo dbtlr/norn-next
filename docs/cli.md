@@ -489,10 +489,12 @@ host running, it asks that host. A host of a build that cannot prepare is
 refused with `serve/host-unprepared` (exit 25), naming its build: stop that
 host and run the step again. Nothing is written in either refusal.
 
-It prints a receipt naming each vault, the build that last opened it and the
-direction of the change, and exits 0. An answer lost after the request was
-sent exits 7: check `norn vault status --vault NAME` before running the step
-again, which writes the same records. When it can neither take the channel
+It prints a receipt naming each vault, the build the change leaves and the
+direction of the change, and exits 0. The build the change leaves is the
+running host's, since that is the build installed; with no host running, it
+is the build that last opened the vault, or unknown where none has. An
+answer lost after the request was sent exits 7: check `norn vault status
+--vault NAME` before running the step again, which writes the same records. When it can neither take the channel
 lock nor reach a verified host it exits 1. `--format` applies with `--check`
 or `--prepare`, and the preparation flags only with `--prepare`.
 
@@ -510,7 +512,11 @@ runs the check's own judgment over that vault before it opens anything:
 - An `embeddings_discarded` vault is refused with `vault/transition-withheld`
   (`regeneration_unapproved`, exit 22) unless consent for that discard was
   prepared for this build. The remedies are an agent-assisted migration, or
-  `norn vault rebuild --vault NAME` approving the regeneration.
+  approving the regeneration with the installed build: run `norn serve
+  --check --format json > report.json`, then `norn serve --prepare --report
+  report.json --approve-regeneration NAME`, then restart the host so it opens
+  the vault again. This build has no `norn vault rebuild`; it arrives in a
+  later release.
 - A `blocked` vault is refused with `vault/transition-withheld` (`blocked`,
   exit 25), naming the file and the remedy. After repairing it, restart the
   host, or run `norn init --vault NAME`, which asks the host to open the vault

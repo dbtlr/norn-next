@@ -742,12 +742,12 @@ fn request(registrations: Vec<norn_wire::TransitionRegistration>) -> norn_wire::
     norn_wire::TransitionRequest::new(NEWER, registrations)
 }
 
-/// **A serving host prepares from the record's `activated`, and from its
-/// own build where the record has none**: the receipt names the previous
+/// **A serving host prepares from its own build, the build installed,
+/// whatever the record's `activated` says**: the receipt names the previous
 /// build and the direction, the pending record is written with `activated`
 /// kept, and nothing attaches.
 #[test]
-fn a_serving_host_prepares_from_the_recorded_build_or_its_own() {
+fn a_serving_host_prepares_from_its_own_build() {
     let case = Case::new("prepare-serving");
     let name = case.name();
     let (host, _) = case.host(THIS);
@@ -773,7 +773,7 @@ fn a_serving_host_prepares_from_the_recorded_build_or_its_own() {
     let mut downgrade = request(vec![described(&case)]);
     downgrade.target = OLD.to_string();
     let receipt = host.transition_prepare(&downgrade).unwrap();
-    assert_eq!(receipt.records[0].previous.as_deref(), Some(NEWER));
+    assert_eq!(receipt.records[0].previous.as_deref(), Some(THIS));
     assert_eq!(receipt.records[0].direction, Direction::Downgrade);
     let written = case.record().unwrap();
     assert_eq!(written.activated.as_deref(), Some(NEWER), "activated is kept");
@@ -781,9 +781,10 @@ fn a_serving_host_prepares_from_the_recorded_build_or_its_own() {
 }
 
 /// **The stopped-host step knows no answering build**: a record with no
-/// `activated` is prepared from an unknown build, in an unknown direction.
+/// `activated` is prepared from an unknown build, in an unknown direction,
+/// and one with an `activated` from that build.
 #[test]
-fn the_stopped_step_records_an_unknown_previous_build() {
+fn the_stopped_step_prepares_from_the_recorded_build_or_an_unknown_one() {
     let case = Case::new("prepare-stopped");
     let receipt = crate::transition::prepare(
         &case.dirs,
@@ -797,6 +798,17 @@ fn the_stopped_step_records_an_unknown_previous_build() {
     let pending = case.record().unwrap().pending.unwrap();
     assert_eq!(pending.previous, None);
     assert_eq!(pending.direction, Direction::Unknown);
+
+    case.arrange(|record| record.activated = Some(OLD.to_string()));
+    let receipt = crate::transition::prepare(
+        &case.dirs,
+        &[case.f.registration()],
+        None,
+        &request(vec![described(&case)]),
+    )
+    .unwrap();
+    assert_eq!(receipt.records[0].previous.as_deref(), Some(OLD));
+    assert_eq!(receipt.records[0].direction, Direction::Upgrade);
 }
 
 /// **Running preparation again with the same request writes the same
@@ -915,4 +927,87 @@ fn prepared_consent_lets_the_target_build_proceed_and_the_old_build_leaves_it() 
     let record = case.record().unwrap();
     assert_eq!(record.activated.as_deref(), Some(THIS));
     assert_eq!(record.pending, None, "the target consumed its record");
+}
+
+/// **The build serving when a record is prepared for its successor leaves
+/// that record**: preparation names the answering host's build as the
+/// previous one, so that build's own attach keeps the pending record even
+/// where the record says an older build activated the registration.
+#[test]
+fn the_serving_build_keeps_a_record_prepared_for_its_successor() {
+    let case = Case::new("prepare-successor");
+    let name = case.name();
+    case.arrange(|record| record.activated = Some(OLD.to_string()));
+    let (host, _) = case.host(THIS);
+    let mut asked = described(&case);
+    asked.regeneration_approved = true;
+    let receipt = host.transition_prepare(&request(vec![asked])).unwrap();
+    let pending = case.record().unwrap().pending;
+    assert!(pending.is_some());
+    ready(&host, &name);
+    assert_eq!(case.record().unwrap().pending, pending, "the serving build kept it");
+    assert_eq!(receipt.records[0].previous.as_deref(), Some(THIS));
+}
+
+/// **End to end across a successor**: a discard prepared with consent for a
+/// newer build by the host serving now survives that host's attach, and the
+/// newer build then attaches and proceeds.
+#[test]
+fn a_successor_proceeds_on_consent_its_predecessor_prepared() {
+    let case = Case::new("prepare-successor-consent");
+    let name = case.name();
+    case.foreign_sidecar();
+    let mut asked = described(&case);
+    assert_eq!(asked.class, Compatibility::EmbeddingsDiscarded);
+    asked.regeneration_approved = true;
+    case.arrange(|record| record.activated = Some(OLD.to_string()));
+    {
+        let (host, _) = case.host(THIS);
+        let receipt = host.transition_prepare(&request(vec![asked])).unwrap();
+        assert!(receipt.records[0].consent);
+        // This build's own attach discards nothing, so it is not withheld.
+        fs::remove_file(case.derived().join(SIDECAR_FILE)).unwrap();
+        ready(&host, &name);
+        assert_eq!(case.record().unwrap().activated.as_deref(), Some(THIS));
+    }
+    // The serving build embeds with another model than the target does.
+    case.foreign_sidecar();
+    let (newer, _) = case.host(NEWER);
+    ready(&newer, &name);
+    let record = case.record().unwrap();
+    assert_eq!(record.activated.as_deref(), Some(NEWER));
+    assert_eq!(record.pending, None, "the target consumed its record");
+}
+
+/// **An unregistration keeping the derived state keeps the activated
+/// build**: registering the name again under the same build runs no guard,
+/// so a model change the guard would withhold attaches as it always has.
+#[test]
+fn a_reregistration_after_keeping_state_runs_no_guard() {
+    let case = Case::new("transition-keep-state");
+    let name = case.name();
+    {
+        let (host, _) = case.host(THIS);
+        ready(&host, &name);
+        wait_until("the unregistration", lifecycle_budget(), || {
+            match host
+                .vault_unregister(&norn_wire::UnregisterParams::new(name.clone()).keeping_state())
+            {
+                Err(refusal) if refusal.code() == &ReasonCode::HostEntryHeld => {
+                    Observed::Pending("the entry is held".to_string())
+                }
+                answer => Observed::Met(answer),
+            }
+        })
+        .unwrap()
+        .expect("the unregistration keeping state");
+    }
+    assert_eq!(
+        case.record().and_then(|record| record.activated).as_deref(),
+        Some(THIS)
+    );
+    case.foreign_sidecar();
+    let (host, _) = case.host(THIS);
+    ready(&host, &name);
+    assert_eq!(host.ops().guard_cost(), CheckCost::default());
 }

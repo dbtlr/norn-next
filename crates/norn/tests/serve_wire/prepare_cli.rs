@@ -134,12 +134,12 @@ fn a_stopped_channel_is_prepared_under_the_lock_and_nothing_listens() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
-/// **A running host answers `transition_prepare`**: a vault another build
-/// last opened is prepared from that build, and one no build has activated
-/// from the answering host's own; the records are written while the host
-/// serves on, and its status reports them.
+/// **A running host answers `transition_prepare`**: every vault is prepared
+/// from the answering host's own build, the build installed, whether the
+/// ledger records another build as its last or none; the records are written
+/// while the host serves on, and its status reports them.
 #[test]
-fn a_running_host_prepares_from_the_recorded_build_or_its_own() {
+fn a_running_host_prepares_from_its_own_build() {
     let (fixture, served, port, bearer) = host("prepare-running", "");
     let notes = a_vault(&fixture, "notes");
     let other = a_vault(&fixture, "other");
@@ -170,8 +170,8 @@ fn a_running_host_prepares_from_the_recorded_build_or_its_own() {
     let target = receipt["target"].as_str().unwrap();
     let records = receipt["records"].as_array().unwrap();
     assert_eq!(records[0]["name"], "notes", "{receipt}");
-    assert_eq!(records[0]["previous"], OLD);
-    assert_eq!(records[0]["direction"], "downgrade");
+    assert_eq!(records[0]["previous"], target, "not the recorded build");
+    assert_eq!(records[0]["direction"], "same_version");
     assert_eq!(records[1]["name"], "other");
     assert_eq!(records[1]["previous"], target, "the answering host's build");
     assert_eq!(records[1]["direction"], "same_version");
@@ -179,7 +179,7 @@ fn a_running_host_prepares_from_the_recorded_build_or_its_own() {
     let status = status_json(&fixture, port, "notes");
     let transition = &status["status"]["transition"];
     assert_eq!(transition["activated"], OLD, "{status}");
-    assert_eq!(transition["pending"]["previous"], OLD);
+    assert_eq!(transition["pending"]["previous"], target);
     assert_eq!(transition["pending"]["target"], target);
     assert_eq!(served.terminate().0.code(), Some(0));
 }

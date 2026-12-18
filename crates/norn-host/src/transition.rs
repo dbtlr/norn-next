@@ -106,7 +106,7 @@ pub(crate) fn read_ledger(dirs: &ConfigDirs) -> Result<Ledger, TransitionPark> {
     transitions::read(dirs).map_err(|error| refused(dirs, &error))
 }
 
-fn ledger_path(dirs: &ConfigDirs) -> PathBuf {
+pub(crate) fn ledger_path(dirs: &ConfigDirs) -> PathBuf {
     dirs.config_dir().join(LEDGER_FILE)
 }
 
@@ -394,13 +394,21 @@ pub(crate) fn record_activation(
 }
 
 /// Remove an unregistered vault's record: its own ledger mutation, after the
-/// registry change it follows. A ledger that refuses the write leaves a
-/// record for a name nothing registers, which matches no later registration
-/// under the name, so its consent is void there.
-pub(crate) fn forget(dirs: &ConfigDirs, name: &VaultName) {
+/// registry change it follows. An unregistration that keeps the derived
+/// state (`keep_state`) keeps the record's activated build and root identity,
+/// since that state is still the activated build's, and drops only its
+/// pending record. A ledger that refuses the write leaves a record for a
+/// name nothing registers, which matches no later registration under the
+/// name, so its consent is void there.
+pub(crate) fn forget(dirs: &ConfigDirs, name: &VaultName, keep_state: bool) {
     #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
     let _ = transitions::mutate(dirs, |ledger| {
-        ledger.remove(name);
+        match ledger.get_mut(name) {
+            Some(record) if keep_state => record.pending = None,
+            _ => {
+                ledger.remove(name);
+            }
+        }
         Ok(())
     });
 }
@@ -477,9 +485,10 @@ fn confirmed<'a>(
 }
 
 /// The record preparation leaves of `record` for `confirmed`, prepared for
-/// `target`, and the receipt line naming it. `previous` is the record's
-/// `activated`, or, where it has none, the build of the host `answering`;
-/// the stopped-host step has none, and leaves it unknown.
+/// `target`, and the receipt line naming it. `previous` is the build of the
+/// host `answering`, the build installed, which its own attach must not take
+/// for a third build's; where no host answers, as in the stopped-host step,
+/// it is the record's `activated`, and otherwise unknown.
 fn prepared(
     target: &str,
     answering: Option<&str>,
@@ -491,9 +500,9 @@ fn prepared(
         registration,
         identity,
     } = confirmed;
-    let previous = record
-        .and_then(|record| record.activated.clone())
-        .or_else(|| answering.map(str::to_owned));
+    let previous = answering
+        .map(str::to_owned)
+        .or_else(|| record.and_then(|record| record.activated.clone()));
     let direction = previous
         .as_deref()
         .map_or(TransitionDirection::Unknown, |previous| {
@@ -649,8 +658,8 @@ fn unapproved(vaults: Vec<VaultName>) -> ErrorEnvelope {
 /// The stopped-host step of `norn serve --prepare`: the host's preparation over the
 /// registry file, run under `serve.lock`, which the caller holds, so no
 /// host serves the channel and none can change the registry meanwhile. No
-/// host answers, so a record that has no `activated` records `previous` as
-/// unknown.
+/// host answers, so `previous` is the record's `activated`, and unknown where
+/// the record has none.
 ///
 /// A registry this build cannot read is refused `host/registry-unwritable`,
 /// naming the file; nothing is written.
