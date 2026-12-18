@@ -166,6 +166,7 @@ class FeatureGraphTests(unittest.TestCase):
             f"norn-config v0.0.0 ({CRATES}/norn-config)|channel-live,test-support",
             f"norn-client v0.0.0 ({CRATES}/norn-client)|counters",
             f"norn-trust v0.0.0 ({CRATES}/norn-trust)|test-roots",
+            f"norn-client v0.0.0 ({CRATES}/norn-client)|test-roots",
         ]:
             with self.assertRaises(ContractError, msg=line):
                 build.check_features(tree(line), CRATES)

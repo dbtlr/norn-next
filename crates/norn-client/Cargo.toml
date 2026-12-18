@@ -40,6 +40,10 @@ sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 norn-config = { path = "../norn-config" }
+# Release authentication for `norn install`: a release is believed only after
+# its manifest signature, fields and archive bytes verify under the roots
+# compiled in there. The first edge to the crate (docs/architecture.md).
+norn-trust = { path = "../norn-trust" }
 # BuildIdentity and the hello v1 types, the reply's reading and the dialer's
 # comparison of an answer's facts with its connection.
 norn-wire = { path = "../norn-wire" }
@@ -51,6 +55,12 @@ norn-wire = { path = "../norn-wire" }
 # that pairs them with the host's counters route. `norn`'s `counters` feature
 # turns it on; shipped builds leave it off.
 counters = []
+# `norn install` reads disposable trust roots from `NORN_TEST_TRUST_ROOTS`
+# instead of the compiled-in production pins. Only test builds turn it on:
+# `norn`'s dev-dependency does, the feature-unification guard keeps it off a
+# default workspace build, and the release driver refuses any feature but the
+# live channel.
+test-roots = ["norn-trust/test-roots"]
 
 # The scratch directory the dialer's unit suite keeps a token file in. A
 # development edge: the allowlist does not describe it, and the architecture
@@ -59,6 +69,8 @@ counters = []
 # workspace already builds for `norn-serve`.
 [dev-dependencies]
 norn-config = { path = "../norn-config", features = ["test-support"] }
+norn-client = { path = ".", features = ["test-roots"] }
+norn-trust = { path = "../norn-trust", features = ["test-roots"] }
 norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
 norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }
 hyper = { version = "1.11", features = ["client", "http1", "server"] }

@@ -415,10 +415,10 @@ pub fn cli_path_of(verb: Verb) -> String {
     name.replace('_', "-")
 }
 
-/// The commands that serve no verb: the stdio MCP bridge and the
-/// machine-local generators. None of them is an MCP tool. `serve` is the
+/// The commands that serve no verb: the stdio MCP bridge, the machine-local
+/// generators and the installer. None of them is an MCP tool. `serve` is the
 /// host entry and `transition_prepare`'s command, as `serve --prepare`.
-pub const LOCAL_COMMANDS: [&str; 3] = ["mcp", "completions", "manpage"];
+pub const LOCAL_COMMANDS: [&str; 4] = ["mcp", "completions", "manpage", "install"];
 
 /// The commands the CLI must have: one per served verb, and the ones that
 /// run locally. `help` is not a command; a bare `norn` and `--help` serve it.

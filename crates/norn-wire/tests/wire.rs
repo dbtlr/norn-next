@@ -3365,6 +3365,7 @@ mod round_trip {
             work: vec![PlannedWork::DiscardEmbeddings {
                 reason: "another model".into(),
             }],
+            activated: None,
         }
     }
 

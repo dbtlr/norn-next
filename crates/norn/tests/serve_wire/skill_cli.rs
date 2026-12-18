@@ -18,7 +18,7 @@ const GUIDE: &str = "docs/cli.md";
 /// The root help's order of commands: the contract's job grouping. Read,
 /// change documents, set up and diagnose, registrations, host and bridge,
 /// credentials.
-const ROOT_ORDER: [&str; 22] = [
+const ROOT_ORDER: [&str; 23] = [
     "find",
     "search",
     "get",
@@ -41,6 +41,7 @@ const ROOT_ORDER: [&str; 22] = [
     "token",
     "completions",
     "manpage",
+    "install",
 ];
 
 /// A file of this repository, by its path from the root.
@@ -94,6 +95,14 @@ fn run_with_stdin(fixture: &Fixture, args: &[String], stdin: &str) -> Finished {
     }
 }
 
+/// The command of `words` that a parse-only run must not run: `serve`, the
+/// host itself, or `install`, which needs a release to install.
+fn unrun_command(words: &[String]) -> Option<&'static str> {
+    ["serve", "install"]
+        .into_iter()
+        .find(|command| words.iter().any(|word| word == command))
+}
+
 /// The words an example runs with. A `~/` path is under the sandbox's work
 /// directory, and any `--port` it names is replaced by `port`.
 fn words_of(fixture: &Fixture, example: &Example, port: &str) -> Vec<String> {
@@ -129,11 +138,12 @@ fn arrange_files(fixture: &Fixture) {
 
 /// Run `example` as far as the grammar: against a port nothing listens on,
 /// so no host answers. A line the grammar rejects exits 2 before any
-/// connection; a `serve` line gets `--vault`, which `serve` does not declare,
-/// so the grammar refuses it after reading the rest and nothing starts.
+/// connection; a `serve` or `install` line gets `--vault`, which neither
+/// declares, so the grammar refuses it after reading the rest and nothing
+/// starts or is installed.
 fn parse_only(fixture: &Fixture, example: &Example, port: &str) -> Finished {
     let mut words = words_of(fixture, example, port);
-    if words.iter().any(|word| word == "serve") {
+    if unrun_command(&words).is_some() {
         words.extend(["--vault".to_owned(), "parse-only".to_owned()]);
     }
     run_with_stdin(fixture, &words, &stdin_of(fixture, example))
@@ -189,14 +199,16 @@ fn every_command_line_in_the_skill_and_the_guide_parses_against_the_grammar() {
         );
         for example in &examples {
             let found = parse_only(&fixture, example, &port);
-            // `serve` ends with `--vault`, which it does not declare: the
-            // grammar reports the first fault in word order, so the refusal
-            // of `--vault` means every earlier word parsed.
-            let accepted = if example.args.iter().any(|word| word == "serve") {
+            // `serve` and `install` end with `--vault`, which neither
+            // declares: the grammar reports the first fault in word order, so
+            // the refusal of `--vault` means every earlier word parsed.
+            let accepted = if let Some(command) = unrun_command(&example.args) {
                 found.code == Some(2)
                     && (found.stderr.contains("Unknown option \"--vault\"")
                         || found.stderr.contains(r#"Unknown option \"--vault\""#))
-                    && found.stderr.contains("serve takes no --vault.")
+                    && found
+                        .stderr
+                        .contains(&format!("{command} takes no --vault."))
             } else {
                 found.code != Some(2)
             };
@@ -357,9 +369,9 @@ fn a_representative_skill_example_of_each_command_runs_on_a_disposable_host() {
 
     let graph = Graph::read(&fixture);
     assert_eq!(
-        RUN_ORDER.len() + 1,
+        RUN_ORDER.len() + 2,
         graph.commands.len(),
-        "every command but serve is walked"
+        "every command but serve and install is walked"
     );
     let examples = cli_graph::examples(&repo_file(SKILL));
     let before = |path: &str| std::fs::read(notes.join(path)).unwrap();

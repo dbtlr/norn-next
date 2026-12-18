@@ -1002,3 +1002,6 @@ mod prepare_cli;
 
 #[path = "serve_wire/rebuild_cli.rs"]
 mod rebuild_cli;
+
+#[path = "serve_wire/install_cli.rs"]
+mod install_cli;

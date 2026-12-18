@@ -44,6 +44,13 @@ libc = { workspace = true }
 norn-config = { path = "../norn-config", features = ["test-support"] }
 # Aligns `norn-fs` fault and test-support features with `cargo test --workspace`.
 norn-fs = { path = "../norn-fs", features = ["induced-failure", "test-support"] }
+# The installer suite runs this binary with disposable trust roots.
+norn-client = { path = "../norn-client", features = ["test-roots"] }
+norn-trust = { path = "../norn-trust", features = ["test-roots"] }
+# The installer suite signs disposable releases in process.
+ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519"] }
+getrandom = "0.4"
+sha2 = { workspace = true }
 # The parity suite reads the tools `norn-mcp` leaves off the MCP surface.
 norn-mcp = { path = "../norn-mcp" }
 norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
@@ -64,8 +71,9 @@ jsonschema = { version = "0.46", default-features = false }
 norn-host = { path = "../norn-host" }
 # Parent-side fixture generation stays outside the measured serving process.
 norn-fixtures = { path = "../norn-fixtures" }
-# The rebuild suites stand a sidecar another model wrote beside a vault, as a
-# build with another embedding model leaves one: the engine's own open writes
-# it, so the suites never spell its format.
+# The rebuild and installer suites stand a sidecar another model wrote beside a
+# vault, as a build with another embedding model leaves one, whose embeddings a
+# version change would discard: the engine's own open writes it, so the suites
+# never spell its format.
 norn-embed = { path = "../norn-embed" }
 norn-semantic = { path = "../norn-semantic" }

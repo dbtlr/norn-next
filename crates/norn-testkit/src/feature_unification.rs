@@ -39,6 +39,7 @@ pub const FORBIDDEN_SHIPPED_FEATURES: &[(&str, &str)] = &[
     ("norn-host", "evidence"),
     ("norn-testkit", "store-induced-failure"),
     ("norn-trust", "test-roots"),
+    ("norn-client", "test-roots"),
 ];
 
 /// Resolved `(package id -> set of feature lists)` from `cargo tree`.

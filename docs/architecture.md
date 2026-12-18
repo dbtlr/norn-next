@@ -42,6 +42,13 @@ obligation before switching, and clear it only after a safe open. An
 approval prepared for the next build is never used up by the build still
 serving. See [the first use after a version change](cli.md#the-first-use-after-a-version-change).
 
+An installer follows the same order. It believes a downloaded release
+only after its signature, manifest and archive bytes verify. Then the
+release's own executable runs the check and the host-owned preparation
+before it replaces a copy. A receipt records which copy the installer put
+where. It grants nothing to a vault, and the host never reads it. See
+[installing Norn](install.md).
+
 ## How a change travels
 
 ### A notification tells us where to look
@@ -128,7 +135,7 @@ never require a second parser in the database.
 | Crate | Owns | Earned by |
 |---|---|---|
 | `norn` (bin) | Assembles the client and server in one executable. | Keeps the two sides independent. |
-| `norn-client` | Command grammar, selection, confirmation and dispatch. | A local command can act as a genuine host client. |
+| `norn-client` | Command grammar, selection, confirmation, dispatch and the local installer. | A local command can act as a genuine host client. |
 | `norn-console` | Terminal rendering, prompts and diagnostics. | Reusable presentation without vault knowledge. |
 | `norn-serve` | Process lifetime, connections, authentication and HTTP routing. | Isolates network and process effects. |
 | `norn-mcp` | Translates between MCP and typed Norn operations. | Protocol changes stay outside vault logic. |
@@ -136,7 +143,7 @@ never require a second parser in the database.
 | `norn-host` | Coordinates registrations, trust, reads, planning, application and background work. | One owner can order competing work on a vault. |
 | `norn-fs` | Observes vault files, watches paths and publishes checked file changes. | Filesystem races and durability have one owner. |
 | `norn-text` | Reads and edits Markdown and frontmatter. | The same syntax governs extraction and rewriting. |
-| `norn-config` | Parses configuration and schemas and stores machine-local settings, registrations and credentials. | Configuration meaning stays independent of vault I/O. |
+| `norn-config` | Parses configuration and schemas and stores machine-local settings, registrations, credentials and installation receipts. | Configuration meaning stays independent of vault I/O. |
 | `norn-db` | Opens SQLite connections and handles database mechanics and damage. | Databases share one implementation of storage safety. |
 | `norn-store` | Defines the main projection, writes related facts together and answers indexed queries. | Queries and the schema they rely on evolve together. |
 | `norn-semantic` | Maintains and queries the separate vector index. | Costly results have their own lifetime and freshness. |
@@ -181,7 +188,7 @@ Written out, the permitted edges are exactly:
 | `norn-serve` | `norn-mcp`, `norn-host`, `norn-wire`, `norn-config` |
 | `norn-mcp` | `norn-wire` |
 | `norn-host` | `norn-store`, `norn-wire`, `norn-text`, `norn-fs`, `norn-embed`, `norn-config`, `norn-semantic` |
-| `norn-client` | `norn-wire`, `norn-console`, `norn-config` |
+| `norn-client` | `norn-wire`, `norn-console`, `norn-config`, `norn-trust` |
 | `norn-store` | `norn-wire`, `norn-db` |
 | `norn-semantic` | `norn-db`, `norn-store`, `norn-embed` |
 | `norn-config` | `norn-wire`, `norn-text` |

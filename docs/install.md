@@ -1,0 +1,243 @@
+# Installing Norn
+
+The one-time installer puts a verified release of `norn` in a directory you
+choose and records a receipt for that copy. It changes no shell file, creates
+no service and starts no host. This page covers installation, reinstallation,
+downgrades, recovery, GitHub Actions and the transition from the legacy line.
+
+## Install for your user
+
+Get the installer from an independently trusted, version-pinned path, such as
+a tagged checkout of this repository. The installer is
+`scripts/release/install.sh`. It needs `bootstrap-verify.sh` and the `trust/`
+pins beside it. A copy downloaded beside the release it installs proves
+nothing.
+
+```sh
+sh scripts/release/install.sh
+sh scripts/release/install.sh --version 0.51.0
+sh scripts/release/install.sh --bin-dir "$HOME/tools/bin"
+```
+
+| Option | Effect |
+|---|---|
+| `--version VERSION` | Install exactly this release. Without it, the installer resolves the latest stable release at the release origin. A version with `-nightly.` is a nightly. |
+| `--bin-dir DIR` | Install `norn` into `DIR`. The default is `~/.local/bin`. A missing directory is created. |
+| `--github-actions` | Append `DIR` to the file `GITHUB_PATH` names, so later workflow steps find this copy. |
+| `--replace-unmanaged` | Replace a `norn` at the destination that has no matching receipt. |
+| `--confirm-downgrade VERSION` | Confirm a return to this older latest stable release. |
+| `--allow-offline` | Approve marking vaults whose roots are unavailable, on a downgrade or a change from an unknown build. |
+| `--approve-regeneration NAME` | Approve the embeddings discard the check names for this vault. Give it once per vault. |
+
+Prerequisites are those of the [bootstrap verifier](release.md#bootstrap-verification),
+plus `curl`, `tar` with xz support, `uname` and `mktemp`.
+
+### What the installer does
+
+1. It selects the release: the exact `--version`, or the version that the
+   origin's latest stable release names. The version, class and target are
+   fixed before anything is downloaded.
+2. It downloads `norn-release-manifest`, `norn-release-manifest.sig` and
+   `norn-<target>.tar.xz` from that release.
+3. It runs `bootstrap-verify.sh`, which checks the signature under the pinned
+   roots, every manifest line and the archive's length and digest. A refusal
+   exits 10, and nothing is extracted or run.
+4. It lists the archive. Only the [allowed entries](release.md#archive-contents)
+   pass. It extracts only `norn` into a private temporary directory.
+5. It runs that executable as `norn install`. The executable authenticates
+   the release again under its own compiled-in roots and installs the archive's
+   executable, as the next section describes.
+
+The installer exits with the status of `norn install`. It exits 10 when the
+release does not verify, 64 on a usage error and 1 when a download or tool
+fails.
+
+### `norn install`
+
+`norn install` takes the release files as `--manifest`, `--signature` and
+`--archive`, the selected version as `--release`, the archive's `--target`,
+and the installer options above. The installer adds `--latest` when it
+resolved the latest stable release. You can run `norn install` yourself from an
+unpacked release.
+
+Whichever `norn` runs the command, the release it installs does the judging.
+After the release authenticates, `norn install` stages the archive's
+executable beside the destination and runs that staged executable for the
+installation check and the preparation. So a bare `norn install` that `PATH`
+resolves to the copy already installed checks the installation with the new
+release's readers, and the receipt and the prepared transition name the same
+build: the one the release's manifest names.
+
+Under the channel's installation lock, it does the following:
+
+1. It resolves an [interrupted replacement](#recover-an-interrupted-installation).
+2. It judges the destination: `norn` in the bin directory's canonical path,
+   so a directory reached through a link names the same copy and receipt. A
+   destination that is itself a link, a directory or any other non-file
+   refuses with exit 25. The installer never follows a redirected
+   destination or replaces a package manager's link.
+3. The staged release runs its own [installation check](cli.md#check-compatibility-before-a-version-change),
+   `serve --check`, over the installation it inherits. A blocked check exits
+   9 and carries the report. A check that cannot run or gives no report also
+   exits 9. A release whose executable reports another build than its
+   manifest names exits 10.
+4. It compares the requested version with the destination's receipt and with
+   the build that last opened each vault, as the check reports it. Neither a
+   new destination nor a version pin bypasses a [downgrade](#downgrades).
+5. The staged release [prepares the version change](cli.md#prepare-a-version-change)
+   for its own build, with `serve --prepare`, through the host that serves the
+   channel, or by itself when none does. It receives the report its check
+   gave and only the approvals given to `norn install`.
+6. It records the replacement, renames the staged executable into place and
+   writes the receipt.
+
+Every refusal before step 6 leaves the installed executable and its receipt
+as they were. With `--format json`, the report on stdout names the outcome
+(`installed`, `enrolled` or `unchanged`), the destination, release, build,
+target and digest, the replaced copy, the prepared transition, PATH advice,
+any `GITHUB_PATH` entry and a host still serving.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Installed, enrolled or unchanged. |
+| 2 | Usage error. |
+| 7 | The executable may be in place without its receipt. Run the installer again with the same release. |
+| 9 | The release's installation check blocks, or it cannot run. |
+| 10 | The release is not authenticated, or its executable is not the build its manifest names. |
+| 22 | A consent, confirmation or approval is missing, or a prepared report went stale. |
+| 25 | The destination or the installation state needs attention. |
+
+### PATH
+
+When the directory is not on `PATH`, the report prints the line to add to
+your shell's startup file, quoted for a POSIX shell:
+
+```sh
+export PATH='/home/me/my tools':"$PATH"
+```
+
+For Fish, run `fish_add_path '/home/me/my tools'`. The report also names the
+executable that `PATH` runs first when it is not the installed copy.
+
+### GitHub Actions
+
+`--github-actions` appends the destination directory to `GITHUB_PATH`, once.
+An install without it leaves `GITHUB_PATH` alone. Pin the version so the job
+reproduces:
+
+```yaml
+- name: Install norn
+  run: sh scripts/release/install.sh --version 0.51.0 --bin-dir "$RUNNER_TOOL_CACHE/norn" --github-actions
+- name: Use norn
+  run: norn --version
+```
+
+## Receipts and managed copies
+
+A receipt binds one copy to its owner, exact path, target, release and
+installed digest. Receipts live in `installations.toml` in the channel's config
+directory, beside the registry. The host never reads them, and a receipt
+grants nothing to any vault. `norn serve --check` reports the file. A file a
+later build wrote blocks the check, so a downgrade cannot strand it.
+
+A copy is managed only when the file at its path is a regular file with the
+receipt's owner and digest. A copied, moved or changed executable is
+unmanaged. The installer replaces an unmanaged copy only with
+`--replace-unmanaged`, and it never runs the copy to identify it. When the
+copy is unmanaged and no build is recorded for a registered vault's state, the
+installer refuses with exit 25. Install beside it with private directories
+instead, as [described below](#run-the-candidate-beside-legacy-norn).
+
+Running the installer again for the release already installed changes
+nothing. A manually unpacked copy with the same bytes is enrolled, and it
+gains a receipt without replacement. Another digest under a release a receipt
+already names is refused.
+
+## Downgrades
+
+The installer refuses a release older than the destination's receipt or the
+build that last opened a vault. A default install over a newer nightly is also
+a downgrade. The one exception is a return to the latest stable release, which
+needs these approvals:
+
+- `--confirm-downgrade VERSION` names that exact release. Without it, the
+  refusal shows the two versions, the affected vaults and their work, and the
+  command to run.
+- `--allow-offline` marks vaults whose roots are unavailable. Each one is
+  judged again when its root returns.
+- `--approve-regeneration NAME` approves an embeddings discard for one vault.
+
+No other flag gives these approvals. A version pin never approves a
+downgrade. Restart a running host or service after the replacement.
+
+## Recover an interrupted installation
+
+The installer records each replacement before the rename and confirms it
+after the receipt is written. It keeps the previous copy as `.norn.previous`
+beside the destination until then. When an installation stops partway, run
+the installer again. It compares the file at the destination with both
+recorded digests:
+
+- The new copy completes the receipt.
+- The old copy, or no file at all, abandons the replacement. The next
+  judgment treats an empty destination as a fresh install.
+- Any other file is reported with exit 25, and nothing changes. Inspect the
+  file, restore it from `.norn.previous` or remove it, then run the installer
+  again.
+
+## A host that is still running
+
+Installing an executable does not restart anything. A host that is already
+serving keeps serving its build, and the report says the change is pending
+its activation. Restart an explicitly started host or its service. The next
+command replaces an automatically started host. The new build judges each
+vault again at [its first use](cli.md#the-first-use-after-a-version-change).
+
+## The transition from legacy Norn
+
+Use one installer run for the transition. The old updater is not part of the
+supported transition.
+
+- When the destination holds the legacy executable, the installer refuses
+  until you pass `--replace-unmanaged`, and it never runs the old binary.
+- With another `--bin-dir`, the legacy installation stays where it is.
+- The installer never touches legacy caches, data or service units.
+
+### Run the candidate beside legacy Norn
+
+Keep the two installations apart until the candidate works for you:
+
+1. Install into its own directory, such as `--bin-dir "$HOME/norn-next/bin"`.
+2. Give every command private directories, so it shares no settings, tokens,
+   registrations or derived state with legacy Norn:
+
+   ```sh
+   export XDG_CONFIG_HOME="$HOME/norn-next/config" XDG_DATA_HOME="$HOME/norn-next/data"
+   export XDG_STATE_HOME="$HOME/norn-next/state" XDG_CACHE_HOME="$HOME/norn-next/cache"
+   ```
+
+3. Choose a port that legacy Norn does not use, in
+   `$XDG_CONFIG_HOME/norn/config.toml`:
+
+   ```toml
+   [endpoint]
+   port = 28481
+   ```
+
+4. Register a disposable copy of a vault, not the vault you work in.
+
+### Clean up legacy files by hand
+
+Norn never deletes legacy caches, and it never treats a directory as
+abandoned because of its name. When you no longer need legacy Norn:
+
+1. Identify its paths from its own configuration and documentation: the
+   executable, its cache and index directories, its settings and any service
+   unit.
+2. Confirm that the old host is not running and that no service starts it.
+3. Back up anything you might need again.
+4. Remove the files yourself.
+
+If legacy Norn and this build use the same directory name, `norn serve --check`
+refuses a file in a format it does not recognize. It does not read or rewrite
+the file. Move such a file aside after you back it up.

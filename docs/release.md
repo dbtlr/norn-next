@@ -156,6 +156,21 @@ A verifier refuses any other spelling: a carriage return, a missing final line f
 unknown, missing or repeated field, a second header, two spaces, fields out of order, an
 archive for an unknown target, two records for one target, or a missing target.
 
+### Release files and archive contents
+
+A release publishes the manifest as `norn-release-manifest`, its signature as
+`norn-release-manifest.sig`, and one `norn-<target>.tar.xz` per target, under
+`https://github.com/dbtlr/norn/releases/download/v<version>/`.
+
+#### Archive contents
+
+An archive holds the executable `norn` at its root and, optionally, only these
+other entries, each once: `LICENSE`, `norn.1`, the directory `completions/`, and
+`completions/norn.bash`, `completions/_norn` and `completions/norn.fish`. Every entry
+but the directory is a regular file. The installer and `norn install` each refuse
+an archive with any other name, a link, a duplicate or no `norn`, before anything
+from it runs.
+
 ### The signature
 
 The manifest's signature is an armored SSH signature (`ssh-keygen -Y sign` output,
@@ -268,8 +283,9 @@ sh bootstrap-verify.sh --class stable --version 0.49.0 --target x86_64-unknown-l
 It uses only the keys in the `trust/` directory beside it, checks the signature with
 `ssh-keygen -Y verify`, then every manifest line, then the archive's length and digest.
 It exits 0 when the release is verified, 2 when it refuses, and 64 on a usage error. It
-reads the archive's bytes and does nothing else with them. The installer, a later task,
-is planned to build on it.
+reads the archive's bytes and does nothing else with them. The one-time installer,
+`scripts/release/install.sh`, runs it before it extracts anything; see
+[installing Norn](install.md).
 
 The verifier must come from an independently trusted, version-pinned path, such as a
 tagged checkout of this repository. A copy downloaded beside the release it checks
@@ -287,8 +303,12 @@ Prerequisites:
 Tests use disposable Ed25519 identities, generated from fresh randomness when the test
 runs. No private key is committed. The test policy is built with
 `TrustPolicy::for_tests`, which compiles only with `norn-trust`'s `test-roots` feature.
-Only the crate's own tests enable that feature, and the release driver refuses a shipped
-graph that carries it. `cargo test -p norn-trust` runs every refusal through both
+Only test builds enable that feature: the crate's own tests, and `norn-client`'s
+`test-roots` feature, through which the installer suite's build of `norn install` reads
+disposable roots from `NORN_TEST_TRUST_ROOTS`, and runs as the build
+`NORN_TEST_BUILD_IDENTITY` names, so each disposable release's small script can
+run the check and the preparation as its manifest's build. The release driver refuses a shipped
+graph that carries either. `cargo test -p norn-trust` runs every refusal through both
 verifiers and an archive whose executable leaves a marker when it runs. A refused
 release is never extracted or run, and the destination keeps its bytes. CI runs this
 suite on Linux and macOS.

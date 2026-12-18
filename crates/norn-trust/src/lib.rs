@@ -26,16 +26,13 @@
 //! of the same format with `ssh-keygen -Y verify`, and this crate's tests hold
 //! the two to the same verdict on every fixture.
 //!
-//! # A dormant carrier
+//! # Its consumers
 //!
-//! Nothing in the shipped binary calls this crate yet, and no workspace crate
-//! depends on it. Its consumers are the installer (NORN-681), which must
-//! authenticate a package before it writes or runs anything, and
-//! `norn self-update` (NORN-682), which must do the same before it replaces an
-//! installed executable. Neither exists yet, so the call graph does not reach
-//! this crate; it lands first because both consumers, the bootstrap script and
-//! the publication workflow must agree on one format and one rejection set.
-//! Its tests are its seam until then.
+//! `norn install` (in `norn-client`) authenticates a release here before it
+//! writes or runs anything from it. `norn self-update` is the next consumer,
+//! and must do the same before it replaces an installed executable. The
+//! bootstrap script and the publication workflow agree with this crate on one
+//! format and one rejection set.
 //!
 //! # Production roots
 //!

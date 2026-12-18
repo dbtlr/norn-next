@@ -60,6 +60,7 @@ Each command has its own `-h` (options) and `--help` (constraints and examples).
 | `token revoke` | Credentials: revoke a token by label. |
 | `completions` | Local: print a Bash, Zsh or Fish completion script. |
 | `manpage` | Local: print the `norn(1)` manual page. |
+| `install` | Local: install a verified release of `norn` with a receipt. |
 
 ## Read
 
@@ -188,12 +189,14 @@ norn init --vault notes --yes
 norn doctor
 norn serve --check
 norn serve --prepare --report report.json
+norn install --manifest norn-release-manifest --signature norn-release-manifest.sig --archive norn-x86_64-unknown-linux-musl.tar.xz --release 0.51.0 --bin-dir ~/bin
 ```
 
 - `init` before registration: a preview (always for `--dry-run`, or with no terminal) exits 0, names the directory and suggested name, prints the exact next command and says the schema is not evaluated yet. Nothing is registered or written. `--yes` registers the directory under `--name` exactly, or the suggested name, then writes the starter and reports the name used. At a terminal it asks once; an empty answer exits 5 and changes nothing. The directory must exist.
 - `init` after registration: writes `.norn/schema.yaml` when none stands, from a plan you can preview. It never overwrites a schema. Next, turn the starter's commented field hints into declarations.
 - `serve --check` asks the binary you run whether it can take over this installation, using its own readers: run the new binary before a version change. It reads the settings, the token file's format, the registry, and each vault's root, schema, `.norn/config.toml` and derived-index metadata. It reads no notes, starts and asks no host, and changes nothing. Each vault is `compatible`, `lossless_work` (the index is rebuilt; embeddings kept), `embeddings_discarded`, `offline` or `blocked`, with the path and next step for each finding. It exits 0 when ready, 8 when a decision is needed (embeddings to discard or an offline root) and 9 when anything blocks.
 - `serve --prepare --report FILE` (`-` for stdin), run with the new binary after the user reviewed its `serve --check --format json` report, records the version change for that build's first use, through the running host or, with none, by itself. Approvals are explicit: `--approve-regeneration NAME` once per vault whose embeddings the report would discard, and `--allow-offline` to mark unavailable roots on a downgrade or on a change from an unknown build. Only pass them when the user approved. A stale report (`serve/report-stale`) means check again; `serve/host-unprepared` means the running host must be stopped first. It exits 0 with a receipt and 7 when the outcome is unknown: inspect `vault status` before running it again.
+- `install` is what the one-time installer (`scripts/release/install.sh`) runs after the bootstrap verifier accepted a release. It authenticates the release again, has the staged release's own executable run `serve --check` and the preparation (whichever `norn` started the command, so a bare `norn install` from `PATH` judges with the new release), and replaces `norn` in `--bin-dir` (default `~/.local/bin`) in one rename, with a receipt. It never edits shell files, creates no service and starts no host. Without user approval do not pass `--replace-unmanaged` (replace a copy with no matching receipt), `--confirm-downgrade VERSION` (the only way back, to the latest stable release), `--allow-offline` or `--approve-regeneration NAME`. Exits: 9 the release's check blocks or cannot run, 10 the release is not authenticated or its executable is not the build its manifest names, 22 a consent or confirmation is missing, 25 the destination needs attention, 7 run it again with the same release to resolve an interrupted replacement. See `docs/install.md`.
 - `doctor` checks the config directory, the token file, whether the auto-launched host's private log could be opened (the place to look after a failed command, whose stderr stays one line) and whether a verified host answers, then adds the registry report. It works with no host running, never starts one, takes no `--vault`, and exits 24 with the installation results plus the reason when the registry is unreachable.
 
 ## Manage registrations

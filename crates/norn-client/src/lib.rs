@@ -37,6 +37,7 @@ mod get;
 mod grammar;
 pub mod hello;
 mod init;
+mod install;
 mod links;
 mod manpage;
 mod mcp;
@@ -208,7 +209,7 @@ const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach 
 
 /// Why each command that selects no registered vault declares no `--vault`:
 /// the hint under Loom's unknown-option refusal, by command path.
-const NO_VAULT: [(&str, &str); 11] = [
+const NO_VAULT: [(&str, &str); 12] = [
     ("serve", "The host serves every registration."),
     ("mcp", mcp::NO_VAULT),
     ("doctor", doctor::NO_VAULT),
@@ -220,6 +221,7 @@ const NO_VAULT: [(&str, &str); 11] = [
     ("token revoke", token::NO_VAULT),
     ("completions", completions::NO_VAULT),
     ("manpage", manpage::NO_VAULT),
+    ("install", install::NO_VAULT),
 ];
 
 /// Name the command that refused `--vault` and say why, in both the human
@@ -486,7 +488,8 @@ pub fn run(
             An alias from [client.aliases] in the channel config.toml runs the command it names, \
             including any --yes it holds. \
             The completions and manpage commands print files generated from this command \
-            graph; they read no settings and start no host. \
+            graph; they read no settings and start no host. The install command puts a \
+            verified release in place with a receipt and starts no host. \
             Use --help after a command for examples.",
         )
         .examples([
@@ -535,11 +538,16 @@ pub fn run(
         .command(init::command(client()))
         .command(doctor::command(client()))
         .command(vault::command(client()))
-        .command(serve_command(check, prepare, status.clone()))
+        .command(serve_command(
+            Arc::clone(&check),
+            Arc::clone(&prepare),
+            status.clone(),
+        ))
         .command(mcp::command(client()))
         .command(token::command(client()))
         .command(completions::command())
-        .command(manpage::command());
+        .command(manpage::command())
+        .command(install::command(release, check, prepare, status.clone()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

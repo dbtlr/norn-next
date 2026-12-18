@@ -155,6 +155,12 @@ pub struct RegistrationCheck {
     pub compatibility: Compatibility,
     pub findings: Vec<CheckFinding>,
     pub work: Vec<PlannedWork>,
+    /// The build that last opened this registration safely, as the
+    /// transition ledger records it: the state's own identity, which an
+    /// installer compares a requested version with. Additive: absent where no
+    /// build has, and in a report written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated: Option<String>,
 }
 
 /// What the token file holds, never the tokens themselves.
@@ -201,6 +207,22 @@ pub enum LedgerFileState {
     Unread,
 }
 
+/// What the installations file holds: the receipts of the managed copies of
+/// the executable.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum InstallationsFileState {
+    /// The file reads, holding this many managed copies; an absent file reads
+    /// as none.
+    Read { copies: u64 },
+    /// The target refuses the file; a finding says why.
+    Refused,
+    /// The directories did not resolve, so the file was not read. Also what a
+    /// report written before the file existed reads as.
+    #[default]
+    Unread,
+}
+
 /// What the check made of the machine-level files.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct MachineCheck {
@@ -214,6 +236,10 @@ pub struct MachineCheck {
     /// reads as [`LedgerFileState::Unread`].
     #[serde(default)]
     pub ledger: LedgerFileState,
+    /// Additive: a report written before receipts existed has none, and
+    /// reads as [`InstallationsFileState::Unread`].
+    #[serde(default)]
+    pub installations: InstallationsFileState,
     pub findings: Vec<CheckFinding>,
 }
 
@@ -301,6 +327,7 @@ mod tests {
             tokens: TokenFileState::Absent,
             registry: RegistryFileState::Read { registrations: 0 },
             ledger: LedgerFileState::Read { records: 0 },
+            installations: InstallationsFileState::Read { copies: 0 },
             findings,
         }
     }
@@ -316,6 +343,7 @@ mod tests {
             compatibility,
             findings: Vec::new(),
             work: Vec::new(),
+            activated: None,
         }
     }
 
