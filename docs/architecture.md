@@ -1922,7 +1922,7 @@ authoritative mapping of invariant to mechanism is the harness's code, not this 
     families), tags — is read and written through `norn-text`. A second interpretation of
     document text anywhere else is a defect.
 11. **Machine-local state has one owner.** `norn-config` owns config-directory bytes —
-    registry file, bearer token file, the machine settings file `config.toml`, the channel
+    registry file, transition ledger, bearer token file, the machine settings file `config.toml`, the channel
     lock, endpoint conventions — and the channel state directory's auto-launched host log,
     and every read and write of them flows through its API,
     with one named exception: an external MCP client reads the token file's secret
@@ -1930,8 +1930,8 @@ authoritative mapping of invariant to mechanism is the harness's code, not this 
     an implementation detail. Registry *semantics* (the serving set and its mutation verbs)
     stay host-side; config owns shape and storage. The shared dependency is not a channel:
     client–host coordination still flows only over loopback HTTP. Config's API splits along
-    that seam — the **registry surface is host-only**, which a crate edge cannot express and
-    which therefore carries a named symbol lint, while the **machine surface is shared**:
+    that seam — the **registry surface and the transition ledger surface are host-only**, which a
+    crate edge cannot express and which therefore each carry a named symbol lint, while the **machine surface is shared**:
     the endpoint, which `norn-config` resolves for host and client alike from the channel
     default or `config.toml`'s `[endpoint]`, with no endpoint file and no discovery
     handshake; `config.toml` itself, whose `[endpoint]` and `[serve]` the host reads and
@@ -2026,6 +2026,7 @@ cannot tell a signature crossing the seam from legitimate test and helper use. T
 - no SQLite connection opened outside `norn-db`
 - `std::fs` disallowed workspace-wide
 - no `norn-config` registry-surface use outside `norn-host`
+- no `norn-config` transition-ledger use outside `norn-host`
 - no `norn-fs` write entry point — `stage`, `publish`, `confirm_landed`, `confirm_staged`, `discard`,
   `remove_empty_folders` — outside the one applier (invariant 4)
 - no direct stdout writes outside `norn-console`
@@ -2040,10 +2041,10 @@ live, and are kept accurate as effects are added — they are not the enforceabl
 enforceable ruleset is the harness's code**; a site missing from a table is a gap in the
 table, and a site the ruleset rejects is rejected whatever the table says.
 
-The other three configured rules carve out narrowly, and that fact is the whole map: the
+The other four configured rules carve out narrowly, and that fact is the whole map: the
 SQLite rule's one carve-out is the connection `norn-db` opens, which is the seam the rule
-exists to keep to one place; the registry rule's are in `norn-config`'s own suite, which
-exercises the surface the rule reserves to `norn-host`; and the write-kernel rule's are the
+exists to keep to one place; the registry and ledger rules' are in `norn-config`'s own suite, which
+exercises the surfaces those rules reserve to `norn-host`; and the write-kernel rule's are the
 applier's staging and publishing functions in `norn-host`, the applier's own suite where a
 case drives the kernel directly, and `norn-fs`'s own suites, which exercise the kernel the
 rule reserves to the applier.
@@ -2703,16 +2704,17 @@ one-sentence summary, and params schema. Read effects agree with the wire route'
 read lane; previews remain on the mutation lane while advertising read-only effects.
 
 `norn-mcp::ToolList::derive(served)` walks `Verb::ALL` in order, excluding verbs
-the wire route does not serve. **The token commands are the one named exception to
-the served-verb rule:** `token_add`, `token_list` and `token_revoke` are served on the
-native wire route and never derived as tools (`norn_mcp::NATIVE_ONLY`), whatever set
-`derive` is handed, so that credential management is not offered to every MCP client
-as a tool. They are absent from `tools/list`
+the wire route does not serve. **The token commands and transition preparation are the
+named exceptions to the served-verb rule:** `token_add`, `token_list`, `token_revoke` and
+`transition_prepare` are served on the native wire route and never derived as tools
+(`norn_mcp::NATIVE_ONLY`), whatever set `derive` is handed, so that credential management
+is not offered to every MCP client as a tool, and preparing a version change stays with the
+build that is to be installed ([Version transitions and first use](#version-transitions-and-first-use)). They are absent from `tools/list`
 in both revisions, and a `tools/call` naming one resolves no tool and is answered as an
 unknown tool, `-32602` at 200, before anything is dispatched; a stdio bridge that
 forwards to this endpoint inherits both. This is not an access rule: every stored
-bearer is equal on the native route, so a client that holds one can send these three
-requests there. The exception is these three names, not a
+bearer is equal on the native route, so a client that holds one can send these four
+requests there. The exception is these four names, not a
 rule about administrative verbs: the registry verbs keep their tools, and native-route
 permissions are unchanged. Each mode verb is followed immediately by its
 `_preview` tool. The base tool fixes apply mode; the preview fixes preview mode.
@@ -3401,6 +3403,10 @@ The precondition does not change the selection used for retained count cursors.
   through `norn-config`. `token_list` runs on the read pool; `token_add` and `token_revoke`
   run on the mutation pool under no vault's turn, since the token file's own lock
   serializes them, and are answered `serve/outcome-unknown` at the drain bound.
+  `transition_prepare`, also installation-scoped and native-only, is not among them: it is
+  routed to `norn-host`'s preparation like any verb, runs on the mutation pool under no
+  vault's turn, since the registration lock and the ledger's own lock serialize it, and is
+  answered `serve/outcome-unknown` at the drain bound.
 - **A path that names no served verb**, another method on the route, and any other path
   behind the bearer are 404 `serve/unknown-verb`. A body that does not parse as the verb's
   params is 400 `serve/bad-request`, and nothing is dispatched.
@@ -3622,7 +3628,8 @@ mints no token and returns no secret, takes over or drains no host, starts no wa
 activates no config and opens no database writably: no heal, no migration, no rebuild, and
 no write-ahead log or shared-memory file that was not already there. It reads no Markdown
 body and computes no embedding. It writes no transition record; preparing a version change
-is a separate, host-owned step that revalidates what this reported.
+is a separate, host-owned step that revalidates what this reported
+([Version transitions and first use](#version-transitions-and-first-use)).
 
 **Where it runs.** `norn-client` parses `serve --check` with the global `--config` and
 `--port` and `serve`'s own `--format`. The composition root hands the `serve` command one **check
@@ -3677,9 +3684,10 @@ coverage, which the check does not start; a moved order is a lossless rebuild at
 the check can understate lossless work and never misses loss.
 
 **On the machine**, a settings file that does not read, serving settings the host cannot
-use, and a token or registry file this build refuses — a mode open to others, a format
-version ahead of this build, bytes that do not parse — block, each naming its path and the
-remedy. An absent settings file, token file or registry is the normal first-run state.
+use, and a token file, registry or transition ledger this build refuses — a mode open to
+others, a format version ahead of this build, bytes that do not parse — block, each naming
+its path and the remedy. An absent settings file, token file, registry or ledger is the
+normal first-run state.
 
 **The process output** is the report on stdout in the requested format, and nothing on
 stderr once the check has run. The report names the target build identity, the verdict,
@@ -3690,6 +3698,150 @@ would be discarded or a root is offline; 9 when a machine or registration findin
 A usage error exits 2. Format evolution follows the project's development rule: prefer
 additive, compatible changes, and the first incompatible change ships a tested lossless
 reverse step or documents why a downgrade must stop.
+
+### Version transitions and first use
+
+**No registration is opened lossily by a build that has not judged it.** The installation
+check is a snapshot taken before an executable is replaced; this section is what holds
+across the replacement, the restart and the first use after it. The host owns it end to
+end: it writes one machine file, the **transition ledger**, decides every transition, and
+is that file's only reader and writer. The installer and the CLI never read or write the
+ledger or the registry, and a receipt or file an installer drops grants nothing.
+
+**The ledger.** `transitions.toml` in the channel's config directory, beside the registry,
+mode `0600`, written through `norn-config`'s one locked mutation (its own
+`.transitions.toml.lock`, the atomic rename and both fsyncs) and read under the same 1 MiB
+cap. It carries `version = 1` and one table per registration name, `[vaults.<name>]`:
+
+| Key | Holds |
+|---|---|
+| `root`, `schema_source`, `watch` | The registration the record was written for, field for field as the registry spells it. |
+| `root_identity` | The root's identity when the record was written; absent where the root was unavailable. |
+| `activated` | The build identity that last opened this registration safely. Absent until one has. |
+| `pending` | A prepared transition, present only between preparation and the safe activation that consumes it: `previous` and `target` build identities, `direction` (`upgrade`, `downgrade` or `same_version`), the class the target's check reported, and `offline = true` where the root was unavailable when it was prepared. |
+| `pending.consent` | Regeneration consent for this registration only: the target build, the root identity and the discard the report named. Absent where none was given. |
+
+A record matches its registration when the three registration fields are equal; a record
+for another root, another schema source or another watch setting describes something else
+and is void, and so is its consent. Consent is never moved to another root: an absent root
+identity, or one that differs from the root's identity now, voids it. A ledger file this
+build refuses — a `version` above 1, a key under `pending` this build does not read, a mode
+open to others, bytes that do not parse — parks every registration under
+`host/transition-ledger-refused`, naming the path and the remedy; the host still starts,
+answers status, doctor and the token verbs, and opens nothing. An absent ledger is the
+normal state before any build has activated a vault.
+
+**When the guard runs.** An attach, after it takes the vault's maintainer lock and before it
+opens the main store, reads the registration's record. Where `activated` equals this build
+and the record matches, nothing else happens: a restart of the same build costs one ledger
+read per attach and no write. Otherwise — another build activated it, no build has, the
+record does not match, or a `pending` record stands — the attach runs the guard. Only a
+version change triggers it. A model or engine change the user makes in the vault's own
+config is not a transition, and the attach treats it as it always has. Every path that
+opens a registration is an attach, so the guard covers startup, the first demand, early
+reads, background work, MCP and the CLI alike; nothing is served from the registration,
+early or otherwise, before the guard has decided.
+
+**What the guard decides.** It runs the installation check's own judgment over this one
+registration, under the maintainer lock, with this build's readers, so a judgment made
+before the replacement is never trusted at the moment of the open:
+
+| Class now | The attach |
+|---|---|
+| `compatible`, `lossless_work` | Proceeds. Where another build activated it, the attachment carries a `version_transition` advisory naming that build, this build, the direction and the planned work; compatible embeddings are kept and reconciled by model and input hash. |
+| `embeddings_discarded` | Proceeds only with consent that still matches: a `pending` record whose `target` is this build, a matching record, an equal root identity and the same discard. Otherwise the entry parks under `vault/transition-withheld` (`regeneration_unapproved`), naming the discard and the two ways on: agent-assisted migration, or `norn vault rebuild --vault NAME` with regeneration approval. |
+| `offline` | Fails as an attach over an unavailable root fails. The ledger is untouched, so the obligation stands until the root returns and a later attach runs the guard again. |
+| `blocked` | Parks under `vault/transition-withheld` (`blocked`), carrying the check's findings: the cause, the path and the remedy. A rebuild cannot repair unreadable authored config, so the remedy names the migration. |
+
+Proceeding records the activation: once the main store has opened under this build, one
+ledger mutation sets `activated` to this build, refreshes the three registration fields and
+the root identity, and removes `pending`. Nothing has published yet when it lands; a crash
+before it leaves the obligation, so the next attach runs the guard again, and a crash after
+it leaves a store this build already wrote. A failed open, a park and an unavailable root
+record nothing. Each guarded attach is serialized by the maintainer lock and the entry's
+normal lifecycle, so a withheld or blocked registration holds back no other: its peers
+attach and serve as before.
+
+**Preparation.** `norn serve --prepare --report FILE` is the host-owned step a version change
+runs after the operator has reviewed `serve --check`'s report and before the executable is
+replaced. It is entered by the composition root like the check, from the build that is to
+be installed. It reads the report (`-` reads stdin), runs the check again with its own
+readers and refuses with `transition/report-stale` where any registration's identity, class
+or planned work differs from the report, so an approval binds only what was shown. It then
+builds one typed `TransitionRequest`: the target build, and for each registration its
+fields, root identity, class, and the approvals the flags grant. `--allow-offline` approves
+marking unavailable roots dirty for a downgrade; an upgrade marks them without approval and
+says so. `--approve-regeneration NAME`, once per vault, approves the discard the report
+names for that vault. No other flag, and no `--yes` or `--force`, approves regeneration. A
+request that leaves a `blocked` registration, an unapproved discard or an unapproved
+downgrade over an unavailable root refuses before anything is sent, and the report says
+which.
+
+The request goes to whichever host owns the channel, and never to two:
+
+1. **Try `serve.lock`.** Taken: no host serves the channel. The step runs the host's
+   preparation in this process under the lock — the registry read, each record revalidated,
+   one ledger mutation — then frees the lock and exits. It binds no port, mints no token,
+   starts no watcher, attaches nothing and opens no database.
+2. **The lock is held.** The step dials the endpoint with the start's dial bound and its
+   verification. A verified `serving` host gets `transition_prepare` with the request, behind
+   the bearer. A verified `draining` host, or no verified answer, is polled as a start polls,
+   trying the lock again each time, within the release bound; when the bound passes, it
+   refuses as a start does in step 4 of [the start](#the-start-the-takeover-and-the-launch-race),
+   naming what it observed.
+3. **A host that does not know the verb** answers `serve/unknown-verb`. The step refuses with
+   `transition/host-unprepared`, naming the running build and telling the operator to stop
+   that host and run the step again; nothing is written.
+
+The host's preparation revalidates each registration against the registry under the
+registration lock: a name no longer registered or registered with other fields is
+`host/registration-changed`, another root identity `vault/root-changed`, and nothing is
+written for any registration when one refuses. It writes every `pending` record in one
+ledger mutation, keeping `activated`, and answers a `TransitionReceipt` naming each record it
+wrote. Preparation judges no format: it confirms that the report describes the registrations
+that stand, so a host of an older build that knows the verb can prepare for a newer one
+without reading its formats. A receipt lost to a timeout or a dropped connection is
+`serve/outcome-unknown`, exit 7: the operator inspects `vault status` before running the step
+again. Running it again with the same report writes the same records.
+
+**What a prepared record grants.** Only a build equal to its `target` reads its consent, so a
+record prepared for a replacement that never landed grants the build still installed
+nothing, and an explicit host that kept serving the old build attaches as before. A newer
+version arriving while a record is pending leaves the obligation standing: that build's
+guard runs, the consent is void for it, and an unavailable root stays dirty until a safe
+check supersedes it. An unregistration removes the registration's record, and a
+`vault set` that changes the root clears it, in the same registry mutation that discards the
+derived state.
+
+**This build is the oldest downgrade destination.** A build before the ledger ignores it, so it
+cannot honor a dirty marker or withhold a discard. The downgrade flow refuses any destination
+older than the first build that reads ledger version 1, and every later ledger version keeps a
+reader of version 1's guard in each build that may be downgraded to.
+
+**Reporting without an attach.** `vault status` carries each registration's `transition`: the
+activated build, and a pending record's previous and target builds, direction, offline marker
+and whether consent stands. A parked registration publishes its `vault/transition-withheld`
+refusal as any park does, and a proceeding one carries its `version_transition` advisory.
+`doctor` names a registration with a pending record, an offline marker or a withheld park as
+wanting attention, and names a refused ledger as a machine finding. Human clients see a
+refusal on stderr, as every refusal is shown; machine clients read the same facts in the
+status and doctor reports, never inside a protocol frame. The installation check classifies
+the ledger beside the registry and the token file: absent, readable, or refused for its mode,
+version or bytes, each refusal naming its path.
+
+**Who touches the ledger:**
+
+| Actor | Reads | Writes |
+|---|---|---|
+| An attach (`norn-host`) | The registration's record, under the maintainer lock | `activated`, the registration fields and root identity, and removal of `pending`, after a safe open |
+| Preparation (`norn-host`, in a serving host or under `serve.lock`) | Every record it writes | `pending` and its consent, in one mutation |
+| Unregistration and `vault set --root` (`norn-host`) | — | Removal or clearing of the registration's record, inside the registry mutation |
+| The installation check (`norn-host`) | The file's mode, version and bytes | Nothing |
+| `norn-client`, an installer, `norn-mcp`, `norn-serve` | Nothing | Nothing |
+
+`norn-serve` passes `transition_prepare` and the stopped-host step to `norn-host`, which alone
+calls `norn-config`'s ledger surface; like the registry surface, that surface is host-only
+and carries a symbol lint.
 
 ### Stopping
 
