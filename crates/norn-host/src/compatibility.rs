@@ -106,7 +106,13 @@ fn judge_installation(
             records: ledger.records().count() as u64,
         },
         Err(error) => {
-            findings.push(machine_refusal(crate::transition::LEDGER_SUBJECT, &error));
+            findings.push(
+                machine_refusal(crate::transition::LEDGER_SUBJECT, &error).at(
+                    crate::transition::ledger_path(dirs)
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            );
             LedgerFileState::Refused
         }
     };

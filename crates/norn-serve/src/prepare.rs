@@ -570,4 +570,40 @@ mod tests {
         }
         assert!(blocked(&report(Vec::new(), Vec::new())).is_none());
     }
+
+    /// A ledger this build refuses is named by its path, in the check's
+    /// finding and in the refusal the step answers with.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: a ledger open to others.
+    fn a_refused_ledger_is_named_by_its_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = norn_testkit::scratch::Scratch::new("norn-serve-prepare-ledger-path");
+        let dirs = ConfigDirs::new(scratch.join("config"), scratch.join("data")).unwrap();
+        let config = dirs.config_dir();
+        std::fs::create_dir_all(config).unwrap();
+        std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ledger = config.join("transitions.toml");
+        std::fs::write(&ledger, "version = 1\n").unwrap();
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path = ledger.to_string_lossy().into_owned();
+
+        let report = norn_host::check_installation("0.2.0+b", &dirs, Vec::new());
+        let finding = report
+            .machine
+            .findings
+            .iter()
+            .find(|finding| finding.subject == "transition ledger")
+            .unwrap_or_else(|| panic!("the ledger is refused: {:?}", report.machine));
+        assert_eq!(finding.path.as_deref(), Some(path.as_str()));
+        match blocked(&report) {
+            Some(Prepared::Refused(refusal)) => assert_eq!(
+                refusal.detail(),
+                &ErrorDetail::transition_ledger_refused(
+                    path,
+                    finding.remedy.clone().unwrap_or_default()
+                )
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
 }
