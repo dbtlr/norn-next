@@ -646,7 +646,7 @@ fn unapproved(vaults: Vec<VaultName>) -> ErrorEnvelope {
     )
 }
 
-/// The stopped-host step of `norn serve --prepare`: [`prepare`] over the
+/// The stopped-host step of `norn serve --prepare`: the host's preparation over the
 /// registry file, run under `serve.lock`, which the caller holds, so no
 /// host serves the channel and none can change the registry meanwhile. No
 /// host answers, so a record that has no `activated` records `previous` as
