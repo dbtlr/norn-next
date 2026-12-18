@@ -3725,7 +3725,7 @@ cap. It carries `version = 1` and one table per registration name, `[vaults.<nam
 
 | Key | Holds |
 |---|---|
-| `root`, `schema_source`, `watch` | The registration the record was written for, field for field as the registry spells it. |
+| `root`, `schema_source`, `poll_backend` | The registration the record was written for, field for field as the registry spells it. |
 | `root_identity` | The root's identity when the record was written; absent where the root was unavailable. |
 | `activated` | The build identity that last opened this registration safely. Absent until one has. |
 | `pending` | A prepared transition, present from preparation until the safe activation that consumes it: `previous` and `target` build identities, `direction` (`upgrade`, `downgrade`, `same_version` or `unknown`), the class the target's check reported, and `offline = true` where the root was unavailable when it was prepared. |
