@@ -297,6 +297,39 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
             ErrorDetail::token_file_unwritable("read-only"),
             S::INTERNAL_SERVER_ERROR,
         ),
+        (
+            ErrorDetail::transition_ledger_refused(
+                "/config/transitions.toml",
+                "move the file aside",
+            ),
+            S::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            ErrorDetail::transition_withheld(
+                VaultName::new("notes").unwrap(),
+                norn_wire::TransitionWithheld::regeneration_unapproved("another model", Vec::new()),
+            ),
+            S::CONFLICT,
+        ),
+        (
+            ErrorDetail::transition_withheld(
+                VaultName::new("notes").unwrap(),
+                norn_wire::TransitionWithheld::blocked(Vec::new()),
+            ),
+            S::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            ErrorDetail::transition_unapproved(vec![VaultName::new("notes").unwrap()]),
+            S::CONFLICT,
+        ),
+        (
+            ErrorDetail::report_stale("the report names another build"),
+            S::CONFLICT,
+        ),
+        (
+            ErrorDetail::host_unprepared("0.1.0+aaaaaaaa"),
+            S::INTERNAL_SERVER_ERROR,
+        ),
     ]
 }
 
