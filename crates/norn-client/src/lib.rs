@@ -201,8 +201,9 @@ const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach 
     running, by itself; it serves nothing. It refuses a report another build made or that no \
     longer describes the vaults, a blocked report, and an embeddings discard without \
     --approve-regeneration NAME for that vault. --allow-offline approves marking unavailable \
-    roots on a downgrade. It exits 0 with a receipt, 7 when the outcome is unknown, and 1 \
-    when no host could be reached; a refusal exits by its class. \
+    roots on a downgrade or on a change from an unknown build. It exits 0 with a receipt, 7 \
+    when the outcome is unknown, and 1 when no host could be reached; a refusal exits by its \
+    class. \
     See norn --help for global options.";
 
 /// Why each command that selects no registered vault declares no `--vault`:

@@ -30,8 +30,10 @@
 //!
 //! # What a rewrite preserves
 //!
-//! A key this build does not model survives a rewrite at the top level and
-//! inside a record, as the registry's do. Comments and key order do not.
+//! A key this build does not model survives a rewrite at the top level, as
+//! the registry's do. Inside a record it survives an edit made in place, as
+//! preparation and `vault set` make, but not an activation, which writes the
+//! record anew ([`Ledger::insert`]). Comments and key order do not survive.
 //!
 //! # The file
 //!
