@@ -2457,13 +2457,12 @@ fn one_apply(
 }
 
 /// **Every read shape through a live hold reads no vault document, and costs
-/// the same at both scales.** Five read shapes (count-by-field, suffix / stem
-/// resolve, links-to,
-/// findings-for-path and full-text match; its predicate + sort + page is the
-/// find [`a_bounded_find_costs_the_same_at_both_scales`] holds), and two read
-/// verbs beside them, are each asked through the host verb a client's request
-/// reaches, over `ambiguous` (300 documents) and `realistic` (2000), each with
-/// the same planted neighborhood beside the generated tree ([`plant`]).
+/// the same at both scales.** Exercise count-by-field, suffix and stem
+/// resolution, links-to, findings-for-path, full-text match, get and describe
+/// through the host. Both `ambiguous` (300 documents) and `realistic` (2000)
+/// have the same planted neighborhood beside the generated tree ([`plant`]).
+/// [`warm_requests_under_a_live_attachment_finish_at_zero`] covers the
+/// paged find through a live attachment.
 ///
 /// Each shape is held in the form its verb's contract makes flat, and bounded
 /// by construction:

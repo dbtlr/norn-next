@@ -106,6 +106,11 @@ named `tag` and `--eq fields:x` for the reserved name `fields`. Use `--where`
 for names containing a colon. Only `--where` reads brackets as a list.
 For `set` and `repair`, use explicit filters such as `--eq` and `--where`.
 
+`--tag` matches a complete tag name, ignoring case. Omit the leading `#`.
+For a document tagged only `#Area/Work`, use `--tag area/work`. The parent
+filter `--tag area` misses that document, unlike
+[Obsidian’s nested tag search](https://help.obsidian.md/tags#Nested%20tags).
+
 Use `--col field:body` for a frontmatter field named `body`. The built-in
 `--col body` selects document text. When a body or nested collection is
 truncated, the human view shows its full size.

@@ -397,8 +397,8 @@ impl Decided {
 /// classification below holds every kind the registry advertises to exactly one
 /// of this list and [`KINDS_NO_CAUSE_CARRIES`]; and the scope agreement beside
 /// it holds each cause to a kind that stands where that cause leaves a row or
-/// leaves none. A cause minted under a kind an older cause already carries is
-/// reached by neither check. Review additions to the cause lists explicitly.
+/// leaves none. None of these checks catches a new cause that reuses an
+/// existing kind. Review additions to `CAUSES` explicitly.
 const CAUSES: [Cause; 18] = [
     Cause::Undecodable(Undecodable::PathBytes),
     Cause::Undecodable(Undecodable::PathSpelling),

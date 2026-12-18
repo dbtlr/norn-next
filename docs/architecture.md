@@ -154,10 +154,13 @@ never require a second parser in the database.
 ### Dependency allowlist
 
 The [architecture gate](../crates/norn-testkit/tests/architecture.rs)
-compares direct workspace dependencies with this table. Review still
-decides whether a crate uses that access for its intended purpose.
-For example, the host can direct changes to the main store, while the
-semantic engine can only read its feed.
+checks this table against Cargo’s direct **normal dependencies** between
+workspace crates. Development dependencies are outside the table. Build
+dependencies between members are forbidden.
+
+Review still decides whether a crate uses its access for the intended
+purpose. The host directs changes to the main store. The semantic engine
+can only read its feed.
 
 Written out, the permitted edges are exactly:
 

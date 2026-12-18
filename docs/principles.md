@@ -20,15 +20,19 @@ rules conflict, show the conflict.
 ## Documents must work in Obsidian
 
 A document Norn considers correct must open and look right in Obsidian.
-A tag in the body or frontmatter must group the same documents in both
-tools. Wikilinks and Markdown links must lead to the same targets.
-Norn’s edits must preserve that compatibility and respect the author’s
-formatting.
+Tags in the body and frontmatter should have the same meaning in both
+tools. Norn’s edits must preserve that compatibility and respect the
+author’s formatting.
 
-Norn can be stricter about correctness. A link Obsidian opens should never
-be reported broken. If several targets remain after applying the vault
-author’s explicit exclusions, report the ambiguity even if Obsidian opens
-one of them. Guessing which one to rewrite risks redirecting a later edit.
+Wikilinks and Markdown links should lead to the same targets. A link
+Obsidian opens should never be reported broken. The exception to both
+rules is an explicit exclusion in the vault schema. Obsidian does not
+know about those exclusions, so a short link can resolve differently
+or lose its only candidate in Norn.
+
+Norn can be stricter about correctness. When several targets remain,
+report the ambiguity even if Obsidian opens one of them. Guessing which
+one to rewrite risks redirecting a later edit.
 
 ## Protect query speed
 

@@ -450,9 +450,9 @@ impl ReloadRefusal {
 /// the same codes with messages neutral about the files: "this vault's
 /// reload could not report its completion, and the vault is not ready yet"
 /// and "this vault's reload could not report its completion, and the vault
-/// is being worked over". Each case has that one spelling, and
-/// On a late path the entry may stand
-/// `Ready` again by the time the epilogue reports, which is the busy answer.
+/// is being worked over". Each case has that one spelling.
+/// On a late path the entry may stand `Ready` again by the time the epilogue
+/// reports, which is the busy answer.
 /// A release does not reach here as `Ready`:
 /// `begin_release` sets `detach_in_flight` and sets the trust to
 /// `Warming(WarmingPhase::ReleasingCoverage)` in the same statement pair under
