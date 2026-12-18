@@ -313,8 +313,8 @@ fn a_links_address_column_agrees_with_link_health_of_link() {
     store.verify_integrity().expect("a store just written to");
 }
 
-/// **Links are held under normalized suffix or complete-path keys (ADR 0052,
-/// ADR 0040), replaced on re-derivation, and constrained at rest to belong to
+/// **Links are held under normalized suffix or complete-path keys, replaced on
+/// re-derivation, and constrained at rest to belong to
 /// their own link's document.**
 #[test]
 fn link_keys_follow_resolution_seeks_and_belong_to_their_document() {

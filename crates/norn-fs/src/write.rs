@@ -9,7 +9,7 @@
 //!
 //! Every transition runs in two phases, and **no handle is held between
 //! them**. A plan stages every one of its targets before it publishes any,
-//! so a refusal found while staging writes nothing (ADR 0037); the kernel
+//! so a refusal found while staging writes nothing; the kernel
 //! offers the per-target phases and the applier composes them.
 //!
 //! **A target at its after-state has landed, whichever writer put it there.**
@@ -24,7 +24,7 @@
 //! root whose spelling now names another directory refuses as
 //! [`Refusal::RootReplaced`]. The one anchor that is no vault root is the
 //! folder of a `schema_source` outside the vault, which a schema write is
-//! anchored at (ADR 0034): its caller reads that folder's `(device, inode)`
+//! anchored at: its caller reads that folder's `(device, inode)`
 //! when it stages, since no plan carries it, and the kernel holds the call
 //! to it exactly as it holds one to a root.
 //!
@@ -512,8 +512,7 @@ pub enum Publication {
     /// there — so this call wrote nothing, discarded its shadow and synced the
     /// folders. No event of this call's is coming, and nothing is recorded.
     Found(Confirmed),
-    /// A respell whose first step landed and whose rename did not: ADR 0037's
-    /// interrupted, for this one target.
+    /// An interrupted respell. The first step landed but the rename did not.
     Interrupted(Interrupted),
 }
 
@@ -547,7 +546,7 @@ pub struct Published {
 pub struct Act<'a> {
     /// Where the act landed, relative to the anchor it was published under:
     /// a vault-relative path where that anchor is the vault root, and a bare
-    /// name where it is the folder of a schema outside the vault (ADR 0034).
+    /// name where it is the folder of a schema outside the vault.
     /// A respell's first step lands at its old spelling and its rename at its
     /// new one.
     pub path: &'a Path,
@@ -599,7 +598,7 @@ pub struct RemovedFolders {
 /// leaves behind. `anchor` is the vault root, resolved as it is spelled, and
 /// `root` is the `(device, inode)` the plan was made against: an anchor that
 /// names another directory refuses. For the one target outside the vault, a
-/// schema write to a `schema_source` there (ADR 0034), `anchor` is the
+/// schema write to a `schema_source` there, `anchor` is the
 /// source's folder, resolved as it is spelled, and `root` is that folder's
 /// `(device, inode)` as its caller read it when staging. `path` is relative
 /// to `anchor` and names a file below it, never a parent, a root or a prefix.
@@ -2648,8 +2647,8 @@ fn open_home(
 /// inside a publication, after the root is checked and before anything is read
 /// again, through the target's folder handle.
 ///
-/// What each act leads to is ADR 0037's reading of that writer, which the
-/// publication then meets with no help from here: an edit or a removal of a
+/// The publication observes the effects of the other writer directly: an edit
+/// or a removal of a
 /// replace's or a remove's target is drift — except that removing a remove's
 /// target lands it for the remove, which is found landed by another writer — and
 /// an edit or a take at a create's name is a name taken. A removal against a

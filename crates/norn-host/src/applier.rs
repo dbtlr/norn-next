@@ -4,8 +4,8 @@
 //!
 //! **What the applier owns.** Invariant 4 names one plan vocabulary and one
 //! applier; this is that applier, and every write — a verb's one operation, a
-//! caller's plan, a repair — reaches the vault through it once it is resolved
-//! ([ADR 0037]). The flow is four phases, one module each:
+//! caller's plan, a repair — reaches the vault through it once it is resolved.
+//! The flow is four phases, one module each:
 //!
 //! - [`observe`] — what each target holds now, at the exact spelling the plan
 //!   writes: its before-state, its after-state (landed, whichever writer put
@@ -67,7 +67,7 @@
 //! them, the file standing at the plan's hash — the source, or a re-send's
 //! landed destination — is read whole once, one copy, as planning reads it
 //! where its index lags. A re-sent plan must finish over a vault whose index
-//! has not taken in what the vault holds (ADR 0037), so a check never
+//! has not taken in what the vault holds, so a check never
 //! refuses a plan for what the index has not yet seen.
 //!
 //! **Who applies here.** The apply job, which takes the entry's claim,
@@ -78,8 +78,6 @@
 //! records the mark from which an apply dropped unanswered may have landed
 //! targets; no is a teardown, and the applier removes every shadow and
 //! publishes nothing.
-//!
-//! [ADR 0037]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0037-a-plan-refuses-exactly-the-violations-it-introduces.md
 
 mod observe;
 mod outcome;
@@ -155,7 +153,7 @@ pub(crate) struct Applier<'a> {
     /// The roots the vault's walk does not enter.
     pub(crate) exclusions: &'a [PathBuf],
     /// Where the vault schema the registration reads lives, which a schema
-    /// write lands at (ADR 0034).
+    /// write lands at.
     pub(crate) schema: &'a SchemaPlace,
     /// Where written targets are staged.
     pub(crate) shadows: &'a ShadowHome,

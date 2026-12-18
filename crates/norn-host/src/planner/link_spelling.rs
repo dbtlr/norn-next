@@ -3,7 +3,7 @@
 //! wikilink rewrite's `new`, or the document a move-following fix follows.
 //! This module orders candidate spellings and picks the first the caller's
 //! resolution answer reaches uniquely. A suffix-addressed link, in either
-//! family (ADR 0040), keeps its suffix style and extension, a Markdown one
+//! family, keeps its suffix style and extension, a Markdown one
 //! its percent-escaping too; a `vault://` wikilink keeps its root style and
 //! extension; either family's path keeps its relative or rooted form
 //! ([`candidate_spellings`]). Markdown path characters are escaped, with

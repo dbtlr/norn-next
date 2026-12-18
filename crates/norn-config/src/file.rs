@@ -48,8 +48,8 @@
 //! reaching machine-local state — or the reverse — blurs the seam that owns its
 //! meaning, and a third crate holding the shared mechanics would be edges the
 //! allowlist does not carry either.
-//! `docs/architecture.md` records the split and names the three things that
-//! stay aligned across the two: the `O_NOFOLLOW` open, this handle-versus-name
+//! Keep three things aligned across both implementations: the `O_NOFOLLOW`
+//! open, this handle-versus-name
 //! recheck with its bounded retry, and the
 //! create-new/write/fsync-file/rename/fsync-parent publish order.
 //!

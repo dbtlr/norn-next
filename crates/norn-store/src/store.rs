@@ -24,7 +24,7 @@
 //! connection, taken from the substrate seam like every other, and `&mut`
 //! stays what a writer takes. A shared borrow of the store itself cannot serve
 //! reads, because the store lives inside an attachment that lifecycle jobs hold
-//! mutably for their whole duration (ADR 0015). [`SnapshotReader`] is that
+//! mutably for their whole duration. [`SnapshotReader`] is that
 //! handle's type. [`Store::reader_pool`] creates host-request pools without
 //! I/O. [`Store::open_reader`] opens an eager private job reader. Both use
 //! read-only source connections and leave the writer exclusively borrowed.
@@ -1053,13 +1053,11 @@ impl Drop for Snapshot {
 /// this, because what a read saw is a fact about the state it read rather than
 /// one a later call can be asked for.
 ///
-/// **The death floor is read beside them, in the same snapshot** ([ADR
-/// 0052]): the highest generation of any death the death prune has removed,
+/// **The death floor is read beside them, in the same snapshot**: the highest
+/// generation of any death the death prune has removed,
 /// or `None` where it has removed none. A lane-2 judgment taken against this
 /// reading compares a reader's read-through generation with this floor, so
 /// the floor has to describe the instant the generation does.
-///
-/// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoreReading {
     epoch: String,

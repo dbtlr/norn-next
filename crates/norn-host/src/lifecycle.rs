@@ -6280,8 +6280,7 @@ impl<O: EntryOps> Host<O> {
 
     /// Answer `transition_prepare`: the pending records a reviewed
     /// installation check describes, written for the build about to be
-    /// installed (`docs/architecture.md`, "Version transitions and first
-    /// use").
+    /// installed (the rules in the `transition` module).
     ///
     /// Runs under the registration lock, so each registration is revalidated
     /// against the serving set as no registration change can move it, and
@@ -6931,7 +6930,7 @@ impl<O: EntryOps> Host<O> {
     ///
     /// **Admission raises the demand a read's hold raises**, recording it
     /// under the same chain and scheduling the work it owes where the entry
-    /// holds nothing or holds untrusted coverage (ADR 0030). It then refuses at
+    /// holds nothing or holds untrusted coverage. It then refuses at
     /// once, with the code a read would carry, only where the entry stands on
     /// a cause: out of service, parked, untrusted — trust withheld or lost,
     /// damage published — or holding damage a read carried to a claim. Over
@@ -7287,8 +7286,8 @@ impl<O: EntryOps> Host<O> {
     /// answering the lease that holds it there; or answer what the entry
     /// publishes once it stands at anything else with no work under way.
     ///
-    /// This is the foreground first build initializing a vault runs (ADR
-    /// 0052): a vault nothing has attached runs its from-zero build under the
+    /// This is the foreground first build initializing a vault runs: a vault
+    /// nothing has attached runs its from-zero build under the
     /// demand made here, for as long as that build takes, where a read would
     /// be refused as still indexing. An entry working — a claim held, its job
     /// scheduled or running, or a release in flight that the lease re-arms —
@@ -23275,7 +23274,7 @@ mod tests {
     /// **A construction that begins over a damage verdict publishes warming,
     /// and over any other untrusted reason leaves it standing.** Only a
     /// rebuild owed under the store-damaged-rebuilding verdict admits early
-    /// reads by beginning its construction (ADR 0052); another reason stays
+    /// reads by beginning its construction; another reason stays
     /// the entry's answer, even beside an owed rebuild.
     #[cfg(unix)]
     #[test]

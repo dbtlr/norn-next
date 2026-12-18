@@ -243,7 +243,7 @@ pub const INVARIANTS: &[Invariant] = &[
     Invariant {
         number: 2,
         claim: "norn-host drives the substrate and norn-store implements it: driver calls live \
-                in norn-db, and among product crates norn-host alone links the store",
+                in norn-db, norn-host directs writes and norn-semantic reads the feed",
         // Not edge-held. `norn-testkit -> norn-store` is a permitted edge, so
         // the absence of edges cannot say "no other crate opens a
         // connection"; the lint scoped to the crates that ship says it, and

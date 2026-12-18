@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 //! The HTTP surface and the host process it runs in.
 //!
-//! `norn serve` is the one way a host process starts (ADR 0053), and [`run`]
+//! `norn serve` is the one way a host process starts, and [`run`]
 //! is its entry: the composition root routes the invocation under its mask
 //! and runs it in its own process — a process entry, not a request.
 //!

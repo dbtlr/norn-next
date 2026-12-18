@@ -1,5 +1,5 @@
 //! The schema check on a composed result: a plan refuses exactly the
-//! violations it introduces, unless it is forced (ADR 0037).
+//! violations it introduces, unless it is forced.
 //!
 //! **A force bypasses this check and nothing else**, and it is loud: a forced
 //! plan's violations are listed, in the shape a refusal carries them in, on

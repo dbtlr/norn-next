@@ -1,5 +1,5 @@
 //! The combined constraint: what every rule selecting one document requires
-//! of it at once ([ADR 0035]).
+//! of it at once.
 //!
 //! Rules are additive and none overrides another. Per field: a closed set is
 //! the intersection of every contributing rule's, a field is required where
@@ -7,8 +7,6 @@
 //! limit is the smallest stated. A path is allowed only where every
 //! contributing rule's `allowed_paths` admits it. The severity is the highest
 //! of the contributing rules'.
-//!
-//! [ADR 0035]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0035-a-schema-rule-selects-documents-by-their-frontmatter.md
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

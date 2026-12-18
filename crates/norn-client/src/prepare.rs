@@ -7,7 +7,7 @@
 //! the `serve` command ([`PrepareEntry`]): std paths, a port, the reviewed
 //! report and the approvals go in, and a `norn-wire` receipt or refusal comes
 //! out. No registry, ledger, vault or database is read from here
-//! (`docs/architecture.md`, "Version transitions and first use").
+//! (the rules in `norn-host`'s `transition` module).
 //!
 //! Exits: 0 with a receipt; a refusal takes its class's exit as every client
 //! refusal does, 7 where the outcome is unknown; 1 where the step could

@@ -1,7 +1,7 @@
 //! `norn serve --prepare`'s process entry: the host-owned step a version
 //! change runs after the operator reviewed `serve --check`'s report and
-//! before the executable is replaced (`docs/architecture.md`, "Version
-//! transitions and first use").
+//! before the executable is replaced (the rules in `norn-host`'s `transition`
+//! module).
 //!
 //! **What goes in is the reviewed report and its approvals; what comes out
 //! is a `norn-wire` receipt or refusal.** The entry runs from the build that

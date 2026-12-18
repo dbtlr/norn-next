@@ -799,15 +799,13 @@ impl VaultView for TreeView {
     /// words, so a plan writing there does not resolve rather than failing
     /// the read of the vault.
     ///
-    /// **The schema is read where the registration reads it** ([ADR
-    /// 0034]): the schema's role, named at the default schema's path, is
+    /// **The schema is read where the registration reads it**: the schema's
+    /// role, named at the default schema's path, is
     /// read at the [`SchemaPlace`] the view opened over — that default, a
     /// `schema_source` inside the vault, or one outside it — and answered at
     /// the role's path. A place no write can land at — a source naming no
     /// file, or one outside the vault the shadow home cannot publish into —
     /// is a place no control file is written, in its own words.
-    ///
-    /// [ADR 0034]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0034-a-schema-write-lands-where-the-registration-reads-the-schema.md
     fn control_entry(&self, path: &NormalizedPath) -> Result<Entry, TreeViewError> {
         let Some(at) = document_path(path.as_path()) else {
             return Ok(not_a_document_path(path.as_path()));

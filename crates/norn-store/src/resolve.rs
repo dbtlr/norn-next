@@ -23,7 +23,7 @@
 //! candidate paths compare under the same key as resolution. Query path
 //! globs retain their filesystem order independently.
 //!
-//! **Exact vault path first** (ADR 0040). A suffix target names its exact
+//! **Exact vault path first**. A suffix target names its exact
 //! vault path first, and every path it is a segment-aligned suffix of only
 //! where no admitted document stands at an exact path. A document's whole
 //! suffix key is the reversed key a target spelling its complete path opens,
@@ -239,7 +239,7 @@ impl TargetClass {
     /// off, excluding places named by `ignore`. The key is the same on every
     /// root.
     ///
-    /// The target's form chooses where it is read from (ADR 0040). A target
+    /// The target's form chooses where it is read from. A target
     /// opening with `/` is a path from the vault root: its `.` and `..`
     /// steps folded, it names only the documents at the exact paths it
     /// spells, with or without `.md`, so its class is its probe's exact keys

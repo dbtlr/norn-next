@@ -4,7 +4,7 @@
 //! two feed drains, the two targeted fetches a fed row is resolved through,
 //! the epoch its cursors are valid within, the write generation a drain
 //! records how far it had caught up to, and the death floor its cursors are
-//! valid above ([ADR 0052]). **No write verb crosses this
+//! valid above. **No write verb crosses this
 //! seam.** That is the partition boundary invariant 12 leans on: an engine
 //! derives inferred state from committed lane-1 records, and inferred state
 //! never becomes a finding, a plan, or a repair input — so the surface the
@@ -37,8 +37,6 @@
 //! page the floor is read inside the page's own snapshot, beside the epoch the
 //! source checked when its connection opened, so it describes the instant
 //! every row the page reads does.
-//!
-//! [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

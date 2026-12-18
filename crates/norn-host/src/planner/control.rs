@@ -13,7 +13,7 @@
 //! the schema; no link reads one ([`super::links::Target`]); and the changeset
 //! records no document row for one.
 //!
-//! **The schema's role is resolved against the registration** ([ADR 0034]).
+//! **The schema's role is resolved against the registration**.
 //! A schema transition keeps naming [`IN_VAULT_SCHEMA_PATH`], and the file it
 //! lands at is the one the registration reads ([`SchemaPlace`]): that
 //! default, a `schema_source` inside the vault root, or one outside it. The
@@ -26,8 +26,6 @@
 //! role's parser reads — `norn-config`'s [`VaultSchema::parse`] for the schema
 //! and [`VaultConfig::parse`] for the config — so a plan never publishes a
 //! control file the next reload would refuse.
-//!
-//! [ADR 0034]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0034-a-schema-write-lands-where-the-registration-reads-the-schema.md
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -51,9 +49,7 @@ static CONFIG_PATH: LazyLock<DocumentPath> = LazyLock::new(|| {
 });
 
 /// Where the vault schema a registration reads lives, as a schema write
-/// lands at it ([ADR 0034]).
-///
-/// [ADR 0034]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0034-a-schema-write-lands-where-the-registration-reads-the-schema.md
+/// lands at it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SchemaPlace {
     /// Beneath the vault root, at this path relative to it: the default

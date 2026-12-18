@@ -63,7 +63,7 @@
 //! — name the store's own judgment, which no applier composes: the store
 //! judges the links a changeset reaches, or every link once after a from-zero
 //! build, against the documents it holds
-//! ([ADR 0052]) and files what it finds, identically under either mark. They
+//! and files what it finds, identically under either mark. They
 //! count its work, so a write-work bar reads how far a write's re-decision
 //! reached rather than a clock.
 //!
@@ -72,8 +72,6 @@
 //! statement the store makes true by composing supplied facts under both and
 //! re-deriving under neither, and it is what a suite asserts rather than a
 //! promise a reviewer has to take.
-//!
-//! [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 
 /// One derivation counter.
 ///

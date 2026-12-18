@@ -3,8 +3,7 @@
 //! record.
 //!
 //! An **engine** is a domain that owns a **sidecar database** and derives
-//! from committed lane-1 records, never from vault files ([ADR
-//! 0052](../../../docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md)).
+//! from committed lane-1 records, never from vault files.
 //! This crate is that shape, proven end to end with the deterministic stub
 //! embedder: it consumes the store's change feed through consumer-owned
 //! cursors, embeds changed bodies through [`norn_embed`], retracts deaths and
@@ -13,7 +12,7 @@
 //! # The sidecar is a second database, not a second schema
 //!
 //! One sidecar per engine per vault, opened through [`norn_db`] as its second
-//! client ([ADR 0022](../../../docs/decisions/0022-one-crate-knows-sql.md)):
+//! client:
 //! its own DDL fingerprint, its own epoch, its own damage and rebuild
 //! domain. Rows are keyed by `(path, model id, model version)` and carry the
 //! `body_hash` they were computed over — content-addressed, so the cheap

@@ -36,7 +36,7 @@
 //! and the preview answers the same plan where an apply would go on to stage it,
 //! or what an apply of it would end in otherwise — a vault the checks could
 //! not read included, which answers `vault/write-failed` with the plan, as
-//! the apply does. So what a caller previewed is what applies (ADR 0037),
+//! the apply does. So what a caller previewed is what applies,
 //! and a plan an interruption left part-landed previews as itself rather
 //! than as its operations resolved afresh.
 //!
@@ -113,7 +113,7 @@ pub struct PlanGround {
     /// The roots, relative to the vault root, its walk does not enter.
     pub(crate) exclusions: Vec<PathBuf>,
     /// Where the vault schema the registration reads lives, which a schema
-    /// write lands at (ADR 0034).
+    /// write lands at.
     pub(crate) schema: SchemaPlace,
     /// The declaration the coverage's store pins, which a composed result is
     /// judged under.

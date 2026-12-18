@@ -2,9 +2,10 @@
 
 Ordinary functional tests remain required on pull requests, including doctests and
 feature-enabled host cases. Stable counts and structure are correctness evidence.
-Clocks and trends use scheduled and dispatched measurement lanes under
-[ADR 0055](decisions/0055-stable-releases-require-regression-and-soak-evidence-for-the-exact-source.md),
-which also names the evidence a stable release needs.
+Clocks and trends use scheduled and dispatched measurement lanes. A fast
+runner can hide excessive work, and a slow runner can distort a timing.
+See [release evidence](#release-verification-and-reuse) for the checks
+that qualify a stable release.
 
 ## PR and full-regression coverage
 
@@ -187,9 +188,10 @@ completed daily run. See [GitHub workflow events](https://docs.github.com/en/act
 
 ## Release verification and reuse
 
-A release needs a successful complete `regression.yml` run for its exact candidate.
-A compatible nightly result for the same SHA may supply it; otherwise dispatch the
-candidate immediately. This workflow does not publish a release.
+A stable release needs a successful complete `regression.yml` run for its
+exact candidate. A compatible scheduled result for the same SHA may supply
+it. Otherwise dispatch the candidate. Verify the repository and workflow
+identity from trusted run metadata. This workflow does not publish a release.
 
 Inspect the recent runs and selected run:
 
@@ -204,7 +206,8 @@ Verify all of the following before accepting release evidence:
 - The same run attempt completed successfully with all nine expected full jobs.
   Their names are the complete matrix names prefixed with `full `.
 - Every required job and step executed its obligations successfully. Missing,
-  skipped or cancelled required evidence does not qualify.
+  skipped or cancelled required evidence does not qualify. A filter that
+  runs zero required tests supplies no evidence.
 - All nine receipts identify their expected job and the same run ID and attempt.
   Each has `identity_matches: true` and candidate, event, workflow and checkout
   SHAs equal to the intended candidate.
@@ -215,12 +218,20 @@ Verify all of the following before accepting release evidence:
 - Known release-blocking failures affecting the candidate have an explicit
   disposition. An unrelated older green commit does not clear them.
 
-The full matrix includes all build, lint, documentation and architecture checks;
-PR merge-ref results are not substituted for exact-candidate evidence.
+The full matrix includes all build, lint, documentation and architecture
+checks and both complete performance records. PR merge results cannot qualify
+an exact candidate. A stable release also needs a qualifying hour of the
+[serving soak](#the-serving-soak) for that commit. The two runs can proceed
+concurrently. Reuse each independently while the evidence remains available
+and applicable. Repeat a missing or incomplete check in full.
 
-A stable release also needs a qualifying hour of the serving soak for the same
-candidate; see [The serving soak](#the-serving-soak). The two runs are independent
-and may run concurrently.
+The instrumented host tests the source. Verify the [final packages](release.md#publication-evidence)
+separately.
+
+Keep the test inventory with its workflow callers and result checks. A suite
+must check the candidate identity against its versioned reference. Report
+version skew when the installed binary is ahead of that reference. Neither
+skew nor a binary that differs from the candidate qualifies a release.
 
 ## The serving soak
 

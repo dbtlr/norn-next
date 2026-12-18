@@ -33,7 +33,7 @@ SOAK_JOB = "soak"
 SOAK_JOB_NAME = "serve soak"
 SOAK_STEP_NAME = "MCP real process soak"
 SUITE_CONTRACT = "serve-soak-v1"
-# ADR 0055: one qualifying hour of real serving.
+# A qualifying run exercises the serving process for an hour.
 QUALIFYING_SECS = 3600
 REQUIRED_FEATURES = {"counters", "induced-failure"}
 CANARY_EVENTS = {"schedule", "workflow_dispatch"}

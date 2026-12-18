@@ -1,30 +1,25 @@
 # norn
 
-## Architecture
+## Principles and architecture
 
-`docs/architecture.md` describes the running system and is the authoritative form of the invariant spine and the crate map — the contract reviews enforce against, including the dependency allowlist and the boundary invariants. Load it before proposing structural changes, adding a crate, or adding a dependency edge.
-
-## ADRs and Glossary
-
-We use the `documentation` skill for recording important decisions as well as glossary items. These can be found in the `docs/glossary.md` file and the `docs/decisions/` directory. An index of all decisions is maintained in `docs/decisions/README.md`, load this to get a high-level overview. These are load-bearing and should not be violated without a discussion with the user.
+Read [the product principles](docs/principles.md) for the choices that guide
+Norn. [Architecture](docs/architecture.md) defines the system boundaries,
+crate responsibilities and dependency allowlist. Read it before changing
+structure, adding a crate or changing what a crate can access. Use the
+[glossary](docs/glossary.md) for project language. Discuss a conflict with
+a principle or architecture constraint before changing either.
 
 ## Durable records
 
-- Task annotations own task-specific implementation choices, completion evidence,
-  measurements, limitations, and follow-ups. Session logs own the broader work
-  narrative. Mechanism-specific contracts live beside their code, tests, or
-  workflows; `docs/architecture.md` owns the current cross-cutting system contract.
-- Create an ADR only when a decision is hard to reverse, surprising without its
-  rationale, and the result of a real trade-off. Write it when the decision is
-  made, before implementation or immediately when it crystallizes—not afterward
-  to justify task completion.
-- Accepted ADR content is immutable. A superseded ADR changes only its status and
-  link to the newly authoritative ADR.
-- Add a glossary term only for project-specific language future tasks must use
-  consistently. Keep definitions implementation-free and organize terms by
-  concept, never by the task or ADR that introduced them.
-- One ADR or glossary section landing with each task is a review smell. Stop and
-  verify that the task actually surfaced a durable decision or reusable term.
+- Edit the relevant living document in place when a choice changes. Keep the
+  reason a future contributor needs to make a similar decision. Git keeps
+  the history. Retired decisions have no authority over current work.
+- Keep mechanism details with the code, tests or workflows that own them.
+  Task annotations hold implementation choices, evidence, measurements,
+  limitations and follow-ups. Session logs hold the wider narrative.
+- Use the `documentation` skill for glossary work. Add only project-specific
+  language that future tasks need. Keep definitions independent of the
+  implementation and organize them by concept.
 
 ## Dormant carriers
 
@@ -48,7 +43,7 @@ We use the `documentation` skill for recording important decisions as well as gl
 - **Small meaningful commits.** Create useful checkpoints on long tasks, that indicate a working point in time.
 - **Plan verification.** Check [which changes need full regression](docs/ci.md#local-runs). Run the required lanes on the merge candidate with their prescribed build settings. Size adversarial review to the risk. Before closing a task, get that review from another agent and present the PR for human review.
 - **Keep cargo dependencies current.** Cargo dependencies move by hand: `.github/dependabot.yml` tracks only GitHub Actions. When a bump needs a small code migration, make the migration with the bump rather than letting breaking-API bumps pile up. Run the architecture gate (`cargo test -p norn-testkit --test architecture`) on every bump: a workspace edge must be in the dependency allowlist in `docs/architecture.md`, and a crate declared isolated must still link nothing under the default selection.
-- **On a user-visible behavior fork, the least surprising answer wins.** For ordering, case handling and matching semantics, do what Obsidian, other mainstream Markdown vault tools and file browsers already do. Check them first and name what you checked in the recommendation. ADR 0040 rules this for links. The same posture settled that tags compare under `fold_tag` in `norn-wire`, which lowercases each character on its own, and that paths answer in ASCII-folded order, then bytewise, as `(path COLLATE NOCASE, path)`, whether or not the root folds.
+- **Check compatibility before choosing new behavior.** Follow the [Obsidian principle](docs/principles.md#documents-must-work-in-obsidian). Check the [recorded link cases](tests/fixtures/obsidian-links/README.md) and the tag and link tests. For ordering, case handling and matching, check Obsidian, other mainstream Markdown vault tools and file browsers. Name what you checked in the recommendation.
 - **A brief transient window that no read observes takes the least-effort answer.** When a question concerns only a short internal state that the read contract in `docs/architecture.md` already keeps from readers, choose the least-effort option and state the accepted window in an inline comment. Do not add machinery for correctness inside the window. This does not extend to anything a read can observe, to steady-state correctness, or to a read that blocks another read.
 
 ## Performance posture
@@ -76,7 +71,7 @@ We use the `documentation` skill for recording important decisions as well as gl
 ## Public material
 
 - norn is a generic Markdown vault tool. Committed and public material (docs, examples, fixtures, skill templates, package text, commit messages and PR text) never names a maintainer's private vault or its notes. Use generic field and folder names. Public agent harnesses, such as Claude Code, Codex, OpenCode, OpenClaw, Hermes and Pi, may be named as example consumers.
-- The ADR corpus is self-contained. An ADR carries no work-tracker id (`NORN-*`, `NRN-*`) and names no consumer project ("a consumer project" instead). A private design note appears as an italic title, never as a link. Work-tracker ids are allowed outside the ADR corpus, as in this file and `docs/architecture.md`.
+- Keep the principles and architecture self-contained. Leave task ids and private project names out of both.
 
 ## Pre-release posture
 

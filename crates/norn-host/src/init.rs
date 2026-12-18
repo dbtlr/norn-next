@@ -3,7 +3,7 @@
 //!
 //! **What init plans, and when.** A registration naming a `schema_source` —
 //! inside the vault or out — reads its schema from a file an operator named,
-//! which init never writes, though a schema write lands there (ADR 0034): init
+//! which init never writes, though a schema write lands there: init
 //! answers that the schema lives elsewhere, naming the source, and plans
 //! nothing. Otherwise the vault reads its schema from the default
 //! `.norn/schema.yaml`, and init plans one `write_control_file` of the starter
@@ -32,7 +32,7 @@
 //!
 //! **The vault is reloaded under what landed.** The watcher's control-file
 //! facts are discarded by design, and attach and an explicit reload are the
-//! two activation boundaries (`docs/architecture.md`). Init is the caller's
+//! two activation boundaries. Init is the caller's
 //! explicit act on the schema, so once its apply lands it takes the boundary
 //! `vault reload` takes, in the same call, and answers once the vault serves
 //! under the starter. The starter declares nothing, so the findings after it
@@ -40,7 +40,7 @@
 //! schema was deleted while attached, init's reload is what activates that
 //! deletion, and the deleted schema's findings go.
 //!
-//! **Init answers at `Ready`** (ADR 0052). Initializing a vault runs its
+//! **Init answers at `Ready`**. Initializing a vault runs its
 //! first build in the foreground: past the `schema_elsewhere` answer, init
 //! demands the vault and waits, with no bound, until it is `Ready`, so a
 //! vault nothing has attached runs its from-zero build inside the call

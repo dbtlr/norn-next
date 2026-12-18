@@ -3,7 +3,7 @@
 //! stale auto-launched host or an idle exit, and one request carried to its
 //! answer under the stall interval and the `--timeout` (Q24–Q26, Q34, Q35).
 //!
-//! **Every connection is verified before it carries a bearer** (ADR 0054):
+//! **Every connection is verified before it carries a bearer**:
 //! each dial here — the first, every re-dial and every progress check — runs
 //! the hello on its own new connection through [`hello::dial`], within one
 //! connect-and-verify bound that never outlives the `--timeout`.

@@ -387,8 +387,8 @@ fn read_stdin() -> mpsc::Receiver<Input> {
 }
 
 /// The bridge's one stdout write: a whole frame and its newline, flushed.
-/// The architecture's stdio-MCP carve-out from the render seam: a JSON-RPC
-/// frame is the protocol, not a rendered record.
+/// Protocol frames go straight to the transport so terminal formatting
+/// cannot change their bytes.
 #[allow(clippy::disallowed_methods)]
 fn write_frame(frame: &[u8]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();

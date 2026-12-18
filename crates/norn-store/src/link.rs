@@ -11,7 +11,7 @@
 //! # The addressing is the wire's
 //!
 //! Which reading applies is [`norn_wire::LinkAddress`], the one addressing
-//! selector (ADR 0040): the family decides how the target text is taken — a
+//! selector: the family decides how the target text is taken — a
 //! wikilink's as written, a Markdown destination's with its query cut off and
 //! each segment percent-decoded — and the form decides where it is read from,
 //! alike in both families. [`Addressing`] maps it onto what the store reads.
@@ -328,7 +328,7 @@ fn reads_back(from: Vec<String>, read: &str, path: &str) -> bool {
 /// down from there, one `..` per folder climbed, and opens with `./` where
 /// it climbs none, because only a destination whose first segment is `.` or
 /// `..` is read from the holder's folder: an unprefixed one is a suffix
-/// address (ADR 0040). It is accepted only where the one reading every
+/// address. It is accepted only where the one reading every
 /// Markdown link is resolved by reads it back from the holder as a path form
 /// naming `path`.
 ///
@@ -414,7 +414,7 @@ pub fn rooted_spelling(path: &str, written: &str) -> Option<String> {
 /// destination in the style the destination `written` was written in: each
 /// segment escaped as [`relative_spelling`] escapes one, and a query the
 /// destination carried kept as written. An unprefixed destination is a
-/// suffix address (ADR 0040), so it reads back as the suffix spelled.
+/// suffix address, so it reads back as the suffix spelled.
 pub fn suffix_spelling(spelling: &str, written: &str) -> String {
     let (written_path, query) = split_query(written);
     let escaped = holds_an_escape(written_path);

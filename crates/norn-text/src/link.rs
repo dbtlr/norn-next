@@ -13,8 +13,8 @@
 //! [`Link::resolution`]'s to say. **Protocol first, form second**: a target
 //! opening with a recognized `protocol://` prefix addresses whatever that
 //! protocol addresses, and the grammar it was written in says nothing about
-//! it. A target with no protocol is read by its form, alike in both families
-//! (ADR 0040): `./` and `../` from the containing document's folder, `/` from
+//! it. A target with no protocol is read by its form, alike in both families:
+//! `./` and `../` from the containing document's folder, `/` from
 //! the vault root, and anything else as a path *suffix*.
 //!
 //! None of those readings happens here. Matching a target to a document —
@@ -95,7 +95,7 @@ pub enum Resolution<'a> {
     /// it.
     Protocol(&'a str),
     /// No protocol was written, so the target's form says where it is read
-    /// from, alike in both families (ADR 0040): a target opening with `./` or
+    /// from, alike in both families: a target opening with `./` or
     /// `../` from the containing document's folder, one opening with `/` from
     /// the vault root, and any other as a path suffix. The family decides only
     /// how the target text is taken — a Markdown destination is

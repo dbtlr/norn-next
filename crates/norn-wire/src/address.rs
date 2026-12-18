@@ -38,7 +38,7 @@
 //! root, and typing it as a root would say the client had named one.
 //!
 //! **A vault address names a registration.** Every operation over a vault
-//! names one this installation holds (ADR 0033). An explicit name selects
+//! names one this installation holds. An explicit name selects
 //! the registration serving it at admission. A resolved address also requires
 //! that the registration still equals the one selected by directory.
 

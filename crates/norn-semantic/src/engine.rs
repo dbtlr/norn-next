@@ -134,7 +134,7 @@ impl DrainReport {
     /// drain reads one store epoch, because the handle's epoch is pinned
     /// at its open — a writer borrow, or a feed source that refuses a page
     /// over another epoch; a store file replaced underneath a live handle
-    /// is the maintainer singleton's to prevent (ADR 0016, one maintainer
+    /// is the maintainer singleton's to prevent (one maintainer
     /// per derived store), not this reading's to detect.
     pub fn is_settled(&self) -> bool {
         *self == DrainReport::default()
@@ -699,7 +699,7 @@ impl Engine {
             self.tombstones_turn = false;
             let (complete, counted) = self.reconcile_page(feed, reading, running, &mut report)?;
             // A pass that completes with the floor above its G0 is followed
-            // by another (ADR 0052), even where its completing page held
+            // by another, even where its completing page held
             // nothing: reading the feeds from their starts now would record a
             // watermark over deaths the prune removed unread.
             let again = complete && self.recorded.read_through.engine_below_floor(reading);
@@ -1110,7 +1110,7 @@ impl Engine {
     /// pass's position. **A pass's first page reads its G0**, the write
     /// generation of `reading`, and every page stores it beside the position
     /// with the engine's read-through generation as its records stood when
-    /// the pass began ([ADR 0052]): every death at or below G0 was committed
+    /// the pass began: every death at or below G0 was committed
     /// before that page, so the pass meets its path as no document or as one
     /// derived again, whether or not the death still stands. The page that
     /// comes back short completes the pass: in the same transaction it resets
@@ -1118,8 +1118,6 @@ impl Engine {
     /// through, and clears the position, so the observed epoch never moves
     /// ahead of a whole pass. A reconcile page embeds nothing, so it runs
     /// whole inside its step.
-    ///
-    /// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
     fn reconcile_page(
         &mut self,
         feed: &mut FeedRead<'_>,

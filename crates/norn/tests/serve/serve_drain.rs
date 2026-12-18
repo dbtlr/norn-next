@@ -307,7 +307,7 @@ fn sigterm_during_an_apply(label: &str, arm: &str, after_first_landed: bool) {
     }
     assert_eq!(landed(&root), usize::from(after_first_landed));
     // Release the hold while the host still runs, and watch the abandoned
-    // apply go on (docs/architecture.md, Stopping, step 4). Its staged
+    // apply go on. Its staged
     // shadows are gone only once the job has acted: a process cut off at the
     // margin removes nothing.
     assert!(

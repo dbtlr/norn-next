@@ -168,7 +168,7 @@ commands inside the vault or pass `--vault notes` from another directory.
 
 The [CLI guide](docs/cli.md) covers creating documents, editing a section,
 updating frontmatter across many files, and repairing broken links.
-See [the architecture](docs/architecture.md) and
-[design decisions](docs/decisions/README.md) for how Norn works.
+Read [what Norn protects](docs/principles.md) and
+[how Norn works](docs/architecture.md).
 
 [MIT license](LICENSE)

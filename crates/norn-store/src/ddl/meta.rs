@@ -89,9 +89,8 @@ pub(crate) const DERIVATION_VERSION: &str = "derivation_version";
 
 /// The mark of a from-zero build that has not ended.
 ///
-/// It is a rebuild input beside the path order and the derivation version
-/// ([ADR 0026](../../../../docs/decisions/0026-a-derived-store-records-the-derivation-that-wrote-it.md),
-/// ADR 0052): [`crate::Store`] writes it in the transaction that creates the
+/// It is a rebuild input beside the path order and the derivation version:
+/// [`crate::Store`] writes it in the transaction that creates the
 /// database and deletes it when the build that fills the store ends, and an open
 /// that finds the key set, whatever it holds, rebuilds from zero. A store that
 /// carries none is a finished one, so a build that was interrupted is never
@@ -99,7 +98,7 @@ pub(crate) const DERIVATION_VERSION: &str = "derivation_version";
 pub(crate) const UNDER_CONSTRUCTION: &str = "under_construction";
 
 /// The death floor: the highest generation of any death the death prune has
-/// removed ([ADR 0052]).
+/// removed.
 ///
 /// **Absent until the first death prune removes a death, and it only rises.**
 /// A death-prune unit writes the higher of the recorded floor and the highest
@@ -110,6 +109,4 @@ pub(crate) const UNDER_CONSTRUCTION: &str = "under_construction";
 /// instead of seeking forward, because deaths it never read may be gone; it is
 /// read beside the epoch and the write generation into every
 /// [`crate::StoreReading`], and into each page of a [`crate::FeedRead`].
-///
-/// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 pub(crate) const DEATH_FLOOR: &str = "death_floor";

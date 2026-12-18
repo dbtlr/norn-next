@@ -886,7 +886,7 @@ fn one_probe_write(label: &str, profile: &norn_fixtures::Profile) -> CounterSnap
 /// The stem the write-work bar's hub write targets. No generated document
 /// shares it, asserted below rather than assumed: a fixture whose word list
 /// ever drew it would put the hub in a populated class at one scale and not
-/// the other, which is a violation of the word list rather than of ADR 0052.
+/// the other, invalidating the comparison.
 const HUB_STEM: &str = "hub-gate-hub";
 
 /// The document the write-work bar's hub write derives.
@@ -896,7 +896,7 @@ fn hub_path() -> String {
 
 /// How many documents already hold a bare-stem link to the hub, fixed at both
 /// per-PR scales: the claim under test is that a hub's write costs its own
-/// in-links, never the vault around it (ADR 0052's write-work bar).
+/// in-links, never the vault around it.
 const HUB_IN_LINKS: usize = 20;
 
 /// Plant [`HUB_IN_LINKS`] documents linking the hub by its bare stem into
@@ -986,7 +986,7 @@ fn assert_the_hub_stem_is_the_neighborhoods_alone(store: &mut Store) {
     );
 }
 
-/// **The write-work bar over a hub's in-links (ADR 0052).** Writing the
+/// **The write-work bar over a hub's in-links.** Writing the
 /// document a fixed number of other documents already link by its bare stem
 /// re-decides exactly their links, at both per-PR scales alike: a hub's write
 /// costs its own in-links, never the vault around it.
@@ -2457,13 +2457,12 @@ fn one_apply(
 }
 
 /// **Every read shape through a live hold reads no vault document, and costs
-/// the same at both scales.** Five shapes the acceptance contract names in
-/// `docs/architecture.md` (count-by-field, suffix / stem resolve, links-to,
-/// findings-for-path and full-text match; its predicate + sort + page is the
-/// find [`a_bounded_find_costs_the_same_at_both_scales`] holds), and two read
-/// verbs beside them, are each asked through the host verb a client's request
-/// reaches, over `ambiguous` (300 documents) and `realistic` (2000), each with
-/// the same planted neighborhood beside the generated tree ([`plant`]).
+/// the same at both scales.** Exercise count-by-field, suffix and stem
+/// resolution, links-to, findings-for-path, full-text match, get and describe
+/// through the host. Both `ambiguous` (300 documents) and `realistic` (2000)
+/// have the same planted neighborhood beside the generated tree ([`plant`]).
+/// [`warm_requests_under_a_live_attachment_finish_at_zero`] covers the
+/// paged find through a live attachment.
 ///
 /// Each shape is held in the form its verb's contract makes flat, and bounded
 /// by construction:

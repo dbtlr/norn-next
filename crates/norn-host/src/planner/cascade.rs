@@ -753,7 +753,7 @@ impl<'a> Cascade<'a> {
     /// once for the change set's probes too.
     ///
     /// **What a link named is the reading's answer, never its spelling.** A
-    /// link names a stored document under the comparison key (ADR 0040), so
+    /// link names a stored document under the comparison key, so
     /// `../Note.md` names `a/note.md`; `named_before` holds the stored path the
     /// change set's judgment resolved each link to before the plan, and the
     /// plan's operations are consulted by that path, whose spelling is the
