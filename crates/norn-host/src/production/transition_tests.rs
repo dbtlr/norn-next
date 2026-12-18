@@ -462,6 +462,9 @@ fn an_offline_root_keeps_the_obligation_until_it_returns() {
     assert_eq!(case.ledger_file(), Some(before));
 
     fs::rename(&away, case.f.vault()).unwrap();
+    // FSEvents can deliver the root's return after the next watch's history
+    // marker, which would read as lost coverage at the attach this asserts on.
+    norn_fs::watch::settle_prior_changes(&case.f.vault(), lifecycle_budget().work()).unwrap();
     ready(&host, &name);
     assert_eq!(case.record().unwrap().activated.as_deref(), Some(THIS));
 }
