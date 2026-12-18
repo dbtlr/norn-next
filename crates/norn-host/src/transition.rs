@@ -560,25 +560,26 @@ fn removable(build: &str, pending: &Pending) -> bool {
 /// activation from the record as it stands under the ledger's lock, so a
 /// record prepared meanwhile is judged as it is written.
 ///
-/// **A mutation that does not land degrades to the obligation standing.**
-/// The record is what says when the guard runs, so a ledger that refuses the
-/// write — one a later build replaced meanwhile, or a config directory gone
-/// read-only — leaves the guard to run again at the next attach, which is the
-/// safe side; the attach that opened the store serves on.
+/// **A mutation that does not land fails the attach**, answered as the
+/// words of the refusal, before anything publishes. The record is what says
+/// when the guard runs: serving on would leave it naming the previous build
+/// over state this build now owns, and that build, started again, would open
+/// the state without its guard. The obligation stands, so the next attach
+/// judges the registration again once the ledger takes writes.
 pub(crate) fn record_activation(
     dirs: &ConfigDirs,
     build: &str,
     registration: &Registration,
     first_use: &FirstUse,
     root_identity: norn_fs::Identity,
-) {
+) -> Result<(), String> {
     let identity = identity_text(root_identity);
     let next = activated(build, registration, first_use.record.as_ref(), &identity);
     if first_use.record.as_ref() == Some(&next) {
-        return;
+        return Ok(());
     }
     #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
-    let _ = transitions::mutate(dirs, |ledger| {
+    transitions::mutate(dirs, |ledger| {
         let next = activated(
             build,
             registration,
@@ -587,7 +588,13 @@ pub(crate) fn record_activation(
         );
         ledger.insert(registration.name.clone(), next);
         Ok(())
-    });
+    })
+    .map_err(|error| {
+        format!(
+            "the version change's activation could not be recorded in {}: {error}",
+            ledger_path(dirs).display()
+        )
+    })
 }
 
 /// Remove an unregistered vault's record: its own ledger mutation, after the
@@ -614,7 +621,10 @@ pub(crate) fn forget(dirs: &ConfigDirs, name: &VaultName, keep_state: bool) {
 /// Refresh an edited registration's record to its new fields and void its
 /// consent: its own ledger mutation, after the registry change it follows. A
 /// ledger that refuses the write leaves a record that no longer matches the
-/// registration, which voids its consent as surely.
+/// edited registration, so its consent is void for it; a later edit back to
+/// the recorded fields voids the consent itself when its own write lands, and
+/// only where that write is refused too does the consent stand again, for the
+/// registration it was given for.
 pub(crate) fn amended(dirs: &ConfigDirs, registration: &Registration) {
     #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
     let _ = transitions::mutate(dirs, |ledger| {

@@ -336,19 +336,27 @@ mod induced {
 
     impl Gate {
         fn new() -> Gate {
-            Gate {
-                listener: TcpListener::bind("127.0.0.1:0").unwrap(),
-            }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            Gate { listener }
         }
 
         fn port(&self) -> String {
             self.listener.local_addr().unwrap().port().to_string()
         }
 
-        /// Wait for the step to reach the gate; dropping what this answers
-        /// with one byte opens it.
+        /// Wait, within the start bound, for the step to reach the gate, so
+        /// a step that exits before it fails the case rather than hanging
+        /// it; dropping what this answers with one byte opens it.
         fn reached(&self) -> Opening {
-            Opening(self.listener.accept().unwrap().0)
+            let mut reached = None;
+            support::eventually("the step to reach its gate", || {
+                reached = self.listener.accept().ok();
+                reached.is_some()
+            });
+            let (stream, _) = reached.unwrap();
+            stream.set_nonblocking(false).unwrap();
+            Opening(stream)
         }
     }
 

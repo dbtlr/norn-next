@@ -550,6 +550,49 @@ fn an_interrupted_activation_guards_again() {
     assert_eq!(case.record().unwrap().activated.as_deref(), Some(THIS));
 }
 
+/// **An activation the ledger cannot record fails the attach before anything
+/// publishes.** Serving on would leave the record naming the previous build
+/// over state this build now owns, so that build, started again, would open it
+/// without its guard. Once the ledger takes writes again, the next attach
+/// judges the vault afresh and records the activation.
+#[test]
+fn an_unrecordable_activation_fails_the_attach_and_publishes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = Case::new("transition-unrecordable");
+    let name = case.name();
+    case.arrange(|record| record.activated = Some(OLD.to_string()));
+    let config = case.dirs.config_dir().to_path_buf();
+    let (host, _) = case.host(THIS);
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = demand_until(&host, &name, "the unrecorded attach", |state| {
+        state.as_ref().is_err_and(|refusal| {
+            matches!(
+                refusal.detail(),
+                ErrorDetail::EntryUntrusted {
+                    reason: norn_wire::UntrustedReason::EnvironmentalRefusal { .. },
+                    ..
+                }
+            )
+        })
+    });
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+    let refusal = refused.unwrap_err();
+    match refusal.detail() {
+        ErrorDetail::EntryUntrusted {
+            reason: norn_wire::UntrustedReason::EnvironmentalRefusal { detail, .. },
+            ..
+        } => assert!(
+            detail.contains("transitions.toml"),
+            "the refusal names the ledger: {detail}"
+        ),
+        other => panic!("the attach refused with {other:?}"),
+    }
+    assert_eq!(case.record().unwrap().activated.as_deref(), Some(OLD));
+
+    ready(&host, &name);
+    assert_eq!(case.record().unwrap().activated.as_deref(), Some(THIS));
+}
+
 /// **A ledger this build refuses parks every registration** under
 /// `host/transition-ledger-refused`, naming the file and the remedy, and
 /// opens nothing; status and doctor still answer, doctor naming the ledger as

@@ -2109,7 +2109,8 @@ impl ProductionEntryOps {
             registration,
             &first_use,
             root_identity,
-        );
+        )
+        .map_err(JobFailure::Environmental)?;
         {
             #[cfg(feature = "induced-failure")]
             let _timing = norn_store::profiling::span("host.watch_sync_wait");
