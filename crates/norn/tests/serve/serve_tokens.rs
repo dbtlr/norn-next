@@ -98,6 +98,34 @@ fn a_start_over_a_held_token_mints_none() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// A hand-edited token file — a comment, unsorted tables, a key this build
+/// does not model — survives a start that finds a token held: same bytes, same
+/// inode, same tokens.
+#[test]
+fn a_start_over_a_hand_edited_token_file_leaves_it_byte_for_byte() {
+    const HAND_EDITED: &str = "# my tokens\nversion = 1\n\n[tokens.zed]\nsecret = \"0a0b\"\ncreated = 5\nnote = \"mine\"\n\n[tokens.alpha]\nsecret = \"0c0d\"\ncreated = 4\n";
+    let fixture = Fixture::new("serve-mint-hand-edited");
+    fixture.config_dir();
+    write_private(&fixture.tokens_file(), HAND_EDITED.as_bytes());
+    let inode = std::fs::metadata(fixture.tokens_file()).unwrap().ino();
+    let before = labels(&fixture);
+
+    for _ in 0..2 {
+        let mut served = fixture.start(&["serve", "--port", &free_port().to_string()]);
+        served.listening_port();
+        assert_eq!(served.terminate().0.code(), Some(0));
+        assert_eq!(
+            std::fs::read_to_string(fixture.tokens_file()).unwrap(),
+            HAND_EDITED
+        );
+        assert_eq!(
+            std::fs::metadata(fixture.tokens_file()).unwrap().ino(),
+            inode
+        );
+        assert_eq!(labels(&fixture), before);
+    }
+}
+
 #[test]
 fn two_concurrent_starts_on_one_config_directory_leave_exactly_one_token() {
     for round in 0..3 {

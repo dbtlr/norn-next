@@ -258,6 +258,13 @@ impl Tokens {
         self.tokens.values()
     }
 
+    /// Whether `a` and `b` hold the same content, the keys this build does
+    /// not model included: what a mutation compares to see that it changed
+    /// nothing.
+    fn same(a: &Self, b: &Self) -> bool {
+        a.tokens == b.tokens && a.raw == b.raw
+    }
+
     fn load(
         path: &Path,
         bytes: Option<&[u8]>,
@@ -351,6 +358,7 @@ fn stored(dirs: &ConfigDirs) -> Stored<Tokens> {
         Sensitivity::Private,
         Tokens::load,
         Tokens::render,
+        Tokens::same,
     )
     .capped()
 }

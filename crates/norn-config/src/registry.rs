@@ -163,6 +163,13 @@ impl Registry {
         self.entries.remove(name)
     }
 
+    /// Whether `a` and `b` hold the same content, the keys this build does
+    /// not model included: what a mutation compares to see that it changed
+    /// nothing.
+    fn same(a: &Self, b: &Self) -> bool {
+        a.entries == b.entries && a.raw == b.raw
+    }
+
     fn load(
         path: &Path,
         bytes: Option<&[u8]>,
@@ -263,6 +270,7 @@ fn stored(dirs: &ConfigDirs) -> Stored<Registry> {
         Sensitivity::Shared,
         Registry::load,
         Registry::render,
+        Registry::same,
     )
 }
 

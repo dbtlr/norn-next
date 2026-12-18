@@ -521,3 +521,44 @@ fn installation_checks_report_presence_and_create_nothing() {
         Err(ConfigError::DanglingSymlink { .. })
     ));
 }
+
+const HAND_EDITED_TOKENS: &str = "# kept by hand\nversion = 1\n\n[tokens.zed]\nsecret = \"0a0b\"\ncreated = 5\nnote = \"mine\"\n\n[tokens.alpha]\nsecret = \"0c0d\"\ncreated = 4\n";
+
+#[test]
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: the bytes and inode of a hand-edited file.
+fn a_mutation_with_no_logical_change_leaves_a_hand_edited_file_untouched() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = Scratch::new("tokens-hand-edited-noop");
+    scratch.make_config_dir();
+    scratch.place_private(&scratch.tokens_file(), HAND_EDITED_TOKENS);
+    let inode = std::fs::metadata(scratch.tokens_file()).unwrap().ino();
+
+    let held = tokens::mutate(scratch.dirs(), |t| Ok(!t.is_empty())).unwrap();
+    assert!(held);
+    let refused = tokens::mutate(scratch.dirs(), |t| t.add(&label("zed"), b"x"));
+    assert!(matches!(refused, Err(ConfigError::DuplicateLabel { .. })));
+    assert!(tokens::mutate(scratch.dirs(), |t| Ok(t.remove(&label("absent")))).is_ok());
+
+    assert_eq!(scratch.text_at(&scratch.tokens_file()), HAND_EDITED_TOKENS);
+    assert_eq!(
+        std::fs::metadata(scratch.tokens_file()).unwrap().ino(),
+        inode
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: the bytes and inode of a hand-edited file.
+fn an_accepted_change_to_a_hand_edited_file_still_writes() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = Scratch::new("tokens-hand-edited-change");
+    scratch.make_config_dir();
+    scratch.place_private(&scratch.tokens_file(), HAND_EDITED_TOKENS);
+    let inode = std::fs::metadata(scratch.tokens_file()).unwrap().ino();
+    tokens::mutate(scratch.dirs(), |t| t.add(&label("new"), b"s")).unwrap();
+    assert_ne!(
+        std::fs::metadata(scratch.tokens_file()).unwrap().ino(),
+        inode
+    );
+    assert_eq!(tokens::read(scratch.dirs()).unwrap().labels().count(), 3);
+    assert!(scratch.text_at(&scratch.tokens_file()).contains("note"));
+}
