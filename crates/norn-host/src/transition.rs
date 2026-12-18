@@ -151,14 +151,13 @@ fn guard_runs(
     }
 }
 
-/// Whether the derived directory holds a store or a sidecar.
+/// Whether the derived directory holds a store or a sidecar: a file at
+/// either's name. Anything else there — a directory, a link — is no database
+/// a build wrote, and the open refuses it as it always has.
 #[allow(clippy::disallowed_methods)] // Observes only the derived directory, never vault inputs.
 fn holds_derived_state(derived: &Path) -> bool {
     [STORE_FILE, SIDECAR_FILE].into_iter().any(|file| {
-        !matches!(
-            std::fs::symlink_metadata(derived.join(file)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-        )
+        std::fs::symlink_metadata(derived.join(file)).is_ok_and(|metadata| metadata.is_file())
     })
 }
 
@@ -196,6 +195,9 @@ pub(crate) struct FirstUse {
     /// The `version_transition` notice the attachment carries, where another
     /// build activated the registration.
     pub(crate) notice: Option<VersionTransition>,
+    /// Whether the guard judged the root unavailable, so the attach fails as
+    /// it fails over any unavailable root.
+    pub(crate) offline: bool,
 }
 
 /// A transition the attachment carries: the build that last activated the
@@ -228,6 +230,7 @@ pub(crate) fn guard(
         return Ok(FirstUse {
             record,
             notice: None,
+            offline: false,
         });
     }
     let (check, root_identity) = crate::compatibility::judge_registration(dirs, registration, cost);
@@ -242,9 +245,16 @@ pub(crate) fn guard(
         work: check.work.clone(),
     });
     match check.compatibility {
-        Compatibility::Compatible | Compatibility::LosslessWork | Compatibility::Offline => {
-            Ok(FirstUse { record, notice })
-        }
+        Compatibility::Compatible | Compatibility::LosslessWork => Ok(FirstUse {
+            record,
+            notice,
+            offline: false,
+        }),
+        Compatibility::Offline => Ok(FirstUse {
+            record,
+            notice,
+            offline: true,
+        }),
         Compatibility::EmbeddingsDiscarded => {
             let discard = check
                 .work
@@ -267,7 +277,11 @@ pub(crate) fn guard(
                 )
             });
             if consented {
-                Ok(FirstUse { record, notice })
+                Ok(FirstUse {
+                    record,
+                    notice,
+                    offline: false,
+                })
             } else {
                 let name = &registration.name;
                 Err(TransitionPark::Withheld {

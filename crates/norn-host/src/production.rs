@@ -2023,6 +2023,17 @@ impl ProductionEntryOps {
             drop(total);
             decided.map_err(JobFailure::Transition)?
         };
+        if first_use.offline {
+            // The guard judged nothing of the vault, so nothing of it may be
+            // opened: the root's own refusal is the attach's. A root that
+            // returned since the guard read it is refused too, as a brief
+            // window no read observes; the next demand's attach judges it.
+            norn_fs::readable_directory(registration.root.as_path()).map_err(effect)?;
+            return Err(JobFailure::Environmental(
+                "the vault root returned while this build judged its first use; ask again"
+                    .to_string(),
+            ));
+        }
         progress.version_transition(first_use.notice.clone());
         // A root that is gone, is not a directory, or does not list is the
         // environment refusing the attach, which the operator answers by

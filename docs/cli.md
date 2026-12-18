@@ -456,6 +456,41 @@ needs only `lossless_work`, 8 when nothing blocks but a decision is needed
 report also names the binary's build identity and how many files and
 databases the check read.
 
+## The first use after a version change
+
+The host records which build last opened each vault safely, in
+`transitions.toml` beside the registry. When a different build first opens a
+vault, or a build opens a vault whose index an earlier build wrote, the host
+runs the check's own judgment over that vault before it opens anything:
+
+- A `compatible` or `lossless_work` vault opens. `norn vault status --vault
+  NAME` shows a `version_transition` warning naming both builds and the work,
+  and each answer read before the vault first stands ready carries the same
+  warning on stderr.
+- An `embeddings_discarded` vault is refused with `vault/transition-withheld`
+  (`regeneration_unapproved`, exit 22) unless consent for that discard was
+  prepared for this build. The remedies are an agent-assisted migration, or
+  `norn vault rebuild --vault NAME` approving the regeneration.
+- A `blocked` vault is refused with `vault/transition-withheld` (`blocked`,
+  exit 25), naming the file and the remedy. After repairing it, restart the
+  host, or run `norn init --vault NAME`, which asks the host to open the vault
+  again (a vault whose schema stands is reported as already set up, and
+  nothing is written). A read alone does not open it again.
+- An `offline` root fails as an unavailable root always does, and the vault is
+  judged again when the root returns.
+
+A transition ledger this build refuses (a mode open to others, a later format
+version, a key it does not read, bytes that do not parse) refuses every vault
+with `host/transition-ledger-refused` (exit 25), naming the file and the
+remedy. The host still starts and answers `vault status`, `doctor` and the
+token commands, and `doctor` names the ledger as a machine finding.
+
+`vault status` shows each vault's transition record: the build that last
+opened it, and a prepared transition's builds, direction, offline marker and
+whether its consent stands. `doctor` lists a vault with a prepared transition,
+an offline marker or a withheld transition as needing attention. `vault set`
+and `vault unregister` are accepted over a withheld vault.
+
 ## Command aliases
 
 Define shortcuts in the channel's `config.toml`. Each array element is one
