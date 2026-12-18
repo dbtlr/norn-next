@@ -140,8 +140,8 @@
 //!    verification. A verified `serving` host gets `transition_prepare` with the request, behind
 //!    the bearer. A verified `draining` host, or no verified answer, is polled as a start polls,
 //!    trying the lock again each time, within the release bound; when the bound passes, it
-//!    refuses as a start does in a start does when its held-lock wait runs out,
-//!    naming what it observed.
+//!    refuses as a start does when its held-lock wait runs out (step 4 in `norn-serve`'s
+//!    `start` module), naming what it observed.
 //! 3. **A host that does not know the verb** answers `serve/unknown-verb`. The step refuses with
 //!    `serve/host-unprepared`, naming the running build and telling the operator to stop that
 //!    host and run the step again; nothing is written.

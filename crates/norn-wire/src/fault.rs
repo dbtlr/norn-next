@@ -210,7 +210,8 @@ mod tests {
         ErrorEnvelope::new("refused", detail)
     }
 
-    /// The class each code's members fall in, as the table states it, for the
+    /// The class each code's members fall in, written out independently of
+    /// `fault_class`, for the
     /// codes whose class does not depend on their detail. The match carries
     /// no wildcard, so a code minted without a row here does not compile; the
     /// four whose class depends on the detail answer `None` and are walked
