@@ -160,7 +160,7 @@ fn request(
     let (now, identities) = norn_host::check_installation_with_identities(
         build,
         dirs,
-        crate::check::settings_findings(dirs, serve),
+        crate::check::installation_findings(dirs, serve),
     );
     if let Some(reason) = moved(reviewed, &now) {
         return Err(stale(format!(
@@ -227,8 +227,10 @@ fn named(names: &[VaultName]) -> String {
 }
 
 /// How `now` no longer describes the registrations `reviewed` did: one
-/// registered or unregistered since, or one whose fields, class or planned
-/// work differ. `None` where every registration is as reviewed.
+/// registered or unregistered since, or one whose fields, class, planned
+/// work or last-opening build differ, since the build a vault was last opened
+/// by decides the change's direction. `None` where every registration is as
+/// reviewed.
 fn moved(reviewed: &CompatibilityReport, now: &CompatibilityReport) -> Option<String> {
     let names = |report: &CompatibilityReport| {
         report
@@ -262,6 +264,12 @@ fn moved(reviewed: &CompatibilityReport, now: &CompatibilityReport) -> Option<St
                 ))
             } else if was.work != is.work {
                 Some(format!("the work `{name}` needs changed"))
+            } else if was.activated != is.activated {
+                Some(format!(
+                    "`{name}` was last opened by {}, and the report said {}",
+                    is.activated.as_deref().unwrap_or("no build"),
+                    was.activated.as_deref().unwrap_or("no build")
+                ))
             } else {
                 None
             }
@@ -511,8 +519,8 @@ mod tests {
         assert!(unapproved_discards(&report, &[name("a"), name("b")]).is_empty());
     }
 
-    /// A registration added or removed, or one whose fields, class or work
-    /// differ, moves the report; an identical one does not.
+    /// A registration added or removed, or one whose fields, class, work or
+    /// last-opening build differ, moves the report; an identical one does not.
     #[test]
     fn a_report_moves_with_any_registration_field_class_or_work() {
         let was = report(
@@ -529,6 +537,9 @@ mod tests {
         let mut field = was.clone();
         field.registrations[0].poll_backend = Some(norn_wire::PollBackend::Poll);
         assert!(moved(&was, &field).unwrap().contains("registration"));
+        let mut opened = was.clone();
+        opened.registrations[0].activated = Some("0.53.0+aaaaaaaa".to_owned());
+        assert!(moved(&was, &opened).unwrap().contains("0.53.0+aaaaaaaa"));
         let more = report(
             Vec::new(),
             vec![

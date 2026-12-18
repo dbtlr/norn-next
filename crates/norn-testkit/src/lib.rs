@@ -49,6 +49,7 @@ pub mod process;
 pub mod readings;
 pub mod scale;
 pub mod scratch;
+pub mod service_manager;
 pub mod volume;
 pub mod wait;
 pub mod work;

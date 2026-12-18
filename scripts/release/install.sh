@@ -21,8 +21,9 @@
 # passed to `norn install` unchanged.
 #
 # It edits no shell file, creates no service and starts no host. Exit status:
-# whatever `norn install` exits with, 10 when the release is not verified,
-# 64 on a usage error and 1 when a download or a tool fails.
+# whatever `norn install` exits with, 10 when the release is not verified or
+# its archive cannot be listed (a tar without xz support included), 64 on a
+# usage error and 1 when a download or another tool fails.
 #
 # Prerequisites: the bootstrap verifier's (POSIX sh, awk, od, tail, wc,
 # OpenSSH 8.1 or newer, sha256sum or shasum), plus curl, tar with xz support,

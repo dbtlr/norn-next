@@ -30,8 +30,9 @@
 //! - [`machine`] — the surface both sides of the client/host seam share: the
 //!   bearer tokens, serving settings, and the loopback endpoint.
 //! - [`installations`] — the installer's own state: one receipt per managed
-//!   copy of the executable, and that copy's safe replacement. The host never
-//!   reads it, and the installer never reads the registry or the ledger.
+//!   copy of the executable, and that copy's safe replacement. The host's
+//!   installation check reads it only to classify its format, and the
+//!   installer never reads the registry or the ledger.
 //! - [`vault`] — the generic per-vault config envelope.
 //! - [`schema`] — the vault schema's content model: the declared fields with
 //!   their types, the declared tag facet, the folders, the path rules, and the

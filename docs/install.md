@@ -49,7 +49,8 @@ plus `curl`, `tar` with xz support, `uname` and `mktemp`.
    executable, as the next section describes.
 
 The installer exits with the status of `norn install`. It exits 10 when the
-release does not verify, 64 on a usage error and 1 when a download or tool
+release does not verify or its archive cannot be listed (a `tar` without xz
+support included), 64 on a usage error and 1 when a download or another tool
 fails.
 
 ### `norn install`
@@ -100,10 +101,11 @@ any `GITHUB_PATH` entry and a host still serving.
 | Exit | Meaning |
 |---|---|
 | 0 | Installed, enrolled or unchanged. |
+| 1 | The preparation could neither take the channel lock nor reach a running host. |
 | 2 | Usage error. |
-| 7 | The executable may be in place without its receipt. Run the installer again with the same release. |
+| 7 | An outcome is unknown. Either the executable may be in place without its receipt: run the installer again with the same release. Or the preparation's outcome is unknown and nothing was replaced: check `norn vault status --vault NAME` before running it again. |
 | 9 | The release's installation check blocks, or it cannot run. |
-| 10 | The release is not authenticated, or its executable is not the build its manifest names. |
+| 10 | The release is not authenticated, its archive cannot be read (`tar` failing included), or its executable is not the build its manifest names. |
 | 22 | A consent, confirmation or approval is missing, or a prepared report went stale. |
 | 25 | The destination or the installation state needs attention. |
 
@@ -136,7 +138,8 @@ reproduces:
 
 A receipt binds one copy to its owner, exact path, target, release and
 installed digest. Receipts live in `installations.toml` in the channel's config
-directory, beside the registry. The host never reads them, and a receipt
+directory, beside the registry. The host's installation check reads the file
+only to classify its format, no serving decision reads it, and a receipt
 grants nothing to any vault. `norn serve --check` reports the file. A file a
 later build wrote blocks the check, so a downgrade cannot strand it.
 
@@ -150,8 +153,9 @@ instead, as [described below](#run-the-candidate-beside-legacy-norn).
 
 Running the installer again for the release already installed changes
 nothing. A manually unpacked copy with the same bytes is enrolled, and it
-gains a receipt without replacement. Another digest under a release a receipt
-already names is refused.
+gains a receipt without replacement, after the same
+[downgrade](#downgrades) judgment a replacement gets. Another digest under a
+release a receipt already names is refused.
 
 ## Downgrades
 

@@ -158,7 +158,9 @@ pub struct RegistrationCheck {
     /// The build that last opened this registration safely, as the
     /// transition ledger records it: the state's own identity, which an
     /// installer compares a requested version with. Additive: absent where no
-    /// build has, and in a report written before the field existed.
+    /// build has, in a report written before the field existed, and in the
+    /// judgment a `vault rebuild` report carries, which does not read the
+    /// ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activated: Option<String>,
 }

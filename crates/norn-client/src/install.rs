@@ -18,17 +18,21 @@
 //! 1. an interrupted earlier replacement is resolved by the digest at the
 //!    destination, and a third file is refused;
 //! 2. the destination is judged: absent, a managed copy matching its receipt,
-//!    the same bytes unmanaged (enrolled without replacement), or another
-//!    unmanaged file, which needs `--replace-unmanaged`;
-//! 3. this build's installation check (`serve --check`'s entry) judges the
-//!    shared state; a blocked verdict refuses;
+//!    the same bytes unmanaged (enrolled without replacement, once step 4's
+//!    downgrade judgment allows its version), or another unmanaged file,
+//!    which needs `--replace-unmanaged`;
+//! 3. the staged release judges the shared state: the staged executable
+//!    itself runs `serve --check --format json`, and a blocked verdict, a
+//!    report it cannot give, or a build other than the one its manifest names
+//!    refuses;
 //! 4. the requested version is compared with the destination's receipt and
 //!    with the builds the check reports as having last opened each vault, so
-//!    neither a fresh pin nor another path bypasses a downgrade: an older
-//!    version is refused unless it is the latest stable, confirmed with
-//!    `--confirm-downgrade VERSION`;
-//! 5. the host-owned preparation (`serve --prepare`'s entry) records the
-//!    transition, with `--allow-offline` for offline roots on a downgrade and
+//!    neither a fresh pin, an enrolment nor another path bypasses a
+//!    downgrade: an older version is refused unless it is the latest stable,
+//!    confirmed with `--confirm-downgrade VERSION`;
+//! 5. the staged executable runs the host-owned preparation, `serve --prepare
+//!    --report -` over the report it gave, which records the transition, with
+//!    `--allow-offline` for offline roots on a downgrade and
 //!    `--approve-regeneration NAME` per vault, and no other approval;
 //! 6. the replacement is recorded, the staged file renamed into place and
 //!    the receipt written.
@@ -37,13 +41,18 @@
 //! edits a shell file, creates no service and starts no host. It appends to
 //! `GITHUB_PATH` only with `--github-actions`.
 //!
-//! **What it does not cross-check.** The receipt records the version and
-//! build identity the authenticated manifest names, not this process's own
-//! compiled identity: the release qualification binds the packaged
-//! executable's identity to its manifest before anything is signed, and the
-//! installed bytes are the archive's, whichever build runs this command.
+//! **Which build judges.** The release about to be installed, never the
+//! process running this command: the installation it inherits is evaluated
+//! with its own readers, and the transition is prepared for its build. So a
+//! `norn install` started from whichever `norn` `PATH` finds checks the same
+//! way as the release's own executable, and the receipt's build, the check's
+//! target and the ledger's target name one build. The staged executable runs
+//! only after the release authenticated, from the staged file that is not yet
+//! at the destination, with this process's environment and its `--config`
+//! and `--port`.
 
-use std::io::{Read, Write};
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
@@ -57,12 +66,14 @@ use norn_config::installations::{
 };
 use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, record};
 use norn_trust::{Class, Expectation, Target, TrustPolicy, Version};
-use norn_wire::{CheckVerdict, CompatibilityReport, HelloLaunch, PlannedWork, TransitionReceipt};
-use serde::Serialize;
+use norn_wire::{
+    CheckVerdict, CompatibilityReport, ErrorDetail, ErrorEnvelope, HelloLaunch, PlannedWork,
+    TransitionReceipt,
+};
+use serde::{Deserialize, Serialize};
 
-use super::check::{CheckArgs, CheckEntry};
 use super::dispatch::shell_word;
-use super::prepare::{PrepareArgs, PrepareEntry};
+use super::prepare::PrepareOutcome;
 use super::{Globals, NativePath, resolve_endpoint, usage};
 
 /// Why `install` declares no `--vault`: the hint under Loom's refusal of it.
@@ -90,8 +101,9 @@ const HELP: &str = "Run by the one-time installer with the release files it down
     archive is installed as norn in --bin-dir, ~/.local/bin by default, with a receipt in the \
     channel's config directory; a copy already there without a matching receipt is replaced \
     only with --replace-unmanaged, and the same bytes are enrolled without replacement. Before \
-    the replacement this binary checks the installation it inherits, as serve --check does, \
-    and records the change, as serve --prepare does. An older version than the installed copy \
+    the replacement the release's own executable, staged beside the destination, checks the \
+    installation it inherits with serve --check and records the change with serve --prepare, \
+    whichever norn runs this command. An older version than the installed copy \
     or than the build that last opened a vault is refused, except the latest stable release \
     confirmed with --confirm-downgrade VERSION; --allow-offline marks unavailable roots, and \
     --approve-regeneration NAME, once per vault, approves an embeddings discard. No other flag \
@@ -99,9 +111,12 @@ const HELP: &str = "Run by the one-time installer with the release files it down
     command prints the line to add. --github-actions appends the directory to GITHUB_PATH for \
     the steps after this one. No service is created and no host is started; a running host \
     keeps serving its build until it is restarted. Exits 0 when installed, 9 when the check \
-    blocks, 10 when the release is not authenticated, 22 when a confirmation or approval is \
-    missing, 25 when the destination needs attention, and 7 when the replacement may not have \
-    been recorded.";
+    blocks or cannot run, 10 when the release is not authenticated, its archive cannot be read \
+    or its executable is not the build its manifest names, 22 when a confirmation or approval \
+    is missing, 25 when the destination needs attention, 1 when the preparation can neither \
+    take the channel lock nor reach a running host, and 7 when an outcome is unknown: the \
+    replacement may not have been recorded (run it again with the same release), or the \
+    preparation's outcome is unknown and nothing was replaced (check vault status first).";
 
 #[derive(Inputs)]
 pub(crate) struct InstallOptions {
@@ -413,43 +428,55 @@ fn default_bin_dir() -> Option<PathBuf> {
     home.is_absolute().then(|| home.join(".local").join("bin"))
 }
 
-/// Run the system `tar` over `archive` with `args`, feeding the bytes on
-/// stdin, and return its stdout.
-fn tar(archive: &[u8], args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut child = Process::new("tar")
+/// What a finished child process left: its exit code, where it exited
+/// rather than being stopped by a signal, and what it wrote.
+struct Ran {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Run `program` with `args`, feeding `input` on stdin, and collect its exit
+/// and both streams. Fails only when the process cannot be started or waited
+/// for.
+fn run<A: AsRef<OsStr>>(
+    program: impl AsRef<OsStr>,
+    args: impl IntoIterator<Item = A>,
+    input: &[u8],
+) -> std::io::Result<Ran> {
+    let mut child = Process::new(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("cannot run tar: {error}"))?;
+        .spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
-    let bytes = archive.to_vec();
+    let bytes = input.to_vec();
+    // A child that stops reading early ends the feed; its exit says why.
     let feeder = std::thread::spawn(move || {
         let _ = stdin.write_all(&bytes);
     });
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let errors = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
-    });
-    let mut out = Vec::new();
-    child
-        .stdout
-        .take()
-        .expect("piped stdout")
-        .read_to_end(&mut out)
-        .map_err(|error| format!("reading tar's output: {error}"))?;
+    let output = child.wait_with_output();
     let _ = feeder.join();
-    let errors = errors.join().unwrap_or_default();
-    let status = child
-        .wait()
-        .map_err(|error| format!("waiting for tar: {error}"))?;
-    if status.success() {
-        Ok(out)
+    let output = output?;
+    Ok(Ran {
+        code: output.status.code(),
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
+}
+
+/// Run the system `tar` over `archive` with `args`, feeding the bytes on
+/// stdin, and return its stdout.
+fn tar(archive: &[u8], args: &[&str]) -> Result<Vec<u8>, String> {
+    let ran = run("tar", args, archive).map_err(|error| format!("cannot run tar: {error}"))?;
+    if ran.code == Some(0) {
+        Ok(ran.stdout)
     } else {
-        Err(format!("tar failed: {}", errors.trim()))
+        Err(format!(
+            "tar failed: {}",
+            String::from_utf8_lossy(&ran.stderr).trim()
+        ))
     }
 }
 
@@ -501,8 +528,6 @@ async fn running_host(
 
 pub(super) fn command(
     build: super::Build,
-    check: CheckEntry,
-    prepare: PrepareEntry,
     status: Arc<OnceLock<u8>>,
 ) -> Command<InstallOptions, ValueResult<Installed>> {
     Command::new("install")
@@ -520,13 +545,10 @@ pub(super) fn command(
         .inputs::<InstallOptions>()
         .result(norn_console::report_views(installed_text, Installed::clone))
         .action(move |context: Context<InstallOptions, ValueResult<Installed>>| {
-            let check = Arc::clone(&check);
-            let prepare = Arc::clone(&prepare);
             let status = Arc::clone(&status);
             async move {
                 let globals = context.globals::<Globals>()?;
-                let installed =
-                    install(&context, &globals, build, &check, &prepare, &status).await?;
+                let installed = install(&context, &globals, build, &status).await?;
                 context.out.results(installed).await
             }
         })
@@ -637,8 +659,6 @@ async fn install(
     context: &Context<InstallOptions, ValueResult<Installed>>,
     globals: &Globals,
     build: super::Build,
-    check: &CheckEntry,
-    prepare: &PrepareEntry,
     status: &OnceLock<u8>,
 ) -> Result<Installed, Error> {
     let inputs = &context.inputs;
@@ -715,10 +735,34 @@ async fn install(
     let judged =
         judge(&dirs, &destination, status).map_err(|error| error.unwrap_or_else(&state))?;
 
+    // No downgrade without the verified latest-stable return, whether the
+    // copy is replaced or enrolled.
+    let refuse_downgrade = |report: &CompatibilityReport| match newest_known(
+        judged.managed.as_ref(),
+        report,
+    )
+    .and_then(|newest| {
+        downgrade_refusal(
+            &chosen.version,
+            chosen.class,
+            inputs.latest,
+            inputs.confirm_downgrade.as_deref(),
+            &newest,
+            report,
+            &chosen.bin_dir,
+        )
+    }) {
+        Some((code, message)) => Err(refuse(status, 22, code, &message, None::<()>)),
+        None => Ok(()),
+    };
+
     let mut replaced = None;
     let mut transition = None;
     let outcome = if judged.current.as_deref() == Some(staged.sha256()) {
         // The same bytes: enrolled, or already this managed release.
+        if judged.managed.is_none() {
+            refuse_downgrade(&staged_check(staged.path(), globals, status)?.0)?;
+        }
         drop(staged);
         if judged.managed.as_ref() == Some(&new_receipt) {
             Outcome::Unchanged
@@ -743,37 +787,36 @@ async fn install(
     } else {
         refuse_unmanaged(inputs, &judged, &new_receipt, &destination, status)?;
 
-        // This build's own judgment of the shared state.
-        let report = check(&CheckArgs {
-            config: globals.config.clone(),
-            port,
-        });
+        // The staged release's own judgment of the shared state.
+        let (report, report_json) = staged_check(staged.path(), globals, status)?;
+        if report.target.identity != new_receipt.build {
+            return Err(refuse(
+                status,
+                10,
+                "install/build-mismatch",
+                &format!(
+                    "The release's executable reports build {}, and its authenticated manifest \
+                     names {}. Nothing was installed: the archive does not hold the build its \
+                     manifest names.",
+                    report.target.identity, new_receipt.build
+                ),
+                None::<()>,
+            ));
+        }
         refuse_unsafe_state(&report, &judged, &destination, status)?;
 
-        // No downgrade without the verified latest-stable return.
-        if let Some(newest) = newest_known(judged.managed.as_ref(), &report)
-            && let Some((code, message)) = downgrade_refusal(
-                &chosen.version,
-                chosen.class,
-                inputs.latest,
-                inputs.confirm_downgrade.as_deref(),
-                &newest,
-                &report,
-                &chosen.bin_dir,
-            )
-        {
-            return Err(refuse(status, 22, code, &message, None::<()>));
-        }
+        refuse_downgrade(&report)?;
 
-        // The host-owned preparation records the transition first.
+        // The staged release's host-owned preparation records the
+        // transition first.
         if !report.registrations.is_empty() {
-            let outcome = prepare(&PrepareArgs {
-                config: globals.config.clone(),
-                port,
-                report,
-                allow_offline: inputs.allow_offline,
-                approve_regeneration: chosen.approve_regeneration.clone(),
-            });
+            let outcome = staged_prepare(
+                staged.path(),
+                globals,
+                &report_json,
+                inputs.allow_offline,
+                &chosen.approve_regeneration,
+            );
             transition = Some(super::prepare::finished(outcome, status)?);
         }
 
@@ -956,6 +999,144 @@ fn refuse_unmanaged(
     Ok(())
 }
 
+/// The global options a staged run inherits: the settings file and port
+/// this invocation names, attached so an option-like path stays one value.
+fn inherited(globals: &Globals) -> Vec<OsString> {
+    let mut args = Vec::new();
+    if let Some(config) = &globals.config {
+        let mut arg = OsString::from("--config=");
+        arg.push(config);
+        args.push(arg);
+    }
+    if let Some(port) = globals.port {
+        args.push(format!("--port={port}").into());
+    }
+    args
+}
+
+/// What a failed child said: the message of its machine error line, or its
+/// stderr, or its exit.
+fn failure_words(ran: &Ran) -> String {
+    #[derive(Deserialize)]
+    struct Line {
+        error: Message,
+    }
+    #[derive(Deserialize)]
+    struct Message {
+        message: String,
+    }
+    if let Ok(line) = serde_json::from_slice::<Line>(&ran.stderr) {
+        return line.error.message;
+    }
+    let text = String::from_utf8_lossy(&ran.stderr).trim().to_owned();
+    if !text.is_empty() {
+        return text;
+    }
+    match ran.code {
+        Some(code) => format!("it exited {code} and wrote nothing to stderr"),
+        None => "a signal stopped it".to_owned(),
+    }
+}
+
+/// The staged release's installation check, `serve --check --format json`,
+/// run as the staged executable: its report and the report's bytes, which
+/// the preparation receives unchanged. A check that cannot run, gives no
+/// report or exits other than its verdict refuses with exit 9: nothing
+/// established that the installation is safe to inherit.
+fn staged_check(
+    staged: &Path,
+    globals: &Globals,
+    status: &OnceLock<u8>,
+) -> Result<(CompatibilityReport, Vec<u8>), Error> {
+    let failed = |why: String| {
+        refuse(
+            status,
+            CheckVerdict::Blocked.exit_status(),
+            "install/check-failed",
+            &format!(
+                "The release's executable could not check the installation it would inherit, \
+                 and nothing was installed: {why}"
+            ),
+            None::<()>,
+        )
+    };
+    let mut args: Vec<OsString> = ["serve", "--check", "--format", "json"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    args.extend(inherited(globals));
+    let ran = run(staged, &args, &[]).map_err(|error| failed(format!("cannot run it: {error}")))?;
+    let Ok(report) = serde_json::from_slice::<CompatibilityReport>(&ran.stdout) else {
+        return Err(failed(failure_words(&ran)));
+    };
+    if ran.code != Some(i32::from(report.verdict.exit_status())) {
+        return Err(failed(failure_words(&ran)));
+    }
+    Ok((report, ran.stdout))
+}
+
+/// The staged release's preparation, `serve --prepare --report -` over the
+/// report its check gave, with the approvals given here and no others, run
+/// as the staged executable. Its receipt or its typed refusal is the
+/// outcome, so the refusal ends this command with the exit it ends its own
+/// with. One that a signal stopped, or that exited 0 without a receipt, may
+/// have written its records: an unknown outcome. Anything else is a
+/// preparation that was not reached.
+fn staged_prepare(
+    staged: &Path,
+    globals: &Globals,
+    report: &[u8],
+    allow_offline: bool,
+    approve_regeneration: &[norn_wire::VaultName],
+) -> PrepareOutcome {
+    #[derive(Deserialize)]
+    struct Refused {
+        error: ErrorEnvelope,
+    }
+    let mut args: Vec<OsString> = ["serve", "--prepare", "--report", "-", "--format", "json"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    if allow_offline {
+        args.push("--allow-offline".into());
+    }
+    for name in approve_regeneration {
+        args.push(format!("--approve-regeneration={}", name.as_str()).into());
+    }
+    args.extend(inherited(globals));
+    let ran = match run(staged, &args, report) {
+        Ok(ran) => ran,
+        Err(error) => {
+            return PrepareOutcome::Unreached(format!(
+                "the release's executable could not run its preparation: {error}"
+            ));
+        }
+    };
+    if ran.code == Some(0)
+        && let Ok(receipt) = serde_json::from_slice::<TransitionReceipt>(&ran.stdout)
+    {
+        return PrepareOutcome::Receipt(receipt);
+    }
+    if let Ok(refused) = serde_json::from_slice::<Refused>(&ran.stderr) {
+        return PrepareOutcome::Refused(refused.error);
+    }
+    if matches!(ran.code, None | Some(0)) {
+        return PrepareOutcome::Refused(ErrorEnvelope::new(
+            format!(
+                "the release's preparation did not finish ({}), so whether it recorded the \
+                 transition is not known, and nothing was replaced; check `norn vault status \
+                 --vault NAME` before running the installer again",
+                failure_words(&ran)
+            ),
+            ErrorDetail::outcome_unknown(),
+        ));
+    }
+    PrepareOutcome::Unreached(format!(
+        "the release's preparation did not finish: {}",
+        failure_words(&ran)
+    ))
+}
+
 /// Refuse a blocked check, and an unmanaged replacement over state whose
 /// build nothing records.
 fn refuse_unsafe_state(
@@ -970,7 +1151,7 @@ fn refuse_unsafe_state(
             CheckVerdict::Blocked.exit_status(),
             "install/blocked",
             "This release's installation check blocks, and nothing was installed. Each finding \
-             names its path and remedy; run norn serve --check with this binary to see them \
+             names its path and remedy; run the release's norn serve --check to see them \
              again.",
             Some(report),
         ));

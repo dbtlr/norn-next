@@ -10,7 +10,8 @@
 use std::process::ExitCode;
 
 /// What `build.rs` recorded about this binary: the hello's identity, and the
-/// version, source and target `norn --version` reports.
+/// version, source and target `norn --version` reports. The process runs as
+/// [`norn_client::Build::reported`] of it, which only a test build can change.
 const BUILD: norn_client::Build = norn_client::Build {
     identity: env!("NORN_BUILD_IDENTITY"),
     version: env!("NORN_BUILD_VERSION"),
@@ -20,13 +21,14 @@ const BUILD: norn_client::Build = norn_client::Build {
 };
 
 fn main() -> ExitCode {
-    norn_serve::run(BUILD.identity, |restore| {
+    let build = BUILD.reported();
+    norn_serve::run(build.identity, |restore| {
         // The check entry: `serve --check` runs the serving side's startup
         // validation in this process and renders the typed report it returns.
         let check: norn_client::CheckEntry =
-            std::sync::Arc::new(|args: &norn_client::CheckArgs| {
+            std::sync::Arc::new(move |args: &norn_client::CheckArgs| {
                 norn_serve::check(
-                    BUILD.identity,
+                    build.identity,
                     &norn_serve::Serve {
                         port: args.port,
                         config: args.config.clone(),
@@ -38,9 +40,9 @@ fn main() -> ExitCode {
         // preparation in this process, through whichever host owns the
         // channel, and renders the receipt or refusal it returns.
         let prepare: norn_client::PrepareEntry =
-            std::sync::Arc::new(|args: &norn_client::PrepareArgs| {
+            std::sync::Arc::new(move |args: &norn_client::PrepareArgs| {
                 match norn_serve::prepare(
-                    BUILD.identity,
+                    build.identity,
                     &norn_serve::Prepare {
                         port: args.port,
                         config: args.config.clone(),
@@ -60,7 +62,7 @@ fn main() -> ExitCode {
                     }
                 }
             });
-        let serve = norn_client::run(BUILD, restore, check, prepare)?;
+        let serve = norn_client::run(build, restore, check, prepare)?;
         Ok(norn_serve::Serve {
             port: serve.port,
             config: serve.config,

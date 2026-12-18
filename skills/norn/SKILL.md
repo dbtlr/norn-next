@@ -20,7 +20,7 @@ Use `norn --version --format json` to check the installed version, commit, targe
 - `norn vault resolve` answers "which vault holds this directory". It succeeds for a registered directory and for an unregistered one, which comes back with the name the host suggests. It exits 25 when the directory is under a registered vault whose root directory is missing, and 22 when two registrations reach the same root.
 - A vault command starts this channel's host when none answers. `--config PATH` or `--port N` makes the client connect only; with no host there, it prints the `norn serve` command that starts one.
 - Global options work before or after the command name: `-C`, `--config`, `--port`, `--timeout` (a hard cap on the whole wait, such as `30s`) and `--no-input`.
-- `--vault` also works before or after the command name (`norn vault --vault notes status` too), but only on a command that addresses one vault; its `-h` lists it. `serve`, `mcp`, `doctor`, `vault register`, `vault list`, `vault resolve` and the `token` commands refuse it with exit 2.
+- `--vault` also works before or after the command name (`norn vault --vault notes status` too), but only on a command that addresses one vault; its `-h` lists it. `serve`, `mcp`, `doctor`, `vault register`, `vault list`, `vault resolve`, the `service` commands, the `token` commands, `completions`, `manpage` and `install` refuse it with exit 2.
 
 ## Commands
 
@@ -54,6 +54,12 @@ Each command has its own `-h` (options) and `--help` (constraints and examples).
 | `vault rebuild` | Registry: build a vault's index again from its documents; recovers a vault a version change withheld. |
 | `vault migrate` | Registry: bring schema and configuration files up to date. |
 | `serve` | Host: run this channel's host in the foreground. |
+| `service install` | Host: run the host as a user service at login, and start it. |
+| `service uninstall` | Host: stop the service and remove its definition. |
+| `service start` | Host: start the installed service. |
+| `service stop` | Host: stop the service; on-demand hosts work again. |
+| `service restart` | Host: restart the service, as after an update. |
+| `service status` | Host: enablement, service process and verified host, apart. |
 | `mcp` | Host: bridge a stdio MCP client to the host. |
 | `token add` | Credentials: mint a bearer token under a label. |
 | `token list` | Credentials: list stored tokens by label. |
@@ -194,9 +200,9 @@ norn install --manifest norn-release-manifest --signature norn-release-manifest.
 
 - `init` before registration: a preview (always for `--dry-run`, or with no terminal) exits 0, names the directory and suggested name, prints the exact next command and says the schema is not evaluated yet. Nothing is registered or written. `--yes` registers the directory under `--name` exactly, or the suggested name, then writes the starter and reports the name used. At a terminal it asks once; an empty answer exits 5 and changes nothing. The directory must exist.
 - `init` after registration: writes `.norn/schema.yaml` when none stands, from a plan you can preview. It never overwrites a schema. Next, turn the starter's commented field hints into declarations.
-- `serve --check` asks the binary you run whether it can take over this installation, using its own readers: run the new binary before a version change. It reads the settings, the token file's format, the registry, and each vault's root, schema, `.norn/config.toml` and derived-index metadata. It reads no notes, starts and asks no host, and changes nothing. Each vault is `compatible`, `lossless_work` (the index is rebuilt; embeddings kept), `embeddings_discarded`, `offline` or `blocked`, with the path and next step for each finding. It exits 0 when ready, 8 when a decision is needed (embeddings to discard or an offline root) and 9 when anything blocks.
+- `serve --check` asks the binary you run whether it can take over this installation, using its own readers: run the new binary before a version change. It reads the settings, the token file's format, the service definition's format, the installer's receipts (`installations.toml`) and the transition ledger, the registry, and each vault's root, schema, `.norn/config.toml` and derived-index metadata. A receipts file or ledger a later build wrote blocks the check (exit 9). It reads no notes, starts and asks no host, and changes nothing. Each vault is `compatible`, `lossless_work` (the index is rebuilt; embeddings kept), `embeddings_discarded`, `offline` or `blocked`, with the path and next step for each finding. It exits 0 when ready, 8 when a decision is needed (embeddings to discard or an offline root) and 9 when anything blocks.
 - `serve --prepare --report FILE` (`-` for stdin), run with the new binary after the user reviewed its `serve --check --format json` report, records the version change for that build's first use, through the running host or, with none, by itself. Approvals are explicit: `--approve-regeneration NAME` once per vault whose embeddings the report would discard, and `--allow-offline` to mark unavailable roots on a downgrade or on a change from an unknown build. Only pass them when the user approved. A stale report (`serve/report-stale`) means check again; `serve/host-unprepared` means the running host must be stopped first. It exits 0 with a receipt and 7 when the outcome is unknown: inspect `vault status` before running it again.
-- `install` is what the one-time installer (`scripts/release/install.sh`) runs after the bootstrap verifier accepted a release. It authenticates the release again, has the staged release's own executable run `serve --check` and the preparation (whichever `norn` started the command, so a bare `norn install` from `PATH` judges with the new release), and replaces `norn` in `--bin-dir` (default `~/.local/bin`) in one rename, with a receipt. It never edits shell files, creates no service and starts no host. Without user approval do not pass `--replace-unmanaged` (replace a copy with no matching receipt), `--confirm-downgrade VERSION` (the only way back, to the latest stable release), `--allow-offline` or `--approve-regeneration NAME`. Exits: 9 the release's check blocks or cannot run, 10 the release is not authenticated or its executable is not the build its manifest names, 22 a consent or confirmation is missing, 25 the destination needs attention, 7 run it again with the same release to resolve an interrupted replacement. See `docs/install.md`.
+- `install` is what the one-time installer (`scripts/release/install.sh`) runs after the bootstrap verifier accepted a release. It authenticates the release again, has the staged release's own executable run `serve --check` and the preparation (whichever `norn` started the command, so a bare `norn install` from `PATH` judges with the new release), and replaces `norn` in `--bin-dir` (default `~/.local/bin`) in one rename, with a receipt. It never edits shell files, creates no service and starts no host. Without user approval do not pass `--replace-unmanaged` (replace a copy with no matching receipt), `--confirm-downgrade VERSION` (the only way back, to the latest stable release), `--allow-offline` or `--approve-regeneration NAME`. Exits: 9 the release's check blocks or cannot run, 10 the release is not authenticated, its archive cannot be read or its executable is not the build its manifest names, 22 a consent or confirmation is missing, 25 the destination needs attention, 1 the preparation can neither take the channel lock nor reach a running host, 7 an outcome is unknown: after an interrupted replacement run it again with the same release; when the report says nothing was replaced, check `vault status` before running it again. See `docs/install.md`.
 - `doctor` checks the config directory, the token file, whether the auto-launched host's private log could be opened (the place to look after a failed command, whose stderr stays one line) and whether a verified host answers, then adds the registry report. It works with no host running, never starts one, takes no `--vault`, and exits 24 with the installation results plus the reason when the registry is unreachable.
 
 ## Manage registrations
@@ -231,6 +237,18 @@ norn --port 4100 mcp
 ```
 
 - `serve` runs this channel's host in the foreground; it takes no `--vault`. Stop it with Ctrl-C to drain active requests. A background host starts by itself when a vault command finds none, so most work never needs `serve`.
+- `service install` keeps a host running as the user's service: a systemd user unit on Linux, a LaunchAgent on macOS. It runs this executable's `norn serve` by its absolute path with the channel's directories, enables it at login and starts it (`--no-start` only enables). Installing again changes nothing. No command writes a token; the host mints its own at first start.
+
+```sh
+norn service install
+norn service status
+norn service restart
+norn service stop
+norn service start
+norn service uninstall
+```
+
+- The service commands act on the managed unit only. `start` takes over an auto-launched host; an explicit `norn serve` already running outside the service is reported and left running (exit 22). `stop` drains the host and keeps the service enabled at login; the next vault command starts an auto-launched host as usual. `uninstall` keeps the executable, data, configuration and tokens. `status` reads only and starts no host. A definition that pins another `XDG_CONFIG_HOME` is another installation's service: every command that changes something refuses it (exit 22); run `service uninstall` from that installation first. With no manager for this user, the commands that change something exit 25 with what to do; `status` exits 0 and reports the manager as unknown. The service commands take no `--vault`, `--config` or `--port`.
 - `mcp` bridges an MCP client that launches servers as commands (stdin and stdout, one JSON-RPC message per line) to the host's `/mcp` endpoint. Stdout carries protocol frames only; diagnostics go to stderr. Name the vault in each tool call's arguments; the host owns the tools. A message lost with its connection is answered with an error and never resent. `--timeout` bounds each message, not the gap between messages.
 
 ## Manage credentials

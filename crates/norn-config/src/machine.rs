@@ -26,6 +26,7 @@
 //! channel.
 
 pub mod host_log;
+pub mod service;
 pub mod settings;
 pub mod tokens;
 

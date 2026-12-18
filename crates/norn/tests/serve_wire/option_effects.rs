@@ -720,8 +720,9 @@ fn help_lists_the_same_options_short_and_long_and_describes_a_shared_option_once
 /// Every other command selects none: `serve`, `mcp` and `doctor` serve or
 /// read the whole installation, `completions` and `manpage` generate files
 /// that cover every vault, `vault register` names a new registration,
-/// `vault list` and `vault resolve` read the registry, and the token commands
-/// act on the installation's credentials.
+/// `vault list` and `vault resolve` read the registry, the token commands
+/// act on the installation's credentials, and the service commands run the
+/// channel's one host.
 const TAKES_VAULT: [&str; 21] = [
     "apply",
     "count",
@@ -790,8 +791,8 @@ fn help_lists_only_options_the_command_accepts_and_vault_only_where_it_selects_o
             "`{path}`: --vault=NAME"
         );
         // Between a group and its subcommand: the `vault` group declares a
-        // hidden --vault that reaches the subcommands taking one. `token`
-        // declares none, so its subcommands all refuse it there.
+        // hidden --vault that reaches the subcommands taking one. `token` and
+        // `service` declare none, so their subcommands all refuse it there.
         if let [group, child] = words.as_slice() {
             let grouped = [*group, "--vault", "x", *child];
             assert_eq!(
@@ -1164,6 +1165,7 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("threshold", &["one_repair_batch_keeps_whole_documents_and_the_native_continuation"]),
     ("name", &["yes_registers_the_suggestion_or_the_exact_name_then_initializes_it", "registry_commands_round_trip_and_keep_name_refusals_typed"]),
     ("keep-state", &["registry_commands_round_trip_and_keep_name_refusals_typed"]),
+    ("no-start", &["no_start_installs_and_enables_without_a_process_or_a_token"]),
     ("schema", &["registration_options_change_what_the_registry_reports"]),
     ("default-schema", &["registration_options_change_what_the_registry_reports"]),
     ("watch", &["registration_options_change_what_the_registry_reports"]),

@@ -477,7 +477,9 @@ no finding. A refused `[engine.semantic]` section is a warning, because the
 vault still serves with the engine off. Vault config keys this build does not read
 are reported as `ignored` findings, since a newer build may use them. Unknown
 keys in the machine settings are `warning` findings, and an unknown key in a
-registry entry is not reported.
+registry entry is not reported. A [user service](#run-the-host-as-a-user-service)
+definition written by a newer build is a `warning` finding: the service still
+runs, and this binary's service commands leave the definition as it stands.
 
 The exit status is the verdict: 0 when every registration is `compatible` or
 needs only `lossless_work`, 8 when nothing blocks but a decision is needed
@@ -506,10 +508,11 @@ it. No other flag approves a discard.
 
 The step first runs this binary's check again. It refuses with
 `serve/report-stale` (exit 22) when another build made the report, or when
-any vault's registration, class or planned work has changed since: check
-again and review the new report. A blocked report refuses before anything is
-written, in the blocking finding's own code, and so does a discard left
-unapproved, with `host/transition-unapproved` (exit 22) naming each vault.
+any vault's registration, class, planned work or last-opening build has
+changed since: check again and review the new report. A blocked report
+refuses before anything is written, in the blocking finding's own code, and
+so does a discard left unapproved, with `host/transition-unapproved` (exit
+22) naming each vault.
 
 Then the step writes the records through whichever host serves the channel.
 With none running, it takes the channel lock and writes them itself, binding
@@ -663,8 +666,8 @@ Supply `--config` and `--port` before or after the command to
 override the endpoint. `--vault NAME` also goes before or after the command,
 on the commands that address one vault, and a command's `-h` lists it only
 there. `serve`, `mcp`, `doctor`, `vault register`, `vault list`,
-`vault resolve`, the `token` commands, `completions`, `manpage` and `install`
-select no vault and refuse it with exit 2. Before the first word or after the command's name, the refusal names
+`vault resolve`, the `service` and `token` commands, `completions`, `manpage`
+and `install` select no vault and refuse it with exit 2. Before the first word or after the command's name, the refusal names
 the command and says why. The `vault` group also accepts `--vault` between
 its name and the subcommand, as in `norn vault --vault NAME status`, and
 hands it to a subcommand that takes one; the group's help does not list it.
@@ -672,8 +675,9 @@ For a subcommand that takes none, as in `norn vault --vault NAME list`, the
 refusal is exit 2 with the same hint, which also names the `vault`
 subcommands that take `--vault`. It follows Loom's generic unknown-option
 sentence, whose advice (a `./` path prefix, or `--` for `vault register`)
-does not apply, as the hint says. The `token` group takes no `--vault`, so
-`norn token --vault NAME list` is Loom's plain unknown-option refusal.
+does not apply, as the hint says. The `service` and `token` groups take no
+`--vault`, so `norn token --vault NAME list` is Loom's plain unknown-option
+refusal.
 A command given `--config` or `--port` only connects: when no
 host answers there, it prints the `norn serve` command that starts one. When
 this installation holds no token yet and something already listens on the
@@ -690,6 +694,72 @@ starting the host included. A host started in the background logs to
 which rotates at 5 MiB and keeps one previous file. Development builds use
 the `norn-dev` directory under the same state base. A host started with
 `norn serve` logs to its terminal.
+
+## Run the host as a user service
+
+`norn service install` keeps this channel's host running for the current
+user: as a systemd user unit on Linux and as a LaunchAgent on macOS. The
+service starts at login and runs `norn serve` from this executable's
+absolute path, with the channel's configuration, data and state
+directories. `--no-start` enables it without starting it now.
+
+```sh
+norn service install
+norn service status
+norn service restart
+norn service stop
+norn service uninstall
+```
+
+| Service | Unit or label | Definition |
+|---|---|---|
+| systemd | `norn.service` | `~/.config/systemd/user/norn.service`, or under the `XDG_CONFIG_HOME` that `systemctl --user show-environment` reports |
+| launchd | `norn` | `~/Library/LaunchAgents/norn.plist`, logging to `$XDG_STATE_HOME/norn/service.log` |
+
+The unit goes where the user manager reads units, which the manager's own
+environment decides, not the command's. The definition pins the command's
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME`, so a service
+installed with private directories, beside another installation, serves
+those directories and their port. Installations of one channel share the
+unit's name, so the channel has one service: a definition that pins
+another `XDG_CONFIG_HOME` is another installation's. Every command that
+changes something refuses it with exit 22, names the `XDG_CONFIG_HOME` it
+serves and leaves the definition and its host as they are; `status`
+reports it. Run `norn service uninstall` from that installation before
+installing this one.
+
+Development builds use `norn-dev` in each name. The managed host is an
+explicit host: when it starts, it takes over an auto-launched host after that
+host drains. Run `norn service restart` after an update. A host killed by a
+signal, a timeout or a watchdog is restarted; a host that exits with a status,
+a panic's exit 101 included, is not. A host that exits by its own decision, for example because another
+explicit host serves the channel, is not restarted in a loop. The journal
+keeps a systemd service's log: `journalctl --user -u norn.service`.
+
+The service commands act on the managed unit only:
+
+- `start` refuses with exit 22 when a `norn serve` started by hand already
+  serves the channel. It leaves that host running and starts nothing.
+- `stop` drains the host and keeps the service enabled at login. The next
+  vault command starts a background host, as it does with no service.
+- `uninstall` stops the service, disables it and removes its definition.
+  The executable, the registrations, the data and the tokens stay.
+- `status` reports separately whether the service starts at login, whether
+  its process runs and whether a verified host answers. It reads only and
+  starts no host.
+
+No command writes a token: the host creates the first one when it first
+starts. Installing again changes nothing that already stands. After the
+executable moves, `install` rewrites the definition and restarts a running
+service. A definition that norn did not write, or another installation's, is
+left alone with exit 22, and one written by a newer build with exit 25. systemd cannot run an
+executable whose path holds `$`, `'`, `"` or `\`, so on Linux the commands
+refuse one. With no service manager for
+this user, the commands that change something exit 25 and say what to do, and
+`service status` exits 0, reporting the manager as unknown: log in to a session that
+runs one, or enable lingering with `loginctl enable-linger`. The service
+serves the channel's default settings, so the service commands refuse
+`--config` and `--port` (exit 2). Set the port in `config.toml` instead.
 
 ## Shell completions and the manual page
 

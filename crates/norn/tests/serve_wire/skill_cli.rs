@@ -18,7 +18,7 @@ const GUIDE: &str = "docs/cli.md";
 /// The root help's order of commands: the contract's job grouping. Read,
 /// change documents, set up and diagnose, registrations, host and bridge,
 /// credentials.
-const ROOT_ORDER: [&str; 23] = [
+const ROOT_ORDER: [&str; 24] = [
     "find",
     "search",
     "get",
@@ -37,6 +37,7 @@ const ROOT_ORDER: [&str; 23] = [
     "doctor",
     "vault",
     "serve",
+    "service",
     "mcp",
     "token",
     "completions",
@@ -96,9 +97,10 @@ fn run_with_stdin(fixture: &Fixture, args: &[String], stdin: &str) -> Finished {
 }
 
 /// The command of `words` that a parse-only run must not run: `serve`, the
-/// host itself, or `install`, which needs a release to install.
+/// host itself, a `service` command, which runs or installs one, or
+/// `install`, which needs a release to install.
 fn unrun_command(words: &[String]) -> Option<&'static str> {
-    ["serve", "install"]
+    ["serve", "service", "install"]
         .into_iter()
         .find(|command| words.iter().any(|word| word == command))
 }
@@ -138,7 +140,7 @@ fn arrange_files(fixture: &Fixture) {
 
 /// Run `example` as far as the grammar: against a port nothing listens on,
 /// so no host answers. A line the grammar rejects exits 2 before any
-/// connection; a `serve` or `install` line gets `--vault`, which neither
+/// connection; a `serve`, `service` or `install` line gets `--vault`, which none
 /// declares, so the grammar refuses it after reading the rest and nothing
 /// starts or is installed.
 fn parse_only(fixture: &Fixture, example: &Example, port: &str) -> Finished {
@@ -199,16 +201,15 @@ fn every_command_line_in_the_skill_and_the_guide_parses_against_the_grammar() {
         );
         for example in &examples {
             let found = parse_only(&fixture, example, &port);
-            // `serve` and `install` end with `--vault`, which neither
+            // `serve`, `service` and `install` end with `--vault`, which none
             // declares: the grammar reports the first fault in word order, so
             // the refusal of `--vault` means every earlier word parsed.
             let accepted = if let Some(command) = unrun_command(&example.args) {
                 found.code == Some(2)
                     && (found.stderr.contains("Unknown option \"--vault\"")
                         || found.stderr.contains(r#"Unknown option \"--vault\""#))
-                    && found
-                        .stderr
-                        .contains(&format!("{command} takes no --vault."))
+                    && found.stderr.contains(command)
+                    && found.stderr.contains(" takes no --vault.")
             } else {
                 found.code != Some(2)
             };
@@ -352,7 +353,9 @@ const RUN_ORDER: [&str; 31] = [
 
 /// **A skill example of every command works on a disposable host.** The
 /// first example the skill gives for each command (but `serve`, which is the
-/// host itself, started by the fixture) runs against a real host, in the
+/// host itself, started by the fixture, and the `service` commands, whose
+/// examples the service suite runs in a session with no host of its own)
+/// runs against a real host, in the
 /// order the examples assume, over a vault arranged to match them. Each
 /// exits 0, and because the skill teaches a preview first, no document in
 /// the vault changes.
@@ -368,10 +371,16 @@ fn a_representative_skill_example_of_each_command_runs_on_a_disposable_host() {
     assert_eq!(register(port, &bearer, "scratch", &scratch).status, 200);
 
     let graph = Graph::read(&fixture);
+    let services = graph
+        .paths()
+        .iter()
+        .filter(|path| path.starts_with("service "))
+        .count();
+    assert_eq!(services, 6);
     assert_eq!(
-        RUN_ORDER.len() + 2,
+        RUN_ORDER.len() + 2 + services,
         graph.commands.len(),
-        "every command but serve and install is walked"
+        "every command but serve, install and the service commands is walked"
     );
     let examples = cli_graph::examples(&repo_file(SKILL));
     let before = |path: &str| std::fs::read(notes.join(path)).unwrap();
