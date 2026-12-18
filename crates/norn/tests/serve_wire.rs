@@ -973,3 +973,6 @@ mod generated_cli;
 
 #[path = "serve_wire/check_cli.rs"]
 mod check_cli;
+
+#[path = "serve_wire/transition_cli.rs"]
+mod transition_cli;
