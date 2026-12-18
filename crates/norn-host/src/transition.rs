@@ -397,9 +397,10 @@ pub(crate) fn record_activation(
 /// registry change it follows. An unregistration that keeps the derived
 /// state (`keep_state`) keeps the record's activated build and root identity,
 /// since that state is still the activated build's, and drops only its
-/// pending record. A ledger that refuses the write leaves a record for a
-/// name nothing registers, which matches no later registration under the
-/// name, so its consent is void there.
+/// pending record. A ledger that refuses the write leaves the record standing:
+/// a later registration under the name with other fields does not match it,
+/// so its consent is void there, and one with the same fields meets the
+/// record as it was left.
 pub(crate) fn forget(dirs: &ConfigDirs, name: &VaultName, keep_state: bool) {
     #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
     let _ = transitions::mutate(dirs, |ledger| {
