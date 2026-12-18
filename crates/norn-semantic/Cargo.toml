@@ -12,7 +12,7 @@ publish.workspace = true
 # and nothing else out of this crate.
 #
 # `norn-db` is the substrate the sidecar database runs on — the engine is its
-# second client (ADR 0022), and the driver is reached through that crate's
+# second client, and the driver is reached through that crate's
 # re-export, never declared here. `norn-store` is the lane-1 record the engine
 # derives from: the change feed, and the stored facts a changed document's
 # body is fetched through. `norn-embed` is the blind text-in-vector-out seam;

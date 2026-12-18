@@ -493,7 +493,7 @@ fn a_resolves_part_beside_a_driving_part_judges_each_document_against_its_class(
 }
 
 /// **The exact vault path comes first, after the ambiguity-ignore globs
-/// drop** (ADR 0040), while comparison twins at the exact path stay ambiguous.
+/// drop**, while comparison twins at the exact path stay ambiguous.
 #[test]
 fn the_exact_vault_path_comes_first_after_the_ignore_globs() {
     let archive = ["archive/**"];

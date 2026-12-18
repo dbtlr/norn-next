@@ -27,11 +27,9 @@
 //! address reads its suffix, a path form reads each path it names from its
 //! holder, pooled distinct by path in path order and stopping at two, and every
 //! other address reads nothing. [`Snapshot::followed_tombstones`] is that
-//! split, and the death prune ([ADR 0052]) runs the same function on the
+//! split, and the death prune runs the same function on the
 //! store's writer, so the deaths a broken link keeps are the deaths repair
 //! reads for it by construction rather than by agreement between two copies.
-//!
-//! [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 
 use std::collections::BTreeMap;
 

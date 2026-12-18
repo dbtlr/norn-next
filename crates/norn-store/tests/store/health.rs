@@ -981,7 +981,7 @@ fn mixed_candidate_heads_and_vault_file_extensions() {
 }
 
 /// **The exact path comes first across a link's keys, however many stand
-/// there** (ADR 0040).
+/// there**.
 #[test]
 fn the_exact_path_comes_first_across_a_links_keys() {
     let mut documents: Vec<String> = (0..8u8)

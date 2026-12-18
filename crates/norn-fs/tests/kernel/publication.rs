@@ -427,8 +427,8 @@ fn document_or_folder_removed_after_staging_drifts_replace_and_lands_remove() {
 /// after-state between staging and publication is found landed, for every
 /// kind: not refused, and not written again.
 ///
-/// A resolved plan's after-state is what it promised, whoever put it there
-/// (ADR 0037). The forbidden shapes are a refusal — a re-sent plan would never
+/// A resolved plan's after-state is what it promised, whoever put it there.
+/// The forbidden shapes are a refusal — a re-sent plan would never
 /// finish over a target somebody else finished for it — and a report that this
 /// call wrote it, which would prime the own-write ledger for an event this call
 /// did not cause. The shadow a found create or replace staged is discarded.

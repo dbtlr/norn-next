@@ -451,7 +451,7 @@ impl ReloadRefusal {
 /// reload could not report its completion, and the vault is not ready yet"
 /// and "this vault's reload could not report its completion, and the vault
 /// is being worked over". Each case has that one spelling, and
-/// `docs/architecture.md` states the rule. On a late path the entry may stand
+/// On a late path the entry may stand
 /// `Ready` again by the time the epilogue reports, which is the busy answer.
 /// A release does not reach here as `Ready`:
 /// `begin_release` sets `detach_in_flight` and sets the trust to

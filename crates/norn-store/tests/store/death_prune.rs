@@ -1,4 +1,4 @@
-//! The death prune ADR 0052 rules: a death is kept only while lane 2 has not
+//! The death prune: a death is kept only while lane 2 has not
 //! read it, up to one unread death per live document, or while the
 //! move-following reads return it for a link that is broken now.
 

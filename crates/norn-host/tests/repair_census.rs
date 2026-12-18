@@ -336,8 +336,8 @@ fn every_statement_a_repair_runs_is_planned_as_an_index_search() {
     // theirs are: an echo of an apply that the ledger does not match — a
     // folder the apply made or emptied, or an act whose record a starved
     // thread took after the watcher's batch settled — is reconciled again
-    // after the apply answers, redundant work and never a wrong answer
-    // (ADR 0037), and the statements that reconcile begins are the repairs'
+    // after the apply answers, redundant work and never a wrong answer,
+    // and the statements that reconcile begins are the repairs'
     // cost all the same.
     let after = induced_failure::statements_begun();
     drop(lease);
@@ -1223,24 +1223,16 @@ fn census(plans: &[QueryPlan]) -> Vec<String> {
 ///   page so only once the part's count found it keeping no more documents
 ///   than the cap it was asked at, which is never past the ceiling, so each
 ///   sort holds at most the findings of that many documents past the batch's
-///   place — what `docs/architecture.md:876-878` (the first count, at the
-///   rows the page reads), `:899-900` ("drives the rest of the page from its
-///   seek and sorts what it matched") and `:919-921` (a part keeping at most
-///   the ceiling costs about what it keeps) declare.
+///   place.
 /// - **A part's count** (`FindStatement::PartCeiling`, NORN-393). The count
 ///   reads the distinct documents among its part's own seek, and the
 ///   `DISTINCT` b-tree holds each document once, the subquery's `LIMIT`
-///   stopping the read one past the cap: at most the cap and one documents,
-///   never past the ceiling's — `docs/architecture.md:896-898` ("the
-///   distinct documents among the rows of the part's index seek alone that
-///   stops one past its cap").
+///   stopping the read at most one document past the cap.
 /// - **A summary a document part drives.** The summary
 ///   (`ValidateStatement::Summary` and its rule form) reads the documents a
 ///   part matched by row id and seeks their findings, so its `GROUP BY` is
 ///   sorted: it holds the selected findings of what the part matched. It runs
-///   once per drain, on a first batch, whose count costs the selected set —
-///   the declared limit at `docs/architecture.md:3041-3046` ("costs the
-///   findings the selection admits").
+///   once per drain and costs the findings the selection admits.
 /// - **A class's head** (`FindStatement::ClassHead`, a links-to part's
 ///   target). Each admitting-count run is cut in ladder order through the
 ///   admitted index, then the bounded heads are merged and cut again. The
@@ -1495,7 +1487,7 @@ fn admitted_sort_refuses_the_shape_outside_each_admission() {
 /// - **The full-text index's configuration.** Loading the index, FTS5 reads
 ///   every row of `documents_fts_config` by its own statement; the store sets
 ///   no option there, so it holds the module's version row alone, whatever
-///   the vault holds — `docs/architecture.md:1193-1195`. Admitted in that
+///   the vault holds. Admitted in that
 ///   statement only, run by the module or nested in a match.
 fn admitted_scan(plan: &QueryPlan, scan: &PlanRow) -> Option<&'static str> {
     (plan.sql() == "SELECT k, v FROM 'main'.'documents_fts_config'"

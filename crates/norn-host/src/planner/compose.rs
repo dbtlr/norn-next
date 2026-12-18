@@ -715,7 +715,7 @@ impl<'view, V: VaultView> Simulated<'view, V> {
     /// **A control file is read as one, never as a document**
     /// ([`VaultView::control_entry`]), at the one path its role is named at
     /// ([`control_path`]), which the view reads where the role lives — the
-    /// schema where the registration reads it (ADR 0034) — and its content
+    /// schema where the registration reads it — and its content
     /// must read as its role's model
     /// ([`unreadable_as_role`]): a write the next reload would refuse does
     /// not resolve. No folder is counted for it, since no document of the
@@ -786,7 +786,7 @@ impl<'view, V: VaultView> Simulated<'view, V> {
     ///
     /// **A case-only rename is a move.** On a root that folds case a
     /// destination differing from its source only in case names the source
-    /// itself (ADR 0037), so the destination is not an occupied name: the
+    /// itself, so the destination is not an occupied name: the
     /// document is written at the new spelling and taken away at the old, two
     /// transitions the applier publishes as one respell. A destination whose
     /// spelling is the source's own is a move onto itself, which names no

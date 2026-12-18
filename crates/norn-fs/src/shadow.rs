@@ -400,7 +400,7 @@ impl ShadowHome {
     /// Whether a shadow staged in this home can be published into `folder`,
     /// a folder outside the vault root the home serves, or why not.
     ///
-    /// **Only a data-root home on the folder's filesystem can** (ADR 0034).
+    /// **Only a data-root home on the folder's filesystem can**.
     /// Publication is a rename, which cannot cross a filesystem, and the
     /// write kernel reaches a fallback home only through the vault root's
     /// handle, which a write anchored at another folder does not hold.

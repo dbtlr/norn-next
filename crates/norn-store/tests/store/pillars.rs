@@ -1165,7 +1165,7 @@ fn assert_cascade_seeks_the_primary_key(plan: &QueryPlan, table: &str) {
 /// `path` — and each count's run is ordered by that ladder. The union is
 /// sorted before emission.
 ///
-/// **The exact-path-first step is one equality seek** (ADR 0040): it reads the
+/// **The exact-path-first step is one equality seek**: it reads the
 /// documents at the target's exact paths off `documents_suffix_key`, and no
 /// others.
 ///

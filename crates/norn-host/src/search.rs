@@ -118,8 +118,7 @@ use crate::semantic::{SemanticAnswer, SemanticRefusal, SemanticStatus, VectorRef
 /// The constant of reciprocal-rank fusion: a document ranked `rank` by a rung,
 /// counted from one, scores `1 / (RRF_K + rank)` from that rung.
 ///
-/// An authored threshold ([ADR
-/// 0007](../../../docs/decisions/0007-authored-measurement-thresholds.md)),
+/// An authored threshold,
 /// changed only by a reviewed edit: it sets how far a rung's head outweighs
 /// its tail, and a fused score read under another constant is on another
 /// scale.
@@ -128,8 +127,7 @@ pub const RRF_K: u32 = 60;
 /// The most rows an unfiltered search's vector rung holds beyond its depth,
 /// for the rows its sidecar holds that the answer's snapshot may lack.
 ///
-/// An authored threshold ([ADR
-/// 0007](../../../docs/decisions/0007-authored-measurement-thresholds.md)),
+/// An authored threshold,
 /// changed only by a reviewed edit. It is the rung's own depth: at the cap the
 /// scan holds twice [`RUNG_DEPTH`] scored rows — a path and a score each, tens
 /// of kilobytes — and an engine trailing its store by as many feed rows as the
@@ -565,12 +563,10 @@ fn admitted(
 /// snapshot's write generation — a drain that finished after the snapshot was
 /// taken, over rows the snapshot cannot count — or that has completed no
 /// drain, trails by a count nothing can read, so the margin is the cap. So
-/// does an engine that has not read through the snapshot's death floor
-/// ([ADR 0052]): the death prune removed deaths it had not read, which no feed
+/// does an engine that has not read through the snapshot's death floor:
+/// the death prune removed deaths it had not read, which no feed
 /// row counts. The count is bounded at one past the cap, so it costs at most
 /// that many rows of each feed.
-///
-/// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 fn margin(
     snapshot: &Snapshot,
     watermarks: &Watermarks,
@@ -1230,8 +1226,8 @@ mod tests {
         );
     }
 
-    /// **An engine below the death floor makes the margin its cap** (ADR
-    /// 0052): the deaths the prune removed are not feed rows any count could
+    /// **An engine below the death floor makes the margin its cap**: the deaths
+    /// the prune removed are not feed rows any count could
     /// read. The judgment is the engine's read-through generation against the
     /// snapshot's floor; at or above the floor, the watermarks count as
     /// before.

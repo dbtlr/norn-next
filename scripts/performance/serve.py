@@ -71,7 +71,7 @@ def hello_mac(secret, nonce, facts):
 
 
 def verify_hello(status, answer, *, nonce, secret, channel, host, client):
-    """Raise naming the first failed check; return only for a host that proved itself (ADR 0054)."""
+    """Raise naming the first failed check; return only for a host that proved itself."""
     if status != 200:
         raise ValueError(f"hello status {status} is not 200")
     if not isinstance(answer, dict) or answer.get("version") != 1:
@@ -392,7 +392,7 @@ class Serve:
             self.connection = None
 
     def connect(self):
-        """Open a connection and verify its host before any bearer can use it (ADR 0054).
+        """Open a connection and verify its host before any bearer can use it.
 
         The only way a connection comes to exist, so no caller can skip the
         hello. A host that fails any check gets no bearer and the connection

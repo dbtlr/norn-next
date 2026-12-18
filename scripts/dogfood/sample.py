@@ -8,7 +8,7 @@ A sample line is `{"at", "pid", "build", "uptime_s", "rss_bytes", "fds", "thread
 appended to `$XDG_STATE_HOME/norn-dogfood/samples.jsonl` (`~/.local/state` when
 `XDG_STATE_HOME` is unset). The process figures come from `/proc` on Linux and from
 `ps` and `lsof` on macOS. The build comes from the host's hello, dialed with the
-dogfood token and verified as every client verifies it (ADR 0054), so a sample is
+dogfood token and verified as every client verifies it, so a sample is
 never taken from a process that merely holds the port.
 
 This is monitoring, not a gate. `report` exits 1 when a threshold is crossed so a
@@ -96,7 +96,7 @@ def read_secret(path, label):
 def dial_hello(port, label, secret, channel):
     """Speak the hello on a fresh connection and return the verified answer.
 
-    Raises when the host does not prove itself under the token (ADR 0054); no
+    Raises when the host does not prove itself under the token; no
     bearer is ever sent, because the hello is the only exchange this makes.
     """
     connection = http.client.HTTPConnection(HOST, port, timeout=HELLO_TIMEOUT_S)

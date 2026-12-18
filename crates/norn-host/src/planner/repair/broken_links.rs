@@ -40,7 +40,7 @@
 //! shorter queries skip `too_short` without reading the index. Jaccard over
 //! padded folded trigram sets uses [`norn_store::similarity::CUTOFF`]. Equal best scores
 //! skip `tie`; a needed posting past cap 256 skips `too_common`. The fold is
-//! only a suggestion's, never a resolution rule (ADR 0039). The finding's
+//! only a suggestion's, never a resolution rule. The finding's
 //! holder is excluded before scoring, so no suggestion names its own document.
 //! With no tombstone and no candidate reaching the cutoff, `no_declared_fix`
 //! still stands.

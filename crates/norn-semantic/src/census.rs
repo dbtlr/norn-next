@@ -33,8 +33,8 @@
 //! counts that record, as the drain's counts its tombstone watermark.
 //!
 //! The census lives in the sidecar because the sidecar is the engine's whole
-//! state: the store's tables carry nothing a lane-2 engine derives (ADR
-//! 0052), and the feed is the one surface the engine reads the store through.
+//! state: the store's tables carry nothing a lane-2 engine derives, and the
+//! feed is the one surface the engine reads the store through.
 
 use norn_db::rusqlite::{Connection, OptionalExtension, params};
 use norn_embed::Model;
@@ -281,7 +281,7 @@ enum Begin {
 /// what the step does around them.
 ///
 /// **A census below the floor counts again, and never starts that count over
-/// because of the floor** ([ADR 0052]). The recount records the write
+/// because of the floor**. The recount records the write
 /// generation its first page reads, its G0, and the census's read-through
 /// generation as its records stood, which a restart resumes with: while a
 /// recount runs its death cursor raises none, because a death recorded after
@@ -296,8 +296,6 @@ enum Begin {
 /// feeds**: the write generation read before that final page, beside the
 /// store epoch. The floor of that page was checked before it against what the
 /// census had read through, so no death it had not read was removed.
-///
-/// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
 pub(crate) struct Pages {
     begin: Begin,
     /// The recount's G0 where the step runs inside one, its first page

@@ -1019,8 +1019,7 @@ pub const SOAK_HIGH_WATER_RSS_CEILING_BYTES: Option<u64> = Some(40 * 1024 * 1024
 ///   A local run at the default profile is a developer's reading and gates
 ///   nothing.
 /// - **Review trigger.** Filled. The value moves only by a reviewed edit that
-///   states its grounds, under
-///   [ADR 0007](../../../docs/decisions/0007-authored-measurement-thresholds.md);
+///   states its grounds;
 ///   raising it is what asks a reviewer for the claim that convergence now
 ///   costs more, and lowering it needs no new argument. Un-authoring it back to
 ///   `None` is the recalibration state, and the ledger stamps every run under
@@ -1053,7 +1052,7 @@ pub const SOAK_SETTLE_CEILING: Option<Duration> = Some(Duration::from_secs(5));
 /// **Platform scope: every lane that runs the workspace suite, on both
 /// platforms.** It is the one bar in this file that is not the Linux
 /// measurement lane's, and the reason is what it reads: a descriptor count is a
-/// count rather than a clock or a resident set, so under ADR 0004 it may gate a
+/// count rather than a clock or a resident set, so it may gate a
 /// pull request, and it says the same thing on a slow runner as on a fast one.
 /// What differs between platforms is which handles a backend holds — FSEvents
 /// and inotify are not the same subscription — and the budget is three times
@@ -1125,8 +1124,7 @@ pub const FD_BUDGET: usize = 12;
 /// that night's evidence is read off the summary rather than assumed from the
 /// bar.
 ///
-/// **Withdrawing the dose takes a reviewed edit to the value here**, under
-/// [ADR 0007](../../../docs/decisions/0007-authored-measurement-thresholds.md).
+/// **Withdrawing the dose takes a reviewed edit to the value here**.
 /// A count has no unauthored state to sit in — the injection is arranged, not
 /// measured — so the registry holds this bar `armed` and there is no
 /// calibration window for it to open.
@@ -1161,7 +1159,7 @@ pub const SOAK_RECOVERY_DOSE: u32 = 1;
 /// took fewer.
 ///
 /// **Platform scope: every platform.** A count is not a machine's reading, so
-/// under ADR 0004 it may gate a pull request. The full-regression `counter gates` job on
+/// it may gate a pull request. The full-regression `counter gates` job on
 /// `ubuntu-latest` x86_64-glibc is one place it gates; macOS counter steps also run it.
 pub const READ_GATE_ROUNDS_AFTER_THE_FIRST_PER_ACQUISITION: u64 = 1;
 
@@ -1202,7 +1200,7 @@ pub const READ_GATE_ROUNDS_AFTER_THE_FIRST_PER_ACQUISITION: u64 = 1;
 /// ceiling.
 ///
 /// **Platform scope: every platform.** A count is not a machine's reading, so
-/// under ADR 0004 it may gate a pull request. The full-regression `counter gates` job on
+/// it may gate a pull request. The full-regression `counter gates` job on
 /// `ubuntu-latest` x86_64-glibc is one place it gates; macOS counter steps also run it.
 ///
 /// A replaced document's document reads: three — **planning** reads the file

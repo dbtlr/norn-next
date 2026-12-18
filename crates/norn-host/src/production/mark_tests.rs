@@ -377,7 +377,7 @@ fn a_hidden_rendering_keeps_a_relisted_folders_mark() {
     };
     scoped_leg(&mut store, &root, &["q\\", "q\u{fffd}"]);
     // The visible folder lists again, but the refused, unlistable sibling
-    // hides another rendering. ADR 0046 withholds this job's conclusion.
+    // hides another rendering. This job cannot conclude what stands there.
     assert_eq!(
         sorted_kinds(&mut store, "q\u{fffd}/lk"),
         ["directory/unreadable"]

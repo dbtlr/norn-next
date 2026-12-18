@@ -273,7 +273,7 @@ fn plan_creates_deletes_ambiguity_ignored_rooted_and_exact_paths() {
             )]
         );
 
-        // An exact-path document decides suffix links on the side it stands (ADR 0040).
+        // An exact-path document decides suffix links on the side it stands.
         let (exact_created, _) = vault.judge(&overlay(&["a/x.md"], &[]), &[]);
         assert_eq!(
             exact_created,

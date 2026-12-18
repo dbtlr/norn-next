@@ -13,7 +13,7 @@
 //! **Every target is overlaid both ways**, whatever the store
 //! holds at its path: a re-send whose landed targets the store has already
 //! taken in reads the same two vaults as the first send, so a plan's own
-//! progress never changes what it records (ADR 0037). An overlay target replaces
+//! progress never changes what it records. An overlay target replaces
 //! its exact stored path spelling. Comparison twins remain candidates unless
 //! their own stored paths are changed too.
 //!
@@ -70,7 +70,7 @@
 //! the store's rows that are targets are dropped, and the targets present on
 //! the side being resolved are counted in. Two rows left over tell several
 //! from one, so no key's whole class is ever counted. **The exact path comes
-//! first** (ADR 0040), over the same rows: a stored member standing at its
+//! first**, over the same rows: a stored member standing at its
 //! key's exact path leads the key's head in ladder order, and a target's own
 //! suffix key says whether it stands at one, so where any of a link's keys
 //! holds an exact member on the side resolved, the link counts those alone

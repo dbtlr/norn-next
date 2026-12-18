@@ -1156,7 +1156,7 @@ impl ProductionEntryOps {
     }
 
     /// One death-prune unit, where the death prune's clock owes a pass or one
-    /// is in progress: answers whether one ran ([ADR 0052]).
+    /// is in progress: answers whether one ran.
     ///
     /// The unit runs only over a store whose from-zero build has ended and
     /// whose link health is admitted. Its read-through generation is sampled
@@ -1165,8 +1165,6 @@ impl ProductionEntryOps {
     /// records it where its lane-1 work commits, and where the new floor
     /// passed the generation the unit was handed — it removed deaths a reader
     /// had not read — it owes the engine its reconcile and wakes the lane.
-    ///
-    /// [ADR 0052]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0052-a-death-is-kept-only-while-lane-2-or-a-broken-link-needs-it.md
     fn death_prune_unit(
         &self,
         name: &VaultName,
@@ -3996,8 +3994,8 @@ fn scoped_increment_closed(
         // **A construction requeue derives nothing beneath a standing mark.**
         // A from-zero build over this tree never lists the marked directory,
         // so it holds no row and no finding beneath it; reaching one name below
-        // is not a listing of the directory and does not end its mark (ADR
-        // 0046). A root at the directory itself, or above it, is a listing
+        // is not a listing of the directory and does not end its mark. A root
+        // at the directory itself, or above it, is a listing
         // and takes the ordinary arms below, whose job-end prune ends the
         // mark when the directory lists again.
         let reached_at = match &reached {
@@ -4364,8 +4362,8 @@ pub(crate) struct PlanEffect {
 /// `provenance`, and answer the counters that changeset read.
 ///
 /// **One changeset, whatever the plan's size.** An apply's changeset is what
-/// makes a read see the whole state before it or the whole state after it
-/// (ADR 0037), so this scope never flushes early: the bound a heal chunks by
+/// makes a read see the whole state before it or the whole state after it,
+/// so this scope never flushes early: the bound a heal chunks by
 /// does not apply, and what the changeset holds is one entry per effect.
 ///
 /// **The derivation is the heal's own.** A document the plan left present is
@@ -6302,8 +6300,8 @@ impl<'s> Pending<'s> {
     /// it, and the first finding this scope files at the place replaces what a
     /// requeue filed there meanwhile. Only where a folder hides every spelling
     /// of the place does a hidden one stand as the walk read it, since an
-    /// unlistable folder withholds the spelling-side findings beneath it
-    /// (ADR 0046); a place the reading reaches states a hidden one nowhere.
+    /// unlistable folder withholds the spelling-side findings beneath it;
+    /// a place the reading reaches states a hidden one nowhere.
     fn file_deferred_spelling(
         &mut self,
         vault: &norn_fs::Vault,
@@ -15377,7 +15375,7 @@ rules:
 
     /// **A refused spelling whose folder stops listing after the names walk
     /// keeps its finding.** An unlistable folder withholds the names and the
-    /// spelling-side findings beneath it (ADR 0046), the deferred finding
+    /// spelling-side findings beneath it, the deferred finding
     /// included, so a link into it still resolves. At any later page or end of
     /// the document steps, the build equals an ordinary build over the
     /// readable tree healed once the folder is locked.
@@ -15584,8 +15582,9 @@ rules:
     /// `x.md`, so both files name one place. One folder stops listing during
     /// the document steps, either with both files standing at the names walk
     /// or with the visible one created during the build. A reading that
-    /// reaches a spelling at the place states only what it reached (ADR
-    /// 0046 withholds a hidden spelling only where every spelling is hidden),
+    /// reaches a spelling at the place states only what it reached (a spelling
+    /// is withheld
+    /// only where every spelling is hidden),
     /// so the build equals an ordinary build over the readable tree healed
     /// once the folder is locked.
     #[cfg(all(unix, feature = "induced-failure"))]
@@ -23598,7 +23597,7 @@ rules:
         ops.detach(&name, attachment);
     }
 
-    /// ADR 0052: each requeue takes once, so an attach finishes under a file
+    /// Each requeue takes once, so an attach finishes under a file
     /// that never stops changing. Its requeue calls are bounded by the vault's
     /// shape, measured by a quiet attach of the same tree, not by the edit
     /// rate; and the store converges on the writer's last bytes, so no fact

@@ -29,7 +29,7 @@
 //! **A link row's health is computed, never stored on the row.** Resolution
 //! runs at read time over syntactic link facts, so the health a row carries is
 //! a fact about the vault at the instant of the read (link-health findings,
-//! which ADR 0052 rules into the stored findings a validate reads, are a
+//! which the store records for validation, are a
 //! separate reading): one target is healthy, none is broken, and more than one
 //! is ambiguous. **A link is judged by resolving it first**
 //! ([`LinkHealth::of_link`]): a link addressed elsewhere — a protocol other
@@ -451,7 +451,7 @@ pub const VAULT_PROTOCOL: &str = "vault";
 const SEPARATOR: char = '/';
 
 /// How a link's target reaches documents: the one addressing selector every
-/// reading of a link — the store's keys, a row's health — reads (ADR 0040).
+/// reading of a link — the store's keys, a row's health — reads.
 ///
 /// **The family decides how the target text is taken.** A wikilink's target
 /// is read as written, its alias and anchor already removed: nothing in it is

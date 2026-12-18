@@ -1,5 +1,5 @@
 //! Schema rules: named constraints a vault schema places on the documents it
-//! selects ([ADR 0035]).
+//! selects.
 //!
 //! # The shape a rule is written in
 //!
@@ -65,7 +65,7 @@
 //! read no capture, so `<name>` there is the literal text it spells. No rule
 //! glob holds an empty segment, which no document path holds either.
 //!
-//! **Constraints and their fixes** ([ADR 0039]). `required` maps a field to
+//! **Constraints and their fixes**. `required` maps a field to
 //! its default, or to nothing; a field is missing where it is absent or null,
 //! and an empty string or list meets it. `forbidden` maps a field to
 //! `remove`, `{rename_to: <field>}`, or nothing, which is no fix. `one_of`
@@ -173,9 +173,6 @@
 //! for byte again at its destination wherever the schema states such a rule
 //! ([`VaultSchema::reads_document_paths`]), from the store's projection of its
 //! frontmatter.
-//!
-//! [ADR 0035]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0035-a-schema-rule-selects-documents-by-their-frontmatter.md
-//! [ADR 0039]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0039-an-unquoted-frontmatter-wikilink-is-the-link-it-spells.md
 
 mod checks;
 mod combined;

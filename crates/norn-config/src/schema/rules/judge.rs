@@ -1,6 +1,6 @@
 //! Rule judgment ([`VaultSchema::judge`]): what one document's path and
 //! frontmatter breach, under the field declarations and the combined
-//! constraint of every rule selecting it ([ADR 0035]).
+//! constraint of every rule selecting it.
 //!
 //! **One judge, one reading.** Selection is the matcher every selection site
 //! reads ([`VaultSchema::selects`]); a value's shape is read as a selector
@@ -104,8 +104,6 @@
 //! decided it. A walk costs at most a constant times
 //! [`PLACEMENT_CEILING`](super::PLACEMENT_CEILING): about a second on globs
 //! built of hundreds of wildcards, microseconds on globs of ordinary length.
-//!
-//! [ADR 0035]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0035-a-schema-rule-selects-documents-by-their-frontmatter.md
 
 use std::collections::BTreeSet;
 
@@ -154,7 +152,7 @@ pub struct RuleFinding {
 }
 
 /// What tells one violation from another, as the write gate compares a
-/// plan's result with what stood before it ([ADR 0037]): the constraint kind,
+/// plan's result with what stood before it: the constraint kind,
 /// the field, the offending value by its equality key, and the combined
 /// constraint breached, **compared by value, never by the rules stating it**.
 ///
@@ -178,8 +176,6 @@ pub struct RuleFinding {
 /// So a second rule stating a constraint the document already breaches
 /// leaves the finding one identity though it now cites both rules, and a
 /// value outside `[todo]` and outside `[done]` breaches two constraints.
-///
-/// [ADR 0037]: https://github.com/dbtlr/norn/blob/main/docs/decisions/0037-a-plan-refuses-exactly-the-violations-it-introduces.md
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FindingIdentity {
     breach: Breach,

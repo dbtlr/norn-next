@@ -4,7 +4,7 @@
 //!
 //! A link row carries the documents its target resolves to now and the health
 //! that gives it, on a find's links column and a get's links page alike. Both
-//! families read a target by its form (ADR 0040): an unprefixed one is a
+//! families read a target by its form: an unprefixed one is a
 //! suffix address read through the one resolver, its exact vault path first;
 //! `./` and `../` are paths from the holder's folder and `/` from the vault
 //! root. A link is judged by resolving it first, and one addressed elsewhere
@@ -302,7 +302,7 @@ fn names(health: LinkHealth, paths: &[&str]) -> (LinkHealth, Vec<String>, u64) {
     )
 }
 
-// ---- where a target is read from (ADR 0040) ----
+// ---- where a target is read from ----
 
 /// **The form chooses where a target is read from, alike in both families.**
 #[test]
