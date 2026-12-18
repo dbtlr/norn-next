@@ -40,6 +40,7 @@ use crate::lifecycle::{Demand, EntryOps, Held, Host, Observation};
 use crate::refusal::control_file_failure;
 use crate::reload::AuthoredDrift;
 use crate::semantic::{DeliveredEngine, engine_status};
+use crate::transition::LedgerReading;
 
 /// Something an attachment met in its environment that a status reports as
 /// an [`Advisory`], as the entry keeps it past that attachment's release.
@@ -62,6 +63,9 @@ pub enum AttachmentAdvisory {
     /// path `path`, vault-relative, so it is served under the empty
     /// declaration.
     SchemaAbsent { path: String },
+    /// The attach proceeded across a version change: another build last
+    /// activated the registration.
+    VersionTransition(crate::transition::VersionTransition),
 }
 
 /// The advisories `met` are reported as, for the vault whose operational root
@@ -86,6 +90,12 @@ pub(crate) fn reported_advisories(met: &[AttachmentAdvisory], root: &Path) -> Ve
             ),
             AttachmentAdvisory::SymlinkSkipped { path } => Advisory::symlink_skipped(path.clone()),
             AttachmentAdvisory::SchemaAbsent { path } => Advisory::schema_absent(path.clone()),
+            AttachmentAdvisory::VersionTransition(transition) => Advisory::version_transition(
+                transition.previous.clone(),
+                transition.current.clone(),
+                transition.direction,
+                transition.work.clone(),
+            ),
         })
         .collect()
 }
@@ -141,8 +151,9 @@ impl<O: EntryOps> Host<O> {
         let Some(address) = &params.vault else {
             return Ok(StatusReport::roll_up(RollUp::of(&self.statuses())));
         };
+        let ledger = self.ops().transition_ledger();
         self.selected_observation(address)
-            .map(|observation| StatusReport::vault(self.status_of(observation)))
+            .map(|observation| StatusReport::vault(self.status_of(observation, &ledger)))
     }
 
     /// The status of every entry this host serves, ascending by name: the
@@ -156,11 +167,16 @@ impl<O: EntryOps> Host<O> {
     /// let go of while this ran is left out, and one an edit replaced while
     /// this ran is counted held in place of the entry replacing it.
     pub(crate) fn statuses(&self) -> Vec<VaultStatus> {
+        self.statuses_over(&self.ops().transition_ledger())
+    }
+
+    /// [`Host::statuses`], each carrying what `ledger` records of it.
+    pub(crate) fn statuses_over(&self, ledger: &LedgerReading) -> Vec<VaultStatus> {
         self.observe_all()
             .into_iter()
             .map(|observed| match observed {
-                Ok(observation) => self.status_of(observation),
-                Err(held) => Self::unserved_status(held),
+                Ok(observation) => self.status_of(observation, ledger),
+                Err(held) => Self::unserved_status(held, ledger),
             })
             .collect()
     }
@@ -174,8 +190,9 @@ impl<O: EntryOps> Host<O> {
     /// against the fingerprints taken in that instant; the advisories read
     /// the fallback's self-ignore and the `.gitignore` now. All of them are
     /// files in the vault, which the host does not hold, and the comparison
-    /// is to the observed instant.
-    fn status_of(&self, observation: Observation) -> VaultStatus {
+    /// is to the observed instant. The transition is what `ledger` records of
+    /// the registration, read before the observation.
+    fn status_of(&self, observation: Observation, ledger: &LedgerReading) -> VaultStatus {
         let Observation {
             registration,
             published,
@@ -192,6 +209,7 @@ impl<O: EntryOps> Host<O> {
             control_root.as_deref(),
         );
         let advisories = reported_advisories(&inspection.advisories, root);
+        let transition = ledger.transition_of(&registration);
         let published = published.published(&registration.name);
         let mut status = VaultStatus::new(
             registration,
@@ -213,6 +231,9 @@ impl<O: EntryOps> Host<O> {
         if let Some(unavailable) = &inspection.reader_unavailable {
             status = status.with_reads_refusing(unavailable.detail());
         }
+        if let Some(transition) = transition {
+            status = status.with_transition(transition);
+        }
         status
     }
 
@@ -222,19 +243,24 @@ impl<O: EntryOps> Host<O> {
     /// coverage, so no delivery stands for it ([`Held`]) — and with nothing
     /// else of it read: its gate answered that it is out of service, and that
     /// is all a status asks of it.
-    fn unserved_status(held: Held) -> VaultStatus {
+    fn unserved_status(held: Held, ledger: &LedgerReading) -> VaultStatus {
         let Held {
             registration,
             unserved,
         } = held;
         let engine = EngineReport::of(None, None);
+        let transition = ledger.transition_of(&registration);
         let published = Demand::from(unserved).published(&registration.name);
-        VaultStatus::new(
+        let status = VaultStatus::new(
             registration,
             published,
             AuthoredDrift::Inactive.into(),
             engine.status,
             engine.section,
-        )
+        );
+        match transition {
+            Some(transition) => status.with_transition(transition),
+            None => status,
+        }
     }
 }

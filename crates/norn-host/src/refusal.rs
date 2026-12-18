@@ -122,6 +122,7 @@ impl Demand {
             Demand::IdentityRefused(refusal) => {
                 Err(StandingPark::IdentityRefused(refusal).answer())
             }
+            Demand::Transition(park) => Err(StandingPark::Transition(park).answer()),
             Demand::UnknownVault => Err(Unserved::UnknownVault.answer(name)),
             Demand::EntryHeld => Err(Unserved::EntryHeld.answer(name)),
         }
@@ -164,6 +165,7 @@ impl StandingPark {
                 ErrorDetail::duplicate_root(conflict.aliases().clone()),
             ),
             StandingPark::IdentityRefused(refusal) => root_refused(refusal),
+            StandingPark::Transition(park) => park.answer(),
         }
     }
 }
@@ -545,6 +547,11 @@ fn runtime_failure(failure: JobFailure) -> ReloadFailure {
         JobFailure::LostMaintainership => ReloadFailure::lost_maintainership(),
         JobFailure::MaintainerContended(incumbent) => {
             ReloadFailure::maintainer_contended(incumbent)
+        }
+        // Only an attach runs the first-use guard, so no reload ends in its
+        // park; one that did would say why the vault is not served.
+        JobFailure::Transition(park) => {
+            ReloadFailure::environmental(park.answer().message().to_string())
         }
     }
 }
@@ -996,6 +1003,7 @@ mod tests {
         MaintainerContended,
         DuplicateRoot,
         IdentityRefused,
+        Transition,
         UnknownVault,
         EntryHeld,
     }
@@ -1009,7 +1017,8 @@ mod tests {
                 Shape::State => Some(Shape::MaintainerContended),
                 Shape::MaintainerContended => Some(Shape::DuplicateRoot),
                 Shape::DuplicateRoot => Some(Shape::IdentityRefused),
-                Shape::IdentityRefused => Some(Shape::UnknownVault),
+                Shape::IdentityRefused => Some(Shape::Transition),
+                Shape::Transition => Some(Shape::UnknownVault),
                 Shape::UnknownVault => Some(Shape::EntryHeld),
                 Shape::EntryHeld => None,
             }
@@ -1040,6 +1049,7 @@ mod tests {
             Demand::MaintainerContended(_) => Shape::MaintainerContended,
             Demand::DuplicateRoot(_) => Shape::DuplicateRoot,
             Demand::IdentityRefused(_) => Shape::IdentityRefused,
+            Demand::Transition(_) => Shape::Transition,
             Demand::UnknownVault => Shape::UnknownVault,
             Demand::EntryHeld => Shape::EntryHeld,
         }
@@ -1125,6 +1135,28 @@ mod tests {
                 Demand::IdentityRefused("the root cannot be read".to_string()),
                 Some(ErrorDetail::entry_untrusted(
                     UntrustedReason::environmental_refusal("the root cannot be read"),
+                )),
+            ),
+            (
+                Demand::Transition(crate::TransitionPark::LedgerRefused {
+                    path: "/config/transitions.toml".to_string(),
+                    detail: "the ledger is at schema version 2".to_string(),
+                    remedy: "keep that build".to_string(),
+                }),
+                Some(ErrorDetail::transition_ledger_refused(
+                    "/config/transitions.toml",
+                    "keep that build",
+                )),
+            ),
+            (
+                Demand::Transition(crate::TransitionPark::Withheld {
+                    name: name("alpha"),
+                    withheld: norn_wire::TransitionWithheld::blocked(Vec::new()),
+                    message: "this build did not open `alpha`".to_string(),
+                }),
+                Some(ErrorDetail::transition_withheld(
+                    name("alpha"),
+                    norn_wire::TransitionWithheld::blocked(Vec::new()),
                 )),
             ),
             (

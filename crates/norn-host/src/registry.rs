@@ -250,8 +250,10 @@ impl<O: EntryOps> Host<O> {
     }
 
     /// Answer `doctor`'s registry half: the roll-up `vault status` computes,
-    /// whether the registry itself is in order, and each vault's engine
-    /// health, ascending by name.
+    /// whether the registry itself is in order, each vault's engine health,
+    /// ascending by name, and a transition ledger this build refuses as a
+    /// machine finding. A pending transition, its offline marker and a
+    /// withheld park reach the roll-up's attention through the statuses.
     ///
     /// **One reading of every entry answers all three.** The statuses are
     /// the ones a roll-up is computed from, so the roll-up here is the one
@@ -275,7 +277,10 @@ impl<O: EntryOps> Host<O> {
     /// `.gitignore` of one whose last attachment staged shadows in the
     /// vault-local fallback.
     pub fn doctor_registry(&self, _params: &DoctorRegistryParams) -> DoctorRegistryReport {
-        let statuses = self.statuses();
+        // One reading of the transition ledger: each status carries what it
+        // records, and a ledger this build refuses is a machine finding.
+        let ledger = self.ops().transition_ledger();
+        let statuses = self.statuses_over(&ledger);
         let registry = sanity(statuses.iter().map(|status| &status.registration));
         let engines = statuses.iter().map(|status| {
             EngineHealth::new(
@@ -285,6 +290,7 @@ impl<O: EntryOps> Host<O> {
             )
         });
         DoctorRegistryReport::new(RollUp::of(&statuses), registry, engines)
+            .with_machine_findings(ledger.finding().into_iter().collect())
     }
 
     /// Answer a `vault set`: the registration as it now stands, and what its
@@ -326,7 +332,8 @@ impl<O: EntryOps> Host<O> {
     /// and an entry something holds is refused `host/entry-held`; the
     /// operator asks again once it is idle. **An entry standing on a park is
     /// refused in the park's own code**, and the park stands: an edit never
-    /// withdraws a park unseen. So a vault parked `host/duplicate-root` cannot
+    /// withdraws a park unseen. The first-use guard's park is the exception:
+    /// an edit is among its remedies, so it is admitted over it. So a vault parked `host/duplicate-root` cannot
     /// be moved off the shared root by an edit; `vault unregister` of one of
     /// the names is the remedy.
     ///

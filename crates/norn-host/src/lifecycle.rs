@@ -539,6 +539,25 @@ pub trait EntryOps: Send + Sync + 'static {
     fn advisories(&self, _: &Self::Attachment) -> Vec<AttachmentAdvisory> {
         Vec::new()
     }
+    /// The version change this attachment's attach proceeded across, where
+    /// another build activated the registration: what each answer read from
+    /// the entry carries as a `version_transition` answer advisory until the
+    /// entry first stands `Ready` after the attach that installed it.
+    ///
+    /// Read under the gate hold that installs an attach's coverage, out of
+    /// what the attachment holds. The default carries none.
+    fn version_transition(
+        &self,
+        _: &Self::Attachment,
+    ) -> Option<crate::transition::VersionTransition> {
+        None
+    }
+    /// The transition ledger as `vault status` and `doctor` report it, read
+    /// once per report outside every entry gate. The default reads no
+    /// ledger, and reports no transition.
+    fn transition_ledger(&self) -> crate::transition::LedgerReading {
+        crate::transition::LedgerReading::default()
+    }
     /// Account for what a leg's reader mint ran against the database while
     /// the entry gate was held.
     ///
@@ -879,6 +898,21 @@ impl<A: SnapshotSource> ProgressReporter<A> {
     /// to count with.
     pub fn installing_coverage(&self) {
         self.enter(WarmingPhase::InstallingCoverage);
+    }
+
+    /// Say that this attach proceeds across a version change, before any
+    /// read can be answered from what it builds: every answer read from the
+    /// entry from here carries the `version_transition` answer advisory
+    /// until the entry first stands `Ready`, early reads of a from-zero build
+    /// included. `None` says it proceeds across none.
+    pub(crate) fn version_transition(&self, notice: Option<crate::transition::VersionTransition>) {
+        let Some(entry) = self.entry.upgrade() else {
+            return;
+        };
+        let mut state = entry.gate.lock().expect("entry gate poisoned");
+        if state.claim.stands_at(self.epoch) {
+            state.transition_notice = notice;
+        }
     }
 
     /// Enter the heal, keeping the counters beside it, and take the handle its
@@ -1235,6 +1269,10 @@ pub enum JobFailure {
     WatcherTerminal(WatchError),
     LostMaintainership,
     MaintainerContended(MaintainerIdentity),
+    /// The first-use guard parked the registration: a transition ledger this
+    /// build refuses, or a version change it withheld. Only an attach ends
+    /// in it, since only an attach runs the guard.
+    Transition(crate::transition::TransitionPark),
 }
 
 /// A reload adapter's answer before the lifecycle applies failure policy.
@@ -1270,6 +1308,8 @@ pub enum Demand {
     DuplicateRoot(AliasConflict),
     /// The registry's own account of a root it cannot read.
     IdentityRefused(String),
+    /// The first-use guard's park.
+    Transition(crate::transition::TransitionPark),
     UnknownVault,
     /// A registration change of the vault is under way — an unregistration,
     /// or an edit of its registration — and the entry asked is out of
@@ -1303,7 +1343,7 @@ impl From<Unserved> for Demand {
     }
 }
 
-/// What parks an entry: the three facts that keep it from re-attaching,
+/// What parks an entry: the four facts that keep it from re-attaching,
 /// whatever trust state stands beside them.
 ///
 /// Each is the [`Demand`] of the same name, which is what every door answers
@@ -1318,6 +1358,9 @@ pub(crate) enum StandingPark {
     DuplicateRoot(AliasConflict),
     /// The registry's own account of a root it cannot read.
     IdentityRefused(String),
+    /// The first-use guard withheld the registration, or this build refuses
+    /// the transition ledger.
+    Transition(crate::transition::TransitionPark),
 }
 
 impl From<StandingPark> for Demand {
@@ -1326,6 +1369,7 @@ impl From<StandingPark> for Demand {
             StandingPark::MaintainerContended(incumbent) => Demand::MaintainerContended(incumbent),
             StandingPark::DuplicateRoot(conflict) => Demand::DuplicateRoot(conflict),
             StandingPark::IdentityRefused(refusal) => Demand::IdentityRefused(refusal),
+            StandingPark::Transition(park) => Demand::Transition(park),
         }
     }
 }
@@ -1549,6 +1593,8 @@ impl<A: SnapshotSource> Entry<A> {
                 stance_wakes: 0,
                 maintainer_contended: None,
                 duplicate_root: None,
+                transition_parked: None,
+                transition_notice: None,
                 demanded_work_began: None,
                 last_demand: Instant::now(),
                 demand_leases: 0,
@@ -1821,6 +1867,16 @@ struct EntryState<A: SnapshotSource> {
     /// set the entry is parked, and a demand an acquisition can follow
     /// withdraws it so that acquisition can classify the root again.
     duplicate_root: Option<AliasConflict>,
+    /// The park the first-use guard raised over the last attach. While it is
+    /// set the entry is parked; a demand an acquisition can follow withdraws
+    /// it as it withdraws the registry's parks, and that acquisition's attach
+    /// runs the guard again over what stands then.
+    transition_parked: Option<crate::transition::TransitionPark>,
+    /// The version change the installed attachment's attach proceeded
+    /// across, which every answer read from the entry carries as an answer
+    /// advisory until the entry first stands `Ready`. Set where an attach
+    /// installs coverage, and cleared where `Ready` is published.
+    transition_notice: Option<crate::transition::VersionTransition>,
     /// When the work a demand last began on this entry began: the attach,
     /// recovery, rebuild or reconcile [`schedule_demand`] scheduled, or the
     /// re-attach a release hands on to. `None` until the first.
@@ -2255,6 +2311,8 @@ impl<A: SnapshotSource> EntryState<A> {
     fn publish_ready_where_nothing_is_left(&mut self, saturated: bool) {
         if !saturated && self.pending.is_empty() && !self.owes_a_rung() {
             self.trust = TrustState::Ready;
+            // Standing Ready ends the version change's answer advisory.
+            self.transition_notice = None;
         }
     }
 
@@ -2753,6 +2811,7 @@ impl<A: SnapshotSource> EntryState<A> {
                     .clone()
                     .map(StandingPark::IdentityRefused)
             })
+            .or_else(|| self.transition_parked.clone().map(StandingPark::Transition))
     }
 
     /// Whether a park stands, read without cloning what it stands on.
@@ -2760,6 +2819,7 @@ impl<A: SnapshotSource> EntryState<A> {
         self.maintainer_contended.is_some()
             || self.duplicate_root.is_some()
             || self.identity_refused.is_some()
+            || self.transition_parked.is_some()
     }
 
     /// Withdraw the parks the registry raised, leaving the entry free to be
@@ -2774,9 +2834,14 @@ impl<A: SnapshotSource> EntryState<A> {
     /// Maintainer contention stays. No read of the registry says whether
     /// another process still holds this entry's lock, so nothing an
     /// acquisition could answer is being asked for here.
+    ///
+    /// The first-use guard's park goes with them: its attach runs the guard
+    /// again, so a repaired config, a repaired ledger or newly prepared
+    /// consent takes effect at the acquisition this asks for.
     fn retire_registry_parks(&mut self) {
         self.identity_refused = None;
         self.duplicate_root = None;
+        self.transition_parked = None;
     }
 
     /// Why this entry is out of service, and nothing while it is served.
@@ -4100,11 +4165,22 @@ impl<'a, A: SnapshotSource> Withdrawal<'a, A> {
     /// Admit an entry [`Withdrawal::begin_unparked`] may withdraw: one
     /// [`Withdrawal::idle`] admits and that stands on no park, refused in the
     /// park's own terms otherwise. The held refusal comes first.
+    ///
+    /// **The first-use guard's park admits an edit**, unlike the registry's
+    /// parks, because an edit is among its remedies: an edit of the schema
+    /// source answers a `blocked` park whose source names nothing. It is the
+    /// lowest park, so one standing beside a registry park is refused in
+    /// that park's terms.
     fn idle_and_unparked(state: &EntryState<A>) -> Result<(), RegistrationRefusal> {
         Self::idle(state)?;
-        state
-            .standing_park()
-            .map_or(Ok(()), |park| Err(RegistrationRefusal::Parked(park)))
+        match state.standing_park() {
+            None | Some(StandingPark::Transition(_)) => Ok(()),
+            Some(
+                park @ (StandingPark::MaintainerContended(_)
+                | StandingPark::DuplicateRoot(_)
+                | StandingPark::IdentityRefused(_)),
+            ) => Err(RegistrationRefusal::Parked(park)),
+        }
     }
 
     /// Take the entry gate and answer the hold in which `admitted` admits
@@ -5508,6 +5584,10 @@ impl<O: EntryOps> Drop for ReadHold<O> {
 pub struct HoldReading {
     published: Demand,
     store: StoreReading,
+    /// The `version_transition` answer advisory every answer read under the
+    /// hold carries: the entry's attachment proceeded across a version change
+    /// and has not stood `Ready` since.
+    transition: Option<norn_wire::AnswerAdvisory>,
 }
 
 impl HoldReading {
@@ -5519,6 +5599,13 @@ impl HoldReading {
     /// Which database the answer came from, and how far its writes had got.
     pub fn store(&self) -> &StoreReading {
         &self.store
+    }
+
+    /// The answer advisory a version change the entry's attachment proceeded
+    /// across adds to every answer read under the hold, until the entry first
+    /// stands `Ready`.
+    pub fn transition(&self) -> Option<&norn_wire::AnswerAdvisory> {
+        self.transition.as_ref()
     }
 }
 
@@ -7733,6 +7820,15 @@ impl<O: EntryOps> Host<O> {
         // a build whose published step admits this read. An early hold lends
         // no plan ground: it exposes only the operation it was admitted for.
         let published = state.published_demand();
+        // Read in the hold that reads what the entry publishes, so the notice
+        // an answer carries and the trust it names are one instant.
+        let transition = state.transition_notice.as_ref().map(|notice| {
+            norn_wire::AnswerAdvisory::version_transition(
+                notice.previous.clone(),
+                notice.current.clone(),
+                notice.direction,
+            )
+        });
         let content_model = early.as_ref().map_or_else(
             || Arc::clone(&state.active_content_model),
             |admitted| Arc::clone(&admitted.model),
@@ -7798,6 +7894,7 @@ impl<O: EntryOps> Host<O> {
                 reading: HoldReading {
                     published,
                     store: established.reading,
+                    transition,
                 },
                 content_model,
                 plan_ground,
@@ -8340,6 +8437,14 @@ fn poll_claimed_entry<O: EntryOps>(
                 }
                 Err(JobFailure::MaintainerContended(incumbent)) => {
                     state.maintainer_contended = Some(incumbent);
+                    state.claim.supersede();
+                    begin_release(&mut state);
+                    release = Some(attachment);
+                }
+                // Only an attach runs the first-use guard, so no leg over coverage
+                // meets its park; one that did would stand parked as on contention.
+                Err(JobFailure::Transition(park)) => {
+                    state.transition_parked = Some(park);
                     state.claim.supersede();
                     begin_release(&mut state);
                     release = Some(attachment);
@@ -8920,6 +9025,7 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                     state.control_root = shared.ops.control_root(&attachment);
                     state.last_reload_error = None;
                     let withheld = shared.ops.withheld_trust(&attachment);
+                    state.transition_notice = shared.ops.version_transition(&attachment);
                     state.install_coverage(&*shared.ops, attachment);
                     // The coverage is this attach's, and what any earlier
                     // requirement was raised against went back with the release
@@ -8930,6 +9036,7 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                     state.identity_refused = None;
                     state.maintainer_contended = None;
                     state.duplicate_root = None;
+                    state.transition_parked = None;
                     if let Some(reason) = withheld {
                         // The attach acquired everything and derived nothing.
                         // The entry owes the recovery that reads the vault's
@@ -8953,6 +9060,8 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                         dispatch_handoff(shared, entry, epoch, rebuild);
                     } else if state.pending.is_empty() && !handoff_saturated {
                         state.trust = TrustState::Ready;
+                        // Standing Ready ends the version change's answer advisory.
+                        state.transition_notice = None;
                     } else {
                         state.publish_pending_reconcile();
                         let next = state.hand_on_reconcile(&name);
@@ -8967,6 +9076,13 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                 // Unattached says.
                 Err(JobFailure::MaintainerContended(incumbent)) => {
                     state.maintainer_contended = Some(incumbent);
+                    state.trust = TrustState::Unattached;
+                }
+                // The guard decided before anything of the vault was read or
+                // opened, so the park stands over nothing to give back, and
+                // nothing schedules against it until a demand withdraws it.
+                Err(JobFailure::Transition(park)) => {
+                    state.transition_parked = Some(park);
                     state.trust = TrustState::Unattached;
                 }
                 Err(JobFailure::LostMaintainership) => {
@@ -9175,6 +9291,8 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                         next = schedule_due_detach(&mut state, &name);
                     } else if state.pending.is_empty() && !handoff_saturated {
                         state.trust = TrustState::Ready;
+                        // Standing Ready ends the version change's answer advisory.
+                        state.transition_notice = None;
                     } else {
                         next = Some(state.hand_on_reconcile(&name));
                     }
@@ -9195,6 +9313,23 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                 }
                 Err(JobFailure::MaintainerContended(incumbent)) => {
                     state.maintainer_contended = Some(incumbent);
+                    begin_release(&mut state);
+                    drop(state);
+                    drop(attach_claims);
+                    finish_release(
+                        shared,
+                        entry,
+                        &name,
+                        epoch,
+                        Some(attachment),
+                        ReleaseTail::HonorDemand,
+                    );
+                    return None;
+                }
+                // Only an attach runs the first-use guard, so no leg over coverage
+                // meets its park; one that did would stand parked as on contention.
+                Err(JobFailure::Transition(park)) => {
+                    state.transition_parked = Some(park);
                     begin_release(&mut state);
                     drop(state);
                     drop(attach_claims);
@@ -9551,6 +9686,8 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                         state.claim.release();
                         if !state.owes_a_rung() {
                             state.trust = TrustState::Ready;
+                            // Standing Ready ends the version change's answer advisory.
+                            state.transition_notice = None;
                         }
                         break None;
                     }
@@ -9723,6 +9860,22 @@ fn run_job_inner<O: EntryOps>(shared: &Arc<Shared<O>>, job: Job) -> Option<O::At
                     );
                     return None;
                 }
+                // Only an attach runs the first-use guard, so no leg over coverage
+                // meets its park; one that did would stand parked as on contention.
+                Err(JobFailure::Transition(park)) => {
+                    state.transition_parked = Some(park);
+                    begin_release(&mut state);
+                    drop(state);
+                    finish_release(
+                        shared,
+                        entry,
+                        &name,
+                        epoch,
+                        Some(attachment),
+                        ReleaseTail::HonorDemand,
+                    );
+                    return None;
+                }
                 Err(JobFailure::WatcherTerminal(error)) => {
                     state.coverage.park_by(epoch, attachment);
                     state.claim.release();
@@ -9835,6 +9988,21 @@ fn end_turn_on_failure<O: EntryOps>(
         }
         JobFailure::MaintainerContended(incumbent) => {
             state.maintainer_contended = Some(incumbent);
+            begin_release(&mut state);
+            drop(state);
+            finish_release(
+                shared,
+                entry,
+                name,
+                epoch,
+                Some(attachment),
+                ReleaseTail::HonorDemand,
+            );
+        }
+        // Only an attach runs the first-use guard, so no leg over coverage
+        // meets its park; one that did would stand parked as on contention.
+        JobFailure::Transition(park) => {
+            state.transition_parked = Some(park);
             begin_release(&mut state);
             drop(state);
             finish_release(
@@ -10109,6 +10277,8 @@ fn run_apply_job<O: EntryOps>(
         IntakeEnd::Derived(mut state, attachment) => {
             if !state.owes_a_rung() {
                 state.trust = TrustState::Ready;
+                // Standing Ready ends the version change's answer advisory.
+                state.transition_notice = None;
             }
             drop(state);
             attachment
@@ -10789,6 +10959,25 @@ fn apply_reload_runtime_failure<O: EntryOps>(
         JobFailure::MaintainerContended(incumbent) => {
             let error = JobFailure::MaintainerContended(incumbent.clone());
             state.maintainer_contended = Some(incumbent);
+            begin_release(&mut state);
+            let refused = refusal(&state, error);
+            drop(state);
+            finish_release(
+                shared,
+                entry,
+                &name,
+                epoch,
+                Some(attachment),
+                ReleaseTail::HonorDemand,
+            );
+            let _ = reply.send(Err(refused));
+            return None;
+        }
+        // Only an attach runs the first-use guard, so no leg over coverage
+        // meets its park; one that did would stand parked as on contention.
+        JobFailure::Transition(park) => {
+            let error = JobFailure::Transition(park.clone());
+            state.transition_parked = Some(park);
             begin_release(&mut state);
             let refused = refusal(&state, error);
             drop(state);

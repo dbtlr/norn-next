@@ -76,6 +76,16 @@ pub struct Answered<R, W> {
     pub snapshot: SnapshotCounters,
 }
 
+/// `advisories`, with the version change an answer read under the hold
+/// carries after them.
+fn with_transition(
+    mut advisories: Vec<AnswerAdvisory>,
+    transition: Option<&AnswerAdvisory>,
+) -> Vec<AnswerAdvisory> {
+    advisories.extend(transition.cloned());
+    advisories
+}
+
 impl HoldReading {
     /// The reading an answer taken under this hold carries: the trust state the
     /// entry published and the store reading its snapshot was established at.
@@ -169,8 +179,9 @@ where
             }
         };
         Ok(Answered {
-            answer: VaultAnswer::new(reading, built.unsatisfied, built.report)
-                .with_advisories(built.advisories),
+            answer: VaultAnswer::new(reading, built.unsatisfied, built.report).with_advisories(
+                with_transition(built.advisories, hold.reading().transition()),
+            ),
             work: built.work,
             snapshot,
         })
@@ -245,8 +256,9 @@ where
             },
         })?;
         Ok(Answered {
-            answer: VaultAnswer::new(reading, built.unsatisfied, built.report)
-                .with_advisories(built.advisories),
+            answer: VaultAnswer::new(reading, built.unsatisfied, built.report).with_advisories(
+                with_transition(built.advisories, hold.reading().transition()),
+            ),
             work: built.work,
             snapshot,
         })

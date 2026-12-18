@@ -347,7 +347,22 @@ pub struct ProductionEntryOps {
     /// Dispatcher wake handle installed by `Host::new` so watcher batch
     /// handoffs wake the lifecycle poll loop immediately after `QUIET_WINDOW`.
     watch_waker: Mutex<Option<std::task::Waker>>,
+    /// The build identity this host serves as: what the transition ledger
+    /// records as a registration's `activated` build, and what the first-use
+    /// guard compares a record against ([`crate::transition`]).
+    build: String,
+    /// What the first-use guard's judgments have read, summed over every
+    /// attach the guard ran for: the installation check's own counts.
+    guard_cost: Mutex<norn_wire::CheckCost>,
+    /// Fail the next attach between its main store's open and the activation
+    /// write, as a crash there would leave it.
+    #[cfg(any(test, feature = "induced-failure"))]
+    interrupt_before_activation: std::sync::atomic::AtomicBool,
 }
+
+/// The build identity a host is given where its composition names none: the
+/// shape `norn-serve` hands over (`<version>+<commit>`), for no real build.
+pub const UNNAMED_BUILD: &str = "0.0.0+unnamed";
 
 pub struct ProductionAttachment {
     readers: Arc<norn_store::ReadBudget>,
@@ -416,6 +431,9 @@ pub struct ProductionAttachment {
     /// data root. Whether the vault ignores the fallback is read when a
     /// status reports it, not here.
     shadow_advisory: Option<AttachmentAdvisory>,
+    /// The version change this attachment's attach proceeded across: the
+    /// build that last activated the registration, where it was another.
+    transition: Option<crate::transition::VersionTransition>,
     /// The first symbolic links the vault holds as of the last walk of the
     /// whole vault, in path order and at most [`SKIPPED_LINKS_RETAINED`] of
     /// them. A from-zero build's list is its walk with each requeue's reading
@@ -846,7 +864,39 @@ impl ProductionEntryOps {
             )),
             death_prunes: Arc::default(),
             watch_waker: Mutex::new(None),
+            build: UNNAMED_BUILD.to_string(),
+            guard_cost: Mutex::new(norn_wire::CheckCost::default()),
+            #[cfg(any(test, feature = "induced-failure"))]
+            interrupt_before_activation: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Serve as `build`: the identity the transition ledger records this
+    /// host's activations under. A composition that names none serves as
+    /// [`UNNAMED_BUILD`].
+    #[must_use]
+    pub fn with_build(mut self, build: &str) -> Self {
+        self.build = build.to_string();
+        self
+    }
+
+    /// What the first-use guard's judgments have read so far: one stat and
+    /// listing per root, the control files and the database metadata, never
+    /// a document.
+    pub fn guard_cost(&self) -> norn_wire::CheckCost {
+        *self
+            .guard_cost
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Fail the next attach after its main store has opened and before its
+    /// activation is recorded, as a crash between the two would leave it:
+    /// the store was opened under this build, and the ledger does not say so.
+    #[cfg(any(test, feature = "induced-failure"))]
+    pub fn interrupt_next_activation(&self) {
+        self.interrupt_before_activation
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Verify every store this host attaches each `interval` rather than
@@ -1952,6 +2002,28 @@ impl ProductionEntryOps {
         if !admit(&derived.join(STORE_FILE))? {
             return Ok(None);
         }
+        // The first-use guard decides before anything of the vault is read or
+        // opened, under the lock just taken: a build meeting this
+        // registration's state for the first time judges it with its own
+        // readers, and parks it where opening it would lose what no consent
+        // gives up. An unavailable root goes on to the root's own refusal
+        // below, which leaves the ledger as it stands.
+        let first_use = {
+            let mut cost = norn_wire::CheckCost::default();
+            let decided =
+                crate::transition::guard(&self.dirs, &self.build, registration, &mut cost);
+            let mut total = self
+                .guard_cost
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            total.registrations += cost.registrations;
+            total.roots_listed += cost.roots_listed;
+            total.control_files_read += cost.control_files_read;
+            total.databases_inspected += cost.databases_inspected;
+            drop(total);
+            decided.map_err(JobFailure::Transition)?
+        };
+        progress.version_transition(first_use.notice.clone());
         // A root that is gone, is not a directory, or does not list is the
         // environment refusing the attach, which the operator answers by
         // restoring the root or its permissions. It is read here, before the
@@ -2010,6 +2082,25 @@ impl ProductionEntryOps {
         store
             .set_count_retention(self.policy.count_retention)
             .map_err(store_effect)?;
+        #[cfg(any(test, feature = "induced-failure"))]
+        if self
+            .interrupt_before_activation
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(JobFailure::Environmental(
+                "the attach was interrupted before its activation was recorded".to_string(),
+            ));
+        }
+        // The main store opened under this build, and nothing has published:
+        // the activation lands here, so a crash before it leaves the
+        // obligation for the next attach's guard.
+        crate::transition::record_activation(
+            &self.dirs,
+            &self.build,
+            registration,
+            &first_use,
+            root_identity,
+        );
         {
             #[cfg(feature = "induced-failure")]
             let _timing = norn_store::profiling::span("host.watch_sync_wait");
@@ -2049,6 +2140,7 @@ impl ProductionEntryOps {
             own_writes,
             shadows,
             shadow_advisory,
+            transition: first_use.notice,
             skipped_links: SkippedLinks::default(),
             last_shadow_sweep: Instant::now(),
             rolling,
@@ -2786,11 +2878,23 @@ impl EntryOps for ProductionEntryOps {
     }
 
     /// The absent schema's advisory, where the controls the attachment serves
-    /// under read the default schema as absent; the shadow placement's, where
+    /// under read the default schema as absent, after the version change its
+    /// attach proceeded across where there was one; the shadow placement's, where
     /// the fallback is in use; and one advisory per link the last walk of the
     /// whole vault passed over, in path order. All are held on the
     /// attachment, read when its controls and coverage were installed and when
     /// a walk of the whole vault ran.
+    fn version_transition(
+        &self,
+        attachment: &Self::Attachment,
+    ) -> Option<crate::transition::VersionTransition> {
+        attachment.transition.clone()
+    }
+
+    fn transition_ledger(&self) -> crate::transition::LedgerReading {
+        crate::transition::LedgerReading::of(&self.dirs)
+    }
+
     fn advisories(&self, attachment: &Self::Attachment) -> Vec<AttachmentAdvisory> {
         let schema_absent =
             attachment
@@ -2799,8 +2903,13 @@ impl EntryOps for ProductionEntryOps {
                 .then(|| AttachmentAdvisory::SchemaAbsent {
                     path: IN_VAULT_SCHEMA_PATH.to_string(),
                 });
-        schema_absent
+        let transition = attachment
+            .transition
+            .as_ref()
+            .map(|transition| AttachmentAdvisory::VersionTransition(transition.clone()));
+        transition
             .into_iter()
+            .chain(schema_absent)
             .chain(attachment.shadow_advisory.iter().cloned())
             .chain(attachment.skipped_links.links().map(|link| {
                 AttachmentAdvisory::SymlinkSkipped {
@@ -3136,7 +3245,10 @@ impl EntryOps for ProductionEntryOps {
     ) -> Result<(), RetireRefusal> {
         self.retire_state(registration, !keep_state, standing, |registry| {
             registry.remove(&registration.name);
-        })
+        })?;
+        // The registry change is made, so the name's record goes with it.
+        crate::transition::forget(&self.dirs, &registration.name);
+        Ok(())
     }
 
     /// An amendment that leaves the root standing is the file's change
@@ -3162,20 +3274,25 @@ impl EntryOps for ProductionEntryOps {
         };
         // As spelled: a respelling of the same directory is a move.
         if current.root == amended.root {
-            return settled(
+            settled(
                 norn_config::registry::mutate(&self.dirs, |registry| {
                     amend(registry);
                     Ok(())
                 })
                 .map(Ok),
-            );
+            )?;
+        } else {
+            let standing = standing
+                .iter()
+                .chain([amended])
+                .cloned()
+                .collect::<Vec<_>>();
+            self.retire_state(current, true, &standing, amend)?;
         }
-        let standing = standing
-            .iter()
-            .chain([amended])
-            .cloned()
-            .collect::<Vec<_>>();
-        self.retire_state(current, true, &standing, amend)
+        // The registry change is made: the record follows it, and the consent
+        // it carried was given for the registration as it stood.
+        crate::transition::amended(&self.dirs, amended);
+        Ok(())
     }
 
     /// The engine goes back for a leg whose attachment went with an unwinding
@@ -7483,6 +7600,14 @@ mod tests {
     #[cfg(unix)]
     mod marks {
         include!("production/mark_tests.rs");
+    }
+
+    /// The first-use guard over a production host: when it runs, what it
+    /// decides, what the ledger records and what status and doctor report.
+    #[allow(clippy::disallowed_methods)] // The cases arrange and read the host's ledger.
+    mod transition_cases {
+        use super::*;
+        include!("production/transition_tests.rs");
     }
 
     /// The death prune as a unit of a maintenance leg: its clock and due

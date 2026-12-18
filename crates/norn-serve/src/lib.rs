@@ -332,7 +332,7 @@ async fn serve_on_runtime(
     let request_log = settings.request_log;
     let (host, watched) = {
         let dirs = dirs.clone();
-        tokio::task::spawn_blocking(move || construct(dirs, &settings))
+        tokio::task::spawn_blocking(move || construct(dirs, &settings, build))
             .await
             .map_err(|error| Refusal::new(format!("constructing the host failed: {error}")))??
     };
@@ -566,6 +566,7 @@ fn port_held(
 fn construct(
     dirs: ConfigDirs,
     settings: &ServingSettings,
+    build: BuildIdentity,
 ) -> Result<(Host<ProductionEntryOps>, WatchedTokens), Refusal> {
     entering(format_args!(
         "taking the token file's lock to mint or read the token"
@@ -590,7 +591,9 @@ fn construct(
     entering(format_args!("constructing the host"));
     let host = Host::new(
         registry,
-        ProductionEntryOps::new(dirs, production),
+        // The host records its activations in the transition ledger under the
+        // identity its hello carries.
+        ProductionEntryOps::new(dirs, production).with_build(build.as_str()),
         policy::lifecycle(settings),
     )
     .map_err(|error| Refusal::new(format!("the serving settings are not usable: {error}")))?;

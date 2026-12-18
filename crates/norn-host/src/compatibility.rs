@@ -77,13 +77,13 @@ pub fn check_installation(
             records: ledger.records().count() as u64,
         },
         Err(error) => {
-            findings.push(machine_refusal("transition ledger", &error));
+            findings.push(machine_refusal(crate::transition::LEDGER_SUBJECT, &error));
             LedgerFileState::Refused
         }
     };
     let checks: Vec<RegistrationCheck> = registrations
         .iter()
-        .map(|registration| check_registration(dirs, registration, &mut cost))
+        .map(|registration| judge_registration(dirs, registration, &mut cost).0)
         .collect();
     CompatibilityReport::new(
         build,
@@ -101,7 +101,10 @@ pub fn check_installation(
 }
 
 /// A machine file this build refuses, with the remedy its refusal calls for.
-fn machine_refusal(subject: &str, error: &ConfigError) -> CheckFinding {
+///
+/// The first-use guard parks every registration on a refused ledger with the
+/// remedy named here, so the check and the park say one thing.
+pub(crate) fn machine_refusal(subject: &str, error: &ConfigError) -> CheckFinding {
     let remedy = match error {
         ConfigError::VersionAhead { .. } => {
             "a later build wrote this file: keep that build, or move the file aside for this \
@@ -110,7 +113,7 @@ fn machine_refusal(subject: &str, error: &ConfigError) -> CheckFinding {
         ConfigError::InsecurePermissions { .. } => {
             "restrict it to its owner (chmod 600 for a file, chmod 700 for a directory)"
         }
-        _ if subject == "transition ledger" => {
+        _ if subject == crate::transition::LEDGER_SUBJECT => {
             "repair the ledger file, or move it aside: its registrations then attach as ones no \
              build has activated, and the first-use guard judges each again"
         }
@@ -141,11 +144,19 @@ impl Judgment {
     }
 }
 
-fn check_registration(
+/// Judge one registration as the check judges each: its class, findings and
+/// planned work, with the identity its root answered with where it stands.
+///
+/// **The one per-registration judgment.** The installation check runs it over
+/// every registration; the first-use guard runs it over the one registration
+/// an attach is about to open, under that vault's maintainer lock, so a
+/// judgment made before an executable was replaced is never what the open
+/// trusts.
+pub(crate) fn judge_registration(
     dirs: &ConfigDirs,
     registration: &Registration,
     cost: &mut CheckCost,
-) -> RegistrationCheck {
+) -> (RegistrationCheck, Option<norn_fs::Identity>) {
     cost.registrations += 1;
     let root = registration.root.as_path();
     let schema_path = SchemaSite::of(registration).file_at(root);
@@ -154,14 +165,14 @@ fn check_registration(
         findings: Vec::new(),
         work: Vec::new(),
     };
-    let semantic = judge_inputs(registration, &mut judgment, cost);
+    let (semantic, root_identity) = judge_inputs(registration, &mut judgment, cost);
     if !matches!(
         judgment.compatibility,
         Compatibility::Offline | Compatibility::Blocked
     ) {
         judge_derived(dirs, registration, &semantic, &mut judgment, cost);
     }
-    RegistrationCheck {
+    let check = RegistrationCheck {
         name: registration.name.clone(),
         root: registration.root.clone(),
         schema_source: registration.schema_source.clone(),
@@ -171,19 +182,21 @@ fn check_registration(
         compatibility: judgment.compatibility,
         findings: judgment.findings,
         work: judgment.work,
-    }
+    };
+    (check, root_identity)
 }
 
-/// The root and the authored control files, read as an attach reads them.
+/// The root and the authored control files, read as an attach reads them,
+/// with the identity the root answered with where it stands.
 fn judge_inputs(
     registration: &Registration,
     judgment: &mut Judgment,
     cost: &mut CheckCost,
-) -> EngineSetting {
+) -> (EngineSetting, Option<norn_fs::Identity>) {
     let root = registration.root.as_path();
     cost.roots_listed += 1;
-    match norn_fs::readable_directory(root) {
-        Ok(_) => {}
+    let identity = match norn_fs::readable_directory(root) {
+        Ok(identity) => identity,
         Err(norn_fs::Refusal::Environment {
             kind: ErrorKind::NotFound,
             ..
@@ -201,7 +214,7 @@ fn judge_inputs(
                      again when it returns",
                 ),
             );
-            return EngineSetting::Unread;
+            return (EngineSetting::Unread, None);
         }
         Err(refusal) => {
             judgment.refuse(
@@ -213,9 +226,9 @@ fn judge_inputs(
                 .at(path_text(root))
                 .remedy("make the root a directory this user can list, then check again"),
             );
-            return EngineSetting::Unread;
+            return (EngineSetting::Unread, None);
         }
-    }
+    };
     cost.control_files_read += 2;
     let candidate = match ReloadCandidate::read_at(registration, root) {
         Ok(candidate) => candidate,
@@ -234,7 +247,7 @@ fn judge_inputs(
                          build does not serve the vault until it reads"
                     )),
             );
-            return EngineSetting::Unread;
+            return (EngineSetting::Unread, Some(identity));
         }
     };
     if let Some(why) = candidate.undeclarable() {
@@ -267,7 +280,7 @@ fn judge_inputs(
         }
     }
     let Some(section) = candidate.config().engine(SEMANTIC_ENGINE) else {
-        return EngineSetting::Absent;
+        return (EngineSetting::Absent, Some(identity));
     };
     for key in norn_semantic::Settings::unread_keys(section.table()) {
         judgment.findings.push(ignored(
@@ -275,7 +288,7 @@ fn judge_inputs(
             &format!("`engine.{SEMANTIC_ENGINE}.{key}` is a key this build does not read"),
         ));
     }
-    match norn_semantic::Settings::from_section(section.table()) {
+    let setting = match norn_semantic::Settings::from_section(section.table()) {
         Ok(settings) if settings.enabled => EngineSetting::Enabled,
         Ok(_) => EngineSetting::Disabled,
         Err(error) => {
@@ -294,7 +307,8 @@ fn judge_inputs(
                 reason: error.to_string(),
             }
         }
-    }
+    };
+    (setting, Some(identity))
 }
 
 fn ignored(path: &str, message: &str) -> CheckFinding {
