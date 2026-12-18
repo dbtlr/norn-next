@@ -2787,7 +2787,7 @@ fn early_answers_carry_the_version_transition_until_ready() {
             .unwrap()
             .unwrap_or_else(|refusal| panic!("the early read refused: {refusal:?}"));
         assert!(warming(&early.answer.reading.trust), "an early answer");
-        assert_eq!(early.answer.advisories, [notice.clone()]);
+        assert_eq!(early.answer.advisories, std::slice::from_ref(&notice));
         construction.release();
     });
     ready(&host);
