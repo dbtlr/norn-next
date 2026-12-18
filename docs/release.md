@@ -2,8 +2,20 @@
 
 A release candidate is a `norn` binary built for the live channel from a clean commit,
 with a receipt that binds its bytes to its version, source commit, target and channel.
-This page describes how to build one, what the build checks, and how a published release
-is authenticated. Packaging and publication are later steps and are not described here.
+This page covers build identity, publication evidence and authentication.
+
+## Publication evidence
+
+A stable release needs [regression and serving evidence](ci.md#release-verification-and-reuse)
+for the exact source commit. Install and exercise each final archive.
+Verify its digest, version, target and compiled channel, then publish those
+checked bytes unchanged. Immediately before signing and publication, recheck
+the evidence and the disposition of any release-blocking failures.
+
+Nightlies require all supported packages, their verification and a manifest
+signed under the nightly identity. The scheduled regression and serving
+checks give early warning and do not gate nightly publication. Publishing
+a nightly confers no stable qualification.
 
 ## Build a candidate
 

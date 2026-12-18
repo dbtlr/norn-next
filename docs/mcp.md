@@ -355,10 +355,8 @@ Tools declare no `outputSchema`.
   they send a bearer. The hello proves that the process on the port holds the token, so a
   process squatting on the port cannot collect the bearer. An
   external MCP client cannot run the hello. It reads the token and sends the
-  bearer, with no check on who answers
-  ([ADR 0054](decisions/0054-a-client-verifies-the-host-before-it-sends-a-bearer.md)
-  declares this). Running the host as a service narrows the port-squatting window
-  but does not remove it: while the service is stopped or restarting, another local
+  bearer, with no check on who answers. Running the host as a service narrows
+  the window. While the service is stopped or restarting, another local
   user can bind the port first and collect a bearer from an external MCP client. A
   client that starts servers as commands can use [`norn mcp`](#bridge-a-stdio-client-with-norn-mcp),
   which runs the hello on every connection.

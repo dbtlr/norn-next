@@ -174,7 +174,26 @@ Use `--limit` to bound a page and `--cursor` to continue it. JSON includes
 the complete answer. With `--format jsonl`, each group gets one row line and
 a final metadata line completes the page, even when there are no rows. Exit 3
 means the answer includes parts of the request the host could not satisfy.
-[CLI outcomes](architecture.md#cli-entry-and-document-reads) lists the other exits.
+See [CLI outcomes](#cli-outcomes) for the other exits.
+
+## CLI outcomes
+
+| Exit | Meaning |
+|---|---|
+| 0 | Success, including a query with no matches. |
+| 1 | Local runtime or output failure. |
+| 2 | Invalid request or command usage. |
+| 3 | The report identifies parts of the request the host could not satisfy. This takes precedence over exit 4. |
+| 4 | Validation completed and found errors. |
+| 5 | The caller declined confirmation. |
+| 6 | A plan was interrupted during publication. Inspect the targets that landed. |
+| 7 | The outcome of a submitted change is unknown. Inspect the vault or registration before retrying. |
+| 20–26 | Unauthorized, missing, conflict, too large, unavailable, operator action needed and defect, respectively. |
+
+A lost reply can leave a write’s outcome unknown. A read or preview that
+loses its connection returns 24, as does a request that could never reach
+the host. See [recovery with a saved plan](#apply-a-saved-plan) and the
+[separate installation check exits](#check-compatibility-before-a-version-change).
 
 ## Validate documents
 
