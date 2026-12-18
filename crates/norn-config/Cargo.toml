@@ -50,6 +50,9 @@ publish.workspace = true
 # directory another user owns. `rustix` asks the filesystem through a safe
 # call, so the crate keeps `forbid(unsafe_code)`.
 #
+# `rustix`'s `process` feature answers which user this process runs as, the
+# owner an installation receipt records, without an `unsafe` libc call.
+#
 # `unicode-normalization` is what `|slug` reads text through: canonical
 # composition first, so an accent written as its own mark slugs as the accented
 # letter does, and the combining-mark property, so a mark stays in the word it
@@ -58,10 +61,13 @@ publish.workspace = true
 libc = { workspace = true }
 norn-text = { path = "../norn-text" }
 norn-wire = { path = "../norn-wire" }
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
 serde_yaml = { workspace = true }
 toml = { workspace = true }
 unicode-normalization = { workspace = true }
+# The installed executable's digest, which a receipt binds. The workspace's
+# one pinned version, the same `norn-trust` checks an archive with.
+sha2 = { workspace = true }
 
 # The channel a build is pinned to. Absent is the dev channel, which is what a
 # development build and every test run is; a release build of the shipped

@@ -23,8 +23,8 @@ use norn_embed::{Embedder, StubEmbedder};
 use norn_store::AtRest;
 use norn_wire::{
     CheckCost, CheckFinding, CheckLevel, Compatibility, CompatibilityReport, EngineSetting,
-    LedgerFileState, MachineCheck, PlannedWork, RegistrationCheck, RegistryFileState,
-    TokenFileState,
+    InstallationsFileState, LedgerFileState, MachineCheck, PlannedWork, RegistrationCheck,
+    RegistryFileState, TokenFileState,
 };
 
 use crate::Registration;
@@ -101,13 +101,21 @@ fn judge_installation(
     // The ledger is the host's file, read here with the host's reader and
     // never locked or written: the check reports what a start would meet.
     #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
-    let ledger = match norn_config::transitions::read(dirs) {
+    let read_ledger = norn_config::transitions::read(dirs);
+    let activated = |name: &norn_wire::VaultName| {
+        read_ledger
+            .as_ref()
+            .ok()
+            .and_then(|ledger| ledger.get(name))
+            .and_then(|record| record.activated.clone())
+    };
+    let ledger = match &read_ledger {
         Ok(ledger) => LedgerFileState::Read {
             records: ledger.records().count() as u64,
         },
         Err(error) => {
             findings.push(
-                machine_refusal(crate::transition::LEDGER_SUBJECT, &error).at(
+                machine_refusal(crate::transition::LEDGER_SUBJECT, error).at(
                     crate::transition::ledger_path(dirs)
                         .to_string_lossy()
                         .into_owned(),
@@ -116,9 +124,31 @@ fn judge_installation(
             LedgerFileState::Refused
         }
     };
+    // The installer's receipts: never this build's to act on, but a file of a
+    // later build (or one this build cannot read) blocks a switch to it, as
+    // every machine file does, so a downgrade cannot strand them.
+    let installations = match norn_config::installations::read(dirs) {
+        Ok(installations) => InstallationsFileState::Read {
+            copies: installations.copies().count() as u64,
+        },
+        Err(error) => {
+            findings.push(
+                machine_refusal(INSTALLATIONS_SUBJECT, &error).at(
+                    norn_config::installations::path(dirs)
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            );
+            InstallationsFileState::Refused
+        }
+    };
     let (checks, identities): (Vec<RegistrationCheck>, Vec<_>) = registrations
         .iter()
-        .map(|registration| judge_registration(dirs, registration, &mut cost))
+        .map(|registration| {
+            let (mut check, identity) = judge_registration(dirs, registration, &mut cost);
+            check.activated = activated(&registration.name);
+            (check, identity)
+        })
         .unzip();
     let report = CompatibilityReport::new(
         build,
@@ -128,6 +158,7 @@ fn judge_installation(
             tokens,
             registry,
             ledger,
+            installations,
             findings,
         },
         checks,
@@ -135,6 +166,9 @@ fn judge_installation(
     );
     (report, identities)
 }
+
+/// The subject of a finding about the installations file.
+pub(crate) const INSTALLATIONS_SUBJECT: &str = "installations";
 
 /// A machine file this build refuses, with the remedy its refusal calls for.
 ///
@@ -152,6 +186,10 @@ pub(crate) fn machine_refusal(subject: &str, error: &ConfigError) -> CheckFindin
         _ if subject == crate::transition::LEDGER_SUBJECT => {
             "repair the ledger file, or move it aside: its registrations then attach as ones no \
              build has activated, and the first-use guard judges each again"
+        }
+        _ if subject == INSTALLATIONS_SUBJECT => {
+            "repair the file, or move it aside: the copies it recorded are then unmanaged, \
+             and the installer can enroll each again"
         }
         _ if subject == "registry" => {
             "repair the registry file, or move it aside to start with no vaults"
@@ -218,6 +256,7 @@ pub(crate) fn judge_registration(
         compatibility: judgment.compatibility,
         findings: judgment.findings,
         work: judgment.work,
+        activated: None,
     };
     (check, root_identity)
 }
@@ -893,5 +932,66 @@ mod tests {
             assert!(finding.remedy.is_some());
             assert_eq!(report.registrations.len(), 1, "registrations still judged");
         }
+    }
+
+    /// The installer's receipts are classified read-only beside the ledger: a
+    /// readable file counts its copies, and one a later build wrote blocks
+    /// the switch with its path and remedy, its bytes untouched. The
+    /// registration reports the build the ledger records as its last.
+    #[test]
+    fn receipts_are_classified_and_a_later_format_blocks() {
+        let installation = Installation::new("receipts");
+        installation.vault("notes", 1, None, None);
+        let file = installation.dirs.config_dir().join("installations.toml");
+        let report = installation.check();
+        assert_eq!(
+            report.machine.installations,
+            InstallationsFileState::Read { copies: 0 }
+        );
+        assert_eq!(report.registrations[0].activated, None);
+        assert!(!file.exists(), "the check created the receipts file");
+
+        std::fs::write(
+            installation.dirs.config_dir().join("transitions.toml"),
+            "version = 1\n[vaults.notes]\nroot = \"/n\"\nactivated = \"0.52.0+aaaaaaaa\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            installation.dirs.config_dir().join("transitions.toml"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let text = format!(
+            "version = 1\n[copies.\"/bin/norn\"]\nowner = 1\ntarget = \"t\"\nclass = \"stable\"\n\
+             release = \"0.52.0\"\nbuild = \"0.52.0+aaaaaaaa\"\nsha256 = \"{}\"\n",
+            "a".repeat(64)
+        );
+        std::fs::write(&file, &text).unwrap();
+        let report = installation.check();
+        assert_eq!(
+            report.machine.installations,
+            InstallationsFileState::Read { copies: 1 }
+        );
+        assert_eq!(
+            report.registrations[0].activated.as_deref(),
+            Some("0.52.0+aaaaaaaa")
+        );
+
+        std::fs::write(&file, "version = 2\n").unwrap();
+        let report = installation.check();
+        assert_eq!(
+            report.machine.installations,
+            InstallationsFileState::Refused
+        );
+        assert_eq!(report.verdict, CheckVerdict::Blocked);
+        let finding = report
+            .machine
+            .findings
+            .iter()
+            .find(|finding| finding.subject == "installations")
+            .expect("a receipts finding");
+        assert_eq!(finding.path.as_deref(), file.to_str());
+        assert!(finding.remedy.is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "version = 2\n");
     }
 }

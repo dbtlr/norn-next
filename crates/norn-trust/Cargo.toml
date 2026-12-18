@@ -8,9 +8,8 @@ repository.workspace = true
 publish.workspace = true
 
 # A leaf in the dependency allowlist (docs/architecture.md): zero workspace
-# dependencies, and no workspace crate depends on it yet. It is a dormant
-# carrier for the installer and `norn self-update`, which add the edge to it
-# when they land; until then its tests are its seam (see the crate docs).
+# dependencies. `norn-client` depends on it for `norn install`, and
+# `norn self-update` will reach it through the same edge (see the crate docs).
 #
 # `ssh-key` is the maintained RustCrypto implementation of OpenSSH keys and
 # signatures (SSHSIG), the same format `ssh-keygen -Y verify` checks, so the
@@ -27,8 +26,8 @@ sha2 = { workspace = true }
 ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519"] }
 
 # `test-roots` compiles `TrustPolicy::for_tests`, the one way to name a root
-# that is not a compiled-in production pin. Off by default; only this crate's
-# own tests turn it on. The feature-unification guard in `norn-testkit` keeps
+# that is not a compiled-in production pin. Off by default; only test builds
+# turn it on, this crate's own and `norn-client`'s `test-roots` feature. The feature-unification guard in `norn-testkit` keeps
 # it off a default workspace build, and `scripts/release/build.py` refuses a
 # release graph that carries it.
 [features]

@@ -447,9 +447,12 @@ norn serve --check --format json
 ```
 
 The check reads the settings file, the config directory, the token file's
-format (never a token), the registry and the transition ledger. A ledger this
-build refuses (a mode open to others, a later format version, a key it does
-not read, bytes that do not parse) blocks, and the finding names its path. For every registration it reads the
+format (never a token), the registry, the transition ledger and the
+installer's receipts (`installations.toml`). A ledger or receipts file this
+build refuses (a later format version, bytes that do not parse, and for the
+ledger a mode open to others or a key it does not read) blocks, and the
+finding names its path. Each registration names the build the ledger records
+as the last to open it, as `activated` in the JSON report. For every registration it reads the
 root, the schema source, including an external one, the vault's
 `.norn/config.toml` and the engine settings, and it judges the derived store
 and semantic sidecar by their metadata. It reads no notes, computes no
@@ -523,6 +526,22 @@ answer lost after the request was sent exits 7: check `norn vault status
 --vault NAME` before running the step again, which writes the same records. When it can neither take the channel
 lock nor reach a verified host it exits 1. `--format` applies with `--check`
 or `--prepare`, and the preparation flags only with `--prepare`.
+
+## Install a release
+
+The one-time installer, `scripts/release/install.sh`, downloads and verifies a
+release, then runs the release's own executable as `norn install`. That
+command authenticates the release again. Then the release's executable,
+staged beside the destination, runs this check and the preparation above,
+whichever `norn` started the command. Then `norn install` replaces `norn` in
+its directory in one rename, with a receipt. It
+refuses an older release than the installed copy or the build that last
+opened a vault, except a confirmed return to the latest stable release. See
+[installing Norn](install.md) for every option, exit and recovery step.
+
+```sh
+norn install --manifest norn-release-manifest --signature norn-release-manifest.sig --archive norn-x86_64-unknown-linux-musl.tar.xz --release 0.51.0
+```
 
 ## The first use after a version change
 
@@ -644,8 +663,8 @@ Supply `--config` and `--port` before or after the command to
 override the endpoint. `--vault NAME` also goes before or after the command,
 on the commands that address one vault, and a command's `-h` lists it only
 there. `serve`, `mcp`, `doctor`, `vault register`, `vault list`,
-`vault resolve`, the `token` commands, `completions` and `manpage` select no
-vault and refuse it with exit 2. Before the first word or after the command's name, the refusal names
+`vault resolve`, the `token` commands, `completions`, `manpage` and `install`
+select no vault and refuse it with exit 2. Before the first word or after the command's name, the refusal names
 the command and says why. The `vault` group also accepts `--vault` between
 its name and the subcommand, as in `norn vault --vault NAME status`, and
 hands it to a subcommand that takes one; the group's help does not list it.

@@ -84,8 +84,9 @@ pub const WORKSPACE_CRATES: &[&str] = &[
 /// `norn-text`, `norn-fs`, `norn-embed`, `norn-console`, `norn-db`,
 /// `norn-fixtures`, `norn-workspace-hack` and `norn-trust` are leaves with zero
 /// workspace dependencies, and their absence is what carries the invariants
-/// that say so. `norn-trust` is absent from the right column too: it is a
-/// dormant carrier nothing calls until the installer adds its edge here.
+/// that say so. `norn-trust` is reached only from `norn-client`, whose
+/// `norn install` authenticates a release before anything from it is written
+/// or run.
 pub const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("norn", "norn-serve"),
     ("norn", "norn-client"),
@@ -104,6 +105,7 @@ pub const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("norn-client", "norn-wire"),
     ("norn-client", "norn-console"),
     ("norn-client", "norn-config"),
+    ("norn-client", "norn-trust"),
     ("norn-store", "norn-wire"),
     ("norn-store", "norn-db"),
     ("norn-semantic", "norn-db"),

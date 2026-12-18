@@ -1234,6 +1234,7 @@ dependencies = [
 name = "norn"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.3",
  "http-body-util",
  "hyper",
  "jsonschema",
@@ -1248,10 +1249,13 @@ dependencies = [
  "norn-semantic",
  "norn-serve",
  "norn-testkit",
+ "norn-trust",
  "norn-wire",
  "norn-workspace-hack",
  "serde",
  "serde_json",
+ "sha2",
+ "ssh-key",
  "tokio",
 ]
 
@@ -1266,9 +1270,11 @@ dependencies = [
  "hyper-util",
  "loomcli-core",
  "loomcli-validators",
+ "norn-client",
  "norn-config",
  "norn-console",
  "norn-testkit",
+ "norn-trust",
  "norn-wire",
  "norn-workspace-hack",
  "serde",
@@ -1289,6 +1295,7 @@ dependencies = [
  "norn-workspace-hack",
  "rustix",
  "serde_yaml",
+ "sha2",
  "toml",
  "unicode-normalization",
 ]

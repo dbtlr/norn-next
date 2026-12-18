@@ -586,6 +586,7 @@ mod tests {
             compatibility: class,
             findings: Vec::new(),
             work,
+            activated: None,
         }
     }
 

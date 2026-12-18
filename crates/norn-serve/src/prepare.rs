@@ -445,8 +445,8 @@ fn lost(how: &str) -> Prepared {
 #[cfg(test)]
 mod tests {
     use norn_wire::{
-        CheckCost, EngineSetting, LedgerFileState, MachineCheck, PlannedWork, RegistrationCheck,
-        RegistryFileState, TokenFileState, VaultRoot,
+        CheckCost, EngineSetting, InstallationsFileState, LedgerFileState, MachineCheck,
+        PlannedWork, RegistrationCheck, RegistryFileState, TokenFileState, VaultRoot,
     };
 
     use super::*;
@@ -470,6 +470,7 @@ mod tests {
                 "unreadable",
             )],
             work: Vec::new(),
+            activated: None,
         }
     }
 
@@ -485,6 +486,7 @@ mod tests {
                 tokens: TokenFileState::Ready,
                 registry: RegistryFileState::Read { registrations: 1 },
                 ledger: LedgerFileState::Read { records: 0 },
+                installations: InstallationsFileState::Read { copies: 0 },
                 findings: machine,
             },
             registrations,

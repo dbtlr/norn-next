@@ -140,6 +140,13 @@ A request addressed to the host's serving set as a whole: registering, unregiste
 A request that acts on the norn installation itself: it names no vault, carries no answer reading, and is the only kind of request permitted to reach the external network beyond the loopback every routed request crosses.
 _Avoid_: Local command, offline verb
 
+**Managed copy**:
+An installed `norn` executable that a receipt names: the file at the receipt's exact path, with the receipt's owner and digest. A copied, moved or changed executable is an unmanaged copy, which can be replaced only with explicit consent and never by itself.
+_Avoid_: Managed install, tracked binary
+
+**Installation receipt**:
+The record of one managed copy: owner, exact path, target, release and installed digest, kept by the installer apart from the host's files. It grants nothing to any vault.
+
 ## Engineering language
 
 **Store schema**:

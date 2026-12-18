@@ -29,6 +29,9 @@
 //!   locked read-modify-write that changes them.
 //! - [`machine`] — the surface both sides of the client/host seam share: the
 //!   bearer tokens, serving settings, and the loopback endpoint.
+//! - [`installations`] — the installer's own state: one receipt per managed
+//!   copy of the executable, and that copy's safe replacement. The host never
+//!   reads it, and the installer never reads the registry or the ledger.
 //! - [`vault`] — the generic per-vault config envelope.
 //! - [`schema`] — the vault schema's content model: the declared fields with
 //!   their types, the declared tag facet, the folders, the path rules, and the
@@ -85,6 +88,7 @@ mod error;
 mod file;
 pub use file::{ChannelLock, ChannelLockError};
 
+pub mod installations;
 pub mod machine;
 pub mod migration;
 pub mod registry;

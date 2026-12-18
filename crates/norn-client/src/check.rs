@@ -19,7 +19,8 @@ use loomcli_core::{Error, ViewContext};
 use norn_console::{literal, record};
 use norn_wire::{
     CheckFinding, CheckLevel, CheckVerdict, Compatibility, CompatibilityReport, EngineSetting,
-    LedgerFileState, PlannedWork, RegistrationCheck, RegistryFileState, TokenFileState,
+    InstallationsFileState, LedgerFileState, PlannedWork, RegistrationCheck, RegistryFileState,
+    TokenFileState,
 };
 
 /// What `serve --check` hands the check entry: the settings file and port a
@@ -57,6 +58,7 @@ pub(crate) fn checked(report: &CompatibilityReport, ctx: &ViewContext) -> Result
         ("Token file", token_words(machine.tokens).to_owned()),
         ("Registry", registry_words(machine.registry)),
         ("Transition ledger", ledger_words(machine.ledger)),
+        ("Installer receipts", receipts_words(machine.installations)),
     ];
     let mut text = String::from("Installation check\n");
     text.push_str(&record("Target build", &entries, ctx)?);
@@ -110,6 +112,15 @@ fn ledger_words(state: LedgerFileState) -> String {
         LedgerFileState::Read { records } => format!("{records} records"),
         LedgerFileState::Refused => "refused".to_owned(),
         LedgerFileState::Unread => "not read".to_owned(),
+    }
+}
+
+fn receipts_words(state: InstallationsFileState) -> String {
+    match state {
+        InstallationsFileState::Read { copies: 1 } => "1 managed copy".to_owned(),
+        InstallationsFileState::Read { copies } => format!("{copies} managed copies"),
+        InstallationsFileState::Refused => "refused".to_owned(),
+        InstallationsFileState::Unread => "not read".to_owned(),
     }
 }
 
