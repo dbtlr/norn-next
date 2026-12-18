@@ -165,6 +165,7 @@ class FeatureGraphTests(unittest.TestCase):
             f"norn-fs v0.0.0 ({CRATES}/norn-fs)|induced-failure",
             f"norn-config v0.0.0 ({CRATES}/norn-config)|channel-live,test-support",
             f"norn-client v0.0.0 ({CRATES}/norn-client)|counters",
+            f"norn-trust v0.0.0 ({CRATES}/norn-trust)|test-roots",
         ]:
             with self.assertRaises(ContractError, msg=line):
                 build.check_features(tree(line), CRATES)
@@ -173,6 +174,50 @@ class FeatureGraphTests(unittest.TestCase):
         for name in ["norn-testkit", "norn-fixtures", "norn-workspace-hack"]:
             with self.assertRaisesRegex(ContractError, name):
                 build.check_features(tree(f"{name} v0.0.0 ({CRATES}/{name})|"), CRATES)
+
+
+class TrustTests(unittest.TestCase):
+    """The release-signing roots a build is pinned to, and what may not replace them."""
+
+    def pins(self, **files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in build.TRUST_FILES:
+            Path(tmp.name, name).write_text(files.get(name.replace(".", "_"), "# none\n"))
+        return tmp.name
+
+    def test_the_test_roots_feature_never_ships(self):
+        line = f"norn-trust v0.0.0 ({CRATES}/norn-trust)|test-roots"
+        with self.assertRaisesRegex(ContractError, "norn-trust carries development features"):
+            build.check_features(tree(line), CRATES)
+
+    def test_no_environment_setting_can_substitute_a_signing_root(self):
+        for key in ("NORN_TRUST_ROOT", "NORN_STABLE_ROOT", "CARGO_FEATURE_TEST_ROOTS"):
+            with self.subTest(key=key), self.assertRaisesRegex(ContractError, key):
+                build.check_environment({key: "ssh-ed25519 AAAA fixture"})
+
+    def test_the_committed_pins_are_recorded_and_unshared(self):
+        pins = build.trust_pins(build.TRUST)
+        self.assertEqual(sorted(pins), sorted(build.TRUST_FILES))
+        self.assertFalse(set(pins["stable.allowed_signers"]) & set(pins["nightly.allowed_signers"]))
+
+    def test_pinned_keys_are_read_without_comments(self):
+        key = 'norn-stable namespaces="norn-release-manifest" ssh-ed25519 AAAAstable owner\n'
+        pins = build.trust_pins(self.pins(stable_allowed_signers=f"# comment\n\n{key}"))
+        self.assertEqual(pins["stable.allowed_signers"], ["AAAAstable"])
+        self.assertEqual(pins["nightly.allowed_signers"], [])
+
+    def test_a_root_shared_by_both_classes_is_refused(self):
+        line = 'norn-{0} namespaces="norn-release-manifest" ssh-ed25519 AAAAshared owner\n'
+        directory = self.pins(stable_allowed_signers=line.format("stable"),
+                              nightly_allowed_signers=line.format("nightly"))
+        with self.assertRaisesRegex(ContractError, "both stable and nightly"):
+            build.trust_pins(directory)
+
+    def test_a_pin_that_is_not_ed25519_is_refused(self):
+        directory = self.pins(revoked_keys="ssh-rsa AAAArsa owner\n")
+        with self.assertRaisesRegex(ContractError, "not ssh-ed25519"):
+            build.trust_pins(directory)
 
 
 class ObservationTests(unittest.TestCase):

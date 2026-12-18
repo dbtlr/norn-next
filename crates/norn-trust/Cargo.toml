@@ -1,0 +1,44 @@
+[package]
+name = "norn-trust"
+description = "Release-manifest authentication — the signed manifest format, the pinned trust roots and the verification order"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# A leaf in the dependency allowlist (docs/architecture.md): zero workspace
+# dependencies, and no workspace crate depends on it yet. It is a dormant
+# carrier for the installer and `norn self-update`, which add the edge to it
+# when they land; until then its tests are its seam (see the crate docs).
+#
+# `ssh-key` is the maintained RustCrypto implementation of OpenSSH keys and
+# signatures (SSHSIG), the same format `ssh-keygen -Y verify` checks, so the
+# binary and the bootstrap script verify one signature with two independent
+# implementations. Default features are off: `std` for the PEM and OpenSSH
+# readers, `ed25519` for the one algorithm the policy accepts. No ECDSA, RSA,
+# DSA, encrypted-key or randomness support is compiled in, because verifying
+# needs none of them.
+#
+# `sha2` is the archive digest the manifest records. It is the workspace's one
+# pinned version, the same `ssh-key` hashes the signed data with.
+[dependencies]
+sha2 = { workspace = true }
+ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519"] }
+
+# `test-roots` compiles `TrustPolicy::for_tests`, the one way to name a root
+# that is not a compiled-in production pin. Off by default; only this crate's
+# own tests turn it on. The feature-unification guard in `norn-testkit` keeps
+# it off a default workspace build, and `scripts/release/build.py` refuses a
+# release graph that carries it.
+[features]
+test-roots = []
+
+# `getrandom` seeds the disposable Ed25519 identities the suites generate when
+# they run, so no private key is committed. `tar` and `ssh-keygen` are the
+# system tools the suite drives beside the bootstrap script.
+[dev-dependencies]
+getrandom = "0.4"
+norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
+norn-trust = { path = ".", features = ["test-roots"] }
+norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }

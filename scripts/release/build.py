@@ -62,6 +62,10 @@ LIVE_FEATURE = "channel-live"
 LIVE_PATH = ("norn", "norn-serve", "norn-config")
 # Development crates that must never link into the shipped binary.
 TEST_ONLY = ("norn-testkit", "norn-fixtures", "norn-workspace-hack")
+# The bootstrap verifier's pinned release-signing roots (docs/release.md). norn-trust
+# compiles the same keys in; the receipt records what this build was pinned to.
+TRUST = ROOT / "scripts" / "release" / "trust"
+TRUST_FILES = ("stable.allowed_signers", "nightly.allowed_signers", "revoked_keys")
 # Environment that would change what the locked build compiles or which code it runs.
 REFUSED_ENV = re.compile(
     r"RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTDOCFLAGS|RUSTC|RUSTC_(?:WORKSPACE_)?WRAPPER"
@@ -169,6 +173,29 @@ def check_features(tree_text, crates):
     return graph
 
 
+def trust_pins(directory):
+    """The pinned signing keys by file, or a refusal for a root both classes share.
+
+    A build is never refused for an empty pin list: rehearsal builds precede the
+    owner's provisioning, and verification refuses a missing root on its own.
+    """
+    pins = {}
+    for name in TRUST_FILES:
+        keys = []
+        for line in (Path(directory) / name).read_text().splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            fields = line.split()
+            if "ssh-ed25519" not in fields[:-1]:
+                raise ContractError(f"{name} pins a key that is not ssh-ed25519: {line!r}")
+            keys.append(fields[fields.index("ssh-ed25519") + 1])
+        pins[name] = sorted(keys)
+    shared = set(pins["stable.allowed_signers"]) & set(pins["nightly.allowed_signers"])
+    if shared:
+        raise ContractError("a release-signing root is pinned for both stable and nightly")
+    return pins
+
+
 def check_facts(facts, expected):
     """The inspected binary is the expected live release; raise on the first mismatch."""
     expected = Expected(**expected) if isinstance(expected, dict) else expected
@@ -272,12 +299,15 @@ def build(arguments):
         cwd=ROOT, env=environment,
     )
     graph = check_features(tree, ROOT / "crates")
+    trust = trust_pins(TRUST)
     command = [cargo, "build", "--locked", "--release", "-p", "norn", "--target", target, *features]
     subprocess.run(command, check=True, cwd=ROOT, env=environment)
     if source() != commit:
         raise ContractError("the commit moved during the build")
     if inputs != build_inputs(ROOT, compiler, target_dir):
         raise ContractError("Cargo configuration changed during the build")
+    if trust != trust_pins(TRUST):
+        raise ContractError("the release-signing pins changed during the build")
     binary = target_dir / target / "release" / "norn"
     expected = Expected(arguments.version, commit, target)
     # Inspect a private copy, independent of later builds into the same Cargo target.
@@ -306,6 +336,7 @@ def build(arguments):
             **inputs,
         },
         "features": graph,
+        "trust_pins": trust,
         "facts": facts,
     }
     if receipt["binary"]["sha256"] != digest:

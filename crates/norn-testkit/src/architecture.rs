@@ -73,16 +73,19 @@ pub const WORKSPACE_CRATES: &[&str] = &[
     "norn-store",
     "norn-testkit",
     "norn-text",
+    "norn-trust",
     "norn-wire",
     "norn-workspace-hack",
 ];
 
 /// The permitted workspace normal-dependency edges, as `(from, to)`.
 ///
-/// Eight crates are absent from the left column entirely — `norn-wire`,
+/// Nine crates are absent from the left column entirely — `norn-wire`,
 /// `norn-text`, `norn-fs`, `norn-embed`, `norn-console`, `norn-db`,
-/// `norn-fixtures` and `norn-workspace-hack` are leaves with zero workspace
-/// dependencies, and their absence is what carries the invariants that say so.
+/// `norn-fixtures`, `norn-workspace-hack` and `norn-trust` are leaves with zero
+/// workspace dependencies, and their absence is what carries the invariants
+/// that say so. `norn-trust` is absent from the right column too: it is a
+/// dormant carrier nothing calls until the installer adds its edge here.
 pub const ALLOWED_EDGES: &[(&str, &str)] = &[
     ("norn", "norn-serve"),
     ("norn", "norn-client"),

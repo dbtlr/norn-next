@@ -260,6 +260,13 @@ jobs:
         run: .github/scripts/flake-tripwire.sh cargo test --locked -p norn-embed --test determinism
       - name: Filesystem contracts
         run: .github/scripts/flake-tripwire.sh cargo test --locked -p norn-fs
+      # Release authentication runs on Linux in the build job; here it runs
+      # against macOS's ssh-keygen, BSD awk and tar, and shasum, so the Rust
+      # verifier and the bootstrap script are held to one verdict and every
+      # refusal is shown to leave the destination unexecuted and untouched on
+      # both OS families.
+      - name: Release authentication
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked -p norn-trust --test release
       # The measuring launcher's pre-main initializer and spawn path are
       # platform-specific; this runs its process tests on macOS on every PR.
       # Full norn-host unit tests run on Linux per PR and on macOS nightly in
