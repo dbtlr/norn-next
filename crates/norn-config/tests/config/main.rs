@@ -23,4 +23,5 @@ mod schema;
 mod serving;
 mod tokens;
 mod tolerance;
+mod transitions;
 mod vault;

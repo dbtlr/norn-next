@@ -56,6 +56,11 @@ impl Scratch {
         self.dirs.config_dir().join("registry.toml")
     }
 
+    /// Where the transition ledger sits, on the same terms.
+    pub fn transitions_file(&self) -> PathBuf {
+        self.dirs.config_dir().join("transitions.toml")
+    }
+
     /// Where the token file sits, on the same terms.
     pub fn tokens_file(&self) -> PathBuf {
         self.dirs.config_dir().join("tokens.toml")
@@ -175,5 +180,25 @@ pub mod registry {
         apply: impl FnOnce(&mut Registry) -> Result<T, ConfigError>,
     ) -> Result<T, ConfigError> {
         norn_config::registry::mutate(dirs, apply)
+    }
+}
+
+/// The transition-ledger surface, reached through one pair of items, on the
+/// same terms as [`registry`].
+pub mod transitions {
+    use norn_config::transitions::Ledger;
+    use norn_config::{ConfigDirs, ConfigError};
+
+    #[allow(clippy::disallowed_methods)] // The ledger surface is this crate's own; here it is what a case reads.
+    pub fn read(dirs: &ConfigDirs) -> Result<Ledger, ConfigError> {
+        norn_config::transitions::read(dirs)
+    }
+
+    #[allow(clippy::disallowed_methods)] // The ledger surface is this crate's own; here it is what a case writes through.
+    pub fn mutate<T>(
+        dirs: &ConfigDirs,
+        apply: impl FnOnce(&mut Ledger) -> Result<T, ConfigError>,
+    ) -> Result<T, ConfigError> {
+        norn_config::transitions::mutate(dirs, apply)
     }
 }
