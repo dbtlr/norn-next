@@ -638,13 +638,14 @@ fn a_vault_a_path_a_field_and_a_kind_are_spelled_one_way_in_every_command() {
 /// Every option description that two commands give must be the same words:
 /// the same option is spelled one way in help. The named exceptions are
 /// options whose meaning differs by command.
-const DESCRIBED_DIFFERENTLY: [&str; 6] = [
+const DESCRIBED_DIFFERENTLY: [&str; 7] = [
     "dry-run", // `vault reload` validates, `vault rebuild` reports; the others preview.
     // `serve --prepare` names a vault; `vault rebuild` gives back an approval.
     "approve-regeneration",
     "set", // `new` fills a rule's field; `set` assigns.
     "set-json",
     "name",   // `init` registers under it; `vault register` names the vault.
+    "check",  // `serve` judges the installation; `self-update` reports the update it would make.
     "schema", // `vault register` reads a file instead of the default; `vault set` reads this file.
 ];
 
@@ -1086,7 +1087,8 @@ fn the_human_and_machine_formats_render_one_report() {
 const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("config", &["endpoint_overrides_only_connect_and_give_a_quoted_start_command"]),
     ("port", &["endpoint_overrides_only_connect_and_give_a_quoted_start_command"]),
-    ("check", &["serve_check_refuses_what_serve_refuses"]),
+    ("check", &["serve_check_refuses_what_serve_refuses", "a_stable_copy_takes_the_newest_stable_release_and_never_a_nightly"]),
+    ("channel", &["a_nightly_preference_takes_the_newest_nightly_and_a_newer_stable", "the_stable_return_records_the_preference_and_needs_its_exact_confirmation"]),
     ("prepare", &["a_stopped_channel_is_prepared_under_the_lock_and_nothing_listens"]),
     ("report", &["a_stopped_channel_is_prepared_under_the_lock_and_nothing_listens"]),
     ("allow-offline", &["an_offline_root_needs_approval_on_an_unknown_transition", "offline_roots_and_regeneration_take_distinct_approvals"]),
@@ -1097,8 +1099,8 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("target", &["a_clean_install_puts_the_verified_executable_in_place_with_a_receipt"]),
     ("bin-dir", &["a_legacy_copy_is_kept_or_replaced_only_with_consent"]),
     ("replace-unmanaged", &["a_legacy_copy_is_kept_or_replaced_only_with_consent"]),
-    ("latest", &["a_downgrade_needs_the_confirmed_latest_stable_return"]),
-    ("confirm-downgrade", &["a_downgrade_needs_the_confirmed_latest_stable_return"]),
+    ("latest", &["a_downgrade_needs_the_confirmed_latest_stable_return", "a_claimed_latest_stable_is_verified_at_the_origin_before_a_downgrade"]),
+    ("confirm-downgrade", &["a_downgrade_needs_the_confirmed_latest_stable_return", "the_stable_return_records_the_preference_and_needs_its_exact_confirmation"]),
     ("github-actions", &["a_later_github_actions_step_resolves_the_installed_copy"]),
     ("approve-regeneration", &["the_preparation_flags_are_refused_outside_their_mode", "a_withheld_vault_recovers_through_the_approval_its_preview_printed"]),
     ("vault", &["named_count_reads_one_page_through_the_verified_host", "vault_selects_the_same_registration_before_after_and_attached"]),

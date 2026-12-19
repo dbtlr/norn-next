@@ -27,7 +27,7 @@ use norn_testkit::scratch::Scratch;
 use norn_trust::policy::{NIGHTLY_ROOTS, REVOKED, STABLE_ROOTS};
 use norn_trust::{
     Class, Expectation, ManifestError, NAMESPACE, Pin, Refusal, Target, TrustPolicy, Version,
-    authenticate,
+    authenticate, authenticate_manifest,
 };
 use sha2::{Digest, Sha256};
 use ssh_key::private::Ed25519Keypair;
@@ -1185,4 +1185,50 @@ fn the_signature_is_judged_before_the_fields_and_the_fields_before_the_archive()
     let mut download = world.signed(&world.stable, |t| t.replace("product norn", "product x"));
     download.archive.push(0);
     assert!(matches!(judge(&download), Refusal::WrongProduct(_)));
+}
+
+/// **A candidate's manifest is believed before its archive is fetched.**
+/// An updater choosing among listed releases authenticates each one's
+/// signature and fields alone, under the same policy and order; the archive
+/// check stays for the one it selects. A wrong class signer, a changed field
+/// and a version other than the tag selected are refused exactly as the
+/// whole release would be.
+#[test]
+fn a_manifest_alone_authenticates_under_the_same_policy_and_order() {
+    let world = World::new();
+    let policy = world.trust().policy().unwrap();
+    let release = world.stable_release();
+    let manifest = release.manifest().into_bytes();
+    let expected = expectation(Class::Stable, "0.49.0");
+    let read = authenticate_manifest(&policy, &expected, &manifest, &world.stable.sign(&manifest))
+        .unwrap();
+    assert_eq!(read.version.as_str(), "0.49.0");
+    assert_eq!(
+        read.archive(TARGET).length,
+        release.archive(TARGET).len() as u64
+    );
+
+    let wrong_signer = authenticate_manifest(
+        &policy,
+        &expected,
+        &manifest,
+        &world.nightly.sign(&manifest),
+    );
+    assert!(
+        matches!(wrong_signer, Err(Refusal::WrongClassSigner { .. })),
+        "{wrong_signer:?}"
+    );
+    let changed = release.manifest().replace("product norn", "product other");
+    let changed = changed.into_bytes();
+    let refused = authenticate_manifest(&policy, &expected, &changed, &world.stable.sign(&changed));
+    assert!(
+        matches!(refused, Err(Refusal::WrongProduct(_))),
+        "{refused:?}"
+    );
+    let other = expectation(Class::Stable, "0.49.1");
+    let refused = authenticate_manifest(&policy, &other, &manifest, &world.stable.sign(&manifest));
+    assert!(
+        matches!(refused, Err(Refusal::WrongVersion { .. })),
+        "{refused:?}"
+    );
 }

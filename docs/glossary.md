@@ -147,6 +147,10 @@ _Avoid_: Managed install, tracked binary
 **Installation receipt**:
 The record of one managed copy: owner, exact path, target, release and installed digest, kept by the installer apart from the host's files. It grants nothing to any vault.
 
+**Update preference**:
+The release class a managed copy updates to, kept with its receipt: stable, the default, or nightly. A nightly preference also takes a stable release newer than every nightly. Leaving nightly for stable is a downgrade that needs its own confirmation.
+_Avoid_: Channel (the build's live or development identity), release track
+
 ## Engineering language
 
 **Store schema**:

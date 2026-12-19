@@ -2,7 +2,7 @@
 //! the safe replacement of that copy.
 //!
 //! **Separate from the host's files.** The receipts are what `norn install`
-//! (and later `norn self-update`) knows about the copies it put on this
+//! and `norn self-update` know about the copies they put on this
 //! machine. The host's installation check reads the file only to classify its
 //! format, no serving decision reads it, and the receipts grant nothing: no vault is
 //! approved, opened or marked by a receipt. The installer in turn never reads
@@ -21,7 +21,8 @@
 //! | `owner` | The numeric user that installed the copy. |
 //! | `target`, `class`, `release`, `build` | The verified release the copy came from: target triple, `stable` or `nightly`, version and build identity. |
 //! | `sha256` | The digest of the executable as installed. |
-//! | `replacing` | A replacement in progress, from the moment before the executable is renamed into place until the receipt names the new copy: `from_sha256` (the digest that stood at the path, absent where nothing did), and the new copy's `owner`, `target`, `class`, `release`, `build` and `sha256`. |
+//! | `preference` | The release class the copy updates to, `stable` or `nightly`; absent means `stable`. `norn self-update --channel` records it, an installation keeps it, and a verified return to the latest stable release records `stable`. |
+//! | `replacing` | A replacement in progress, from the moment before the executable is renamed into place until the receipt names the new copy: `from_sha256` (the digest that stood at the path, absent where nothing did), the new copy's `owner`, `target`, `class`, `release`, `build` and `sha256`, and `preference` where the replacement records one, so the recovery that completes the receipt records it too. |
 //!
 //! A copy matches its receipt only when the file at the path is a regular file
 //! with the receipt's owner and digest. A receipt never speaks for another
@@ -29,6 +30,19 @@
 //! changed one no longer matches the receipt at its old one, so both are
 //! unmanaged. A `version` above 1 is refused, as every machine file of a later
 //! build is, and `norn serve --check` blocks on it.
+//!
+//! `preference` was added to format 1: a build that predates it keeps the key
+//! through its own rewrites, as it keeps any key it does not model, and reads
+//! a copy's receipt beside it as before. A copy table that holds only a
+//! `preference`, with no receipt, is read by this build and refused by a build
+//! that predates the key, which finds the table records nothing. A value this
+//! build does not know is refused, never read as `stable`.
+//!
+//! `replacing.preference` was added to format 1 the same way. A build that
+//! predates it rebuilds the `replacing` table from the keys it models, so a
+//! rewrite by such a build while a replacement is recorded drops the key, and
+//! the recovery then completes the receipt with the copy's preference as it
+//! was.
 //!
 //! # The replacement
 //!
@@ -75,6 +89,7 @@ const BUILD_KEY: &str = "build";
 const SHA256_KEY: &str = "sha256";
 const REPLACING_KEY: &str = "replacing";
 const FROM_KEY: &str = "from_sha256";
+const PREFERENCE_KEY: &str = "preference";
 
 /// The receipt keys, which a copy carries all of or none of.
 const RECEIPT_KEYS: [&str; 6] = [
@@ -119,13 +134,55 @@ pub struct Replacing {
     pub from_sha256: Option<String>,
     /// The copy being installed.
     pub to: Receipt,
+    /// The preference the replacement records when it commits; `None` where
+    /// it keeps the copy's own.
+    pub preference: Option<Preference>,
 }
 
-/// One destination's record: its receipt, a replacement in progress, or both.
+/// The release class a managed copy updates to.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Preference {
+    /// Stable releases only: the default.
+    #[default]
+    Stable,
+    /// Nightly releases, and a stable release newer than every nightly.
+    Nightly,
+}
+
+impl Preference {
+    /// The preference as the file spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Preference::Stable => "stable",
+            Preference::Nightly => "nightly",
+        }
+    }
+
+    /// The preference a word names, if it is one.
+    pub fn parse(text: &str) -> Option<Preference> {
+        match text {
+            "stable" => Some(Preference::Stable),
+            "nightly" => Some(Preference::Nightly),
+            _ => None,
+        }
+    }
+}
+
+/// One destination's record: its receipt, a replacement in progress, the
+/// update preference, or several of them.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Copy {
     pub receipt: Option<Receipt>,
     pub replacing: Option<Replacing>,
+    /// The recorded update preference; `None` where none was recorded.
+    pub preference: Option<Preference>,
+}
+
+impl Copy {
+    /// The update preference this copy follows: the recorded one, or stable.
+    pub fn preference(&self) -> Preference {
+        self.preference.unwrap_or_default()
+    }
 }
 
 /// The installations file, as read.
@@ -200,7 +257,12 @@ impl Installations {
                         document::optional_string(path, &context, replacing, FROM_KEY)?
                             .map(|digest| checked_digest(path, &context, digest))
                             .transpose()?;
-                    Some(Replacing { from_sha256, to })
+                    let preference = read_preference(path, &context, replacing)?;
+                    Some(Replacing {
+                        from_sha256,
+                        to,
+                        preference,
+                    })
                 }
                 Some(other) => {
                     return Err(corrupt(
@@ -212,11 +274,19 @@ impl Installations {
                     ));
                 }
             };
-            if receipt.is_none() && replacing.is_none() {
+            let preference = read_preference(path, &context, &table)?;
+            if receipt.is_none() && replacing.is_none() && preference.is_none() {
                 return Err(corrupt(path, format!("{context} records nothing")));
             }
             raw.insert(destination.clone(), table);
-            copies.insert(destination, Copy { receipt, replacing });
+            copies.insert(
+                destination,
+                Copy {
+                    receipt,
+                    replacing,
+                    preference,
+                },
+            );
         }
         Ok(Installations {
             document,
@@ -241,6 +311,17 @@ impl Installations {
             if let Some(receipt) = &copy.receipt {
                 write_receipt(&mut table, receipt);
             }
+            match copy.preference {
+                None => {
+                    table.remove(PREFERENCE_KEY);
+                }
+                Some(preference) => {
+                    table.insert(
+                        PREFERENCE_KEY.to_string(),
+                        Value::String(preference.as_str().to_owned()),
+                    );
+                }
+            }
             match &copy.replacing {
                 None => {
                     table.remove(REPLACING_KEY);
@@ -251,6 +332,12 @@ impl Installations {
                         out.insert(FROM_KEY.to_string(), Value::String(from.clone()));
                     }
                     write_receipt(&mut out, &replacing.to);
+                    if let Some(preference) = replacing.preference {
+                        out.insert(
+                            PREFERENCE_KEY.to_string(),
+                            Value::String(preference.as_str().to_owned()),
+                        );
+                    }
                     table.insert(REPLACING_KEY.to_string(), Value::Table(out));
                 }
             }
@@ -259,6 +346,26 @@ impl Installations {
         self.document.set_section(COPIES_KEY, section);
         self.document.render(path)
     }
+}
+
+/// The `preference` key of `table`, refused where it names no preference.
+fn read_preference(
+    path: &Path,
+    context: &str,
+    table: &Table,
+) -> Result<Option<Preference>, ConfigError> {
+    document::optional_string(path, context, table, PREFERENCE_KEY)?
+        .map(|word| {
+            Preference::parse(&word).ok_or_else(|| {
+                corrupt(
+                    path,
+                    format!(
+                        "{context}: `{PREFERENCE_KEY}` is {word:?}, and it is stable or nightly"
+                    ),
+                )
+            })
+        })
+        .transpose()
 }
 
 fn read_receipt(path: &Path, context: &str, table: &Table) -> Result<Option<Receipt>, ConfigError> {
@@ -724,7 +831,9 @@ mod tests {
                     replacing: Some(Replacing {
                         from_sha256: Some(old.sha256.clone()),
                         to: new.clone(),
+                        preference: Some(Preference::Stable),
                     }),
+                    preference: None,
                 },
             );
             Ok(())
@@ -734,6 +843,11 @@ mod tests {
         let copy = read.get(destination).unwrap();
         assert_eq!(copy.receipt.as_ref(), Some(&old));
         assert_eq!(copy.replacing.as_ref().unwrap().to, new);
+        assert_eq!(
+            copy.replacing.as_ref().unwrap().preference,
+            Some(Preference::Stable)
+        );
+        assert_eq!(copy.preference, None);
 
         #[allow(clippy::disallowed_methods)] // Arranging a later build's key.
         {
@@ -752,6 +866,7 @@ mod tests {
                 Copy {
                     receipt: Some(new.clone()),
                     replacing: None,
+                    preference: None,
                 },
             );
             Ok(())
@@ -801,6 +916,65 @@ mod tests {
         }
     }
 
+    /// The update preference is an additive key of the copy's table: absent
+    /// reads as stable, a recorded one round-trips beside the receipt and
+    /// survives a receipt rewrite, and a value this build does not know is
+    /// refused rather than read as stable.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Arranging a later build's value.
+    fn the_update_preference_is_an_additive_key_of_the_copy() {
+        let scratch = Scratch::new("installations-preference");
+        let dirs = dirs(&scratch);
+        let destination = Path::new("/home/someone/bin/norn");
+        let old = receipt("0.51.0", &"a".repeat(64));
+        mutate(&dirs, |installations| {
+            installations.set(
+                destination,
+                Copy {
+                    receipt: Some(old.clone()),
+                    ..Copy::default()
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        let copy = read(&dirs).unwrap().get(destination).cloned().unwrap();
+        assert_eq!(copy.preference, None);
+        assert_eq!(copy.preference(), Preference::Stable);
+
+        mutate(&dirs, |installations| {
+            let mut copy = installations.get(destination).cloned().unwrap();
+            copy.preference = Some(Preference::Nightly);
+            installations.set(destination, copy);
+            Ok(())
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(path(&dirs)).unwrap();
+        assert!(text.contains("preference = \"nightly\""), "{text}");
+        assert!(text.starts_with("version = 1\n"), "{text}");
+
+        // A receipt rewrite, as an installation writes one, keeps it.
+        let new = receipt("0.52.0", &"b".repeat(64));
+        mutate(&dirs, |installations| {
+            let mut copy = installations.get(destination).cloned().unwrap();
+            copy.receipt = Some(new.clone());
+            installations.set(destination, copy);
+            Ok(())
+        })
+        .unwrap();
+        let copy = read(&dirs).unwrap().get(destination).cloned().unwrap();
+        assert_eq!(copy.receipt.as_ref(), Some(&new));
+        assert_eq!(copy.preference(), Preference::Nightly);
+
+        let text = std::fs::read_to_string(path(&dirs)).unwrap();
+        std::fs::write(
+            path(&dirs),
+            text.replace("preference = \"nightly\"", "preference = \"beta\""),
+        )
+        .unwrap();
+        assert!(matches!(read(&dirs), Err(ConfigError::Corrupt { .. })));
+    }
+
     /// Staging lands beside the destination; activation replaces in one
     /// rename, keeps the previous copy until released, and refuses a path
     /// that changed after it was judged.
@@ -811,7 +985,10 @@ mod tests {
         let bin = scratch.root().join("a bin");
         let destination = bin.join("norn");
         let staged = stage(&bin, &b"new\n"[..]).unwrap();
-        assert_eq!(staged.path().parent(), Some(bin.as_path()));
+        // Staged in the directory's canonical path, which a temporary
+        // directory under a linked `/var` (macOS) is not as spelled.
+        let canonical = std::fs::canonicalize(&bin).unwrap();
+        assert_eq!(staged.path().parent(), Some(canonical.as_path()));
         activate(staged, &destination, &Standing::Absent).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"new\n");
         assert!(!previous_path(&destination).exists());

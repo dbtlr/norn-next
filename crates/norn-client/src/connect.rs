@@ -20,7 +20,9 @@
 //! refused connection, or a token file holding no token yet, launches this
 //! same executable as `norn serve --auto-launched` in a separate process
 //! ([`ProcessLauncher`]): its own process group, no stream of the caller's,
-//! the root directory as its working directory. Its exit says whether it lost
+//! the root directory as its working directory. After an update renamed a
+//! new copy over this executable's file, "this same executable" is the
+//! managed path, which now holds the new copy ([`launch_path`]). Its exit says whether it lost
 //! a launch race (10: a verified host serves, so dial again) or met a held
 //! channel with nothing verified answering (11). Only a refused or reset connect and
 //! no token are absence; a listener that fails verification is a
@@ -105,24 +107,63 @@ pub(crate) trait Launched: Send + Sync {
 /// `norn serve --auto-launched` from this same executable.
 pub(crate) struct ProcessLauncher;
 
+/// What Linux appends to a running executable's path once its file is
+/// renamed over or removed.
+const REPLACED_SUFFIX: &str = " (deleted)";
+
+/// The path to launch for this process's executable as `current` reports
+/// it. After `norn install` or `norn self-update` renamed a new copy over
+/// the file a long-running process (a `norn mcp` bridge) runs from, Linux
+/// reports `<path> (deleted)`: the launch runs `<path>`, the managed
+/// destination the new copy now holds, so the bridge keeps starting hosts.
+/// A path whose suffixed name really exists is run as it is. Other
+/// platforms report the path itself, which this leaves alone.
+pub(crate) fn launch_path(current: PathBuf) -> PathBuf {
+    #[allow(clippy::disallowed_methods)] // A look at the executable's own path; nothing is opened.
+    let exists = |path: &std::path::Path| std::fs::symlink_metadata(path).is_ok();
+    match current
+        .to_str()
+        .and_then(|text| text.strip_suffix(REPLACED_SUFFIX))
+    {
+        Some(managed) if !exists(&current) => PathBuf::from(managed),
+        _ => current,
+    }
+}
+
 impl Launcher for ProcessLauncher {
     fn launch(&self) -> io::Result<Box<dyn Launched>> {
-        use std::os::unix::process::CommandExt;
-        let executable = std::env::current_exe()?;
-        let child = Command::new(executable)
-            .args(["serve", "--auto-launched"])
-            // No stream of the caller's: a pipe the caller reads to its end
-            // must not stay open for the host's lifetime.
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // Neither the caller's directory, which it may want to unmount,
-            // nor its terminal's signals: a Ctrl-C meant for this command
-            // does not reach the host it started.
-            .current_dir("/")
-            .process_group(0)
-            .spawn()?;
-        Ok(Box::new(Child(child)))
+        launch_serve(&launch_path(std::env::current_exe()?))
+    }
+}
+
+/// Start `executable` as `norn serve --auto-launched`, detached from this
+/// process's streams, directory and terminal signals.
+pub(crate) fn launch_serve(executable: &std::path::Path) -> io::Result<Box<dyn Launched>> {
+    use std::os::unix::process::CommandExt;
+    let child = Command::new(executable)
+        .args(["serve", "--auto-launched"])
+        // No stream of the caller's: a pipe the caller reads to its end
+        // must not stay open for the host's lifetime.
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Neither the caller's directory, which it may want to unmount, nor
+        // its terminal's signals: a Ctrl-C meant for this command does not
+        // reach the host it started.
+        .current_dir("/")
+        .process_group(0)
+        .spawn()?;
+    Ok(Box::new(Child(child)))
+}
+
+/// `norn serve --auto-launched` from the executable at a path: the managed
+/// copy an update just put in place, which a takeover launches as the
+/// replaced host's successor.
+pub(crate) struct PathLauncher(pub(crate) PathBuf);
+
+impl Launcher for PathLauncher {
+    fn launch(&self) -> io::Result<Box<dyn Launched>> {
+        launch_serve(&self.0)
     }
 }
 

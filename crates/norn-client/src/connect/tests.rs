@@ -1284,3 +1284,22 @@ fn worker_loss_never_repeats_an_authored_or_resolved_plan() {
         assert_eq!(case.counters().connection_attempts, 1);
     });
 }
+
+/// **A launch runs the managed path after a replacement.** Linux reports a
+/// running executable whose file was renamed over as `<path> (deleted)`;
+/// the launch then runs `<path>`, the replacement an installer put there.
+/// A path without the suffix, or whose suffixed name really exists, is run
+/// as it is.
+#[test]
+#[allow(clippy::disallowed_methods)] // Arranging an executable whose name ends as Linux marks a replaced one.
+fn a_launch_after_a_replacement_runs_the_managed_path() {
+    let scratch = Scratch::new("launch-path");
+    let managed = scratch.root().join("my bin").join("norn");
+    let replaced = PathBuf::from(format!("{} (deleted)", managed.display()));
+    assert_eq!(launch_path(replaced.clone()), managed);
+    assert_eq!(launch_path(managed.clone()), managed);
+
+    std::fs::create_dir_all(replaced.parent().unwrap()).unwrap();
+    std::fs::write(&replaced, b"a file really named so").unwrap();
+    assert_eq!(launch_path(replaced.clone()), replaced);
+}

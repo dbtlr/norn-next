@@ -29,8 +29,9 @@
 //! # Its consumers
 //!
 //! `norn install` (in `norn-client`) authenticates a release here before it
-//! writes or runs anything from it. `norn self-update` is the next consumer,
-//! and must do the same before it replaces an installed executable. The
+//! writes or runs anything from it. `norn self-update` does the same before
+//! it replaces an installed executable, and first believes each release an
+//! origin lists only through [`authenticate_manifest`]. The
 //! bootstrap script and the publication workflow agree with this crate on one
 //! format and one rejection set.
 //!
@@ -50,7 +51,7 @@ mod version;
 
 pub use manifest::{Archive, Class, Manifest, ManifestError, Target};
 pub use policy::{Pin, TrustPolicy};
-pub use verify::{Expectation, Refusal, Verified, authenticate};
+pub use verify::{Expectation, Refusal, Verified, authenticate, authenticate_manifest};
 pub use version::{Version, VersionError};
 
 /// The SSHSIG namespace every release manifest is signed under.

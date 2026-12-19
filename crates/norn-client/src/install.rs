@@ -29,13 +29,18 @@
 //!    with the builds the check reports as having last opened each vault, so
 //!    neither a fresh pin, an enrolment nor another path bypasses a
 //!    downgrade: an older version is refused unless it is the latest stable,
-//!    confirmed with `--confirm-downgrade VERSION`;
+//!    confirmed with `--confirm-downgrade VERSION`. `--latest` only claims
+//!    that; the claim is verified by asking the origin through the same
+//!    lookup `norn self-update` uses ([`super::release`]), never taken on the
+//!    caller's word;
 //! 5. the staged executable runs the host-owned preparation, `serve --prepare
 //!    --report -` over the report it gave, which records the transition, with
 //!    `--allow-offline` for offline roots on a downgrade and
 //!    `--approve-regeneration NAME` per vault, and no other approval;
 //! 6. the replacement is recorded, the staged file renamed into place and
 //!    the receipt written.
+//!
+//! Steps 1 to 6 are [`put_in_place`], which `norn self-update` runs too.
 //!
 //! It never reads or writes the registry or the transition ledger, never
 //! edits a shell file, creates no service and starts no host. It appends to
@@ -62,7 +67,7 @@ use std::time::Duration;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_config::ConfigDirs;
 use norn_config::installations::{
-    self, ActivateError, Copy, InstallLock, Receipt, Replacing, Standing,
+    self, ActivateError, Copy, InstallLock, Preference, Receipt, Replacing, Standing,
 };
 use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, record};
 use norn_trust::{Class, Expectation, Target, TrustPolicy, Version};
@@ -105,14 +110,17 @@ const HELP: &str = "Run by the one-time installer with the release files it down
     installation it inherits with serve --check and records the change with serve --prepare, \
     whichever norn runs this command. An older version than the installed copy \
     or than the build that last opened a vault is refused, except the latest stable release \
-    confirmed with --confirm-downgrade VERSION; --allow-offline marks unavailable roots, and \
+    confirmed with --confirm-downgrade VERSION; --latest claims it is, and the claim is \
+    verified at the release origin before the downgrade; --allow-offline marks unavailable \
+    roots, and \
     --approve-regeneration NAME, once per vault, approves an embeddings discard. No other flag \
     approves either. Shell files are never edited: when the directory is not on PATH, the \
     command prints the line to add. --github-actions appends the directory to GITHUB_PATH for \
     the steps after this one. No service is created and no host is started; a running host \
     keeps serving its build until it is restarted. Exits 0 when installed, 9 when the check \
-    blocks or cannot run, 10 when the release is not authenticated, its archive cannot be read \
-    or its executable is not the build its manifest names, 22 when a confirmation or approval \
+    blocks or cannot run, 10 when the release is not authenticated, its archive cannot be read, \
+    its executable is not the build its manifest names or a claimed latest stable release \
+    cannot be verified, 22 when a confirmation or approval \
     is missing, 25 when the destination needs attention, 1 when the preparation can neither \
     take the channel lock nor reach a running host, and 7 when an outcome is unknown: the \
     replacement may not have been recorded (run it again with the same release), or the \
@@ -244,7 +252,7 @@ struct RefusalBody<'a, D: Serialize> {
 
 /// End the command with `code`, its exit `exit` and `message`, carrying
 /// `detail` in the machine form. Nothing past the refusal ran.
-fn refuse<D: Serialize>(
+pub(crate) fn refuse<D: Serialize>(
     status: &OnceLock<u8>,
     exit: u8,
     code: &str,
@@ -272,7 +280,7 @@ fn refuse<D: Serialize>(
 /// the release driver refuses, reads disposable roots from
 /// `NORN_TEST_TRUST_ROOTS` instead: one `<class> <fingerprint> <key>` line
 /// per root.
-fn trust_policy() -> Result<TrustPolicy, norn_trust::Refusal> {
+pub(crate) fn trust_policy() -> Result<TrustPolicy, norn_trust::Refusal> {
     #[cfg(feature = "test-roots")]
     if let Some(text) = std::env::var_os("NORN_TEST_TRUST_ROOTS") {
         let text = text.to_string_lossy().into_owned();
@@ -298,7 +306,7 @@ fn trust_policy() -> Result<TrustPolicy, norn_trust::Refusal> {
 }
 
 /// The version a build identity names: `0.52.0+0123abcd` is `0.52.0`.
-fn version_of_build(build: &str) -> Option<Version> {
+pub(crate) fn version_of_build(build: &str) -> Option<Version> {
     Version::parse(build.split('+').next()?).ok()
 }
 
@@ -333,35 +341,93 @@ fn newest_known(
     newest
 }
 
+/// What the origin says the latest stable release is, where a downgrade
+/// claims to return to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Latest {
+    /// The newest stable release whose manifest authenticated; `None` when
+    /// none did.
+    Verified(Option<Version>),
+    /// The origin could not be asked: the listing could not be fetched or
+    /// read, or this build has no release source.
+    Unverified(String),
+}
+
 /// Whether a version change from `newest` to `target` may proceed: `None`
-/// when it may, or the refusal's code and message.
-fn downgrade_refusal(
+/// when it may, or the refusal's exit, code and message.
+///
+/// An older target proceeds only as a return to the latest stable release:
+/// claimed by the caller (`latest` is `Some`), verified by asking the origin
+/// through `latest` itself, never by the caller's word, and confirmed with
+/// `--confirm-downgrade` naming exactly that version. `latest` is asked only
+/// for such a return. `confirm` is the command that confirms it, before and
+/// after `--confirm-downgrade VERSION`.
+#[allow(clippy::too_many_arguments)] // One judgment's inputs, each its own.
+pub(crate) fn downgrade_refusal(
     target: &Version,
     class: Class,
-    latest: bool,
+    latest: Option<&mut dyn FnMut() -> Latest>,
     confirmed: Option<&str>,
     newest: &(Version, String),
     report: &CompatibilityReport,
-    bin_dir: &Path,
-) -> Option<(&'static str, String)> {
+    confirm: &(String, String),
+) -> Option<(u8, &'static str, String)> {
     let (known, source) = newest;
     if target >= known {
         return None;
     }
-    if class != Class::Stable || !latest {
+    let (Class::Stable, Some(latest)) = (class, latest) else {
         return Some((
-            "install/downgrade-refused",
+            22,
+            "downgrade-refused",
             format!(
                 "{target} is older than {known} ({source}). Only a return to the latest stable \
                  release can go back; install the latest stable without a version pin, or keep \
                  {known}."
             ),
         ));
+    };
+    match latest() {
+        Latest::Verified(Some(current)) if current == *target => {}
+        Latest::Verified(Some(current)) => {
+            return Some((
+                22,
+                "not-latest",
+                format!(
+                    "{target} is older than {known} ({source}), and it is not the latest stable \
+                     release: the origin's latest stable release, authenticated, is {current}. \
+                     Only a return to the latest stable release can go back; review that \
+                     release instead, or keep {known}."
+                ),
+            ));
+        }
+        Latest::Verified(None) => {
+            return Some((
+                10,
+                "latest-unverified",
+                format!(
+                    "{target} is older than {known} ({source}), and no stable release at the \
+                     origin authenticated, so a return to the latest stable release cannot be \
+                     verified. The copy was not replaced."
+                ),
+            ));
+        }
+        Latest::Unverified(why) => {
+            return Some((
+                10,
+                "latest-unverified",
+                format!(
+                    "{target} is older than {known} ({source}), and whether it is the latest \
+                     stable release cannot be verified: {why}. The copy was not replaced."
+                ),
+            ));
+        }
     }
     match confirmed {
         Some(version) if version == target.as_str() => None,
         Some(version) => Some((
-            "install/downgrade-unconfirmed",
+            22,
+            "downgrade-unconfirmed",
             format!(
                 "--confirm-downgrade names {version}, and the selected release is {target}; \
                  review the change again"
@@ -390,14 +456,14 @@ fn downgrade_refusal(
             } else {
                 format!("Affected vaults: {}.", affected.join("; "))
             };
+            let (before, after) = confirm;
             Some((
-                "install/downgrade-unconfirmed",
+                22,
+                "downgrade-unconfirmed",
                 format!(
                     "Returning to the latest stable release {target} from {known} ({source}) is \
                      a downgrade. {affected} Restart a running host or service afterwards. To \
-                     confirm this downgrade, run the installer again with --confirm-downgrade \
-                     {target} --bin-dir {}.",
-                    shell_word(&bin_dir.to_string_lossy())
+                     confirm this downgrade, {before} --confirm-downgrade {target}{after}."
                 ),
             ))
         }
@@ -415,7 +481,7 @@ fn work_words(work: &PlannedWork) -> String {
 
 /// The line that puts `directory` on `PATH` for a POSIX shell, quoted so a
 /// space or a quote in it survives.
-fn path_guidance(directory: &Path) -> String {
+pub(crate) fn path_guidance(directory: &Path) -> String {
     format!(
         "export PATH={}:\"$PATH\"",
         shell_word(&directory.to_string_lossy())
@@ -430,16 +496,16 @@ fn default_bin_dir() -> Option<PathBuf> {
 
 /// What a finished child process left: its exit code, where it exited
 /// rather than being stopped by a signal, and what it wrote.
-struct Ran {
-    code: Option<i32>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(crate) struct Ran {
+    pub(crate) code: Option<i32>,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
 /// Run `program` with `args`, feeding `input` on stdin, and collect its exit
 /// and both streams. Fails only when the process cannot be started or waited
 /// for.
-fn run<A: AsRef<OsStr>>(
+pub(crate) fn run<A: AsRef<OsStr>>(
     program: impl AsRef<OsStr>,
     args: impl IntoIterator<Item = A>,
     input: &[u8],
@@ -507,7 +573,7 @@ fn checked_entries(archive: &[u8]) -> Result<(), String> {
 
 /// The verified running host of this channel, if one answers: its build and
 /// how it was started. Never launches one, and gives up quickly.
-async fn running_host(
+pub(crate) async fn running_host(
     dirs: &ConfigDirs,
     config: Option<&Path>,
     port: Option<NonZeroU16>,
@@ -654,7 +720,100 @@ struct Judged {
     recorded: bool,
 }
 
-#[allow(clippy::too_many_lines)] // One ordered procedure; its steps are the module documentation's.
+/// The command a replacement runs for: it names the refusals, holds the
+/// exit, and says how to run the command again.
+pub(crate) struct Core<'a> {
+    /// `install` or `self-update`: every refusal's code is `<command>/<what>`.
+    pub(crate) command: &'static str,
+    pub(crate) status: &'a OnceLock<u8>,
+    /// How to run the command again, as a clause: "run the installer again".
+    pub(crate) again: String,
+    /// The command that confirms a downgrade, before and after
+    /// `--confirm-downgrade VERSION`.
+    pub(crate) confirm: (String, String),
+}
+
+impl Core<'_> {
+    /// End the command with `<command>/<what>`, its exit and `message`.
+    pub(crate) fn refuse<D: Serialize>(
+        &self,
+        exit: u8,
+        what: &str,
+        message: &str,
+        detail: Option<D>,
+    ) -> Error {
+        refuse(
+            self.status,
+            exit,
+            &format!("{}/{what}", self.command),
+            message,
+            detail,
+        )
+    }
+
+    /// The refusal for installation state that cannot be read or written.
+    pub(crate) fn state(&self, dirs: &ConfigDirs, error: &norn_config::ConfigError) -> Error {
+        self.refuse(
+            25,
+            "state-unreadable",
+            &format!(
+                "The installation state cannot be read: {error}. Nothing was installed; repair or \
+                 move aside {}.",
+                installations::path(dirs).display()
+            ),
+            None::<()>,
+        )
+    }
+}
+
+/// An authenticated-to-be release, as the replacement receives it: the
+/// files whole, and what the caller selected before reading them.
+pub(crate) struct ReleaseFiles<'a> {
+    pub(crate) manifest: &'a [u8],
+    pub(crate) signature: &'a [u8],
+    pub(crate) archive: &'a [u8],
+    pub(crate) version: Version,
+    pub(crate) class: Class,
+    pub(crate) target: Target,
+}
+
+/// The consents a replacement may act on, and no others.
+pub(crate) struct Consent<'a> {
+    pub(crate) replace_unmanaged: bool,
+    /// Whether an empty destination may receive a new copy: `norn install`
+    /// installs there, and `self-update` replaces only the copy it judged.
+    pub(crate) install_fresh: bool,
+    pub(crate) confirm_downgrade: Option<&'a str>,
+    pub(crate) allow_offline: bool,
+    pub(crate) approve_regeneration: &'a [norn_wire::VaultName],
+    /// The claim that the release is the origin's latest stable release, as
+    /// the question that verifies it: asked only on a downgrade.
+    pub(crate) latest: Option<&'a mut (dyn FnMut() -> Latest + Send)>,
+}
+
+/// What a replacement did at its destination.
+pub(crate) struct Placed {
+    pub(crate) outcome: Outcome,
+    pub(crate) destination: PathBuf,
+    pub(crate) receipt: Receipt,
+    pub(crate) replaced: Option<Replaced>,
+    pub(crate) recovered: Option<String>,
+    pub(crate) transition: Option<TransitionReceipt>,
+}
+
+/// The origin's latest stable release for `target`, asked through the one
+/// verified lookup: what `--latest` claims, verified before it is honoured.
+pub(crate) fn latest_stable(policy: &TrustPolicy, target: Target) -> Latest {
+    let source = match super::release::Source::configured() {
+        Ok(source) => source,
+        Err(why) => return Latest::Unverified(why),
+    };
+    match super::release::newest(policy, &source, target, |class| class == Class::Stable) {
+        Ok((found, _)) => Latest::Verified(found.map(|found| found.version().clone())),
+        Err(why) => Latest::Unverified(why),
+    }
+}
+
 async fn install(
     context: &Context<InstallOptions, ValueResult<Installed>>,
     globals: &Globals,
@@ -665,176 +824,55 @@ async fn install(
     let chosen = selection(inputs, build)?;
     let dirs = super::dispatch::Client::dirs(context)?;
     let port = globals.port.and_then(NonZeroU16::new);
+    let core = Core {
+        command: "install",
+        status,
+        again: "run the installer again".to_owned(),
+        confirm: (
+            "run the installer again with".to_owned(),
+            format!(
+                " --bin-dir {}",
+                shell_word(&chosen.bin_dir.to_string_lossy())
+            ),
+        ),
+    };
 
-    // Authenticate before anything from the release is written or run.
     let manifest = read_release(&chosen.manifest, "manifest").await?;
     let signature = read_release(&chosen.signature, "signature").await?;
     let archive = read_release(&chosen.archive, "archive").await?;
-    let untrusted = |message: String| {
-        refuse(
-            status,
-            10,
-            "install/untrusted",
-            &format!("The release was not authenticated, and nothing was installed: {message}"),
-            None::<()>,
-        )
-    };
-    let policy = trust_policy().map_err(|refusal| untrusted(refusal.to_string()))?;
-    let expectation = Expectation {
-        class: chosen.class,
+    let release = ReleaseFiles {
+        manifest: &manifest,
+        signature: &signature,
+        archive: &archive,
         version: chosen.version.clone(),
+        class: chosen.class,
         target: chosen.target,
-        minimum: None,
     };
-    let verified =
-        norn_trust::authenticate(&policy, &expectation, &manifest, &signature, &archive[..])
-            .map_err(|refusal| untrusted(refusal.to_string()))?;
-    checked_entries(&archive).map_err(untrusted)?;
-    let executable = tar(&archive, &["-xJOf", "-", "norn"]).map_err(untrusted)?;
-    let staged = installations::stage(&chosen.bin_dir, &executable[..]).map_err(|error| {
-        refuse(
-            status,
-            25,
-            "install/unwritable",
-            &format!(
-                "Cannot write the executable into {}: {error}. Nothing was installed; choose a \
-                 directory you can write with --bin-dir.",
-                chosen.bin_dir.display()
-            ),
-            None::<()>,
-        )
-    })?;
-    // The staged file sits in the directory's canonical path: one copy has
-    // one receipt key, however the directory was spelled.
-    let destination = staged.path().with_file_name("norn");
-    let new_receipt = Receipt {
-        owner: installations::current_user(),
-        target: chosen.target.triple().to_owned(),
-        class: chosen.class.as_str().to_owned(),
-        release: chosen.version.to_string(),
-        build: verified.manifest.build.clone(),
-        sha256: staged.sha256().to_owned(),
+    let policy = trust_policy();
+    let mut ask_origin = || match &policy {
+        Ok(policy) => latest_stable(policy, chosen.target),
+        Err(refusal) => Latest::Unverified(refusal.to_string()),
     };
-
-    // Under the installation lock: resolve, judge, check, prepare, replace.
-    let state = |error: norn_config::ConfigError| {
-        refuse(
-            status,
-            25,
-            "install/state-unreadable",
-            &format!(
-                "The installation state cannot be read: {error}. Nothing was installed; repair \
-                 or move aside {}.",
-                installations::path(&dirs).display()
-            ),
-            None::<()>,
-        )
-    };
-    let _lock = InstallLock::take(&dirs).map_err(state)?;
-    let recovered = recover(&dirs, &destination, status)?;
-    let judged =
-        judge(&dirs, &destination, status).map_err(|error| error.unwrap_or_else(&state))?;
-
-    // No downgrade without the verified latest-stable return, whether the
-    // copy is replaced or enrolled.
-    let refuse_downgrade = |report: &CompatibilityReport| match newest_known(
-        judged.managed.as_ref(),
-        report,
-    )
-    .and_then(|newest| {
-        downgrade_refusal(
-            &chosen.version,
-            chosen.class,
-            inputs.latest,
-            inputs.confirm_downgrade.as_deref(),
-            &newest,
-            report,
-            &chosen.bin_dir,
-        )
-    }) {
-        Some((code, message)) => Err(refuse(status, 22, code, &message, None::<()>)),
-        None => Ok(()),
-    };
-
-    let mut replaced = None;
-    let mut transition = None;
-    let outcome = if judged.current.as_deref() == Some(staged.sha256()) {
-        // The same bytes: enrolled, or already this managed release.
-        if judged.managed.is_none() {
-            refuse_downgrade(&staged_check(staged.path(), globals, status)?.0)?;
-        }
-        drop(staged);
-        if judged.managed.as_ref() == Some(&new_receipt) {
-            Outcome::Unchanged
+    let consent = Consent {
+        replace_unmanaged: inputs.replace_unmanaged,
+        install_fresh: true,
+        confirm_downgrade: inputs.confirm_downgrade.as_deref(),
+        allow_offline: inputs.allow_offline,
+        approve_regeneration: &chosen.approve_regeneration,
+        latest: if inputs.latest {
+            Some(&mut ask_origin)
         } else {
-            installations::mutate(&dirs, |all| {
-                all.set(
-                    &destination,
-                    Copy {
-                        receipt: Some(new_receipt.clone()),
-                        replacing: None,
-                    },
-                );
-                Ok(())
-            })
-            .map_err(state)?;
-            if judged.managed.is_some() {
-                Outcome::Unchanged
-            } else {
-                Outcome::Enrolled
-            }
-        }
-    } else {
-        refuse_unmanaged(inputs, &judged, &new_receipt, &destination, status)?;
-
-        // The staged release's own judgment of the shared state.
-        let (report, report_json) = staged_check(staged.path(), globals, status)?;
-        if report.target.identity != new_receipt.build {
-            return Err(refuse(
-                status,
-                10,
-                "install/build-mismatch",
-                &format!(
-                    "The release's executable reports build {}, and its authenticated manifest \
-                     names {}. Nothing was installed: the archive does not hold the build its \
-                     manifest names.",
-                    report.target.identity, new_receipt.build
-                ),
-                None::<()>,
-            ));
-        }
-        refuse_unsafe_state(&report, &judged, &destination, status)?;
-
-        refuse_downgrade(&report)?;
-
-        // The staged release's host-owned preparation records the
-        // transition first.
-        if !report.registrations.is_empty() {
-            let outcome = staged_prepare(
-                staged.path(),
-                globals,
-                &report_json,
-                inputs.allow_offline,
-                &chosen.approve_regeneration,
-            );
-            transition = Some(super::prepare::finished(outcome, status)?);
-        }
-
-        replace(&dirs, staged, &destination, &judged, &new_receipt, status)?;
-        replaced = judged.current.clone().map(|sha256| Replaced {
-            managed: judged.managed.is_some(),
-            release: judged
-                .managed
-                .as_ref()
-                .map(|receipt| receipt.release.clone()),
-            sha256,
-        });
-        Outcome::Installed
+            None
+        },
     };
+    let lock = InstallLock::take(&dirs).map_err(|error| core.state(&dirs, &error))?;
+    let placed = put_in_place(&core, &dirs, globals, &chosen.bin_dir, &release, consent).await?;
+    drop(lock);
 
     // After the installation: PATH, GitHub Actions, and a host still serving.
+    let destination = &placed.destination;
     let resolution =
-        installations::resolve_on_path(&std::env::var_os("PATH").unwrap_or_default(), &destination);
+        installations::resolve_on_path(&std::env::var_os("PATH").unwrap_or_default(), destination);
     let path = PathAdvice {
         on_path: resolution.on_path,
         shadowed_by: resolution
@@ -846,10 +884,9 @@ async fn install(
     let github_path = match &chosen.github_path {
         Some(file) => {
             installations::append_github_path(file, &chosen.bin_dir).map_err(|error| {
-                refuse(
-                    status,
+                core.refuse(
                     25,
-                    "install/github-path",
+                    "github-path",
                     &format!(
                         "norn was installed at {}, and appending its directory to GITHUB_PATH \
                          failed: {error}",
@@ -864,22 +901,253 @@ async fn install(
     };
     let host = running_host(&dirs, globals.config.as_deref(), port)
         .await
-        .filter(|(running, _)| *running != new_receipt.build)
-        .map(|(running, launch)| pending_activation(running, launch, &new_receipt.build));
+        .filter(|(running, _)| *running != placed.receipt.build)
+        .map(|(running, launch)| pending_activation(running, launch, &placed.receipt.build));
     Ok(Installed {
-        outcome,
+        outcome: placed.outcome,
         destination: destination.to_string_lossy().into_owned(),
-        release: new_receipt.release,
-        build: new_receipt.build,
+        release: placed.receipt.release,
+        build: placed.receipt.build,
         class: chosen.class.as_str(),
         target: chosen.target.triple(),
-        sha256: new_receipt.sha256,
-        replaced,
-        recovered,
-        transition,
+        sha256: placed.receipt.sha256,
+        replaced: placed.replaced,
+        recovered: placed.recovered,
+        transition: placed.transition,
         path,
         github_path,
         host,
+    })
+}
+
+/// Refuse a downgrade other than the verified, confirmed return to the
+/// latest stable release, whether the copy is replaced or enrolled. The
+/// preference to record when the copy commits: an admitted return is a
+/// choice of stable, so the next update does not take a nightly again.
+fn judge_downgrade(
+    core: &Core<'_>,
+    release: &ReleaseFiles<'_>,
+    consent: &mut Consent<'_>,
+    managed: Option<&Receipt>,
+    report: &CompatibilityReport,
+) -> Result<Option<Preference>, Error> {
+    let Some(newest) = newest_known(managed, report) else {
+        return Ok(None);
+    };
+    let returning = release.version < newest.0;
+    let latest = consent
+        .latest
+        .as_mut()
+        .map(|ask| &mut **ask as &mut dyn FnMut() -> Latest);
+    match downgrade_refusal(
+        &release.version,
+        release.class,
+        latest,
+        consent.confirm_downgrade,
+        &newest,
+        report,
+        &core.confirm,
+    ) {
+        Some((exit, code, message)) => Err(core.refuse(exit, code, &message, None::<()>)),
+        None => Ok(returning.then_some(Preference::Stable)),
+    }
+}
+
+/// Put a release's executable at `norn` in `bin_dir`, the one procedure
+/// `norn install` and `norn self-update` share: authenticate, stage, resolve
+/// an interrupted replacement, judge the destination, run the staged
+/// release's check, judge a downgrade, run its preparation, replace and
+/// write the receipt. The caller holds the installation lock throughout.
+///
+/// A recorded update preference at the destination is kept: every receipt
+/// this writes keeps the copy's other keys. The one exception is the
+/// verified, confirmed return to the latest stable release, which records
+/// stable in the receipt write that commits the copy, so a refusal or a
+/// failure leaves the preference as it was.
+#[allow(clippy::too_many_lines)] // One ordered procedure; its steps are the module documentation's.
+pub(crate) async fn put_in_place(
+    core: &Core<'_>,
+    dirs: &ConfigDirs,
+    globals: &Globals,
+    bin_dir: &Path,
+    release: &ReleaseFiles<'_>,
+    mut consent: Consent<'_>,
+) -> Result<Placed, Error> {
+    // Authenticate before anything from the release is written or run.
+    let untrusted = |message: String| {
+        core.refuse(
+            10,
+            "untrusted",
+            &format!("The release was not authenticated, and nothing was installed: {message}"),
+            None::<()>,
+        )
+    };
+    let policy = trust_policy().map_err(|refusal| untrusted(refusal.to_string()))?;
+    let expectation = Expectation {
+        class: release.class,
+        version: release.version.clone(),
+        target: release.target,
+        minimum: None,
+    };
+    let verified = norn_trust::authenticate(
+        &policy,
+        &expectation,
+        release.manifest,
+        release.signature,
+        release.archive,
+    )
+    .map_err(|refusal| untrusted(refusal.to_string()))?;
+    checked_entries(release.archive).map_err(untrusted)?;
+    let executable = tar(release.archive, &["-xJOf", "-", "norn"]).map_err(untrusted)?;
+    let staged = installations::stage(bin_dir, &executable[..]).map_err(|error| {
+        core.refuse(
+            25,
+            "unwritable",
+            &format!(
+                "Cannot write the executable into {}: {error}. Nothing was installed; choose a \
+                 directory you can write with --bin-dir.",
+                bin_dir.display()
+            ),
+            None::<()>,
+        )
+    })?;
+    // The staged file sits in the directory's canonical path: one copy has
+    // one receipt key, however the directory was spelled.
+    let destination = staged.path().with_file_name("norn");
+    let new_receipt = Receipt {
+        owner: installations::current_user(),
+        target: release.target.triple().to_owned(),
+        class: release.class.as_str().to_owned(),
+        release: release.version.to_string(),
+        build: verified.manifest.build.clone(),
+        sha256: staged.sha256().to_owned(),
+    };
+
+    // Resolve, judge, check, prepare, replace.
+    let state = |error: norn_config::ConfigError| core.state(dirs, &error);
+    let recovered = recover(dirs, &destination, core)?;
+    let judged = judge(dirs, &destination, core).map_err(|error| error.unwrap_or_else(&state))?;
+    if !consent.install_fresh && judged.standing == Standing::Absent {
+        return Err(core.refuse(
+            25,
+            "unmanaged",
+            &format!(
+                "{} no longer holds the copy this command replaces: it was moved or removed \
+                 while the command ran. Nothing was installed; install a managed copy with the \
+                 one-time installer.",
+                destination.display()
+            ),
+            None::<()>,
+        ));
+    }
+
+    let mut replaced = None;
+    let mut transition = None;
+    let outcome = if judged.current.as_deref() == Some(staged.sha256()) {
+        // The same bytes: enrolled, or already this managed release.
+        let mut preference = None;
+        if judged.managed.is_none() {
+            let report = staged_check(staged.path(), globals, core)?.0;
+            preference = judge_downgrade(
+                core,
+                release,
+                &mut consent,
+                judged.managed.as_ref(),
+                &report,
+            )?;
+        }
+        drop(staged);
+        if judged.managed.as_ref() == Some(&new_receipt) {
+            Outcome::Unchanged
+        } else {
+            installations::mutate(dirs, |all| {
+                let mut copy = all.get(&destination).cloned().unwrap_or_default();
+                copy.receipt = Some(new_receipt.clone());
+                copy.replacing = None;
+                copy.preference = preference.or(copy.preference);
+                all.set(&destination, copy);
+                Ok(())
+            })
+            .map_err(state)?;
+            if judged.managed.is_some() {
+                Outcome::Unchanged
+            } else {
+                Outcome::Enrolled
+            }
+        }
+    } else {
+        refuse_unmanaged(
+            consent.replace_unmanaged,
+            &judged,
+            &new_receipt,
+            &destination,
+            core,
+        )?;
+
+        // The staged release's own judgment of the shared state.
+        let (report, report_json) = staged_check(staged.path(), globals, core)?;
+        if report.target.identity != new_receipt.build {
+            return Err(core.refuse(
+                10,
+                "build-mismatch",
+                &format!(
+                    "The release's executable reports build {}, and its authenticated manifest \
+                     names {}. Nothing was installed: the archive does not hold the build its \
+                     manifest names.",
+                    report.target.identity, new_receipt.build
+                ),
+                None::<()>,
+            ));
+        }
+        refuse_unsafe_state(&report, &judged, &destination, core)?;
+
+        let preference = judge_downgrade(
+            core,
+            release,
+            &mut consent,
+            judged.managed.as_ref(),
+            &report,
+        )?;
+
+        // The staged release's host-owned preparation records the
+        // transition first.
+        if !report.registrations.is_empty() {
+            let outcome = staged_prepare(
+                staged.path(),
+                globals,
+                &report_json,
+                consent.allow_offline,
+                consent.approve_regeneration,
+            );
+            transition = Some(super::prepare::finished(outcome, core.status)?);
+        }
+
+        replace(
+            dirs,
+            staged,
+            &destination,
+            &judged,
+            &new_receipt,
+            preference,
+            core,
+        )?;
+        replaced = judged.current.clone().map(|sha256| Replaced {
+            managed: judged.managed.is_some(),
+            release: judged
+                .managed
+                .as_ref()
+                .map(|receipt| receipt.release.clone()),
+            sha256,
+        });
+        Outcome::Installed
+    };
+    Ok(Placed {
+        outcome,
+        destination,
+        receipt: new_receipt,
+        replaced,
+        recovered,
+        transition,
     })
 }
 
@@ -910,7 +1178,7 @@ fn pending_activation(running: String, launch: HelloLaunch, installed: &str) -> 
 fn judge(
     dirs: &ConfigDirs,
     destination: &Path,
-    status: &OnceLock<u8>,
+    core: &Core<'_>,
 ) -> Result<Judged, Result<Error, norn_config::ConfigError>> {
     let standing = installations::inspect(destination).map_err(Err)?;
     let recorded = installations::read(dirs)
@@ -920,10 +1188,9 @@ fn judge(
     let me = installations::current_user();
     let (managed, current) = match &standing {
         Standing::Link | Standing::Other => {
-            return Err(Ok(refuse(
-                status,
+            return Err(Ok(core.refuse(
                 25,
-                "install/destination-conflict",
+                "destination-conflict",
                 &format!(
                     "{} is a link or not a regular file, and the installer never follows or \
                      replaces one. Nothing was installed; remove it, or choose another directory \
@@ -953,20 +1220,19 @@ fn judge(
 /// Refuse a replacement the destination's judgment does not permit: the same
 /// release with another digest, or an unmanaged file without consent.
 fn refuse_unmanaged(
-    inputs: &InstallOptions,
+    replace_unmanaged: bool,
     judged: &Judged,
     new_receipt: &Receipt,
     destination: &Path,
-    status: &OnceLock<u8>,
+    core: &Core<'_>,
 ) -> Result<(), Error> {
     if let Some(receipt) = &judged.managed
         && receipt.release == new_receipt.release
         && receipt.target == new_receipt.target
     {
-        return Err(refuse(
-            status,
+        return Err(core.refuse(
             22,
-            "install/digest-conflict",
+            "digest-conflict",
             &format!(
                 "The managed copy at {} is release {} with another digest than this \
                  authenticated release. Nothing was installed; the same release never has two \
@@ -977,16 +1243,15 @@ fn refuse_unmanaged(
             None::<()>,
         ));
     }
-    if judged.current.is_some() && judged.managed.is_none() && !inputs.replace_unmanaged {
+    if judged.current.is_some() && judged.managed.is_none() && !replace_unmanaged {
         let why = if judged.recorded {
             "it has changed since its receipt was written"
         } else {
             "no receipt names it"
         };
-        return Err(refuse(
-            status,
+        return Err(core.refuse(
             22,
-            "install/unmanaged",
+            "unmanaged",
             &format!(
                 "{} is not a copy this installer manages: {why}. Nothing was installed, and it \
                  was not run to identify it. Run the installer again with --replace-unmanaged to \
@@ -1046,13 +1311,12 @@ fn failure_words(ran: &Ran) -> String {
 fn staged_check(
     staged: &Path,
     globals: &Globals,
-    status: &OnceLock<u8>,
+    core: &Core<'_>,
 ) -> Result<(CompatibilityReport, Vec<u8>), Error> {
     let failed = |why: String| {
-        refuse(
-            status,
+        core.refuse(
             CheckVerdict::Blocked.exit_status(),
-            "install/check-failed",
+            "check-failed",
             &format!(
                 "The release's executable could not check the installation it would inherit, \
                  and nothing was installed: {why}"
@@ -1143,13 +1407,12 @@ fn refuse_unsafe_state(
     report: &CompatibilityReport,
     judged: &Judged,
     destination: &Path,
-    status: &OnceLock<u8>,
+    core: &Core<'_>,
 ) -> Result<(), Error> {
     if report.verdict == CheckVerdict::Blocked {
-        return Err(refuse(
-            status,
+        return Err(core.refuse(
             CheckVerdict::Blocked.exit_status(),
-            "install/blocked",
+            "blocked",
             "This release's installation check blocks, and nothing was installed. Each finding \
              names its path and remedy; run the release's norn serve --check to see them \
              again.",
@@ -1171,10 +1434,9 @@ fn refuse_unsafe_state(
     if unknown.is_empty() {
         return Ok(());
     }
-    Err(refuse(
-        status,
+    Err(core.refuse(
         25,
-        "install/identity-unknown",
+        "identity-unknown",
         &format!(
             "The unmanaged copy at {} is never run to identify it, and no build is recorded for \
              the state of {}. Nothing was installed. Install into another directory with \
@@ -1188,20 +1450,20 @@ fn refuse_unsafe_state(
 }
 
 /// Record the replacement, rename the staged executable into place, and
-/// write its receipt.
+/// write its receipt, with `preference` where the replacement records one.
 fn replace(
     dirs: &ConfigDirs,
     staged: installations::Staged,
     destination: &Path,
     judged: &Judged,
     new_receipt: &Receipt,
-    status: &OnceLock<u8>,
+    preference: Option<Preference>,
+    core: &Core<'_>,
 ) -> Result<(), Error> {
     let state = |error: norn_config::ConfigError| {
-        refuse(
-            status,
+        core.refuse(
             25,
-            "install/state-unreadable",
+            "state-unreadable",
             &format!("The installation state cannot be written: {error}. Nothing was installed."),
             None::<()>,
         )
@@ -1212,6 +1474,7 @@ fn replace(
         copy.replacing = Some(Replacing {
             from_sha256: judged.current.clone(),
             to: new_receipt.clone(),
+            preference,
         });
         all.set(destination, copy);
         Ok(())
@@ -1220,7 +1483,7 @@ fn replace(
     if let Err(failed) = installations::activate(staged, destination, &judged.standing) {
         let reason = match failed {
             ActivateError::Unconfirmed(error) => {
-                return Err(uncertain(status, destination, &error.to_string()));
+                return Err(uncertain(core, destination, &error.to_string()));
             }
             ActivateError::Moved { .. } => {
                 "the destination changed while the installer was checking it".to_owned()
@@ -1233,44 +1496,41 @@ fn replace(
             all.set(destination, copy);
             Ok(())
         });
-        return Err(refuse(
-            status,
+        return Err(core.refuse(
             25,
-            "install/not-replaced",
+            "not-replaced",
             &format!(
-                "{} was not replaced: {reason}. The copy there is unchanged; run the installer \
-                 again.",
-                destination.display()
+                "{} was not replaced: {reason}. The copy there is unchanged; {}.",
+                destination.display(),
+                core.again
             ),
             None::<()>,
         ));
     }
     installations::mutate(dirs, |all| {
-        all.set(
-            destination,
-            Copy {
-                receipt: Some(new_receipt.clone()),
-                replacing: None,
-            },
-        );
+        let mut copy = all.get(destination).cloned().unwrap_or_default();
+        copy.receipt = Some(new_receipt.clone());
+        copy.replacing = None;
+        copy.preference = preference.or(copy.preference);
+        all.set(destination, copy);
         Ok(())
     })
-    .map_err(|error| uncertain(status, destination, &error.to_string()))?;
+    .map_err(|error| uncertain(core, destination, &error.to_string()))?;
     let _ = installations::release_previous(destination);
     Ok(())
 }
 
 /// The refusal for a replacement that may have landed without its receipt.
-fn uncertain(status: &OnceLock<u8>, destination: &Path, why: &str) -> Error {
-    refuse(
-        status,
+fn uncertain(core: &Core<'_>, destination: &Path, why: &str) -> Error {
+    core.refuse(
         7,
-        "install/outcome-unknown",
+        "outcome-unknown",
         &format!(
-            "The new executable may be at {} without its receipt: {why}. Run the installer \
-             again with the same release: it compares the digest at the path with the old and \
-             new copies and completes or abandons the recorded replacement.",
-            destination.display()
+            "The new executable may be at {} without its receipt: {why}. To finish, {} with \
+             the same release: it compares the digest at the path with the old and new copies \
+             and completes or abandons the recorded replacement.",
+            destination.display(),
+            core.again
         ),
         None::<()>,
     )
@@ -1278,16 +1538,15 @@ fn uncertain(status: &OnceLock<u8>, destination: &Path, why: &str) -> Error {
 
 /// Resolve a replacement an earlier run recorded and did not confirm, by the
 /// digest that stands at the destination now.
-fn recover(
+pub(crate) fn recover(
     dirs: &ConfigDirs,
     destination: &Path,
-    status: &OnceLock<u8>,
+    core: &Core<'_>,
 ) -> Result<Option<String>, Error> {
     let unreadable = |error: norn_config::ConfigError| {
-        refuse(
-            status,
+        core.refuse(
             25,
-            "install/state-unreadable",
+            "state-unreadable",
             &format!("The installation state cannot be read: {error}."),
             None::<()>,
         )
@@ -1312,6 +1571,7 @@ fn recover(
             Copy {
                 receipt: Some(replacing.to.clone()),
                 replacing: None,
+                preference: replacing.preference.or(copy.preference),
             },
             format!(
                 "An interrupted installation had put release {} in place; its receipt is now \
@@ -1326,8 +1586,8 @@ fn recover(
         // before: the replacement is abandoned and the path judged as empty.
         (
             Copy {
-                receipt: copy.receipt.clone(),
                 replacing: None,
+                ..copy.clone()
             },
             format!(
                 "An interrupted installation of release {} never replaced the copy; it was \
@@ -1336,18 +1596,17 @@ fn recover(
             ),
         )
     } else {
-        return Err(refuse(
-            status,
+        return Err(core.refuse(
             25,
-            "install/replacement-uncertain",
+            "replacement-uncertain",
             &format!(
                 "An interrupted installation left {} holding neither the copy it replaced nor \
                  release {} it installed. Nothing was changed. Where a previous copy was kept, \
-                 it is at {}. Inspect the file, restore or remove it, then run the installer \
-                 again.",
+                 it is at {}. Inspect the file, restore or remove it, then {}.",
                 destination.display(),
                 replacing.to.release,
-                installations::previous_path(destination).display()
+                installations::previous_path(destination).display(),
+                core.again
             ),
             None::<()>,
         ));
@@ -1489,48 +1748,102 @@ mod tests {
     }
 
     /// A downgrade proceeds only as the confirmed return to the latest
-    /// stable; a pin, a nightly or an unconfirmed default refuses.
+    /// stable, verified at the origin; a pin, a nightly, an unconfirmed
+    /// default, a release the origin does not name as latest and an origin
+    /// that cannot be asked refuse, and the origin is asked only for such a
+    /// return.
     #[test]
-    fn only_a_confirmed_latest_stable_return_goes_back() {
+    fn only_a_confirmed_verified_latest_stable_return_goes_back() {
         let state = report(&[Some("0.52.0+bbbbbbbb")]);
         let newest = (v("0.52.0"), "vault".to_owned());
-        let bin = Path::new("/home/a b/bin");
-        let decide = |target: &str, class, latest, confirm: Option<&str>| {
-            downgrade_refusal(&v(target), class, latest, confirm, &newest, &state, bin)
-                .map(|(code, _)| code)
+        let confirm = (
+            "run the installer again with".to_owned(),
+            " --bin-dir '/home/a b/bin'".to_owned(),
+        );
+        let asked = std::cell::Cell::new(0);
+        let decide = |target: &str, class, origin: Option<Latest>, confirm_flag: Option<&str>| {
+            let mut ask = || {
+                asked.set(asked.get() + 1);
+                origin.clone().unwrap()
+            };
+            let latest: Option<&mut dyn FnMut() -> Latest> = if origin.is_some() {
+                Some(&mut ask)
+            } else {
+                None
+            };
+            downgrade_refusal(
+                &v(target),
+                class,
+                latest,
+                confirm_flag,
+                &newest,
+                &state,
+                &confirm,
+            )
+            .map(|(exit, code, _)| (exit, code))
         };
-        assert_eq!(decide("0.53.0", Class::Stable, false, None), None);
-        assert_eq!(decide("0.52.0", Class::Stable, false, None), None);
+        let current = || Some(Latest::Verified(Some(v("0.51.0"))));
+        assert_eq!(decide("0.53.0", Class::Stable, current(), None), None);
+        assert_eq!(decide("0.52.0", Class::Stable, None, None), None);
+        assert_eq!(asked.get(), 0, "no return, no question to the origin");
         assert_eq!(
-            decide("0.51.0", Class::Stable, false, Some("0.51.0")),
-            Some("install/downgrade-refused")
+            decide("0.51.0", Class::Stable, None, Some("0.51.0")),
+            Some((22, "downgrade-refused"))
         );
         assert_eq!(
             decide(
                 "0.51.0-nightly.20261201.1",
                 Class::Nightly,
-                true,
+                current(),
                 Some("0.51.0-nightly.20261201.1")
             ),
-            Some("install/downgrade-refused")
+            Some((22, "downgrade-refused"))
+        );
+        assert_eq!(asked.get(), 0);
+        assert_eq!(
+            decide("0.51.0", Class::Stable, current(), None),
+            Some((22, "downgrade-unconfirmed"))
         );
         assert_eq!(
-            decide("0.51.0", Class::Stable, true, None),
-            Some("install/downgrade-unconfirmed")
+            decide("0.51.0", Class::Stable, current(), Some("0.50.0")),
+            Some((22, "downgrade-unconfirmed"))
         );
         assert_eq!(
-            decide("0.51.0", Class::Stable, true, Some("0.50.0")),
-            Some("install/downgrade-unconfirmed")
+            decide("0.51.0", Class::Stable, current(), Some("0.51.0")),
+            None
         );
-        assert_eq!(decide("0.51.0", Class::Stable, true, Some("0.51.0")), None);
-        let (_, message) = downgrade_refusal(
+        // An older stable the caller calls latest, while a newer one exists.
+        assert_eq!(
+            decide("0.50.0", Class::Stable, current(), Some("0.50.0")),
+            Some((22, "not-latest"))
+        );
+        assert_eq!(
+            decide(
+                "0.51.0",
+                Class::Stable,
+                Some(Latest::Unverified("offline".into())),
+                Some("0.51.0")
+            ),
+            Some((10, "latest-unverified"))
+        );
+        assert_eq!(
+            decide(
+                "0.51.0",
+                Class::Stable,
+                Some(Latest::Verified(None)),
+                Some("0.51.0")
+            ),
+            Some((10, "latest-unverified"))
+        );
+        let mut ask = || Latest::Verified(Some(v("0.51.0")));
+        let (_, _, message) = downgrade_refusal(
             &v("0.51.0"),
             Class::Stable,
-            true,
+            Some(&mut ask),
             None,
             &newest,
             &state,
-            bin,
+            &confirm,
         )
         .unwrap();
         assert!(

@@ -18,7 +18,7 @@ const GUIDE: &str = "docs/cli.md";
 /// The root help's order of commands: the contract's job grouping. Read,
 /// change documents, set up and diagnose, registrations, host and bridge,
 /// credentials.
-const ROOT_ORDER: [&str; 24] = [
+const ROOT_ORDER: [&str; 25] = [
     "find",
     "search",
     "get",
@@ -43,6 +43,7 @@ const ROOT_ORDER: [&str; 24] = [
     "completions",
     "manpage",
     "install",
+    "self-update",
 ];
 
 /// A file of this repository, by its path from the root.
@@ -97,10 +98,11 @@ fn run_with_stdin(fixture: &Fixture, args: &[String], stdin: &str) -> Finished {
 }
 
 /// The command of `words` that a parse-only run must not run: `serve`, the
-/// host itself, a `service` command, which runs or installs one, or
-/// `install`, which needs a release to install.
+/// host itself, a `service` command, which runs or installs one, `install`,
+/// which needs a release to install, or `self-update`, which needs a release
+/// origin and a managed copy.
 fn unrun_command(words: &[String]) -> Option<&'static str> {
-    ["serve", "service", "install"]
+    ["serve", "service", "install", "self-update"]
         .into_iter()
         .find(|command| words.iter().any(|word| word == command))
 }
@@ -378,9 +380,9 @@ fn a_representative_skill_example_of_each_command_runs_on_a_disposable_host() {
         .count();
     assert_eq!(services, 6);
     assert_eq!(
-        RUN_ORDER.len() + 2 + services,
+        RUN_ORDER.len() + 3 + services,
         graph.commands.len(),
-        "every command but serve, install and the service commands is walked"
+        "every command but serve, install, self-update and the service commands is walked"
     );
     let examples = cli_graph::examples(&repo_file(SKILL));
     let before = |path: &str| std::fs::read(notes.join(path)).unwrap();
