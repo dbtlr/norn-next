@@ -896,6 +896,20 @@ CREATED_DOCUMENT = "---\ntype: task\n---\n# Delta\n"
 KNOWN_QUERY = ("find", "--type", "note")
 KNOWN_ANSWER = ["alpha.md", "beta.md"]
 
+# The package check is the suite each installed archive runs. Its reference (the
+# fixture vault and known answers above, and the release version they were last
+# checked against) moves with the suite: a change to either raises the suite
+# version, and a release ahead of the reference version reports version skew until
+# the reference is refreshed and the check run again (docs/release.md, "The package suite
+# and its reference").
+PACKAGE_SUITE = "package-check"
+PACKAGE_SUITE_VERSION = 1
+PACKAGE_REFERENCE_VERSION = "0.49.0"
+# Every case the suite runs, in order. A package receipt names each with its outcome.
+PACKAGE_CASES = ("identity", "live-hello", "debug-route-absent", "known-query", "rebuild", "create",
+                 "service-status", "fixture-install", "malformed-archives", "production-refusal",
+                 "update-check", "updater-selection")
+
 
 def parsed(result, what):
     if result.returncode != 0:
@@ -1361,14 +1375,43 @@ def package(arguments):
 def check(arguments):
     """Check an archive natively against its package receipt, again; print the new evidence."""
     record = json.loads(Path(arguments.receipt).read_text())
-    if record.get("format") != PACKAGE_FORMAT or record.get("kind") != PACKAGE_KIND:
-        raise ContractError("not a norn package receipt of a known format")
     archive = Path(arguments.archive).resolve()
-    if sha256(archive) != record["archive"]["sha256"] or archive.name != record["archive"]["name"]:
-        raise ContractError("the archive is not the one its package receipt names")
+    receipt_names(record, archive)
     evidence = check_package(archive, record["build_receipt"], Path(arguments.harness).resolve(),
                              arguments.disposable_host)
-    print(json.dumps({"ok": True, "archive": archive.name, "evidence": evidence}))
+    print(json.dumps({"ok": True, "archive": archive.name, "evidence": evidence,
+                      "suite": suite_record(evidence)}))
+
+
+def receipt_names(record, archive):
+    """`archive` is the file its package receipt names, by name and digest, or a refusal.
+
+    Checked before anything from the archive is read or run; the release evidence
+    verifier shares it.
+    """
+    if record.get("format") != PACKAGE_FORMAT or record.get("kind") != PACKAGE_KIND:
+        raise ContractError("not a norn package receipt of a known format")
+    archive = Path(archive)
+    if sha256(archive) != record["archive"]["sha256"] or archive.name != record["archive"]["name"]:
+        raise ContractError("the archive is not the one its package receipt names")
+
+
+def suite_record(evidence):
+    """The package check as a suite run on the installed archive, with the reference it ran against.
+
+    The check stops at its first failure, so evidence it returned passed every case.
+    """
+    replacement = evidence["fixture_replacement"]
+    return {
+        "name": PACKAGE_SUITE,
+        "version": PACKAGE_SUITE_VERSION,
+        "reference": {"suite_version": PACKAGE_SUITE_VERSION, "norn_version": PACKAGE_REFERENCE_VERSION},
+        "filter": None,
+        "matched": len(PACKAGE_CASES),
+        "cases": [{"name": case, "outcome": "passed"} for case in PACKAGE_CASES],
+        "installed": {"sha256": replacement["installed_sha256"], "identity": replacement["installed_identity"],
+                      "version": evidence["facts"]["version"]["version"]},
+    }
 
 
 def check_package(archive, receipt, harness, disposable_host):
@@ -1424,6 +1467,8 @@ def package_record(archive, entries, receipt, roots, evidence, qualified):
         "claims": {"production": evidence["production"],
                    "fixture_replacement": evidence["fixture_replacement"],
                    "updater_selection": evidence["updater_selection"]},
+        # Added within format 1: the check as a suite, with its versioned reference.
+        "suite": suite_record(evidence),
     }
 
 

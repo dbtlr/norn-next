@@ -604,7 +604,8 @@ class PackageReceiptTests(unittest.TestCase):
     def evidence(self):
         return {"native": {"system": "Linux", "cpu": "x86_64"}, "facts": facts(), "exercise": {"x": 1},
                 "production": {"fixture_manifest": {"exit": 10}},
-                "fixture_replacement": {"disposable_roots": ["SHA256:fixture"]},
+                "fixture_replacement": {"disposable_roots": ["SHA256:fixture"], "installed_sha256": "e" * 64,
+                                        "installed_identity": "0.49.0+0123abcd"},
                 "updater_selection": {"outcome": "updated"}}
 
     def test_the_receipt_binds_the_archive_the_build_the_pins_and_the_separate_claims(self):
@@ -627,6 +628,7 @@ class PackageReceiptTests(unittest.TestCase):
         self.assertEqual(sorted(record["claims"]), ["fixture_replacement", "production", "updater_selection"])
         self.assertEqual(record["claims"]["updater_selection"], {"outcome": "updated"})
         self.assertEqual(record["native"], {"system": "Linux", "cpu": "x86_64"})
+        self.assertEqual((record["suite"]["name"], record["suite"]["installed"]["sha256"]), ("package-check", "e" * 64))
 
     def test_a_check_of_another_archive_is_refused_before_anything_runs(self):
         with tempfile.TemporaryDirectory() as tmp:

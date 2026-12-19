@@ -9,6 +9,10 @@ import re
 import subprocess
 import sys
 
+# The receipt every full job uploads; the release evidence verifier reads these.
+SCHEMA_VERSION = 1
+SUITE_CONTRACT = "active-regression-v1"
+
 
 def main():
     if len(sys.argv) != 2:
@@ -28,8 +32,8 @@ def main():
     matches = all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in identities.values())
     matches = bool(matches and len(set(identities.values())) == 1)
     receipt = {
-        "schema_version": 1,
-        "suite_contract": "active-regression-v1",
+        "schema_version": SCHEMA_VERSION,
+        "suite_contract": SUITE_CONTRACT,
         **identities,
         "identity_matches": matches,
         "job": os.environ.get("GITHUB_JOB", ""),

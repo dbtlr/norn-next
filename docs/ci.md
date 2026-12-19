@@ -88,7 +88,7 @@ its build receipts.
 |---|---|
 | Build and test | Default tests and doctests except norn-host, norn-testkit and norn-serve, followed by shipped-graph `cargo build --workspace` (SQLite opt-level 3, line-tables-only, mold) |
 | Build and test (norn-host and norn-testkit) | Default norn-testkit and norn-serve tests and doctests (SQLite opt-level 3, line-tables-only, mold) |
-| Lint and document | Format, clippy across default/shipped/induced-failure/counters contexts, performance-harness, release-driver and dogfood-sampler unit tests, wire/MCP counter bars and counters-route unit tests, denied-warning rustdoc (SQLite opt-level 3, line-tables-only, mold) |
+| Lint and document | Format, clippy across default/shipped/induced-failure/counters contexts, performance-harness, release-driver (including the release evidence verifier) and dogfood-sampler unit tests, wire/MCP counter bars and counters-route unit tests, denied-warning rustdoc (SQLite opt-level 3, line-tables-only, mold) |
 | Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness and drain holds (SQLite opt-level 3, line-tables-only, mold) |
 | macOS platform | Embedding determinism, filesystem contracts, release authentication (the norn-trust suite beside the bootstrap verifier), measuring launcher, early reads, provisional registration, Obsidian parity, exact case-rename and unreadable-document/subtree cases, BSD port probe, folding-root spelling bar (line-tables-only via `RUSTFLAGS`) |
 | Architecture | Actionlint and the workspace architecture boundary gate |
@@ -202,15 +202,11 @@ exact candidate. A compatible scheduled result for the same SHA may supply
 it. Otherwise dispatch the candidate. Verify the repository and workflow
 identity from trusted run metadata. This workflow does not publish a release.
 
-Inspect the recent runs and selected run:
-
-```sh
-gh run list --workflow regression.yml --limit 10 --json databaseId,headSha,createdAt,status,conclusion,url
-gh run view <run-id> --json headSha,attempt,status,conclusion,jobs,url
-gh run download <run-id> --pattern 'regression-*-<attempt>' --dir <evidence-directory>
-```
-
-Verify all of the following before accepting release evidence:
+Verify all of the following before accepting release evidence. The
+[release evidence verifier](#verify-a-release-candidate) checks each one except
+two, which stay with the release owner: that the candidate's checked-in commands,
+profiles, features and platforms satisfy the verification contract, and the
+dispositions of release-blocking failures:
 
 - The same run attempt completed successfully with all nine expected full jobs.
   Their names are the complete matrix names prefixed with `full `.
@@ -219,13 +215,20 @@ Verify all of the following before accepting release evidence:
   runs zero required tests supplies no evidence.
 - All nine receipts identify their expected job and the same run ID and attempt.
   Each has `identity_matches: true` and candidate, event, workflow and checkout
-  SHAs equal to the intended candidate.
+  SHAs equal to the intended candidate. The attempt's own artifacts hold them:
+  after a rerun of only the failed jobs, GitHub reports every job under the new
+  attempt, but only the rerun jobs upload `regression-<job>-<attempt>`, so a
+  green rollup that mixes attempts is refused.
 - The suite contract is `active-regression-v1`; the candidate's checked-in commands,
   profiles, features and platforms satisfy the required verification contract.
   Retain the receipts and job results together. Missing or expired evidence needs
   a new qualifying run.
+- Both performance artifacts hold a complete record of the candidate: a
+  version 1 `record.json` that completed without a failure, with rows at every
+  recorded size, and `summary.md`.
 - Known release-blocking failures affecting the candidate have an explicit
-  disposition. An unrelated older green commit does not clear them.
+  disposition. An unrelated older green commit does not clear them. The verifier
+  does not judge this one.
 
 The full matrix includes all build, lint, documentation and architecture
 checks and both complete performance records. PR merge results cannot qualify
@@ -236,6 +239,110 @@ and applicable. Repeat a missing or incomplete check in full.
 
 The instrumented host tests the source. Verify the [final packages](release.md#packages)
 separately.
+
+### Verify a release candidate
+
+`scripts/release/evidence.py` decides whether one candidate qualifies, and lists
+every reason when it does not. A stable candidate needs the regression attempt,
+the soak and the four packages. A nightly needs the four packages alone, built at
+a nightly version. Nightly evidence never qualifies a stable release, and a
+stable package is not nightly evidence.
+
+Run it from a clean checkout of the candidate. It compares the receipts with that
+checkout's product, release origin, repository ID, trust pins and suite reference,
+and it refuses a checkout at another commit or with changes. It reads the trust
+roots from the checkout alone. No option, environment variable or input supplies a
+root or skips a refusal.
+
+Fetch the evidence into one directory outside the checkout, a subdirectory per
+run. A directory inside the checkout is an untracked change, and the verifier
+refuses a checkout with changes. The repository identity comes from the run
+metadata that GitHub's API returns, never from a file inside an artifact. For each
+run, write its metadata, the jobs of its attempt and its artifact list, and
+download the artifacts into named subdirectories:
+
+```sh
+evidence=$(mktemp -d)  # outside the checkout
+fetch() {  # fetch <directory> <run-id> <attempt> <artifact-pattern>
+  mkdir -p "$1"
+  gh api "repos/{owner}/{repo}/actions/runs/$2" > "$1/run.json"
+  gh api "repos/{owner}/{repo}/actions/runs/$2/attempts/$3/jobs?per_page=100" > "$1/jobs.json"
+  gh api "repos/{owner}/{repo}/actions/runs/$2/artifacts?per_page=100" > "$1/artifacts.json"
+  gh run download "$2" --pattern "$4" --dir "$1"
+}
+fetch "$evidence/regression" <regression-run-id> <attempt> '*-<attempt>'
+fetch "$evidence/soak" <soak-run-id> <attempt> 'serve-soak-<attempt>'
+fetch "$evidence/packages" <package-run-id> <attempt> 'package-*'
+python3 scripts/release/evidence.py stable "$evidence" --candidate <full-candidate-sha>
+```
+
+A nightly fetches `$evidence/packages` alone and runs `evidence.py nightly`. Find the
+runs with `gh run list --workflow <workflow> --json databaseId,headSha,attempt,event,conclusion`,
+and take each run's latest attempt. The package run must be a manual dispatch of
+`package.yml` at the candidate. A pull request packages a merge result, which is
+never an exact candidate.
+
+The report is JSON on stdout, `"format": 1` and `"kind": "norn-release-evidence"`.
+A later format adds fields and does not change what an existing field means. Each
+refusal has a `code` and a `message`, and each also prints on stderr. The command
+exits 0 when the candidate qualifies, 1 when it refuses, and 2 when it cannot
+judge the input at all, such as a malformed candidate SHA.
+
+The report keeps two kinds of evidence apart:
+
+- **Source evidence** (`source_evidence`): the regression attempt and the soak.
+  They test the source commit with instrumented builds, not the distributed
+  executable. They stay valid for any archive later packaged from the same
+  commit.
+- **Archive evidence** (`archive_evidence`): the package receipts. Each binds the
+  exact archive and executable digests. A rebuilt archive has new bytes and needs
+  new package evidence, even at the same commit.
+
+#### Reuse and expiry
+
+Reuse evidence only when it is compatible, complete, unexpired and for the exact
+SHA:
+
+- **Compatible.** The receipts are formats this verifier reads (regression
+  receipt schema 1, `active-regression-v1`, `serve-soak-v1` schema 1, performance
+  record version 1, package receipt format 1), and the package suite and
+  reference match the checkout's.
+- **Complete.** One attempt holds every required job, step, receipt and record.
+  Evidence from two attempts or two runs is never combined. A job that began before
+  its attempt did was not run again in it, so its evidence is from an earlier attempt.
+- **Unexpired.** Evidence expires when GitHub expires the artifact that holds it.
+  The verifier reads `expired` and `expires_at` from the artifact list and refuses
+  an artifact that has expired or expires before the check. The report gives the
+  earliest expiry of each run, because the stable promotion checks the evidence
+  again immediately before signing. Package artifacts are kept for 14 days, soak
+  artifacts for 90 days and regression artifacts for the repository default.
+- **Exact SHA.** The run, every job, every receipt, every record and every package
+  name the candidate.
+
+A scheduled regression run or soak canary of the candidate may supply the source
+evidence. Nothing else carries over.
+
+#### Respond to a refusal
+
+| Refusal | Response |
+|---|---|
+| `tree/not-candidate`, `tree/dirty` | Check out the candidate cleanly, keep the evidence directory outside the checkout, and run the verifier again. |
+| `tree/inconsistent` | The release driver and `norn-trust` name different release identities in the candidate itself. Fix the tree; the candidate cannot qualify. |
+| `*/missing`, `*/missing-job`, `*/missing-artifact`, `*/missing-receipt`, `packages/missing-target` | Fetch the missing file. If the run never produced it, dispatch the workflow at the candidate. |
+| `*/jobs-incomplete`, `*/artifacts-incomplete`, `*/artifact-run` | The fetched job or artifact list is truncated or belongs to another run. Fetch it again with the commands above. |
+| `*/unknown-job`, `regression/contract`, `packages/format` | The run or a receipt is newer than this verifier, or a receipt lacks a field it reads. Run the candidate's own verifier; if it still refuses, the evidence was produced by another workflow revision and needs a new run. |
+| `*/stale-sha` | The evidence is for another commit. Find or dispatch a run of the candidate. |
+| `*/mixed-attempts` | Rerun all jobs of the run, or dispatch a new run. Retrying only failed jobs never qualifies. |
+| `*/unsuccessful`, `*/failed-job`, `*/skipped-step`, `regression/identity`, `soak/refused` | The evidence is a failure. Triage it under [failure response](#failure-response-and-adoption), fix it, and dispatch a new run. |
+| `regression/performance-missing`, `regression/performance-format` | Diagnose the performance job and dispatch a new full run. Partial diagnostics never qualify. |
+| `*/expired` | Dispatch a new run. Expired evidence cannot be checked again at promotion. |
+| `*/repository`, `*/workflow`, `*/event` | The run is not this repository's own run of that workflow, or a pull request run. Use a scheduled or dispatched run in the rewrite repository. |
+| `packages/replaced-archive` | The archive bytes are not the receipt's. Download the artifact again. Never repair or rebuild an archive into place: package the candidate again. |
+| `packages/pins`, `packages/disagree`, `packages/class`, `packages/native`, `packages/features`, `packages/build-receipt`, `packages/production-claim` | The packages are not one candidate's release. Package the candidate again with one dispatch of `package.yml`. |
+| `suite/skew` | Version skew, not a product regression. Refresh the reference with the suite (see [the package suite](release.md#the-package-suite-and-its-reference)), then package and verify again. |
+| `suite/identity` | The suite ran another executable. Package the candidate again and find why the installed copy differed. |
+| `suite/missing`, `suite/missing-case`, `suite/skipped-case`, `suite/zero-match`, `suite/moved`, `suite/regression` | The suite did not run in full against its reference, or a case failed. Package again from a tree whose suite and reference agree. |
+| `trust/*` | The production roots are missing, shared, unapproved or a fixture. Only the release owner can provision them ([trust roots](release.md#trust-roots)). Until then every real candidate is refused with the missing production root, which is the expected result. |
 
 ### Release packages
 
@@ -275,7 +382,10 @@ qualification.
 Keep the test inventory with its workflow callers and result checks. A suite
 must check the candidate identity against its versioned reference. Report
 version skew when the installed binary is ahead of that reference. Neither
-skew nor a binary that differs from the candidate qualifies a release.
+skew nor a binary that differs from the candidate qualifies a release. The
+package check is that suite for every archive
+([the package suite](release.md#the-package-suite-and-its-reference)), and the
+[release evidence verifier](#verify-a-release-candidate) judges its result.
 
 ## The serving soak
 
