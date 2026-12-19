@@ -530,6 +530,82 @@ fn forecasts(value: &Value) -> usize {
     }
 }
 
+#[test]
+fn authored_json_in_mcp_limits_field_integers_and_preserves_request_ids() {
+    let (fixture, served, port, bearer) = host("mcp-authored-json");
+    let root = a_vault(&fixture, "notes");
+    let path = root.join("alpha.md");
+    let original = std::fs::read(&path).unwrap();
+    let mut client = Client::legacy(port, &bearer);
+    client.call(
+        "vault_register",
+        json!({"registration": {"name": "notes", "root": root}}),
+    );
+
+    // Keep the numeric spelling all the way to tools/call, including an id
+    // outside the authored range that JSON-RPC must echo unchanged.
+    let send = |tool: &str, value: &str| {
+        let body = format!(
+            r#"{{
+            "jsonrpc":"2.0","id":18446744073709551615,"method":"tools/call",
+            "params":{{"name":"{tool}","arguments":{{
+                "vault":{{"by":"name","name":"notes"}},"path":"alpha.md",
+                "changes":[{{"change":"set","field":"status","value":{value}}}]
+            }}}}
+        }}"#
+        );
+        let reply = exchange_with(
+            port,
+            "POST",
+            "/mcp",
+            Some(&bearer),
+            &[("MCP-Protocol-Version", LEGACY)],
+            body.as_bytes(),
+            Duration::from_secs(60),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.body_text());
+        let response: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_valid(LEGACY, "JSONRPCResultResponse", &response);
+        assert_eq!(response["id"], u64::MAX);
+        let result = &response["result"];
+        assert_valid(LEGACY, "CallToolResult", result);
+        let text: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, result["structuredContent"]);
+        result.clone()
+    };
+    for tool in ["set_preview", "set"] {
+        for invalid in [
+            "18446744073709551617",
+            r#"{"nested":[-9223372036854775809]}"#,
+        ] {
+            let result = send(tool, invalid);
+            assert_eq!(result["isError"], true, "{result}");
+            let error = &result["structuredContent"]["error"];
+            assert_eq!(error["detail"]["code"], "serve/bad-request", "{error}");
+            assert!(
+                error.to_string().contains("signed 64-bit") && error.to_string().contains("quote"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+    let result = send("set_preview", r#"[-0,-0.0,1e0,"18446744073709551617"]"#);
+    let plan = resolved_plan(&result["structuredContent"]).unwrap();
+    assert_eq!(
+        plan["operations"][0]["fields"]["value"].to_string(),
+        r#"[0,-0.0,1.0,"18446744073709551617"]"#
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let result = send("set", "-0");
+    assert_ne!(result["isError"], true, "{result}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        b"---\nstatus: 0\n---\n# Alpha\n\nalpha body, see [[beta]]\n"
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 /// **A forecast is labelled a forecast in both channels.** Every preview
 /// tool's result names its forecast as one, under the `forecast` key the wire
 /// report carries, in `structuredContent` and in the text block alike, and

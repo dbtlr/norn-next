@@ -1861,7 +1861,14 @@ mod schema {
                 "a value is tagged: {schema}"
             );
             let description = schema["description"].as_str().expect("a description");
-            for promise in ["finite", "order", "each key once"] {
+            for promise in [
+                "finite",
+                "order",
+                "each key once",
+                "signed 64-bit",
+                "fraction",
+                "exponent",
+            ] {
                 assert!(description.contains(promise), "{description}");
             }
         }
@@ -10460,7 +10467,7 @@ mod round_trip {
         }
     }
 
-    /// AuthoredValue preserves map key order, distinguishes integers from floats, and rejects non-finite floats, u64>i64::MAX, and duplicate keys at any depth.
+    /// AuthoredValue preserves map key order, distinguishes integers from floats, and rejects non-finite floats and duplicate keys at any depth.
     #[test]
     fn authored_value_float_integer_order_and_duplicate_key_boundaries() {
         // a_written_value_is_the_plain_value_of_its_shape
@@ -10539,21 +10546,144 @@ mod round_trip {
                 Err(norn_wire::DuplicateKey("a".to_string()))
             );
         }
-        // an_integer_beyond_the_signed_range_is_refused_or_read_as_a_float
-        {
-            assert!(authored_value("9223372036854775808").is_err());
-            assert!(authored_value("18446744073709551615").is_err());
-            for (json, float) in [
-                ("18446744073709551616", 18_446_744_073_709_551_616.0),
-                ("-9223372036854775809", -9_223_372_036_854_775_809.0),
+    }
+
+    #[test]
+    fn authored_json_numbers_follow_their_spelling_before_rounding() {
+        for (json, integer) in [
+            ("-9223372036854775808", i64::MIN),
+            ("-9223372036854775807", i64::MIN + 1),
+            ("-0", 0),
+            ("9223372036854775806", i64::MAX - 1),
+            ("9223372036854775807", i64::MAX),
+        ] {
+            assert_eq!(
+                authored_value(json),
+                Ok(AuthoredValue::Integer(integer)),
+                "{json}"
+            );
+        }
+        for digits in [
+            "-9223372036854775810",
+            "-9223372036854775809",
+            "9223372036854775808",
+            "18446744073709551614",
+            "18446744073709551615",
+            "18446744073709551616",
+            "18446744073709551617",
+            &"9".repeat(400),
+        ] {
+            for json in [
+                digits.to_owned(),
+                format!(r#"{{"nested":[0,{{"id":{digits}}}]}}"#),
             ] {
-                assert_eq!(
-                    authored_value(json).expect(json),
-                    AuthoredValue::float(float).unwrap(),
-                    "{json}"
+                let error = authored_value(&json).expect_err(&json);
+                assert!(
+                    error.contains("signed 64-bit") && error.contains("quote"),
+                    "{error}"
                 );
             }
+            assert_eq!(
+                authored_value(&format!(r#""{digits}""#)),
+                Ok(AuthoredValue::string(digits))
+            );
         }
+        let json =
+            r#"{"z":[-0,-0.0,1e0,-0E+3,18446744073709551616.0],"a":"\"-0 18446744073709551617"}"#;
+        assert_eq!(
+            wire(&authored_value(json).unwrap()),
+            r#"{"z":[0,-0.0,1.0,-0.0,1.8446744073709552e+19],"a":"\"-0 18446744073709551617"}"#
+        );
+        assert!(authored_value("1e400").is_err());
+    }
+
+    #[test]
+    fn authored_numbers_keep_typed_and_yaml_inputs() {
+        let typed: F64Deserializer<ValueError> = 1.0.into_deserializer();
+        assert_eq!(
+            AuthoredValue::deserialize(typed).unwrap(),
+            AuthoredValue::float(1.0).unwrap()
+        );
+
+        let fields = [
+            ("change", "set"),
+            ("field", "x"),
+            ("value", "18446744073709551617"),
+        ];
+        let typed = serde::de::value::MapDeserializer::<_, ValueError>::new(fields.into_iter());
+        assert_eq!(
+            FieldChange::deserialize(typed).unwrap(),
+            FieldChange::set("x", AuthoredValue::string("18446744073709551617"))
+        );
+
+        let yaml = "z: [-2, 1.0, -0.0]\na: '18446744073709551617'\n";
+        let map: ValueMap = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(
+            wire(&map),
+            r#"{"z":[-2,1.0,-0.0],"a":"18446744073709551617"}"#
+        );
+        let condition: AuthorCondition = serde_yaml::from_str(
+            "condition: expected_value\npath: a.md\nfield: x\nexpect: {state: present, value: 1.0}",
+        )
+        .unwrap();
+        assert_eq!(
+            condition,
+            AuthorCondition::expected_value(
+                path("a.md"),
+                "x",
+                ExpectedField::present(AuthoredValue::float(1.0).unwrap())
+            )
+        );
+        let deep = format!("{}-0{}", "[".repeat(200), "]".repeat(200));
+        assert!(authored_value(&deep).is_err());
+    }
+
+    #[test]
+    fn a_raw_value_marker_in_authored_data_is_never_interpreted_as_a_number() {
+        // Some serde_json versions refuse the marker as the first key of a
+        // raw object. Propagate that refusal or preserve the literal map.
+        let first = r#"{"$serde_json::private::RawValue":"18446744073709551617","a":-0.0}"#;
+        let expected = serde_json::from_str::<&serde_json::value::RawValue>(first)
+            .map(|_| first.to_owned())
+            .map_err(|error| error.to_string());
+        assert_eq!(authored_value(first).map(|value| wire(&value)), expected);
+
+        let other = r#"{"a":-0.0,"$serde_json::private::RawValue":"18446744073709551617"}"#;
+        assert_eq!(wire(&authored_value(other).unwrap()), other);
+    }
+
+    #[test]
+    fn authored_json_in_tagged_changes_and_conditions_keeps_number_spelling() {
+        fn check<T: DeserializeOwned + Serialize>(template: &str) {
+            let input = |value: &str| template.replace("VALUE", value);
+            let read = |value: &str| serde_json::from_str::<T>(&input(value));
+            let value = read("[-0,-0.0,1e0]").unwrap();
+            assert!(wire(&value).contains("[0,-0.0,1.0]"), "{}", wire(&value));
+            for invalid in ["18446744073709551617", r#"{"k":[-9223372036854775809]}"#] {
+                let error = read(invalid).err().expect("integer overflow").to_string();
+                assert!(
+                    error.contains("signed 64-bit") && error.contains("quote"),
+                    "{error}"
+                );
+            }
+            assert!(read(r#"{"a":0,"a":1}"#).is_err());
+        }
+        for change in ["set", "push", "pop"] {
+            check::<FieldChange>(&format!(
+                r#"{{"value":VALUE,"field":"f","change":"{change}"}}"#
+            ));
+        }
+        check::<ExpectedField>(r#"{"value":VALUE,"state":"present"}"#);
+        check::<AuthorCondition>(
+            r#"{"expect":{"value":VALUE,"state":"present"},"field":"f","path":"a.md","condition":"expected_value"}"#,
+        );
+        check::<NewParams>(
+            r#"{"vault":{"by":"name","name":"notes"},"mode":"apply","fields":{"f":VALUE}}"#,
+        );
+        check::<Operation>(r#"{"fields":{"fields":{"f":VALUE}},"kind":"create_by_rule"}"#);
+        check::<Operation>(
+            r#"{"fields":{"path":"a.md","field":"f","value":VALUE},"kind":"set_frontmatter"}"#,
+        );
     }
 
     /// WriteTarget exclusivity/non-empty `where`, cascades, control-file isolation, unexpanded target faults, and forced violation reporting.

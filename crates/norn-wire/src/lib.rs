@@ -193,7 +193,8 @@
 //!   [`RootIdentity`], [`OperationId`] and [`Score`] refuse a string outside
 //!   their grammar, [`FiniteFloat`] refuses `NaN` and an infinity,
 //!   [`AuthoredValue`] and [`ValueMap`] read any plain value through that same
-//!   refusal and refuse a map key written twice,
+//!   refusal, check JSON integer spelling against the signed 64-bit range
+//!   and refuse a map key written twice,
 //!   [`RungSet`] refuses a ladder that runs no rung, [`RegistrySanity`]
 //!   refuses a problem list that names no problem and [`NameSet`] refuses a
 //!   name list naming fewer than two distinct names, and five shapes refuse a
@@ -229,8 +230,9 @@
 //!   tag names is built. Neither plan read holds what it reads in a buffer: a
 //!   buffer keeps the last of two values written for one key where the derive
 //!   refuses the second, so a plan read inside a request would read otherwise
-//!   than the plan alone. The cursor's rendering is the one runtime use of
-//!   `serde_json` here, and it is in no signature. The plan tags
+//!   than the plan alone. Runtime uses of `serde_json` include rendering
+//!   cursors and reading the original JSON text of authored values, changes
+//!   and conditions to check integer spelling before conversion. The plan tags
 //!   [`OperationsTag`] and [`ResolvedTag`] are written by hand on both sides
 //!   too: each is a zero-sized marker, written as its constant and read as a
 //!   one-member vocabulary that refuses any other value.
@@ -253,7 +255,7 @@
 //!   [`MoveParams`] advertises the private shape it is read through, its two
 //!   ends the paths they are written as;
 //!   [`AuthoredValue`] and [`ValueMap`] are a tree of plain values, stating in
-//!   words the finiteness and single keys JSON Schema cannot;
+//!   words the number spellings, finiteness and single keys JSON Schema cannot;
 //!   [`FiniteFloat`] is a number;
 //!   [`PlanDocument`] is one of the two plan types, each advertising
 //!   its own tag, and the tags [`OperationsTag`] and [`ResolvedTag`] are each

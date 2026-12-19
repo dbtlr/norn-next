@@ -190,6 +190,187 @@ fn apply_preserves_the_returned_plan_including_map_order_number_types_and_regist
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+const OVERFLOWING_PLAN: &str = r#"{"plan":"operations","vault":{"by":"name","name":"notes"},"operations":[
+        {"kind":"create_document","fields":{"path":"first.md","content":"first"}},
+        {"kind":"set_frontmatter","fields":{"path":"alpha.md","field":"id","value":[{"n":18446744073709551617}]}}
+    ]}"#;
+
+#[test]
+fn authored_json_overflow_is_a_usage_error_before_dispatch() {
+    use norn_testkit::process::{Run, RunStatus};
+    let (fixture, served, port, bearer) = host("cli-authored-json", "");
+    let root = a_vault(&fixture, "notes");
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let original = std::fs::read(root.join("alpha.md")).unwrap();
+    let plan = OVERFLOWING_PLAN;
+    std::fs::write(fixture.sandbox.work_dir().join("bad.json"), plan).unwrap();
+    let condition = r#"{"condition":"expected_value","path":"alpha.md","field":"status","expect":{"state":"present","value":-9223372036854775809}}"#;
+
+    #[cfg(feature = "counters")]
+    let before = counted::counters(port, &bearer);
+    for mode in ["--dry-run", "--yes"] {
+        for args in [
+            &["set", "alpha.md", "--set-json", "id=18446744073709551616"][..],
+            &["set", "alpha.md", "--push", "tags=[-9223372036854775809]"],
+            &["set", "alpha.md", "--pop", "tags=9223372036854775808"],
+            &["set", "alpha.md", "--set", "x=y", "--condition", condition],
+            &["new", "--set-json", r#"data={"id":18446744073709551617}"#],
+            &["apply", "bad.json"],
+        ] {
+            let out = cli(
+                &fixture,
+                port,
+                &[args, &["--vault", "notes", mode]].concat(),
+                2,
+            );
+            let error = out.stderr_text();
+            assert!(
+                error.contains("signed 64-bit") && error.contains("quote"),
+                "{args:?}: {error}"
+            );
+        }
+        let out = Run::new(&fixture.sandbox, "/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s' "$1" | "$2" apply - --port "$3" "$4""#,
+                "sh",
+                plan,
+            ])
+            .arg(&fixture.binary)
+            .arg(port.to_string())
+            .arg(mode)
+            .wait()
+            .unwrap();
+        assert_eq!(out.status, RunStatus::Exited(2), "{}", out.stderr_text());
+        assert!(
+            out.stderr_text().contains("signed 64-bit"),
+            "{}",
+            out.stderr_text()
+        );
+        assert_eq!(std::fs::read(root.join("alpha.md")).unwrap(), original);
+        assert!(!root.join("first.md").exists());
+    }
+    #[cfg(feature = "counters")]
+    assert_eq!(
+        counted::delta(
+            &before,
+            &counted::counters(port, &bearer),
+            "serve.dispatches"
+        ),
+        0
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn authored_json_round_trips_through_a_preview_and_refuses_an_edited_resolved_plan() {
+    let (fixture, served, port, bearer) = host("wire-authored-json", "");
+    let root = a_vault(&fixture, "notes");
+    let path = root.join("alpha.md");
+    std::fs::write(&path, "# Alpha\n").unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let preview = cli(
+        &fixture,
+        port,
+        &[
+            "set",
+            "alpha.md",
+            "--vault",
+            "notes",
+            "--dry-run",
+            "--format",
+            "json",
+            "--set-json",
+            "low=-9223372036854775808",
+            "--set-json",
+            "high=9223372036854775807",
+            "--set-json",
+            "zero=-0",
+            "--set-json",
+            "float=-0.0",
+            "--set-json",
+            "exponent=1e0",
+            "--set-json",
+            r#"id="18446744073709551617""#,
+        ],
+        0,
+    );
+    let answer: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let plan = &answer["report"]["plan"];
+    let values: Vec<_> = plan["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| op["fields"]["value"].to_string())
+        .collect();
+    assert_eq!(
+        values,
+        [
+            "-9223372036854775808",
+            "9223372036854775807",
+            "0",
+            "-0.0",
+            "1.0",
+            r#""18446744073709551617""#
+        ]
+    );
+    let edited = plan
+        .to_string()
+        .replace(r#""18446744073709551617""#, "18446744073709551617");
+    std::fs::write(fixture.sandbox.work_dir().join("edited.json"), &edited).unwrap();
+    let set = r#""vault":{"by":"name","name":"notes"},"path":"alpha.md","changes":[
+        {"change":"set","field":"a","value":0},
+        {"change":"push","field":"ids","value":[18446744073709551616]}
+    ]"#;
+    let new = r#""vault":{"by":"name","name":"notes"},"fields":{"id":-9223372036854775809}"#;
+    let authored = format!(r#""plan":{OVERFLOWING_PLAN}"#);
+    let resolved = format!(r#""plan":{edited}"#);
+    for (mode, flag) in [("preview", "--dry-run"), ("apply", "--yes")] {
+        let error = cli(&fixture, port, &["apply", "edited.json", flag], 2).stderr_text();
+        assert!(error.contains("signed 64-bit"), "{error}");
+        for (verb, fields) in [
+            ("set", set),
+            ("new", new),
+            ("apply", &authored),
+            ("apply", &resolved),
+        ] {
+            let body = format!(r#"{{"mode":"{mode}",{fields}}}"#);
+            let reply = exchange(
+                port,
+                "POST",
+                &format!("/v1/wire/{verb}"),
+                Some(&bearer),
+                body.as_bytes(),
+            );
+            let message = reply.body_text();
+            assert_eq!(
+                (reply.status, reply.code().as_str()),
+                (400, "serve/bad-request"),
+                "{message}"
+            );
+            assert!(
+                message.contains("signed 64-bit") && message.contains("quote"),
+                "{message}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"# Alpha\n");
+            assert!(!root.join("first.md").exists());
+        }
+    }
+    let reply = call::<ApplyParams>(
+        port,
+        &bearer,
+        Verb::Apply,
+        &json!({"mode":"apply","plan":plan}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
+    assert_eq!(json_of(&reply)["report"]["plan"], *plan);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "---\nlow: -9223372036854775808\nhigh: 9223372036854775807\nzero: 0\nfloat: -0.0\nexponent: 1.0\nid: '18446744073709551617'\n---\n# Alpha\n"
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 #[test]
 fn a_recovery_forecast_names_the_targets_already_at_their_after_state() {
     let (fixture, served, port, bearer) = host("cli-already-landed", "");

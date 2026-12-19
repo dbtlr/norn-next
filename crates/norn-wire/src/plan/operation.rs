@@ -14,8 +14,8 @@
 //! object is read by the derive into a private shape that refuses unknown
 //! keys, whose `fields` is one private shape holding every field any kind
 //! names; the kind then takes the fields it names, and refuses one it lacks
-//! and one it does not take. Nothing is buffered: the derive reads every key
-//! once, in whatever order it is written, so an object whose `fields` precedes
+//! and one it does not take. The derive reads the operation's keys in whatever
+//! order they are written, so an object whose `fields` precedes
 //! its `kind` reads, a key written twice is refused at every level, and a plan
 //! read in any format reads the same inside a request as alone.
 //!
@@ -135,7 +135,7 @@ use crate::document::{DocumentPath, LinkFamily, written_protocol};
 use crate::plan::backlinks::Backlinks;
 use crate::plan::forecast::FolderPath;
 use crate::plan::hash::ContentHash;
-use crate::plan::value::{AuthoredValue, ValueMap, Variables};
+use crate::plan::value::{AuthoredInput, AuthoredValue, ValueMap, Variables};
 use crate::plan::write_target::{WriteTarget, settle_flattened_target};
 use crate::predicate::Predicate;
 use crate::reload::ControlFile;
@@ -993,7 +993,7 @@ impl<'de> Deserialize<'de> for LinkRewrite {
 ///
 /// On the wire a condition is an object tagged `condition`:
 /// `{"condition":"content_hash","path":"notes/a.md","hash":"sha256:…"}`.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "condition", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuthorCondition {
     /// The file at the path holds exactly the bytes with this hash. On a file
@@ -1016,6 +1016,36 @@ pub enum AuthorCondition {
         /// What the field held: absent, or present with its value.
         expect: ExpectedField,
     },
+}
+
+impl<'de> Deserialize<'de> for AuthorCondition {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::read_tagged(deserializer)
+    }
+}
+
+impl AuthoredInput for AuthorCondition {
+    fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "AuthorCondition",
+            tag = "condition",
+            rename_all = "snake_case",
+            deny_unknown_fields
+        )]
+        enum Typed {
+            ContentHash {
+                path: DocumentPath,
+                hash: ContentHash,
+            },
+            ExpectedValue {
+                path: DocumentPath,
+                field: String,
+                expect: ExpectedField,
+            },
+        }
+        Typed::deserialize(deserializer)
+    }
 }
 
 impl AuthorCondition {
@@ -1044,7 +1074,7 @@ impl AuthorCondition {
 /// On the wire an observation is an object tagged `state`, as a file state
 /// is: `{"state":"absent"}`, `{"state":"present","value":"draft"}`. A field
 /// holding null is present with the value `null`, never absent.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExpectedField {
     /// The document does not carry the field.
@@ -1054,6 +1084,29 @@ pub enum ExpectedField {
         /// The value the field holds.
         value: AuthoredValue,
     },
+}
+
+impl<'de> Deserialize<'de> for ExpectedField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::read_tagged(deserializer)
+    }
+}
+
+impl AuthoredInput for ExpectedField {
+    fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "ExpectedField",
+            tag = "state",
+            rename_all = "snake_case",
+            deny_unknown_fields
+        )]
+        enum Typed {
+            Absent {},
+            Present { value: AuthoredValue },
+        }
+        Typed::deserialize(deserializer)
+    }
 }
 
 impl ExpectedField {
