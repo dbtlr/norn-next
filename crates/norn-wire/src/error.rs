@@ -342,6 +342,11 @@ impl ReadFailure {
     }
 }
 
+// A new code needs an arm in this crate's test helper `a_detail`, whose match
+// has no wildcard, so the crate's tests stop compiling without one; and a
+// representative detail in `norn-serve`'s `http/tests/wire.rs`, the only test
+// that walks `ReasonCode::ALL` to the code's status on the wire. (A plain
+// comment: the doc comment below is published as the JSON Schema description.)
 /// The code a refusal is filed under.
 ///
 /// A code is a flat namespaced string — `namespace/what-happened` — and the

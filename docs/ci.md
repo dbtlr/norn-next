@@ -65,6 +65,15 @@ dependency graph separately from the four `line-tables-only` jobs; setting
 `CARGO_PROFILE_TEST_DEBUG=line-tables-only` in the caller shell shares the
 non-SQLite third-party crates between them).
 
+Per-package profile overrides are passed as a `--config` flag, because Cargo
+does not read `profile.<name>.package.<name>` settings from environment
+variables. Confirm a build-configuration change in the verbose (`-v`) output
+of the same cargo command the lane runs, so the test profile and test-only
+dependencies are covered: tests pass whether or not the override applied. A job with a different build
+configuration needs its own `rust-cache` key, because the action does not save
+after an exact-key restore, so a shared key recompiles the changed objects on
+every run.
+
 The macOS PR job (`platform`) runs `folding_cost`, whose `build_subject` guard
 refuses `CARGO_PROFILE_*` variables and optimization flags, so it keeps
 opt-level 0 and instead sets `RUSTFLAGS: -C debuginfo=line-tables-only` (which
@@ -466,3 +475,10 @@ The suites that build their sandbox under `CARGO_TARGET_TMPDIR` (`lockdown`,
 `watch::observation_tests` unit tests, which build under `target/guard-scratch`,
 stay on the checkout's volume. The reverse case is already provisioned: `norn-testkit`'s `volume` module mounts
 a case-insensitive HFS+ RAM disk for cases stated only over a folding volume.
+
+On macOS the temporary directory is reached through a link (`/var` links to
+`/private/var`), so a test that records a root as spelled under `TMPDIR` fails
+where production records the canonical spelling. To reproduce such a failure
+on Linux, set `TMPDIR` to a symbolic link to a real directory. A production
+test that fails only under this simulation and passes on hosted macOS is an
+artifact of the simulation.

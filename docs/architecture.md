@@ -184,7 +184,9 @@ never require a second parser in the database.
 The [architecture gate](../crates/norn-testkit/tests/architecture.rs)
 checks this table against Cargo’s direct **normal dependencies** between
 workspace crates. Development dependencies are outside the table. Build
-dependencies between members are forbidden.
+dependencies between members are forbidden. Third-party crates are outside
+the table too; the comment above a crate's entry in the depending member's
+`Cargo.toml` says why that member needs it.
 
 Review still decides whether a crate uses its access for the intended
 purpose. The host directs changes to the main store. The semantic engine
