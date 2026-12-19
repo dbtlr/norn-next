@@ -246,6 +246,144 @@ fn a_same_build_restart_runs_no_guard_and_writes_nothing() {
     assert_eq!(case.ledger_file(), Some(before));
 }
 
+/// The case's registration and `peers` more beside it, each a vault of one
+/// note.
+fn registrations(case: &Case, peers: usize) -> Vec<Registration> {
+    let mut all = vec![case.f.registration()];
+    for index in 0..peers {
+        let root = case.f.root.join(format!("peer-{index}"));
+        fs::create_dir_all(root.join(".norn")).unwrap();
+        fs::write(root.join("a.md"), format!("# Peer {index}\n")).unwrap();
+        all.push(Registration::new(
+            VaultName::new(format!("peer-{index}")).unwrap(),
+            VaultRoot::new(&root).unwrap(),
+        ));
+    }
+    all
+}
+
+/// Start a host serving as `build` over `registrations`, bring every one to
+/// `Ready`, and answer how many times it parsed the ledger.
+fn ledger_parses_warming(case: &Case, build: &str, registrations: &[Registration]) -> u64 {
+    let (host, _) = case.host_with(build, registrations.to_vec());
+    for registration in registrations {
+        ready(&host, &registration.name);
+    }
+    host.ops().evidence.read().ledger_parses
+}
+
+/// **A same-build restart parses the ledger once, whatever the number of
+/// registrations**: each attach after the first is answered by the snapshot
+/// the host holds, so warming every registration costs no ledger parse per
+/// attach.
+#[test]
+fn a_same_build_restart_parses_the_ledger_once_whatever_the_registration_count() {
+    for peers in [0, 3] {
+        let case = Case::new(&format!("transition-parse-restart-{peers}"));
+        let all = registrations(&case, peers);
+        ledger_parses_warming(&case, THIS, &all);
+        let before = case.ledger_file().expect("the first start recorded activations");
+        assert_eq!(
+            ledger_parses_warming(&case, THIS, &all),
+            1,
+            "a restart over {} registrations",
+            all.len()
+        );
+        assert_eq!(case.ledger_file(), Some(before), "the restart wrote nothing");
+    }
+}
+
+/// **A version change parses the ledger once, whatever the number of
+/// registrations**: every activation lands through the snapshot the host
+/// keeps current with its own writes, so warming all of them after the
+/// change parses the file once rather than once per attach and activation.
+#[test]
+fn a_version_change_parses_the_ledger_once_whatever_the_registration_count() {
+    for peers in [0, 3] {
+        let case = Case::new(&format!("transition-parse-change-{peers}"));
+        let all = registrations(&case, peers);
+        ledger_parses_warming(&case, OLD, &all);
+        assert_eq!(
+            ledger_parses_warming(&case, THIS, &all),
+            1,
+            "a version change over {} registrations",
+            all.len()
+        );
+        #[allow(clippy::disallowed_methods)] // The case reads the host's ledger.
+        let ledger = norn_config::transitions::read(&case.dirs).unwrap();
+        for registration in &all {
+            assert_eq!(
+                ledger.get(&registration.name).unwrap().activated.as_deref(),
+                Some(THIS),
+                "`{}` recorded this build's activation",
+                registration.name
+            );
+        }
+    }
+}
+
+/// **A preparation between two attaches is never lost, and a file changed
+/// by anything but the host is read again.** The host's own preparation,
+/// landing between two activations, survives the second; a record another
+/// writer puts in the file afterwards is what the next attach's guard reads
+/// — it runs for the build that record names — and what that attach's
+/// activation keeps, at one parse for the changed file.
+#[test]
+fn a_preparation_between_attaches_survives_and_an_outside_change_is_read_again() {
+    let case = Case::new("transition-parse-between");
+    let all = registrations(&case, 2);
+    let (prepared, peer, outside) = (&all[0], &all[1], &all[2]);
+    let (host, _) = case.host_with(THIS, all.clone());
+    ready(&host, &prepared.name);
+    host.transition_prepare(&request(vec![described(&case)]))
+        .unwrap();
+    let pending = case.record().unwrap().pending;
+    assert_eq!(pending.as_ref().map(|pending| pending.target.as_str()), Some(NEWER));
+    ready(&host, &peer.name);
+    assert_eq!(case.record().unwrap().pending, pending, "the preparation survived");
+
+    let parses = host.ops().evidence.read().ledger_parses;
+    let mut record = Record::new(outside.root.clone());
+    record.activated = Some(OLD.to_string());
+    record.pending = Some(pending_for(THIS, NEWER));
+    #[allow(clippy::disallowed_methods)] // The case plays a writer other than the host.
+    norn_config::transitions::mutate(&case.dirs, |ledger| {
+        ledger.insert(outside.name.clone(), record);
+        Ok(())
+    })
+    .unwrap();
+    ready(&host, &outside.name);
+    assert_eq!(
+        host.ops().guard_cost().registrations,
+        1,
+        "the guard read the record the outside writer left"
+    );
+    assert_eq!(host.ops().evidence.read().ledger_parses, parses + 1);
+
+    #[allow(clippy::disallowed_methods)] // The case reads the host's ledger.
+    let ledger = norn_config::transitions::read(&case.dirs).unwrap();
+    for registration in &all {
+        assert_eq!(
+            ledger.get(&registration.name).unwrap().activated.as_deref(),
+            Some(THIS)
+        );
+    }
+    assert_eq!(ledger.get(&prepared.name).unwrap().pending, pending);
+    assert_eq!(
+        ledger.get(&outside.name).unwrap().pending,
+        Some(pending_for(THIS, NEWER)),
+        "the outside record's preparation survived this build's activation"
+    );
+}
+
+/// A lossless transition prepared from `previous` for `target`.
+fn pending_for(previous: &str, target: &str) -> Pending {
+    Pending {
+        class: Compatibility::LosslessWork,
+        ..pending(previous, target, None)
+    }
+}
+
 /// **A new registration attaches as it always has** — no record and no
 /// derived state, so no guard — and records its activation.
 #[test]
@@ -844,8 +982,9 @@ fn a_serving_host_prepares_from_its_own_build() {
 #[test]
 fn the_stopped_step_prepares_from_the_recorded_build_or_an_unknown_one() {
     let case = Case::new("prepare-stopped");
+    let ledger = crate::transition::HostLedger::new(case.dirs.clone(), Arc::default());
     let receipt = crate::transition::prepare(
-        &case.dirs,
+        &ledger,
         &[case.f.registration()],
         None,
         &request(vec![described(&case)]),
@@ -859,7 +998,7 @@ fn the_stopped_step_prepares_from_the_recorded_build_or_an_unknown_one() {
 
     case.arrange(|record| record.activated = Some(OLD.to_string()));
     let receipt = crate::transition::prepare(
-        &case.dirs,
+        &ledger,
         &[case.f.registration()],
         None,
         &request(vec![described(&case)]),

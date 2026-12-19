@@ -101,7 +101,7 @@ use toml::{Table, Value};
 use crate::ConfigDirs;
 use crate::document::{self, Document};
 use crate::error::{ConfigError, corrupt};
-use crate::file::{self, Sensitivity, Stored};
+use crate::file::{self, Fingerprint, Sensitivity, Stored};
 
 /// The key of the table holding the tokens.
 const TOKENS_KEY: &str = "tokens";
@@ -422,50 +422,6 @@ pub fn mutate<T>(
     apply: impl FnOnce(&mut Tokens) -> Result<T, ConfigError>,
 ) -> Result<T, ConfigError> {
     stored(dirs).mutate(apply)
-}
-
-/// What is at the token file's name, as the serving side compares it from one
-/// request to the next: which file (device and inode), its size, and its
-/// modification and change times, each to the nanosecond.
-///
-/// Taken without following a link, so a link planted at the name is a change
-/// of fingerprint — and the read that follows refuses it. Two equal
-/// fingerprints are the same file in the same state only once the file's
-/// times have [settled](SETTLE_WINDOW): a filesystem stamps a write with a
-/// clock that ticks in milliseconds, so two writes inside one tick can leave
-/// equal fingerprints behind them.
-///
-/// Crate-private: the serving side and the dialer reach freshness only through
-/// [`WatchedTokens`], which is the one place a fingerprint is compared.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Fingerprint {
-    device: u64,
-    inode: u64,
-    size: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl Fingerprint {
-    fn of(metadata: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
-        Fingerprint {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            size: metadata.size(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        }
-    }
-
-    /// The later of the file's modification and change times, in nanoseconds
-    /// from the Unix epoch: the last moment the filesystem stamped on it.
-    fn latest_nanos(&self) -> i128 {
-        let nanos = |(seconds, nanoseconds): (i64, i64)| {
-            i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds)
-        };
-        nanos(self.modified).max(nanos(self.changed))
-    }
 }
 
 /// How long a token file's times must stand before the moment a fingerprint

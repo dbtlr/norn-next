@@ -201,4 +201,21 @@ pub mod transitions {
     ) -> Result<T, ConfigError> {
         norn_config::transitions::mutate(dirs, apply)
     }
+
+    #[allow(clippy::disallowed_methods)] // The ledger surface is this crate's own; here it is what a case holds.
+    pub fn read_held<'held>(
+        dirs: &ConfigDirs,
+        held: &'held mut norn_config::transitions::HeldLedger,
+    ) -> Result<(&'held Ledger, norn_config::transitions::Reading), ConfigError> {
+        norn_config::transitions::read_held(dirs, held)
+    }
+
+    #[allow(clippy::disallowed_methods)] // The ledger surface is this crate's own; here it is what a case holds.
+    pub fn mutate_held<T>(
+        dirs: &ConfigDirs,
+        held: &mut norn_config::transitions::HeldLedger,
+        apply: impl FnOnce(&mut Ledger) -> Result<T, ConfigError>,
+    ) -> Result<(T, norn_config::transitions::Mutation), ConfigError> {
+        norn_config::transitions::mutate_held(dirs, held, apply)
+    }
 }
