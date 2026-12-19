@@ -40,7 +40,10 @@ fn refusal_of(out: &Outcome) -> Value {
 
 /// Run the CLI until it exits other than with `host/entry-held` (24), which
 /// a rebuild meets while the host's own work on the vault winds down, and
-/// hold that exit to `exit`.
+/// hold that exit to `exit`. A JSON refusal carries the code. A human one
+/// carries no code, so it is known by the words the three refusals of a held
+/// registration share. A withdrawn entry's refusal has the same code and other
+/// words, and no call here meets one.
 fn cli_past_held(fixture: &Fixture, port: u16, args: &[&str], exit: i32) -> Outcome {
     let mut last = None;
     support::eventually("the vault to be free of held work", || {
@@ -49,8 +52,9 @@ fn cli_past_held(fixture: &Fixture, port: u16, args: &[&str], exit: i32) -> Outc
             .args(args)
             .wait()
             .unwrap();
+        let said = output.stderr_text();
         let held = output.status == RunStatus::Exited(24)
-            && output.stderr_text().contains("host/entry-held");
+            && (said.contains("host/entry-held") || said.contains("its registration stands"));
         last = Some(output);
         !held
     });
