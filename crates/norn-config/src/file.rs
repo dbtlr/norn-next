@@ -216,6 +216,54 @@ impl<S: Clone> Stored<S> {
         (self.load)(&self.path, Some(&bytes), self.sensitivity).map(Some)
     }
 
+    /// [`read`](Self::read), answered from `held` while the file at the name
+    /// is the one `held` was taken from, and whether the file's bytes were
+    /// read and parsed for it.
+    ///
+    /// The directory's privacy is demanded and the name's [`Fingerprint`]
+    /// taken on every call: the whole cost when they find what `held` was
+    /// taken from. Otherwise the file is read as [`read`](Self::read) reads
+    /// it, with the fingerprint taken before the read, and the reading
+    /// replaces `held`; an edit landing between the two differs from the
+    /// fingerprint held, so the next call reads again. A refusal of the
+    /// file's own contents leaves `held` empty, so nothing refused is ever
+    /// answered from it; a refused directory or a failed stat returns before
+    /// `held` is touched and keeps it, since the file itself is unchanged. Nothing at
+    /// the name is never held: it is asked about again on every call, and
+    /// parses nothing.
+    pub(crate) fn read_held<'held>(
+        &self,
+        held: &'held mut Option<Held<S>>,
+    ) -> Result<(&'held S, bool), ConfigError> {
+        let now = self.fingerprint_now()?;
+        let parsed = match held {
+            Some(reading) if reading.answers(now) => false,
+            _ => {
+                *held = None;
+                let bytes = read(&self.path, self.sensitivity, self.capped)?;
+                let value = (self.load)(&self.path, bytes.as_deref(), self.sensitivity)?;
+                let parsed = bytes.is_some();
+                *held = Some(Held {
+                    fingerprint: now,
+                    bytes,
+                    value,
+                });
+                parsed
+            }
+        };
+        let reading = held.as_ref().expect("held above");
+        Ok((&reading.value, parsed))
+    }
+
+    /// The privacy this file's reader demands of its directory, and then the
+    /// fingerprint at its name: `None` when nothing is there.
+    fn fingerprint_now(&self) -> Result<Option<Fingerprint>, ConfigError> {
+        if self.sensitivity.demands_privacy() {
+            demand_owner_only(parent_of(&self.path)?)?;
+        }
+        Ok(name_metadata(&self.path)?.map(|metadata| Fingerprint::of(&metadata)))
+    }
+
     /// Read the file, hand the reading to `apply`, and write back what `apply`
     /// leaves behind — all under one exclusive lock.
     ///
@@ -247,16 +295,57 @@ impl<S: Clone> Stored<S> {
         &self,
         apply: impl FnOnce(&mut S) -> Result<T, ConfigError>,
     ) -> Result<T, ConfigError> {
+        self.mutate_held(&mut None, apply)
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// [`mutate`](Self::mutate), starting from `held` where the file at the
+    /// name, under the lock, is the one `held` was taken from, and leaving in
+    /// `held` what the file holds when it returns; with whether the file's
+    /// bytes were read and parsed for it.
+    ///
+    /// Everything [`mutate`](Self::mutate) promises holds: the lock, the
+    /// refusals, no write for a change that changes nothing, the atomic and
+    /// durable replacement. Only the read is skipped, and only where the
+    /// fingerprint taken under the lock is the held one, so a write that
+    /// landed through this protocol since — a new inode at the name — is read
+    /// and its changes kept. After a write lands, `held` is what was written,
+    /// with the fingerprint taken under the lock after the rename. A failure
+    /// after the file is read, other than a refusal from `apply`, leaves
+    /// `held` empty, so the next call reads the file again; a failure to
+    /// enter, lock or stat the file returns before `held` is touched and
+    /// keeps it, since the file is unchanged.
+    pub(crate) fn mutate_held<T>(
+        &self,
+        held: &mut Option<Held<S>>,
+        apply: impl FnOnce(&mut S) -> Result<T, ConfigError>,
+    ) -> Result<(T, MutationCost), ConfigError> {
         let _reentry = Reentry::enter(&self.path)?;
         let _lock = lock(&self.path, self.sensitivity)?;
         sweep_temporaries(&self.path)?;
 
-        let bytes = read(&self.path, self.sensitivity, self.capped)?;
-        let mut state = (self.load)(&self.path, bytes.as_deref(), self.sensitivity)?;
+        let now = self.fingerprint_now()?;
+        let (bytes, mut state, parsed) = match held.take() {
+            Some(reading) if reading.answers(now) => (reading.bytes, reading.value, false),
+            _ => {
+                let bytes = read(&self.path, self.sensitivity, self.capped)?;
+                let state = (self.load)(&self.path, bytes.as_deref(), self.sensitivity)?;
+                let parsed = bytes.is_some();
+                (bytes, state, parsed)
+            }
+        };
         let read = state.clone();
-        let outcome = apply(&mut state)?;
+        let outcome = match apply(&mut state) {
+            Ok(outcome) => outcome,
+            Err(refusal) => {
+                *held = Some(Held::of(now, bytes, read));
+                return Err(refusal);
+            }
+        };
+        let cost = |written| MutationCost { parsed, written };
         if bytes.is_some() && (self.same)(&read, &state) {
-            return Ok(outcome);
+            *held = Some(Held::of(now, bytes, read));
+            return Ok((outcome, cost(false)));
         }
         let rendered = (self.render)(&mut state, &self.path)?;
         if self.capped && rendered.len() as u64 > READ_CAP {
@@ -273,10 +362,121 @@ impl<S: Clone> Stored<S> {
             // Writing them would replace the file with a copy of itself: a new
             // inode, a temporary file holding the same secrets, and a window
             // in which a crash leaves one behind — all of it for no change.
-            return Ok(outcome);
+            *held = Some(Held::of(now, bytes, state));
+            return Ok((outcome, cost(false)));
         }
         write_atomically(&self.path, rendered.as_bytes(), self.sensitivity)?;
-        Ok(outcome)
+        // Still under the lock, so no writer of this protocol can have
+        // replaced the file since the rename: what is at the name is what was
+        // written. A stat that cannot answer holds nothing.
+        if let Ok(Some(metadata)) = name_metadata(&self.path) {
+            *held = Some(Held::of(
+                Some(Fingerprint::of(&metadata)),
+                Some(rendered.into_bytes()),
+                state,
+            ));
+        }
+        Ok((outcome, cost(true)))
+    }
+}
+
+/// What one [`Stored::mutate_held`] cost the file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MutationCost {
+    /// Whether the file's bytes were read and parsed.
+    pub(crate) parsed: bool,
+    /// Whether a replacement was written: the mutation changed something.
+    pub(crate) written: bool,
+}
+
+/// What is at a machine file's name, as a holder compares it from one look
+/// to the next: which file (device and inode), its size, and its
+/// modification and change times, each to the nanosecond.
+///
+/// Taken without following a link, so a link planted at the name is a change
+/// of fingerprint — and the read that follows refuses it. A replacement
+/// through this module's write protocol is always a change of fingerprint:
+/// the new file is created while the old one still stands at the name, so it
+/// is another inode. Two equal fingerprints are otherwise the same file in the
+/// same state only once the file's times have settled: a filesystem stamps a
+/// write with a clock that ticks in milliseconds, so two writes made in place
+/// inside one tick, leaving the size as it was, can leave equal fingerprints
+/// behind them. The token file's holder reads a young fingerprint again
+/// ([`SETTLE_WINDOW`](crate::machine::tokens::SETTLE_WINDOW)); a [`Held`]
+/// reading declares that window instead.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Fingerprint {
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) size: u64,
+    pub(crate) modified: (i64, i64),
+    pub(crate) changed: (i64, i64),
+}
+
+impl Fingerprint {
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
+        Fingerprint {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+
+    /// The later of the file's modification and change times, in nanoseconds
+    /// from the Unix epoch: the last moment the filesystem stamped on it.
+    pub(crate) fn latest_nanos(&self) -> i128 {
+        let nanos = |(seconds, nanoseconds): (i64, i64)| {
+            i128::from(seconds) * 1_000_000_000 + i128::from(nanoseconds)
+        };
+        nanos(self.modified).max(nanos(self.changed))
+    }
+}
+
+/// One reading of a machine file kept between calls, with the fingerprint of
+/// the file it was taken from, so a later read or mutation that finds the
+/// same file at the name skips reading and parsing its bytes again
+/// ([`Stored::read_held`], [`Stored::mutate_held`]).
+///
+/// **For a file one process writes while it holds the reading.** Every write
+/// through this module's protocol, by any process, changes the fingerprint,
+/// so the holder reads it again. **Declared limit:** a write made in place
+/// rather than through the protocol — a hand edit by an editor that keeps the
+/// inode — inside one tick of the filesystem's clock after the file's last
+/// change, leaving its size as it was, can leave the fingerprint unchanged,
+/// and the holder answers from its reading until the next change. The token
+/// file closes that window with a settle window because another process
+/// writes it while a holder serves; a file whose holder is its only writer
+/// would pay a read per call for the window's length after each of its own
+/// writes, which is the cost a held reading exists to remove.
+#[derive(Debug)]
+pub(crate) struct Held<S> {
+    /// Taken before the bytes were read, or under the lock after this
+    /// process's own write landed.
+    fingerprint: Option<Fingerprint>,
+    /// The bytes the value was read from or rendered as, which a mutation
+    /// compares its rendering with; `None` where nothing stood at the name,
+    /// and a reading of nothing answers for nothing ([`Held::answers`]).
+    bytes: Option<Vec<u8>>,
+    value: S,
+}
+
+impl<S> Held<S> {
+    /// A reading of `bytes` as `value`, taken where `fingerprint` stood.
+    fn of(fingerprint: Option<Fingerprint>, bytes: Option<Vec<u8>>, value: S) -> Self {
+        Held {
+            fingerprint,
+            bytes,
+            value,
+        }
+    }
+
+    /// Whether this reading answers for the file whose fingerprint is `now`:
+    /// a file stands at the name, and it is the one this reading was taken
+    /// from.
+    fn answers(&self, now: Option<Fingerprint>) -> bool {
+        self.bytes.is_some() && now.is_some() && self.fingerprint == now
     }
 }
 

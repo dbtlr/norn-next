@@ -64,7 +64,7 @@ use toml::{Table, Value};
 
 use crate::document::{self, Document};
 use crate::error::{ConfigError, corrupt};
-use crate::file::{Sensitivity, Stored};
+use crate::file::{Held, Sensitivity, Stored};
 use crate::registry::{PollBackend, SchemaSource, VaultRoot};
 use crate::{ConfigDirs, VaultName};
 
@@ -270,12 +270,15 @@ impl Ledger {
         })
     }
 
+    /// The file's text for this ledger. The sub-tables rendered become the
+    /// ones each record is held with, so a ledger kept after its own write is
+    /// the ledger a read of that write would answer.
     fn render(&mut self, path: &Path) -> Result<String, ConfigError> {
         let mut section = Table::new();
         for (name, record) in &self.records {
-            let mut table = self.raw.get(name).cloned().unwrap_or_default();
-            write_record(&mut table, record);
-            section.insert(name.as_str().to_string(), Value::Table(table));
+            let table = self.raw.entry(name.clone()).or_default();
+            write_record(table, record);
+            section.insert(name.as_str().to_string(), Value::Table(table.clone()));
         }
         self.document.set_section(VAULTS_KEY, section);
         self.document.render(path)
@@ -479,6 +482,93 @@ fn stored(dirs: &ConfigDirs) -> Stored<Ledger> {
 /// documentation lists. An absent file reads as the empty ledger.
 pub fn read(dirs: &ConfigDirs) -> Result<Ledger, ConfigError> {
     stored(dirs).read()
+}
+
+/// The ledger as its one long-lived reader holds it between reads: the host
+/// that owns the file while it runs.
+///
+/// Holds the last reading [`read_held`] or [`mutate_held`] took, with the
+/// fingerprint of the file it came from: device, inode, size, and
+/// modification and change times. A call that finds the same file at the
+/// name answers from the reading and parses nothing; any other change to the
+/// file — every write through the locked mutation, by any process, lands at
+/// a new inode — is read again, and a refusal holds nothing.
+///
+/// **What it relies on.** While a host runs it is the ledger's only writer,
+/// so the reading stays current through the host's own writes, and a read
+/// per attach is one fingerprint rather than a parse of every record. A write
+/// made in place by hand inside one tick of the filesystem's clock, leaving
+/// the size as it was, can go unseen until the next change (the file
+/// module's declared limit).
+#[derive(Debug, Default)]
+pub struct HeldLedger {
+    held: Option<Held<Ledger>>,
+}
+
+/// Where a held read or mutation took the ledger from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reading {
+    /// The held reading answered: the file is the one it was taken from, or
+    /// nothing is at the name.
+    Held,
+    /// The file's bytes were read and parsed.
+    Parsed,
+}
+
+impl Reading {
+    fn of(parsed: bool) -> Self {
+        if parsed {
+            Reading::Parsed
+        } else {
+            Reading::Held
+        }
+    }
+}
+
+/// [`read`], answered from `held` while the ledger file is the one `held`
+/// was taken from ([`HeldLedger`]), with where the ledger was taken from.
+/// Refuses what [`read`] refuses. A refusal of the file's contents leaves
+/// `held` empty; a refused directory keeps it, since the file is unchanged.
+pub fn read_held<'held>(
+    dirs: &ConfigDirs,
+    held: &'held mut HeldLedger,
+) -> Result<(&'held Ledger, Reading), ConfigError> {
+    stored(dirs)
+        .read_held(&mut held.held)
+        .map(|(ledger, parsed)| (ledger, Reading::of(parsed)))
+}
+
+/// What one [`mutate_held`] cost the ledger file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mutation {
+    /// Where the ledger the mutation started from was taken from.
+    pub reading: Reading,
+    /// Whether a replacement was written; a mutation that changes nothing
+    /// writes none.
+    pub written: bool,
+}
+
+/// [`mutate`], starting from `held` where the ledger file under the lock is
+/// the one `held` was taken from, and leaving in `held` what the file holds
+/// afterwards, with what that cost the file. The lock, the refusals, the
+/// no-op rule and the atomic, durable replacement are [`mutate`]'s; only the
+/// read of an unchanged file is skipped.
+pub fn mutate_held<T>(
+    dirs: &ConfigDirs,
+    held: &mut HeldLedger,
+    apply: impl FnOnce(&mut Ledger) -> Result<T, ConfigError>,
+) -> Result<(T, Mutation), ConfigError> {
+    stored(dirs)
+        .mutate_held(&mut held.held, apply)
+        .map(|(outcome, cost)| {
+            (
+                outcome,
+                Mutation {
+                    reading: Reading::of(cost.parsed),
+                    written: cost.written,
+                },
+            )
+        })
 }
 
 /// Read the ledger, hand it to `apply`, and write back what `apply` leaves,

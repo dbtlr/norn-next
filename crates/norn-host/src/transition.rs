@@ -41,7 +41,9 @@
 //! **The ledger.** `transitions.toml` in the channel's config directory, beside the registry,
 //! mode `0600`, written through `norn-config`'s one locked mutation (its own
 //! `.transitions.toml.lock`, the atomic rename and both fsyncs) and read under the same 1 MiB
-//! cap. It carries `version = 1` and one table per registration name, `[vaults.<name>]`:
+//! cap. A running host keeps the ledger it last read or wrote, and parses the file again only
+//! when the file at the name is no longer that one ([`HostLedger`]). It carries `version = 1`
+//! and one table per registration name, `[vaults.<name>]`:
 //!
 //! | Key | Holds |
 //! |---|---|
@@ -70,7 +72,8 @@
 //!   which a build before the ledger wrote; or
 //! - a `pending` record names this build as its `target`.
 //!
-//! Otherwise the attach is an ordinary attach and costs one ledger read: a restart of the same
+//! Otherwise the attach is an ordinary attach and costs one look at the ledger, which the host
+//! answers from the ledger it holds unless the file has changed: a restart of the same
 //! build writes nothing, and a new registration, with no record and no derived state, attaches
 //! as it always has and records its activation. Only a version change triggers the guard. A
 //! model or engine change the user makes in the vault's own config, and a `vault set` of the
@@ -92,7 +95,7 @@
 //!
 //! Proceeding records the activation: once the main store has opened under this build, one
 //! ledger mutation sets `activated` to this build and refreshes the three registration fields
-//! and the root identity. The same mutation removes `pending` where its `target` is this build,
+//! and the root identity; activations that wait behind another's write share one mutation. The same mutation removes `pending` where its `target` is this build,
 //! or where neither its `target` nor its `previous` is this build, since a safe check by a
 //! third build supersedes it. A build equal to `pending.previous` never removes or rewrites
 //! `pending`, so a host that kept serving the old build cannot consume what was prepared for
@@ -227,6 +230,7 @@
 //! and carries a symbol lint.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use norn_config::transitions::{self, Consent, Ledger, Pending, Record};
 use norn_config::{ConfigDirs, ConfigError};
@@ -237,6 +241,7 @@ use norn_wire::{
 };
 
 use crate::Registration;
+use crate::evidence::JobEvidence;
 use crate::production::STORE_FILE;
 use crate::semantic::SIDECAR_FILE;
 
@@ -300,11 +305,226 @@ impl TransitionPark {
     }
 }
 
-/// The ledger as this host reads it: its records, or the park every
-/// registration takes when this build refuses it.
-pub(crate) fn read_ledger(dirs: &ConfigDirs) -> Result<Ledger, TransitionPark> {
-    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
-    transitions::read(dirs).map_err(|error| refused(dirs, &error))
+/// The transition ledger as one host reads and writes it: a parsed snapshot
+/// kept between calls, so an attach does not parse every record of the file.
+///
+/// **The host is the ledger's only writer while it runs.** Preparation with
+/// no host runs only under the channel's exclusive lock, which a running host
+/// holds, and a running host's preparation, activations, rebuilds,
+/// unregistrations and edits all write through this value. So the snapshot
+/// is kept current by the host's own writes ([`transitions::mutate_held`]),
+/// and every read and every mutation still compares the file's fingerprint
+/// first ([`transitions::HeldLedger`]): any other change to the file — a
+/// hand edit, a suite's arrangement, a write by anything else through the
+/// locked mutation — is read again, and a file this build refuses is refused
+/// as before. Every write still takes the ledger's lock, replaces the file
+/// atomically and fsyncs it.
+///
+/// **Activations wait for one another's writes and land together.** Every
+/// ledger write is a whole-file rewrite with two fsyncs, so attaches warming
+/// at once after a version change would otherwise queue one rewrite each
+/// behind the file's lock. An activation joins a queue instead; one waiting
+/// attach takes everything queued and lands it in one mutation, computing
+/// each record from the ledger as it stands under the lock, and every attach
+/// in it is answered with that write's outcome before it publishes
+/// ([`record_activation`]).
+///
+/// Each parse that ends in a reading the host keeps, and each replacement
+/// written, is counted in the host's account ([`JobEvidence`]'s
+/// `ledger_parses` and `ledger_writes`). A parse that ends in a refusal, or a
+/// mutation whose write fails, is not counted.
+pub(crate) struct HostLedger {
+    dirs: ConfigDirs,
+    /// Held across a whole read or mutation: the file's own lock serializes
+    /// writers anyway, and nothing done under it takes this one again.
+    held: Mutex<transitions::HeldLedger>,
+    activations: Mutex<Activations>,
+    /// Signalled whenever a batch of activations has an outcome.
+    landed: Condvar,
+    evidence: Arc<JobEvidence>,
+}
+
+/// One attach's activation, waiting to be written.
+struct Activation {
+    ticket: u64,
+    build: String,
+    registration: Registration,
+    identity: String,
+}
+
+/// The activations asked for and not yet answered.
+#[derive(Default)]
+struct Activations {
+    next_ticket: u64,
+    /// Asked for, and not yet taken by a writer.
+    waiting: Vec<Activation>,
+    /// Whether an attach is writing a batch now.
+    writing: bool,
+    /// The outcome of each ticket written, until its attach takes it.
+    outcomes: std::collections::HashMap<u64, Result<(), ConfigError>>,
+}
+
+/// The batch one attach is writing: where it does not answer every ticket in
+/// it — a panic in the write — dropping it answers each with a failure and
+/// lets the next attach write, so no waiting attach waits forever.
+struct Writing<'ledger> {
+    ledger: &'ledger HostLedger,
+    tickets: Vec<u64>,
+}
+
+impl Writing<'_> {
+    fn answer(mut self, outcome: &Result<(), ConfigError>) {
+        let tickets = std::mem::take(&mut self.tickets);
+        self.ledger.answer(tickets, outcome);
+    }
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        if !self.tickets.is_empty() {
+            let unfinished = Err(ConfigError::Io {
+                operation: "writing",
+                path: ledger_path(&self.ledger.dirs),
+                message: "the write of this activation did not complete".to_string(),
+            });
+            self.ledger
+                .answer(std::mem::take(&mut self.tickets), &unfinished);
+        }
+    }
+}
+
+impl HostLedger {
+    pub(crate) fn new(dirs: ConfigDirs, evidence: Arc<JobEvidence>) -> Self {
+        HostLedger {
+            dirs,
+            held: Mutex::default(),
+            activations: Mutex::default(),
+            landed: Condvar::new(),
+            evidence,
+        }
+    }
+
+    fn activations(&self) -> std::sync::MutexGuard<'_, Activations> {
+        self.activations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many activations wait for a writer.
+    #[cfg(test)]
+    fn queued(&self) -> usize {
+        self.activations().waiting.len()
+    }
+
+    /// Record `registration`'s activation by `build` at the root whose
+    /// identity is `identity`, with whatever else waits to be written, and
+    /// answer whether the write it landed in landed.
+    fn activate(
+        &self,
+        build: &str,
+        registration: &Registration,
+        identity: String,
+    ) -> Result<(), ConfigError> {
+        let mut queue = self.activations();
+        let ticket = queue.next_ticket;
+        queue.next_ticket += 1;
+        queue.waiting.push(Activation {
+            ticket,
+            build: build.to_owned(),
+            registration: registration.clone(),
+            identity,
+        });
+        loop {
+            if let Some(outcome) = queue.outcomes.remove(&ticket) {
+                return outcome;
+            }
+            if queue.writing {
+                queue = self
+                    .landed
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+            queue.writing = true;
+            let batch = std::mem::take(&mut queue.waiting);
+            drop(queue);
+            let writing = Writing {
+                ledger: self,
+                tickets: batch.iter().map(|activation| activation.ticket).collect(),
+            };
+            let outcome = self.mutate(|ledger| {
+                for activation in &batch {
+                    let name = &activation.registration.name;
+                    let next = activated(
+                        &activation.build,
+                        &activation.registration,
+                        ledger.get(name),
+                        &activation.identity,
+                    );
+                    ledger.insert(name.clone(), next);
+                }
+                Ok(())
+            });
+            writing.answer(&outcome);
+            queue = self.activations();
+        }
+    }
+
+    /// Answer each of `tickets` with `outcome`, and let the next waiting
+    /// attach write.
+    fn answer(&self, tickets: Vec<u64>, outcome: &Result<(), ConfigError>) {
+        let mut queue = self.activations();
+        queue.writing = false;
+        for ticket in tickets {
+            queue.outcomes.insert(ticket, outcome.clone());
+        }
+        drop(queue);
+        self.landed.notify_all();
+    }
+
+    /// The channel's directories, whose ledger this is.
+    pub(crate) fn dirs(&self) -> &ConfigDirs {
+        &self.dirs
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, transitions::HeldLedger> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn count(&self, reading: transitions::Reading) {
+        if reading == transitions::Reading::Parsed {
+            self.evidence.count_ledger_parse();
+        }
+    }
+
+    /// Answer `look` over the ledger as it stands, or the park every
+    /// registration takes when this build refuses it.
+    pub(crate) fn read<T>(&self, look: impl FnOnce(&Ledger) -> T) -> Result<T, TransitionPark> {
+        let mut held = self.held();
+        #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
+        let (ledger, reading) = transitions::read_held(&self.dirs, &mut held)
+            .map_err(|error| refused(&self.dirs, &error))?;
+        let answer = look(ledger);
+        self.count(reading);
+        Ok(answer)
+    }
+
+    /// One locked read-modify-write of the ledger, as
+    /// [`transitions::mutate`] makes it, from the snapshot where the file is
+    /// unchanged since the host last read or wrote it.
+    pub(crate) fn mutate<T>(
+        &self,
+        apply: impl FnOnce(&mut Ledger) -> Result<T, ConfigError>,
+    ) -> Result<T, ConfigError> {
+        let mut held = self.held();
+        #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
+        let (outcome, mutation) = transitions::mutate_held(&self.dirs, &mut held, apply)?;
+        self.count(mutation.reading);
+        if mutation.written {
+            self.evidence.count_ledger_write();
+        }
+        Ok(outcome)
+    }
 }
 
 pub(crate) fn ledger_path(dirs: &ConfigDirs) -> PathBuf {
@@ -428,13 +648,13 @@ pub struct VersionTransition {
 /// it fails over any. `Err` is the park the attach ends in. What the guard's
 /// judgment read is added to `cost`.
 pub(crate) fn guard(
-    dirs: &ConfigDirs,
+    ledger: &HostLedger,
     build: &str,
     registration: &Registration,
     cost: &mut CheckCost,
 ) -> Result<FirstUse, TransitionPark> {
-    let ledger = read_ledger(dirs)?;
-    let record = ledger.get(&registration.name).cloned();
+    let dirs = &ledger.dirs;
+    let record = ledger.read(|ledger| ledger.get(&registration.name).cloned())?;
     let derived = dirs.derived_dir(&registration.name);
     if !guard_runs(build, record.as_ref(), || holds_derived_state(&derived)) {
         return Ok(FirstUse {
@@ -562,7 +782,9 @@ fn removable(build: &str, pending: &Pending) -> bool {
 /// A restart of the same build over an unchanged registration writes
 /// nothing, and takes no lock. Otherwise one ledger mutation computes the
 /// activation from the record as it stands under the ledger's lock, so a
-/// record prepared meanwhile is judged as it is written.
+/// record prepared meanwhile is judged as it is written; activations asked
+/// for while another is being written share the next such mutation
+/// ([`HostLedger`]).
 ///
 /// **A mutation that does not land fails the attach**, answered as the
 /// words of the refusal, before anything publishes. The record is what says
@@ -571,7 +793,7 @@ fn removable(build: &str, pending: &Pending) -> bool {
 /// the state without its guard. The obligation stands, so the next attach
 /// judges the registration again once the ledger takes writes.
 pub(crate) fn record_activation(
-    dirs: &ConfigDirs,
+    ledger: &HostLedger,
     build: &str,
     registration: &Registration,
     first_use: &FirstUse,
@@ -582,23 +804,14 @@ pub(crate) fn record_activation(
     if first_use.record.as_ref() == Some(&next) {
         return Ok(());
     }
-    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
-    transitions::mutate(dirs, |ledger| {
-        let next = activated(
-            build,
-            registration,
-            ledger.get(&registration.name),
-            &identity,
-        );
-        ledger.insert(registration.name.clone(), next);
-        Ok(())
-    })
-    .map_err(|error| {
-        format!(
-            "the version change's activation could not be recorded in {}: {error}",
-            ledger_path(dirs).display()
-        )
-    })
+    ledger
+        .activate(build, registration, identity)
+        .map_err(|error| {
+            format!(
+                "the version change's activation could not be recorded in {}: {error}",
+                ledger_path(&ledger.dirs).display()
+            )
+        })
 }
 
 /// Remove an unregistered vault's record: its own ledger mutation, after the
@@ -609,9 +822,8 @@ pub(crate) fn record_activation(
 /// a later registration under the name with other fields does not match it,
 /// so its consent is void there, and one with the same fields meets the
 /// record as it was left.
-pub(crate) fn forget(dirs: &ConfigDirs, name: &VaultName, keep_state: bool) {
-    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
-    let _ = transitions::mutate(dirs, |ledger| {
+pub(crate) fn forget(ledger: &HostLedger, name: &VaultName, keep_state: bool) {
+    let _ = ledger.mutate(|ledger| {
         match ledger.get_mut(name) {
             Some(record) if keep_state => record.pending = None,
             _ => {
@@ -629,9 +841,8 @@ pub(crate) fn forget(dirs: &ConfigDirs, name: &VaultName, keep_state: bool) {
 /// the recorded fields voids the consent itself when its own write lands, and
 /// only where that write is refused too does the consent stand again, for the
 /// registration it was given for.
-pub(crate) fn amended(dirs: &ConfigDirs, registration: &Registration) {
-    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
-    let _ = transitions::mutate(dirs, |ledger| {
+pub(crate) fn amended(ledger: &HostLedger, registration: &Registration) {
+    let _ = ledger.mutate(|ledger| {
         if let Some(record) = ledger.get_mut(&registration.name) {
             record.root = registration.root.clone();
             record.schema_source = registration.schema_source.clone();
@@ -679,63 +890,64 @@ pub(crate) fn rebuild_meets_its_first_use(
 /// ordinary attach, and a record pending for a successor stays as prepared,
 /// since a build equal to its `previous` never rewrites it.
 pub(crate) fn consent_for_rebuild(
-    dirs: &ConfigDirs,
+    ledger: &HostLedger,
     build: &str,
     registration: &Registration,
     identity: norn_fs::Identity,
     discard: &str,
 ) -> Result<(), String> {
-    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
-    transitions::mutate(dirs, |ledger| {
-        let current = ledger.get(&registration.name);
-        if !guard_runs(build, current, || true) {
-            return Ok(());
-        }
-        let mut next = current
-            .cloned()
-            .unwrap_or_else(|| Record::new(registration.root.clone()));
-        if current.is_none_or(|record| !matches(record, registration)) {
-            next.root = registration.root.clone();
-            next.schema_source = registration.schema_source.clone();
-            next.poll_backend = registration.poll_backend;
-            next.root_identity = Some(identity_text(identity));
-        }
-        let previous = match &next.pending {
-            Some(pending) if pending.target == build => pending.previous.clone(),
-            _ => next.activated.clone(),
-        };
-        let direction = previous
-            .as_deref()
-            .map_or(TransitionDirection::Unknown, |previous| {
-                TransitionDirection::between(previous, build)
-            });
-        next.pending = Some(Pending {
-            previous,
-            target: build.to_owned(),
-            direction,
-            class: Compatibility::EmbeddingsDiscarded,
-            offline: false,
-            consent: Some(Consent {
-                target: build.to_owned(),
-                root_identity: identity_text(identity),
-                discard: discard.to_owned(),
-            }),
-        });
-        match ledger.get_mut(&registration.name) {
-            // In place, so keys this build does not model stay.
-            Some(record) => *record = next,
-            None => {
-                ledger.insert(registration.name.clone(), next);
+    let dirs = &ledger.dirs;
+    ledger
+        .mutate(|ledger| {
+            let current = ledger.get(&registration.name);
+            if !guard_runs(build, current, || true) {
+                return Ok(());
             }
-        }
-        Ok(())
-    })
-    .map_err(|error| {
-        format!(
-            "the approved regeneration could not be recorded in {}: {error}",
-            ledger_path(dirs).display()
-        )
-    })
+            let mut next = current
+                .cloned()
+                .unwrap_or_else(|| Record::new(registration.root.clone()));
+            if current.is_none_or(|record| !matches(record, registration)) {
+                next.root = registration.root.clone();
+                next.schema_source = registration.schema_source.clone();
+                next.poll_backend = registration.poll_backend;
+                next.root_identity = Some(identity_text(identity));
+            }
+            let previous = match &next.pending {
+                Some(pending) if pending.target == build => pending.previous.clone(),
+                _ => next.activated.clone(),
+            };
+            let direction = previous
+                .as_deref()
+                .map_or(TransitionDirection::Unknown, |previous| {
+                    TransitionDirection::between(previous, build)
+                });
+            next.pending = Some(Pending {
+                previous,
+                target: build.to_owned(),
+                direction,
+                class: Compatibility::EmbeddingsDiscarded,
+                offline: false,
+                consent: Some(Consent {
+                    target: build.to_owned(),
+                    root_identity: identity_text(identity),
+                    discard: discard.to_owned(),
+                }),
+            });
+            match ledger.get_mut(&registration.name) {
+                // In place, so keys this build does not model stay.
+                Some(record) => *record = next,
+                None => {
+                    ledger.insert(registration.name.clone(), next);
+                }
+            }
+            Ok(())
+        })
+        .map_err(|error| {
+            format!(
+                "the approved regeneration could not be recorded in {}: {error}",
+                ledger_path(dirs).display()
+            )
+        })
 }
 
 /// The wire's spelling of a root identity.
@@ -877,7 +1089,7 @@ fn offline_needs_approval(direction: TransitionDirection) -> bool {
 /// each such vault. Otherwise every record lands in one ledger mutation; a
 /// run that changes nothing, as an identical re-run does, writes nothing.
 pub(crate) fn prepare(
-    dirs: &ConfigDirs,
+    ledger: &HostLedger,
     standing: &[Registration],
     answering: Option<&str>,
     request: &TransitionRequest,
@@ -916,28 +1128,31 @@ pub(crate) fn prepare(
             Err(unapproved)
         }
     };
-    let read = read_ledger(dirs).map_err(TransitionPark::answer)?;
-    decide(&read).map_err(unapproved)?;
-    #[allow(clippy::disallowed_methods)] // The transition ledger is norn-host's.
-    let outcome = transitions::mutate(dirs, |ledger| {
-        let planned = match decide(ledger) {
-            Ok(planned) => planned,
-            Err(vaults) => return Ok(Err(vaults)),
-        };
-        let mut records = Vec::with_capacity(planned.len());
-        for (name, next, receipt) in planned {
-            match ledger.get_mut(&name) {
-                // In place, so keys this build does not model stay.
-                Some(record) => *record = next,
-                None => {
-                    ledger.insert(name, next);
+    ledger
+        .read(|read| decide(read).map(drop))
+        .map_err(TransitionPark::answer)?
+        .map_err(unapproved)?;
+    let dirs = &ledger.dirs;
+    let outcome = ledger
+        .mutate(|ledger| {
+            let planned = match decide(ledger) {
+                Ok(planned) => planned,
+                Err(vaults) => return Ok(Err(vaults)),
+            };
+            let mut records = Vec::with_capacity(planned.len());
+            for (name, next, receipt) in planned {
+                match ledger.get_mut(&name) {
+                    // In place, so keys this build does not model stay.
+                    Some(record) => *record = next,
+                    None => {
+                        ledger.insert(name, next);
+                    }
                 }
+                records.push(receipt);
             }
-            records.push(receipt);
-        }
-        Ok(Ok(records))
-    })
-    .map_err(|error| refused(dirs, &error).answer())?;
+            Ok(Ok(records))
+        })
+        .map_err(|error| refused(dirs, &error).answer())?;
     outcome
         .map(|records| TransitionReceipt::new(target, records))
         .map_err(unapproved)
@@ -982,7 +1197,9 @@ pub fn prepare_stopped(
         })?
         .into_entries()
         .collect();
-    prepare(dirs, &standing, None, request)
+    // No host runs, so no snapshot is kept beyond this one preparation.
+    let ledger = HostLedger::new(dirs.clone(), Arc::default());
+    prepare(&ledger, &standing, None, request)
 }
 
 /// The ledger as `vault status` and `doctor` report it, read once for a
@@ -993,10 +1210,10 @@ pub struct LedgerReading {
 }
 
 impl LedgerReading {
-    /// The ledger under `dirs`.
-    pub(crate) fn of(dirs: &ConfigDirs) -> Self {
+    /// The ledger as `ledger` reads it now.
+    pub(crate) fn of(ledger: &HostLedger) -> Self {
         LedgerReading {
-            read: Some(read_ledger(dirs)),
+            read: Some(ledger.read(Ledger::clone)),
         }
     }
 
@@ -1204,6 +1421,182 @@ mod tests {
         assert_eq!(fresh.activated.as_deref(), Some(THIS));
         assert_eq!(fresh.root_identity.as_deref(), Some("7:8"));
         assert_eq!(fresh.root, registration().root);
+    }
+
+    /// **Activations that wait behind a write land together**: while one
+    /// activation's write is held back, the activations queued behind it are
+    /// written in one more mutation, each attach is answered that its own
+    /// landed, and a record prepared for a successor in the file is judged
+    /// as it stands there, so it is kept.
+    #[test]
+    fn activations_waiting_behind_a_write_land_in_one_more_write() {
+        let scratch = norn_testkit::scratch::Scratch::new("ledger-group-commit");
+        let dirs = ConfigDirs::new(scratch.join("config"), scratch.join("data")).unwrap();
+        let named = |index: usize| {
+            Registration::new(
+                VaultName::new(format!("vault-{index}")).unwrap(),
+                VaultRoot::new(format!("/vaults/vault-{index}")).unwrap(),
+            )
+        };
+        let successor = pending(Some(THIS), NEWER, None);
+        #[allow(clippy::disallowed_methods)] // The case arranges the ledger.
+        transitions::mutate(&dirs, |ledger| {
+            let mut prepared = Record::new(named(3).root);
+            prepared.pending = Some(successor.clone());
+            ledger.insert(named(3).name, prepared);
+            Ok(())
+        })
+        .unwrap();
+        let evidence = Arc::new(crate::evidence::JobEvidence::default());
+        let ledger = HostLedger::new(dirs.clone(), Arc::clone(&evidence));
+        let fresh = FirstUse {
+            record: None,
+            notice: None,
+            offline: false,
+        };
+        let identity = norn_fs::Identity { dev: 1, ino: 2 };
+        std::thread::scope(|scope| {
+            // The first activation's write waits on the snapshot this case
+            // holds, so every later one queues behind it.
+            let held = ledger.held();
+            let attaches = (0..5)
+                .map(|index| {
+                    let (ledger, fresh) = (&ledger, &fresh);
+                    let registration = named(index);
+                    scope.spawn(move || {
+                        record_activation(ledger, THIS, &registration, fresh, identity)
+                    })
+                })
+                .collect::<Vec<_>>();
+            while ledger.queued() < 4 {
+                std::thread::yield_now();
+            }
+            drop(held);
+            for attach in attaches {
+                attach.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(
+            evidence.read().ledger_writes,
+            2,
+            "one write, and one for the rest"
+        );
+        #[allow(clippy::disallowed_methods)] // The case reads the ledger.
+        let written = transitions::read(&dirs).unwrap();
+        for index in 0..5 {
+            assert_eq!(
+                written
+                    .get(&named(index).name)
+                    .unwrap()
+                    .activated
+                    .as_deref(),
+                Some(THIS)
+            );
+        }
+        assert_eq!(
+            written.get(&named(3).name).unwrap().pending,
+            Some(successor)
+        );
+    }
+
+    /// **A measurement, not a check**: the ledger's cost of warming `count`
+    /// registrations through the real guard and activation, the attach's
+    /// two ledger acts, for a same-build restart and a version change, by
+    /// one attacher and by as many as a production host runs workers.
+    /// Run by hand in a release build:
+    /// `cargo test --release -p norn-host --lib ledger_warm_up_probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a release-build measurement, run by hand"]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_macros)] // A hand-run probe: it arranges roots and prints its measurement.
+    fn ledger_warm_up_probe() {
+        for count in [200, 1000] {
+            for (scenario, activated) in [("same-build restart", THIS), ("version change", OLD)] {
+                for attachers in [1, crate::production::WORKER_SLOTS] {
+                    let scratch = norn_testkit::scratch::Scratch::new("ledger-probe");
+                    let dirs =
+                        ConfigDirs::new(scratch.join("config"), scratch.join("data")).unwrap();
+                    let registrations = (0..count)
+                        .map(|index| {
+                            let root = scratch.join(format!("vaults/vault-{index:04}"));
+                            std::fs::create_dir_all(root.join(".norn")).unwrap();
+                            Registration::new(
+                                VaultName::new(format!("vault-{index:04}")).unwrap(),
+                                VaultRoot::new(&root).unwrap(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    transitions::mutate(&dirs, |ledger| {
+                        for registration in &registrations {
+                            let identity =
+                                norn_fs::readable_directory(registration.root.as_path()).unwrap();
+                            let mut record = Record::new(registration.root.clone());
+                            record.root_identity = Some(identity_text(identity));
+                            record.activated = Some(activated.to_string());
+                            ledger.insert(registration.name.clone(), record);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                    let bytes = std::fs::metadata(dirs.config_dir().join(LEDGER_FILE))
+                        .unwrap()
+                        .len();
+                    let evidence = Arc::new(crate::evidence::JobEvidence::default());
+                    let ledger = HostLedger::new(dirs.clone(), Arc::clone(&evidence));
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    let judged = std::sync::atomic::AtomicU64::new(0);
+                    let started = std::time::Instant::now();
+                    std::thread::scope(|scope| {
+                        for _ in 0..attachers {
+                            scope.spawn(|| {
+                                let mut cost = CheckCost::default();
+                                while let Some(registration) = registrations
+                                    .get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                                {
+                                    let first_use =
+                                        guard(&ledger, THIS, registration, &mut cost).unwrap();
+                                    let identity =
+                                        norn_fs::readable_directory(registration.root.as_path())
+                                            .unwrap();
+                                    record_activation(
+                                        &ledger,
+                                        THIS,
+                                        registration,
+                                        &first_use,
+                                        identity,
+                                    )
+                                    .unwrap();
+                                }
+                                judged.fetch_add(
+                                    cost.registrations,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            });
+                        }
+                    });
+                    let elapsed = started.elapsed();
+                    let read = evidence.read();
+                    #[allow(clippy::disallowed_methods)] // The probe checks what it measured.
+                    let written = transitions::read(&dirs).unwrap();
+                    assert!(
+                        registrations.iter().all(|registration| written
+                            .get(&registration.name)
+                            .and_then(|record| record.activated.as_deref())
+                            == Some(THIS)),
+                        "every activation landed"
+                    );
+                    println!(
+                        "probe count={count} scenario={scenario:?} attachers={attachers} \
+                         ledger_bytes={bytes} total_ms={:.1} per_attach_ms={:.3} \
+                         ledger_parses={} ledger_writes={} guard_judgments={}",
+                        elapsed.as_secs_f64() * 1e3,
+                        elapsed.as_secs_f64() * 1e3 / count as f64,
+                        read.ledger_parses,
+                        read.ledger_writes,
+                        judged.into_inner(),
+                    );
+                }
+            }
+        }
     }
 
     #[test]

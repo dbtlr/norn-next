@@ -354,6 +354,9 @@ pub struct ProductionEntryOps {
     /// What the first-use guard's judgments have read, summed over every
     /// attach the guard ran for: the installation check's own counts.
     guard_cost: Mutex<norn_wire::CheckCost>,
+    /// The transition ledger as this host reads and writes it: every attach,
+    /// activation, preparation, rebuild and status reading goes through it.
+    ledger: crate::transition::HostLedger,
     /// What a rebuild's judgments have read, summed over every rebuild and
     /// dry run: the installation check's own counts.
     rebuild_cost: Mutex<norn_wire::CheckCost>,
@@ -855,14 +858,16 @@ fn reader_unavailable(error: &StoreError) -> ReaderUnavailable {
 
 impl ProductionEntryOps {
     pub fn new(dirs: ConfigDirs, policy: ProductionPolicy) -> Self {
+        let evidence = Arc::new(JobEvidence::default());
         Self {
             cleanup_error: Arc::new(Mutex::new(FailureHistory::default())),
             #[cfg(feature = "induced-failure")]
             loading_probe: None,
             readers: norn_store::ReadBudget::new(policy.read_budget),
+            ledger: crate::transition::HostLedger::new(dirs.clone(), Arc::clone(&evidence)),
             dirs,
             policy,
-            evidence: Arc::new(JobEvidence::default()),
+            evidence,
             engine_config_receivers: Vec::new(),
             semantic: None,
             verifications: Arc::new(crate::verification::StoreVerifications::new(
@@ -2037,7 +2042,7 @@ impl ProductionEntryOps {
         let first_use = {
             let mut cost = norn_wire::CheckCost::default();
             let decided =
-                crate::transition::guard(&self.dirs, &self.build, registration, &mut cost);
+                crate::transition::guard(&self.ledger, &self.build, registration, &mut cost);
             let mut total = self
                 .guard_cost
                 .lock()
@@ -2132,7 +2137,7 @@ impl ProductionEntryOps {
         // the activation lands here, so a crash before it leaves the
         // obligation for the next attach's guard.
         crate::transition::record_activation(
-            &self.dirs,
+            &self.ledger,
             &self.build,
             registration,
             &first_use,
@@ -2923,7 +2928,7 @@ impl EntryOps for ProductionEntryOps {
     }
 
     fn transition_ledger(&self) -> crate::transition::LedgerReading {
-        crate::transition::LedgerReading::of(&self.dirs)
+        crate::transition::LedgerReading::of(&self.ledger)
     }
 
     fn prepare_transition(
@@ -2931,7 +2936,7 @@ impl EntryOps for ProductionEntryOps {
         standing: &[Registration],
         request: &norn_wire::TransitionRequest,
     ) -> Result<norn_wire::TransitionReceipt, norn_wire::ErrorEnvelope> {
-        crate::transition::prepare(&self.dirs, standing, Some(&self.build), request)
+        crate::transition::prepare(&self.ledger, standing, Some(&self.build), request)
     }
 
     /// A dry run, and the judgment a rebuild refuses by early, read the
@@ -2950,7 +2955,7 @@ impl EntryOps for ProductionEntryOps {
         let judge = |gate: bool| {
             let mut cost = norn_wire::CheckCost::default();
             let judged = crate::rebuild::judge(
-                &self.dirs,
+                &self.ledger,
                 &self.build,
                 registration,
                 approval,
@@ -2996,7 +3001,7 @@ impl EntryOps for ProductionEntryOps {
             .map_err(|refused| unrebuilt(name, &crate::refusal::store_refusal_told(&refused)))?;
         if let Some((identity, discard)) = &judged.consent {
             crate::transition::consent_for_rebuild(
-                &self.dirs,
+                &self.ledger,
                 &self.build,
                 registration,
                 *identity,
@@ -3368,7 +3373,7 @@ impl EntryOps for ProductionEntryOps {
             registry.remove(&registration.name);
         })?;
         // The registry change is made, so the name's record goes with it.
-        crate::transition::forget(&self.dirs, &registration.name, keep_state);
+        crate::transition::forget(&self.ledger, &registration.name, keep_state);
         Ok(())
     }
 
@@ -3412,7 +3417,7 @@ impl EntryOps for ProductionEntryOps {
         }
         // The registry change is made: the record follows it, and the consent
         // it carried was given for the registration as it stood.
-        crate::transition::amended(&self.dirs, amended);
+        crate::transition::amended(&self.ledger, amended);
         Ok(())
     }
 

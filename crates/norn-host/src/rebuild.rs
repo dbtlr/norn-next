@@ -48,7 +48,6 @@
 //! reports itself disabled with the cause, and the next rebuild, approving
 //! the same discard, runs it again.
 
-use norn_config::ConfigDirs;
 use norn_fs::ContentHash;
 use norn_wire::{
     CheckCost, Compatibility, EngineSetting, ErrorDetail, ErrorEnvelope, PlannedWork,
@@ -105,7 +104,7 @@ pub(crate) struct Judged {
 /// whose resources are not here. A dry run passes `false` and is refused only
 /// for what a rebuild cannot act on at all.
 pub(crate) fn judge(
-    dirs: &ConfigDirs,
+    ledger: &crate::transition::HostLedger,
     build: &str,
     registration: &Registration,
     approval: Option<&str>,
@@ -114,13 +113,17 @@ pub(crate) fn judge(
     cost: &mut CheckCost,
 ) -> Result<Judged, ErrorEnvelope> {
     let name = &registration.name;
-    let ledger = crate::transition::read_ledger(dirs).map_err(|park| park.answer())?;
-    let reason =
-        if crate::transition::rebuild_meets_its_first_use(dirs, build, registration, &ledger) {
-            RebuildReason::VersionTransition
-        } else {
-            RebuildReason::Requested
-        };
+    let dirs = ledger.dirs();
+    let reason = if ledger
+        .read(|ledger| {
+            crate::transition::rebuild_meets_its_first_use(dirs, build, registration, ledger)
+        })
+        .map_err(|park| park.answer())?
+    {
+        RebuildReason::VersionTransition
+    } else {
+        RebuildReason::Requested
+    };
     let (check, identity) = crate::compatibility::judge_registration(dirs, registration, cost);
     match check.compatibility {
         Compatibility::Offline => {

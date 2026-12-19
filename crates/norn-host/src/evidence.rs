@@ -96,6 +96,8 @@ pub struct JobEvidence {
     changeset_read_steps: AtomicU64,
     recoveries_run: AtomicU64,
     rebuilds_run: AtomicU64,
+    ledger_parses: AtomicU64,
+    ledger_writes: AtomicU64,
     from_zero_builds: AtomicU64,
     early_reads_held_by_fact: AtomicU64,
     early_final_checks_refused_by_fact: AtomicU64,
@@ -244,6 +246,17 @@ pub struct EvidenceReading {
     /// Rung-3 rebuilds run: how many times a job discarded damaged derived state
     /// and built it from the vault again.
     pub rebuilds_run: u64,
+    /// Parses of the transition ledger's file by this host that ended in a
+    /// reading it kept: one per such read of its bytes, by an attach's guard,
+    /// an activation, a preparation, a rebuild or `vault status`. A parse that
+    /// ends in a refusal, or a mutation whose write fails, is not counted. A
+    /// read the held snapshot answered, unchanged
+    /// since the host last read or wrote the file, parses nothing.
+    pub ledger_parses: u64,
+    /// Replacements of the transition ledger's file this host wrote: one per
+    /// mutation that changed it. Each is a whole-file rewrite with both
+    /// fsyncs.
+    pub ledger_writes: u64,
     /// From-zero builds run: how many times a job derived a vault into a store
     /// under construction, whichever route reached it. An attach over a finished
     /// store adds none.
@@ -451,6 +464,8 @@ impl EvidenceReading {
                 .saturating_sub(earlier.changeset_read_steps),
             recoveries_run: self.recoveries_run.saturating_sub(earlier.recoveries_run),
             rebuilds_run: self.rebuilds_run.saturating_sub(earlier.rebuilds_run),
+            ledger_parses: self.ledger_parses.saturating_sub(earlier.ledger_parses),
+            ledger_writes: self.ledger_writes.saturating_sub(earlier.ledger_writes),
             early_reads_held_by_fact: self
                 .early_reads_held_by_fact
                 .saturating_sub(earlier.early_reads_held_by_fact),
@@ -635,6 +650,8 @@ impl JobEvidence {
             changeset_read_steps: get(&self.changeset_read_steps),
             recoveries_run: get(&self.recoveries_run),
             rebuilds_run: get(&self.rebuilds_run),
+            ledger_parses: get(&self.ledger_parses),
+            ledger_writes: get(&self.ledger_writes),
             from_zero_builds: get(&self.from_zero_builds),
             early_reads_held_by_fact: get(&self.early_reads_held_by_fact),
             early_final_checks_refused_by_fact: get(&self.early_final_checks_refused_by_fact),
@@ -683,6 +700,16 @@ impl JobEvidence {
 
     pub(crate) fn count_rebuild(&self) {
         self.rebuilds_run.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one parse of the transition ledger's file.
+    pub(crate) fn count_ledger_parse(&self) {
+        self.ledger_parses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one replacement of the transition ledger's file.
+    pub(crate) fn count_ledger_write(&self) {
+        self.ledger_writes.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn count_construction_checkpoint_busy(&self) {
