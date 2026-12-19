@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""Promote one verified candidate to a stable release: the exact tested archives, signed once.
+
+    python3 scripts/release/promote.py rehearse --evidence DIR --destination DIR SELECTION
+    python3 scripts/release/promote.py publish --evidence DIR --signing-key FILE SELECTION
+    python3 scripts/release/promote.py lock
+
+SELECTION is `--candidate SHA --version VERSION --regression-run ID --soak-run ID
+--package-run ID --blockers FILE`: the maintainer's choice of one candidate, its stable
+version, the three workflow runs whose evidence qualifies it, and the record of every
+known release blocker's disposition. EVIDENCE is the directory `evidence.py` reads
+(docs/ci.md, "Verify a release candidate").
+
+Before anything is written, the driver revalidates: the pinned product, release origin
+and rewrite repository ID; that the release address resolves to that repository and not
+to the legacy one; that the version is a stable release still the next minor above the
+legacy line; the blocker dispositions; the full verdict of `evidence.py`, and that its
+runs and version are the selected ones; and that the signer is pinned. Then it checks
+the destination for a collision, checks the evidence again, signs the manifest for the
+tested bytes, creates the tag at the candidate, uploads into a draft, downloads and
+verifies every file, and only then exposes the release. It never builds: every archive
+it publishes is the file the package check tested, taken from the evidence.
+
+A retry reconciles what an interrupted attempt left: a tag at the candidate and draft
+files with the same bytes. It refuses anything else, and it never moves a tag.
+
+`rehearse` promotes into a simulated destination, a directory, and signs with
+disposable identities kept beside it. `publish` is the production promotion. It refuses
+at the publication lock in this tree (`scripts/release/publication-lock.json`) before it
+reaches the production destination or signer; no option, input or environment variable
+lifts the lock. `lock` prints the lock's state and exits 0 only when it is open.
+
+The report is JSON on stdout, `"format": 1` and `"kind": "norn-stable-promotion"`. Exit 0
+means the release is complete and exposed, 1 a refusal with every reason listed, and 2
+that the command stopped on an error: input it could not judge at all, or a destination
+call that failed, which can be after the tag, the draft or some uploads exist.
+"""
+
+import argparse
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build  # noqa: E402
+from build import ContractError  # noqa: E402
+import evidence  # noqa: E402
+
+FORMAT = 1
+KIND = "norn-stable-promotion"
+PRODUCT = "norn"
+LEGACY_REPOSITORY_ID = 1242282804
+MANIFEST = "norn-release-manifest"
+SIGNATURE = f"{MANIFEST}.sig"
+ARCHIVES = [build.archive_name(target) for target in build.TARGETS]
+ASSETS = sorted(ARCHIVES + [MANIFEST, SIGNATURE])
+LOCK = Path("scripts") / "release" / "publication-lock.json"
+LOCK_FORMAT = 1
+LOCK_KIND = "norn-publication-lock"
+BLOCKERS_FORMAT = 1
+BLOCKERS_KIND = "norn-release-blockers"
+DISPOSITIONS = ("accepted", "fixed", "not-affected")
+# The legacy line's latest release that a new simulated destination records. A real
+# promotion reads the legacy line from the legacy repository's own release listing.
+REHEARSAL_LEGACY_RELEASE = "0.48.3"
+
+
+@dataclass(frozen=True)
+class Selection:
+    """The maintainer's choice: one candidate, its version, its evidence runs and blocker record."""
+    candidate: str
+    version: str
+    regression_run: int
+    soak_run: int
+    package_run: int
+    blockers: Path
+
+    @property
+    def tag(self):
+        return f"v{self.version}"
+
+
+@dataclass(frozen=True)
+class Context:
+    """What the promotion reads besides its inputs: the candidate's tree and the clock."""
+    tree: dict
+    root: Path = build.ROOT
+    clock: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc))
+    is_ancestor: Callable[[str, str], bool] = None
+
+    def contains(self, commit, candidate):
+        if self.is_ancestor is not None:
+            return self.is_ancestor(commit, candidate)
+        found = subprocess.run(["git", "-C", str(self.root), "merge-base", "--is-ancestor", commit, candidate],
+                               capture_output=True)
+        return found.returncode == 0
+
+
+# ---- the publication lock --------------------------------------------------------------------
+
+
+def lock_refusal(root):
+    """None when the tree at `root` opens stable publication, else why it stays locked.
+
+    Only a lock file of a known format that says `"stable": "open"` opens it. A missing,
+    unreadable, newer or unexpected lock keeps publication locked. Nothing but the file
+    in the tree is read.
+    """
+    try:
+        lock = json.loads((Path(root) / LOCK).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "the publication lock is missing or unreadable: stable publication stays locked"
+    if not isinstance(lock, dict) or lock.get("format") != LOCK_FORMAT or lock.get("kind") != LOCK_KIND:
+        return f"the publication lock is not format {LOCK_FORMAT} {LOCK_KIND}: stable publication stays locked"
+    if lock.get("stable") != "open":
+        return f"stable publication is locked in this tree: {lock.get('reason') or 'no reason recorded'}"
+    return None
+
+
+# ---- destinations ----------------------------------------------------------------------------
+
+
+class SimulatedDestination:
+    """A release destination in a directory: what a rehearsal tags and publishes into.
+
+    `destination.json` (format 1, kind `norn-simulated-destination`) records the
+    repository ID the release address resolves to, the legacy line's releases, the
+    tags and the releases with their files, which live under `assets/<tag>/`. Like
+    the real destination it never moves a tag and takes no file on an exposed release.
+    """
+
+    FORMAT = 1
+    KIND = "norn-simulated-destination"
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        state = json.loads((self.directory / "destination.json").read_text(encoding="utf-8"))
+        if state.get("format") != self.FORMAT or state.get("kind") != self.KIND:
+            raise ContractError(f"simulated destination format {state.get('format')!r} is not one this "
+                                f"driver reads ({self.FORMAT})")
+        self.state = state
+
+    @classmethod
+    def create(cls, directory, repository_id=build.REPOSITORY_ID, legacy=(REHEARSAL_LEGACY_RELEASE,)):
+        directory = Path(directory)
+        directory.mkdir(parents=True)
+        (directory / "destination.json").write_text(json.dumps({
+            "format": cls.FORMAT, "kind": cls.KIND, "address_repository_id": repository_id,
+            "legacy_releases": list(legacy), "tags": {}, "releases": {}}, indent=2))
+        return cls(directory)
+
+    def save(self):
+        (self.directory / "destination.json").write_text(json.dumps(self.state, indent=2))
+
+    def signing_directory(self):
+        """The rehearsal's disposable signing authority, kept so a retry signs with the same key."""
+        path = self.directory / "signing"
+        path.mkdir(exist_ok=True)
+        return path
+
+    def repository_id(self):
+        return self.state["address_repository_id"]
+
+    def legacy_versions(self):
+        return list(self.state["legacy_releases"])
+
+    def stable_versions(self):
+        return [tag[1:] for tag, release in self.state["releases"].items()
+                if not release["draft"] and build.release_class(tag[1:]) == "stable"]
+
+    def tag(self, name):
+        return self.state["tags"].get(name)
+
+    def create_tag(self, name, commit):
+        if name in self.state["tags"]:
+            raise ContractError(f"tag {name} already exists: a tag is immutable")
+        self.state["tags"][name] = commit
+        self.save()
+
+    def release(self, tag):
+        release = self.state["releases"].get(tag)
+        return None if release is None else {"draft": release["draft"], "assets": sorted(release["assets"])}
+
+    def create_draft(self, tag):
+        if tag not in self.state["tags"] or tag in self.state["releases"]:
+            raise ContractError(f"a draft for {tag} needs its tag and no release")
+        self.state["releases"][tag] = {"draft": True, "assets": []}
+        self.save()
+
+    def upload(self, tag, name, path):
+        release = self.state["releases"][tag]
+        if not release["draft"]:
+            raise ContractError(f"release {tag} is published: it takes no new file")
+        if name in release["assets"]:
+            raise ContractError(f"release {tag} already holds {name}")
+        stored = self.directory / "assets" / tag / name
+        stored.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, stored)
+        release["assets"].append(name)
+        self.save()
+
+    def download(self, tag, name, path):
+        shutil.copyfile(self.directory / "assets" / tag / name, path)
+
+    def publish(self, tag):
+        self.state["releases"][tag]["draft"] = False
+        self.save()
+
+
+class GitHubDestination:
+    """The production destination: the repository at the release origin, through `gh`.
+
+    Dormant carrier. Its consuming layer is Graduation, which moves the release address
+    to the rewrite repository and lifts the publication lock. Until then `publish`
+    refuses at the lock before it constructs this class, so the current call graph never
+    reaches it; the rehearsal runs the same promotion through `SimulatedDestination`.
+    """
+
+    def __init__(self, origin=build.RELEASE_ORIGIN):
+        owner, name = origin.removeprefix("https://github.com/").removesuffix("/releases").split("/")
+        self.repository = f"{owner}/{name}"
+        self.api = f"repositories/{build.REPOSITORY_ID}"
+
+    def gh(self, *args):
+        return build.run(["gh", *args])
+
+    def repository_id(self):
+        return json.loads(self.gh("api", f"repos/{self.repository}"))["id"]
+
+    def versions(self, repository_api, prereleases=False):
+        listed = self.gh("api", "--paginate", f"{repository_api}/releases?per_page=100",
+                         "--jq", ".[] | select(.draft | not) | [.tag_name, .prerelease] | @tsv")
+        return [tag[1:] for tag, pre in (line.split("\t") for line in listed.splitlines())
+                if tag.startswith("v") and (prereleases or pre == "false")]
+
+    def legacy_versions(self):
+        return self.versions(f"repositories/{LEGACY_REPOSITORY_ID}")
+
+    def stable_versions(self):
+        return [version for version in self.versions(self.api) if build.release_class(version) == "stable"]
+
+    def tag(self, name):
+        found = subprocess.run(["gh", "api", f"{self.api}/git/ref/tags/{name}", "--jq", ".object.sha"],
+                               capture_output=True, text=True)
+        if found.returncode != 0:
+            if "Not Found" in found.stderr:
+                return None
+            raise ContractError(f"reading tag {name}: {found.stderr.strip()}")
+        return found.stdout.strip()
+
+    def create_tag(self, name, commit):
+        self.gh("api", "-X", "POST", f"{self.api}/git/refs", "-f", f"ref=refs/tags/{name}", "-f", f"sha={commit}")
+
+    def find(self, tag):
+        listed = self.gh("api", "--paginate", f"{self.api}/releases?per_page=100",
+                         "--jq", f'.[] | select(.tag_name == "{tag}")')
+        return json.loads(listed) if listed.strip() else None
+
+    def release(self, tag):
+        found = self.find(tag)
+        return None if found is None else {"draft": found["draft"],
+                                           "assets": sorted(asset["name"] for asset in found["assets"])}
+
+    def create_draft(self, tag):
+        self.gh("api", "-X", "POST", f"{self.api}/releases", "-f", f"tag_name={tag}", "-f", f"name={tag}",
+                "-F", "draft=true")
+
+    def upload(self, tag, name, path):
+        if Path(path).name != name:
+            raise ContractError(f"{path} is not named {name}")
+        self.gh("release", "upload", tag, str(path), "--repo", self.repository)
+
+    def download(self, tag, name, path):
+        with tempfile.TemporaryDirectory() as directory:
+            self.gh("release", "download", tag, "--pattern", name, "--dir", directory, "--repo", self.repository)
+            shutil.copyfile(Path(directory) / name, path)
+
+    def publish(self, tag):
+        self.gh("api", "-X", "PATCH", f"{self.api}/releases/{self.find(tag)['id']}", "-F", "draft=false")
+
+
+# ---- signing ---------------------------------------------------------------------------------
+
+
+class KeySigner:
+    """Signs a manifest with one Ed25519 private key, as docs/release.md "The signature" shows."""
+
+    def __init__(self, key):
+        self.key = Path(key)
+
+    def fingerprint(self):
+        public = build.run(["ssh-keygen", "-y", "-f", str(self.key)]).split()
+        return build.fingerprint(public[1])
+
+    def sign(self, manifest):
+        build.run(["ssh-keygen", "-q", "-Y", "sign", "-n", build.MANIFEST_NAMESPACE, "-f", str(self.key),
+                   str(manifest)])
+        return Path(f"{manifest}.sig")
+
+
+def production_signer(key):
+    """The stable signing authority's key, reached only by `publish` once the lock is lifted."""
+    return KeySigner(key)
+
+
+def bootstrap_verify(verifier, version, target, manifest, signature, archive):
+    """None when `bootstrap-verify.sh` in `verifier`, under the `trust/` beside it, accepts
+    the release for `target`; otherwise its refusal."""
+    result = subprocess.run(
+        ["sh", str(Path(verifier) / "bootstrap-verify.sh"), "--class", "stable", "--version", version,
+         "--target", target, "--manifest", str(manifest), "--signature", str(signature), "--archive", str(archive)],
+        capture_output=True, text=True, timeout=build.WAIT_SECONDS)
+    return None if result.returncode == 0 else (result.stderr.strip() or f"exit {result.returncode}")
+
+
+# ---- revalidation ----------------------------------------------------------------------------
+
+
+def judge_selection(selection, refusals):
+    if not evidence.SHA.fullmatch(selection.candidate or ""):
+        refusals.add("selection/candidate", f"the candidate {selection.candidate!r} is not a full lowercase commit")
+    try:
+        build.check_version(selection.version)
+        stable = "-" not in selection.version and "+" not in selection.version
+    except ContractError:
+        stable = False
+    if not stable:
+        refusals.add("selection/version", f"version {selection.version} is not a stable MAJOR.MINOR.PATCH release")
+    for name in ("regression_run", "soak_run", "package_run"):
+        value = getattr(selection, name)
+        if type(value) is not int or value <= 0:
+            refusals.add("selection/run", f"the selected {name.replace('_', ' ')} {value!r} is not a run ID")
+
+
+def judge_identity(tree, refusals):
+    """The pinned product, release origin and rewrite repository ID, as the tree compiles them."""
+    pinned = {"product": PRODUCT, "release_origin": build.RELEASE_ORIGIN, "repository_id": build.REPOSITORY_ID}
+    for name, value in pinned.items():
+        if tree.get(name) != value:
+            refusals.add("identity/pins", f"the tree's {name} is {tree.get(name)!r}, not the pinned {value!r}")
+
+
+def judge_address(destination, refusals):
+    found = destination.repository_id()
+    if found == LEGACY_REPOSITORY_ID:
+        refusals.add("address/legacy", f"{build.RELEASE_ORIGIN} resolves to the legacy repository {found}, not "
+                     f"the rewrite's {build.REPOSITORY_ID}: the address has not moved, so nothing is tagged or published")
+    elif found != build.REPOSITORY_ID:
+        refusals.add("address/repository", f"{build.RELEASE_ORIGIN} resolves to repository {found}, not the "
+                     f"rewrite's {build.REPOSITORY_ID}: a different destination needs new candidate bytes")
+
+
+def stable(versions):
+    return [version for version in versions if build.SEMVER.fullmatch(version) and "-" not in version]
+
+
+def judge_version(selection, destination, refusals):
+    """A first stable is the next minor above the legacy line's latest release; a later one
+    is newer than every published stable."""
+    legacy = stable(destination.legacy_versions())
+    if not legacy:
+        refusals.add("version/legacy-unknown", "the legacy line's releases cannot be read: the first stable's "
+                     "version cannot be checked against it")
+        return
+    latest = max(legacy, key=evidence.precedence)
+    published = [v for v in stable(destination.stable_versions()) if v != selection.version]
+    try:
+        chosen = evidence.precedence(selection.version)
+    except ValueError:
+        return  # judge_selection already refused it
+    if not published:
+        major, minor, _ = (int(part) for part in latest.split("."))
+        expected = f"{major}.{minor + 1}.0"
+        if selection.version != expected:
+            refusals.add("version/not-next-minor", f"the first stable must be the next minor above the legacy line's "
+                         f"latest release {latest}, which is {expected}, not {selection.version}: a new version "
+                         "needs a new candidate and evidence for its bytes")
+    elif chosen <= max(evidence.precedence(v) for v in published):
+        refusals.add("version/regression", f"version {selection.version} is not newer than the published stable "
+                     f"{max(published, key=evidence.precedence)}")
+
+
+def judge_blockers(selection, context, refusals):
+    """Every known release blocker has an explicit disposition; a fix is in the candidate."""
+    try:
+        record = json.loads(Path(selection.blockers).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        refusals.add("blockers/missing", f"no readable release blocker record at {Path(selection.blockers).name}: "
+                     "record every known blocker's disposition, or an empty list")
+        return
+    if not isinstance(record, dict) or record.get("format") != BLOCKERS_FORMAT or record.get("kind") != BLOCKERS_KIND:
+        refusals.add("blockers/format", f"the blocker record is not format {BLOCKERS_FORMAT} {BLOCKERS_KIND}")
+        return
+    if record.get("candidate") != selection.candidate:
+        refusals.add("blockers/stale-sha", f"the blocker record is for {record.get('candidate')}, not the candidate")
+    blockers = record.get("blockers")
+    if not isinstance(blockers, list):
+        refusals.add("blockers/format", "the blocker record holds no list of blockers")
+        return
+    seen = set()
+    for blocker in blockers:
+        name = blocker.get("id") if isinstance(blocker, dict) else None
+        if not isinstance(name, str) or not name or name in seen:
+            refusals.add("blockers/format", f"release blocker {name!r} has no unique id")
+            continue
+        seen.add(name)
+        disposition = blocker.get("disposition")
+        if disposition not in DISPOSITIONS:
+            refusals.add("blockers/undisposed", f"release blocker {name} has disposition {disposition!r}, not one "
+                         f"of {', '.join(DISPOSITIONS)}")
+        elif disposition == "fixed":
+            fix = blocker.get("fixed_by")
+            if not evidence.SHA.fullmatch(fix or "") or not context.contains(fix, selection.candidate):
+                refusals.add("blockers/not-fixed", f"release blocker {name} is fixed by {fix}, which the candidate "
+                             "does not contain")
+
+
+def judge_evidence(selection, directory, context, refusals):
+    """The evidence verifier's verdict at this moment, and that it is the selected runs and version."""
+    try:
+        verdict = evidence.verify("stable", directory, selection.candidate, context.tree, context.clock())
+    except (ContractError, OSError, ValueError) as error:
+        refusals.add("evidence/unjudged", f"the evidence could not be judged: {error}")
+        return None
+    for item in verdict["refusals"]:
+        refusals.add(item["code"], item["message"])
+    runs = {"regression": (verdict["source_evidence"].get("regression"), selection.regression_run),
+            "soak": (verdict["source_evidence"].get("soak"), selection.soak_run),
+            "packages": (verdict["archive_evidence"], selection.package_run)}
+    for name, (judged, selected) in runs.items():
+        if judged is not None and judged["run_id"] != selected:
+            refusals.add("selection/run", f"the selected {name} run is {selected}, but the evidence is from run "
+                         f"{judged['run_id']}")
+    for target in build.TARGETS:
+        try:
+            receipt = evidence.read_json(Path(directory) / "packages" / f"package-{target}" / "package-receipt.json")
+        except (OSError, ValueError):
+            continue  # the verdict already refused it
+        if receipt.get("version") != selection.version:
+            refusals.add("selection/version", f"{target}: the package is version {receipt.get('version')}, not "
+                         f"the selected {selection.version}")
+    return verdict
+
+
+def judge_signer(signer, verifier, refusals):
+    pinned = {root["fingerprint"] for root in build.trust_roots(Path(verifier) / "trust") if root["class"] == "stable"}
+    found = signer.fingerprint()
+    if found not in pinned:
+        refusals.add("signer/unpinned", f"the signing key {found} is not a stable root the verifier pins")
+
+
+# ---- the promotion ---------------------------------------------------------------------------
+
+
+def stage(selection, directory, verdict, work):
+    """Copies of the tested archives, each hashed again against the verdict, and their records."""
+    staged, records = {}, {}
+    for target in build.TARGETS:
+        name = build.archive_name(target)
+        copy = work / name
+        shutil.copyfile(Path(directory) / "packages" / f"package-{target}" / name, copy)
+        digest = build.sha256(copy)
+        if digest != verdict["archive_evidence"]["archives"][target]["sha256"]:
+            raise ContractError(f"{name} changed after the evidence was verified")
+        staged[name] = copy
+        records[target] = (copy.stat().st_size, digest)
+    return staged, records
+
+
+def judge_collision(selection, destination, local, work, refusals):
+    """What the destination already holds for this tag: None, a matching partial or complete
+    publication, or a collision."""
+    tag = selection.tag
+    existing = destination.tag(tag)
+    if existing is not None and existing != selection.candidate:
+        refusals.add("collision/tag", f"tag {tag} already names {existing}, not the candidate {selection.candidate}: "
+                     "a published tag is never retargeted")
+        return None
+    release = destination.release(tag)
+    if release is None:
+        return None
+    if existing is None:
+        refusals.add("collision/release", f"release {tag} exists without its tag")
+        return release
+    held = work / "held"
+    held.mkdir()
+    for name in release["assets"]:
+        if name not in ASSETS:
+            refusals.add("collision/release", f"release {tag} holds {name}, which is not a file of this publication")
+            continue
+        if name not in local:
+            continue  # the signature: compared once it is made
+        destination.download(tag, name, held / name)
+        if (held / name).read_bytes() != local[name].read_bytes():
+            refusals.add("collision/release", f"release {tag} already holds {name} with other bytes: it is not this "
+                         "candidate's publication")
+    if not release["draft"] and release["assets"] != ASSETS:
+        refusals.add("collision/release", f"release {tag} is exposed but incomplete: resolve it by hand")
+    return release
+
+
+def report(selection, mode, refusals, steps, **fields):
+    return {"format": FORMAT, "kind": KIND, "mode": mode, "candidate": selection.candidate,
+            "version": selection.version, "tag": selection.tag, "promoted": False, "already_published": False,
+            "refusals": refusals.items, "steps": steps, "verified": [], "evidence_checked_at": [], **fields}
+
+
+def promote(selection, directory, destination, signer, verifier, context, mode):
+    """Revalidate, then sign, tag, upload, verify and expose one complete release.
+
+    `verifier` is a directory holding `bootstrap-verify.sh` and the `trust/` it reads.
+    """
+    refusals = evidence.Refusals()
+    steps = []
+    judge_selection(selection, refusals)
+    judge_identity(context.tree, refusals)
+    judge_address(destination, refusals)
+    judge_version(selection, destination, refusals)
+    judge_blockers(selection, context, refusals)
+    verdict = judge_evidence(selection, directory, context, refusals)
+    judge_signer(signer, verifier, refusals)
+    if refusals.items:
+        return report(selection, mode, refusals, steps)
+    checked = [verdict["checked_at"]]
+
+    with tempfile.TemporaryDirectory() as scratch:
+        work = Path(scratch)
+        staged, records = stage(selection, directory, verdict, work)
+        # The files to publish live apart from the destination's copies under `held/`.
+        local = dict(staged)
+        local[MANIFEST] = work / MANIFEST
+        local[MANIFEST].write_text(build.release_manifest(selection.version, selection.candidate, records))
+
+        # A collision is refused before anything is signed: the tag, and every file but
+        # the signature, which is compared once it exists.
+        existing = judge_collision(selection, destination, local, work, refusals)
+        if refusals.items:
+            return report(selection, mode, refusals, steps, evidence_checked_at=checked)
+        # The evidence once more, immediately before signing: it may have expired meanwhile.
+        again = judge_evidence(selection, directory, context, refusals)
+        if refusals.items:
+            return report(selection, mode, refusals, steps, evidence_checked_at=checked)
+        checked.append(again["checked_at"])
+        local[SIGNATURE] = signer.sign(local[MANIFEST])
+        steps.append("signed")
+        for target in build.TARGETS:
+            refused = bootstrap_verify(verifier, selection.version, target, local[MANIFEST], local[SIGNATURE],
+                                       staged[build.archive_name(target)])
+            if refused:
+                refusals.add("publish/verify", f"{target}: the signed release does not verify before upload: {refused}")
+        if existing is not None and SIGNATURE in existing["assets"]:
+            destination.download(selection.tag, SIGNATURE, work / "held" / SIGNATURE)
+            if (work / "held" / SIGNATURE).read_bytes() != local[SIGNATURE].read_bytes():
+                refusals.add("collision/release", f"release {selection.tag} already holds {SIGNATURE} with other "
+                             "bytes: it is not this candidate's publication")
+        if refusals.items:
+            return report(selection, mode, refusals, steps, evidence_checked_at=checked)
+        if existing is not None and not existing["draft"]:
+            return report(selection, mode, refusals, steps + ["already published"], evidence_checked_at=checked,
+                          promoted=True, already_published=True, verified=ASSETS)
+
+        if destination.tag(selection.tag) is None:
+            destination.create_tag(selection.tag, selection.candidate)
+            steps.append(f"tagged {selection.tag} at {selection.candidate}")
+        else:
+            steps.append(f"tag {selection.tag} already names the candidate")
+        if existing is None:
+            destination.create_draft(selection.tag)
+            steps.append(f"created draft {selection.tag}")
+        held = set(existing["assets"]) if existing else set()
+        for name in ASSETS:
+            if name not in held:
+                destination.upload(selection.tag, name, local[name])
+                steps.append(f"uploaded {name}")
+
+        verified = verify_published(selection, destination, local, verifier, work, refusals)
+        if refusals.items:
+            return report(selection, mode, refusals, steps, evidence_checked_at=checked, verified=verified)
+        destination.publish(selection.tag)
+        steps.append(f"published {selection.tag}")
+        return report(selection, mode, refusals, steps, evidence_checked_at=checked, promoted=True,
+                      verified=verified)
+
+
+def verify_published(selection, destination, local, verifier, work, refusals):
+    """Every file the draft holds, downloaded again: the uploaded bytes, and a release the
+    bootstrap verifier accepts for every target. Returns the names that verified."""
+    release = destination.release(selection.tag)
+    if release is None or release["assets"] != ASSETS:
+        refusals.add("publish/incomplete", f"release {selection.tag} holds {release and release['assets']}, not "
+                     f"{', '.join(ASSETS)}: the release stays a draft")
+        return []
+    downloaded = work / "downloaded"
+    downloaded.mkdir()
+    verified = []
+    for name in ASSETS:
+        destination.download(selection.tag, name, downloaded / name)
+        if (downloaded / name).read_bytes() != local[name].read_bytes():
+            refusals.add("publish/verify", f"{name} on the destination is not the bytes that were uploaded: the "
+                         "release stays a draft")
+        else:
+            verified.append(name)
+    if refusals.items:
+        return verified
+    for target in build.TARGETS:
+        refused = bootstrap_verify(verifier, selection.version, target, downloaded / MANIFEST,
+                                   downloaded / SIGNATURE, downloaded / build.archive_name(target))
+        if refused:
+            refusals.add("publish/verify", f"{target}: the uploaded release does not verify: {refused}")
+    return verified if not refusals.items else []
+
+
+def rehearse(selection, directory, destination, context):
+    """The promotion into a simulated destination, signed with its disposable identities."""
+    identities = build.Disposable(destination.signing_directory())
+    with tempfile.TemporaryDirectory() as scratch:
+        verifier = Path(scratch)
+        shutil.copy2(Path(context.root) / "scripts" / "release" / "bootstrap-verify.sh", verifier)
+        identities.trust_directory(verifier / "trust")
+        return promote(selection, directory, destination, KeySigner(identities.keys["stable"][0]), verifier,
+                       context, "rehearsal")
+
+
+def publish(selection, directory, signing_key, context):
+    """The production promotion. It stops at the tree's publication lock before it reaches
+    the production destination or signer."""
+    locked = lock_refusal(context.root)
+    if locked is not None:
+        refusals = evidence.Refusals()
+        refusals.add("lock/held", locked)
+        return report(selection, "publish", refusals, [])
+    # Reached only after a Graduation change opens the lock in the tree.
+    return promote(selection, directory, GitHubDestination(), production_signer(signing_key),
+                   Path(context.root) / "scripts" / "release", context, "publish")
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("lock", help="print whether this tree opens stable publication; exit 0 only when open")
+    for name, text in (("rehearse", "promote into a simulated destination with disposable identities"),
+                       ("publish", "the production promotion; refused while the tree's lock holds")):
+        command = commands.add_parser(name, help=text)
+        command.add_argument("--evidence", required=True, type=Path, help="directory of downloaded evidence")
+        if name == "rehearse":
+            command.add_argument("--destination", required=True, type=Path,
+                                 help="simulated destination directory, created when absent")
+        else:
+            command.add_argument("--signing-key", required=True, type=Path, help="the stable signing key file")
+        command.add_argument("--candidate", required=True, help="the full source commit SHA")
+        command.add_argument("--version", required=True, help="the stable version, MAJOR.MINOR.PATCH")
+        command.add_argument("--regression-run", required=True, type=int, help="the regression.yml run ID")
+        command.add_argument("--soak-run", required=True, type=int, help="the serve-soak.yml run ID")
+        command.add_argument("--package-run", required=True, type=int, help="the package.yml run ID")
+        command.add_argument("--blockers", required=True, type=Path, help="the release blocker record")
+    args = parser.parse_args(argv)
+    if args.command == "lock":
+        locked = lock_refusal(build.ROOT)
+        print(json.dumps({"format": FORMAT, "kind": LOCK_KIND, "stable": "locked" if locked else "open",
+                          "reason": locked}))
+        if locked:
+            print(f"promotion: {locked}", file=sys.stderr)
+        return 1 if locked else 0
+    selection = Selection(args.candidate, args.version, args.regression_run, args.soak_run, args.package_run,
+                          args.blockers)
+    context = Context(tree=evidence.this_tree())
+    try:
+        if args.command == "rehearse":
+            if not (args.destination / "destination.json").exists():
+                SimulatedDestination.create(args.destination)
+            result = rehearse(selection, args.evidence, SimulatedDestination(args.destination), context)
+        else:
+            result = publish(selection, args.evidence, args.signing_key, context)
+    except (ContractError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(json.dumps({"format": FORMAT, "kind": KIND, "mode": args.command, "error": str(error)}))
+        print(f"promotion: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2))
+    for refusal in result["refusals"]:
+        print(f"refused [{refusal['code']}]: {refusal['message']}", file=sys.stderr)
+    return 0 if result["promoted"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

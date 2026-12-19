@@ -1,0 +1,6 @@
+{
+  "format": 1,
+  "kind": "norn-publication-lock",
+  "stable": "locked",
+  "reason": "live stable signing, tagging and publishing stay disabled until Graduation confirms that the release address resolves to the rewrite repository and the production signing identities are provisioned"
+}

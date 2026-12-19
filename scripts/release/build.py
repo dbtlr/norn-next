@@ -811,14 +811,19 @@ def qualification(roots, compiled, disposable=()):
 
 
 class Disposable:
-    """Two Ed25519 identities generated for one check, with ssh-keygen, in `directory`."""
+    """Two Ed25519 identities generated for one check, with ssh-keygen, in `directory`.
+
+    Identities already generated in `directory` are reused, so a stable promotion
+    rehearsal retried against the same simulated destination signs with the same key.
+    """
 
     def __init__(self, directory):
         self.directory = Path(directory)
         self.keys = {}
         for label in ("stable", "nightly"):
             key = self.directory / f"fixture-{label}"
-            run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"fixture-{label}", "-f", str(key)])
+            if not key.exists():
+                run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"fixture-{label}", "-f", str(key)])
             line = (key.with_suffix(".pub")).read_text().strip()
             self.keys[label] = (key, line, fingerprint(line.split()[1]))
 
@@ -843,6 +848,19 @@ class Disposable:
         return Path(f"{manifest}.sig")
 
 
+def release_manifest(version, commit, archives):
+    """The format-1 release manifest (docs/release.md): `archives` maps each target to
+    its archive's (byte length, SHA-256). The one manifest writer: the package check's
+    fixture releases and the stable promotion both write through it."""
+    lines = ["norn-release-manifest 1", "product norn", f"origin {RELEASE_ORIGIN}",
+             f"repository-id {REPOSITORY_ID}", f"class {release_class(version)}", f"version {version}",
+             f"tag v{version}", f"source {commit}", f"build {version}+{commit[:8]}"]
+    for target in TARGETS:
+        length, digest = archives[target]
+        lines.append(f"archive {archive_name(target)} {length} {digest}")
+    return "".join(f"{line}\n" for line in lines)
+
+
 def fixture_manifest(version, commit, target, archive):
     """A format-1 manifest naming `archive` for `target`.
 
@@ -850,15 +868,9 @@ def fixture_manifest(version, commit, target, archive):
     is fetched and checked by a verifier on this machine.
     """
     data = Path(archive).read_bytes()
-    lines = ["norn-release-manifest 1", "product norn", f"origin {RELEASE_ORIGIN}",
-             f"repository-id {REPOSITORY_ID}", f"class {release_class(version)}", f"version {version}",
-             f"tag v{version}", f"source {commit}", f"build {version}+{commit[:8]}"]
-    for other in TARGETS:
-        if other == target:
-            lines.append(f"archive {archive_name(other)} {len(data)} {hashlib.sha256(data).hexdigest()}")
-        else:
-            lines.append(f"archive {archive_name(other)} 1 {hashlib.sha256(other.encode()).hexdigest()}")
-    return "".join(f"{line}\n" for line in lines)
+    return release_manifest(version, commit, {
+        other: (len(data), hashlib.sha256(data).hexdigest()) if other == target
+        else (1, hashlib.sha256(other.encode()).hexdigest()) for other in TARGETS})
 
 
 def release_class(version):

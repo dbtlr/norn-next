@@ -1,0 +1,169 @@
+# Manual stable promotion of one verified candidate (docs/release.md
+# "Stable promotion"). A maintainer dispatches it on `main` or a protected
+# release branch at the candidate, names the candidate's commit, version and evidence runs,
+# and records the disposition of every known release blocker.
+#
+# The job runs in the protected `stable-release` environment, which the
+# release owner creates with required reviewers and the variable
+# NORN_PROMOTION_ENVIRONMENT. GitHub creates an unprotected environment on
+# first use of an unknown name, so the job refuses unless that variable,
+# which only the configured environment holds, is present.
+#
+# `rehearsal` promotes the downloaded evidence into a simulated destination
+# with disposable signing identities, and writes no tag, release or
+# production signature. `publish` refuses at the publication lock in the tree
+# (scripts/release/publication-lock.json) until Graduation lifts it. Only this
+# job may name the stable signing secret, and only after the lock step.
+# Graduation also grants the job `contents: write`: today it holds read
+# permissions only, so even an opened lock could not write.
+#
+# Workflow inputs reach scripts only through the environment, and the driver
+# validates every one before use.
+name: promote stable
+run-name: Promote stable ${{ inputs.version }} at ${{ inputs.candidate }} (${{ inputs.mode }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full commit SHA of the candidate; dispatch on main or a protected release branch at that commit.
+        type: string
+        required: true
+      version:
+        description: Stable version, MAJOR.MINOR.PATCH, that the candidate's packages were built at.
+        type: string
+        required: true
+      regression-run:
+        description: Run ID of the qualifying regression.yml run.
+        type: string
+        required: true
+      soak-run:
+        description: Run ID of the qualifying serve-soak.yml run.
+        type: string
+        required: true
+      package-run:
+        description: Run ID of the package.yml dispatch at the candidate.
+        type: string
+        required: true
+      blockers:
+        description: Release blocker record, format 1 JSON (docs/release.md).
+        type: string
+        required: true
+      mode:
+        description: rehearsal uses a simulated destination; publish is locked until Graduation.
+        type: choice
+        options:
+          - rehearsal
+          - publish
+        default: rehearsal
+
+permissions: {}
+
+# One promotion at a time; a running one is never cancelled.
+concurrency:
+  group: promote-stable
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: promote stable
+    runs-on: ubuntu-24.04
+    environment: stable-release
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    env:
+      CANDIDATE: ${{ inputs.candidate }}
+      VERSION: ${{ inputs.version }}
+      REGRESSION_RUN: ${{ inputs.regression-run }}
+      SOAK_RUN: ${{ inputs.soak-run }}
+      PACKAGE_RUN: ${{ inputs.package-run }}
+      BLOCKERS: ${{ inputs.blockers }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      # The whole history: a `fixed` release blocker names a fix that must be an
+      # ancestor of the candidate, and a checkout of one commit holds no ancestor.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # The workflow definition and the promoted tree are one commit: the
+      # candidate's own driver, evidence verifier, pins and lock.
+      - name: Check the selection
+        run: |
+          case $CANDIDATE in *[!0-9a-f]*|'') echo "candidate is not a lowercase commit SHA" >&2; exit 1 ;; esac
+          test "${#CANDIDATE}" = 40
+          test "$GITHUB_SHA" = "$CANDIDATE"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          for run in "$REGRESSION_RUN" "$SOAK_RUN" "$PACKAGE_RUN"; do
+            case $run in *[!0-9]*|'') echo "run ID $run is not a number" >&2; exit 1 ;; esac
+          done
+      - name: Check the protected environment
+        env:
+          PROMOTION_ENVIRONMENT: ${{ vars.NORN_PROMOTION_ENVIRONMENT }}
+        run: |
+          if [ "$PROMOTION_ENVIRONMENT" != stable-release ]; then
+            echo "the stable-release environment is not configured: the release owner provisions it (docs/release.md)" >&2
+            exit 1
+          fi
+      - name: Hold the publication lock
+        if: inputs.mode == 'publish'
+        run: python3 scripts/release/promote.py lock
+      - name: Fetch the evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          fetch() {  # fetch <directory> <run-id> <artifact pattern, @ for the attempt>
+            mkdir -p "$1"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$2" > "$1/run.json"
+            attempt=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["run_attempt"])' "$1/run.json")
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$2/attempts/$attempt/jobs?per_page=100" > "$1/jobs.json"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$2/artifacts?per_page=100" > "$1/artifacts.json"
+            gh run download "$2" --repo "$GITHUB_REPOSITORY" --pattern "${3//@/$attempt}" --dir "$1"
+          }
+          evidence="$RUNNER_TEMP/evidence"
+          fetch "$evidence/regression" "$REGRESSION_RUN" '*-@'
+          fetch "$evidence/soak" "$SOAK_RUN" 'serve-soak-@'
+          fetch "$evidence/packages" "$PACKAGE_RUN" 'package-*'
+          printf '%s' "$BLOCKERS" > "$RUNNER_TEMP/blockers.json"
+      - name: Rehearse into a simulated destination
+        if: inputs.mode == 'rehearsal'
+        run: |
+          mkdir -p "$RUNNER_TEMP/promotion"
+          python3 scripts/release/promote.py rehearse --evidence "$RUNNER_TEMP/evidence" \
+            --destination "$RUNNER_TEMP/promotion/destination" --candidate "$CANDIDATE" --version "$VERSION" \
+            --regression-run "$REGRESSION_RUN" --soak-run "$SOAK_RUN" --package-run "$PACKAGE_RUN" \
+            --blockers "$RUNNER_TEMP/blockers.json" > "$RUNNER_TEMP/promotion/report.json"
+      # Reached only once the lock step passes, which this tree never allows.
+      - name: Publish
+        if: inputs.mode == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE_SIGNING_KEY: ${{ secrets.NORN_STABLE_SIGNING_KEY }}
+        run: |
+          if [ -z "$STABLE_SIGNING_KEY" ]; then
+            echo "the stable signing identity is not provisioned in the stable-release environment" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/promotion" "$RUNNER_TEMP/signing"
+          umask 077
+          printf '%s\n' "$STABLE_SIGNING_KEY" > "$RUNNER_TEMP/signing/key"
+          status=0
+          python3 scripts/release/promote.py publish --evidence "$RUNNER_TEMP/evidence" \
+            --signing-key "$RUNNER_TEMP/signing/key" --candidate "$CANDIDATE" --version "$VERSION" \
+            --regression-run "$REGRESSION_RUN" --soak-run "$SOAK_RUN" --package-run "$PACKAGE_RUN" \
+            --blockers "$RUNNER_TEMP/blockers.json" > "$RUNNER_TEMP/promotion/report.json" || status=$?
+          rm "$RUNNER_TEMP/signing/key"
+          exit "$status"
+      - name: Upload the promotion report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: promotion-${{ github.run_attempt }}
+          # The report and the simulated destination's record; never the rehearsal's keys.
+          path: |
+            ${{ runner.temp }}/promotion/report.json
+            ${{ runner.temp }}/promotion/destination/destination.json
+          if-no-files-found: ignore
+          retention-days: 90

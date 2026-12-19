@@ -19,7 +19,9 @@ a nightly confers no stable qualification.
 
 `scripts/release/evidence.py stable` and `evidence.py nightly` decide both, from
 downloaded evidence and trusted run metadata. See
-[verify a release candidate](ci.md#verify-a-release-candidate).
+[verify a release candidate](ci.md#verify-a-release-candidate). A stable release
+is published only by the [stable promotion](#stable-promotion), which is locked
+until Graduation.
 
 ## Build a candidate
 
@@ -176,7 +178,9 @@ Under private XDG and home directories, with the live default port isolated, the
    live directories, without the debug counters route, as `build` checks;
 2. registers a fixture vault of three documents and answers a known query (`find --type
    note`: `alpha.md` and `beta.md`);
-3. runs `vault rebuild --dry-run` and `vault rebuild`, then answers the known query again;
+3. runs `vault rebuild --dry-run` and `vault rebuild`, then answers the known query again.
+   A rebuild refused `host/entry-held`, because the host's own work on the vault is still
+   in flight, is asked again for up to 30 seconds; any other refusal fails the check;
 4. creates a document with `norn new`, which publishes through the exclusive rename the
    filesystem must offer;
 5. reports `service status` for the platform's manager (systemd's `norn.service`, launchd's
@@ -595,3 +599,243 @@ graph that carries either. `cargo test -p norn-trust` runs every refusal through
 verifiers and an archive whose executable leaves a marker when it runs. A refused
 release is never extracted or run, and the destination keeps its bytes. CI runs this
 suite on Linux and macOS.
+
+## Stable promotion
+
+A stable release is the candidate's tested archives, published unchanged. A maintainer
+selects one verified candidate by its commit, version and evidence runs and dispatches
+`promote-stable.yml`, which runs `scripts/release/promote.py` from a checkout of that
+candidate. The driver has no build step: every archive it publishes is the file the
+[package check](#the-package-check) tested, taken from the package run's artifact.
+
+### The publication lock
+
+`scripts/release/publication-lock.json` (format 1, kind `norn-publication-lock`) holds
+stable publication `locked` until Graduation. `promote.py publish` refuses at the lock
+(`lock/held`) before it reaches the production destination or the signing key, and the
+workflow's `publish` mode runs `promote.py lock` first, which exits 1 while the lock holds.
+Only a lock file of a known format that says `"stable": "open"` opens publication. A
+missing, unreadable or newer lock keeps it locked. No workflow input, environment variable
+or option opens it.
+
+The Graduation change that lifts the lock, in one reviewed pull request:
+
+1. Sets `"stable": "open"` in the lock file and updates the test that holds it locked
+   (`test_the_tree_holds_stable_publication_locked`).
+2. Grants the promotion job `contents: write`, which it needs to create the tag and the
+   release, and updates the workflow test that holds it to read permissions.
+3. Is merged only after the release address resolves to the rewrite repository and both
+   production signing identities are provisioned and pinned. A candidate that qualifies
+   is then built from a tree that holds the open lock.
+
+### What the promotion checks
+
+Before it writes anything, the driver checks, and lists every refusal it finds:
+
+1. **The selection.** A full lowercase commit, a stable `MAJOR.MINOR.PATCH` version and
+   three run IDs.
+2. **The pinned identity.** The tree compiles the product `norn`, the release origin
+   `https://github.com/dbtlr/norn/releases` and the rewrite repository ID `1314137500`.
+3. **The release address.** The repository at the release origin has the rewrite's ID.
+   The legacy ID `1242282804` is refused while it holds the address, and any other ID is
+   refused, before any tag.
+4. **The version.** The legacy line's releases are read from the legacy repository by its
+   ID. The first stable must be the next minor above the latest of them, at promotion
+   time. A later stable must be newer than every published stable.
+5. **The blockers.** The [blocker record](#the-blocker-record-format-1) gives every known
+   release blocker an explicit disposition. A fix must be in the candidate's history.
+6. **The evidence.** The full stable verdict of `evidence.py`, every refusal included:
+   provenance from trusted run metadata, the exact commit, receipts, digests, expiry, and
+   the trust pins against the tree's own pins. The verdict's runs must be the selected
+   runs, and each package's version the selected version.
+7. **The signer.** The signing key's fingerprint is a stable root that the verifier pins.
+
+Then it refuses a collision: a tag of that version naming another commit, or a release of
+that tag holding a file that is not one of the six or has other bytes. It checks the
+evidence again, signs the manifest for the tested bytes, and verifies the signed release
+for each target with the bootstrap verifier. Only then does it write:
+
+1. The tag `v<version>` at the candidate. A tag that already names the candidate is kept.
+   A tag is never moved.
+2. A draft release of that tag.
+3. Each of the six files the draft does not hold yet: the four archives,
+   `norn-release-manifest` and `norn-release-manifest.sig`.
+4. Every file is downloaded again and compared with what was uploaded, and the downloaded
+   release is verified for each target.
+5. The draft is published. A release is exposed only when all six files verify.
+
+The manifest is written by the same writer as every other manifest and verifies under the
+bootstrap verifier and `norn-trust` unchanged.
+
+### Retry an interrupted promotion
+
+Dispatch the same selection again. The retry checks everything again, and then completes
+what the stopped attempt left: a tag at the candidate and a draft whose files have the
+same bytes. The signature is deterministic for one key, so a retry with the same key
+reproduces it. A release that is already complete and published is reported as
+`already_published` and left alone. Anything else at the tag is a collision.
+
+### The blocker record, format 1
+
+The maintainer records every known release-blocking failure that affects the candidate,
+in JSON:
+
+```json
+{"format": 1, "kind": "norn-release-blockers", "candidate": "<full commit>",
+ "blockers": [
+   {"id": "soak-descriptor-growth", "summary": "descriptor growth under churn",
+    "disposition": "fixed", "fixed_by": "<full commit>"},
+   {"id": "macos-flake", "summary": "a flake on another platform", "disposition": "not-affected"}]}
+```
+
+`disposition` is `fixed`, `not-affected` or `accepted`. A `fixed` blocker names the fixing
+commit, which must be an ancestor of the candidate. A candidate with no known blockers
+records an empty list. A missing record, a record of another candidate, a newer format, a
+repeated id or any other disposition is refused.
+
+### The promotion report, format 1
+
+The report is JSON on stdout, `"format": 1` and `"kind": "norn-stable-promotion"`, with
+the mode, candidate, version and tag, `promoted`, `already_published`, the `refusals`
+(each a `code` and a `message`, also printed on stderr), the `steps` taken, the files
+`verified` after upload and the times the evidence was checked. The command exits 0 when
+the release is complete and exposed, 1 when it refuses, and 2 when it stops on an error:
+input it cannot judge, an unreadable legacy release listing, or a destination call that
+failed. An error can come after the tag, the draft or some uploads exist, and its report
+holds only the error, not the steps taken: inspect the destination, then retry, which
+reconciles what is there. A later format adds fields; it does not change what an existing
+field means.
+
+### Rehearse a promotion
+
+A rehearsal runs the whole promotion into a simulated destination, a directory whose
+`destination.json` (format 1, kind `norn-simulated-destination`) records what the release
+address resolves to, the legacy line's releases, the tags and the releases, with their
+files under `assets/`. It signs with disposable identities that it generates under
+`signing/` in that directory, so a retried rehearsal signs with the same key. It writes no
+production tag, release or signature. A new simulated destination resolves to the rewrite
+repository and records the legacy release 0.48.3.
+
+The complete rehearsal, with qualifying evidence under disposable production roots and
+each interruption, collision and refusal, is the test suite:
+
+```sh
+python3 -m unittest discover -s scripts/release -p test_promote.py -v
+```
+
+To rehearse a real candidate, fetch its evidence as
+[verify a release candidate](ci.md#verify-a-release-candidate) shows, into `$evidence`
+outside the checkout, write the blocker record there too, and run from a clean checkout of
+the candidate. A file left untracked in the checkout, the evidence or the blocker record
+included, makes the verifier refuse with `tree/dirty`; `.scratch/` is ignored, so the
+destination may live there:
+
+```sh
+python3 scripts/release/promote.py rehearse --evidence "$evidence" --destination .scratch/destination \
+  --candidate <full commit> --version 0.49.0 --regression-run <id> --soak-run <id> \
+  --package-run <id> --blockers "$evidence/blockers.json"
+```
+
+or dispatch the workflow in `rehearsal` mode:
+
+```sh
+gh workflow run promote-stable.yml --ref <branch at the candidate> -f mode=rehearsal \
+  -f candidate=<full commit> -f version=0.49.0 -f regression-run=<id> -f soak-run=<id> \
+  -f package-run=<id> -f blockers='{"format": 1, "kind": "norn-release-blockers", "candidate": "<full commit>", "blockers": []}'
+```
+
+Until the production roots are provisioned, a rehearsal of a real candidate refuses at the
+evidence with the missing production root, which is the expected result.
+
+### Provision the promotion environment
+
+The release owner sets these up in the rewrite repository's settings. The workflow refuses
+while they are absent.
+
+1. An environment named `stable-release`, with required reviewers and deployments limited
+   to the branches and tags that hold candidates. GitHub creates an unprotected
+   environment the first time a job names an unknown one, so the job also requires:
+2. The environment variable `NORN_PROMOTION_ENVIRONMENT` set to `stable-release`, in that
+   environment only. Without it the job stops at "Check the protected environment".
+3. The environment secret `NORN_STABLE_SIGNING_KEY`, the stable identity's private key in
+   OpenSSH format, added at Graduation and in that environment only. Without it `publish`
+   stops before it runs the driver. Its public key must be the pinned stable root; the
+   driver refuses any other (`signer/unpinned`).
+4. A tag ruleset that protects `v*` tags from update and deletion, so a published tag
+   stays immutable outside the driver as well.
+
+No other workflow names the environment or the secret; a test over the workflows holds
+this. The nightly identity, when it is provisioned, goes to a separate environment.
+
+### The first stable handoff
+
+The candidate's own tree supplies the trust pins and the lock, so the candidate is cut
+after both are in place.
+
+| Step | Who | What | Check |
+|---|---|---|---|
+| 1 | Release owner | Provision both production identities, and pin them through a reviewed pull request. | The reviewer compares the fingerprints with ones supplied out of band. |
+| 2 | Release owner | Provision the promotion environment. | A `rehearsal` dispatch passes "Check the protected environment". |
+| 3 | Maintainer | Tell legacy users how to make the transition with the one-time installer (below). | The notice is published before the address moves. |
+| 4 | Release owner | Move the release address: rename the legacy repository away, then rename the rewrite to `dbtlr/norn`. | `gh api repos/dbtlr/norn --jq .id` prints `1314137500`. |
+| 5 | Maintainer | Merge the Graduation change that lifts the lock. | Review updates the lock and workflow tests. |
+| 6 | Maintainer | Choose the candidate commit, at the next minor above legacy, on a branch. | `promote.py` checks the version again at promotion. |
+| 7 | Maintainer | Dispatch `regression.yml`, `serve-soak.yml` and `package.yml` at the candidate. | Each run completes in one attempt. |
+| 8 | Maintainer | Fetch the evidence and run `evidence.py stable`. Write the blocker record. | The candidate qualifies, and every known blocker has a disposition. |
+| 9 | Maintainer | Dispatch `promote-stable.yml` in `rehearsal` mode. | The report says `promoted` into the simulated destination. |
+| 10 | Maintainer | Dispatch it in `publish` mode with the same selection, and approve the environment's review. | The report says `promoted`. Each file verifies with the bootstrap verifier from a tagged checkout. |
+| 11 | Maintainer | Install the release with the one-time installer, and check the signed upgrade under production authority. | The installed copy reports the release's build identity. |
+
+### Respond to a refusal
+
+| Refusal | Response |
+|---|---|
+| `lock/held` | Publication is locked until Graduation. Rehearse instead. |
+| `selection/candidate`, `selection/version`, `selection/run` | The selection is malformed, or the evidence is not of the selected runs or version. Select the runs and version of one candidate. |
+| `identity/pins` | The tree does not compile the pinned identity. The candidate cannot be promoted. |
+| `address/legacy` | The legacy repository still holds the release address. Complete the address move first. |
+| `address/repository` | The address resolves to another repository. Never promote there: a different destination needs new candidate bytes and evidence. |
+| `version/not-next-minor`, `version/regression` | The version is no longer the next stable. Cut a new candidate at the right version and gather its evidence. Never rename or patch tested archives. |
+| `version/legacy-unknown` | The legacy line's release listing holds no stable version, so the next minor cannot be worked out. Check the legacy repository's releases. A listing that cannot be read at all is an error (exit 2): retry when it is available. |
+| `blockers/missing`, `blockers/format`, `blockers/stale-sha` | Write the blocker record for this candidate in format 1. |
+| `blockers/undisposed`, `blockers/not-fixed` | Resolve the blocker, or record its disposition. A fix outside the candidate needs a new candidate. |
+| `evidence/unjudged` and every `evidence.py` code | See [respond to a refusal](ci.md#respond-to-a-refusal). An expired or newly refused verdict at the second check needs a new run. |
+| `signer/unpinned` | The signing key is not the pinned stable root. Provision the environment secret with the pinned identity. |
+| `collision/tag` | The tag names another commit. Never move it. After the first stable, promote a new version from a new candidate. For the first stable no other version passes: it must be exactly the next minor above legacy, so a tag left at an abandoned candidate blocks it until the release owner decides what becomes of that tag. |
+| `collision/release` | The release holds files that are not this candidate's. Do not overwrite them. Inspect the release; a draft with no tag of the candidate can be deleted by the release owner before a retry. |
+| `publish/verify`, `publish/incomplete` | A file on the destination is not what was uploaded, or the release is not complete. The release stays a draft. Delete the mismatched file from the draft and retry. |
+
+### The legacy updater and the moved address
+
+Legacy Norn, through 0.48.3, updates by the repository's name. `norn self-update` fetches
+`https://github.com/dbtlr/norn/releases/latest/download/dist-manifest.json`, or
+`download/v<version>/dist-manifest.json` for a pinned version, and trusts the SHA-256 that
+manifest gives for its `norn-run-<target>.tar.xz` archive, with no signature. Its refusal
+message points at `releases/latest/download/norn-run-installer.sh`.
+
+- While the legacy repository holds the address, legacy clients see only legacy releases.
+- Between the two renames, GitHub redirects the old name to the renamed legacy repository,
+  and legacy updates still work.
+- Once the rewrite holds the address, `latest` is the rewrite's newest stable release
+  (nightlies are prereleases and never `latest`). It has no `dist-manifest.json` and no
+  `norn-run-installer.sh`, so legacy `self-update` stops with a failed download and leaves
+  its installation unchanged, and the old installer command downloads nothing.
+- A rewrite release must never carry `dist-manifest.json` or a `norn-run-*` file: the
+  legacy updater would install whatever such a manifest names, unsigned. The promotion
+  publishes only its six files and refuses a release that holds any other.
+
+Before the address moves, tell legacy users to make the transition once, with the one-time
+installer from a tagged checkout of the rewrite (see
+[the transition from legacy Norn](install.md#the-transition-from-legacy-norn)). The command
+works only once the first stable is published (handoff step 10): until then the address
+holds the legacy repository or the tag does not exist, so the notice says to run it after
+that release appears:
+
+```sh
+git clone --branch v0.49.0 https://github.com/dbtlr/norn norn-release
+sh norn-release/scripts/release/install.sh --replace-unmanaged
+```
+
+The installer verifies the release under its pinned roots before it extracts anything, and
+it never runs the legacy binary. Without `--replace-unmanaged` it refuses to replace the
+legacy executable; with another `--bin-dir` it leaves the legacy installation in place.
