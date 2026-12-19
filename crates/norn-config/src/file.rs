@@ -226,18 +226,16 @@ impl<S: Clone> Stored<S> {
     /// it, with the fingerprint taken before the read, and the reading
     /// replaces `held`; an edit landing between the two differs from the
     /// fingerprint held, so the next call reads again. A refusal of the
-    /// file's own contents leaves `held` empty, so nothing refused is ever
-    /// answered from it; a refused directory or a failed stat returns before
-    /// `held` is touched and keeps it, since the file itself is unchanged. Nothing at
-    /// the name is never held: it is asked about again on every call, and
-    /// parses nothing.
+    /// file's permissions or contents leaves `held` empty. A refused directory
+    /// or a failed stat returns before `held` is touched. An absent file is
+    /// checked again on every call and parses nothing.
     pub(crate) fn read_held<'held>(
         &self,
         held: &'held mut Option<Held<S>>,
     ) -> Result<(&'held S, bool), ConfigError> {
         let now = self.fingerprint_now()?;
         let parsed = match held {
-            Some(reading) if reading.answers(now) => false,
+            Some(reading) if reading.answers(now, self.sensitivity) => false,
             _ => {
                 *held = None;
                 let bytes = read(&self.path, self.sensitivity, self.capped)?;
@@ -326,7 +324,9 @@ impl<S: Clone> Stored<S> {
 
         let now = self.fingerprint_now()?;
         let (bytes, mut state, parsed) = match held.take() {
-            Some(reading) if reading.answers(now) => (reading.bytes, reading.value, false),
+            Some(reading) if reading.answers(now, self.sensitivity) => {
+                (reading.bytes, reading.value, false)
+            }
             _ => {
                 let bytes = read(&self.path, self.sensitivity, self.capped)?;
                 let state = (self.load)(&self.path, bytes.as_deref(), self.sensitivity)?;
@@ -390,8 +390,9 @@ pub(crate) struct MutationCost {
 }
 
 /// What is at a machine file's name, as a holder compares it from one look
-/// to the next: which file (device and inode), its size, and its
-/// modification and change times, each to the nanosecond.
+/// to the next: which file (device and inode), its size and mode, and its
+/// modification and change times, each to the nanosecond. Comparing the mode
+/// makes a chmod visible even when the change time stays in the same tick.
 ///
 /// Taken without following a link, so a link planted at the name is a change
 /// of fingerprint — and the read that follows refuses it. A replacement
@@ -409,6 +410,7 @@ pub(crate) struct Fingerprint {
     pub(crate) device: u64,
     pub(crate) inode: u64,
     pub(crate) size: u64,
+    pub(crate) mode: u32,
     pub(crate) modified: (i64, i64),
     pub(crate) changed: (i64, i64),
 }
@@ -419,6 +421,7 @@ impl Fingerprint {
             device: metadata.dev(),
             inode: metadata.ino(),
             size: metadata.size(),
+            mode: metadata.mode(),
             modified: (metadata.mtime(), metadata.mtime_nsec()),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
         }
@@ -472,11 +475,14 @@ impl<S> Held<S> {
         }
     }
 
-    /// Whether this reading answers for the file whose fingerprint is `now`:
-    /// a file stands at the name, and it is the one this reading was taken
-    /// from.
-    fn answers(&self, now: Option<Fingerprint>) -> bool {
-        self.bytes.is_some() && now.is_some() && self.fingerprint == now
+    /// The path and the opened handle can have different modes during a
+    /// read. A matching but too-permissive mode still needs a fresh check
+    /// on the handle.
+    fn answers(&self, now: Option<Fingerprint>, sensitivity: Sensitivity) -> bool {
+        self.bytes.is_some()
+            && self.fingerprint == now
+            && now
+                .is_some_and(|file| !sensitivity.demands_privacy() || file.mode & BEYOND_OWNER == 0)
     }
 }
 
@@ -1326,6 +1332,61 @@ impl ChannelLock {
 mod tests {
     use super::*;
     use norn_testkit::scratch::Scratch;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: change only the file's permissions.
+    fn a_mode_change_within_one_tick_changes_the_fingerprint() {
+        let scratch = scratch("fingerprint-mode");
+        let path = scratch.join("private.toml");
+        write_atomically(&path, b"", Sensitivity::Private).unwrap();
+        let before = Fingerprint::of(&std::fs::metadata(&path).unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut after = Fingerprint::of(&std::fs::metadata(&path).unwrap());
+        // Model a chmod in the same tick even on a finer clock.
+        after.modified = before.modified;
+        after.changed = before.changed;
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arrange the two modes.
+    fn a_matching_fingerprint_cannot_authorize_an_insecure_private_file() {
+        let scratch = scratch("held-private-mode");
+        let path = scratch.join("private.toml");
+        std::fs::set_permissions(
+            scratch.root(),
+            std::fs::Permissions::from_mode(DIRECTORY_MODE),
+        )
+        .unwrap();
+        write_atomically(&path, b"held", Sensitivity::Private).unwrap();
+        let stored = Stored::new(
+            path.clone(),
+            Sensitivity::Private,
+            |_, _, _| Ok(()),
+            |_, _| unreachable!("a refused mutation cannot render"),
+            |_, _| true,
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Model a path stat that saw the current mode, even though the
+        // open handle was owner-only when read.
+        let fingerprint = Fingerprint::of(&std::fs::metadata(&path).unwrap());
+        let reading = || Some(Held::of(Some(fingerprint), Some(b"held".to_vec()), ()));
+        let refusal = stored.read().unwrap_err();
+        assert!(matches!(refusal, ConfigError::InsecurePermissions { .. }));
+        assert_eq!(stored.read_held(&mut reading()).unwrap_err(), refusal);
+        assert_eq!(
+            stored
+                .mutate_held::<()>(&mut reading(), |_| unreachable!())
+                .unwrap_err(),
+            refusal
+        );
+        let shared = Stored {
+            sensitivity: Sensitivity::Shared,
+            ..stored
+        };
+        let (_, parsed) = shared.read_held(&mut reading()).unwrap();
+        assert!(!parsed);
+    }
 
     #[test]
     fn lock_path_temporary_prefix_and_sensitivity_contracts() {

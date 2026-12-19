@@ -488,11 +488,11 @@ pub fn read(dirs: &ConfigDirs) -> Result<Ledger, ConfigError> {
 /// that owns the file while it runs.
 ///
 /// Holds the last reading [`read_held`] or [`mutate_held`] took, with the
-/// fingerprint of the file it came from: device, inode, size, and
-/// modification and change times. A call that finds the same file at the
-/// name answers from the reading and parses nothing; any other change to the
-/// file — every write through the locked mutation, by any process, lands at
-/// a new inode — is read again, and a refusal holds nothing.
+/// fingerprint of the file it came from: device, inode, size, mode, and
+/// modification and change times. An unchanged, owner-only fingerprint
+/// lets a call reuse the reading without parsing. A different inode or mode
+/// forces a fresh read even within one clock tick.
+/// A refusal of the file's permissions or contents clears the reading.
 ///
 /// **What it relies on.** While a host runs it is the ledger's only writer,
 /// so the reading stays current through the host's own writes, and a read
@@ -527,8 +527,8 @@ impl Reading {
 
 /// [`read`], answered from `held` while the ledger file is the one `held`
 /// was taken from ([`HeldLedger`]), with where the ledger was taken from.
-/// Refuses what [`read`] refuses. A refusal of the file's contents leaves
-/// `held` empty; a refused directory keeps it, since the file is unchanged.
+/// Refuses what [`read`] refuses. A refusal of the file's permissions or
+/// contents leaves `held` empty. A refused directory keeps it.
 pub fn read_held<'held>(
     dirs: &ConfigDirs,
     held: &'held mut HeldLedger,
