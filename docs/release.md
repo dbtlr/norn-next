@@ -2,7 +2,7 @@
 
 A release candidate is a `norn` binary built for the live channel from a clean commit,
 with a receipt that binds its bytes to its version, source commit, target and channel.
-This page covers build identity, publication evidence and authentication.
+This page covers build identity, packages, publication evidence and authentication.
 
 ## Publication evidence
 
@@ -93,7 +93,231 @@ Unforced CC and CXX defaults are allowed because the driver supplies cc and c++
 explicitly. The build accepts `CARGO_BUILD_JOBS` and `CARGO_TARGET_DIR` but
 rejects other `CARGO_BUILD_*` and `CARGO_TARGET_*` settings.
 
-The inspection needs Python 3.11 or newer, Linux user and network namespaces, `unshare` and `ip`. Checks on macOS belong to the packaging work.
+The inspection needs Python 3.11 or newer. On Linux it also needs user and network
+namespaces, `unshare` and `ip`. macOS has no network namespace, so there the check runs on
+the machine's own network, which must be disposable, such as a hosted runner. The driver
+runs it there only when the command is given `--disposable-host`; without the flag it
+refuses before it builds or starts a host. Where a network namespace is available the flag
+changes nothing. On macOS the check also refuses to start while anything holds the live
+default port.
+
+A build for a `*-linux-musl` target compiles bundled SQLite with `musl-gcc` (Debian and
+Ubuntu's `musl-tools`), named for that target alone, so the receipt's environment records
+`CC_<target>=musl-gcc` beside `CC=cc`.
+
+## Packages
+
+A package is one target's release archive, `norn-<target>.tar.xz`, with a package receipt
+and the evidence of a check that ran the archive on its own CPU and OS. One command builds
+the candidate, packages it, checks it and writes the receipts:
+
+```sh
+cargo build --locked -p norn --features norn-client/test-roots
+cp target/debug/norn .scratch/norn-harness
+python3 scripts/release/build.py package --version 0.49.0 --target x86_64-unknown-linux-musl \
+  --out .scratch/package-0.49.0 --harness .scratch/norn-harness
+```
+
+The first two lines build the fixture harness the check needs (see
+[the three claims](#the-three-claims)). Build it from the same commit, and keep it outside
+the tracked tree, because the driver refuses a work tree with untracked files.
+`--target` must be the machine's own target: the check refuses an archive that does not
+run natively here, and on macOS it asks the hardware, so an Intel build under Rosetta does
+not count. On macOS, add `--disposable-host` to `package` and `check` on a disposable
+machine only (see [the inspection's isolation](#what-the-driver-checks-on-the-binary)). The output directory then holds `norn`, `receipt.json`, the archive and
+`package-receipt.json`.
+
+To run the check again on an archive and its receipt:
+
+```sh
+python3 scripts/release/build.py check --receipt .scratch/package-0.49.0/package-receipt.json \
+  --archive .scratch/package-0.49.0/norn-x86_64-unknown-linux-musl.tar.xz --harness .scratch/norn-harness
+```
+
+It refuses an archive whose name or digest is not the receipt's before anything runs.
+
+The hosted `package` workflow runs `package` for all four targets, each on its own runner:
+macOS 15 on Apple Silicon and on Intel, and Ubuntu 24.04 on x86-64 and on ARM64. It runs
+on a pull request that changes the packaging path and by hand with a chosen version. Its
+jobs hold `contents: read` only, no release, tag or package write and no signing secret.
+See [the package workflow](ci.md#release-packages).
+
+### The archive
+
+The archive holds every [allowed entry](#archive-contents), in that order: the receipt's
+`norn` with mode 0755, the source's `LICENSE`, and `norn.1` and the three completion files,
+which the packaged binary prints from its own command graph (`norn manpage` and
+`norn completions bash|zsh|fish`). Entries carry the source commit's time, owner 0 and no
+user or group names, so the same binary gives the same archive bytes. An archive is at most
+64 MiB, and an entry at most 128 MiB.
+
+### The package check
+
+The check reads the archive before it writes or runs anything from it. It refuses a link,
+any name but the allowed ones (so any traversal), a duplicate, a missing entry and an
+archive over its bound. Then it unpacks the archive into a private directory and refuses:
+
+- a `norn` that is not the build receipt's binary (an unrelated binary);
+- a `LICENSE` that is not the source's;
+- stale generated help: a manual page or completion file that differs from what the
+  unpacked `norn` prints;
+- a target that is not this machine's, an archive not named for its target, or a binary
+  that reports another target;
+- a recorded feature graph that carries a test feature or a test-only crate.
+
+Under private XDG and home directories, with the live default port isolated, the unpacked
+`norn`:
+
+1. reports its build identity, and serves its live hello on the live default port, in the
+   live directories, without the debug counters route, as `build` checks;
+2. registers a fixture vault of three documents and answers a known query (`find --type
+   note`: `alpha.md` and `beta.md`);
+3. runs `vault rebuild --dry-run` and `vault rebuild`, then answers the known query again;
+4. creates a document with `norn new`, which publishes through the exclusive rename the
+   filesystem must offer;
+5. reports `service status` for the platform's manager (systemd's `norn.service`, launchd's
+   `norn`) with this build's host verified. It installs no service: a service entry is the
+   user's step;
+6. is installed by the harness's `norn install` and runs from the destination;
+7. refuses, as `norn install` under its compiled-in production roots, a release of its own
+   archive signed by a fixture key (exit 10, `install/untrusted`), and leaves the installed
+   copy and its configuration unchanged. The check sets every test build variable
+   (`NORN_TEST_TRUST_ROOTS`, `NORN_TEST_RELEASE_SOURCE`, `NORN_TEST_BUILD_IDENTITY`,
+   `NORN_TEST_CURRENT_EXE`) for this step and the next, and the refusal proves only
+   `NORN_TEST_TRUST_ROOTS` ignored: the other three would leave these results the same
+   whether honored or not. All four are read only behind the `test-roots` feature, which
+   the driver's feature-graph refusal keeps out of a shipped build;
+8. runs `self-update --check` toward the production origin through a proxy that never
+   answers, so no request leaves the machine, and stops with
+   `self-update/origin-unreachable`, changing nothing;
+9. replaces a managed copy of an older fixture release through the harness's
+   `self-update`, which selects the packaged release from a listing and verifies it
+   under the disposable keys (see [the three claims](#the-three-claims)).
+
+It also records the zone database the system offers and, on macOS, the executable's code
+signature. It refuses a Developer ID signature, and on Apple Silicon a binary with no ad hoc
+signature. The check is a separate external driver, Python over the system's own tools, so
+it runs the same on musl and macOS. The measuring launcher in `norn-testkit` is glibc-only
+and is never used on a package.
+
+### The three claims
+
+The package check makes three claims, which the receipt keeps apart:
+
+- **Production.** The packaged binary keeps the production verification policy. With the
+  production root lists empty, it refuses every release, a fixture-signed one included.
+  This is a claim about the packaged bytes.
+- **Fixture replacement.** A release of the exact packaged archive, signed with two
+  disposable Ed25519 identities that `ssh-keygen` generates when the check runs, is
+  accepted by the bootstrap verifier under those keys, and installed by the fixture harness:
+  a dev-channel build of the same commit with `norn-client/test-roots`, identified by its
+  own build identity and digest. The installed copy has the packaged executable's bytes and
+  reports the release's identity. The harness also refuses each malformed archive, signed
+  under the same keys, with exit 10 and the destination unchanged: an extra entry, a
+  traversal, a duplicate, a missing executable, a symbolic link and a hard link.
+- **Updater selection.** The harness installs an older stable fixture release, signed
+  under the same disposable keys, whose `norn` is a script that runs the harness as that
+  release's build from the script's own path. A `file:` listing then names the packaged
+  release as the newest and the older one after it. The copy's `self-update` (with
+  `--channel nightly` for a nightly version) selects the packaged release, authenticates
+  its manifest, verifies its archive and replaces the copy. The check requires the
+  outcome `updated` from the older release to the packaged one, the packaged executable's
+  bytes in the copy, and the packaged build's identity when the copy runs. The packaged
+  binary's own `self-update --check` stays in the production claim: it holds no
+  disposable key, so it cannot select a fixture release.
+
+The disposable keys exist only inside the check's temporary directory. They are never
+compiled into a package and no setting can name them to one. Successful signed self-update
+between separately identified test builds is covered by `norn`'s `self_update_cli` suite,
+over disposable releases whose executables run a test build; the package check's updater
+selection is the one case whose new release is a packaged archive. The actual signed upgrade under
+production authority can be shown only after the first publication.
+
+### The package receipt, format 1
+
+`package-receipt.json` is JSON with `"format": 1` and `"kind": "norn-package-receipt"`. It
+holds:
+
+| Field | Value |
+|---|---|
+| `product`, `release_origin`, `repository_id` | `norn`, `https://github.com/dbtlr/norn/releases` and `1314137500`. |
+| `target`, `version`, `commit` | The package's target, release version and full source commit. |
+| `archive` | The archive's name, byte length and SHA-256, and each entry's name, length, SHA-256 and mode. |
+| `executable` | The binary's name, SHA-256 and length, as the build receipt records them. |
+| `build_receipt` | The whole build receipt: the build inputs, toolchain, selected feature graph, trust pins and inspected facts. |
+| `trust` | Every pinned public key with its class, principal, namespaces and SHA-256 fingerprint. |
+| `qualification` | Whether the pinned roots can qualify a candidate, and each refusal. |
+| `native` | Where the check ran: system, CPU, kernel, OS version, the runner's name, OS, architecture and image, the port isolation, the zone database and, on macOS, the code signature. |
+| `check` | The inspected facts and the exercise results: the known query, the rebuild, the create and the service status. |
+| `claims` | `production`, `fixture_replacement` and `updater_selection`, as described above. |
+
+A reader refuses a format it does not know. A later format adds fields; it does not change
+what an existing field means.
+
+### Qualification
+
+A package that is not qualified still records its evidence, marked `"qualified": false`.
+Qualification refuses:
+
+- a missing production root: a class with no pinned root;
+- a shared root: a key pinned for both classes;
+- an unapproved root: a pin that does not name its class's principal (`norn-stable` or
+  `norn-nightly`), is not limited to the `norn-release-manifest` namespace, or is not
+  compiled into `norn-trust` under the same fingerprint, and a compiled-in root that the
+  bootstrap verifier does not pin;
+- a fixture root: a key the check generated, or one whose comment marks it a fixture or
+  test key;
+- a revoked root: a pinned key that `revoked_keys` or `norn-trust`'s compiled revocation
+  list names, which both verifiers refuse even while a root list still names it.
+
+Until the release owner provisions the production identities, every package refuses with
+the missing production root for both classes. That is the expected result of a rehearsal.
+
+### Platform floors
+
+The package check runs on these documented environments, and Norn supports these and newer:
+
+| Platform | Target | Checked on |
+|---|---|---|
+| Apple Silicon | `aarch64-apple-darwin` | macOS 15, hosted runner |
+| Intel Mac | `x86_64-apple-darwin` | macOS 15, hosted runner |
+| Linux x86-64 | `x86_64-unknown-linux-musl` | Ubuntu 24.04, hosted runner |
+| Linux ARM64 | `aarch64-unknown-linux-musl` | Ubuntu 24.04, hosted runner |
+
+The Linux binaries link musl statically and need no system C library. Older systems are
+untested. Every system needs:
+
+- **Filesystem operations.** A vault's filesystem must rename without replacing a name
+  (`renameat2` with `RENAME_NOREPLACE` on Linux, from kernel 3.15 and on filesystems that
+  support it, such as ext4, XFS, Btrfs and tmpfs; `renameatx_np` with `RENAME_EXCL` on
+  APFS and HFS+). Norn refuses to create a document on a filesystem without it, and does not
+  fall back. A sync is `fsync`, and `F_FULLFSYNC` on macOS. The configuration directory needs
+  an atomic rename within a directory and a directory `fsync`, which Norn's own files are
+  replaced with.
+- **Zone data.** Local times, such as a creation rule's `{{date}}`, are read in the system
+  time zone from the IANA zone database: `TZDIR`, `/usr/share/zoneinfo` or
+  `/etc/zoneinfo`. A system without it, or a zone the database does not hold, reads as UTC.
+  Install the system's time zone data (`tzdata` on Debian and Ubuntu; minimal containers
+  often lack it). macOS ships it.
+
+The instrumented Linux evidence, the serving soak and the performance records, runs on
+glibc builds. It does not establish the performance of the musl archives.
+
+### macOS Gatekeeper
+
+The macOS binaries have no Apple Developer ID signature and are not notarized. On Apple
+Silicon the linker signs every executable ad hoc, which is all the platform needs to run
+it; the Intel binary may be unsigned. Gatekeeper checks a file only when it carries the
+quarantine attribute, which a browser or another quarantining download adds, and then may
+refuse to open it with a warning that the developer cannot be verified. The one-time
+installer downloads with `curl`, which adds no quarantine attribute.
+
+Gatekeeper's warning says nothing about where the file came from. Verify provenance
+instead: check the release with the [bootstrap verifier](#bootstrap-verification) from an
+independently trusted checkout, and install it with the one-time installer. If you
+downloaded an archive with a browser and verified it, remove the attribute from that one
+file only: `xattr -d com.apple.quarantine norn`. Do not disable Gatekeeper or other
+platform protections.
 
 ## Version reports
 
@@ -245,8 +469,9 @@ root. Verification refuses:
 
 The production root lists are empty until the release owner provisions the identities.
 Until then, every production verification refuses with a missing production root.
-Candidate qualification, a later step, must refuse a missing, shared or test root; today
-a build stops only on a shared or non-Ed25519 pin.
+[Qualification](#qualification) refuses a missing, shared, unapproved or fixture root and
+records the refusal in each package receipt. A build stops only on a shared or
+non-Ed25519 pin.
 
 #### Provision the production identities
 

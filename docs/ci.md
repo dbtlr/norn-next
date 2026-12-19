@@ -234,8 +234,43 @@ an exact candidate. A stable release also needs a qualifying hour of the
 concurrently. Reuse each independently while the evidence remains available
 and applicable. Repeat a missing or incomplete check in full.
 
-The instrumented host tests the source. Verify the [final packages](release.md#publication-evidence)
+The instrumented host tests the source. Verify the [final packages](release.md#packages)
 separately.
+
+### Release packages
+
+`package.yml` builds and checks the four release archives, one job per target, each on
+its own hosted runner: `macos-15` (Apple Silicon), `macos-15-intel`, `ubuntu-24.04` and
+`ubuntu-24.04-arm`. Each job first asserts that the runner's hardware is the target's
+CPU, then builds the fixture harness and runs
+`scripts/release/build.py package` for its target. It uploads
+`package-<target>` holding the archive, `receipt.json` and `package-receipt.json`. The
+[package check](release.md#the-package-check) runs inside that command, so a job that
+passes has executed every exercise and negative check on its platform. A cross build is
+never used.
+
+It runs on pull requests that change the packaging path (the release scripts, this
+workflow, `norn-trust`, the install, update, release, help, version and service sources
+of `norn-client`, `norn`'s build script and manifest, `Cargo.lock` and the toolchain pin),
+and by hand:
+
+```sh
+gh workflow run package.yml --ref <branch> -f version=0.49.0
+```
+
+A pull request packages the rehearsal version `0.49.0`. The jobs hold `contents: read`
+only: no release, tag or package write, no signing secret and no persisted checkout
+credentials. Both are held by `scripts/release/test_build.py`. The jobs use no build cache,
+because the driver refuses `CARGO_INCREMENTAL`, which the cache action sets. The Linux jobs
+install `musl-tools` and allow unprivileged user namespaces, which the check uses to
+isolate the live default port. The macOS jobs, which have no network namespace, pass
+`--disposable-host` from the matrix, so the check runs on the disposable runner's own
+network; the Linux jobs do not pass it.
+
+A package job is not a required check and is not part of `scripts/gate.sh`. Until the
+production roots are provisioned, every package records `"qualified": false` with the
+missing production root; a green job is packaging and native installation evidence, not
+qualification.
 
 Keep the test inventory with its workflow callers and result checks. A suite
 must check the candidate identity against its versioned reference. Report
@@ -365,6 +400,12 @@ external programs are missing. To require all of them locally, run
 ```sh
 NORN_REQUIRE_GENERATED_TOOLS=1 cargo test --locked -p norn --test serve_wire generated_cli
 ```
+
+To run the package check locally, build and check the archive for the machine's own
+target, as [release packages](release.md#packages) shows. On Linux the musl build needs
+`musl-gcc` on `PATH`, the `rustup` target for `*-linux-musl`, and unprivileged user
+namespaces. The check refuses a target that is not the machine's own, so the macOS and
+ARM64 archives are checked only on those machines.
 
 `scripts/gate.sh` runs what a pull request's Linux CI runs. It executes each
 `run:` step of every job in `.github/workflows/ci.yml` whose `runs-on` is
