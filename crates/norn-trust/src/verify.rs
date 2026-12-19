@@ -168,9 +168,7 @@ pub fn authenticate(
     signature: &[u8],
     archive: impl Read,
 ) -> Result<Verified, Refusal> {
-    let signer = check_signature(policy, expected.class, manifest, signature)?;
-    let manifest = Manifest::parse(manifest).map_err(Refusal::Manifest)?;
-    check_fields(&manifest, expected)?;
+    let (manifest, signer) = signed_manifest(policy, expected, manifest, signature)?;
     let record = manifest.archive(expected.target).clone();
     check_archive(&record, archive)?;
     Ok(Verified {
@@ -178,6 +176,36 @@ pub fn authenticate(
         archive: record,
         signer,
     })
+}
+
+/// Authenticate a release's manifest alone: steps 1 and 2 of
+/// [`authenticate`], the signature over the exact bytes under a root pinned
+/// for `expected.class`, then the fields against the fixed identity and
+/// `expected`.
+///
+/// An updater choosing among the releases an origin lists believes each
+/// candidate's version through this before it fetches any archive. The
+/// manifest it returns grants nothing to extract or run: only
+/// [`authenticate`], with the archive bytes, gives a [`Verified`].
+pub fn authenticate_manifest(
+    policy: &TrustPolicy,
+    expected: &Expectation,
+    manifest: &[u8],
+    signature: &[u8],
+) -> Result<Manifest, Refusal> {
+    signed_manifest(policy, expected, manifest, signature).map(|(manifest, _)| manifest)
+}
+
+fn signed_manifest(
+    policy: &TrustPolicy,
+    expected: &Expectation,
+    manifest: &[u8],
+    signature: &[u8],
+) -> Result<(Manifest, String), Refusal> {
+    let signer = check_signature(policy, expected.class, manifest, signature)?;
+    let manifest = Manifest::parse(manifest).map_err(Refusal::Manifest)?;
+    check_fields(&manifest, expected)?;
+    Ok((manifest, signer))
 }
 
 fn check_signature(

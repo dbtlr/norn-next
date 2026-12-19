@@ -546,6 +546,35 @@ opened a vault, except a confirmed return to the latest stable release. See
 norn install --manifest norn-release-manifest --signature norn-release-manifest.sig --archive norn-x86_64-unknown-linux-musl.tar.xz --release 0.51.0
 ```
 
+`--latest` says the release is the origin's latest stable release. Before it
+lets a downgrade through, `norn install` verifies that claim at the origin.
+
+## Update a managed copy
+
+`norn self-update` replaces the copy it runs from with the newest verified
+release its update preference takes. Stable is the default. `--channel
+nightly` records the nightly preference for this copy, and `--channel
+stable` records stable again. `--check` reports what an update would do and
+changes nothing.
+
+```sh
+norn self-update --check
+norn self-update --channel nightly
+```
+
+Only a copy whose receipt names its exact path, digest, target and build
+replaces itself, through the same check, preparation and replacement as
+`norn install`. An older release is never taken, except the return from a
+nightly to the latest stable release once the preference is stable. That
+return needs `--confirm-downgrade VERSION`, and the refusal without it
+prints the command. A host started on demand is replaced by the new build,
+unless the update runs with `--port` or `--config`, which only connect: then
+the next command run without them replaces it. An explicitly started host
+keeps serving until you restart it. The command
+is local and is not an MCP tool. See
+[updating a managed copy](install.md#update-a-managed-copy) for every option,
+selection rule and exit.
+
 ## The first use after a version change
 
 The host records which build last opened each vault safely, in

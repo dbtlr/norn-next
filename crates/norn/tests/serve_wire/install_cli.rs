@@ -28,8 +28,8 @@ use ssh_key::{HashAlg, LineEnding, PrivateKey};
 use super::cli::cli;
 use super::*;
 
-const SOURCE: &str = "0123456789abcdef0123456789abcdef01234567";
-const NAMESPACE: &str = "norn-release-manifest";
+pub(super) const SOURCE: &str = "0123456789abcdef0123456789abcdef01234567";
+pub(super) const NAMESPACE: &str = "norn-release-manifest";
 const TARGETS: [&str; 4] = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
@@ -38,7 +38,7 @@ const TARGETS: [&str; 4] = [
 ];
 
 /// The target the launcher detects on this machine.
-fn this_target() -> &'static str {
+pub(super) fn this_target() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "aarch64-apple-darwin",
         ("macos", _) => "x86_64-apple-darwin",
@@ -48,14 +48,14 @@ fn this_target() -> &'static str {
 }
 
 /// A disposable signing identity.
-struct Identity {
+pub(super) struct Identity {
     key: PrivateKey,
     line: String,
     fingerprint: String,
 }
 
 impl Identity {
-    fn new() -> Identity {
+    pub(super) fn new() -> Identity {
         let mut seed = [0u8; 32];
         getrandom::fill(&mut seed).expect("operating system randomness");
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
@@ -67,20 +67,20 @@ impl Identity {
         }
     }
 
-    fn sign(&self, bytes: &[u8]) -> Vec<u8> {
+    pub(super) fn sign(&self, bytes: &[u8]) -> Vec<u8> {
         let signature = self.key.sign(NAMESPACE, HashAlg::Sha512, bytes).unwrap();
         signature.to_pem(LineEnding::LF).unwrap().into_bytes()
     }
 }
 
 /// The two release identities a case trusts.
-struct Signers {
-    stable: Identity,
-    nightly: Identity,
+pub(super) struct Signers {
+    pub(super) stable: Identity,
+    pub(super) nightly: Identity,
 }
 
 impl Signers {
-    fn new() -> Signers {
+    pub(super) fn new() -> Signers {
         Signers {
             stable: Identity::new(),
             nightly: Identity::new(),
@@ -88,14 +88,14 @@ impl Signers {
     }
 
     /// The roots as `NORN_TEST_TRUST_ROOTS` spells them.
-    fn roots(&self) -> String {
+    pub(super) fn roots(&self) -> String {
         format!(
             "stable {} {}\nnightly {} {}\n",
             self.stable.fingerprint, self.stable.line, self.nightly.fingerprint, self.nightly.line
         )
     }
 
-    fn for_version(&self, version: &str) -> &Identity {
+    pub(super) fn for_version(&self, version: &str) -> &Identity {
         if version.contains("-nightly.") {
             &self.nightly
         } else {
@@ -104,7 +104,7 @@ impl Signers {
     }
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -112,35 +112,35 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 /// A release as the origin publishes it, in `<work>/releases/v<version>/`.
-struct Release {
-    dir: PathBuf,
-    version: String,
-    executable: Vec<u8>,
+pub(super) struct Release {
+    pub(super) dir: PathBuf,
+    pub(super) version: String,
+    pub(super) executable: Vec<u8>,
 }
 
 impl Release {
-    fn manifest(&self) -> PathBuf {
+    pub(super) fn manifest(&self) -> PathBuf {
         self.dir.join("norn-release-manifest")
     }
-    fn signature(&self) -> PathBuf {
+    pub(super) fn signature(&self) -> PathBuf {
         self.dir.join("norn-release-manifest.sig")
     }
-    fn archive(&self) -> PathBuf {
+    pub(super) fn archive(&self) -> PathBuf {
         self.dir.join(format!("norn-{}.tar.xz", this_target()))
     }
 }
 
 /// The variable the binary under test takes its build identity from.
-const BUILD_IDENTITY: &str = "NORN_TEST_BUILD_IDENTITY";
+pub(super) const BUILD_IDENTITY: &str = "NORN_TEST_BUILD_IDENTITY";
 
 /// The build a release's manifest names.
-fn build_of(version: &str) -> String {
+pub(super) fn build_of(version: &str) -> String {
     format!("{version}+{}", &SOURCE[..8])
 }
 
 /// The script a release installs: it prints its release when it runs, and
 /// runs `serve` as the binary under test with the release's build.
-fn script(fixture: &Fixture, version: &str) -> Vec<u8> {
+pub(super) fn script(fixture: &Fixture, version: &str) -> Vec<u8> {
     format!(
         "#!/bin/sh\nif [ \"$1\" = serve ]; then\n    {BUILD_IDENTITY}='{}' exec '{}' \"$@\"\nfi\n\
          echo \"norn release {version}\"\n",
@@ -152,7 +152,7 @@ fn script(fixture: &Fixture, version: &str) -> Vec<u8> {
 
 /// Publish `version` with `executable` as its `norn`, signed by `signer`,
 /// with `extra` arranged in the archive's content directory first.
-fn publish_with(
+pub(super) fn publish_with(
     fixture: &Fixture,
     signer: &Identity,
     version: &str,
@@ -227,7 +227,7 @@ fn publish_with(
     }
 }
 
-fn publish(fixture: &Fixture, signers: &Signers, version: &str) -> Release {
+pub(super) fn publish(fixture: &Fixture, signers: &Signers, version: &str) -> Release {
     publish_with(
         fixture,
         signers.for_version(version),
@@ -237,9 +237,78 @@ fn publish(fixture: &Fixture, signers: &Signers, version: &str) -> Release {
     )
 }
 
+/// A `file:` URL for `path`, every byte but the unreserved ones and `/`
+/// percent-encoded, so a sandbox path with spaces stays one URL.
+pub(super) fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for byte in path.to_str().unwrap().bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            url.push(byte as char);
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
+/// The variable a test build reads its release listing's URL from.
+pub(super) const RELEASE_SOURCE: &str = "NORN_TEST_RELEASE_SOURCE";
+
+/// Where the case's origin listing is: a case that installs with
+/// `--latest` writes it with [`listing`] first, and without one the lookup
+/// finds no listing, as an unreachable origin.
+pub(super) fn listing_url(fixture: &Fixture) -> String {
+    file_url(
+        &fixture
+            .sandbox
+            .work_dir()
+            .join("releases")
+            .join("listing.json"),
+    )
+}
+
+/// Write the origin's listing of `releases`, newest first as GitHub gives
+/// it, each with the files its release directory holds as assets, and
+/// return the listing's URL.
+pub(super) fn listing(fixture: &Fixture, releases: &[&Release]) -> String {
+    let entries: Vec<Value> = releases
+        .iter()
+        .map(|release| {
+            let mut names: Vec<String> = std::fs::read_dir(&release.dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            let assets: Vec<Value> = names
+                .iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "name": name,
+                        "browser_download_url": file_url(&release.dir.join(name)),
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "tag_name": format!("v{}", release.version),
+                "draft": false,
+                "prerelease": release.version.contains('-'),
+                "assets": assets,
+            })
+        })
+        .collect();
+    let path = fixture
+        .sandbox
+        .work_dir()
+        .join("releases")
+        .join("listing.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+    listing_url(fixture)
+}
+
 /// `norn install` of `release` in the fixture's sandbox, with `extra`,
 /// exiting `exit`.
-fn install(
+pub(super) fn install(
     fixture: &Fixture,
     signers: &Signers,
     release: &Release,
@@ -249,7 +318,7 @@ fn install(
     install_in(fixture, signers, release, extra, exit, &[])
 }
 
-fn install_in(
+pub(super) fn install_in(
     fixture: &Fixture,
     signers: &Signers,
     release: &Release,
@@ -259,6 +328,7 @@ fn install_in(
 ) -> Outcome {
     let mut run = Run::new(&fixture.sandbox, &fixture.binary)
         .env("NORN_TEST_TRUST_ROOTS", signers.roots())
+        .env(RELEASE_SOURCE, listing_url(fixture))
         .arg("install")
         .arg("--manifest")
         .arg(release.manifest())
@@ -283,29 +353,29 @@ fn install_in(
     out
 }
 
-fn report(out: &Outcome) -> Value {
+pub(super) fn report(out: &Outcome) -> Value {
     serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|_| panic!("not JSON: {} {}", out.stdout_text(), out.stderr_text()))
 }
 
 /// The refusal's machine line, from whichever stream carries it.
-fn refusal(out: &Outcome) -> Value {
+pub(super) fn refusal(out: &Outcome) -> Value {
     serde_json::from_slice(&out.stderr)
         .or_else(|_| serde_json::from_slice(&out.stdout))
         .unwrap_or_else(|_| panic!("not JSON: {} {}", out.stdout_text(), out.stderr_text()))
 }
 
-fn home(fixture: &Fixture) -> PathBuf {
+pub(super) fn home(fixture: &Fixture) -> PathBuf {
     PathBuf::from(&fixture.sandbox.environment()["HOME"])
 }
 
-fn installations(fixture: &Fixture) -> PathBuf {
+pub(super) fn installations(fixture: &Fixture) -> PathBuf {
     fixture.dirs().config_dir().join("installations.toml")
 }
 
 /// Every file under `dir` with its bytes, and every directory, so a created
 /// or removed entry shows as well as a changed one.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+pub(super) fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut out = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
@@ -336,7 +406,7 @@ fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 /// What the installer must leave alone: the home directory but the default
 /// destination, the cache, data and state directories, and the config base
 /// but the channel's own directory, where receipts live.
-fn untouchable(fixture: &Fixture) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+pub(super) fn untouchable(fixture: &Fixture) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let environment = fixture.sandbox.environment();
     let bin = home(fixture).join(".local/bin");
     let channel = fixture.dirs().config_dir().to_path_buf();
@@ -358,7 +428,7 @@ fn untouchable(fixture: &Fixture) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 
 /// Shell startup files, a user service directory and a legacy cache, as a
 /// real home has them.
-fn lived_in(fixture: &Fixture) {
+pub(super) fn lived_in(fixture: &Fixture) {
     let environment = fixture.sandbox.environment();
     let home = home(fixture);
     for (name, text) in [
@@ -391,7 +461,7 @@ fn lived_in(fixture: &Fixture) {
 
 /// Record `vaults` in the registry file, as a host that registered them
 /// would have.
-fn registered(fixture: &Fixture, vaults: &[(&str, &Path)]) {
+pub(super) fn registered(fixture: &Fixture, vaults: &[(&str, &Path)]) {
     let mut text = String::from("version = 1\n");
     for (name, root) in vaults {
         text.push_str(&format!(
@@ -404,7 +474,7 @@ fn registered(fixture: &Fixture, vaults: &[(&str, &Path)]) {
 
 /// A transition ledger recording `build` as the last to open each of
 /// `vaults`.
-fn activated(fixture: &Fixture, vaults: &[(&str, &Path)], build: &str) {
+pub(super) fn activated(fixture: &Fixture, vaults: &[(&str, &Path)], build: &str) {
     let mut text = String::from("version = 1\n");
     for (name, root) in vaults {
         text.push_str(&format!(
@@ -417,13 +487,13 @@ fn activated(fixture: &Fixture, vaults: &[(&str, &Path)], build: &str) {
     std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-fn ledger_text(fixture: &Fixture) -> String {
+pub(super) fn ledger_text(fixture: &Fixture) -> String {
     std::fs::read_to_string(fixture.dirs().config_dir().join("transitions.toml"))
         .unwrap_or_default()
 }
 
 /// Whatever is in `dir` named like a staged executable.
-fn staged_leftovers(dir: &Path) -> Vec<String> {
+pub(super) fn staged_leftovers(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
         .map(|entries| {
             entries
@@ -1003,6 +1073,7 @@ fn a_downgrade_needs_the_confirmed_latest_stable_return() {
     let signers = Signers::new();
     let nightly = publish(&fixture, &signers, "0.52.0-nightly.20261217.1");
     let stable = publish(&fixture, &signers, "0.51.0");
+    listing(&fixture, &[&nightly, &stable]);
     let bin = fixture.sandbox.work_dir().join("bin dir");
     let bin_dir = bin.to_str().unwrap();
     install(&fixture, &signers, &nightly, &["--bin-dir", bin_dir], 0);
@@ -1123,6 +1194,64 @@ fn a_downgrade_needs_the_confirmed_latest_stable_return() {
     assert_eq!(report(&out)["outcome"], "enrolled");
 }
 
+/// **`--latest` is verified at the origin, never taken on the caller's
+/// word.** A confirmed downgrade to an older stable that the caller calls
+/// latest is refused while the origin lists a newer stable release, and
+/// with no reachable origin it cannot be verified; either way the copy and
+/// its receipt stay. The origin's own latest stable goes back once
+/// confirmed.
+#[test]
+fn a_claimed_latest_stable_is_verified_at_the_origin_before_a_downgrade() {
+    let fixture = Fixture::new("install-latest-verified");
+    let signers = Signers::new();
+    let newer = publish(&fixture, &signers, "0.52.0");
+    let latest_stable = publish(&fixture, &signers, "0.51.0");
+    let old = publish(&fixture, &signers, "0.50.0");
+    let bin = fixture.sandbox.work_dir().join("bin");
+    let bin_dir = bin.to_str().unwrap();
+    install(&fixture, &signers, &newer, &["--bin-dir", bin_dir], 0);
+    let receipts = std::fs::read_to_string(installations(&fixture)).unwrap();
+    let claim = |version: &'static str| {
+        [
+            "--bin-dir",
+            bin_dir,
+            "--latest",
+            "--confirm-downgrade",
+            version,
+        ]
+    };
+
+    // No origin answers: the claim cannot be verified.
+    let out = install(&fixture, &signers, &old, &claim("0.50.0"), 10);
+    assert_eq!(refusal(&out)["error"]["code"], "install/latest-unverified");
+
+    // The origin lists a newer stable than the claimed one.
+    listing(&fixture, &[&newer, &latest_stable, &old]);
+    let out = install(&fixture, &signers, &old, &claim("0.50.0"), 22);
+    let refused = refusal(&out);
+    assert_eq!(refused["error"]["code"], "install/not-latest");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("the origin's latest stable release, authenticated, is 0.52.0"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(bin.join("norn")).unwrap(), newer.executable);
+    assert_eq!(
+        std::fs::read_to_string(installations(&fixture)).unwrap(),
+        receipts
+    );
+
+    // Once the newest stable is withdrawn, 0.51.0 is the latest and returns.
+    listing(&fixture, &[&latest_stable, &old]);
+    let out = install(&fixture, &signers, &old, &claim("0.50.0"), 22);
+    assert_eq!(refusal(&out)["error"]["code"], "install/not-latest");
+    install(&fixture, &signers, &latest_stable, &claim("0.51.0"), 0);
+    assert_eq!(
+        std::fs::read(bin.join("norn")).unwrap(),
+        latest_stable.executable
+    );
+}
+
 /// **Offline roots and regeneration need their own approvals.** On a
 /// confirmed downgrade a registered root that is unavailable refuses without
 /// `--allow-offline`; an embeddings discard refuses under every other flag until
@@ -1133,6 +1262,7 @@ fn offline_roots_and_regeneration_take_distinct_approvals() {
     let fixture = Fixture::new("install-approvals");
     let signers = Signers::new();
     let stable = publish(&fixture, &signers, "0.51.0");
+    listing(&fixture, &[&stable]);
     let bin = fixture.sandbox.work_dir().join("bin");
     let bin_dir = bin.to_str().unwrap();
     let away = fixture.sandbox.work_dir().join("unmounted");
@@ -1585,7 +1715,7 @@ struct Launcher {
 }
 
 impl Launcher {
-    fn new(fixture: &Fixture, signers: &Signers, latest: &str) -> Launcher {
+    pub(super) fn new(fixture: &Fixture, signers: &Signers, latest: &str) -> Launcher {
         let work = fixture.sandbox.work_dir();
         let dist = work.join("dist");
         let trust = dist.join("trust");

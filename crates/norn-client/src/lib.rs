@@ -45,9 +45,11 @@ mod new;
 mod plan;
 mod prepare;
 mod reads;
+mod release;
 mod repair;
 mod search;
 mod select;
+mod self_update;
 mod service;
 mod set;
 mod token;
@@ -210,7 +212,7 @@ const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach 
 
 /// Why each command that selects no registered vault declares no `--vault`:
 /// the hint under Loom's unknown-option refusal, by command path.
-const NO_VAULT: [(&str, &str); 18] = [
+const NO_VAULT: [(&str, &str); 19] = [
     ("serve", "The host serves every registration."),
     ("mcp", mcp::NO_VAULT),
     ("doctor", doctor::NO_VAULT),
@@ -229,6 +231,7 @@ const NO_VAULT: [(&str, &str); 18] = [
     ("completions", completions::NO_VAULT),
     ("manpage", manpage::NO_VAULT),
     ("install", install::NO_VAULT),
+    ("self-update", self_update::NO_VAULT),
 ];
 
 /// Name the command that refused `--vault` and say why, in both the human
@@ -497,7 +500,9 @@ pub fn run(
             including any --yes it holds. \
             The completions and manpage commands print files generated from this command \
             graph; they read no settings and start no host. The install command puts a \
-            verified release in place with a receipt and starts no host. \
+            verified release in place with a receipt and starts no host. The self-update \
+            command replaces a managed copy with the newest verified release its preference \
+            takes. \
             Use --help after a command for examples.",
         )
         .examples([
@@ -552,7 +557,8 @@ pub fn run(
         .command(token::command(client()))
         .command(completions::command())
         .command(manpage::command())
-        .command(install::command(release, status.clone()));
+        .command(install::command(release, status.clone()))
+        .command(self_update::command(release, status.clone()));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

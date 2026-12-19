@@ -203,6 +203,28 @@ order:
 Nothing is extracted, executed or replaced until all three pass, and a refusal at any step
 leaves the installed executable untouched.
 
+### Release discovery
+
+`norn self-update`, and `norn install --latest` before a downgrade, find releases without
+any signed pointer to the latest one. They list the releases through the GitHub API by the
+rewrite's immutable repository ID, `https://api.github.com/repositories/1314137500/releases`,
+never by the repository's name. The listing is unsigned. Each candidate's class and version
+come from its tag, and the candidate counts only when its manifest and signature pass steps
+1 and 2 for that class and version. Candidates are tried newest first, by semantic version,
+and the first that authenticates is taken, so a search usually fetches the listing and one
+manifest and signature. The archive is fetched only for the selected release, and step 3
+checks it.
+
+The listing and the files are fetched with the system `curl`, over HTTPS only. No HTTP or
+TLS library is linked for this. The signature, not the transport, establishes trust.
+`curl` runs without reading the user's `.curlrc`, so a setting there cannot change the
+bytes it returns; proxies set in the environment still apply.
+
+The origin's operator, or someone who compromised the origin, can withhold a newer release.
+An update then finds nothing new, or a `--latest` claim is checked against an older release.
+They cannot deliver unsigned bytes, a release of another product or a release of another
+repository.
+
 ### Trust roots
 
 Stable and nightly releases are signed by two separate Ed25519 identities. The public
@@ -307,7 +329,11 @@ Only test builds enable that feature: the crate's own tests, and `norn-client`'s
 `test-roots` feature, through which the installer suite's build of `norn install` reads
 disposable roots from `NORN_TEST_TRUST_ROOTS`, and runs as the build
 `NORN_TEST_BUILD_IDENTITY` names, so each disposable release's small script can
-run the check and the preparation as its manifest's build. The release driver refuses a shipped
+run the check and the preparation as its manifest's build. The same feature makes the
+release listing the `file:` URL that `NORN_TEST_RELEASE_SOURCE` names, fetched with `curl`
+limited to `file:` URLs, and without it such a build has no release source, so no test
+reaches the network. `norn self-update` then runs from the path `NORN_TEST_CURRENT_EXE`
+names, the script that started it. The release driver refuses a shipped
 graph that carries either. `cargo test -p norn-trust` runs every refusal through both
 verifiers and an archive whose executable leaves a marker when it runs. A refused
 release is never extracted or run, and the destination keeps its bytes. CI runs this

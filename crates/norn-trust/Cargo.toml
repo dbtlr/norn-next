@@ -9,7 +9,7 @@ publish.workspace = true
 
 # A leaf in the dependency allowlist (docs/architecture.md): zero workspace
 # dependencies. `norn-client` depends on it for `norn install`, and
-# `norn self-update` will reach it through the same edge (see the crate docs).
+# `norn self-update` reaches it through the same edge (see the crate docs).
 #
 # `ssh-key` is the maintained RustCrypto implementation of OpenSSH keys and
 # signatures (SSHSIG), the same format `ssh-keygen -Y verify` checks, so the

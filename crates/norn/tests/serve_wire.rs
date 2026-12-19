@@ -1005,3 +1005,6 @@ mod rebuild_cli;
 
 #[path = "serve_wire/install_cli.rs"]
 mod install_cli;
+
+#[path = "serve_wire/self_update_cli.rs"]
+mod self_update_cli;

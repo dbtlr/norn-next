@@ -46,8 +46,12 @@ An installer follows the same order. It believes a downloaded release
 only after its signature, manifest and archive bytes verify. Then the
 release's own executable runs the check and the host-owned preparation
 before it replaces a copy. A receipt records which copy the installer put
-where. It grants nothing to a vault. The host's installation check reads it
-only to classify its format, and no serving decision reads it. See
+where, and the release class that copy updates to. It grants nothing to a
+vault. The host's installation check reads it only to classify its format,
+and no serving decision reads it. An update replaces only the copy its
+receipt manages, through the installer's own procedure. It learns which
+releases exist from an unsigned listing, and it believes a release only after
+that release's own signed manifest authenticates. See
 [installing Norn](install.md).
 
 The check also reads the user service's definition, which runs a host at
@@ -141,7 +145,7 @@ never require a second parser in the database.
 | Crate | Owns | Earned by |
 |---|---|---|
 | `norn` (bin) | Assembles the client and server in one executable. | Keeps the two sides independent. |
-| `norn-client` | Command grammar, selection, confirmation, dispatch, the local installer and the control of the user service through the platform's service manager. | A local command can act as a genuine host client. |
+| `norn-client` | Command grammar, selection, confirmation, dispatch, the local installer and updater and the control of the user service through the platform's service manager. | A local command can act as a genuine host client. |
 | `norn-console` | Terminal rendering, prompts and diagnostics. | Reusable presentation without vault knowledge. |
 | `norn-serve` | Process lifetime, connections, authentication and HTTP routing. | Isolates network and process effects. |
 | `norn-mcp` | Translates between MCP and typed Norn operations. | Protocol changes stay outside vault logic. |
@@ -149,7 +153,7 @@ never require a second parser in the database.
 | `norn-host` | Coordinates registrations, trust, reads, planning, application and background work. | One owner can order competing work on a vault. |
 | `norn-fs` | Observes vault files, watches paths and publishes checked file changes. | Filesystem races and durability have one owner. |
 | `norn-text` | Reads and edits Markdown and frontmatter. | The same syntax governs extraction and rewriting. |
-| `norn-config` | Parses configuration and schemas and stores machine-local settings, registrations, credentials, installation receipts and the user service's definition. | Configuration meaning stays independent of vault I/O. |
+| `norn-config` | Parses configuration and schemas and stores machine-local settings, registrations, credentials, installation receipts with each copy's update preference, and the user service's definition. | Configuration meaning stays independent of vault I/O. |
 | `norn-db` | Opens SQLite connections and handles database mechanics and damage. | Databases share one implementation of storage safety. |
 | `norn-store` | Defines the main projection, writes related facts together and answers indexed queries. | Queries and the schema they rely on evolve together. |
 | `norn-semantic` | Maintains and queries the separate vector index. | Costly results have their own lifetime and freshness. |

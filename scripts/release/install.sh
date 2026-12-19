@@ -96,7 +96,11 @@ latest=''
 if [ -z "$version" ]; then
     # The origin's latest release is its latest stable one: prereleases,
     # nightlies among them, are never the latest. The version is bound here,
-    # before anything is downloaded, and the manifest must name it.
+    # before anything is downloaded, and the manifest must name it. This
+    # redirect is unsigned: `--latest` tells `norn install` only what was
+    # selected, and before it honours a downgrade to it `norn install` asks
+    # the origin itself and authenticates the newest stable release's
+    # manifest.
     url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$ORIGIN/latest") ||
         fail "cannot resolve the latest release at $ORIGIN/latest"
     version=${url##*/tag/v}
