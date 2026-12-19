@@ -20,8 +20,8 @@ a nightly confers no stable qualification.
 `scripts/release/evidence.py stable` and `evidence.py nightly` decide both, from
 downloaded evidence and trusted run metadata. See
 [verify a release candidate](ci.md#verify-a-release-candidate). A stable release
-is published only by the [stable promotion](#stable-promotion), which is locked
-until Graduation.
+is published only by the [stable promotion](#stable-promotion), and a nightly only by
+the [nightly publication](#nightly-publication). Both are locked until Graduation.
 
 ## Build a candidate
 
@@ -119,6 +119,7 @@ the candidate, packages it, checks it and writes the receipts:
 
 ```sh
 cargo build --locked -p norn --features norn-client/test-roots
+mkdir -p .scratch
 cp target/debug/norn .scratch/norn-harness
 python3 scripts/release/build.py package --version 0.49.0 --target x86_64-unknown-linux-musl \
   --out .scratch/package-0.49.0 --harness .scratch/norn-harness
@@ -282,7 +283,14 @@ separate findings:
   regression, and skew is never positive release evidence. Refresh the
   reference: check the known answers against the new version, set
   `PACKAGE_REFERENCE_VERSION` to it, and package again. A release of the next
-  version, nightlies included, first needs that refresh.
+  version first needs that refresh. For nightlies the reference is the base of
+  the minor they lead to, `X.(Y+1).0` after stable `X.Y.Z`, never a dated nightly
+  version: a `-nightly.` prerelease sorts below its base, so every nightly of
+  that minor is at or behind the reference, while a reference set to one
+  night's version would make the next night's build skew. A maintainer raises
+  it on main after each stable release that starts a new minor, and before the
+  nightly lock opens ([the nightly lock](#the-nightly-lock)); until then every
+  nightly is refused with `suite/skew`.
 - **Identity failure.** The installed copy's digest is not the candidate
   executable's, or it reports another build identity. This is reported whether
   or not the version is skewed.
@@ -611,12 +619,19 @@ candidate. The driver has no build step: every archive it publishes is the file 
 ### The publication lock
 
 `scripts/release/publication-lock.json` (format 1, kind `norn-publication-lock`) holds
-stable publication `locked` until Graduation. `promote.py publish` refuses at the lock
+stable publication `locked` until Graduation. Its `nightly` entry locks the
+[nightly publication](#the-nightly-lock) in the same way. `promote.py publish` refuses at the lock
 (`lock/held`) before it reaches the production destination or the signing key, and the
 workflow's `publish` mode runs `promote.py lock` first, which exits 1 while the lock holds.
 Only a lock file of a known format that says `"stable": "open"` opens publication. A
 missing, unreadable or newer lock keeps it locked. No workflow input, environment variable
 or option opens it.
+
+The lock is read from the tree the workflow is dispatched on, like every other step of the
+promotion. It stops a promotion made by accident. Against someone with push rights, what
+binds is the `stable-release` environment: its deployment policy admits only reviewed refs,
+and its reviewers approve each run
+([provision the promotion environment](#provision-the-promotion-environment)).
 
 The Graduation change that lifts the lock, in one reviewed pull request:
 
@@ -752,20 +767,30 @@ evidence with the missing production root, which is the expected result.
 The release owner sets these up in the rewrite repository's settings. The workflow refuses
 while they are absent.
 
-1. An environment named `stable-release`, with required reviewers and deployments limited
-   to the branches and tags that hold candidates. GitHub creates an unprotected
-   environment the first time a job names an unknown one, so the job also requires:
+1. An environment named `stable-release`, with required reviewers, and deployments limited
+   to `main` and to release branches that a ruleset protects: pull-request review
+   required, direct and force pushes blocked. Allow no tag pattern: the `v*` ruleset below
+   blocks update and deletion, not creation, so anyone with push rights could create a
+   matching tag. Where a second reviewer exists, turn on "prevent self-review". Every step
+   of the promotion runs from the dispatched ref's own tree, the lock check, the trust
+   pins and the workflow itself included, and a reviewer approves a job, not a diff. So
+   the lock and the pins protect the stable key only as far as this policy admits
+   reviewed refs alone. GitHub creates an unprotected environment the first time a job
+   names an unknown one, so the job also requires:
 2. The environment variable `NORN_PROMOTION_ENVIRONMENT` set to `stable-release`, in that
    environment only. Without it the job stops at "Check the protected environment".
 3. The environment secret `NORN_STABLE_SIGNING_KEY`, the stable identity's private key in
    OpenSSH format, added at Graduation and in that environment only. Without it `publish`
    stops before it runs the driver. Its public key must be the pinned stable root; the
    driver refuses any other (`signer/unpinned`).
-4. A tag ruleset that protects `v*` tags from update and deletion, so a published tag
-   stays immutable outside the driver as well.
+4. A tag ruleset that protects `v*` tags, excluding `v*-nightly.*`, from update and
+   deletion, so a published stable tag stays immutable outside the driver as well. Nightly
+   tags have [their own ruleset](#provision-the-nightly-environment), which allows the
+   deletion that retention needs.
 
 No other workflow names the environment or the secret; a test over the workflows holds
-this. The nightly identity, when it is provisioned, goes to a separate environment.
+this. The nightly identity goes to a separate environment, `nightly-release`
+([provision the nightly environment](#provision-the-nightly-environment)).
 
 ### The first stable handoff
 
@@ -779,12 +804,14 @@ after both are in place.
 | 3 | Maintainer | Tell legacy users how to make the transition with the one-time installer (below). | The notice is published before the address moves. |
 | 4 | Release owner | Move the release address: rename the legacy repository away, then rename the rewrite to `dbtlr/norn`. | `gh api repos/dbtlr/norn --jq .id` prints `1314137500`. |
 | 5 | Maintainer | Merge the Graduation change that lifts the lock. | Review updates the lock and workflow tests. |
-| 6 | Maintainer | Choose the candidate commit, at the next minor above legacy, on a branch. | `promote.py` checks the version again at promotion. |
+| 6 | Maintainer | Choose the candidate commit, at the next minor above legacy, at the head of `main` or of a protected release branch. | `promote.py` checks the version again at promotion. |
 | 7 | Maintainer | Dispatch `regression.yml`, `serve-soak.yml` and `package.yml` at the candidate. | Each run completes in one attempt. |
 | 8 | Maintainer | Fetch the evidence and run `evidence.py stable`. Write the blocker record. | The candidate qualifies, and every known blocker has a disposition. |
 | 9 | Maintainer | Dispatch `promote-stable.yml` in `rehearsal` mode. | The report says `promoted` into the simulated destination. |
 | 10 | Maintainer | Dispatch it in `publish` mode with the same selection, and approve the environment's review. | The report says `promoted`. Each file verifies with the bootstrap verifier from a tagged checkout. |
-| 11 | Maintainer | Install the release with the one-time installer, and check the signed upgrade under production authority. | The installed copy reports the release's build identity. |
+| 11 | Maintainer | Install the release with the one-time installer. | The installed copy reports the release's build identity. |
+| 12 | Maintainer | Raise the package suite's reference on main to the next minor's base, before the nightly lock opens. | Dispatch `package.yml` at main with a nightly version of that minor, fetch its evidence and run `evidence.py nightly`: it lists no `suite/skew`. |
+| 13 | Maintainer | Once a second production-signed release exists, the first nightly or the next stable, update an installed copy of the first stable to it with `norn self-update` (`--channel nightly` for a nightly). | The copy reports the newer release's build identity. This is the signed upgrade under production authority; no step can check it while only one production-signed release exists. |
 
 ### Respond to a refusal
 
@@ -839,3 +866,230 @@ sh norn-release/scripts/release/install.sh --replace-unmanaged
 The installer verifies the release under its pinned roots before it extracts anything, and
 it never runs the legacy binary. Without `--replace-unmanaged` it refuses to replace the
 legacy executable; with another `--bin-dir` it leaves the legacy installation in place.
+
+## Nightly publication
+
+A nightly is a GitHub prerelease of one changed main snapshot, published automatically.
+`.github/workflows/nightly.yml` runs at 04:17 UTC daily, and on a manual dispatch with no
+inputs, and runs `scripts/release/nightly.py` from a checkout of the snapshot. Like the
+stable promotion, the driver has no build step: it publishes the four archives that the
+snapshot's `package.yml` run built and checked natively, signed once under the nightly
+identity, through the same destination, manifest writer and write path.
+
+### The nightly lock
+
+The `nightly` entry of `scripts/release/publication-lock.json` holds nightly publication
+`locked` until Graduation. The workflow's first job runs `nightly.py lock`. While the lock
+holds, the run ends there with a summary and nothing is selected, built, signed, published
+or deleted; the job that names the signing secret never starts. `nightly.py select` and
+`nightly.py publish` also refuse at the lock (`lock/held`) before they reach the
+production destination or the signing key. Only a lock file of a known format whose
+`nightly` entry says `"open"` opens it. A lock without a `nightly` entry, or a missing,
+unreadable or newer one, keeps it locked. Opening one entry never opens the other. No
+workflow input, environment variable or option opens it.
+
+The Graduation change that lifts the lock, in one reviewed pull request:
+
+1. Sets `"nightly": "open"` in the lock file and updates the test that holds it locked
+   (`test_the_tree_holds_nightly_publication_locked`).
+2. Grants the `publish` job `contents: write`, for tags, releases and retention deletion,
+   and `actions: write`, to dispatch the package run, and updates the workflow test that
+   holds it to read permissions.
+3. Is merged after the first stable release is published, the
+   [nightly environment](#provision-the-nightly-environment) is provisioned and the
+   nightly root is pinned. Until the first stable exists, every selection skips anyway.
+4. Raises the package suite's reference to the next minor's base, in the same change or
+   before it: after the first stable `0.49.0`, `PACKAGE_REFERENCE_VERSION` becomes
+   `0.50.0`, with the known answers checked against main's build
+   ([the package suite and its reference](#the-package-suite-and-its-reference)).
+   Without it every nightly is refused with `suite/skew`. The same refresh is a
+   maintainer's step after each later stable release that starts a new minor.
+
+### When a snapshot publishes
+
+`nightly.py select` takes the head of main and decides:
+
+- Before the first stable release, nothing publishes (`skip/no-stable`).
+- A snapshot that is already the latest stable release publishes nothing
+  (`skip/latest-stable`).
+- A snapshot that the newest nightly already holds is unchanged main (`skip/unchanged`).
+  One that an older nightly holds publishes nothing (`skip/published-nightly`).
+- A snapshot that is no longer the head of main is stale (`stale/snapshot`).
+
+Otherwise it selects a version: `<next minor above the latest stable>-nightly.<UTC
+date>.<n>`, for example `0.50.0-nightly.20261219.1` after `0.49.0`. `n` is one more than
+the highest number of any tag of that date and minor, owned or not, so each version and its
+tag `v<version>` is unique. Versions compare as semantic versions, so each nightly is newer
+than every one before it and older than the next stable. The manifest's `source` line and
+the release's tag record the full commit, and `norn --version` reports
+`<version>+<first 8 digits>`.
+
+The workflow then dispatches `package.yml` on main at that version, waits for the run and
+fetches its evidence as [verify a release candidate](ci.md#verify-a-release-candidate)
+shows. If main moves before the package run checks out, the run's evidence is of another
+commit and is refused.
+
+### What the publication checks and writes
+
+`nightly.py publish` checks, and lists every refusal it finds:
+
+1. **The selection.** A full lowercase commit, a `MAJOR.MINOR.0-nightly.YYYYMMDD.N`
+   version and a package run ID.
+2. **The pinned identity and the release address**, as the stable promotion checks them.
+3. **The snapshot.** It is still the head of main, it is not the latest stable's commit
+   (`skip/latest-stable`), no stable released since the version was selected has moved the
+   minor the nightly builds toward (`stale/stable-released`), and no nightly at or above
+   the version is published (`stale/newer-nightly`). A patch release of the same minor
+   does not stop the run: after `0.49.1`, a `0.50.0-nightly` still sorts above the latest
+   stable. It is checked again immediately before signing and again immediately before the
+   release is exposed.
+4. **The evidence.** The full nightly verdict of `evidence.py nightly`: the four packages,
+   their native checks, receipts and digests, under this tree's pins. It reads no
+   regression or soak evidence. The verdict's package run must be the selected run, and
+   each package's version the selected version.
+5. **The signer.** The signing key's fingerprint is a nightly root that the verifier pins.
+   The stable identity is refused (`signer/unpinned`), as the stable promotion refuses the
+   nightly identity.
+
+It then writes as the stable promotion does: a collision check, the evidence again, the
+signature, the tag at the snapshot, a draft prerelease, the six files, every file
+downloaded and verified for each target, and only then exposure. A run that finds itself
+stale at a later check stops, and whatever it wrote stays an unexposed draft. Run again with
+the same selection and evidence, `nightly.py publish` completes a matching partial upload
+without moving the tag, and refuses a collision. A workflow rerun selects again instead: the
+stopped run's tag keeps its number, its draft is never exposed or counted, and the new run
+publishes under the next number.
+
+Runs are serialized: the workflow's concurrency group `nightly-publication` runs one at a
+time and never cancels a running one, and that group is what makes a snapshot publish
+once. If two runs overlapped anyway, the snapshot checks before signing and before
+exposing see the other's publication, and the destination's immutable tag and single
+release per tag stop a writer on the same tag. They do not cover the window between a
+run's last check and its exposure: a second run that selects inside it takes the next
+number and both expose, the older number after the newer.
+
+### Independent of the canary
+
+The [serving soak canary](ci.md#the-serving-soak) is tracked apart. The nightly workflow
+never reads, waits for or records a canary or regression result, so a failed, delayed,
+cancelled or absent canary neither gates nor advances a nightly. A nightly is never a
+canary pass and never stable evidence: its packages are nightly-class and
+`evidence.py stable` refuses them. The successful-publication marker is the newest
+exposed workflow-owned nightly. A failed package run, a refusal or a stale stop exposes
+nothing, so the marker does not advance and the same snapshot stays due.
+
+### Retention and ownership
+
+After a successful publication, and only then, retention keeps the 14 newest
+workflow-owned nightlies and deletes the older ones, each release with its tag. A release
+is a workflow-owned nightly only when all of these hold:
+
+- It is exposed and marked a prerelease, and its tag has the nightly version form.
+- A workflow token created it: GitHub records `github-actions[bot]` as its author. Every
+  workflow's token records that author, so this rules out a person's release, not another
+  workflow's; the signature below is what tells this workflow's releases apart.
+- It holds exactly the six release files.
+- Its manifest and signature verify under the pinned nightly root for its own version,
+  with one target's archive.
+- Its tag names the commit that its signed manifest gives as the source.
+
+Only the nightly signing identity can make the signature, so a tag, a release name or a
+hand-made release cannot pass for one. Retention never touches a stable release, a draft,
+a partial release, a tag without a workflow-owned release, a release that another identity
+signed, or anything at all when the publication just attempted did not succeed.
+Newest means highest version, so a nightly older than the oldest stable is pruned in its
+turn like any other. The driver computes the list to delete, checks it again against the
+owned nightlies immediately before deleting, and refuses the whole list
+(`retention/refused`) if any entry is not an eligible owned nightly. A prune that did not
+start, because the publication did not succeed or the list was refused, is caught up at
+the next publication. A prune that stops partway is not: it deletes each release before
+its tag, so a failure between the two leaves a tag with no release, which no later run can
+prove it owns and so never deletes. The release owner deletes that tag by hand. After a
+nightly root rotation, nightlies signed by the
+retired root no longer verify, so retention leaves them; the release owner deletes them by
+hand.
+
+### Provision the nightly environment
+
+The release owner sets these up in the rewrite repository's settings, apart from the
+promotion environment:
+
+1. An environment named `nightly-release`, with deployments limited to `main`. GitHub
+   creates an unprotected environment the first time a job names an unknown one, so the
+   job also requires:
+2. The environment variable `NORN_NIGHTLY_ENVIRONMENT` set to `nightly-release`, in that
+   environment only. Without it the job stops at "Check the protected environment".
+3. The environment secret `NORN_NIGHTLY_SIGNING_KEY`, the nightly identity's private key
+   in OpenSSH format ([provision the production identities](#provision-the-production-identities)),
+   added at Graduation and in that environment only. Its public key must be the pinned
+   nightly root.
+4. A tag ruleset that protects `v*-nightly.*` tags from update, so a published nightly tag
+   is never moved. Deletion stays allowed for the workflow's retention, so the stable
+   promotion's `v*` ruleset, which also blocks deletion, excludes `v*-nightly.*`.
+
+No other workflow names the environment or the secret, and the nightly workflow never
+names the stable secret, the `stable-release` environment or the promotion driver; tests
+over the workflows hold this.
+
+### The nightly reports, format 1
+
+`select` prints `"kind": "norn-nightly-selection"` with the candidate, `publish`, the
+selected `version`, `skipped` (a `code` and a `message`, or null) and `refusals`.
+`rehearse` and `publish` print `"kind": "norn-nightly-publication"` with the mode,
+candidate, version and tag, `published`, `already_published`, `skipped`, `refusals`,
+`steps`, the files `verified`, the times the evidence was checked, and the tags `pruned`
+and `kept`. Each command exits 0 when it made a decision (selected, published, or skipped
+with its reason), 1 when it refuses, and 2 when it stops on an error: input it cannot
+judge, or a destination call that failed. As for the
+[stable promotion](#the-promotion-report-format-1), an error can come after the tag, the
+draft or some uploads exist, and its report holds only the error. A later format adds
+fields; it does not change what an existing field means.
+
+### Rehearse a nightly
+
+A rehearsal runs the whole publication and retention into a
+[simulated destination](#rehearse-a-promotion), whose `destination.json` also records the
+branch heads, and each release's prerelease mark and author. It signs with the disposable
+identities under `signing/` in that directory and writes no production tag, release,
+signature or deletion. The complete rehearsal, with each skip, stale run, overlap,
+interruption, refusal and retention case, is the test suite:
+
+```sh
+python3 -m unittest discover -s scripts/release -p test_nightly.py -v
+```
+
+The command-line rehearsal of a real snapshot stops before the evidence on a new
+destination. `rehearse` creates the simulated destination empty, with no stable release
+and no `main` branch, so it skips at the snapshot checks (`stale/snapshot`, "main is now
+None") and exits 0 without reading the evidence; `select` needs a destination that
+already exists. No command seeds a stable release or a branch head into a simulated
+destination, so a skip there says nothing about the snapshot's evidence.
+
+To judge a real nightly snapshot's evidence, run the verifier on it, from a clean checkout
+of the snapshot with the evidence fetched outside the checkout
+([verify a release candidate](ci.md#verify-a-release-candidate)):
+
+```sh
+python3 scripts/release/evidence.py nightly "$evidence" --candidate <full commit>
+```
+
+It lists every refusal the publication would meet at the evidence: `suite/skew` while the
+package suite's reference is behind the nightly's minor, and, until the production roots
+are provisioned, the missing production roots, which is the expected result.
+
+### Respond to a nightly refusal or skip
+
+| Code | Response |
+|---|---|
+| `lock/held` | Nightly publication is locked until Graduation. Rehearse instead. |
+| `skip/no-stable` | No stable release exists yet. Nightlies start after the first stable. |
+| `skip/latest-stable`, `skip/unchanged`, `skip/published-nightly` | The snapshot is already published. Nothing to do. |
+| `stale/snapshot`, `stale/newer-nightly`, `stale/stable-released` | A newer snapshot or release superseded the run. The next scheduled run publishes the current head. A draft the stopped run left is never exposed or counted; the release owner may delete it. |
+| `selection/candidate`, `selection/version`, `selection/run` | The selection is malformed, or the evidence is not of the selected run or version. Rerun the workflow. |
+| `identity/pins`, `address/legacy`, `address/repository` | As for the [stable promotion](#respond-to-a-refusal). |
+| `suite/skew` | The nightly's version is ahead of the package suite's reference. Raise `PACKAGE_REFERENCE_VERSION` on main to the base of the minor the nightlies lead to ([the package suite and its reference](#the-package-suite-and-its-reference)); the snapshot stays due. |
+| every other `evidence.py` code | A package failed its build or checks, or its evidence is incomplete. See [respond to a refusal](ci.md#respond-to-a-refusal). Fix main; the snapshot stays due. |
+| `signer/unpinned` | The signing key is not the pinned nightly root. Provision the environment secret with the nightly identity, never the stable one. |
+| `collision/tag`, `collision/release` | The tag or release holds another snapshot's files. Never move the tag; the next run selects a new number. |
+| `publish/verify`, `publish/incomplete` | The uploaded release did not verify and stays a draft. The next run publishes under a new number; the release owner may delete the draft and its tag. |
+| `retention/refused` | The publication succeeded, but the prune stopped: the list did not check out and nothing was deleted, or a deletion failed partway and an earlier entry is already gone. The report's `pruned` list does not show a partial prune. Inspect the destination: delete by hand any nightly tag left with no release. |
