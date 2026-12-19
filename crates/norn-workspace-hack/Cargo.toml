@@ -41,6 +41,7 @@ unify = [
     "dep:smallvec",
     "dep:subtle",
     "dep:syn",
+    "dep:syn2",
     "dep:tokio",
 ]
 
@@ -51,7 +52,9 @@ unify = [
 crypto-common = { version = "0.2", optional = true, features = ["rand_core"] }
 digest = { version = "0.11", optional = true, features = ["alloc", "block-api", "mac", "oid"] }
 errno = { version = "0.3", optional = true }
-hashbrown = { version = "0.17", optional = true, default-features = false, features = ["default-hasher"] }
+# `jsonschema`'s `referencing` turns on `hashbrown`'s default features in the
+# suites that validate MCP answers.
+hashbrown = { version = "0.17", optional = true }
 idna = { version = "1", optional = true }
 # `serde_yaml` turns on `indexmap`'s default `std` feature, which 2.15 added;
 # a `-p` run that reaches `indexmap` only through `serde_json` would otherwise
@@ -76,3 +79,6 @@ tokio = { version = "1.52", optional = true, features = ["bytes", "fs", "io-std"
 # Unifies host/proc-macro features on `syn` v3 (activated by ICU4X derives in
 # the workspace graph) so `-p <crate>` test runs reuse proc-macro builds.
 syn = { version = "3", optional = true, features = ["extra-traits", "fold", "full", "visit"] }
+# Unifies `syn` v2, which Loom's and `curve25519-dalek`'s derives build with
+# `full` and `jsonschema`'s `strum` derives reach without it.
+syn2 = { package = "syn", version = "2", optional = true, features = ["full"] }
