@@ -30,7 +30,7 @@ use crate::document::DocumentPath;
 use crate::plan::document::AuthoredPlan;
 use crate::plan::document::is_false;
 use crate::plan::operation::{AuthorCondition, Operation, OperationKind, written};
-use crate::plan::value::AuthoredValue;
+use crate::plan::value::{AuthoredInput, AuthoredValue};
 use crate::plan::write_target::{WriteTarget, settle_flattened_target};
 use crate::predicate::Predicate;
 use crate::write::at_least_one;
@@ -40,7 +40,7 @@ use crate::write::at_least_one;
 /// On the wire a change is an object tagged `change`:
 /// `{"change":"set","field":"status","value":"done"}`,
 /// `{"change":"remove","field":"due"}`.
-#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum FieldChange {
@@ -77,6 +77,31 @@ pub enum FieldChange {
         /// The value removed, wherever the list holds it.
         value: AuthoredValue,
     },
+}
+
+impl<'de> Deserialize<'de> for FieldChange {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::read_tagged(deserializer)
+    }
+}
+
+impl AuthoredInput for FieldChange {
+    fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            remote = "FieldChange",
+            tag = "change",
+            rename_all = "snake_case",
+            deny_unknown_fields
+        )]
+        enum Typed {
+            Set { field: String, value: AuthoredValue },
+            Remove { field: String },
+            Push { field: String, value: AuthoredValue },
+            Pop { field: String, value: AuthoredValue },
+        }
+        Typed::deserialize(deserializer)
+    }
 }
 
 impl FieldChange {

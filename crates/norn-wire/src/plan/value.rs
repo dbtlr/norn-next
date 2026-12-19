@@ -14,27 +14,25 @@
 //! **A written value is the plain JSON value of its shape.** `null`, `true`,
 //! `3`, `2.5`, `"done"`, `["a","b"]`, `{"k":1}`: there is no tag, because a
 //! value's shape is already its kind, and an author writing a field writes it
-//! the way the field reads in a document. An integer is a number written with
-//! no fraction and no exponent that fits a signed 64-bit integer. A `u64`
-//! above `i64::MAX` is refused, since no float holds it exactly. Any other
-//! number is a float: what the format delivers as a float, including an
-//! integer beyond `u64` or below `i64::MIN`, which reads as a float that no
-//! longer holds it exactly. A float is finite — a format that can spell `NaN`
-//! or an infinity has that value refused, since no frontmatter field can hold
-//! it. A map keeps the order its keys are written in, which is the order the
-//! document writes them, and refuses a key written twice rather than keeping
-//! either.
+//! the way the field reads in a document. In JSON a number with no fraction
+//! or exponent must fit a signed 64-bit integer, including `-0` as zero.
+//! A fraction or exponent always makes a float. Every format refuses `NaN`
+//! and infinity. A map keeps the order its keys are written in and refuses
+//! a key written twice.
 
 use std::borrow::Cow;
 use std::fmt;
+use std::marker::PhantomData;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
 
-/// A number with a fraction that is finite: never `NaN` and never an
-/// infinity.
+/// A finite floating-point number. In JSON a fraction or an exponent
+/// distinguishes it from an integer.
 ///
 /// On the wire a float is the number itself: `2.5`.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -115,7 +113,7 @@ impl JsonSchema for FiniteFloat {
     fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "type": "number",
-            "description": "A number with a fraction that is finite: never NaN and never an infinity.",
+            "description": "A finite floating-point number written with a fraction or exponent.",
         })
     }
 }
@@ -248,7 +246,7 @@ pub enum AuthoredValue {
     Bool(bool),
     /// An integer, written with no fraction and no exponent.
     Integer(i64),
-    /// A finite number with a fraction.
+    /// A finite number written with a fraction or exponent.
     Float(FiniteFloat),
     /// A string.
     String(String),
@@ -385,8 +383,113 @@ impl<'de> Deserialize<'de> for Variables {
     }
 }
 
-/// Reads a written value from whatever shape the format hands over.
+const INTEGER_RANGE: &str =
+    "expected a signed 64-bit integer. To preserve every digit, quote identifiers.";
+
+/// The JSON reader promotes `-0` and some overflowing integers to floats.
+/// Check the scalar tokens of this one authored value before that can happen.
+/// RawValue has checked the structure and reads each string (including escapes)
+/// whole. Keep the original object order and repeated keys for the typed reader.
+fn check_integers(raw: Box<RawValue>) -> serde_json::Result<String> {
+    let mut json = String::from(Box::<str>::from(raw));
+    let mut offset = 0;
+    while let Some(start) =
+        json[offset..].find(|c: char| matches!(c, '"' | '-') || c.is_ascii_digit())
+    {
+        offset += start;
+        let token =
+            <&RawValue>::deserialize(&mut serde_json::Deserializer::from_str(&json[offset..]))?
+                .get();
+        let end = offset + token.len();
+        if token == "-0" {
+            // Keep the offsets of the remaining tokens.
+            json.replace_range(offset..offset + 1, " ");
+        } else if !token.starts_with('"')
+            && !token.contains(['.', 'e', 'E'])
+            && token.parse::<i64>().is_err()
+        {
+            return Err(de::Error::custom(INTEGER_RANGE));
+        }
+        offset = end;
+    }
+    Ok(json)
+}
+
+/// Serde buffers internally tagged enums before it reads their fields. Read
+/// the JSON spelling ahead of that buffer too. Only use this for shapes whose
+/// only numbers are authored values.
+pub(crate) trait AuthoredInput: Sized {
+    fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
+
+    fn read_tagged<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Serde's value deserializers forward newtype requests straight to
+        // visit_map or visit_seq. Keep those apart from RawValue's own map.
+        deserializer.deserialize_newtype_struct("AuthoredInput", Tagged(PhantomData))
+    }
+
+    fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // RawValue's Deserialize rejects other formats. Use its newtype
+        // name to request the original token while accepting ordinary
+        // newtypes for YAML and typed Serde buffers. The name is private
+        // to serde_json. The raw -0 and overflow tests guard this hook.
+        deserializer
+            .deserialize_newtype_struct("$serde_json::private::RawValue", RawOrTyped(PhantomData))
+    }
+}
+
+struct Tagged<T>(PhantomData<T>);
+
+impl<'de, T: AuthoredInput> Visitor<'de> for Tagged<T> {
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a tagged change or condition")
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        T::read(deserializer)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, entries: A) -> Result<T, A::Error> {
+        T::read_typed(MapAccessDeserializer::new(entries))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, items: A) -> Result<T, A::Error> {
+        T::read_typed(SeqAccessDeserializer::new(items))
+    }
+}
+
+struct RawOrTyped<T>(PhantomData<T>);
+
+impl<'de, T: AuthoredInput> Visitor<'de> for RawOrTyped<T> {
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an authored value")
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<T, D::Error> {
+        T::read_typed(deserializer)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, entries: A) -> Result<T, A::Error> {
+        let raw = Box::<RawValue>::deserialize(MapAccessDeserializer::new(entries))?;
+        let json = check_integers(raw).map_err(de::Error::custom)?;
+        T::read_typed(&mut serde_json::Deserializer::from_str(&json)).map_err(de::Error::custom)
+    }
+}
+
 struct AuthoredValueVisitor;
+
+// The root has already checked the spelling of every number. Reuse the
+// deserializer for all children so its nesting limit still holds.
+impl<'de> DeserializeSeed<'de> for AuthoredValueVisitor {
+    type Value = AuthoredValue;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
 
 impl<'de> Visitor<'de> for AuthoredValueVisitor {
     type Value = AuthoredValue;
@@ -408,7 +511,14 @@ impl<'de> Visitor<'de> for AuthoredValueVisitor {
     where
         D: Deserializer<'de>,
     {
-        AuthoredValue::deserialize(deserializer)
+        self.deserialize(deserializer)
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        AuthoredValue::read(deserializer)
     }
 
     fn visit_bool<E: de::Error>(self, value: bool) -> Result<AuthoredValue, E> {
@@ -424,11 +534,7 @@ impl<'de> Visitor<'de> for AuthoredValueVisitor {
     fn visit_u64<E: de::Error>(self, value: u64) -> Result<AuthoredValue, E> {
         i64::try_from(value)
             .map(AuthoredValue::Integer)
-            .map_err(|_| {
-                E::custom(format_args!(
-                    "a written integer fits a signed 64-bit integer, and {value} does not"
-                ))
-            })
+            .map_err(|_| E::custom(INTEGER_RANGE))
     }
 
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<AuthoredValue, E> {
@@ -450,7 +556,7 @@ impl<'de> Visitor<'de> for AuthoredValueVisitor {
         A: SeqAccess<'de>,
     {
         let mut items = Vec::new();
-        while let Some(item) = sequence.next_element()? {
+        while let Some(item) = sequence.next_element_seed(Self)? {
             items.push(item);
         }
         Ok(AuthoredValue::List(items))
@@ -464,7 +570,7 @@ impl<'de> Visitor<'de> for AuthoredValueVisitor {
     {
         let mut map = ValueMap::default();
         while let Some(key) = entries.next_key::<String>()? {
-            let value = entries.next_value()?;
+            let value = entries.next_value_seed(Self)?;
             map.insert(key, value).map_err(de::Error::custom)?;
         }
         Ok(AuthoredValue::Map(map))
@@ -472,14 +578,22 @@ impl<'de> Visitor<'de> for AuthoredValueVisitor {
 }
 
 impl<'de> Deserialize<'de> for AuthoredValue {
-    /// A value is read from the shape the format hands over, through the
-    /// grammar the constructors hold: a non-finite float and a map key
-    /// written twice are refused.
+    /// Read JSON integers from their original spelling. Other formats
+    /// supply typed values. All formats reject non-finite floats and
+    /// duplicate map keys.
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(AuthoredValueVisitor)
+        // A Serde value deserializer can pass a scalar or collection
+        // directly. Only a format reader needs to look for raw JSON.
+        deserializer.deserialize_newtype_struct("AuthoredValue", AuthoredValueVisitor)
+    }
+}
+
+impl AuthoredInput for AuthoredValue {
+    fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        AuthoredValueVisitor.deserialize(deserializer)
     }
 }
 
@@ -506,12 +620,12 @@ impl JsonSchema for AuthoredValue {
     }
 
     /// Any plain JSON value, whose list items and map entries are values of
-    /// this same type. JSON Schema has no way to say "finite" or "each key
-    /// once", so the description says it.
+    /// this same type. JSON Schema cannot distinguish the spellings `1`
+    /// and `1e0`, so the description gives the numeric grammar.
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let value = generator.subschema_for::<AuthoredValue>();
         json_schema!({
-            "description": "What an author writes into a frontmatter field: exactly the value the field is to hold, as the plain value of its shape — null, a boolean, an integer, a finite number, a string, a list or a map. A map keeps the order its keys are written in and holds each key once.",
+            "description": "A frontmatter value. A number without a fraction or exponent must fit a signed 64-bit integer. Bare -0 means integer zero. A fraction or exponent makes a finite float. Quote identifiers to preserve every digit. A map keeps the order of its keys and holds each key once.",
             "type": ["null", "boolean", "integer", "number", "string", "array", "object"],
             "items": value,
             "additionalProperties": value,

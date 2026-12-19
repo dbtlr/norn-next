@@ -233,6 +233,20 @@ grants no approval and leaves all other checks in place. For `apply`, these
 settings come from the plan. The host supplies the conditions for `repair`
 and `vault migrate`. Neither command accepts `--force` or `--condition`.
 
+### Numbers in JSON field values
+
+For `new`, `set`, `--condition` and `apply`, a JSON number without a fraction
+or exponent must be between `-9223372036854775808` and `9223372036854775807`
+inclusive. This applies inside lists and maps and to both authored and
+resolved plans. Bare `-0` means integer zero. A fraction or exponent makes
+a finite floating-point value, so `-0.0` stays a float and `1e0` writes `1.0`.
+
+Earlier versions read bare `-0` as the float `-0.0` and could round an
+oversized integer to a float. Norn now refuses oversized integers before
+previewing or writing. To preserve every digit of an
+identifier, send a string, for example `--set-json 'id="18446744073709551617"'`
+or `--set id=18446744073709551617`.
+
 ## Create documents
 
 Give `new` a vault-relative path and the full document text. The host fills

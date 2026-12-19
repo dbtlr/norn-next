@@ -249,6 +249,14 @@ The verbs are `apply`, `set`, `edit`, `new`, `move`, `delete`, `rewrite_wikilink
 `repair`, `init` and `vault_migrate`. The tool's name decides the mode, so the tools
 take no `mode` argument. A call that supplies one is refused.
 
+When sending [JSON field values](cli.md#numbers-in-json-field-values),
+quote numeric identifiers to preserve their digits. Integers must fit the
+signed 64-bit range, including in conditions and plans. Preserve number
+spellings when passing a preview back to `apply`. For example, if a
+preview sets a field to `1.0` and you change it to `1`, the operation
+no longer matches the previewed transition. Norn refuses the plan and
+writes nothing.
+
 ### Preview a move and apply the reviewed plan
 
 For the [reading list example](../README.md#what-else-changes-when-i-move-an-article),
