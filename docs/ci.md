@@ -387,6 +387,18 @@ package check is that suite for every archive
 ([the package suite](release.md#the-package-suite-and-its-reference)), and the
 [release evidence verifier](#verify-a-release-candidate) judges its result.
 
+### Stable promotion
+
+`promote-stable.yml` publishes one selected candidate as a stable release through
+`scripts/release/promote.py` ([stable promotion](release.md#stable-promotion)). It runs
+only by manual dispatch, on a branch or tag at the candidate, in the protected
+`stable-release` environment, with `actions: read` and `contents: read`. It fetches the
+selected runs' evidence with the commands above and judges it with `evidence.py` again.
+Live publication is locked in the tree until Graduation, so today it can only rehearse
+into a simulated destination. No other workflow names its environment or the stable
+signing secret. `scripts/release/test_promote.py` holds these properties and runs in the
+release script suite of `ci.yml` and `regression.yml`.
+
 ## The serving soak
 
 `serve-soak.yml` runs the ignored `serve_soak` target for 3,600 seconds: one real
