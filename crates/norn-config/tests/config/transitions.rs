@@ -346,6 +346,42 @@ fn a_held_mutation_keeps_a_change_written_since_its_reading() {
     }
 }
 
+#[test]
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: change the mode and inspect the ledger.
+fn a_held_mutation_refuses_newly_insecure_permissions_before_writing() {
+    let scratch = Scratch::new("ledger-held-mutation-mode");
+    written_elsewhere(&scratch, &["notes"]);
+    let path = scratch.transitions_file();
+    let before = std::fs::read(&path).unwrap();
+    let mut held = HeldLedger::default();
+    transitions::read_held(scratch.dirs(), &mut held).unwrap();
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let refusal = transitions::mutate_held(scratch.dirs(), &mut held, |ledger| {
+        ledger.insert(name("work"), Record::new(root("/work")));
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(refusal, transitions::read(scratch.dirs()).unwrap_err());
+    assert_eq!(
+        refusal,
+        ConfigError::InsecurePermissions {
+            path: path.clone(),
+            mode: 0o644
+        }
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (ledger, reading) = transitions::read_held(scratch.dirs(), &mut held).unwrap();
+    assert_eq!(reading, Reading::Parsed);
+    assert_eq!(
+        ledger.get(&name("notes")),
+        Some(&Record::new(root("/notes")))
+    );
+    assert!(ledger.get(&name("work")).is_none());
+}
+
 /// **A held reading refuses what a read refuses, and holds nothing it
 /// refused**: a newer version, a mode opened to others and a directory
 /// opened to others are each refused although the reading was taken before

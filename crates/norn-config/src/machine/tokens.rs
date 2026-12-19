@@ -70,7 +70,7 @@
 //! # Freshness
 //!
 //! A long-lived holder serves from a [`WatchedTokens`], which compares a
-//! fingerprint of the file — device, inode, size, modification and change
+//! fingerprint of the file — device, inode, size, mode, modification and change
 //! times — at every check and reads the file again only when that tells it
 //! to. A fingerprint vouches for the file only once the file's times stand
 //! 3 s before the moment it was taken, since a filesystem's clock ticks
@@ -971,6 +971,7 @@ mod tests {
             device: 1,
             inode: 1,
             size: 1,
+            mode: 0o600,
             modified,
             changed,
         };
