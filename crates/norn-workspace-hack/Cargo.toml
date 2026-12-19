@@ -26,6 +26,7 @@ unify = [
     "dep:errno",
     "dep:hashbrown",
     "dep:idna",
+    "dep:indexmap",
     "dep:jiff",
     "dep:libc",
     "dep:memchr",
@@ -52,6 +53,10 @@ digest = { version = "0.11", optional = true, features = ["alloc", "block-api", 
 errno = { version = "0.3", optional = true }
 hashbrown = { version = "0.17", optional = true, default-features = false, features = ["default-hasher"] }
 idna = { version = "1", optional = true }
+# `serde_yaml` turns on `indexmap`'s default `std` feature, which 2.15 added;
+# a `-p` run that reaches `indexmap` only through `serde_json` would otherwise
+# build it without.
+indexmap = { version = "2.15", optional = true }
 jiff = { workspace = true, optional = true, features = ["tzdb-bundle-always"] }
 libc = { workspace = true, optional = true, features = ["extra_traits"] }
 memchr = { version = "2", optional = true }
