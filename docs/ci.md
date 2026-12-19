@@ -422,7 +422,9 @@ It starts two ways:
   timed-out soak, or a skipped step leaves the commit due at the next check
   if main has not moved. Runs
   of the workflow from before this contract named their job `serve-soak` and do
-  not count. Neither result gates a pull request or a nightly.
+  not count. Neither result gates a pull request or a
+  [nightly publication](release.md#nightly-publication), and a nightly
+  publication is never a canary result.
 - **Manual dispatch.** A dispatch always soaks, and its required `candidate`
   input asserts the exact commit as in full regression; it never selects a
   different checkout. A mismatched candidate fails the `select` job, so it never

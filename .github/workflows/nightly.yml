@@ -1,0 +1,167 @@
+# Automatic nightly publication (docs/release.md "Nightly publication"). Each
+# night it takes the head of main and, once the first stable release exists,
+# publishes a changed snapshot as one signed GitHub prerelease, then keeps the
+# 14 newest workflow-owned nightlies with their tags.
+#
+# The `lock` job reads the nightly entry of the publication lock in the tree
+# (scripts/release/publication-lock.json). While it holds, which this tree
+# does until Graduation lifts it, the run ends there: nothing is selected,
+# built, signed, published or deleted. The workflow takes no input, and no
+# variable or secret opens the lock.
+#
+# The `publish` job runs in the protected `nightly-release` environment, which
+# holds the nightly signing identity and nothing else. This workflow never
+# names the stable identity or its environment: stable signing authority stays
+# with the manual stable promotion. Graduation grants the job
+# `contents: write` (tags, releases and retention deletion) and
+# `actions: write` (dispatching the package run); today it holds read
+# permissions only, so even an opened lock could not write.
+#
+# The serving soak canary is tracked apart: this workflow never reads, waits
+# for or records a canary result, and its own result is never canary or stable
+# evidence.
+#
+# Values reach scripts only through the environment, and the driver validates
+# every one before use.
+name: nightly
+
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# One publication at a time; a running one is never cancelled. GitHub may
+# replace a waiting run with a newer one, and the driver stops any run whose
+# snapshot is no longer the head of main.
+concurrency:
+  group: nightly-publication
+  cancel-in-progress: false
+
+jobs:
+  lock:
+    name: nightly lock
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      open: ${{ steps.lock.outputs.open }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Hold the nightly lock
+        id: lock
+        run: |
+          if python3 scripts/release/nightly.py lock; then
+            echo "open=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "open=false" >> "$GITHUB_OUTPUT"
+            echo "Nightly publication is locked in this tree: nothing was selected, built, signed, published or deleted." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # Dormant carrier: Graduation, which opens the nightly lock, is the first
+  # tree in which this job runs. Its driver path is rehearsed by
+  # scripts/release/test_nightly.py against a simulated destination.
+  publish:
+    name: nightly publication
+    needs: lock
+    if: needs.lock.outputs.open == 'true'
+    runs-on: ubuntu-24.04
+    environment: nightly-release
+    # A runaway bound over the four native package builds and checks it waits for.
+    timeout-minutes: 150
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check the snapshot
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Check the protected environment
+        env:
+          NIGHTLY_ENVIRONMENT: ${{ vars.NORN_NIGHTLY_ENVIRONMENT }}
+        run: |
+          if [ "$NIGHTLY_ENVIRONMENT" != nightly-release ]; then
+            echo "the nightly-release environment is not configured: the release owner provisions it (docs/release.md)" >&2
+            exit 1
+          fi
+      - name: Hold the nightly lock again
+        run: python3 scripts/release/nightly.py lock
+      - name: Select the snapshot
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/nightly"
+          python3 scripts/release/nightly.py select --candidate "$GITHUB_SHA" > "$RUNNER_TEMP/nightly/selection.json"
+          python3 - "$RUNNER_TEMP/nightly/selection.json" >> "$GITHUB_OUTPUT" <<'EOF'
+          import json, sys
+          selection = json.load(open(sys.argv[1]))
+          print("publish=" + ("true" if selection["publish"] else "false"))
+          print("version=" + (selection["version"] or ""))
+          EOF
+      # The package run checks out main when it starts. If main has moved by
+      # then, its evidence is of another commit and the driver refuses it.
+      - name: Package the snapshot
+        id: package
+        if: steps.select.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.select.outputs.version }}
+        run: |
+          run=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/package.yml/dispatches" \
+            -f ref=main -f "inputs[version]=$VERSION" -F return_run_details=true --jq .workflow_run_id)
+          case $run in *[!0-9]*|'') echo "the package dispatch returned no run ID" >&2; exit 1 ;; esac
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 60
+      - name: Fetch the package evidence
+        if: steps.select.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RUN: ${{ steps.package.outputs.run }}
+        run: |
+          evidence="$RUNNER_TEMP/evidence/packages"
+          mkdir -p "$evidence"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN" > "$evidence/run.json"
+          attempt=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["run_attempt"])' "$evidence/run.json")
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN/attempts/$attempt/jobs?per_page=100" > "$evidence/jobs.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN/artifacts?per_page=100" > "$evidence/artifacts.json"
+          gh run download "$PACKAGE_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'package-*' --dir "$evidence"
+      - name: Publish and keep 14
+        if: steps.select.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.select.outputs.version }}
+          PACKAGE_RUN: ${{ steps.package.outputs.run }}
+          NIGHTLY_SIGNING_KEY: ${{ secrets.NORN_NIGHTLY_SIGNING_KEY }}
+        run: |
+          if [ -z "$NIGHTLY_SIGNING_KEY" ]; then
+            echo "the nightly signing identity is not provisioned in the nightly-release environment" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/signing"
+          umask 077
+          printf '%s\n' "$NIGHTLY_SIGNING_KEY" > "$RUNNER_TEMP/signing/key"
+          status=0
+          python3 scripts/release/nightly.py publish --evidence "$RUNNER_TEMP/evidence" \
+            --signing-key "$RUNNER_TEMP/signing/key" --candidate "$GITHUB_SHA" --version "$VERSION" \
+            --package-run "$PACKAGE_RUN" > "$RUNNER_TEMP/nightly/report.json" || status=$?
+          rm "$RUNNER_TEMP/signing/key"
+          exit "$status"
+      - name: Upload the nightly report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: nightly-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/nightly/selection.json
+            ${{ runner.temp }}/nightly/report.json
+          if-no-files-found: ignore
+          retention-days: 90

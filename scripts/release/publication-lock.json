@@ -2,5 +2,7 @@
   "format": 1,
   "kind": "norn-publication-lock",
   "stable": "locked",
-  "reason": "live stable signing, tagging and publishing stay disabled until Graduation confirms that the release address resolves to the rewrite repository and the production signing identities are provisioned"
+  "reason": "live stable signing, tagging and publishing stay disabled until Graduation confirms that the release address resolves to the rewrite repository and the production signing identities are provisioned",
+  "nightly": "locked",
+  "nightly_reason": "live nightly signing, tagging, publishing and retention deletion stay disabled until Graduation lifts them; nightlies publish only after the first stable release"
 }

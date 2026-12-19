@@ -63,6 +63,8 @@ ASSETS = sorted(ARCHIVES + [MANIFEST, SIGNATURE])
 LOCK = Path("scripts") / "release" / "publication-lock.json"
 LOCK_FORMAT = 1
 LOCK_KIND = "norn-publication-lock"
+# The author GitHub records on a release that a workflow's own token creates.
+WORKFLOW_AUTHOR = "github-actions[bot]"
 BLOCKERS_FORMAT = 1
 BLOCKERS_KIND = "norn-release-blockers"
 DISPOSITIONS = ("accepted", "fixed", "not-affected")
@@ -105,21 +107,24 @@ class Context:
 # ---- the publication lock --------------------------------------------------------------------
 
 
-def lock_refusal(root):
-    """None when the tree at `root` opens stable publication, else why it stays locked.
+def lock_refusal(root, channel="stable"):
+    """None when the tree at `root` opens `channel` publication, else why it stays locked.
 
-    Only a lock file of a known format that says `"stable": "open"` opens it. A missing,
-    unreadable, newer or unexpected lock keeps publication locked. Nothing but the file
-    in the tree is read.
+    `channel` is `stable` or `nightly`; each has its own entry in the one lock file. Only
+    a lock file of a known format whose entry for the channel says `"open"` opens it. A
+    missing, unreadable, newer or unexpected lock, or one with no entry for the channel,
+    keeps publication locked. Nothing but the file in the tree is read.
     """
     try:
         lock = json.loads((Path(root) / LOCK).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return "the publication lock is missing or unreadable: stable publication stays locked"
+        return f"the publication lock is missing or unreadable: {channel} publication stays locked"
     if not isinstance(lock, dict) or lock.get("format") != LOCK_FORMAT or lock.get("kind") != LOCK_KIND:
-        return f"the publication lock is not format {LOCK_FORMAT} {LOCK_KIND}: stable publication stays locked"
-    if lock.get("stable") != "open":
-        return f"stable publication is locked in this tree: {lock.get('reason') or 'no reason recorded'}"
+        return f"the publication lock is not format {LOCK_FORMAT} {LOCK_KIND}: {channel} publication stays locked"
+    if lock.get(channel) != "open":
+        # The stable entry's reason predates the nightly entry, which was added beside it.
+        reason = lock.get("reason" if channel == "stable" else f"{channel}_reason")
+        return f"{channel} publication is locked in this tree: {reason or 'no reason recorded'}"
     return None
 
 
@@ -133,27 +138,59 @@ class SimulatedDestination:
     repository ID the release address resolves to, the legacy line's releases, the
     tags and the releases with their files, which live under `assets/<tag>/`. Like
     the real destination it never moves a tag and takes no file on an exposed release.
+
+    Added within format 1 for the nightly publication: `branches` (the commit each
+    branch names), and on each release `prerelease` and `author`, the identity that
+    created it, `actor` below, as GitHub records a release's author. A record without
+    them has no branches, and releases that are not prereleases and have no author.
     """
 
     FORMAT = 1
     KIND = "norn-simulated-destination"
 
-    def __init__(self, directory):
+    def __init__(self, directory, actor=None):
         self.directory = Path(directory)
         state = json.loads((self.directory / "destination.json").read_text(encoding="utf-8"))
         if state.get("format") != self.FORMAT or state.get("kind") != self.KIND:
             raise ContractError(f"simulated destination format {state.get('format')!r} is not one this "
                                 f"driver reads ({self.FORMAT})")
         self.state = state
+        # Who writes through this handle: the workflow's token unless a test makes a hand-made release.
+        self.actor = actor or WORKFLOW_AUTHOR
 
     @classmethod
-    def create(cls, directory, repository_id=build.REPOSITORY_ID, legacy=(REHEARSAL_LEGACY_RELEASE,)):
+    def create(cls, directory, repository_id=build.REPOSITORY_ID, legacy=(REHEARSAL_LEGACY_RELEASE,), main=None):
         directory = Path(directory)
         directory.mkdir(parents=True)
         (directory / "destination.json").write_text(json.dumps({
             "format": cls.FORMAT, "kind": cls.KIND, "address_repository_id": repository_id,
-            "legacy_releases": list(legacy), "tags": {}, "releases": {}}, indent=2))
+            "legacy_releases": list(legacy), "branches": {"main": main} if main else {}, "tags": {},
+            "releases": {}}, indent=2))
         return cls(directory)
+
+    def head(self, branch):
+        return self.state.get("branches", {}).get(branch)
+
+    def tags(self, prefix):
+        return sorted(name for name in self.state["tags"] if name.startswith(prefix))
+
+    def releases(self):
+        return [{"tag": tag, "draft": release["draft"], "prerelease": release.get("prerelease", False),
+                 "author": release.get("author"), "assets": sorted(release["assets"])}
+                for tag, release in self.state["releases"].items()]
+
+    def delete_release(self, tag):
+        if tag not in self.state["releases"]:
+            raise ContractError(f"no release {tag} to delete")
+        del self.state["releases"][tag]
+        shutil.rmtree(self.directory / "assets" / tag, ignore_errors=True)
+        self.save()
+
+    def delete_tag(self, name):
+        if name not in self.state["tags"]:
+            raise ContractError(f"no tag {name} to delete")
+        del self.state["tags"][name]
+        self.save()
 
     def save(self):
         (self.directory / "destination.json").write_text(json.dumps(self.state, indent=2))
@@ -187,10 +224,10 @@ class SimulatedDestination:
         release = self.state["releases"].get(tag)
         return None if release is None else {"draft": release["draft"], "assets": sorted(release["assets"])}
 
-    def create_draft(self, tag):
+    def create_draft(self, tag, prerelease=False):
         if tag not in self.state["tags"] or tag in self.state["releases"]:
             raise ContractError(f"a draft for {tag} needs its tag and no release")
-        self.state["releases"][tag] = {"draft": True, "assets": []}
+        self.state["releases"][tag] = {"draft": True, "prerelease": prerelease, "author": self.actor, "assets": []}
         self.save()
 
     def upload(self, tag, name, path):
@@ -267,9 +304,34 @@ class GitHubDestination:
         return None if found is None else {"draft": found["draft"],
                                            "assets": sorted(asset["name"] for asset in found["assets"])}
 
-    def create_draft(self, tag):
+    def create_draft(self, tag, prerelease=False):
+        # GitHub creates a release that is not a prerelease unless asked.
+        marked = ["-F", "prerelease=true"] if prerelease else []
         self.gh("api", "-X", "POST", f"{self.api}/releases", "-f", f"tag_name={tag}", "-f", f"name={tag}",
-                "-F", "draft=true")
+                "-F", "draft=true", *marked)
+
+    # The nightly publication's reads and its retention's deletions. They share this class's
+    # dormancy: `nightly.py` refuses at the nightly entry of the same lock before it
+    # constructs the class.
+
+    def head(self, branch):
+        return json.loads(self.gh("api", f"{self.api}/branches/{branch}"))["commit"]["sha"]
+
+    def tags(self, prefix):
+        listed = self.gh("api", "--paginate", f"{self.api}/git/matching-refs/tags/{prefix}", "--jq", ".[].ref")
+        return sorted(line.removeprefix("refs/tags/") for line in listed.splitlines() if line)
+
+    def releases(self):
+        listed = self.gh("api", "--paginate", f"{self.api}/releases?per_page=100", "--jq",
+                         ".[] | {tag: .tag_name, draft, prerelease, author: .author.login, "
+                         "assets: [.assets[].name] | sort}")
+        return [json.loads(line) for line in listed.splitlines() if line.strip()]
+
+    def delete_release(self, tag):
+        self.gh("api", "-X", "DELETE", f"{self.api}/releases/{self.find(tag)['id']}")
+
+    def delete_tag(self, name):
+        self.gh("api", "-X", "DELETE", f"{self.api}/git/refs/tags/{name}")
 
     def upload(self, tag, name, path):
         if Path(path).name != name:
@@ -311,9 +373,10 @@ def production_signer(key):
 
 def bootstrap_verify(verifier, version, target, manifest, signature, archive):
     """None when `bootstrap-verify.sh` in `verifier`, under the `trust/` beside it, accepts
-    the release for `target`; otherwise its refusal."""
+    the release for `target` in the class its version names; otherwise its refusal."""
     result = subprocess.run(
-        ["sh", str(Path(verifier) / "bootstrap-verify.sh"), "--class", "stable", "--version", version,
+        ["sh", str(Path(verifier) / "bootstrap-verify.sh"), "--class", build.release_class(version),
+         "--version", version,
          "--target", target, "--manifest", str(manifest), "--signature", str(signature), "--archive", str(archive)],
         capture_output=True, text=True, timeout=build.WAIT_SECONDS)
     return None if result.returncode == 0 else (result.stderr.strip() or f"exit {result.returncode}")
@@ -421,18 +484,21 @@ def judge_blockers(selection, context, refusals):
                              "does not contain")
 
 
-def judge_evidence(selection, directory, context, refusals):
-    """The evidence verifier's verdict at this moment, and that it is the selected runs and version."""
+def judge_evidence(selection, directory, context, refusals, release_class="stable"):
+    """The evidence verifier's verdict at this moment, and that it is the selected runs and version.
+
+    A nightly selection names only its package run: its class needs no source evidence.
+    """
     try:
-        verdict = evidence.verify("stable", directory, selection.candidate, context.tree, context.clock())
+        verdict = evidence.verify(release_class, directory, selection.candidate, context.tree, context.clock())
     except (ContractError, OSError, ValueError) as error:
         refusals.add("evidence/unjudged", f"the evidence could not be judged: {error}")
         return None
     for item in verdict["refusals"]:
         refusals.add(item["code"], item["message"])
-    runs = {"regression": (verdict["source_evidence"].get("regression"), selection.regression_run),
-            "soak": (verdict["source_evidence"].get("soak"), selection.soak_run),
-            "packages": (verdict["archive_evidence"], selection.package_run)}
+    runs = {kind: (verdict["source_evidence"].get(kind), getattr(selection, f"{kind}_run"))
+            for kind in ("regression", "soak") if kind in verdict["source_evidence"]}
+    runs["packages"] = (verdict["archive_evidence"], selection.package_run)
     for name, (judged, selected) in runs.items():
         if judged is not None and judged["run_id"] != selected:
             refusals.add("selection/run", f"the selected {name} run is {selected}, but the evidence is from run "
@@ -448,11 +514,14 @@ def judge_evidence(selection, directory, context, refusals):
     return verdict
 
 
-def judge_signer(signer, verifier, refusals):
-    pinned = {root["fingerprint"] for root in build.trust_roots(Path(verifier) / "trust") if root["class"] == "stable"}
+def judge_signer(signer, verifier, refusals, release_class="stable"):
+    """The signing key is a root the verifier pins for this release's class, and for no
+    other: a stable promotion refuses the nightly identity, and a nightly the stable one."""
+    pinned = {root["fingerprint"] for root in build.trust_roots(Path(verifier) / "trust")
+              if root["class"] == release_class}
     found = signer.fingerprint()
     if found not in pinned:
-        refusals.add("signer/unpinned", f"the signing key {found} is not a stable root the verifier pins")
+        refusals.add("signer/unpinned", f"the signing key {found} is not a {release_class} root the verifier pins")
 
 
 # ---- the promotion ---------------------------------------------------------------------------
@@ -527,8 +596,22 @@ def promote(selection, directory, destination, signer, verifier, context, mode):
     judge_signer(signer, verifier, refusals)
     if refusals.items:
         return report(selection, mode, refusals, steps)
-    checked = [verdict["checked_at"]]
+    written = write_release(selection, directory, destination, signer, verifier, verdict,
+                            lambda found: judge_evidence(selection, directory, context, found), refusals, steps)
+    return report(selection, mode, refusals, steps, **written)
 
+
+def write_release(selection, directory, destination, signer, verifier, verdict, recheck, refusals, steps,
+                  before_exposing=None):
+    """Sign, tag, upload, verify and expose one complete release of the verified bytes.
+
+    The one write path of the stable promotion and the nightly publication; the class
+    comes from `selection.version`. `recheck(refusals)` judges the evidence once more
+    immediately before signing and returns its verdict. `before_exposing(refusals)`, when
+    given, is the caller's last check before the draft is exposed. Any refusal stops the
+    write and leaves whatever was written unexposed. Returns the report fields.
+    """
+    checked = [verdict["checked_at"]]
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
         staged, records = stage(selection, directory, verdict, work)
@@ -541,11 +624,11 @@ def promote(selection, directory, destination, signer, verifier, context, mode):
         # the signature, which is compared once it exists.
         existing = judge_collision(selection, destination, local, work, refusals)
         if refusals.items:
-            return report(selection, mode, refusals, steps, evidence_checked_at=checked)
+            return {"evidence_checked_at": checked}
         # The evidence once more, immediately before signing: it may have expired meanwhile.
-        again = judge_evidence(selection, directory, context, refusals)
+        again = recheck(refusals)
         if refusals.items:
-            return report(selection, mode, refusals, steps, evidence_checked_at=checked)
+            return {"evidence_checked_at": checked}
         checked.append(again["checked_at"])
         local[SIGNATURE] = signer.sign(local[MANIFEST])
         steps.append("signed")
@@ -560,10 +643,11 @@ def promote(selection, directory, destination, signer, verifier, context, mode):
                 refusals.add("collision/release", f"release {selection.tag} already holds {SIGNATURE} with other "
                              "bytes: it is not this candidate's publication")
         if refusals.items:
-            return report(selection, mode, refusals, steps, evidence_checked_at=checked)
+            return {"evidence_checked_at": checked}
         if existing is not None and not existing["draft"]:
-            return report(selection, mode, refusals, steps + ["already published"], evidence_checked_at=checked,
-                          promoted=True, already_published=True, verified=ASSETS)
+            steps.append("already published")
+            return {"evidence_checked_at": checked, "promoted": True, "already_published": True,
+                    "verified": ASSETS}
 
         if destination.tag(selection.tag) is None:
             destination.create_tag(selection.tag, selection.candidate)
@@ -571,7 +655,7 @@ def promote(selection, directory, destination, signer, verifier, context, mode):
         else:
             steps.append(f"tag {selection.tag} already names the candidate")
         if existing is None:
-            destination.create_draft(selection.tag)
+            destination.create_draft(selection.tag, build.release_class(selection.version) == "nightly")
             steps.append(f"created draft {selection.tag}")
         held = set(existing["assets"]) if existing else set()
         for name in ASSETS:
@@ -580,12 +664,13 @@ def promote(selection, directory, destination, signer, verifier, context, mode):
                 steps.append(f"uploaded {name}")
 
         verified = verify_published(selection, destination, local, verifier, work, refusals)
+        if not refusals.items and before_exposing is not None:
+            before_exposing(refusals)
         if refusals.items:
-            return report(selection, mode, refusals, steps, evidence_checked_at=checked, verified=verified)
+            return {"evidence_checked_at": checked, "verified": verified}
         destination.publish(selection.tag)
         steps.append(f"published {selection.tag}")
-        return report(selection, mode, refusals, steps, evidence_checked_at=checked, promoted=True,
-                      verified=verified)
+        return {"evidence_checked_at": checked, "promoted": True, "verified": verified}
 
 
 def verify_published(selection, destination, local, verifier, work, refusals):
