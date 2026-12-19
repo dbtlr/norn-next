@@ -31,7 +31,9 @@ sh scripts/release/install.sh --bin-dir "$HOME/tools/bin"
 | `--approve-regeneration NAME` | Approve the embeddings discard the check names for this vault. Give it once per vault. |
 
 Prerequisites are those of the [bootstrap verifier](release.md#bootstrap-verification),
-plus `curl`, `tar` with xz support, `uname` and `mktemp`.
+plus `curl`, `tar` with xz support, `uname` and `mktemp`. See the
+[platform floors](release.md#platform-floors) for supported systems, filesystems and zone
+data. The macOS binaries are not notarized; see [macOS Gatekeeper](release.md#macos-gatekeeper).
 
 ### What the installer does
 

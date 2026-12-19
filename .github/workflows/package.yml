@@ -1,0 +1,156 @@
+# Release packages: build each target's archive and run its package check
+# natively, on its own CPU and OS (docs/release.md "Packages").
+#
+# Each job builds the live candidate with `scripts/release/build.py package`,
+# writes `norn-<target>.tar.xz` with its package receipt, unpacks the archive
+# and exercises it under private XDG roots, and uploads the archive with both
+# receipts. Nothing here publishes: the workflow holds `contents: read` only,
+# no release, tag or package write, and no signing secret. The release-signing
+# identities never reach a build or test job. The package check signs its
+# fixture releases with disposable keys it generates when it runs.
+#
+# It runs on a pull request that changes the packaging path, and by hand for a
+# chosen version. It is not part of `ci.yml` or `scripts/gate.sh`: four native
+# release builds would double ordinary PR time.
+#
+# No cache: the driver refuses `CARGO_INCREMENTAL`, which the Rust cache action
+# sets, and a release build starts from the locked sources alone.
+name: package
+
+on:
+  pull_request:
+    paths:
+      - scripts/release/**
+      - .github/workflows/package.yml
+      - crates/norn-trust/**
+      - crates/norn-client/src/install.rs
+      - crates/norn-client/src/self_update.rs
+      - crates/norn-client/src/release.rs
+      - crates/norn-client/src/completions.rs
+      - crates/norn-client/src/manpage.rs
+      - crates/norn-client/src/version.rs
+      - crates/norn-client/src/service.rs
+      - crates/norn-client/src/service/**
+      - crates/norn/build.rs
+      - crates/norn/Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version to build, MAJOR.MINOR.PATCH or a -nightly. prerelease
+        required: true
+        default: 0.49.0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  package:
+    name: package ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    # A runaway guard over two builds (the live candidate and the test-roots
+    # harness) and the package check.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS has no network namespace: the check runs its live host on
+          # the hosted runner's own network, which the job acknowledges is
+          # disposable.
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            machine: arm64
+            host_network: --disposable-host
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            machine: x86_64
+            host_network: --disposable-host
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            machine: x86_64
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+    env:
+      TARGET: ${{ matrix.target }}
+      MACHINE: ${{ matrix.machine }}
+      HOST_NETWORK: ${{ matrix.host_network }}
+      # A pull request packages the rehearsal version: never qualified, and
+      # never published.
+      VERSION: ${{ inputs.version || '0.49.0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # A cross build supplies no installation evidence: the runner must be
+      # the target's own CPU. On macOS the hardware is asked, so Rosetta
+      # cannot pass for Intel.
+      - name: Assert native CPU
+        run: |
+          if [ "$(uname -s)" = Darwin ]; then
+            arm=$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)
+            if [ "$arm" = 1 ]; then cpu=arm64; else cpu=x86_64; fi
+          else
+            cpu=$(uname -m)
+          fi
+          test "$cpu" = "$MACHINE"
+      # The driver reads TOML with the standard library's tomllib. The
+      # runner's own Python is used, so no third-party action runs here.
+      - name: Python 3.11 or newer
+        run: python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+      - name: Toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          rustup target add --toolchain "$channel" "$TARGET"
+          rustup run "$channel" rustc -vV
+      # musl-tools supplies the C compiler for musl that bundled SQLite is
+      # built with. The package check isolates the live default port in a user
+      # and network namespace, which Ubuntu restricts by default.
+      - name: Linux prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools xz-utils
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The separately identified test build that authenticates the archive
+      # under disposable keys. It is a dev-channel build of the same commit
+      # with `norn-client/test-roots`, and it never ships.
+      - name: Build the fixture harness
+        run: |
+          cargo build --locked -p norn --features norn-client/test-roots
+          cp target/debug/norn "$RUNNER_TEMP/norn-harness"
+      - name: Package and check natively
+        run: |
+          python3 scripts/release/build.py package --version "$VERSION" --target "$TARGET" \
+            --out "$RUNNER_TEMP/package" --harness "$RUNNER_TEMP/norn-harness" ${HOST_NETWORK:+"$HOST_NETWORK"}
+      - name: Summarize
+        run: |
+          python3 - "$RUNNER_TEMP/package/package-receipt.json" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          native = r["native"]
+          print(f"### {r['target']}")
+          print(f"- archive `{r['archive']['name']}`, {r['archive']['bytes']} bytes, sha256 `{r['archive']['sha256']}`")
+          print(f"- ran on {native['system']} {native['cpu']} ({native['os_version']}), isolation {native['isolation']}")
+          print(f"- qualified: {r['qualification']['qualified']}")
+          for reason in r["qualification"]["refusals"]:
+              print(f"  - {reason}")
+          EOF
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: package-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/package/norn-${{ matrix.target }}.tar.xz
+            ${{ runner.temp }}/package/receipt.json
+            ${{ runner.temp }}/package/package-receipt.json
+          if-no-files-found: error
+          retention-days: 14
