@@ -67,8 +67,9 @@ non-SQLite third-party crates between them).
 
 Per-package profile overrides are passed as a `--config` flag, because Cargo
 does not read `profile.<name>.package.<name>` settings from environment
-variables. Confirm a build-configuration change in `cargo build -v` output:
-tests pass whether or not the override applied. A job with a different build
+variables. Confirm a build-configuration change in the verbose (`-v`) output
+of the same cargo command the lane runs, so the test profile and test-only
+dependencies are covered: tests pass whether or not the override applied. A job with a different build
 configuration needs its own `rust-cache` key, because the action does not save
 after an exact-key restore, so a shared key recompiles the changed objects on
 every run.
