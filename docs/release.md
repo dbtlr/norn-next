@@ -17,6 +17,10 @@ signed under the nightly identity. The scheduled regression and serving
 checks give early warning and do not gate nightly publication. Publishing
 a nightly confers no stable qualification.
 
+`scripts/release/evidence.py stable` and `evidence.py nightly` decide both, from
+downloaded evidence and trusted run metadata. See
+[verify a release candidate](ci.md#verify-a-release-candidate).
+
 ## Build a candidate
 
 Run the release driver from a clean checkout of the commit to release:
@@ -250,9 +254,37 @@ holds:
 | `native` | Where the check ran: system, CPU, kernel, OS version, the runner's name, OS, architecture and image, the port isolation, the zone database and, on macOS, the code signature. |
 | `check` | The inspected facts and the exercise results: the known query, the rebuild, the create and the service status. |
 | `claims` | `production`, `fixture_replacement` and `updater_selection`, as described above. |
+| `suite` | The package check as a suite run on the installed archive: its name and version, the reference it ran against, the filter, the cases with each outcome, and the installed copy's digest, identity and version. See [the package suite](#the-package-suite-and-its-reference). |
 
 A reader refuses a format it does not know. A later format adds fields; it does not change
 what an existing field means.
+
+### The package suite and its reference
+
+The package check is the suite each installed archive runs. Its reference is the
+fixture vault, the known query and its answer, and the release version they were
+last checked against. The suite version and the reference move together in
+`scripts/release/build.py` (`PACKAGE_SUITE_VERSION`, `PACKAGE_REFERENCE_VERSION`
+and `PACKAGE_CASES`). A change to a case or an expected answer raises the suite
+version in the same change.
+
+The [release evidence verifier](ci.md#verify-a-release-candidate) judges the
+suite result of each package against the candidate's own tree, with three
+separate findings:
+
+- **Version skew.** The installed binary's version is ahead of the reference
+  version, by SemVer precedence. The verifier records both versions and refuses
+  the candidate. A case that failed under skew is not reported as a product
+  regression, and skew is never positive release evidence. Refresh the
+  reference: check the known answers against the new version, set
+  `PACKAGE_REFERENCE_VERSION` to it, and package again. A release of the next
+  version, nightlies included, first needs that refresh.
+- **Identity failure.** The installed copy's digest is not the candidate
+  executable's, or it reports another build identity. This is reported whether
+  or not the version is skewed.
+- **Incomplete run.** A missing suite result, a required case that did not run or
+  was skipped, a filter that matched zero cases, or a suite version or reference
+  that is not the tree's (a moved suite). Each is its own refusal.
 
 ### Qualification
 
