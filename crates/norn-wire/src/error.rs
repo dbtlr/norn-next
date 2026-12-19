@@ -342,13 +342,14 @@ impl ReadFailure {
     }
 }
 
+// Each code needs a representative detail in `norn-serve`'s
+// `http/tests/wire.rs`, which walks `ReasonCode::ALL`; that test, not one in
+// this crate, fails when a code has none. (A plain comment: the doc comment
+// below is published as the JSON Schema description.)
 /// The code a refusal is filed under.
 ///
 /// A code is a flat namespaced string — `namespace/what-happened` — and the
-/// list holds every code the system can emit today. Each code needs a
-/// representative detail in `norn-serve`'s `http/tests/wire.rs`, which walks
-/// [`ReasonCode::ALL`]; that test, not one in this crate, fails when a code
-/// has none.
+/// list holds every code the system can emit today.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[non_exhaustive]
 pub enum ReasonCode {
