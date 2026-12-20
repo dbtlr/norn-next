@@ -251,6 +251,7 @@ holds:
 |---|---|
 | `product`, `release_origin`, `repository_id` | `norn`, `https://github.com/dbtlr/norn/releases` and `1314137500`. |
 | `target`, `version`, `commit` | The package's target, release version and full source commit. |
+| `workflow_run` | On GitHub Actions, the producing repository ID (`repository_id`), run ID (`id`), attempt (`run_attempt`) and candidate commit (`head_sha`). Both IDs and the attempt are positive integers. |
 | `archive` | The archive's name, byte length and SHA-256, and each entry's name, length, SHA-256 and mode. |
 | `executable` | The binary's name, SHA-256 and length, as the build receipt records them. |
 | `build_receipt` | The whole build receipt: the build inputs, toolchain, selected feature graph, trust pins and inspected facts. |
@@ -261,8 +262,20 @@ holds:
 | `claims` | `production`, `fixture_replacement` and `updater_selection`, as described above. |
 | `suite` | The package check as a suite run on the installed archive: its name and version, the reference it ran against, the filter, the cases with each outcome, and the installed copy's digest, identity and version. See [the package suite](#the-package-suite-and-its-reference). |
 
-A reader refuses a format it does not know. A later format adds fields; it does not change
-what an existing field means.
+A reader refuses a format it does not know. The optional `workflow_run` field is
+additive within format 1. Local packaging needs no Actions credentials, and
+`build.py check` still reads local and older receipts. Release qualification needs
+the hosted identity. A missing identity cannot be reconstructed from archive
+bytes, even when a later attempt produces identical bytes.
+
+For either release class, [fetch the package evidence](ci.md#verify-a-release-candidate)
+from one dispatch at the candidate. The latest attempt must have built and checked
+all four targets. Each `package-<target>-<attempt>` must have one artifact ID,
+and its `receipt.json` must match the build receipt inside `package-receipt.json`.
+If a retry ran only some jobs, use **Re-run all jobs**. For older, ambiguous or
+expired evidence, dispatch `package.yml` again with the current workflow. Fetch
+into a fresh directory and verify before promotion. Never copy an earlier receipt
+or archive into a later attempt.
 
 ### The package suite and its reference
 
@@ -746,7 +759,10 @@ repeated id or any other disposition is refused.
 The report is JSON on stdout, `"format": 1` and `"kind": "norn-stable-promotion"`, with
 the mode, candidate, version and tag, `promoted`, `already_published`, the `refusals`
 (each a `code` and a `message`, also printed on stderr), the `steps` taken, the files
-`verified` after upload and the times the evidence was checked. The command exits 0 when
+`verified` after upload and the times the evidence was checked. Once staging begins,
+`archive_evidence` records the selected run and attempt and each target's artifact
+name, ID, native check environment, version and receipt, archive and executable
+digests. The driver checks that selection again before signing. The command exits 0 when
 the release is complete and exposed, 1 when it refuses, and 2 when it stops on an error:
 input it cannot judge, an unreadable legacy release listing, or a destination call that
 failed. An error can come after the tag, the draft or some uploads exist, and its report
@@ -853,6 +869,7 @@ after both are in place.
 |---|---|
 | `lock/held` | Publication is locked until Graduation. Rehearse instead. |
 | `selection/candidate`, `selection/version`, `selection/run` | The selection is malformed, or the evidence is not of the selected runs or version. Select the runs and version of one candidate. |
+| `selection/changed` | The package evidence changed after staging. Fetch the complete attempt into a fresh directory and restart promotion. |
 | `identity/pins` | The tree does not compile the pinned identity. The candidate cannot be promoted. |
 | `address/legacy` | The legacy repository still holds the release address. Complete the address move first. |
 | `address/repository` | The address resolves to another repository. Never promote there: a different destination needs new candidate bytes and evidence. |
@@ -1081,8 +1098,10 @@ selected `version`, `skipped` (a `code` and a `message`, or null) and `refusals`
 `rehearse` and `publish` print `"kind": "norn-nightly-publication"` with the mode,
 candidate, version and tag, `published`, `already_published`, `skipped`, `refusals`,
 `steps`, the files `verified`, the times the evidence was checked, and the tags `pruned`
-and `kept`. Each command exits 0 when it made a decision (selected, published, or skipped
-with its reason), 1 when it refuses, and 2 when it stops on an error: input it cannot
+and `kept`. Staged packages carry the same `archive_evidence` as the
+[stable promotion report](#the-promotion-report-format-1). Each command exits 0 when
+it made a decision (selected, published, or skipped with its reason), 1 when it
+refuses, and 2 when it stops on an error: input it cannot
 judge, or a destination call that failed. As for the
 [stable promotion](#the-promotion-report-format-1), an error can come after the tag, the
 draft or some uploads exist, and its report holds only the error. A later format adds
@@ -1129,6 +1148,7 @@ are provisioned, the missing production roots, which is the expected result.
 | `skip/latest-stable`, `skip/unchanged`, `skip/published-nightly` | The snapshot is already published. Nothing to do. |
 | `stale/snapshot`, `stale/newer-nightly`, `stale/stable-released` | A newer snapshot or release superseded the run. The next scheduled run publishes the current head. A draft the stopped run left is never exposed or counted; the release owner may delete it. |
 | `selection/candidate`, `selection/version`, `selection/run` | The selection is malformed, or the evidence is not of the selected run or version. Rerun the workflow. |
+| `selection/changed` | The package evidence changed after staging. Rerun the workflow to fetch a complete attempt. |
 | `identity/pins`, `address/legacy`, `address/repository` | As for the [stable promotion](#respond-to-a-refusal). |
 | `suite/skew` | The nightly's version is ahead of the package suite's reference. Raise `PACKAGE_REFERENCE_VERSION` on main to the base of the minor the nightlies lead to ([the package suite and its reference](#the-package-suite-and-its-reference)); the snapshot stays due. |
 | every other `evidence.py` code | A package failed its build or checks, or its evidence is incomplete. See [respond to a refusal](ci.md#respond-to-a-refusal). Fix main; the snapshot stays due. |

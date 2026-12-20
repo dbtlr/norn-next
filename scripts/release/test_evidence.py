@@ -95,8 +95,10 @@ def run_metadata(directory, path, run_id, attempt, candidate, jobs, artifacts, e
         "repository": {"id": REPOSITORY_ID}, "head_repository": {"id": REPOSITORY_ID}})
     write_json(directory / "jobs.json", {"total_count": len(jobs), "jobs": jobs})
     write_json(directory / "artifacts.json", {"total_count": len(artifacts), "artifacts": [
-        {"name": name, "expired": False, "expires_at": LIVE_UNTIL, "workflow_run": {"id": run_id}}
-        for name in artifacts]})
+        {"id": attempt * 100 + index, "name": name, "expired": False, "expires_at": LIVE_UNTIL,
+         "workflow_run": {"id": run_id, "repository_id": REPOSITORY_ID,
+                          "head_repository_id": REPOSITORY_ID, "head_sha": candidate}}
+        for index, name in enumerate(artifacts)]})
 
 
 def performance_tar(path, engine, record=None, members=None):
@@ -161,16 +163,22 @@ class Candidate:
 
     def write_packages(self, run_id=902, attempt=1):
         directory = self.root / "packages"
+        self.package_attempt = attempt
+        listing = directory / "artifacts.json"
+        earlier = evidence.read_json(listing)["artifacts"] if listing.exists() else []
         run_metadata(directory, ".github/workflows/package.yml", run_id, attempt, self.candidate,
                      [job(f"package {target}", run_id, attempt, self.candidate,
                           ("Set up job", "Assert native CPU", "Package and check natively"))
-                      for target in build.TARGETS], [f"package-{target}" for target in build.TARGETS])
+                      for target in build.TARGETS], [f"package-{target}-{attempt}" for target in build.TARGETS])
+        if earlier:
+            edit(listing, lambda page: page.update(artifacts=earlier + page["artifacts"],
+                                                   total_count=len(earlier) + page["total_count"]))
         for target in build.TARGETS:
-            self.write_package(directory / f"package-{target}", target)
+            self.write_package(self.package_receipt(target).parent, target, run_id, attempt)
 
-    def write_package(self, directory, target):
+    def write_package(self, directory, target, run_id, attempt):
         directory.mkdir(parents=True)
-        executable = f"norn for {target}".encode()
+        executable = f"norn for {target} attempt {attempt}".encode()
         generated = {name: f"{name} help".encode() for name in build.GENERATED_HELP}
         archive = directory / build.archive_name(target)
         binary = directory / "norn"
@@ -195,7 +203,10 @@ class Candidate:
             "fixture_replacement": replacement,
             "updater_selection": {"replaced": "0.48.0", "selected": self.version, "updated_sha256": digest}}
         verdict = build.qualification(self.tree["roots"], self.tree["compiled"], replacement["disposable_roots"])
-        record = build.package_record(archive, entries, receipt, self.tree["roots"], evidence_doc, verdict)
+        environment = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY_ID": str(REPOSITORY_ID),
+                       "GITHUB_RUN_ID": str(run_id), "GITHUB_RUN_ATTEMPT": str(attempt), "GITHUB_SHA": self.candidate}
+        record = build.package_record(archive, entries, receipt, self.tree["roots"], evidence_doc, verdict,
+                                      environment=environment)
         write_json(directory / "package-receipt.json", record)
         write_json(directory / "receipt.json", receipt)
 
@@ -205,7 +216,7 @@ class Candidate:
         return self.root.joinpath(*parts)
 
     def package_receipt(self, target):
-        return self.path("packages", f"package-{target}", "package-receipt.json")
+        return self.path("packages", f"package-{target}-{self.package_attempt}", "package-receipt.json")
 
     def each_package(self, change):
         for target in build.TARGETS:
@@ -545,10 +556,120 @@ class SoakTests(Fixture):
 
 
 class PackageTests(Fixture):
+    def test_a_refused_run_reports_the_repository_github_identified(self):
+        fixture = self.candidate()
+        edit(fixture.path("packages", "run.json"), lambda r: r.update(repository={"id": LEGACY_REPOSITORY_ID}))
+        report = self.verify()
+        self.assertIn("packages/repository", codes(report))
+        self.assertEqual(report["archive_evidence"]["repository_id"], LEGACY_REPOSITORY_ID)
+
+    def test_copying_a_whole_earlier_package_cannot_supply_a_new_attempt(self):
+        fixture = self.candidate()
+        target = "x86_64-apple-darwin"
+        old = fixture.package_receipt(target).parent
+        fixture.write_packages(attempt=2)
+        shutil.copytree(old, fixture.package_receipt(target).parent, dirs_exist_ok=True)
+        self.assertEqual(codes(self.verify()), ["packages/mixed-attempts"])
+
+    def test_a_package_receipt_must_identify_the_selected_workflow_run(self):
+        fixture = self.candidate()
+        receipt = fixture.package_receipt("x86_64-apple-darwin")
+        original = evidence.read_json(receipt)
+        for change in ({"id": 901}, {"run_attempt": True}, {"run_attempt": 2}, {"head_sha": OTHER},
+                       {"repository_id": LEGACY_REPOSITORY_ID}):
+            with self.subTest(change=change):
+                write_json(receipt, dict(original, workflow_run=dict(original["workflow_run"], **change)))
+                self.assertEqual(codes(self.verify()), ["packages/mixed-attempts"])
+        edit(receipt, lambda r: r.pop("workflow_run"))
+        self.assertEqual(codes(self.verify()), ["packages/mixed-attempts"])
+        receipt.unlink()
+        self.assertEqual(codes(self.verify()), ["packages/missing-target"])
+
+    def test_the_uploaded_build_receipt_must_match_the_checked_package(self):
+        fixture = self.candidate()
+        fixture.write_packages(attempt=2)
+        receipt = fixture.package_receipt("aarch64-apple-darwin").with_name("receipt.json")
+        shutil.copyfile(fixture.path("packages", "package-aarch64-apple-darwin-1", "receipt.json"), receipt)
+        self.assertEqual(codes(self.verify()), ["packages/build-receipt"])
+        receipt.unlink()
+        self.assertEqual(codes(self.verify()), ["packages/build-receipt"])
+
+    def test_a_duplicate_selected_name_is_ambiguous_in_either_order(self):
+        fixture = self.candidate()
+        listing = fixture.path("packages", "artifacts.json")
+        original = evidence.read_json(listing)["artifacts"]
+        duplicate = dict(original[0], id=999, expired=True)
+        for rows in ([duplicate] + original, original + [duplicate]):
+            write_json(listing, {"total_count": 5, "artifacts": rows})
+            report = self.verify()
+            self.assertIn("packages/ambiguous-artifact", codes(report))
+            self.assertNotIn("aarch64-apple-darwin", report["archive_evidence"]["archives"])
+
+    def test_the_selected_artifact_needs_a_unique_id_and_the_run_repository_and_commit(self):
+        fixture = self.candidate()
+        listing = fixture.path("packages", "artifacts.json")
+        original = evidence.read_json(listing)["artifacts"]
+        run = original[0]["workflow_run"]
+        for change, refusal in [
+                ({"id": None}, "packages/ambiguous-artifact"),
+                ({"id": True}, "packages/ambiguous-artifact"),
+                ({"id": original[1]["id"]}, "packages/ambiguous-artifact"),
+                ({"workflow_run": dict(run, id=901)}, "packages/artifact-run"),
+                ({"workflow_run": dict(run, head_sha=OTHER)}, "packages/artifact-run"),
+                ({"workflow_run": dict(run, repository_id=LEGACY_REPOSITORY_ID)}, "packages/artifact-run"),
+                ({"workflow_run": dict(run, head_repository_id=LEGACY_REPOSITORY_ID)}, "packages/artifact-run")]:
+            with self.subTest(change=change):
+                rows = [dict(original[0], **change)] + original[1:]
+                write_json(listing, {"total_count": 4, "artifacts": rows})
+                self.assertIn(refusal, codes(self.verify()))
+
+    def test_a_newer_package_in_the_listing_supersedes_the_run_metadata(self):
+        fixture = self.candidate()
+        listing = fixture.path("packages", "artifacts.json")
+        original = evidence.read_json(listing)["artifacts"]
+        later = dict(original[0], id=200, name="package-aarch64-apple-darwin-2")
+        for rows in (original + [later], [later] + original):
+            write_json(listing, {"total_count": 5, "artifacts": rows})
+            report = self.verify()
+            self.assertFalse(report["qualified"])
+            self.assertIn("packages/mixed-attempts", codes(report))
+        unrelated = dict(later, name="package-diagnostic-2")
+        write_json(listing, {"total_count": 5, "artifacts": original + [unrelated]})
+        self.assertTrue(self.verify()["qualified"])
+
+    def test_a_partial_rerun_cannot_borrow_an_earlier_artifact_even_with_green_job_times(self):
+        fixture = self.candidate()
+        fixture.write_packages(attempt=2)
+        edit(fixture.path("packages", "artifacts.json"),
+             lambda page: page.update(total_count=5, artifacts=page["artifacts"][:5]))
+        report = self.verify()
+        self.assertEqual(len(messages(report, "packages/missing-artifact")), 3)
+        self.assertEqual(list(report["archive_evidence"]["archives"]), ["aarch64-apple-darwin"])
+
+    def test_a_full_rerun_keeps_only_the_selected_artifact_and_receipt_per_target(self):
+        fixture = self.candidate()
+        for attempt in (1, 2):
+            if attempt == 2:
+                fixture.write_packages(attempt=2)
+                edit(fixture.path("packages", "artifacts.json"),
+                     lambda a: a["artifacts"][0].update(expired=True, expires_at=EARLIER_ATTEMPT))
+            report = self.verify()
+            self.assertEqual(report["refusals"], [])
+            packages = report["archive_evidence"]
+            self.assertEqual((packages["repository_id"], packages["run_id"], packages["attempt"],
+                              packages["expires_at"]), (REPOSITORY_ID, 902, attempt, LIVE_UNTIL))
+            for index, target in enumerate(build.TARGETS):
+                selected = packages["archives"][target]
+                receipt = fixture.package_receipt(target)
+                self.assertEqual(selected["artifact_name"], f"package-{target}-{attempt}")
+                self.assertEqual(selected["artifact_id"], attempt * 100 + index)
+                self.assertEqual(selected["receipt_sha256"], build.sha256(receipt))
+                self.assertEqual(selected["native"], evidence.read_json(receipt)["native"])
+                self.assertEqual(selected["sha256"], build.sha256(receipt.parent / build.archive_name(target)))
+
     def test_a_package_run_that_retried_only_a_failed_job_mixes_attempts(self):
         fixture = self.candidate()
-        # Attempt 2 reran one target. GitHub reports every job under attempt 2, and the package
-        # artifacts carry no attempt: only a job's start says it was not run again.
+        # GitHub reports every job under attempt 2, even those that kept their first start.
         retried = "package x86_64-apple-darwin"
         edit(fixture.path("packages", "run.json"), lambda r: r.update(run_attempt=2))
         edit(fixture.path("packages", "jobs.json"), lambda j: [
@@ -567,7 +688,7 @@ class PackageTests(Fixture):
     def test_a_replaced_archive_is_refused(self):
         fixture = self.candidate()
         target = "aarch64-unknown-linux-musl"
-        archive = fixture.path("packages", f"package-{target}", build.archive_name(target))
+        archive = fixture.package_receipt(target).parent / build.archive_name(target)
         archive.write_bytes(archive.read_bytes() + b"\0")
         self.assertEqual(messages(self.verify(), "packages/replaced-archive"),
                          [f"{target}: the archive is not the receipt's bytes: the archive is not the one its package "
@@ -576,9 +697,9 @@ class PackageTests(Fixture):
     def test_a_missing_target_is_refused(self):
         fixture = self.candidate()
         target = "x86_64-apple-darwin"
-        shutil.rmtree(fixture.path("packages", f"package-{target}"))
+        shutil.rmtree(fixture.package_receipt(target).parent)
         edit(fixture.path("packages", "artifacts.json"),
-             lambda a: a.update(artifacts=[x for x in a["artifacts"] if x["name"] != f"package-{target}"],
+             lambda a: a.update(artifacts=[x for x in a["artifacts"] if x["name"] != f"package-{target}-1"],
                                 total_count=3))
         report = self.verify()
         self.assertEqual(messages(report, "packages/missing-target"), [f"no package for {target}"])
@@ -688,7 +809,7 @@ class ContractTests(unittest.TestCase):
         package = (ROOT / ".github/workflows/package.yml").read_text()
         self.assertIn("name: package ${{ matrix.target }}", package)
         self.assertIn(f"- name: {evidence.PACKAGE_STEP}\n", package)
-        self.assertIn("name: package-${{ matrix.target }}", package)
+        self.assertIn("name: package-${{ matrix.target }}-${{ github.run_attempt }}\n", package)
         soak = (ROOT / ".github/workflows/serve-soak.yml").read_text()
         for step in evidence.SOAK_RUN["jobs"]["serve soak"]:
             self.assertIn(f"- name: {step}\n", soak)

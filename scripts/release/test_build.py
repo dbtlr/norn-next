@@ -611,6 +611,24 @@ class PackageReceiptTests(unittest.TestCase):
                                         "installed_identity": "0.49.0+0123abcd"},
                 "updater_selection": {"outcome": "updated"}}
 
+    def test_only_a_hosted_package_records_the_producing_run_and_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / build.archive_name(TARGET)
+            build.write_archive(path, archive_files(), 0)
+            receipt = {"expected": dict(EXPECTED._asdict(), target=TARGET), "binary": {}}
+            inputs = (path, build.read_archive(path), receipt, [], self.evidence(), {})
+            local = build.package_record(*inputs, environment={})
+            self.assertNotIn("workflow_run", local)
+            build.receipt_names(local, path)
+            hosted = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY_ID": "1314137500",
+                      "GITHUB_RUN_ID": "902", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SHA": COMMIT}
+            record = build.package_record(*inputs, environment=hosted)
+            self.assertEqual(record["workflow_run"], {"repository_id": 1314137500, "id": 902,
+                                                       "run_attempt": 2, "head_sha": COMMIT})
+            for change in ({"GITHUB_RUN_ATTEMPT": ""}, {"GITHUB_RUN_ID": "0"}, {"GITHUB_SHA": "d" * 40}):
+                with self.subTest(change=change), self.assertRaises(ContractError):
+                    build.package_record(*inputs, environment=dict(hosted, **change))
+
     def test_the_receipt_binds_the_archive_the_build_the_pins_and_the_separate_claims(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / build.archive_name(TARGET)
@@ -618,7 +636,8 @@ class PackageReceiptTests(unittest.TestCase):
             receipt = {"expected": dict(EXPECTED._asdict(), target=TARGET),
                        "binary": {"name": "norn", "sha256": "e" * 64, "bytes": 3}, "features": {}}
             verdict = {"qualified": False, "refusals": ["missing production root: no stable signing root is pinned"]}
-            record = build.package_record(path, build.read_archive(path), receipt, [], self.evidence(), verdict)
+            record = build.package_record(path, build.read_archive(path), receipt, [], self.evidence(), verdict,
+                                          environment={})
             data = path.read_bytes()
         self.assertEqual((record["format"], record["kind"], record["product"]), (1, "norn-package-receipt", "norn"))
         self.assertEqual(record["release_origin"], "https://github.com/dbtlr/norn/releases")

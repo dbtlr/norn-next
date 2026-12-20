@@ -110,7 +110,7 @@ jobs:
       - name: Hold the publication lock
         if: inputs.mode == 'publish'
         run: python3 scripts/release/promote.py lock
-      - name: Fetch the evidence
+      - name: Fetch the source evidence
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -125,8 +125,13 @@ jobs:
           evidence="$RUNNER_TEMP/evidence"
           fetch "$evidence/regression" "$REGRESSION_RUN" '*-@'
           fetch "$evidence/soak" "$SOAK_RUN" 'serve-soak-@'
-          fetch "$evidence/packages" "$PACKAGE_RUN" 'package-*'
           printf '%s' "$BLOCKERS" > "$RUNNER_TEMP/blockers.json"
+      - name: Fetch the package evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release/fetch_packages.py "$RUNNER_TEMP/evidence/packages" \
+            --repo "$GITHUB_REPOSITORY" --run "$PACKAGE_RUN" --candidate "$GITHUB_SHA"
       - name: Rehearse into a simulated destination
         if: inputs.mode == 'rehearsal'
         run: |

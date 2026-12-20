@@ -147,7 +147,7 @@ jobs:
           EOF
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: package-${{ matrix.target }}
+          name: package-${{ matrix.target }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/package/norn-${{ matrix.target }}.tar.xz
             ${{ runner.temp }}/package/receipt.json

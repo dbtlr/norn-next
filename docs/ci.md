@@ -272,7 +272,8 @@ fetch() {  # fetch <directory> <run-id> <attempt> <artifact-pattern>
 }
 fetch "$evidence/regression" <regression-run-id> <attempt> '*-<attempt>'
 fetch "$evidence/soak" <soak-run-id> <attempt> 'serve-soak-<attempt>'
-fetch "$evidence/packages" <package-run-id> <attempt> 'package-*'
+python3 scripts/release/fetch_packages.py "$evidence/packages" \
+  --repo <owner/repo> --run <package-run-id> --candidate <full-candidate-sha>
 python3 scripts/release/evidence.py stable "$evidence" --candidate <full-candidate-sha>
 ```
 
@@ -281,6 +282,13 @@ runs with `gh run list --workflow <workflow> --json databaseId,headSha,attempt,e
 and take each run's latest attempt. The package run must be a manual dispatch of
 `package.yml` at the candidate. A pull request packages a merge result, which is
 never an exact candidate.
+
+Both promotion workflows use the same package fetch command. It reads the attempt
+from the selected run, checks the jobs and complete artifact listing, and downloads
+each `package-<target>-<attempt>` by its unique GitHub artifact ID. Earlier attempts
+can remain listed. They supply neither files nor expiry dates. Use a fresh
+`packages/` directory each time. If a download stops partway through, fetch the
+whole set again in a new directory.
 
 The report is JSON on stdout, `"format": 1` and `"kind": "norn-release-evidence"`.
 A later format adds fields and does not change what an existing field means. Each
@@ -294,9 +302,11 @@ The report keeps two kinds of evidence apart:
   They test the source commit with instrumented builds, not the distributed
   executable. They stay valid for any archive later packaged from the same
   commit.
-- **Archive evidence** (`archive_evidence`): the package receipts. Each binds the
-  exact archive and executable digests. A rebuilt archive has new bytes and needs
-  new package evidence, even at the same commit.
+- **Archive evidence** (`archive_evidence`) records the repository ID, run ID and
+  attempt. Each target in `archives` has the artifact name and ID, version, native
+  check environment and SHA-256 digests of the package receipt, archive and
+  executable. Retain the receipts with this report. A rebuild needs new package
+  evidence, even at the same commit.
 
 #### Reuse and expiry
 
@@ -329,7 +339,8 @@ evidence. Nothing else carries over.
 | `tree/not-candidate`, `tree/dirty` | Check out the candidate cleanly, keep the evidence directory outside the checkout, and run the verifier again. |
 | `tree/inconsistent` | The release driver and `norn-trust` name different release identities in the candidate itself. Fix the tree; the candidate cannot qualify. |
 | `*/missing`, `*/missing-job`, `*/missing-artifact`, `*/missing-receipt`, `packages/missing-target` | Fetch the missing file. If the run never produced it, dispatch the workflow at the candidate. |
-| `*/jobs-incomplete`, `*/artifacts-incomplete`, `*/artifact-run` | The fetched job or artifact list is truncated or belongs to another run. Fetch it again with the commands above. |
+| `*/jobs-incomplete`, `*/artifacts-incomplete`, `*/artifact-run` | The listing is incomplete or its run, repository or commit differs. Fetch again in a new directory. If the run exceeds 100 artifacts, dispatch a new run so the full list fits on one page. |
+| `packages/ambiguous-artifact` | The selected name occurs more than once or lacks a unique artifact ID. Dispatch a fresh package run. Never choose by list order. |
 | `*/unknown-job`, `regression/contract`, `packages/format` | The run or a receipt is newer than this verifier, or a receipt lacks a field it reads. Run the candidate's own verifier; if it still refuses, the evidence was produced by another workflow revision and needs a new run. |
 | `*/stale-sha` | The evidence is for another commit. Find or dispatch a run of the candidate. |
 | `*/mixed-attempts` | Rerun all jobs of the run, or dispatch a new run. Retrying only failed jobs never qualifies. |
@@ -351,12 +362,19 @@ its own hosted runner: `macos-15` (Apple Silicon), `macos-15-intel`, `ubuntu-24.
 `ubuntu-24.04-arm`. Each job first asserts that the runner's hardware is the target's
 CPU, then builds the fixture harness and runs
 `scripts/release/build.py package` for its target. It uploads
-`package-<target>` holding the archive, `receipt.json` and `package-receipt.json`. The
+`package-<target>-<attempt>` holding the archive, `receipt.json` and `package-receipt.json`. The
 [package check](release.md#the-package-check) runs inside that command, so a job that
 passes has executed every exercise and negative check on its platform. A cross build is
 never used.
 
-It runs on pull requests that change the packaging path (the release scripts, this
+Choosing **Re-run all jobs** can qualify a new attempt. A partial retry cannot, even with a green
+rollup. Each package receipt must identify the same repository, candidate, run
+and attempt as the API metadata. Older unsuffixed artifacts and format 1 receipts
+without `workflow_run` cannot establish that identity. Dispatch `package.yml` at
+the candidate with the current workflow and fetch all four targets again. Do
+not rename old downloads or fill in a receipt by hand.
+
+The workflow runs on pull requests that change the packaging path (the release scripts, this
 workflow, `norn-trust`, the install, update, release, help, version and service sources
 of `norn-client`, `norn`'s build script and manifest, `Cargo.lock` and the toolchain pin),
 and by hand:

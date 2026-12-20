@@ -138,13 +138,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PACKAGE_RUN: ${{ steps.package.outputs.run }}
         run: |
-          evidence="$RUNNER_TEMP/evidence/packages"
-          mkdir -p "$evidence"
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN" > "$evidence/run.json"
-          attempt=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["run_attempt"])' "$evidence/run.json")
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN/attempts/$attempt/jobs?per_page=100" > "$evidence/jobs.json"
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PACKAGE_RUN/artifacts?per_page=100" > "$evidence/artifacts.json"
-          gh run download "$PACKAGE_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'package-*' --dir "$evidence"
+          python3 scripts/release/fetch_packages.py "$RUNNER_TEMP/evidence/packages" \
+            --repo "$GITHUB_REPOSITORY" --run "$PACKAGE_RUN" --candidate "$GITHUB_SHA"
       - name: Publish and keep 14
         if: steps.select.outputs.publish == 'true'
         env:
