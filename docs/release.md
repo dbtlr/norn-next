@@ -749,7 +749,8 @@ for each target with the bootstrap verifier. Only then does it write:
    `norn-release-manifest` and `norn-release-manifest.sig`.
 4. Every file is downloaded again and compared with what was uploaded, and the downloaded
    release is verified for each target.
-5. The draft is published. A release is exposed only when all six files verify.
+5. The driver checks the draft's `prerelease` flag again and publishes only if it is
+   `false` and all six files verified.
 
 The manifest is written by the same writer as every other manifest and verifies under the
 bootstrap verifier and `norn-trust` unchanged.
@@ -761,6 +762,19 @@ what the stopped attempt left: a tag at the candidate and a draft whose files ha
 same bytes. The signature is deterministic for one key, so a retry with the same key
 reproduces it. A release that is already complete and published is reported as
 `already_published` and left alone. Anything else at the tag is a collision.
+
+Both drivers check GitHub's `prerelease` flag before signing on a retry, even when the
+release is already public. Stable requires `false` and nightly requires `true`. They
+check the draft again after upload and on the final read before publication. A mismatch
+stops the run with `collision/prerelease`. The driver leaves the flag and files as it
+found them at that check. A draft stays private and nightly retention does not run.
+
+Have the release owner compare the tag, commit and uploaded files with the selected
+evidence. For a matching draft, correct the flag while keeping it a draft, then retry
+the same selection. If the release is public or its origin is uncertain, leave it for
+the owner to investigate. Never move the tag or replace files to resolve a flag
+mismatch. Keep both publication locks in place and use a simulated destination for
+rehearsals.
 
 ### The blocker record, format 1
 
@@ -907,6 +921,7 @@ after both are in place.
 | `signer/unpinned` | The signing key is not the pinned stable root. Provision the environment secret with the pinned identity. |
 | `collision/tag` | The tag names another commit. Never move it. After the first stable, promote a new version from a new candidate. For the first stable no other version passes: it must be exactly the next minor above legacy, so a tag left at an abandoned candidate blocks it until the release owner decides what becomes of that tag. |
 | `collision/release` | The release holds files that are not this candidate's. Do not overwrite them. Inspect the release; a draft with no tag of the candidate can be deleted by the release owner before a retry. |
+| `collision/prerelease` | Stable requires `prerelease=false`. Follow [the draft recovery steps](#retry-an-interrupted-promotion) before retrying. |
 | `publish/verify`, `publish/incomplete` | A file on the destination is not what was uploaded, or the release is not complete. The release stays a draft. Delete the mismatched file from the draft and retry. |
 
 ### The legacy updater and the moved address
@@ -1180,5 +1195,6 @@ are provisioned, the missing production roots, which is the expected result.
 | every other `evidence.py` code | A package failed its build or checks, or its evidence is incomplete. See [respond to a refusal](ci.md#respond-to-a-refusal). Fix main; the snapshot stays due. |
 | `signer/unpinned` | The signing key is not the pinned nightly root. Provision the environment secret with the nightly identity, never the stable one. |
 | `collision/tag`, `collision/release` | The tag or release holds another snapshot's files. Never move the tag; the next run selects a new number. |
+| `collision/prerelease` | Nightly requires `prerelease=true`. Follow [the draft recovery steps](#retry-an-interrupted-promotion). A fresh workflow run selects a new number. |
 | `publish/verify`, `publish/incomplete` | The uploaded release did not verify and stays a draft. The next run publishes under a new number; the release owner may delete the draft and its tag. |
 | `retention/refused` | The publication succeeded, but the prune stopped: the list did not check out and nothing was deleted, or a deletion failed partway and an earlier entry is already gone. The report's `pruned` list does not show a partial prune. Inspect the destination: delete by hand any nightly tag left with no release. |

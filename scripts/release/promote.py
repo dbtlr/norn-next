@@ -21,8 +21,8 @@ tested bytes, creates the tag at the candidate, uploads into a draft, downloads 
 verifies every file, and only then exposes the release. It never builds: every archive
 it publishes is the file the package check tested, taken from the evidence.
 
-A retry reconciles what an interrupted attempt left: a tag at the candidate and draft
-files with the same bytes. It refuses anything else, and it never moves a tag.
+A retry reconciles a tag at the candidate and a draft with the same release class and
+file bytes. It refuses a conflicting prerelease flag and never moves a tag.
 
 `rehearse` promotes into a simulated destination, a directory, and signs with
 disposable identities kept beside it. `publish` is the production promotion. It refuses
@@ -182,13 +182,16 @@ class SimulatedDestination:
 
     def __init__(self, directory, actor=None):
         self.directory = Path(directory)
+        self.reload()
+        # Who writes through this handle: the workflow's token unless a test makes a hand-made release.
+        self.actor = actor or WORKFLOW_AUTHOR
+
+    def reload(self):
         state = json.loads((self.directory / "destination.json").read_text(encoding="utf-8"))
         if state.get("format") != self.FORMAT or state.get("kind") != self.KIND:
             raise ContractError(f"simulated destination format {state.get('format')!r} is not one this "
                                 f"driver reads ({self.FORMAT})")
         self.state = state
-        # Who writes through this handle: the workflow's token unless a test makes a hand-made release.
-        self.actor = actor or WORKFLOW_AUTHOR
 
     @classmethod
     def create(cls, directory, repository_id=build.REPOSITORY_ID, legacy=(REHEARSAL_LEGACY_RELEASE,), main=None):
@@ -241,28 +244,36 @@ class SimulatedDestination:
 
     def stable_versions(self):
         return [tag[1:] for tag, release in self.state["releases"].items()
-                if not release["draft"] and build.release_class(tag[1:]) == "stable"]
+                if not release["draft"] and release.get("prerelease", False) is False
+                and build.release_class(tag[1:]) == "stable"]
 
     def tag(self, name):
+        self.reload()
         return self.state["tags"].get(name)
 
     def create_tag(self, name, commit):
+        self.reload()
         if name in self.state["tags"]:
             raise ContractError(f"tag {name} already exists: a tag is immutable")
         self.state["tags"][name] = commit
         self.save()
 
     def release(self, tag):
+        self.reload()
         release = self.state["releases"].get(tag)
-        return None if release is None else {"draft": release["draft"], "assets": sorted(release["assets"])}
+        return None if release is None else {"draft": release["draft"], "prerelease": release.get("prerelease", False),
+                                             "assets": sorted(release["assets"])}
 
     def create_draft(self, tag, prerelease=False):
+        self.reload()
         if tag not in self.state["tags"] or tag in self.state["releases"]:
             raise ContractError(f"a draft for {tag} needs its tag and no release")
         self.state["releases"][tag] = {"draft": True, "prerelease": prerelease, "author": self.actor, "assets": []}
         self.save()
 
     def upload(self, tag, name, path):
+        # Each upload saves the whole record, including flags another handle can edit.
+        self.reload()
         release = self.state["releases"][tag]
         if not release["draft"]:
             raise ContractError(f"release {tag} is published: it takes no new file")
@@ -278,6 +289,13 @@ class SimulatedDestination:
         shutil.copyfile(self.directory / "assets" / tag / name, path)
 
     def publish(self, tag):
+        """Expose the draft, returning a refusal if its prerelease flag changed."""
+        release = self.release(tag)
+        if release is None:
+            raise ContractError(f"no release {tag} to publish")
+        refused = prerelease_refusal(tag, release["prerelease"])
+        if refused:
+            return refused
         self.state["releases"][tag]["draft"] = False
         self.save()
 
@@ -333,7 +351,7 @@ class GitHubDestination:
 
     def release(self, tag):
         found = self.find(tag)
-        return None if found is None else {"draft": found["draft"],
+        return None if found is None else {"draft": found["draft"], "prerelease": found.get("prerelease"),
                                            "assets": sorted(asset["name"] for asset in found["assets"])}
 
     def create_draft(self, tag, prerelease=False):
@@ -376,7 +394,12 @@ class GitHubDestination:
             shutil.copyfile(Path(directory) / name, path)
 
     def publish(self, tag):
-        self.gh("api", "-X", "PATCH", f"{self.api}/releases/{self.find(tag)['id']}", "-F", "draft=false")
+        """Check the record whose ID we expose, returning a refusal if the flag changed."""
+        found = self.find(tag)
+        refused = prerelease_refusal(tag, found.get("prerelease"))
+        if refused:
+            return refused
+        self.gh("api", "-X", "PATCH", f"{self.api}/releases/{found['id']}", "-F", "draft=false")
 
 
 # ---- signing ---------------------------------------------------------------------------------
@@ -572,6 +595,16 @@ def stage(directory, archives, work):
     return staged, records
 
 
+def prerelease_refusal(tag, prerelease):
+    """Require a JSON boolean for the class of the selected version, even on a retry."""
+    release_class = build.release_class(tag.removeprefix("v"))
+    expected = release_class == "nightly"
+    if prerelease is not expected:
+        return (f"release {tag} has prerelease={json.dumps(prerelease)}. A {release_class} release requires "
+                f"prerelease={json.dumps(expected)}. Have the release owner resolve the mismatch before retrying.")
+    return None
+
+
 def judge_collision(selection, destination, local, work, refusals):
     """What the destination already holds for this tag: None, a matching partial or complete
     publication, or a collision."""
@@ -584,6 +617,10 @@ def judge_collision(selection, destination, local, work, refusals):
     release = destination.release(tag)
     if release is None:
         return None
+    refused = prerelease_refusal(tag, release["prerelease"])
+    if refused:
+        refusals.add("collision/prerelease", refused)
+        return release
     if existing is None:
         refusals.add("collision/release", f"release {tag} exists without its tag")
         return release
@@ -662,9 +699,10 @@ def write_release(selection, directory, destination, signer, verifier, evidence_
             return evidence_fields
         # The evidence once more, immediately before signing: it may have expired meanwhile.
         again = recheck(refusals)
+        if again is not None:
+            evidence_fields["evidence_checked_at"].append(again["checked_at"])
         if refusals.items:
             return evidence_fields
-        evidence_fields["evidence_checked_at"].append(again["checked_at"])
         if again["archive_evidence"] != packages:
             refusals.add("selection/changed", "the package evidence changed after staging. Fetch the complete "
                          "attempt again and restart promotion")
@@ -702,22 +740,32 @@ def write_release(selection, directory, destination, signer, verifier, evidence_
                 destination.upload(selection.tag, name, local[name])
                 steps.append(f"uploaded {name}")
 
-        verified = verify_published(selection, destination, local, verifier, work, refusals)
+        evidence_fields["verified"] = verify_published(selection, destination, local, verifier, work, refusals)
         if not refusals.items and before_exposing is not None:
             before_exposing(refusals)
         if refusals.items:
-            return {**evidence_fields, "verified": verified}
-        destination.publish(selection.tag)
+            return evidence_fields
+        refused = destination.publish(selection.tag)
+        if refused:
+            refusals.add("collision/prerelease", refused)
+            return evidence_fields
         steps.append(f"published {selection.tag}")
-        return {**evidence_fields, "promoted": True, "verified": verified}
+        return {**evidence_fields, "promoted": True}
 
 
 def verify_published(selection, destination, local, verifier, work, refusals):
     """Every file the draft holds, downloaded again: the uploaded bytes, and a release the
     bootstrap verifier accepts for every target. Returns the names that verified."""
     release = destination.release(selection.tag)
-    if release is None or release["assets"] != ASSETS:
-        refusals.add("publish/incomplete", f"release {selection.tag} holds {release and release['assets']}, not "
+    if release is None:
+        refusals.add("publish/incomplete", f"release {selection.tag} is missing after upload")
+        return []
+    refused = prerelease_refusal(selection.tag, release["prerelease"])
+    if refused:
+        refusals.add("collision/prerelease", refused)
+        return []
+    if release["assets"] != ASSETS:
+        refusals.add("publish/incomplete", f"release {selection.tag} holds {release['assets']}, not "
                      f"{', '.join(ASSETS)}: the release stays a draft")
         return []
     downloaded = work / "downloaded"

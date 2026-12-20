@@ -113,7 +113,7 @@ def base_version(stable_version):
 def latest_stable(destination):
     """The newest exposed stable release as {"version", "source"}, or None before the first."""
     versions = [release["tag"][1:] for release in destination.releases()
-                if not release["draft"] and not release["prerelease"] and release["tag"].startswith("v")]
+                if not release["draft"] and release["prerelease"] is False and release["tag"].startswith("v")]
     versions = promote.stable(versions)
     if not versions:
         return None
@@ -153,7 +153,7 @@ def owned_nightlies(destination, verifier, work, verified=None):
         tag = release["tag"]
         if not NIGHTLY_VERSION.fullmatch(tag.removeprefix("v")) or not tag.startswith("v"):
             continue
-        if release["draft"] or not release["prerelease"] or release["author"] != promote.WORKFLOW_AUTHOR \
+        if release["draft"] or release["prerelease"] is not True or release["author"] != promote.WORKFLOW_AUTHOR \
                 or release["assets"] != promote.ASSETS:
             continue
         source = destination.tag(tag)
