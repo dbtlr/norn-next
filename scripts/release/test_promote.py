@@ -128,7 +128,7 @@ class Fixture(unittest.TestCase):
     def assert_complete_release(self):
         state = self.state()
         self.assertEqual(state.tag(TAG), COMMIT)
-        self.assertEqual(state.release(TAG), {"draft": False, "assets": ASSETS})
+        self.assertEqual(state.release(TAG), {"draft": False, "prerelease": False, "assets": ASSETS})
         downloaded = self.base / "downloaded"
         downloaded.mkdir(exist_ok=True)
         for name in ASSETS:
@@ -230,9 +230,10 @@ class EvidenceTests(Fixture):
         soon = (NOW + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
         fixtures.edit(self.evidence.path("packages", "artifacts.json"),
                       lambda listing: listing["artifacts"][0].update(expires_at=soon))
-        times = iter([NOW, NOW + timedelta(hours=1)])
-        report = self.rehearse(clock=lambda: next(times))
+        times = [NOW, NOW + timedelta(hours=1)]
+        report = self.rehearse(clock=iter(times).__next__)
         self.assertEqual(codes(report), ["packages/expired"])
+        self.assertEqual(report["evidence_checked_at"], [t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in times])
         self.assertNotIn("signed", report["steps"])
         self.assert_nothing_written()
 
@@ -335,6 +336,39 @@ class BlockerTests(Fixture):
 
 
 class CollisionTests(Fixture):
+    def test_a_published_stable_marked_as_a_prerelease_is_not_reported_as_complete(self):
+        self.assertTrue(self.rehearse()["promoted"])
+        self.destination.state["releases"][TAG]["prerelease"] = True
+        self.destination.save()
+        before = self.state().state
+        report = self.rehearse()
+        self.assertEqual(codes(report), ["collision/prerelease"])
+        self.assertFalse(report["promoted"])
+        self.assertFalse(report["already_published"])
+        self.assertEqual(report["steps"], [])
+        self.assertEqual(self.state().state, before)
+
+    def test_a_stable_draft_marked_as_a_prerelease_is_left_untouched_before_signing(self):
+        # A second handle saves the draft after the promoting handle opens.
+        other = self.state()
+        other.create_tag(TAG, COMMIT)
+        other.create_draft(TAG, prerelease=True)
+        archive = self.archive_of("x86_64-unknown-linux-musl")
+        other.upload(TAG, archive.name, archive)
+        before = self.state().state
+        with mock.patch.object(promote.KeySigner, "sign", side_effect=AssertionError("signed a conflicting draft")):
+            report = self.rehearse()
+        self.assertEqual(codes(report), ["collision/prerelease"])
+        self.assertIn(f"release {TAG} has prerelease=true. A stable release requires prerelease=false",
+                      report["refusals"][0]["message"])
+        self.assertFalse(report["promoted"])
+        self.assertEqual(report["steps"], [])
+        self.assertEqual(len(report["evidence_checked_at"]), 1)
+        self.assertEqual(report["archive_evidence"]["run_id"], 902)
+        self.assertEqual(self.state().state, before)
+        self.state().download(TAG, archive.name, self.base / "held")
+        self.assertEqual((self.base / "held").read_bytes(), archive.read_bytes())
+
     def test_an_existing_tag_at_another_commit_is_refused_and_never_moved(self):
         self.destination.create_tag(TAG, OTHER)
         report = self.rehearse()
@@ -354,7 +388,7 @@ class CollisionTests(Fixture):
         self.assertEqual(messages(report, "collision/release"), [
             f"release {TAG} already holds norn-x86_64-unknown-linux-musl.tar.xz with other bytes: "
             "it is not this candidate's publication"])
-        self.assertEqual(self.state().release(TAG), {"draft": True, "assets": [other.name]})
+        self.assertEqual(self.state().release(TAG), {"draft": True, "prerelease": False, "assets": [other.name]})
 
     def test_an_unexpected_file_on_the_release_is_refused(self):
         self.destination.create_tag(TAG, COMMIT)
@@ -405,6 +439,43 @@ class InterruptionTests(Fixture):
 
 
 class CompletenessTests(Fixture):
+    def test_a_wrong_flag_takes_priority_over_an_unexpected_asset_on_upload_and_retry(self):
+        upload = self.destination.upload
+
+        def change_draft(tag, name, path):
+            upload(tag, name, path)
+            if name == ASSETS[-1]:
+                self.destination.state["releases"][tag]["prerelease"] = True
+                self.destination.save()
+                upload(tag, "notes.txt", self.blockers)
+
+        with mock.patch.object(self.destination, "upload", change_draft):
+            report = self.rehearse()
+        self.assertEqual(codes(report), ["collision/prerelease"])
+        self.assertEqual(codes(self.rehearse()), ["collision/prerelease"])
+        release = self.state().release(TAG)
+        self.assertTrue(release["draft"])
+        self.assertIn("notes.txt", release["assets"])
+
+    def test_a_stable_draft_marked_as_a_prerelease_during_upload_is_not_verified_or_exposed(self):
+        upload = self.destination.upload
+
+        def mark_prerelease(tag, name, path):
+            upload(tag, name, path)
+            if name == ASSETS[-1]:
+                self.destination.state["releases"][tag]["prerelease"] = True
+                self.destination.save()
+
+        with mock.patch.object(self.destination, "upload", mark_prerelease):
+            report = self.rehearse()
+        self.assertEqual(codes(report), ["collision/prerelease"])
+        self.assertFalse(report["promoted"])
+        self.assertIn("signed", report["steps"])
+        self.assertEqual(len(report["evidence_checked_at"]), 2)
+        self.assertEqual(report["archive_evidence"]["run_id"], 902)
+        self.assertEqual(report["verified"], [])
+        self.assertEqual(self.state().release(TAG), {"draft": True, "prerelease": True, "assets": ASSETS})
+
     def test_a_file_that_does_not_verify_after_upload_keeps_the_release_unexposed(self):
         report = self.rehearse(destination=Corrupting(self.destination, "norn-x86_64-apple-darwin.tar.xz"))
         self.assertFalse(report["promoted"])
@@ -484,6 +555,18 @@ class LockTests(Fixture):
 
 
 class SimulatedDestinationTests(unittest.TestCase):
+    def test_a_format_one_draft_from_before_nightlies_is_stable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = promote.SimulatedDestination.create(Path(directory) / "d")
+            destination.create_tag(TAG, COMMIT)
+            destination.create_draft(TAG)
+            del destination.state["releases"][TAG]["prerelease"]
+            destination.save()
+            retry = promote.SimulatedDestination(destination.directory)
+            self.assertIs(retry.release(TAG)["prerelease"], False)
+            self.assertIsNone(retry.publish(TAG))
+            self.assertEqual(retry.stable_versions(), [VERSION])
+
     def test_a_newer_destination_format_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
             promote.SimulatedDestination.create(Path(directory) / "d")
@@ -647,9 +730,12 @@ class GitHubDestinationSeamTests(unittest.TestCase):
         found = release_object(77, True, ["norn-release-manifest", "b.tar.gz", "a.tar.gz"])
         self.gh.reply(release_listing(found))
         self.assertEqual(self.destination.find(TAG), found)
-        self.gh.reply(release_listing(found))
-        self.assertEqual(self.destination.release(TAG),
-                         {"draft": True, "assets": ["a.tar.gz", "b.tar.gz", "norn-release-manifest"]})
+        for prerelease in (False, True):
+            with self.subTest(prerelease=prerelease):
+                self.gh.reply(release_listing(dict(found, prerelease=prerelease)))
+                self.assertEqual(self.destination.release(TAG), {
+                    "draft": True, "prerelease": prerelease,
+                    "assets": ["a.tar.gz", "b.tar.gz", "norn-release-manifest"]})
 
     @unittest.expectedFailure  # defect: several matches reach json.loads as "Extra data", not a refusal
     def test_find_refuses_several_drafts_that_share_the_tag_name(self):
@@ -693,14 +779,25 @@ class GitHubDestinationSeamTests(unittest.TestCase):
         self.assertFalse(Path(directory).exists(), "the download directory is temporary")
 
     def test_publish_exposes_the_release_found_for_the_tag_by_its_id(self):
-        self.gh.reply(release_listing(release_object(77, True, ASSETS)))
-        # PATCH /repositories/{id}/releases/{release_id}; gh prints the updated release, which is not read
-        self.gh.reply(json.dumps(release_object(77, False, ASSETS)))
-        self.destination.publish(TAG)
-        self.assertEqual(self.gh.calls, [
-            ["gh", "api", "--paginate", f"{self.API}/releases?per_page=100",
-             "--jq", f'.[] | select(.tag_name == "{TAG}")'],
-            ["gh", "api", "-X", "PATCH", f"{self.API}/releases/77", "-F", "draft=false"]])
+        for tag, flag in ((TAG, False), ("v0.50.0-nightly.20261219.1", True)):
+            with self.subTest(tag=tag):
+                found = dict(release_object(77, True, ASSETS, tag), prerelease=flag)
+                self.gh.reply(release_listing(found))
+                self.gh.reply(json.dumps(dict(found, draft=False)))
+                self.assertIsNone(self.destination.publish(tag))
+                self.assertEqual(self.gh.calls[-2:], [
+                    ["gh", "api", "--paginate", f"{self.API}/releases?per_page=100",
+                     "--jq", f'.[] | select(.tag_name == "{tag}")'],
+                    ["gh", "api", "-X", "PATCH", f"{self.API}/releases/77", "-F", "draft=false"]])
+
+    def test_publish_checks_the_flag_on_the_same_read_that_supplies_the_release_id(self):
+        for tag, flag in ((TAG, True), ("v0.50.0-nightly.20261219.1", False), (TAG, None)):
+            with self.subTest(tag=tag, prerelease=flag):
+                found = release_object(77, True, ASSETS, tag)
+                found["prerelease"] = flag
+                self.gh.reply(release_listing(found))
+                self.assertIn(tag, self.destination.publish(tag))
+        self.assertFalse(any("PATCH" in call for call in self.gh.calls))
 
     def test_a_failing_gh_call_surfaces_as_a_process_error(self):
         self.gh.reply(stderr="gh: Not Found (HTTP 404)\n", returncode=1)

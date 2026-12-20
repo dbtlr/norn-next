@@ -142,6 +142,11 @@ class Fixture(unittest.TestCase):
         destination.state["branches"]["main"] = commit
         destination.save()
 
+    def set_prerelease(self, value):
+        destination = self.destination()
+        destination.state["releases"][TAG]["prerelease"] = value
+        destination.save()
+
     def context(self, commit=COMMIT):
         return promote.Context(tree={**self.tree, "commit": commit}, root=ROOT, clock=lambda: NOW,
                                is_ancestor=lambda *_: False)
@@ -161,6 +166,11 @@ class Fixture(unittest.TestCase):
 
     def state_bytes(self):
         return (self.directory / "destination.json").read_bytes()
+
+    def assert_staged_evidence(self, report, checks):
+        expected = evidence.verify("nightly", self.evidence_for(COMMIT), COMMIT, self.tree, NOW)
+        self.assertEqual(report.get("archive_evidence"), expected["archive_evidence"])
+        self.assertEqual(report["evidence_checked_at"], [t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in checks])
 
     def releases(self):
         return {release["tag"]: release for release in self.destination().releases()}
@@ -272,6 +282,15 @@ class LockTests(Fixture):
 
 
 class SelectionTests(Fixture):
+    def test_a_stable_tag_counts_as_stable_only_with_a_false_prerelease_flag(self):
+        self.seed_stable()
+        destination = self.destination()
+        for flag in (True, None):
+            with self.subTest(prerelease=flag):
+                destination.state["releases"][f"v{STABLE}"]["prerelease"] = flag
+                self.assertIsNone(nightly.latest_stable(destination))
+                self.assertEqual(destination.stable_versions(), [])
+
     def test_nothing_is_selected_or_published_before_the_first_stable_release(self):
         report = self.select()
         self.assertEqual((report["publish"], skipped(report)), (False, "skip/no-stable"))
@@ -339,6 +358,21 @@ class PublicationTests(Fixture):
         super().setUp()
         self.seed_stable()
 
+    def test_a_published_nightly_counts_as_unchanged_only_with_the_prerelease_flag(self):
+        self.assertTrue(self.rehearse()["published"])
+        self.assertEqual(skipped(self.rehearse()), "skip/unchanged")
+        for flag in (False, 1):
+            with self.subTest(prerelease=flag):
+                self.set_prerelease(flag)
+                before = self.state_bytes()
+                report = self.rehearse()
+                self.assertEqual(codes(report), ["collision/prerelease"])
+                self.assertIsNone(report["skipped"])
+                self.assertFalse(report["already_published"])
+                self.assertFalse(report["published"])
+                self.assertEqual((report["steps"], report["pruned"], report["kept"]), ([], [], []))
+                self.assertEqual(self.state_bytes(), before)
+
     def test_a_rehearsal_publishes_one_signed_prerelease_with_the_full_commit(self):
         report = self.rehearse()
         self.assertEqual((report["refusals"], report["published"], report["mode"]), ([], True, "rehearsal"))
@@ -386,11 +420,6 @@ class NewSnapshotTests(Fixture):
         super().setUp()
         self.seed_stable()
 
-    def assert_staged_evidence(self, report, checks):
-        expected = evidence.verify("nightly", self.evidence_for(COMMIT), COMMIT, self.tree, NOW)
-        self.assertEqual(report.get("archive_evidence"), expected["archive_evidence"])
-        self.assertEqual(report["evidence_checked_at"], [t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in checks])
-
     def test_a_new_snapshot_during_the_upload_keeps_the_older_one_unexposed(self):
         # Main moves while the older run uploads; its last check before exposing sees it.
         destination = Shared(self.directory, "upload", at=3, hook=lambda: self.set_main(OTHER))
@@ -403,6 +432,7 @@ class NewSnapshotTests(Fixture):
         self.assertTrue(self.releases()[TAG]["draft"])
         self.assertEqual(self.exposed_nightlies_of(COMMIT), [])
         self.assert_staged_evidence(report, times)
+        self.assertEqual(report["verified"], ASSETS)
 
     def test_a_new_snapshot_before_signing_stops_the_older_run_before_it_writes(self):
         destination = Shared(self.directory, "head", at=2, hook=lambda: self.set_main(OTHER))
@@ -411,6 +441,43 @@ class NewSnapshotTests(Fixture):
         self.assertNotIn("signed", report["steps"])
         self.assertNotIn(TAG, self.tags())
         self.assert_staged_evidence(report, [NOW])
+        self.assertEqual(report["verified"], [])
+
+    def test_later_uploads_preserve_a_flag_change_saved_by_another_handle(self):
+        destination = self.destination()
+        upload = destination.upload
+
+        def change_after_first_upload(tag, name, path):
+            upload(tag, name, path)
+            if name == ASSETS[0]:
+                self.set_prerelease(False)
+
+        with mock.patch.object(destination, "upload", change_after_first_upload):
+            report = self.rehearse(destination=destination)
+        self.assertEqual(codes(report), ["collision/prerelease"])
+        self.assertFalse(report["published"])
+        self.assertEqual((report["pruned"], report["kept"]), ([], []))
+        release = self.releases()[TAG]
+        self.assertEqual((release["draft"], release["prerelease"], release["assets"]), (True, False, ASSETS))
+
+    def test_a_nightly_unmarked_after_verification_stays_a_draft_and_skips_retention(self):
+        destination = self.destination()
+        publish = destination.publish
+
+        def changed_by_another_handle(tag):
+            self.set_prerelease(False)
+            return publish(tag)
+
+        with mock.patch.object(destination, "publish", changed_by_another_handle):
+            report = self.rehearse(destination=destination)
+        self.assertEqual(codes(report), ["collision/prerelease"])
+        self.assertFalse(report["published"])
+        self.assertEqual(report["verified"], ASSETS)
+        self.assert_staged_evidence(report, [NOW, NOW])
+        self.assertEqual((report["pruned"], report["kept"]), ([], []))
+        self.assertNotIn(f"published {TAG}", report["steps"])
+        release = self.releases()[TAG]
+        self.assertEqual((release["draft"], release["prerelease"], release["assets"]), (True, False, ASSETS))
 
     def test_an_older_run_cannot_replace_or_follow_a_newer_publication(self):
         # The newer snapshot publishes first, at the day's first number.
@@ -551,6 +618,31 @@ class PartialUploadTests(Fixture):
     def setUp(self):
         super().setUp()
         self.seed_stable()
+
+    def test_an_unmarked_nightly_draft_is_left_untouched_until_the_owner_corrects_the_flag(self):
+        destination = self.destination()
+        destination.create_tag(TAG, COMMIT)
+        destination.create_draft(TAG, prerelease=False)
+        target = "x86_64-unknown-linux-musl"
+        archive = self.evidence_for(COMMIT) / "packages" / f"package-{target}-1" / build.archive_name(target)
+        destination.upload(TAG, archive.name, archive)
+        before = self.state_bytes()
+        with mock.patch.object(promote.KeySigner, "sign", side_effect=AssertionError("signed a conflicting draft")), \
+                mock.patch.object(nightly, "retain", side_effect=AssertionError("ran retention on refusal")):
+            report = self.rehearse()
+        self.assertEqual(codes(report), ["collision/prerelease"])
+        self.assertIn(f"release {TAG} has prerelease=false. A nightly release requires prerelease=true",
+                      report["refusals"][0]["message"])
+        self.assertFalse(report["published"])
+        self.assertEqual((report["steps"], report["pruned"], report["kept"]), ([], [], []))
+        self.assert_staged_evidence(report, [NOW])
+        self.assertEqual(self.state_bytes(), before)
+        self.destination().download(TAG, archive.name, self.base / "held")
+        self.assertEqual((self.base / "held").read_bytes(), archive.read_bytes())
+        self.set_prerelease(True)
+        retry = self.rehearse()
+        self.assertTrue(retry["published"])
+        self.assertNotIn(f"uploaded {archive.name}", retry["steps"])
 
     def test_a_partial_upload_stays_unexposed_and_the_retry_completes_it_without_retagging(self):
         class Stop(Shared):
