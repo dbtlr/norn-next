@@ -204,6 +204,127 @@ fn resending_an_interrupted_link_rewrite_finishes_remaining_targets() {
     fixture.assert_store_is_a_build_from_zero();
 }
 
+#[test]
+fn a_retry_keeps_independent_warnings_in_a_landed_holder() {
+    let mut fixture = Fixture::new(&[
+        ("a.md", "A\n"),
+        ("c.md", "C\n"),
+        ("gone.md", "Gone\n"),
+        ("h.md", "---\nsee: [\"[[a]]\"]\n---\n[[a]] [[gone]]\n"),
+        ("k.md", "---\nsee: [\"[[a]]\"]\n---\n"),
+    ]);
+    let resolution = fixture.resolution(vec![retargeting("a", "c"), super::breaking("gone.md")]);
+    let broken = LinkAdvisory::left_broken(key("h.md", "gone"));
+    let unchanged = LinkAdvisory::skipped_unplaced(key("k.md", "a"));
+    assert_eq!(
+        resolution.forecast.links,
+        [
+            LinkAdvisory::skipped_unplaced(key("h.md", "a")),
+            broken.clone(),
+            unchanged.clone()
+        ]
+    );
+    fixture.foreign("h.md", "---\nsee: [\"[[a]]\"]\n---\n[[c]] [[gone]]\n");
+    let (plan, forecast) = fixture.preview(resolution.plan).expect("a retry previews");
+    assert_eq!(
+        forecast.incomplete_link_holders.as_deref(),
+        Some([path("h.md")].as_slice())
+    );
+    assert_eq!(forecast.links, [broken, unchanged]);
+    let report = applied(fixture.apply(plan));
+    assert_eq!(
+        report.links.incomplete_holders,
+        forecast.incomplete_link_holders
+    );
+    assert_eq!(report.links.advisories, forecast.links);
+    assert_eq!(fixture.read("gone.md"), None);
+    fixture.assert_store_is_a_build_from_zero();
+}
+
+#[test]
+fn a_retry_cannot_reclassify_a_kept_link_at_a_rewrite_destination() {
+    let mut fixture = Fixture::new(&[
+        ("p/x.md", "P\n"),
+        ("q/x.md", "Q\n"),
+        ("a.md", "A\n"),
+        ("h.md", "[[x]] [[a]]\n"),
+    ]);
+    let resolution = fixture.resolution(vec![
+        relinking("h.md", LinkFamily::Wikilink, "a", "x"),
+        super::moving("p/x.md", "r/p.md"),
+        super::moving("q/x.md", "r/q.md"),
+    ]);
+    assert_eq!(
+        resolution.forecast.links,
+        [LinkAdvisory::skipped_ambiguous(key("h.md", "x"))]
+    );
+
+    // The two identical destinations no longer reveal which link was kept.
+    fixture.foreign("h.md", "[[x]] [[x]]\n");
+    let (plan, forecast) = fixture.preview(resolution.plan).expect("a retry previews");
+    let report = applied(fixture.apply(plan));
+    assert_eq!(report.links.advisories, forecast.links);
+    assert!(forecast.links.is_empty(), "{:?}", forecast.links);
+    assert_eq!(
+        forecast.incomplete_link_holders.as_deref(),
+        Some([path("h.md")].as_slice())
+    );
+    assert_eq!(
+        report.links.incomplete_holders,
+        forecast.incomplete_link_holders
+    );
+    assert_eq!(fixture.read("h.md").as_deref(), Some("[[x]] [[x]]\n"));
+}
+
+#[test]
+fn a_retry_withholds_both_markdown_spellings_of_a_rewrite_destination() {
+    let mut fixture = Fixture::new(&[
+        ("a.md", "A\n"),
+        ("new name.md", "N\n"),
+        ("h.md", "[plain](a.md) [angle](<a.md>)\n"),
+    ]);
+    let plan = fixture.plan(vec![
+        relinking("h.md", LinkFamily::Markdown, "a.md", "new name.md"),
+        super::breaking("new name.md"),
+    ]);
+    fixture.foreign("h.md", "[plain](new%20name.md) [angle](<new name.md>)\n");
+    let report = applied(fixture.apply(plan));
+    assert!(report.links.advisories.is_empty(), "{:?}", report.links);
+    assert_eq!(
+        report.links.incomplete_holders.as_deref(),
+        Some([path("h.md")].as_slice())
+    );
+}
+
+#[test]
+fn a_landed_move_can_still_verify_skips_until_its_source_is_gone() {
+    let mut fixture = Fixture::new(&[
+        ("a.md", "A\n"),
+        ("c.md", "C\n"),
+        ("h.md", "---\nsee: [\"[[a]]\"]\n---\n[[a]]\n"),
+    ]);
+    let plan = fixture.plan(vec![
+        super::moving("h.md", "moved.md"),
+        retargeting("a", "c"),
+    ]);
+    let after = "---\nsee: [\"[[a]]\"]\n---\n[[c]]\n";
+    fixture.foreign("moved.md", after);
+    let found = applied(fixture.apply(plan.clone()));
+    assert!(found.links.incomplete_holders.is_none());
+    assert_eq!(
+        found.links.advisories,
+        [LinkAdvisory::skipped_unplaced(key("moved.md", "a"))]
+    );
+    assert_eq!(fixture.read("h.md"), None);
+    let replay = applied(fixture.apply(plan));
+    assert_eq!(
+        replay.links.incomplete_holders.as_deref(),
+        Some([path("moved.md")].as_slice())
+    );
+    assert!(replay.links.advisories.is_empty());
+    assert_eq!(fixture.read("moved.md").as_deref(), Some(after));
+}
+
 /// **An authored link rewrite composes in one batch with a move's cascade**,
 /// encodes Markdown spaces per delimiter style, and advises skipped links
 /// (unplaced frontmatter or unrepresentable syntax).

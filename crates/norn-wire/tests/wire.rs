@@ -11054,6 +11054,27 @@ mod round_trip {
         }
     }
 
+    #[test]
+    fn applied_reports_preserve_link_warnings_and_read_older_answers() {
+        let applied = &apply_reports()[1];
+        let mut report = serde_json::to_value(applied).unwrap();
+        assert!(report.get("links").is_none());
+        let old: ApplyReport = serde_json::from_value(report.clone()).unwrap();
+        assert_eq!(serde_json::to_value(old).unwrap(), report);
+        for (links, incomplete) in [
+            (Vec::new(), None),
+            (link_advisories(), Some(Box::from([path("archive/new.md")]))),
+        ] {
+            report["links"] = serde_json::to_value(&links).unwrap();
+            if incomplete.is_some() {
+                report["incomplete_link_holders"] = serde_json::json!(["archive/new.md"]);
+            }
+            let read: ApplyReport = serde_json::from_value(report.clone()).unwrap();
+            assert_eq!(read, applied.clone().with_links(links, incomplete));
+            assert_eq!(serde_json::to_value(read).unwrap(), report);
+        }
+    }
+
     /// Write verb requests compile to operations, refuse invalid form mixes/unknown/duplicate keys, require ApplyMode, and retry resolved plans verbatim.
     #[test]
     fn write_requests_compilation_and_strict_refusals() {

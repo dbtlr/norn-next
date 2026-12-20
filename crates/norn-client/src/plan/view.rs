@@ -364,11 +364,22 @@ fn destination(resolution: &Resolves) -> String {
     }
 }
 
-fn link_warnings(text: &mut String, plan: &ResolvedPlan, forecast: &Forecast) {
+fn link_warnings(
+    text: &mut String,
+    plan: &ResolvedPlan,
+    links: &[LinkAdvisory],
+    incomplete: &[DocumentPath],
+) {
+    for holder in incomplete {
+        text.push_str(&format!(
+            "Link warnings incomplete for {}. The original text was unavailable.\n",
+            data(holder)
+        ));
+    }
     // Only retargeted links need a lookup. Join them to the plan's
     // conditions once, even when one deletion affects many holders.
     let mut destinations = HashMap::new();
-    for advisory in &forecast.links {
+    for advisory in links {
         if let LinkAdvisory::Retargeted { link, .. } = advisory {
             destinations.insert((&link.holder, link.syntax, &link.address), None);
         }
@@ -387,7 +398,7 @@ fn link_warnings(text: &mut String, plan: &ResolvedPlan, forecast: &Forecast) {
             }
         }
     }
-    for advisory in &forecast.links {
+    for advisory in links {
         let link = advisory.link();
         text.push_str(&format!(
             "Link warning in {}: {} {} ({})",
@@ -438,7 +449,15 @@ fn preview(plan: &ResolvedPlan, forecast: &Forecast) -> String {
     list(&mut text, "Would create folder", &forecast.folders_made);
     list(&mut text, "Would remove folder", &forecast.folders_removed);
     list(&mut text, "Would leave behind", &forecast.left_behind);
-    link_warnings(&mut text, plan, forecast);
+    link_warnings(
+        &mut text,
+        plan,
+        &forecast.links,
+        forecast
+            .incomplete_link_holders
+            .as_deref()
+            .unwrap_or_default(),
+    );
     // An address can occur in both writable text and an unplaceable
     // frontmatter value. A skip applies to occurrences, not the whole file.
     let mut skipped = HashSet::new();
@@ -596,6 +615,8 @@ pub(crate) fn apply_text(report: &ApplyReport) -> Result<String, Error> {
             changeset,
             folders_made,
             folders_removed,
+            links,
+            incomplete_link_holders,
             forced,
             ..
         } => {
@@ -628,6 +649,14 @@ pub(crate) fn apply_text(report: &ApplyReport) -> Result<String, Error> {
             }
             list(&mut text, "Created folder", folders_made);
             list(&mut text, "Removed folder", folders_removed);
+            if let Some(links) = links {
+                link_warnings(
+                    &mut text,
+                    plan,
+                    links,
+                    incomplete_link_holders.as_deref().unwrap_or_default(),
+                );
+            }
             if *changeset == ChangesetOutcome::Healing {
                 text.push_str("The index is healing.\n");
             }

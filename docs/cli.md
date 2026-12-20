@@ -332,6 +332,19 @@ frontmatter. A missing OLD selects broken wikilinks to that path. Give
 whole document targets without anchors. The destination must resolve to
 one document. Each rewritten link keeps its own anchor, title and embed marker.
 
+Check link warnings alongside the file results, including after `--yes`.
+For example, if `[[old]]` appears in both the body and a YAML flow list
+such as `refs: ["[[old]]"]`, the body can change while the list stays
+intact. Norn reports `Changed` for the file and `skipped_unplaced` for
+the link it could not edit. A file where every rewrite was skipped can
+show `Unchanged` with a warning.
+
+JSON and JSON Lines put warnings in `report.forecast.links` for previews
+and `report.links` for successful writes. Each warning identifies the
+holder, syntax and address and gives one reason for that group. Repeated
+links can share a warning. Also check for links left broken, made
+ambiguous or retargeted, including in files the plan did not write.
+
 ## Repair findings
 
 `repair` plans one batch of fixes. Narrow the selection with the same
@@ -398,6 +411,12 @@ change. Even a resolved plan can reapply a change someone has since undone.
 For a migration, a previewed plan sits at `report.plan` inside the
 `migrated` result. If you recover control files with `apply`, run
 `vault reload` separately to activate them.
+
+When a rewrite already landed, Norn may no longer have the original text
+needed to verify why a link stayed as written. A retry names those files
+in `incomplete_link_holders` beside `links` in the preview or applied report.
+Review their original preview if available. Norn still reports any warnings
+it can verify.
 
 ## Check the installation
 

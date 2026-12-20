@@ -11,7 +11,8 @@
 //! answers with the resolved plan and its forecast and writes nothing; an
 //! applied plan answers with the plan, whether its changeset committed or the
 //! entry is healing from what the paths hold, what each target came to, and
-//! the folders it made and removed. Both cross inside a
+//! the folders it made and removed, and the link warnings it verified.
+//! Both cross inside a
 //! [`VaultAnswer`](crate::VaultAnswer), as a read's report does. Every other
 //! outcome is an [`ErrorEnvelope`](crate::ErrorEnvelope): refused by a check
 //! (`vault/plan-refused`, with a fresh plan) or by the root's identity
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::document::DocumentPath;
 use crate::plan::document::{PlanDocument, ResolvedPlan};
-use crate::plan::forecast::{FolderPath, Forecast};
+use crate::plan::forecast::{FolderPath, Forecast, LinkAdvisory};
 use crate::plan::outcome::SchemaViolation;
 use crate::read::validate::RuleSet;
 
@@ -143,6 +144,16 @@ pub enum ApplyReport {
         /// Every rule set the violations in `forced` cite, each once, in the
         /// order of its identity; empty where none cites one.
         rule_sets: Vec<RuleSet>,
+        /// Link warnings verified during the apply, grouped and ordered as in
+        /// the forecast. Older reports omit this field. An empty list means
+        /// the applier verified no warnings.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        links: Option<Vec<LinkAdvisory>>,
+        /// Holders in plan order whose original text was unavailable when
+        /// checking the rewrites. Other warnings for these files can still
+        /// appear in `links`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incomplete_link_holders: Option<Box<[DocumentPath]>>,
     },
 }
 
@@ -169,7 +180,33 @@ impl ApplyReport {
             folders_removed,
             forced: Vec::new(),
             rule_sets: Vec::new(),
+            links: None,
+            incomplete_link_holders: None,
         }
+    }
+
+    /// Attach the warnings from the plan's checked resolution change set.
+    #[must_use]
+    pub fn with_links(
+        mut self,
+        advisories: Vec<LinkAdvisory>,
+        incomplete: Option<Box<[DocumentPath]>>,
+    ) -> Self {
+        match &mut self {
+            ApplyReport::Applied {
+                links,
+                incomplete_link_holders,
+                ..
+            } => {
+                *links = Some(advisories);
+                *incomplete_link_holders = incomplete;
+            }
+            ApplyReport::Previewed { forecast, .. } => {
+                forecast.links = advisories;
+                forecast.incomplete_link_holders = incomplete;
+            }
+        }
+        self
     }
 
     /// The report listing `violations` as those a forced plan lets through,

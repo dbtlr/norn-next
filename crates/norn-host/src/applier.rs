@@ -114,9 +114,9 @@ use publish::{Progress, Publisher, Stopped};
 use schema::Citations;
 pub(crate) use schema::{Held, Holdings, PreDerived, Standing, standing, verdict};
 pub(crate) use stage::Links;
-use stage::Stop;
 #[cfg(test)]
 pub(crate) use stage::kernel_refusing;
+use stage::{CheckedLinks, Stop};
 
 /// Where a publication act is recorded so the watcher's echo of it is known
 /// as the applier's own.
@@ -245,6 +245,7 @@ impl Applier<'_> {
         };
         let vault = view.into_vault();
         let forced = std::mem::take(&mut staged.forced);
+        let links = std::mem::take(&mut staged.links);
         let pre_derived = std::mem::take(&mut staged.pre_derived);
         if !(self.publishing)() {
             drop(pre_derived);
@@ -266,6 +267,7 @@ impl Applier<'_> {
             progress,
             stopped,
             (forced, citations),
+            links,
             declared,
             &vault,
             pre_derived,
@@ -283,6 +285,7 @@ impl Applier<'_> {
         progress: Progress,
         stopped: Option<Stopped>,
         (forced, citations): (Vec<SchemaViolation>, Citations),
+        links: CheckedLinks,
         declared: &Declared,
         vault: &norn_fs::Vault,
         pre_derived: std::collections::BTreeMap<norn_store::DocumentPath, PreDerived>,
@@ -351,6 +354,7 @@ impl Applier<'_> {
                 targets,
                 folders_made: folder_paths(&progress.folders_made),
                 folders_removed: folder_paths(&progress.folders_removed),
+                links,
                 forced,
                 citations,
             });
@@ -601,6 +605,7 @@ fn previewing(
                             .iter()
                             .map(|&index| plan.transitions[index].path.clone())
                             .collect();
+                        forecast.incomplete_link_holders = checked.links.incomplete_holders;
                         if let Some(whole) = whole {
                             *whole = judged;
                         }
@@ -608,7 +613,7 @@ fn previewing(
                             plan,
                             forecast
                                 .with_forced(checked.forced, cited)
-                                .with_links(checked.links),
+                                .with_links(checked.links.advisories),
                         ))
                     }
                     Err(error) => Err(Box::new(write_failed(plan, error, Vec::new()))),

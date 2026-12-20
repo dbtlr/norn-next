@@ -71,12 +71,13 @@ impl Publisher<'_> {
     ) -> (Progress, Option<Stopped>) {
         let mut progress = Progress::default();
         let mut removed: Vec<DocumentPath> = Vec::new();
-        // What the force let through is the apply's to report, not publication's.
+        // The apply retains the checked warnings for the report.
         let StagedPlan {
             targets,
             stored,
             content_dependencies,
             forced: _,
+            links: _,
             pre_derived: _,
         } = staged;
         let mut remaining = targets.into_iter();

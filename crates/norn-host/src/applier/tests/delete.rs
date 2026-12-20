@@ -114,7 +114,10 @@ fn plain_and_breaking_deletes_plan_preview_and_apply() {
         .expect("the delete previews");
     assert_eq!(previewed, resolution.plan);
     assert_eq!(forecast.links, resolution.forecast.links);
-    applied(fixture.apply(resolution.plan));
+    assert_eq!(
+        applied(fixture.apply(resolution.plan)).links.advisories,
+        forecast.links
+    );
     assert_eq!(fixture.read("a.md"), None);
     assert_eq!(
         fixture.read("h.md").as_deref(),

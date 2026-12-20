@@ -10,6 +10,7 @@ use norn_fs::Batch;
 use norn_wire::{DocumentPath, FileState};
 
 use super::schema::Citations;
+use super::stage::CheckedLinks;
 use crate::planner::view::identity_of;
 
 /// What applying a resolved plan came to.
@@ -84,6 +85,8 @@ pub(crate) struct Applied {
     pub(crate) folders_made: Vec<FolderPath>,
     /// The folders its removals left empty, which it removed.
     pub(crate) folders_removed: Vec<FolderPath>,
+    /// The warnings verified when checking the plan.
+    pub(super) links: CheckedLinks,
     /// Every schema violation its force let through: empty for a plan that
     /// is not forced, and for a forced plan that introduces no violation.
     pub(crate) forced: Vec<SchemaViolation>,
@@ -237,6 +240,7 @@ impl ApplyOutcome {
                     applied.folders_made,
                     applied.folders_removed,
                 )
+                .with_links(applied.links.advisories, applied.links.incomplete_holders)
                 .with_forced(applied.forced, cited))
             }
             ApplyOutcome::Refused(refused) => {

@@ -55,6 +55,7 @@ fn move_previews_each_link_family_and_writes_only_the_named_targets() {
     let applied = report(&fixture, port, &[&["move", "--yes"][..], &paths].concat());
     assert_eq!(applied["report"]["plan"], preview["report"]["plan"]);
     assert_eq!(applied["report"]["targets"].as_array().unwrap().len(), 3);
+    assert_eq!(applied["report"]["links"], json!([]));
     assert!(!root.join("-draft.md").exists());
     assert_eq!(
         fs::read(root.join("-archive/final.md")).unwrap(),
@@ -125,7 +126,7 @@ fn folder_move_approval_keeps_the_previewed_expansion_and_leaves_other_files() {
 }
 
 #[test]
-fn delete_shows_the_new_destination_before_asking_for_approval() {
+fn delete_shows_the_new_destination_before_and_after_approval() {
     let (fixture, served, port, bearer) = host("cli-delete-retarget", "");
     let root = a_vault(&fixture, "notes");
     fs::create_dir(root.join("archive")).unwrap();
@@ -134,7 +135,7 @@ fn delete_shows_the_new_destination_before_asking_for_approval() {
     fs::write(root.join("archive/agenda.md"), "# Archived\n").unwrap();
     fs::write(root.join("other/refs.md"), "See [[agenda]].\n").unwrap();
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
-    terminal::terminal(
+    let (applied, _) = terminal::terminal(
         &fixture,
         port,
         &[
@@ -145,8 +146,8 @@ fn delete_shows_the_new_destination_before_asking_for_approval() {
             "--allow-broken-links",
         ],
         false,
-        5,
-        Some("n\r"),
+        0,
+        Some("y\r"),
         |preview| {
             assert!(
                 preview.lines().any(|line| line.contains("other/refs.md")
@@ -156,7 +157,56 @@ fn delete_shows_the_new_destination_before_asking_for_approval() {
             );
         },
     );
-    assert!(root.join("agenda.md").exists());
+    assert!(
+        applied.contains("Deleted \"agenda.md\"")
+            && applied.contains("Link warning in \"other/refs.md\": wikilink \"agenda\" (retargeted) from \"agenda.md\" to \"archive/agenda.md\""),
+        "{applied}"
+    );
+    assert!(!root.join("agenda.md").exists());
+    assert_eq!(
+        fs::read(root.join("other/refs.md")).unwrap(),
+        b"See [[agenda]].\n"
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn direct_writes_warn_about_changed_resolution_in_untouched_holders() {
+    let (fixture, served, port, bearer) = host("cli-link-resolution", "");
+    let root = a_vault(&fixture, "notes");
+    fs::create_dir(root.join("p")).unwrap();
+    fs::write(root.join("p/n.md"), "N\n").unwrap();
+    fs::write(root.join("old.md"), "Old\n").unwrap();
+    let holder = "See [[n]] and [old](old.md).\n";
+    fs::write(root.join("refs.md"), holder).unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    for (args, target, warning) in [
+        (
+            &["new", "q/n.md", "--content", "Other\n"][..],
+            "Created \"q/n.md\"",
+            "wikilink \"n\" (made_ambiguous)",
+        ),
+        (
+            &["delete", "old.md", "--allow-broken-links"][..],
+            "Deleted \"old.md\"",
+            "Markdown link \"old.md\" (left_broken)",
+        ),
+    ] {
+        let applied = cli(
+            &fixture,
+            port,
+            &[&["-C", "notes"][..], args, &["--yes"]].concat(),
+            0,
+        )
+        .stdout_text();
+        assert!(applied.contains(target), "{applied}");
+        assert!(
+            applied.contains(&format!("Link warning in \"refs.md\": {warning}")),
+            "{applied}"
+        );
+        assert!(!applied.contains("Changed \"refs.md\""), "{applied}");
+        assert_eq!(fs::read_to_string(root.join("refs.md")).unwrap(), holder);
+    }
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
@@ -259,6 +309,13 @@ fn delete_refuses_backlinks_until_the_caller_chooses_their_fate() {
         result["report"]["targets"],
         json!([{"path":"-new.md","result":"wrote"}])
     );
+    assert_eq!(
+        result["report"]["links"],
+        json!([
+            {"advisory":"left_broken","link":{"holder":"holder.md","syntax":"markdown","address":"-new.md"}},
+            {"advisory":"left_broken","link":{"holder":"holder.md","syntax":"wikilink","address":"-new"}}
+        ])
+    );
     assert!(!root.join("-new.md").exists());
     assert_eq!(served.terminate().0.code(), Some(0));
 }
@@ -274,7 +331,7 @@ fn approval_distinguishes_skipped_occurrences_inside_a_changed_document() {
         fs::write(root.join(file), format!("{header}See [[{address}]].\n")).unwrap();
     }
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
-    terminal::terminal(
+    let (applied, _) = terminal::terminal(
         &fixture,
         port,
         &["-C", "notes", "delete", "old.md", "--rewrite-to", "new"],
@@ -296,6 +353,18 @@ fn approval_distinguishes_skipped_occurrences_inside_a_changed_document() {
             );
         },
     );
+    for file in ["same.md", "different.md"] {
+        assert!(
+            applied.contains(&format!("Changed \"{file}\"")),
+            "{applied}"
+        );
+        assert!(
+            applied.contains(&format!(
+                "Link warning in \"{file}\": wikilink \"old\" (skipped_unplaced)"
+            )),
+            "{applied}"
+        );
+    }
     for (file, address) in [("same.md", "new"), ("different.md", "new.md")] {
         assert_eq!(
             fs::read_to_string(root.join(file)).unwrap(),
@@ -306,14 +375,15 @@ fn approval_distinguishes_skipped_occurrences_inside_a_changed_document() {
 }
 
 #[test]
-fn a_skipped_frontmatter_rewrite_leaves_the_holder_unchanged() {
+fn a_skipped_frontmatter_rewrite_is_reported_for_changed_and_unchanged_holders() {
     let (fixture, served, port, bearer) = host("cli-skip-rewrite", "");
     let root = a_vault(&fixture, "notes");
     let project = "---\nrelated: [\"[[old]]\"]\n---\n# Project\n";
     fs::write(root.join("old.md"), "# Old\n").unwrap();
     fs::write(root.join("new.md"), "# New\n").unwrap();
     fs::write(root.join("project.md"), project).unwrap();
-    fs::write(root.join("note.md"), "See [[old]].\n").unwrap();
+    let header = "---\nrelated: [\"[[old]]\"]\n---\n";
+    fs::write(root.join("note.md"), format!("{header}See [[old]].\n")).unwrap();
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
     let run = |mode| {
         cli(
@@ -326,15 +396,27 @@ fn a_skipped_frontmatter_rewrite_leaves_the_holder_unchanged() {
     };
     let preview = run("--dry-run");
     let applied = run("--yes");
+    // A new request now matches only the two unplaced links.
+    let skipped = run("--yes");
+    assert!(skipped.contains("Unchanged \"note.md\""), "{skipped}");
     assert_eq!(
         fs::read_to_string(root.join("project.md")).unwrap(),
         project
     );
     assert_eq!(
         fs::read_to_string(root.join("note.md")).unwrap(),
-        "See [[new]].\n"
+        format!("{header}See [[new]].\n")
     );
-    for text in [&preview, &applied] {
+    assert!(applied.contains("Changed \"note.md\""), "{applied}");
+    for text in [&preview, &applied, &skipped] {
+        for holder in ["note.md", "project.md"] {
+            assert!(
+                text.contains(&format!(
+                    "Link warning in \"{holder}\": wikilink \"old\" (skipped_unplaced)"
+                )),
+                "{text}"
+            );
+        }
         assert!(
             text.contains("Unchanged \"project.md\"")
                 && !text.contains("Already landed \"project.md\""),
@@ -344,8 +426,107 @@ fn a_skipped_frontmatter_rewrite_leaves_the_holder_unchanged() {
     assert!(
         preview.contains("skipped_unplaced")
             && !preview.contains("\"project.md\"  Rewrite")
-            && preview.contains("\"note.md\"  Rewrite"),
+            && preview.contains("\"note.md\"  Only writable occurrences"),
         "{preview}"
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn retry_reports_only_verified_warnings_after_a_holder_lands() {
+    let (fixture, served, port, bearer) = host("cli-link-retry", "");
+    let root = a_vault(&fixture, "notes");
+    let locked = root.join("later");
+    fs::create_dir(&locked).unwrap();
+    let header = "---\nrefs: [\"[[old]]\"]\n---\n";
+    let before = format!("{header}See [[old]].\n");
+    let after = format!("{header}See [[new]].\n");
+    fs::write(root.join("old.md"), "Old\n").unwrap();
+    fs::write(root.join("new.md"), "New\n").unwrap();
+    fs::write(root.join("a.md"), &before).unwrap();
+    fs::write(locked.join("b.md"), format!("{before}Later.\n")).unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    set_mode(&locked, 0o555);
+    let partial = cli(
+        &fixture,
+        port,
+        &[
+            "-C",
+            "notes",
+            "rewrite-wikilink",
+            "old",
+            "new",
+            "--yes",
+            "--format",
+            "json",
+        ],
+        6,
+    );
+    set_mode(&locked, 0o755);
+    let error = plan_error(&partial, "vault/plan-interrupted");
+    let detail = &error["error"]["detail"];
+    assert_eq!(detail["landed"], json!(["a.md"]));
+    assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), after);
+    assert_eq!(
+        fs::read_to_string(locked.join("b.md")).unwrap(),
+        format!("{before}Later.\n")
+    );
+    fs::write(
+        fixture.sandbox.work_dir().join("retry.json"),
+        detail["plan"].to_string(),
+    )
+    .unwrap();
+
+    let checked = cli(
+        &fixture,
+        port,
+        &["apply", "retry.json", "--dry-run", "--format", "json"],
+        0,
+    );
+    let answer: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    let forecast = &answer["report"]["forecast"];
+    assert_eq!(forecast["incomplete_link_holders"], json!(["a.md"]));
+    assert_eq!(
+        forecast["links"],
+        json!([{
+            "advisory":"skipped_unplaced","link":{"holder":"later/b.md","syntax":"wikilink","address":"old"}
+        }])
+    );
+    let preview = cli(&fixture, port, &["apply", "retry.json", "--dry-run"], 0).stdout_text();
+    let applied = cli(&fixture, port, &["apply", "retry.json", "--yes"], 0).stdout_text();
+    assert!(
+        applied.contains("Already landed \"a.md\"") && applied.contains("Changed \"later/b.md\""),
+        "{applied}"
+    );
+    assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), after);
+    assert_eq!(
+        fs::read_to_string(locked.join("b.md")).unwrap(),
+        format!("{after}Later.\n")
+    );
+    for text in [&applied, &preview] {
+        assert!(!text.contains("Link warning in \"a.md\""), "{text}");
+        assert!(
+            text.contains("Link warnings incomplete for \"a.md\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("Link warning in \"later/b.md\": wikilink \"old\" (skipped_unplaced)"),
+            "{text}"
+        );
+    }
+    // Once both holders have landed, neither original is available.
+    let replay = cli(
+        &fixture,
+        port,
+        &["apply", "retry.json", "--yes", "--format", "json"],
+        0,
+    );
+    let answer: Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(answer["report"]["plan"], detail["plan"]);
+    assert_eq!(answer["report"]["links"], json!([]));
+    assert_eq!(
+        answer["report"]["incomplete_link_holders"],
+        json!(["a.md", "later/b.md"])
     );
     assert_eq!(served.terminate().0.code(), Some(0));
 }

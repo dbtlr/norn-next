@@ -697,6 +697,99 @@ fn is_unforecast(report: &Value) -> bool {
     .any(|outcome| text.contains(outcome))
 }
 
+#[test]
+fn direct_and_reviewed_link_warnings_agree_across_clients() {
+    use norn_testkit::process::{Run, RunStatus};
+    use std::fs;
+
+    let (fixture, served, port, bearer) = host("serve-link-warnings");
+    let mut client = Client::modern(port, &bearer);
+    let header = "---\nrefs: [\"[[old]]\", \"[[old.md]]\", \"[[old]]\"]\n---\n";
+    // The multiline token outranks the unplaced links at the same address.
+    let body = "[[old|two\nlines]] [[old]]\n";
+    let expected = json!([
+        {"advisory":"skipped_not_rewritable","link":{"holder":"a.md","syntax":"wikilink","address":"old"}},
+        {"advisory":"skipped_unplaced","link":{"holder":"a.md","syntax":"wikilink","address":"old.md"}},
+        {"advisory":"skipped_unplaced","link":{"holder":"b.md","syntax":"wikilink","address":"old"}}
+    ]);
+    for name in ["native", "cli", "direct", "reviewed"] {
+        let root = a_vault(&fixture, name);
+        fs::write(root.join("old.md"), "Old\n").unwrap();
+        fs::write(root.join("new.md"), "New\n").unwrap();
+        fs::write(root.join("a.md"), format!("{header}{body}")).unwrap();
+        let skipped = "---\nref: [\"[[old]]\"]\n---\n";
+        fs::write(root.join("b.md"), skipped).unwrap();
+        client.call(
+            "vault_register",
+            json!({"registration": {"name":name, "root":root}}),
+        );
+        let mut args = json!({"vault":{"by":"name","name":name},"old":"old","new":"new"});
+        let answer: Value = match name {
+            "native" => {
+                args["mode"] = json!("apply");
+                let reply = support::exchange(
+                    port,
+                    "POST",
+                    "/v1/wire/rewrite_wikilink",
+                    Some(&bearer),
+                    args.to_string().as_bytes(),
+                );
+                assert_eq!(reply.status, 200, "{}", reply.body_text());
+                serde_json::from_slice(&reply.body).unwrap()
+            }
+            "cli" => {
+                let output = Run::new(&fixture.sandbox, &fixture.binary)
+                    .args([
+                        "--port",
+                        &port.to_string(),
+                        "--vault",
+                        name,
+                        "--format",
+                        "json",
+                        "rewrite-wikilink",
+                        "old",
+                        "new",
+                        "--yes",
+                    ])
+                    .wait()
+                    .unwrap();
+                assert_eq!(
+                    output.status,
+                    RunStatus::Exited(0),
+                    "{}",
+                    output.stderr_text()
+                );
+                serde_json::from_slice(&output.stdout).unwrap()
+            }
+            "direct" => client.call("rewrite_wikilink", args)["structuredContent"].take(),
+            _ => {
+                let preview = client.call("rewrite_wikilink_preview", args);
+                let report = &preview["structuredContent"]["report"];
+                assert_eq!(report["forecast"]["links"], expected);
+                client.call("apply", json!({"plan":report["plan"]}))["structuredContent"].take()
+            }
+        };
+        let report = &answer["report"];
+        assert_eq!(report["links"], expected, "{name}: {answer}");
+        assert!(
+            report.get("incomplete_link_holders").is_none(),
+            "{name}: {answer}"
+        );
+        assert_eq!(
+            report["targets"],
+            json!([
+                {"path":"a.md","result":"wrote"}, {"path":"b.md","result":"found"}
+            ])
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("a.md")).unwrap(),
+            format!("{header}[[old|two\nlines]] [[new]]\n")
+        );
+        assert_eq!(fs::read_to_string(root.join("b.md")).unwrap(), skipped);
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 /// **Every warning reaches both channels.** A find ordered by a key the
 /// vault does not hold is answered with that part unsatisfied, and the
 /// warning is carried whole in `structuredContent` and in the text block.

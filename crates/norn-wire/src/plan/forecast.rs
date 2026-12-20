@@ -362,6 +362,10 @@ pub struct Forecast {
     /// cascade left as written and why, a link it leaves broken or makes
     /// ambiguous, and an ambiguous link it retargets.
     pub links: Vec<LinkAdvisory>,
+    /// Holders in plan order whose original text was unavailable when
+    /// checking the rewrites, so some warnings may be missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_link_holders: Option<Box<[DocumentPath]>>,
     /// Every file that is not a document, left in a folder the plan's folder
     /// moves move from: a folder move takes only the documents it holds.
     pub left_behind: Vec<FilePath>,
@@ -384,6 +388,7 @@ impl Forecast {
             forced: Vec::new(),
             rule_sets: Vec::new(),
             links: Vec::new(),
+            incomplete_link_holders: None,
             left_behind: Vec::new(),
         }
     }

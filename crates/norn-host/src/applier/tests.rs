@@ -1210,6 +1210,7 @@ fn each_outcome_crosses_under_its_wire_code() {
         targets: Vec::new(),
         folders_made: Vec::new(),
         folders_removed: Vec::new(),
+        links: super::CheckedLinks::default(),
         forced: Vec::new(),
         citations: super::schema::Citations::default(),
     })

@@ -292,6 +292,17 @@ To apply the exact change you reviewed, pass `structuredContent.report.plan`
 intact as the `plan` argument to `apply`. Calling `move` with the original
 arguments plans a new move and writes it immediately.
 
+For either write, check `structuredContent.report.links` alongside
+`report.targets`. The applied report groups verified warnings by holder,
+syntax and address just as the preview does. One warning can cover several
+links, including a skipped link in a document that changed. Older hosts
+omit `links` on applied reports, so absence leaves coverage unknown.
+
+When retrying a resolved plan, check `incomplete_link_holders` beside
+`links` in the forecast or applied report. These files already landed and
+their original text was unavailable. Report any verified warnings and
+identify the files where others may be missing.
+
 ### Groups and hints
 
 Each tool names a group in `_meta["modgud/groups"]`, a one-element list. A gateway
