@@ -50,10 +50,20 @@ def fetch(directory, repository, run_id, candidate):
                                 datetime.now(timezone.utc), refusals)
     selected = {target: evidence.listed_artifact(judged, name, refusals)
                 for target, name in evidence.package_names(attempt).items()}
+    # A completed failure may have stopped before some jobs wrote receipts.
+    # Keep every identity and listing check in force, even for diagnostics.
+    diagnostic = (run.get("status"), run.get("conclusion")) == ("completed", "failure") and set(
+        refusals.codes()) <= {"packages/unsuccessful", "packages/failed-job", "packages/skipped-step",
+                             "packages/failed-step", "packages/missing-artifact"}
+    if not refusals.items or diagnostic:
+        for target, artifact in selected.items():
+            if artifact is not None:
+                download(api, artifact, directory, target)
     if refusals.items:
-        raise build.ContractError("\n".join(f"[{r['code']}] {r['message']}" for r in refusals.items))
-    for target, artifact in selected.items():
-        download(api, artifact, directory, target)
+        reasons = [f"[{r['code']}] {r['message']}" for r in refusals.items]
+        if diagnostic:
+            reasons.append("Fetched available diagnostics only. Run evidence.py on the evidence directory.")
+        raise build.ContractError("\n".join(reasons))
 
 
 def main():

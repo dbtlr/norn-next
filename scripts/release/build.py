@@ -94,12 +94,22 @@ class Expected(NamedTuple):
     target: str
 
 
-def check_version(version):
-    if not SEMVER.fullmatch(version or ""):
+def parse_version(version):
+    """The manifest readers' ASCII, unsigned 64-bit release grammar."""
+    if not isinstance(version, str) or not SEMVER.fullmatch(version):
         raise ContractError(f"version {version!r} is not MAJOR.MINOR.PATCH[-PRE]")
     core, _, pre = version.partition("-")
     if any(len(p) > 1 and p.isdigit() and p.startswith("0") for p in pre.split(".")):
         raise ContractError("numeric prerelease identifiers cannot have leading zeroes")
+    maximum = "18446744073709551615"
+    for part in core.split(".") + pre.split("."):
+        if part.isdigit() and (len(part), part) > (len(maximum), maximum):
+            raise ContractError("numeric version identifiers must fit in 64 bits")
+    return core, pre
+
+
+def check_version(version):
+    core, _ = parse_version(version)
     if core == "0.0.0":
         raise ContractError("version 0.0.0 is the development version, not a release")
 
@@ -218,7 +228,15 @@ def trust_pins(directory):
 def check_facts(facts, expected):
     """The inspected binary is the expected live release; raise on the first mismatch."""
     expected = Expected(**expected) if isinstance(expected, dict) else expected
-    report = facts["version"]
+    check_identity(facts["version"], expected)
+    check_hello(facts["doctor"], facts["config_root"], facts["version"]["identity"])
+    if facts["debug_counters_status"] != 404:
+        raise ContractError(f"the debug counters route answered {facts['debug_counters_status']}")
+    if facts["serve_exit"] != 0:
+        raise ContractError(f"the foreground host exited {facts['serve_exit']}")
+
+
+def check_identity(report, expected):
     identity = f"{expected.version}+{expected.commit[:8]}"
     wanted = {
         "name": "norn",
@@ -236,8 +254,11 @@ def check_facts(facts, expected):
             raise ContractError(f"--version {key} is {report.get(key)!r}, expected {value!r}")
     check_version(report["version"])
     check_source(expected.commit, "")
-    installation = facts["doctor"]["installation"]
-    directory = str(Path(facts["config_root"]) / LIVE.directory)
+
+
+def check_hello(doctor, config_root, identity):
+    installation = doctor["installation"]
+    directory = str(Path(config_root) / LIVE.directory)
     if installation["config_directory"]["path"] != directory:
         raise ContractError(
             f"config directory is {installation['config_directory']['path']!r}, expected {directory!r}"
@@ -249,10 +270,6 @@ def check_facts(facts, expected):
         identity,
     ):
         raise ContractError(f"endpoint is not this build verified on the live port: {endpoint}")
-    if facts["debug_counters_status"] != 404:
-        raise ContractError(f"the debug counters route answered {facts['debug_counters_status']}")
-    if facts["serve_exit"] != 0:
-        raise ContractError(f"the foreground host exited {facts['serve_exit']}")
 
 
 def check_receipt(receipt, sha256, facts):
@@ -502,17 +519,31 @@ def inspect(arguments):
         print(json.dumps(observe(binary, environment, roots)))
 
 
-def observe(binary, environment, roots, while_serving=None):
+def observe(binary, environment, roots, while_serving=None, *, suite=None, expected=None):
     """The build's version report, its live host and debug route, and `while_serving`'s result."""
     norn = runner(binary, environment)
     version = norn("--version", "--format", "json")
     if version.returncode != 0:
         raise ContractError(f"--version exited {version.returncode}: {version.stderr}")
     report = json.loads(version.stdout)
+    if suite:
+        suite.save(version=report.get("version"), identity=report.get("identity"))
+        try:
+            check_identity(report, expected)
+        except ContractError as error:
+            # The short identity alone cannot reveal a wrong target or channel.
+            suite.save(identity_error=str(error))
+            raise
+        suite.start("live-hello")
     extra = None
     with Host(binary, environment) as host:
         doctor = wait_for_verified(norn)
+        if suite:
+            check_hello(doctor, roots["XDG_CONFIG_HOME"], report["identity"])
+            suite.start("debug-route-absent")
         status = debug_status(roots["XDG_CONFIG_HOME"], report["app_directory"], report["default_port"])
+        if suite and status != 404:
+            raise ContractError(f"the debug counters route answered {status}")
         if while_serving is not None:
             extra = while_serving(norn, report)
     facts = {
@@ -566,6 +597,7 @@ def debug_status(config_home, directory, port):
 
 PACKAGE_FORMAT = 1
 PACKAGE_KIND = "norn-package-receipt"
+PACKAGE_FAILURE_KIND = "norn-package-failure"
 RELEASE_ORIGIN = "https://github.com/dbtlr/norn/releases"
 REPOSITORY_ID = 1314137500
 MANIFEST_NAMESPACE = "norn-release-manifest"
@@ -852,8 +884,11 @@ def release_manifest(version, commit, archives):
     """The format-1 release manifest (docs/release.md): `archives` maps each target to
     its archive's (byte length, SHA-256). The one manifest writer: the package check's
     fixture releases and the stable promotion both write through it."""
+    kind = release_class(version)
+    if kind is None:
+        raise ContractError(f"unsupported release version {version!r}")
     lines = ["norn-release-manifest 1", "product norn", f"origin {RELEASE_ORIGIN}",
-             f"repository-id {REPOSITORY_ID}", f"class {release_class(version)}", f"version {version}",
+             f"repository-id {REPOSITORY_ID}", f"class {kind}", f"version {version}",
              f"tag v{version}", f"source {commit}", f"build {version}+{commit[:8]}"]
     for target in TARGETS:
         length, digest = archives[target]
@@ -874,7 +909,14 @@ def fixture_manifest(version, commit, target, archive):
 
 
 def release_class(version):
-    return "nightly" if "-nightly." in version else "stable"
+    """A manifest class, or None for an unsupported version in a listing or receipt."""
+    try:
+        _, pre = parse_version(version)
+    except ContractError:
+        return None
+    if not pre:
+        return "stable"
+    return "nightly" if pre.startswith("nightly.") else None
 
 
 def older_release(version):
@@ -923,6 +965,51 @@ PACKAGE_CASES = ("identity", "live-hello", "debug-route-absent", "known-query", 
                  "update-check", "updater-selection")
 
 
+def suite_result(installed, cases):
+    return {
+        "name": PACKAGE_SUITE,
+        "version": PACKAGE_SUITE_VERSION,
+        "reference": {"suite_version": PACKAGE_SUITE_VERSION, "norn_version": PACKAGE_REFERENCE_VERSION},
+        "filter": None,
+        "matched": len(PACKAGE_CASES),
+        "cases": cases,
+        "installed": installed,
+    }
+
+
+class SuiteProgress:
+    """Checkpoint the isolated child's observations so even a timeout leaves diagnostics."""
+
+    def __init__(self, path):
+        self.path = path
+        self.installed = {}
+        self.cases = [{"name": case, "outcome": "unrun"} for case in PACKAGE_CASES]
+        self.index = -1
+
+    def start(self, name):
+        if self.index >= 0:
+            self.cases[self.index]["outcome"] = "passed"
+        self.index += 1
+        if self.index >= len(self.cases) or self.cases[self.index]["name"] != name:
+            raise ContractError(f"package case {name} ran out of order")
+        # If the child stops here this is the failed case. Only advancing past
+        # it proves it passed. A successful run must reach the last case.
+        self.cases[self.index]["outcome"] = "failed"
+        self.save()
+
+    def save(self, **observations):
+        self.installed.update(observations)
+        pending = self.path.with_suffix(".new")
+        pending.write_text(json.dumps(suite_result(self.installed, self.cases)))
+        pending.replace(self.path)
+
+    def finish(self):
+        if self.index != len(self.cases) - 1:
+            raise ContractError("the package suite did not finish")
+        self.cases[self.index]["outcome"] = "passed"
+        self.save()
+
+
 def parsed(result, what):
     if result.returncode != 0:
         raise ContractError(f"{what} exited {result.returncode}: {result.stderr}{result.stdout}")
@@ -966,15 +1053,17 @@ def known_query(norn):
     return rows
 
 
-def serving_exercise(vault_root):
+def serving_exercise(vault_root, suite):
     """The commands run against the packaged binary's own live host."""
     def exercise(norn, report):
+        suite.start("known-query")
         parsed(norn("vault", "register", str(vault_root), "--name", "fixture", "--format", "json"),
                "vault register")
         # A registered vault attaches on its first read; the answer counts once it is ready.
         parsed(norn("--vault", "fixture", *KNOWN_QUERY, "--format", "json"), "the first read")
         wait_ready(norn, "fixture")
         first = known_query(norn)
+        suite.start("rebuild")
         dry = parsed(norn("vault", "rebuild", "--vault", "fixture", "--dry-run", "--format", "json"),
                      "vault rebuild --dry-run")
         rebuilt = past_held(lambda: norn("vault", "rebuild", "--vault", "fixture", "--format", "json"),
@@ -984,11 +1073,13 @@ def serving_exercise(vault_root):
                                 f"{rebuilt.get('started')}")
         wait_ready(norn, "fixture")
         after = known_query(norn)
+        suite.start("create")
         # A create publishes with the exclusive rename the vault's filesystem must offer.
         parsed(norn("--vault", "fixture", "new", "delta.md", f"--content={CREATED_DOCUMENT}", "--yes",
                     "--format", "json"), "norn new")
         if Path(vault_root, "delta.md").read_text() != CREATED_DOCUMENT:
             raise ContractError("norn new did not write the document it was given")
+        suite.start("service-status")
         service = parsed(norn("service", "status", "--format", "json"), "service status")["status"]
         expected = {"Linux": ("systemd", "norn.service"), "Darwin": ("launchd", "norn")}[platform.system()]
         if (service.get("manager"), service.get("service")) != expected:
@@ -1033,6 +1124,7 @@ def refusal(result):
 
 def exercise(arguments):
     """The package check on this machine. Prints the native execution evidence."""
+    suite = SuiteProgress(Path(arguments.expected).with_name("suite.json"))
     isolation = enter_isolation(arguments.parent_net)
     expected = json.loads(Path(arguments.expected).read_text())
     target, version, commit = expected["target"], expected["version"], expected["commit"]
@@ -1049,6 +1141,7 @@ def exercise(arguments):
                 (unpacked / name).write_bytes(data)
                 (unpacked / name).chmod(mode)
         binary = str(unpacked / "norn")
+        suite.save(sha256=sha256(binary))
         check_contents(entries, expected["binary_sha256"], (ROOT / "LICENSE").read_bytes(),
                        generate_help(binary))
         signing = code_signature(binary)
@@ -1058,12 +1151,17 @@ def exercise(arguments):
         vault.mkdir()
         for name, text in FIXTURE_VAULT.items():
             (vault / name).write_text(text)
-        facts, served = observe(binary, environment, roots, serving_exercise(vault))
+        native = native_evidence(here, isolation, signing)
+        suite.start("identity")
+        facts, served = observe(binary, environment, roots, serving_exercise(vault, suite),
+                                suite=suite, expected=Expected(version, commit, target))
         check_facts(facts, Expected(version, commit, target))
         check_target(target, archive.name, facts["version"])
-        claims = release_claims(arguments, archive, expected, binary, environment, work)
+        claims = release_claims(arguments, archive, expected, binary, environment, work, suite)
+        suite.finish()
     print(json.dumps({
-        "native": native_evidence(here, isolation, signing),
+        "native": native,
+        "cases": suite.cases,
         "facts": facts,
         "exercise": served,
         **claims,
@@ -1091,7 +1189,48 @@ def code_signature(binary):
 TARGETS_BY_HOST = {host: target for target, host in TARGETS.items()}
 
 
-def release_claims(arguments, archive, expected, binary, environment, work):
+def copy_digest(copy, label, suite):
+    """Retain the identity failure separately from the unpacked executable's version."""
+    try:
+        return sha256(copy)
+    except OSError as error:
+        reason = f"cannot read the {label}: {error}"
+        suite.save(identity_error=reason)
+        raise ContractError(reason) from error
+
+
+def check_copy(copy, label, environment, expected, suite):
+    """Keep the unpacked version for skew even if a later copy has the wrong bytes."""
+    digest = copy_digest(copy, f"{label} copy", suite)
+    if digest != expected["binary_sha256"]:
+        reason = f"the {label} copy is not the packaged executable's bytes (sha256 {digest})"
+        suite.save(identity_error=reason)
+        raise ContractError(reason)
+    try:
+        result = runner(str(copy), environment)("--version", "--format", "json")
+    except (OSError, subprocess.SubprocessError) as error:
+        reason = f"the {label} --version could not run: {error}"
+        suite.save(identity_error=reason)
+        raise ContractError(reason) from error
+    try:
+        report = parsed(result, f"the {label} --version")
+        if not isinstance(report, dict):
+            raise ContractError(f"the {label} --version did not return a JSON object")
+    except ValueError as error:
+        reason = f"the {label} --version returned invalid JSON: {error}"
+        suite.save(identity_error=reason)
+        raise ContractError(reason) from error
+    except ContractError as error:
+        suite.save(identity_error=str(error))
+        raise
+    if report.get("identity") != f"{expected['version']}+{expected['commit'][:8]}":
+        reason = f"the {label} copy reports {report.get('identity')}"
+        suite.save(identity_error=reason)
+        raise ContractError(reason)
+    return report["identity"]
+
+
+def release_claims(arguments, archive, expected, binary, environment, work, suite):
     """The three separate trust claims over the packaged bytes.
 
     `production`: the packaged binary, with its compiled-in production policy,
@@ -1108,6 +1247,7 @@ def release_claims(arguments, archive, expected, binary, environment, work):
     replaces itself with the packaged bytes.
     """
     target, version, commit = expected["target"], expected["version"], expected["commit"]
+    suite.start("fixture-install")
     identities = Disposable(work)
     release = work / "release"
     release.mkdir()
@@ -1142,24 +1282,36 @@ def release_claims(arguments, archive, expected, binary, environment, work):
                                text=True, capture_output=True, timeout=WAIT_SECONDS * 4)
     parsed(installed, "the harness's install of the packaged archive")
     copy = destination / "norn"
-    if sha256(copy) != expected["binary_sha256"]:
-        raise ContractError("the installed copy is not the packaged executable's bytes")
-    copy_report = parsed(runner(str(copy), environment)("--version", "--format", "json"), "the installed --version")
-    if copy_report.get("identity") != f"{version}+{commit[:8]}":
-        raise ContractError(f"the installed copy reports {copy_report.get('identity')}")
+    installed_identity = check_copy(copy, "installed", environment, expected, suite)
+    suite.start("malformed-archives")
     negatives = refused_archives(harness, identities, archive, expected, environment, work, destination)
 
+    suite.start("production-refusal")
     # The packaged binary's own verifier: production roots, every test override set.
     overrides = {"NORN_TEST_TRUST_ROOTS": identities.test_roots(),
                  "NORN_TEST_RELEASE_SOURCE": (work / "release").as_uri(),
                  "NORN_TEST_BUILD_IDENTITY": f"{version}+{commit[:8]}",
                  "NORN_TEST_CURRENT_EXE": str(copy)}
-    before = (sha256(copy), digest_tree(environment["XDG_CONFIG_HOME"]))
+    before = copy_digest(copy, "installed copy", suite)
+    config = digest_tree(environment["XDG_CONFIG_HOME"])
+
+    def check_unchanged(command):
+        after = copy_digest(copy, f"installed copy after {command}", suite)
+        if before != after:
+            reason = f"{command} changed the installed copy (sha256 {after})"
+            suite.save(identity_error=reason)
+            raise ContractError(reason)
+        differences = changed(config, digest_tree(environment["XDG_CONFIG_HOME"]))
+        if differences:
+            raise ContractError(f"{command} changed the configuration: {differences}")
+
     refused = runner(str(copy), environment)("install", *files, "--bin-dir", str(destination), "--format", "json",
                                              extra=overrides)
     if refused.returncode != EXIT_UNTRUSTED or refusal(refused)["code"] != "install/untrusted":
         raise ContractError(f"the packaged verifier did not refuse a fixture-signed manifest: "
                             f"exit {refused.returncode}: {refused.stderr}{refused.stdout}")
+    check_unchanged("a refused install")
+    suite.start("update-check")
     # The update path: the installed copy checks the origin through a proxy that
     # never answers, so no request leaves the machine, and replaces nothing.
     unreachable = "http://127.0.0.1:9"
@@ -1171,11 +1323,10 @@ def release_claims(arguments, archive, expected, binary, environment, work):
     if update_refusal["code"] != "self-update/origin-unreachable":
         raise ContractError(f"self-update --check did not stop at the unreachable release origin: "
                             f"{update.stderr}{update.stdout}")
-    after = (sha256(copy), digest_tree(environment["XDG_CONFIG_HOME"]))
-    if before != after:
-        raise ContractError("a refused install or update changed the installed copy or its state: "
-                            f"{changed({'norn': before[0], **before[1]}, {'norn': after[0], **after[1]})}")
-    updater = updater_selection(harness, identities, (manifest, signature, archive), expected, environment, work)
+    check_unchanged("self-update --check")
+    suite.start("updater-selection")
+    updater = updater_selection(harness, identities, (manifest, signature, archive), expected, environment,
+                                work, suite)
     return {
         "production": {
             "verifier": "packaged norn install, compiled-in production roots",
@@ -1190,15 +1341,15 @@ def release_claims(arguments, archive, expected, binary, environment, work):
             "disposable_roots": identities.fingerprints(),
             "bootstrap_verifier": "accepted",
             "harness": {"identity": report["identity"], "channel": report["channel"], "sha256": sha256(harness)},
-            "installed_sha256": sha256(copy),
-            "installed_identity": copy_report["identity"],
+            "installed_sha256": copy_digest(copy, "installed copy", suite),
+            "installed_identity": installed_identity,
             "refused_archives": negatives,
         },
         "updater_selection": updater,
     }
 
 
-def updater_selection(harness, identities, packaged, expected, environment, work):
+def updater_selection(harness, identities, packaged, expected, environment, work, suite):
     """A managed copy of an older fixture release updates itself to the packaged archive.
 
     The older release's `norn` is a script that runs the harness as that release's
@@ -1244,16 +1395,11 @@ def updater_selection(harness, identities, packaged, expected, environment, work
     if report.get("outcome") != "updated" or selected != version or \
             (report.get("replaced") or {}).get("release") != older:
         raise ContractError(f"self-update did not replace {older} with the packaged {version}: {report}")
-    if sha256(copy) != expected["binary_sha256"]:
-        raise ContractError("the updated copy is not the packaged executable's bytes")
-    identity = parsed(runner(str(copy), environment)("--version", "--format", "json"),
-                      "the updated --version").get("identity")
-    if identity != f"{version}+{commit[:8]}":
-        raise ContractError(f"the updated copy reports {identity}")
+    identity = check_copy(copy, "updated", environment, expected, suite)
     return {"updater": "harness norn self-update, disposable roots",
             "listing": [version, older], "replaced": older, "selected": selected,
             "manifests_fetched": report.get("search", {}).get("manifests_fetched"),
-            "updated_sha256": sha256(copy), "updated_identity": identity}
+            "updated_sha256": copy_digest(copy, "updated copy", suite), "updated_identity": identity}
 
 
 def mutations(entries):
@@ -1358,6 +1504,8 @@ def zone_data(environment=os.environ, candidates=ZONEINFO):
 
 def package(arguments):
     """Build the candidate, package it, check the package natively and write its receipt."""
+    if release_class(arguments.version) is None:
+        raise ContractError(f"unsupported release version {arguments.version!r}")
     harness = Path(arguments.harness).resolve()
     if not harness.is_file():
         raise ContractError(f"the harness {harness} is not a file")
@@ -1373,7 +1521,13 @@ def package(arguments):
     write_archive(archive, assemble(binary, generated, license_bytes), mtime)
     entries = read_archive(archive)
     check_contents(entries, receipt["binary"]["sha256"], license_bytes, generated)
-    evidence = check_package(archive, receipt, harness, arguments.disposable_host)
+    try:
+        evidence = check_package(archive, receipt, harness, arguments.disposable_host)
+    except PackageCheckError as error:
+        failure = {**package_binding(archive, entries, receipt, os.environ),
+                   "kind": PACKAGE_FAILURE_KIND, "suite": error.suite}
+        (out / "package-receipt.json").write_text(json.dumps(failure, indent=2) + "\n")
+        raise
     roots = trust_roots(TRUST)
     package_receipt = package_record(archive, entries, receipt, roots, evidence,
                                      qualification(roots, compiled_fingerprints(POLICY.read_text()),
@@ -1389,19 +1543,25 @@ def check(arguments):
     record = json.loads(Path(arguments.receipt).read_text())
     archive = Path(arguments.archive).resolve()
     receipt_names(record, archive)
-    evidence = check_package(archive, record["build_receipt"], Path(arguments.harness).resolve(),
-                             arguments.disposable_host)
-    print(json.dumps({"ok": True, "archive": archive.name, "evidence": evidence,
-                      "suite": suite_record(evidence)}))
+    try:
+        evidence = check_package(archive, record["build_receipt"], Path(arguments.harness).resolve(),
+                                 arguments.disposable_host)
+    except PackageCheckError as error:
+        print(json.dumps({"ok": False, "archive": archive.name, "suite": error.suite}))
+        raise
+    suite = suite_record(evidence)
+    del evidence["cases"]
+    print(json.dumps({"ok": True, "archive": archive.name, "evidence": evidence, "suite": suite}))
 
 
-def receipt_names(record, archive):
+def receipt_names(record, archive, *, allow_failure=False):
     """`archive` is the file its package receipt names, by name and digest, or a refusal.
 
     Checked before anything from the archive is read or run; the release evidence
     verifier shares it.
     """
-    if record.get("format") != PACKAGE_FORMAT or record.get("kind") != PACKAGE_KIND:
+    kinds = (PACKAGE_KIND, PACKAGE_FAILURE_KIND) if allow_failure else (PACKAGE_KIND,)
+    if record.get("format") != PACKAGE_FORMAT or record.get("kind") not in kinds:
         raise ContractError("not a norn package receipt of a known format")
     archive = Path(archive)
     if sha256(archive) != record["archive"]["sha256"] or archive.name != record["archive"]["name"]:
@@ -1409,31 +1569,34 @@ def receipt_names(record, archive):
 
 
 def suite_record(evidence):
-    """The package check as a suite run on the installed archive, with the reference it ran against.
-
-    The check stops at its first failure, so evidence it returned passed every case.
-    """
+    """A completed check binds the observed version to the fixture install's verified copy."""
+    if evidence.get("cases") != [{"name": case, "outcome": "passed"} for case in PACKAGE_CASES]:
+        raise ContractError("the package check did not pass every required case")
     replacement = evidence["fixture_replacement"]
-    return {
-        "name": PACKAGE_SUITE,
-        "version": PACKAGE_SUITE_VERSION,
-        "reference": {"suite_version": PACKAGE_SUITE_VERSION, "norn_version": PACKAGE_REFERENCE_VERSION},
-        "filter": None,
-        "matched": len(PACKAGE_CASES),
-        "cases": [{"name": case, "outcome": "passed"} for case in PACKAGE_CASES],
-        "installed": {"sha256": replacement["installed_sha256"], "identity": replacement["installed_identity"],
-                      "version": evidence["facts"]["version"]["version"]},
-    }
+    return suite_result({"sha256": replacement["installed_sha256"], "identity": replacement["installed_identity"],
+                         "version": evidence["facts"]["version"]["version"]},
+                        evidence["cases"])
+
+
+class PackageCheckError(ContractError):
+    def __init__(self, error, suite):
+        super().__init__(str(error))
+        self.suite = suite
 
 
 def check_package(archive, receipt, harness, disposable_host):
     expected = dict(receipt["expected"], binary_sha256=receipt["binary"]["sha256"])
-    check_recorded_features(receipt["features"])
     with tempfile.TemporaryDirectory(prefix="norn-package-check-") as stage:
         path = Path(stage) / "expected.json"
         path.write_text(json.dumps(expected))
-        return isolated(["exercise", "--archive", str(archive), "--expected", str(path),
-                         "--harness", str(harness)], WAIT_SECONDS * 20, disposable_host)
+        progress = SuiteProgress(Path(stage) / "suite.json")
+        progress.save()
+        try:
+            check_recorded_features(receipt["features"])
+            return isolated(["exercise", "--archive", str(archive), "--expected", str(path),
+                             "--harness", str(harness)], WAIT_SECONDS * 20, disposable_host)
+        except (ContractError, ValueError, OSError, subprocess.SubprocessError) as error:
+            raise PackageCheckError(error, json.loads(progress.path.read_text())) from error
 
 
 def check_recorded_features(graph):
@@ -1465,12 +1628,11 @@ def package_run(environment, commit):
     return {"workflow_run": run}
 
 
-def package_record(archive, entries, receipt, roots, evidence, qualified, *, environment=os.environ):
-    """The package receipt, format 1: everything that binds one archive to its evidence."""
+def package_binding(archive, entries, receipt, environment):
+    """Bind completed checks and failure diagnostics to the same build and workflow attempt."""
     data = Path(archive).read_bytes()
     return {
         "format": PACKAGE_FORMAT,
-        "kind": PACKAGE_KIND,
         "product": "norn",
         "release_origin": RELEASE_ORIGIN,
         "repository_id": REPOSITORY_ID,
@@ -1488,6 +1650,14 @@ def package_record(archive, entries, receipt, roots, evidence, qualified, *, env
         },
         "executable": dict(receipt["binary"]),
         "build_receipt": receipt,
+    }
+
+
+def package_record(archive, entries, receipt, roots, evidence, qualified, *, environment=os.environ):
+    """The package receipt, format 1: everything that binds one archive to its evidence."""
+    return {
+        **package_binding(archive, entries, receipt, environment),
+        "kind": PACKAGE_KIND,
         "trust": {"roots": roots, "manifest_namespace": MANIFEST_NAMESPACE},
         "qualification": qualified,
         "native": evidence["native"],

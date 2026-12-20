@@ -196,6 +196,7 @@ class Candidate:
         replacement = {"disposable_roots": ["SHA256:disposableCheckKey"], "bootstrap_verifier": "accepted",
                        "installed_sha256": digest, "installed_identity": identity, "refused_archives": []}
         evidence_doc = {
+            "cases": [{"name": case, "outcome": "passed"} for case in build.PACKAGE_CASES],
             "native": {"system": system, "cpu": cpu}, "facts": {"version": {"version": self.version}},
             "exercise": {},
             "production": {"fixture_manifest": {"exit": 10, "code": "install/untrusted", "message": "untrusted"},
@@ -280,6 +281,27 @@ class QualifyingTests(Fixture):
         report = self.verify("nightly", tree=tree)
         self.assertFalse(report["qualified"])
         self.assertEqual(codes(report), ["trust/missing-production-root", "trust/missing-production-root"])
+
+
+class ReleaseClassTests(Fixture):
+    def test_only_manifest_release_versions_can_qualify(self):
+        # Include the malformed and misclassified versions from norn-trust's
+        # release test, which runs the Rust and bootstrap verifiers together.
+        unsupported = ("0.49.0-rc.1", "0.50.0-nightly", "0.50.0-nightly.", "0.50.0-rc-nightly.1",
+                       "0.50.0-nightly.20261217.01", "0.50.0-nightly.18446744073709551616",
+                       "0.49.0+meta", "01.49.0", "0.49", "18446744073709551616.0.0", "0.0.0",
+                       None, ["0.49.0"], {})
+        for index, version in enumerate(unsupported):
+            with self.subTest(version=version):
+                fixture = Candidate(self.base / f"candidate-{index}", self.tree, version)
+                for kind in ("stable", "nightly"):
+                    report = evidence.verify(kind, fixture.root, COMMIT, self.tree, NOW)
+                    self.assertFalse(report["qualified"])
+                    self.assertEqual(len(messages(report, "packages/class")), 4)
+
+    def test_the_first_prerelease_identifier_decides_the_class(self):
+        self.assertEqual(build.release_class("18446744073709551615.0.0"), "stable")
+        self.assertEqual(build.release_class("0.49.0-nightly.test-2.18446744073709551615"), "nightly")
 
 
 class NightlyTests(Fixture):
@@ -371,6 +393,30 @@ class SuiteReferenceTests(Fixture):
         edit(fixture.package_receipt("aarch64-apple-darwin"), lambda r: r.pop("suite"))
         self.assertEqual(messages(self.verify(), "suite/missing"),
                          ["aarch64-apple-darwin: the package receipt holds no package-check suite result"])
+
+    def test_a_later_pass_cannot_hide_a_failure_or_an_incomplete_suite(self):
+        fixture = self.candidate()
+        path = fixture.package_receipt(next(iter(build.TARGETS)))
+        original = evidence.read_json(path)
+        for label, change in [
+                ("retry", lambda s: s["cases"].insert(0, {"name": "identity", "outcome": "failed"})),
+                ("unknown", lambda s: s["cases"][0].update(outcome="pending")),
+                ("unrun", lambda s: s["cases"][0].update(outcome="unrun")),
+                ("incomplete", lambda s: s.update(matched=1)),
+                ("no outcome", lambda s: s["cases"][0].pop("outcome")),
+                ("invalid case", lambda s: s["cases"].append(None)),
+                ("bad reference", lambda s: s.update(reference=["0.49.0"])),
+                ("wrong version", lambda s: s["installed"].update(version="0.48.0"))]:
+            with self.subTest(label=label):
+                write_json(path, original)
+                edit(path, lambda r: change(r["suite"]))
+                report = self.verify()
+                self.assertFalse(report["qualified"])
+                if label == "retry":
+                    self.assertIn("suite/regression", codes(report))
+                if label == "unrun":
+                    self.assertIn("suite/unrun-case", codes(report))
+                    self.assertNotIn("suite/regression", codes(report))
 
     def test_a_missing_case_is_refused(self):
         fixture = self.candidate()
@@ -818,6 +864,7 @@ class ContractTests(unittest.TestCase):
 
     def test_the_package_receipt_records_the_suite_and_its_reference(self):
         evidence_doc = {"facts": {"version": {"version": "0.49.0"}},
+                        "cases": [{"name": case, "outcome": "passed"} for case in build.PACKAGE_CASES],
                         "fixture_replacement": {"installed_sha256": "a" * 64, "installed_identity": "0.49.0+cccccccc"}}
         suite = build.suite_record(evidence_doc)
         self.assertEqual(suite["reference"], {"suite_version": build.PACKAGE_SUITE_VERSION,

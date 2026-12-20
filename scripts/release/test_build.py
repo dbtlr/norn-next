@@ -606,10 +606,18 @@ class PackageReceiptTests(unittest.TestCase):
 
     def evidence(self):
         return {"native": {"system": "Linux", "cpu": "x86_64"}, "facts": facts(), "exercise": {"x": 1},
+                "cases": [{"name": case, "outcome": "passed"} for case in build.PACKAGE_CASES],
                 "production": {"fixture_manifest": {"exit": 10}},
                 "fixture_replacement": {"disposable_roots": ["SHA256:fixture"], "installed_sha256": "e" * 64,
                                         "installed_identity": "0.49.0+0123abcd"},
                 "updater_selection": {"outcome": "updated"}}
+
+    def test_a_completed_receipt_requires_every_case_to_have_passed(self):
+        for cases in ([], [{"name": "identity", "outcome": "passed"}],
+                      [{"name": case, "outcome": "failed" if case == "rebuild" else "passed"}
+                       for case in build.PACKAGE_CASES]):
+            with self.subTest(cases=cases), self.assertRaises(ContractError):
+                build.suite_record(dict(self.evidence(), cases=cases))
 
     def test_only_a_hosted_package_records_the_producing_run_and_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
