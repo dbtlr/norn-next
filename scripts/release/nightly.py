@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Publish changed main as a signed nightly prerelease, and keep the latest 14 nightlies.
 
+    python3 scripts/release/nightly.py lock-state
     python3 scripts/release/nightly.py lock
     python3 scripts/release/nightly.py select --candidate SHA [--destination DIR]
     python3 scripts/release/nightly.py rehearse --evidence DIR --destination DIR SELECTION
@@ -32,7 +33,8 @@ identities kept beside it. `select --destination DIR` selects against one. Witho
 destination, `select` and `publish` read and write the production destination; both
 refuse at the nightly entry of the publication lock (`scripts/release/publication-lock.json`)
 before they reach it or the signer. No option, input or environment variable lifts the
-lock. `lock` prints the nightly entry's state and exits 0 only when it is open.
+lock. `lock-state` prints one word, open or locked, and fails if it cannot tell.
+`lock` enforces that decision and exits 0 only when open.
 
 Reports are JSON on stdout, `"format": 1`: `norn-nightly-selection` from `select` and
 `norn-nightly-publication` from `rehearse` and `publish`. Exit 0 means a decision was
@@ -416,6 +418,7 @@ def select_production(candidate, context):
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("lock-state", help="print open or locked for the workflow, or fail the check")
     commands.add_parser("lock", help="print whether this tree opens nightly publication; exit 0 only when open")
     chooser = commands.add_parser("select", help="decide whether a main snapshot publishes, and its version")
     chooser.add_argument("--candidate", required=True, help="the full commit SHA of the main snapshot")
@@ -433,10 +436,17 @@ def main(argv):
         command.add_argument("--version", required=True, help="the nightly version that select chose")
         command.add_argument("--package-run", required=True, type=int, help="the package.yml run ID")
     args = parser.parse_args(argv)
-    if args.command == "lock":
-        locked = lock_refusal(build.ROOT)
-        print(json.dumps({"format": FORMAT, "kind": promote.LOCK_KIND, CHANNEL: "locked" if locked else "open",
-                          "reason": locked}))
+    if args.command in ("lock-state", "lock"):
+        try:
+            locked = promote.check_lock(build.ROOT, CHANNEL)
+        except ContractError as error:
+            print(f"nightly: {error}", file=sys.stderr)
+            return 2
+        state = "locked" if locked else "open"
+        if args.command == "lock-state":
+            print(state)
+            return 0
+        print(json.dumps({"format": FORMAT, "kind": promote.LOCK_KIND, CHANNEL: state, "reason": locked}))
         if locked:
             print(f"nightly: {locked}", file=sys.stderr)
         return 1 if locked else 0

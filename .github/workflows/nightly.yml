@@ -55,12 +55,23 @@ jobs:
       - name: Hold the nightly lock
         id: lock
         run: |
-          if python3 scripts/release/nightly.py lock; then
-            echo "open=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "open=false" >> "$GITHUB_OUTPUT"
-            echo "Nightly publication is locked in this tree: nothing was selected, built, signed, published or deleted." >> "$GITHUB_STEP_SUMMARY"
+          state="$RUNNER_TEMP/nightly-lock"
+          if python3 scripts/release/nightly.py lock-state > "$state"; then
+            if cmp -s "$state" <(echo open); then
+              echo "open=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif cmp -s "$state" <(echo locked); then
+              echo "open=false" >> "$GITHUB_OUTPUT"
+              echo "Nightly publication is locked in this tree: nothing was selected, built, signed, published or deleted." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Invalid output from nightly.py lock-state" >&2
           fi
+          echo "open=false" >> "$GITHUB_OUTPUT"
+          message="Nightly lock check failed. Check the driver and scripts/release/publication-lock.json before retrying."
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::$message" >&2
+          exit 1
 
   # Dormant carrier: Graduation, which opens the nightly lock, is the first
   # tree in which this job runs. Its driver path is rehearsed by

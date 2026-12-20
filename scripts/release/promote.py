@@ -116,11 +116,43 @@ def lock_refusal(root, channel="stable"):
     keeps publication locked. Nothing but the file in the tree is read.
     """
     try:
-        lock = json.loads((Path(root) / LOCK).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return f"the publication lock is missing or unreadable: {channel} publication stays locked"
+        return check_lock(root, channel)
+    except ContractError as error:
+        return str(error)
+
+
+def nightly_lock_record(text):
+    """Reject ambiguous JSON before a workflow can treat a lock as a successful check."""
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ContractError("duplicate field in publication lock")
+        return fields
+
+    def invalid_number(value):
+        raise ContractError(f"invalid JSON number {value} in publication lock")
+
+    lock = json.loads(text, object_pairs_hook=unique_fields, parse_constant=invalid_number)
+    if not isinstance(lock, dict) or type(lock.get("format")) is not int:
+        raise ContractError("the publication lock needs an integer format")
+    if lock.get("nightly") not in ("locked", "open"):
+        raise ContractError("the publication lock needs a nightly entry of 'locked' or 'open'")
+    if "nightly_reason" in lock and not isinstance(lock["nightly_reason"], str):
+        raise ContractError("the publication lock's nightly_reason must be a string")
+    return lock
+
+
+def check_lock(root, channel):
+    """Return the lock reason or None when open. A broken check raises instead."""
+    try:
+        text = (Path(root) / LOCK).read_text(encoding="utf-8")
+        lock = nightly_lock_record(text) if channel == "nightly" else json.loads(text)
+    except (OSError, ValueError) as error:
+        raise ContractError("the publication lock is missing or unreadable: "
+                            f"{channel} publication stays locked") from error
     if not isinstance(lock, dict) or lock.get("format") != LOCK_FORMAT or lock.get("kind") != LOCK_KIND:
-        return f"the publication lock is not format {LOCK_FORMAT} {LOCK_KIND}: {channel} publication stays locked"
+        raise ContractError(f"the publication lock is not format {LOCK_FORMAT} {LOCK_KIND}: "
+                            f"{channel} publication stays locked")
     if lock.get(channel) != "open":
         # The stable entry's reason predates the nightly entry, which was added beside it.
         reason = lock.get("reason" if channel == "stable" else f"{channel}_reason")

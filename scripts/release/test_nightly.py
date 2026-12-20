@@ -14,7 +14,9 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -215,12 +217,12 @@ class LockTests(Fixture):
         # The stable entry keeps its own state and reason.
         self.assertEqual(promote.lock_refusal(ROOT), f"stable publication is locked in this tree: {lock['reason']}")
 
-    def test_a_lock_without_a_nightly_entry_keeps_nightly_locked(self):
+    def test_a_missing_nightly_entry_refuses_nightly_without_changing_stable(self):
         root = self.base / "locks"
         lock = root / "scripts" / "release" / "publication-lock.json"
         lock.parent.mkdir(parents=True)
         lock.write_text(json.dumps({"format": 1, "kind": "norn-publication-lock", "stable": "open"}))
-        self.assertEqual(nightly.lock_refusal(root), "nightly publication is locked in this tree: no reason recorded")
+        self.assertIn("nightly entry", nightly.lock_refusal(root))
         self.assertIsNone(promote.lock_refusal(root))
         for record in ({"format": 1, "kind": "norn-publication-lock", "nightly": "unlocked"},
                        {"format": 2, "kind": "norn-publication-lock", "nightly": "open"}):
@@ -786,6 +788,112 @@ class GitHubDestinationSeamTests(unittest.TestCase):
         self.assertEqual(self.gh.calls, [["gh", "api", "-X", "DELETE", f"{self.API}/git/refs/tags/{TAG}"]])
 
 
+class LockStepTests(unittest.TestCase):
+    """Run just the workflow's lock step with a disposable tree and no credentials."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.lock = self.root / "scripts/release/publication-lock.json"
+        self.lock.parent.mkdir(parents=True)
+        for script in ("build.py", "evidence.py", "promote.py", "nightly.py"):
+            shutil.copy(ROOT / "scripts/release" / script, self.lock.parent)
+        for directory in ("scripts/performance", ".github/scripts"):
+            (self.root / directory).mkdir(parents=True)
+            for script in (ROOT / directory).glob("*.py"):
+                shutil.copy(script, self.root / directory)
+        # Only the interpreter and comparison tool are real. Trap any attempt to
+        # dispatch, sign, write a release or tag, or perform retention.
+        tools = self.root / "bin"
+        tools.mkdir()
+        (tools / "python3").symlink_to(sys.executable)
+        (tools / "cmp").symlink_to(shutil.which("cmp"))
+        for tool in ("gh", "ssh-keygen", "git"):
+            trap = tools / tool
+            trap.write_text('#!/bin/sh\necho "$0" >> calls\nexit 1\n')
+            trap.chmod(0o755)
+
+    def run_step(self):
+        lock_job, publish_job = WORKFLOW.read_text().split("\n  publish:\n")
+        self.assertNotIn("continue-on-error:", lock_job)
+        self.assertIn("      open: ${{ steps.lock.outputs.open }}\n", lock_job)
+        self.assertRegex(publish_job, r"(?m)^    needs: lock\n    if: needs\.lock\.outputs\.open == 'true'$")
+        step = re.search(r"^        id: lock\n        run: \|\n((?:          .*\n|\n)+)", lock_job, re.M)
+        output, summary = self.root / "output", self.root / "summary"
+        output.write_text("")
+        summary.write_text("")
+        result = subprocess.run([shutil.which("bash"), "-e", "-c", textwrap.dedent(step[1])],
+                                cwd=self.root, capture_output=True, text=True,
+                                env={"PATH": str(self.root / "bin"), "RUNNER_TEMP": str(self.root),
+                                     "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary),
+                                     "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(self.root)})
+        self.assertFalse((self.root / "calls").exists())
+        return result, output.read_text(), summary.read_text()
+
+    def assert_check_failed(self):
+        result, output, summary = self.run_step()
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output, "open=false\n")
+        self.assertIn("Nightly lock check failed", summary)
+        self.assertIn("Nightly lock check failed", result.stderr)
+        self.assertNotIn("publication is locked", summary)
+        return result
+
+    def test_missing_lock_fails_the_job(self):
+        self.assertIn("missing or unreadable", self.assert_check_failed().stderr)
+
+    def test_only_an_explicit_open_selects_publication(self):
+        for state, expected in (("locked", "open=false\n"), ("open", "open=true\n")):
+            with self.subTest(state=state):
+                self.lock.write_text(json.dumps({"format": 1, "kind": "norn-publication-lock", "nightly": state}))
+                result, output, summary = self.run_step()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output, expected)
+                if state == "locked":
+                    self.assertIn("Nightly publication is locked in this tree", summary)
+                else:
+                    self.assertEqual(summary, "")
+
+    def test_missing_or_invalid_nightly_entry_fails_the_job(self):
+        for entry in ({}, {"nightly": "unlocked"}, {"nightly": True}, {"nightly": ["open"]}):
+            with self.subTest(entry=entry):
+                self.lock.write_text(json.dumps({"format": 1, "kind": "norn-publication-lock", "stable": "open",
+                                                 **entry}))
+                self.assert_check_failed()
+
+    def test_unreadable_record_fails_the_job(self):
+        self.lock.mkdir()
+        self.assert_check_failed()
+
+    def test_import_failure_is_not_a_lock(self):
+        self.lock.write_text(json.dumps({"format": 1, "kind": "norn-publication-lock", "nightly": "locked"}))
+        (self.lock.parent / "evidence.py").write_text("raise ImportError('broken evidence import')\n")
+        self.assertIn("ImportError: broken evidence import", self.assert_check_failed().stderr)
+
+    def test_failed_driver_or_invalid_output_fails_the_job(self):
+        driver = self.lock.parent / "nightly.py"
+        for status, data in ((1, b"locked\n"), (2, b"open\n"), (0, b""), (0, b"unlocked\n"),
+                             (0, b"open\nlocked\n"), (0, b"open\n\n"), (0, b"op\x00en\n")):
+            with self.subTest(status=status, data=data):
+                driver.write_text(f"import sys\nsys.stdout.buffer.write({data!r})\nsys.exit({status})\n")
+                self.assert_check_failed()
+
+    def test_malformed_or_unsupported_record_fails_the_job_even_if_it_says_open(self):
+        record = {"format": 1, "kind": "norn-publication-lock", "nightly": "open"}
+        for fields in ({"format": 2}, {"format": True}, {"format": 1.0}, {"kind": "other"},
+                       {"nightly_reason": []}, {"extra": float("nan")}):
+            with self.subTest(fields=fields):
+                self.lock.write_text(json.dumps({**record, **fields}))
+                self.assert_check_failed()
+        for data in (b"\xff", b"{", b"[]"):
+            with self.subTest(data=data):
+                self.lock.write_bytes(data)
+                self.assert_check_failed()
+
+    def test_conflicting_entries_are_reported_instead_of_taking_the_last(self):
+        self.lock.write_text('{"format":1,"kind":"norn-publication-lock","nightly":"locked","nightly":"open"}')
+        self.assertIn("duplicate field", self.assert_check_failed().stderr)
+
+
 class WorkflowTests(unittest.TestCase):
     """The scheduled nightly workflow: no inputs, its own environment, no stable authority."""
 
@@ -836,7 +944,6 @@ class WorkflowTests(unittest.TestCase):
         lock = text.index("nightly.py lock")
         for later in ("nightly.py select", "package.yml", "secrets.NORN_NIGHTLY_SIGNING_KEY", "nightly.py publish"):
             self.assertLess(lock, text.index(later), later)
-        self.assertRegex(text, r"(?m)^    needs: lock\n    if: needs\.lock\.outputs\.open == 'true'$")
 
 
 if __name__ == "__main__":
