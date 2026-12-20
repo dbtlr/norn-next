@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 norn-wire = { path = "../norn-wire" }
+# Visit subschemas of the wire definitions without treating property names
+# or literal JSON values as schema keywords.
+schemars = { workspace = true }
 # Serialize tool definitions and their annotations without transport types.
 serde = { workspace = true }
 # Compose schemas and prepared protocol result bodies as JSON, and read message

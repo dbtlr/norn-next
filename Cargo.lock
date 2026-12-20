@@ -1337,6 +1337,7 @@ dependencies = [
  "jsonschema",
  "norn-wire",
  "norn-workspace-hack",
+ "schemars",
  "serde",
  "serde_json",
 ]

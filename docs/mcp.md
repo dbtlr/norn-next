@@ -82,12 +82,12 @@ next request on, with no restart. A label already in use is refused, and so is
 revoking the last token, because that would refuse every client, the command
 line included. Add another token first.
 
-The token commands are deliberately not MCP tools: they are absent from
-`tools/list`, and a `tools/call` that names `token_add`, `token_list` or
-`token_revoke` is refused as an unknown tool. The command line sends them over the
-host's authenticated native route. That route treats every stored token alike, so
-any client that holds a valid token can send the same requests there. Give a token
-only to a client you would trust to manage tokens.
+The command line sends `token_add`, `token_list` and `token_revoke` over
+the host's authenticated native route. It also uses that route for
+`transition_prepare` when you run `norn serve --prepare`. MCP refuses all
+four as unknown tools. Any client with a valid token can send the same
+requests on the native route. Give a token only to a client you trust to
+manage tokens and prepare version changes.
 
 The local commands `serve`, `mcp`, `service`, `completions`, `manpage` and
 `install` have no MCP tools. `completions` and `manpage` generate files from the CLI grammar,
@@ -230,11 +230,12 @@ Also:
 
 ## The tools
 
-`tools/list` returns every verb the host serves as a tool, in one page, except the
-token commands (`token_add`, `token_list` and `token_revoke`), which are served only
-on the native route. There are 35 tools, named for the verbs. The list depends only on the build, so it is the same
-for every caller and changes only when the host restarts. Under 2026-07-28 it
-carries `ttlMs: 300000`, which tells a client it may reuse the list for five minutes.
+`tools/list` returns all 35 tools in one page. Every served verb has a tool
+except the four native-only verbs `token_add`, `token_list`, `token_revoke`
+and `transition_prepare`. The host prepares the list once at startup. It is
+the same for every caller and changes only when the host restarts. Under
+2026-07-28 it carries `ttlMs: 300000`, which tells a client it may reuse
+the list for five minutes.
 After a restart onto a new build, a client may see the old list for up to that long.
 
 ### Preview and apply
@@ -248,6 +249,19 @@ Ten verbs change a vault or the registry, and each has two tools:
 The verbs are `apply`, `set`, `edit`, `new`, `move`, `delete`, `rewrite_wikilink`,
 `repair`, `init` and `vault_migrate`. The tool's name decides the mode, so the tools
 take no `mode` argument. A call that supplies one is refused.
+
+For `apply` and `apply_preview`, the `plan` argument takes either of two objects.
+
+- **Write a plan** with `"plan": "operations"`. The input schema describes
+  each operation kind, its fields and the conditions you can supply.
+- **Return a reviewed plan** with `"plan": "resolved"`. Pass the entire
+  `structuredContent.report.plan` object from the preview unchanged. The
+  input schema lists its allowed and required keys. The host checks every
+  nested value, including the transitions and conditions.
+
+For `init` and `vault_migrate`, pass the resolved plan from the matching
+preview unchanged as `expected`. Their preview tools accept the same guard.
+To request a fresh plan without that guard, omit `expected`.
 
 When sending [JSON field values](cli.md#numbers-in-json-field-values),
 quote numeric identifiers to preserve their digits. Integers must fit the
