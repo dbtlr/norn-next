@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::fmt;
 use std::sync::Arc;
 
+mod discovery;
 pub mod message;
 
 pub use message::{
@@ -14,12 +15,12 @@ pub use message::{
     Revision, ToolRoute, handle, wire_body,
 };
 
-/// A params schema has assertions that cannot safely be removed.
+/// A params schema cannot safely be translated for discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaError(pub Verb);
 impl fmt::Display for SchemaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} has an unsupported root schema constraint", self.0)
+        write!(f, "{} has an unsupported tool input schema", self.0)
     }
 }
 impl std::error::Error for SchemaError {}
@@ -202,7 +203,8 @@ fn tool_name(verb: Verb, preview: bool) -> String {
     format!("{}{}", verb.as_str(), if preview { "_preview" } else { "" })
 }
 
-/// Remove only presence/constant assertions over properties already at the root.
+/// Adapt native params for discovery. The flag tells the tool description
+/// to explain presence or constant assertions removed from the root.
 pub fn input_schema(verb: Verb, mut schema: Value) -> Result<(Value, bool), SchemaError> {
     let root = schema.as_object_mut().ok_or(SchemaError(verb))?;
     if verb.takes_mode() {
@@ -233,6 +235,7 @@ pub fn input_schema(verb: Verb, mut schema: Value) -> Result<(Value, bool), Sche
         }
     }
     root.insert("type".into(), json!("object"));
+    discovery::compact(verb, &mut schema)?;
     Ok((schema, removed))
 }
 

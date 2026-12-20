@@ -19,7 +19,28 @@ mod messages {
 
     fn prepared() -> &'static PreparedToolLists {
         static PREPARED: std::sync::OnceLock<PreparedToolLists> = std::sync::OnceLock::new();
-        PREPARED.get_or_init(|| ToolList::derive(Verb::ALL).unwrap().prepare("0.0.0+test"))
+        PREPARED.get_or_init(|| {
+            let list = ToolList::derive(Verb::ALL).unwrap();
+            assert_eq!(list.tools.len(), 35);
+            list.prepare("0.0.0+test")
+        })
+    }
+
+    // Complete tools/list results before transport compression, with the same
+    // 35 tools and test identity. 2025-11-25 fell from 884,706 to 184,774 bytes.
+    #[test]
+    fn legacy_discovery_fits_in_200_000_bytes() {
+        let bytes = prepared().legacy_body.len();
+        eprintln!("2025-11-25 tools/list: {bytes} bytes");
+        assert!(bytes <= 200_000, "2025-11-25 tools/list: {bytes} bytes");
+    }
+
+    // 2026-07-28 fell from 884,853 to 184,921 bytes, including serverInfo.
+    #[test]
+    fn modern_discovery_fits_in_200_000_bytes() {
+        let bytes = prepared().modern_body.len();
+        eprintln!("2026-07-28 tools/list: {bytes} bytes");
+        assert!(bytes <= 200_000, "2026-07-28 tools/list: {bytes} bytes");
     }
 
     /// The header set a request is sent with.
@@ -823,27 +844,33 @@ mod tools {
     use serde_json::{Value, json};
 
     #[test]
-    fn every_schema_preserves_root_fields_and_validates_against_both_revisions() {
+    fn both_prepared_results_validate_and_every_input_schema_compiles() {
         let list = ToolList::derive(Verb::ALL).unwrap();
         assert_eq!(list.tools.len(), 35);
-        for revision in ["2025-11-25", "2026-07-28"] {
-            let tool_validator = official(revision, "Tool");
-            for tool in &list.tools {
-                tool_validator
-                    .validate(&serde_json::to_value(tool).unwrap())
-                    .unwrap();
-            }
-            let prepared = list.prepare("0.0.0+test");
-            let body = if revision == "2025-11-25" {
-                prepared.legacy_body
-            } else {
-                prepared.modern_body
-            };
+        let prepared = list.prepare("0.0.0+test");
+        for (revision, bytes) in [
+            ("2025-11-25", prepared.legacy_body),
+            ("2026-07-28", prepared.modern_body),
+        ] {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
             official(revision, "ListToolsResult")
-                .validate(&serde_json::from_slice(&body).unwrap())
+                .validate(&body)
                 .unwrap();
+            assert!(body.get("nextCursor").is_none());
+            let tools = body["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), list.tools.len());
+            let tool_validator = official(revision, "Tool");
+            for (tool, advertised) in list.tools.iter().zip(tools) {
+                tool_validator.validate(advertised).unwrap();
+                assert_eq!(advertised, &serde_json::to_value(tool).unwrap());
+                validator(&advertised["inputSchema"]);
+            }
         }
-        for tool in &list.tools {
+    }
+
+    #[test]
+    fn discovery_preserves_root_fields_and_reachable_constraints() {
+        for tool in ToolList::derive(Verb::ALL).unwrap().tools {
             let mut original = serde_json::to_value(tool.verb.params_schema()).unwrap();
             if tool.verb.takes_mode() {
                 original["properties"]
@@ -855,19 +882,202 @@ mod tools {
                     .unwrap()
                     .retain(|key| key != "mode");
             }
-            for key in ["properties", "required", "additionalProperties", "$defs"] {
-                assert_eq!(
-                    tool.input_schema.get(key),
-                    original.get(key),
-                    "{} {key}",
-                    tool.name
-                );
-            }
             for key in ["oneOf", "anyOf", "allOf", "not", "$schema"] {
-                assert!(tool.input_schema.get(key).is_none(), "{} {key}", tool.name);
+                original.as_object_mut().unwrap().remove(key);
             }
-            assert_eq!(tool.input_schema["type"], "object");
-            validator(&tool.input_schema);
+            original["type"] = json!("object");
+            let mut advertised = tool.input_schema.clone();
+            let native_defs = original.as_object_mut().unwrap().remove("$defs");
+            let defs = advertised.as_object_mut().unwrap().remove("$defs");
+            assert_eq!(advertised, original, "{} root", tool.name);
+
+            // Compare every reachable definition with the wire contract. This
+            // covers all operation variants, even those without a sample call.
+            let mut reached = std::collections::BTreeSet::new();
+            follow_refs(&advertised, &tool.input_schema, &mut reached);
+            let Some(Value::Object(defs)) = defs else {
+                assert!(reached.is_empty());
+                continue;
+            };
+            assert_eq!(
+                reached.len(),
+                defs.len(),
+                "{} unused definitions",
+                tool.name
+            );
+            let native_defs = native_defs.unwrap();
+            for (name, mut actual) in defs {
+                let mut expected = native_defs[&name].clone();
+                if name == "ResolvedPlan" {
+                    assert!(matches!(
+                        tool.verb,
+                        Verb::Apply | Verb::Init | Verb::VaultMigrate
+                    ));
+                    for (key, field) in expected["properties"].as_object_mut().unwrap() {
+                        if key != "plan" {
+                            *field = json!({});
+                        }
+                    }
+                    let guidance = actual["description"].as_str().unwrap();
+                    assert!(guidance.contains("preview") && guidance.contains("unchanged"));
+                }
+                // Numeric spelling rules only exist in this description.
+                if name != "AuthoredValue" {
+                    without_descriptions(&mut expected);
+                    without_descriptions(&mut actual);
+                }
+                assert_eq!(actual, expected, "{} {name}", tool.name);
+            }
+        }
+    }
+
+    // Resolve every local pointer, including branches a sample call may never exercise.
+    fn follow_refs<'a>(
+        value: &'a Value,
+        root: &'a Value,
+        reached: &mut std::collections::BTreeSet<&'a str>,
+    ) {
+        match value {
+            Value::Object(map) => {
+                if let Some(reference) = value.get("$ref").and_then(Value::as_str)
+                    && reached.insert(reference)
+                {
+                    let pointer = reference.strip_prefix('#').unwrap();
+                    let target = root
+                        .pointer(pointer)
+                        .unwrap_or_else(|| panic!("missing {reference}"));
+                    follow_refs(target, root, reached);
+                }
+                for child in map.values() {
+                    follow_refs(child, root, reached);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    follow_refs(child, root, reached);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn without_descriptions(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                if map.get("description").is_some_and(Value::is_string) {
+                    map.remove("description");
+                }
+                map.values_mut().for_each(without_descriptions);
+            }
+            Value::Array(items) => items.iter_mut().for_each(without_descriptions),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn discovery_refuses_a_missing_definition() {
+        let mut schema = json!({"properties":{"item":{"$ref":"#/$defs/Item"}}});
+        assert!(input_schema(Verb::Find, schema.clone()).is_err());
+        schema["$defs"] = json!({"Item":{"items":{"$ref":"#/$defs/Missing"}}});
+        assert!(input_schema(Verb::Find, schema).is_err());
+    }
+
+    #[test]
+    fn nested_property_names_and_literal_values_are_not_annotations() {
+        let literal = json!({"description":"a value","title":"a title"});
+        let schema = json!({
+            "properties":{"item":{"$ref":"#/$defs/Item"}},
+            "$defs":{
+                "Item":{"type":"object","properties":{
+                    "description":{"type":"integer","minimum":1,"description":"the count"},
+                    "title":{"const":literal}
+                }, "required":["description","title"],"additionalProperties":false},
+                "Unused":{"$ref":"#/$defs/Unused"}
+            }
+        });
+        let (advertised, _) = input_schema(Verb::Find, schema).unwrap();
+        assert!(advertised["$defs"].get("Unused").is_none());
+        let schema = validator(&advertised);
+        assert!(schema.is_valid(&json!({"item":{"description":1,"title":literal}})));
+        assert!(!schema.is_valid(&json!({"item":{"description":0,"title":literal}})));
+        assert!(!schema.is_valid(&json!({"item":{"description":1,"title":{}}})));
+    }
+
+    #[test]
+    fn authored_operations_validate_their_fields_and_conditions() {
+        let args = json!({"plan":{
+            "plan":"operations", "vault":{"by":"name","name":"notes"},
+            "operations":[
+                {"kind":"create_document","id":"new","fields":{"path":"a.md","content":"text"}},
+                {"kind":"set_frontmatter","requires":["new"],
+                 "fields":{"path":"b.md","field":"status","value":{"title":"a","description":[1.0]}},
+                 "conditions":[{"condition":"expected_value","path":"b.md","field":"status","expect":{"state":"absent"}}]}
+            ]
+        }});
+        for tool in ToolList::derive([Verb::Apply]).unwrap().tools {
+            let schema = validator(&tool.input_schema);
+            schema.validate(&args).unwrap();
+            for (pointer, bad) in [
+                ("/plan/plan", json!("resolved")),
+                ("/plan/plan", json!("unknown")),
+                ("/plan/operations/0/kind", json!("unknown")),
+                ("/plan/operations/0/fields", json!({"path":"a.md"})),
+                (
+                    "/plan/operations/1/fields",
+                    json!({"path":"a.md","where":[{"op":"path","glob":"*.md"}],"field":"a","value":1}),
+                ),
+                (
+                    "/plan/operations/1/conditions/0/expect",
+                    json!({"state":"present"}),
+                ),
+            ] {
+                let mut invalid = args.clone();
+                *invalid.pointer_mut(pointer).unwrap() = bad;
+                assert!(!schema.is_valid(&invalid), "{}: {invalid}", tool.name);
+            }
+        }
+    }
+
+    #[test]
+    fn resolved_plans_keep_their_tag_required_fields_and_closed_envelope() {
+        let verbs = [Verb::Apply, Verb::Init, Verb::VaultMigrate];
+        for tool in ToolList::derive(verbs).unwrap().tools {
+            let schema = validator(&tool.input_schema);
+            let mut args = json!({});
+            let key = if tool.verb == Verb::Apply {
+                "plan"
+            } else {
+                args["vault"] = json!({"by":"name","name":"notes"});
+                schema.validate(&args).unwrap();
+                "expected"
+            };
+            args[key] = json!({
+                "plan":"resolved", "vault":{"by":"name","name":"notes"},
+                "root":"00000000000000000000000000000000", "operations":[],
+                "transitions":[], "conditions":[]
+            });
+            schema.validate(&args).unwrap();
+            for field in [
+                "plan",
+                "vault",
+                "root",
+                "operations",
+                "transitions",
+                "conditions",
+            ] {
+                let mut missing = args.clone();
+                missing[key].as_object_mut().unwrap().remove(field);
+                assert!(!schema.is_valid(&missing), "{}: {missing}", tool.name);
+            }
+            for tag in ["operations", "unknown"] {
+                let mut wrong = args.clone();
+                wrong[key]["plan"] = json!(tag);
+                assert!(!schema.is_valid(&wrong), "{}: {wrong}", tool.name);
+            }
+            args[key]["extra"] = json!(true);
+            assert!(!schema.is_valid(&args), "{}: {args}", tool.name);
+            args[key] = Value::Null;
+            assert!(!schema.is_valid(&args), "{}: {args}", tool.name);
         }
     }
 
@@ -1330,7 +1540,7 @@ mod tools {
     fn derivation_cost_and_prepared_sizes() {
         let start = std::time::Instant::now();
         let list = ToolList::derive(Verb::ALL).unwrap();
-        let prepared = list.prepare("0.0.0+measurement");
+        let prepared = list.prepare("0.0.0+test");
         let elapsed = start.elapsed();
         eprintln!(
             "startup tool preparation: {elapsed:?}; tools={}; legacy_bytes={}; modern_bytes={}",

@@ -213,7 +213,7 @@ const NATIVE_ONLY: [&str; 4] = [
 ];
 
 /// The tool names the round-trip test walks: every served verb but the
-/// native-only token commands, each mode verb followed by its preview.
+/// four native-only verbs, each mode verb followed by its preview.
 fn expected_tools() -> Vec<String> {
     let mut names = Vec::new();
     for verb in Verb::ALL {
@@ -246,6 +246,108 @@ fn resolved_plan(value: &Value) -> Option<Value> {
         Value::Array(items) => items.iter().find_map(resolved_plan),
         _ => None,
     }
+}
+
+/// Pass the actual preview back through both tools. The client checks the
+/// envelope, while malformed transitions still reach the native parser.
+fn return_preview(client: &mut Client, verb: &str, arguments: Value) {
+    let tools = client.tools();
+    let schema = |name: &str| {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        validator(&tool["inputSchema"])
+    };
+    let preview = format!("{verb}_preview");
+    schema(&preview).validate(&arguments).unwrap();
+    let shown = client.call(&preview, arguments);
+    let plan = &shown["structuredContent"]["report"]["plan"];
+    assert_eq!(plan["plan"], "resolved", "{shown}");
+    let (key, args) = if verb == "apply" {
+        ("plan", json!({"plan":plan}))
+    } else {
+        ("expected", json!({"expected":plan,"vault":plan["vault"]}))
+    };
+    for (tool, outcome) in [(preview.as_str(), "previewed"), (verb, "applied")] {
+        let advertised = schema(tool);
+        let mut malformed = args.clone();
+        malformed[key]["transitions"][0] = json!({"invalid":true});
+        advertised.validate(&malformed).unwrap();
+        let refused = client.call(tool, malformed);
+        assert_eq!(refused["isError"], true, "{tool}: {refused}");
+        assert_eq!(
+            refused["structuredContent"]["error"]["detail"]["code"], "serve/bad-request",
+            "{refused}"
+        );
+
+        advertised.validate(&args).unwrap();
+        let answer = client.call(tool, args.clone());
+        let report = &answer["structuredContent"]["report"];
+        assert_eq!(report["outcome"], outcome, "{tool}: {answer}");
+        assert_eq!(&report["plan"], plan, "{tool}");
+    }
+}
+
+#[test]
+fn authored_operations_and_reviewed_plans_round_trip() {
+    let (fixture, served, port, bearer) = host("serve-mcp-plans");
+    for (name, mut client) in [
+        ("legacy", Client::legacy(port, &bearer)),
+        ("modern", Client::modern(port, &bearer)),
+    ] {
+        let root = a_vault(&fixture, name);
+        client.call(
+            "vault_register",
+            json!({"registration":{"name":name,"root":root}}),
+        );
+        let vault = json!({"by":"name","name":name});
+        return_preview(
+            &mut client,
+            "apply",
+            json!({"plan":{
+                "plan":"operations", "vault":vault, "operations":[{
+                    "kind":"create_document", "fields":{"path":"created.md","content":"# Created\n"}
+                }]
+            }}),
+        );
+        return_preview(&mut client, "init", json!({"vault":vault}));
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+// The shipped ladders have no migration steps. Use the same test step as
+// the CLI confirmation suite to get a real migration plan from the host.
+#[cfg(feature = "induced-failure")]
+#[test]
+fn reviewed_migration_round_trips() {
+    let fixture = Fixture::new("serve-mcp-migration-plan");
+    fixture.write_settings("");
+    let port = free_port();
+    let mut served = fixture.start_with(&["serve", "--port", &port.to_string()], |command| {
+        command.env("NORN_TEST_MIGRATION_LADDERS", "1");
+    });
+    assert_eq!(served.listening_port(), port);
+    let bearer = fixture.default_bearer();
+    for (name, mut client) in [
+        ("legacy", Client::legacy(port, &bearer)),
+        ("modern", Client::modern(port, &bearer)),
+    ] {
+        let root = a_vault(&fixture, name);
+        std::fs::create_dir(root.join(".norn")).unwrap();
+        std::fs::write(
+            root.join(".norn/schema.yaml"),
+            "version: 1\nfields:\n  legacy: {type: text}\n",
+        )
+        .unwrap();
+        client.call(
+            "vault_register",
+            json!({"registration":{"name":name,"root":root}}),
+        );
+        return_preview(
+            &mut client,
+            "vault_migrate",
+            json!({"vault":{"by":"name","name":name}}),
+        );
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
 }
 
 /// **MCP is enrolled.** The live tool list in each revision is exactly the

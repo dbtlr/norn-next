@@ -36,6 +36,7 @@ struct Bridge {
     /// Every stdout line seen so far.
     seen: Vec<String>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_reader: std::thread::JoinHandle<()>,
 }
 
 impl Bridge {
@@ -77,7 +78,7 @@ impl Bridge {
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let mut pipe = child.stderr.take().unwrap();
         let kept = Arc::clone(&stderr);
-        std::thread::spawn(move || {
+        let stderr_reader = std::thread::spawn(move || {
             let mut buffer = [0u8; 4096];
             while let Ok(read) = pipe.read(&mut buffer) {
                 if read == 0 {
@@ -92,6 +93,7 @@ impl Bridge {
             frames,
             seen: Vec::new(),
             stderr,
+            stderr_reader,
         }
     }
 
@@ -136,16 +138,18 @@ impl Bridge {
         String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
     }
 
-    /// The exit, once the process has ended within the answer bound.
+    /// The process can exit before the reader has collected its final diagnostic.
     fn wait(&mut self) -> ExitStatus {
         let began = Instant::now();
         loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.child.try_wait().unwrap()
+                && self.stderr_reader.is_finished()
+            {
                 return status;
             }
             assert!(
                 began.elapsed() < ANSWER_WITHIN,
-                "norn mcp did not exit; stderr: {}",
+                "timed out waiting for norn mcp to exit and stderr to drain: {}",
                 self.stderr_text()
             );
             std::thread::sleep(Duration::from_millis(20));
