@@ -912,15 +912,25 @@ identity, through the same destination, manifest writer and write path.
 
 ### The nightly lock
 
-The `nightly` entry of `scripts/release/publication-lock.json` holds nightly publication
-`locked` until Graduation. The workflow's first job runs `nightly.py lock`. While the lock
-holds, the run ends there with a summary and nothing is selected, built, signed, published
-or deleted; the job that names the signing secret never starts. `nightly.py select` and
-`nightly.py publish` also refuse at the lock (`lock/held`) before they reach the
-production destination or the signing key. Only a lock file of a known format whose
-`nightly` entry says `"open"` opens it. A lock without a `nightly` entry, or a missing,
-unreadable or newer one, keeps it locked. Opening one entry never opens the other. No
-workflow input, environment variable or option opens it.
+The `nightly` entry of `scripts/release/publication-lock.json` stays `"locked"` until
+Graduation. The workflow's first job runs `python3 scripts/release/nightly.py lock-state`.
+It expects a format 1 `norn-publication-lock` record with an explicit nightly state.
+
+| Check result | Workflow outcome |
+| --- | --- |
+| `locked` | The job succeeds with `open=false`. The summary records the intentional skip. |
+| `open` | The job succeeds with `open=true` and the publication job can start. |
+| Driver failure, missing or invalid output, or a missing, unreadable, malformed or unsupported record | The job fails with `open=false` and reports the failed check in the summary. |
+
+On a skip or failure the job that names the signing secret never starts. Nothing is
+selected, built, signed, published or deleted. To diagnose a failure, run the same
+`lock-state` command from the failed checkout. Check the driver imports and the record,
+including a missing or unknown `nightly` value. Repair the check before retrying.
+
+The publication job checks again with `nightly.py lock`, which exits zero only when
+open. `nightly.py select` and `nightly.py publish` also refuse at the lock (`lock/held`)
+before they reach the production destination or signing key. Opening one entry never
+opens the other. No workflow input, environment variable or option opens it.
 
 The Graduation change that lifts the lock, in one reviewed pull request:
 
