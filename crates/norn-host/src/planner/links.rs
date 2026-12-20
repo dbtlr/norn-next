@@ -103,10 +103,10 @@
 //! cascade respelled another link of the holder to the same address, so the
 //! two share a key ([`Kept`]). Both are read here, from the plan alone, so
 //! the planner and the applier forecast alike for every holder not yet
-//! landed. For a holder an interrupted apply already landed, its bytes cannot
-//! tell a kept link from a written one, so a re-sent plan's forecast can omit
-//! or mislabel that holder's skip advisory, while the condition entries the
-//! applier checks stay exact.
+//! landed. Where the original bytes are gone, the applier still checks the
+//! condition entries. It marks those holders incomplete and withholds
+//! advisories for the rewrite's source address and every spelling of its
+//! destination in the same syntax. Other warnings remain verifiable.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1820,6 +1820,30 @@ pub(crate) fn skip_advisory(link: LinkKey, reason: RewriteSkip) -> LinkAdvisory 
     }
 }
 
+/// Each address rewrite in the holder's final batch, authored or cascaded.
+pub(crate) fn address_rewrites(
+    operation: &Operation,
+) -> impl Iterator<Item = (&DocumentPath, LinkFamily, &str, &str)> {
+    let authored = match &operation.kind {
+        OperationKind::RewriteLink {
+            path,
+            syntax,
+            from,
+            to,
+        } => Some((path, *syntax, from.as_str(), to.as_str())),
+        _ => None,
+    };
+    let cascaded = operation.cascade.iter().map(|rewrite| {
+        (
+            &rewrite.path,
+            rewrite.syntax,
+            rewrite.from.as_str(),
+            rewrite.to.as_str(),
+        )
+    });
+    authored.into_iter().chain(cascaded)
+}
+
 /// The links a plan writes: each a link of one syntax, at one address, in
 /// one document's after-state, which a `rewrite_link` of the plan or a
 /// rewrite of one of its cascades writes — with each address a rewrite
@@ -1864,32 +1888,19 @@ impl WrittenLinks {
                 };
                 anchors.insert((file, family, address.clone(), anchor));
             }
-            let authored = match &operation.kind {
-                OperationKind::RewriteLink {
-                    path,
-                    syntax,
-                    from,
-                    to,
-                } => Some((path, *syntax, from, to)),
-                _ => None,
-            };
-            let cascaded = operation
-                .cascade
-                .iter()
-                .map(|rewrite| (&rewrite.path, rewrite.syntax, &rewrite.from, &rewrite.to));
-            for (path, syntax, from, to) in authored.into_iter().chain(cascaded) {
+            for (path, syntax, from, to) in address_rewrites(operation) {
                 if let Some(syntax) = family_name(syntax) {
                     let file = identity_of(normalizer, path);
                     let destinations = if syntax == "markdown" {
                         super::link_spelling::spelling_variants(LinkFamily::Markdown, to)
                     } else {
-                        vec![to.clone()]
+                        vec![to.to_owned()]
                     };
                     for destination in destinations {
                         rewritten
                             .entry((file.clone(), syntax, destination))
                             .or_default()
-                            .insert(from.clone());
+                            .insert(from.to_owned());
                     }
                 }
             }

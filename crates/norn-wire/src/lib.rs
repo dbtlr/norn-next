@@ -153,11 +153,11 @@
 //! targets that drifted, the [`FolderPath`]s a plan makes and removes, each
 //! [`SchemaViolation`] a force lets through, a [`LinkAdvisory`] for each link
 //! a caller should look at, and the [`FilePath`] of each file a folder move
-//! leaves behind; an
-//! applied plan with its [`ChangesetOutcome`], the
-//! [`TargetResult`] of each [`AppliedTarget`] and what it forced. An apply
-//! that ends any other
-//! way ends in a code, whose detail carries the [`RefusedCheck`]s and the
+//! leaves behind. An applied plan reports its [`ChangesetOutcome`], the
+//! [`TargetResult`] of each [`AppliedTarget`], what it forced and the link
+//! warnings it verified. Both reports name any holders whose original text
+//! was unavailable to check the rewrites. Any other outcome has a code
+//! whose detail carries the [`RefusedCheck`]s and the
 //! [`UnresolvedOperation`]s — each with its [`UnresolvedReason`] — of a
 //! refusal, the [`InterruptionCause`] of an interruption and what its force
 //! let through in what landed, or the [`PlanFault`]
@@ -404,7 +404,8 @@
 //! [`FolderPath::new`], [`FilePath::new`], the constructor on each
 //! [`RefusedCheck`], [`UnresolvedReason`], [`InterruptionCause`],
 //! [`PlanFault`], [`LinkAdvisory`] and [`ApplyReport`] variant,
-//! [`ApplyReport::with_forced`], [`Forecast::new`], [`Forecast::with_forced`],
+//! [`ApplyReport::with_forced`], [`ApplyReport::with_links`],
+//! [`Forecast::new`], [`Forecast::with_forced`],
 //! [`Forecast::with_links`], [`Forecast::with_left_behind`],
 //! [`SchemaViolation::new`], [`UnresolvedOperation::new`],
 //! [`AppliedTarget::new`], [`ApplyParams::new`], the `new` on [`SetParams`],
@@ -514,7 +515,7 @@
 //! [`MoveParams`], [`DeleteParams`], [`RewriteWikilinkParams`] and
 //! [`RepairParams`], with their changes and edits — refuse one too, since each
 //! becomes a plan and a field dropped from it would be dropped from the plan. A
-//! [`LinkKey`] inside a forecast's [`LinkAdvisory`] refuses one as well: it is
+//! [`LinkKey`] inside a [`LinkAdvisory`] refuses one as well: it is
 //! the key a plan's condition holds a link under, read as the plan reads it.
 //! A [`VaultAddress`], shared with every answer that names a vault, drops an
 //! unknown key; a plan reads it through a strict mirror and advertises it

@@ -96,7 +96,7 @@ struct Controls {
 
 /// What planning a migration came to: its preview, or every file current.
 enum Planned {
-    Previewed(Box<ResolvedPlan>, norn_wire::Forecast),
+    Previewed(Box<(ResolvedPlan, norn_wire::Forecast)>),
     Current,
 }
 
@@ -112,14 +112,19 @@ fn not_migration() -> ErrorEnvelope {
 /// or left the migration, before admitting any write.
 fn verify_expected(expected: &ResolvedPlan, planned: &Planned) -> Result<(), ErrorEnvelope> {
     let current = match planned {
-        Planned::Previewed(plan, _) if plan.as_ref() == expected => return Ok(()),
-        Planned::Previewed(plan, _) if plan.root != expected.root => {
-            return Err(ErrorEnvelope::new(
-                "the plan was resolved against another vault root",
-                ErrorDetail::root_changed(expected.root.clone(), plan.root.clone()),
-            ));
+        Planned::Previewed(preview) => {
+            let (plan, _) = preview.as_ref();
+            if plan == expected {
+                return Ok(());
+            }
+            if plan.root != expected.root {
+                return Err(ErrorEnvelope::new(
+                    "the plan was resolved against another vault root",
+                    ErrorDetail::root_changed(expected.root.clone(), plan.root.clone()),
+                ));
+            }
+            Some(plan)
         }
-        Planned::Previewed(plan, _) => Some(plan.as_ref()),
         Planned::Current => None,
     };
     for file in [ControlFile::Schema, ControlFile::Config] {
@@ -235,7 +240,7 @@ where
         }
         let (plan, forecast) = match planned {
             Planned::Current => return Ok(MigrateReport::already_current()),
-            Planned::Previewed(plan, forecast) => (*plan, forecast),
+            Planned::Previewed(preview) => *preview,
         };
         match params.mode {
             ApplyMode::Preview => Ok(MigrateReport::migrated(ApplyReport::previewed(
@@ -330,7 +335,7 @@ where
                 return Err(refused(rewrite.file, MigrationRefusal::changed()));
             }
         }
-        Ok(Planned::Previewed(Box::new(plan), forecast))
+        Ok(Planned::Previewed(Box::new((plan, forecast))))
     }
 
     /// Each control file of `name` as it stands now — its bytes and their

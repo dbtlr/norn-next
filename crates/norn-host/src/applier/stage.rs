@@ -3,7 +3,7 @@
 //! anything is published.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -27,9 +27,10 @@ use crate::derivation::{document_links, frontmatter_block};
 use crate::planner::compose::{After, Composition};
 use crate::planner::control::role_at;
 use crate::planner::lineage::Lineage;
+use crate::planner::link_spelling::spelling_variants;
 use crate::planner::links::{
-    Holding, LinkIndex, Target, change_set, entry_key, failed_address_resolutions, vouched,
-    vouched_block,
+    Holding, LinkIndex, Target, address_rewrites, change_set, entry_key,
+    failed_address_resolutions, vouched, vouched_block,
 };
 use crate::planner::view::identity_of;
 use crate::planner::view::{Body, Entry, TreeView, VaultView, wire_hash};
@@ -48,6 +49,8 @@ pub(super) struct StagedPlan {
     pub(super) targets: Vec<StagedTarget>,
     /// Every schema violation the plan's force let through.
     pub(super) forced: Vec<SchemaViolation>,
+    /// Warnings from the resolution checks, retained for a successful apply.
+    pub(super) links: CheckedLinks,
     /// Each transition's path as the store names it, by index.
     pub(super) stored: Vec<norn_store::DocumentPath>,
     /// Each content destination and the source whose before-state it needs.
@@ -209,7 +212,7 @@ pub(super) struct Checked {
     pub(super) forced: Vec<SchemaViolation>,
     /// What the plan does to the links a caller should look at, from its
     /// resolution change set computed again.
-    pub(super) links: Vec<LinkAdvisory>,
+    pub(super) links: CheckedLinks,
     units: Vec<Unit>,
     contents: Vec<Option<Written>>,
     phases: Vec<Phase>,
@@ -378,9 +381,8 @@ where
     // What the cascades left as written, matched or kept beside a link they
     // wrote, is read off the recomposition, as planning read it off its own
     // composition, so the two forecast alike for every holder not yet landed.
-    // A holder an interrupted apply already landed recomposes from stand-in
-    // bytes, so its skip advisory can be omitted or mislabelled; the limit is
-    // stated in the planner's links module.
+    // A stand-in for a missing before-state cannot establish a skip reason.
+    // CheckedLinks filters only the report, after every check has passed.
     let skipped = std::mem::take(&mut composition.skipped);
     let kept = std::mem::take(&mut composition.kept);
     drop(composition);
@@ -506,7 +508,7 @@ where
             .filter_map(|(i, state)| state.landed().then_some(i))
             .collect(),
         forced,
-        links: recomputed.advisories,
+        links: CheckedLinks::verified(recomputed.advisories, plan, &states, &lineage, normalizer),
         units,
         contents,
         phases,
@@ -514,6 +516,83 @@ where
         stored,
         pre_derived,
     })
+}
+
+/// The link warnings that preview and successful apply can substantiate.
+#[derive(Debug, Default)]
+pub(super) struct CheckedLinks {
+    pub(super) advisories: Vec<LinkAdvisory>,
+    pub(super) incomplete_holders: Option<Box<[DocumentPath]>>,
+}
+
+impl CheckedLinks {
+    fn verified(
+        mut advisories: Vec<LinkAdvisory>,
+        plan: &ResolvedPlan,
+        states: &[TargetState],
+        lineage: &Lineage,
+        normalizer: &PathNormalizer,
+    ) -> Self {
+        // Follow the original bytes to their final holder. A landed move
+        // destination can still have an intact source, and an unchanged
+        // holder still has its original bytes even when reported as found.
+        let unseen: BTreeSet<_> = plan
+            .transitions
+            .iter()
+            .zip(states)
+            .filter(|(transition, state)| state.before_unseen(transition))
+            .filter_map(|(transition, _)| {
+                lineage.landing(&identity_of(normalizer, &transition.path))
+            })
+            .collect();
+        if unseen.is_empty() {
+            return Self {
+                advisories,
+                ..Self::default()
+            };
+        }
+
+        // Without the original bytes we cannot distinguish a skipped source
+        // or a link kept at the destination from a link the rewrite wrote.
+        // A kept link's skip reason takes priority over resolution health.
+        let mut uncertain = BTreeMap::new();
+        for (path, syntax, from, to) in plan.operations.iter().flat_map(address_rewrites) {
+            let holder = identity_of(normalizer, path);
+            if unseen.contains(&holder) {
+                let keys = uncertain.entry(holder).or_insert_with(HashSet::new);
+                keys.insert((syntax, from.to_owned()));
+                keys.extend(
+                    spelling_variants(syntax, to)
+                        .into_iter()
+                        .map(|address| (syntax, address)),
+                );
+            }
+        }
+        if uncertain.is_empty() {
+            return Self {
+                advisories,
+                ..Self::default()
+            };
+        }
+        advisories.retain(|advisory| {
+            let link = advisory.link();
+            !uncertain
+                .get(&identity_of(normalizer, &link.holder))
+                .is_some_and(|keys| keys.contains(&(link.syntax, link.address.clone())))
+        });
+        let incomplete_holders = plan
+            .transitions
+            .iter()
+            .filter(|t| {
+                t.after.is_document() && uncertain.contains_key(&identity_of(normalizer, &t.path))
+            })
+            .map(|t| t.path.clone())
+            .collect();
+        Self {
+            advisories,
+            incomplete_holders: Some(incomplete_holders),
+        }
+    }
 }
 
 /// Stage every written target of the plan `checked` passed, in the order they
@@ -535,7 +614,7 @@ pub(super) fn stage(
     let Checked {
         landed: _,
         forced,
-        links: _,
+        links,
         units,
         contents,
         phases,
@@ -563,6 +642,7 @@ pub(super) fn stage(
     }
     Ok(StagedPlan {
         targets: staged,
+        links,
         forced,
         stored,
         content_dependencies: super::observe::content_dependencies(plan, &lineage, normalizer),

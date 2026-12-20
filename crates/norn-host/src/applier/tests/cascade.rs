@@ -67,7 +67,12 @@ impl Fixture {
             .expect("the plan previews");
         assert_eq!(previewed, resolution.plan);
         assert_eq!(forecast.links, resolution.forecast.links);
-        applied(self.apply(resolution.plan.clone()));
+        assert_eq!(
+            applied(self.apply(resolution.plan.clone()))
+                .links
+                .advisories,
+            forecast.links
+        );
         self.assert_store_is_a_build_from_zero();
         resolution
     }
