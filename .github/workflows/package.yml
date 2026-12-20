@@ -129,9 +129,19 @@ jobs:
           cargo build --locked -p norn --features norn-client/test-roots
           cp target/debug/norn "$RUNNER_TEMP/norn-harness"
       - name: Package and check natively
+        id: package
         run: |
+          status=0
           python3 scripts/release/build.py package --version "$VERSION" --target "$TARGET" \
-            --out "$RUNNER_TEMP/package" --harness "$RUNNER_TEMP/norn-harness" ${HOST_NETWORK:+"$HOST_NETWORK"}
+            --out "$RUNNER_TEMP/package" --harness "$RUNNER_TEMP/norn-harness" ${HOST_NETWORK:+"$HOST_NETWORK"} || status=$?
+          # Keep a failed check red and upload its diagnostics. An earlier
+          # build failure has no package receipt and cannot supply this set.
+          if test -f "$RUNNER_TEMP/package/package-receipt.json"; then
+            echo "receipt=true" >> "$GITHUB_OUTPUT"
+          else
+            exit 1
+          fi
+          exit "$status"
       - name: Summarize
         run: |
           python3 - "$RUNNER_TEMP/package/package-receipt.json" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
@@ -146,6 +156,7 @@ jobs:
               print(f"  - {reason}")
           EOF
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && steps.package.outputs.receipt == 'true' }}
         with:
           name: package-${{ matrix.target }}-${{ github.run_attempt }}
           path: |

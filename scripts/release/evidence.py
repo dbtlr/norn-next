@@ -248,7 +248,9 @@ def judge_run(directory, workflow, candidate, tree, now, refusals):
         if not ran:
             refusals.add(f"{kind}/skipped-step", f"`{name}` reports no steps")
         for step in required:
-            if ran.get(step) != "success":
+            if kind == "packages" and ran.get(step) == "failure":
+                refusals.add("packages/failed-step", f"`{name}` step `{step}` failed")
+            elif ran.get(step) != "success":
                 refusals.add(f"{kind}/skipped-step", f"`{name}` step `{step}` is {ran.get(step) or 'absent'}, "
                              "not success: its obligation was not executed")
 
@@ -424,8 +426,7 @@ def judge_soak(directory, candidate, tree, now, refusals):
 def package_facts(record):
     """Every package receipt field the verifier reads, in one place, so a rename costs one edit."""
     build_receipt = record["build_receipt"]
-    replacement = record["claims"]["fixture_replacement"]
-    return {
+    facts = {
         "product": record["product"],
         "release_origin": record["release_origin"],
         "repository_id": record["repository_id"],
@@ -437,13 +438,19 @@ def package_facts(record):
         "build_expected": build_receipt["expected"],
         "build_sha256": build_receipt["binary"]["sha256"],
         "features": build_receipt["features"],
+        "suite": record.get("suite"),
+    }
+    if record["kind"] == build.PACKAGE_FAILURE_KIND:
+        return facts
+    replacement = record["claims"]["fixture_replacement"]
+    return {
+        **facts,
         "roots": record["trust"]["roots"],
         "qualification": record["qualification"],
         "native": (record["native"]["system"], record["native"]["cpu"]),
         "production": record["claims"]["production"],
         "installed_sha256": replacement["installed_sha256"],
         "disposable_roots": replacement["disposable_roots"],
-        "suite": record.get("suite"),
     }
 
 
@@ -454,6 +461,41 @@ def precedence(version):
     if not pre:
         return numbers, (1,)
     return numbers, (0, *((0, int(part), "") if part.isdigit() else (1, 0, part) for part in pre.split(".")))
+
+
+def judge_cases(target, suite, required, refusals):
+    cases = suite.get("cases")
+    if not isinstance(cases, list):
+        cases = []
+    if suite.get("filter") is not None and (suite.get("matched") == 0 or not cases):
+        refusals.add("suite/zero-match", f"{target}: the filter {suite.get('filter')!r} matched zero cases")
+    elif not cases:
+        refusals.add("suite/zero-match", f"{target}: the suite ran zero cases")
+    elif not matches_identity(suite, matched=len(required)):
+        refusals.add("suite/invalid", f"{target}: the check did not match all {len(required)} cases")
+
+    seen = set()
+    failed = []
+    for case in cases:
+        if not isinstance(case, dict) or case.get("name") not in required:
+            refusals.add("suite/invalid", f"{target}: unrecognized case {case!r}")
+            continue
+        name, outcome = case["name"], case.get("outcome")
+        if name in seen:
+            refusals.add("suite/invalid", f"{target}: repeated case {name}")
+        seen.add(name)
+        if outcome == "unrun":
+            refusals.add("suite/unrun-case", f"{target}: the check stopped before {name}")
+        elif outcome == "skipped":
+            refusals.add("suite/skipped-case", f"{target}: required case {name} was skipped")
+        elif outcome == "failed":
+            failed.append(name)
+        elif outcome != "passed":
+            refusals.add("suite/invalid", f"{target}: invalid outcome {outcome!r} for {name}")
+    for case in required:
+        if case not in seen:
+            refusals.add("suite/missing-case", f"{target}: required case {case} did not run")
+    return sorted(failed)
 
 
 def judge_suite(facts, tree, refusals):
@@ -473,50 +515,58 @@ def judge_suite(facts, tree, refusals):
     if suite.get("name") != reference["name"]:
         refusals.add("suite/missing", f"{target}: the suite run is {suite.get('name')!r}, not {reference['name']}")
         return {"skew": None}
-    if suite.get("version") != reference["version"] or (suite.get("reference") or {}).get("suite_version") != suite.get("version"):
+    recorded = suite.get("reference")
+    if not isinstance(recorded, dict):
+        recorded = {}
+    if not matches_identity(suite, version=reference["version"]) or not matches_identity(
+            recorded, suite_version=reference["version"]):
         refusals.add("suite/moved", f"{target}: the suite ran at version {suite.get('version')!r} against a reference "
-                     f"for suite version {(suite.get('reference') or {}).get('suite_version')!r}; this tree's suite "
+                     f"for suite version {recorded.get('suite_version')!r}; this tree's suite "
                      f"is version {reference['version']}: a reference moves with its suite")
-    reference_version = (suite.get("reference") or {}).get("norn_version")
+    reference_version = recorded.get("norn_version")
     if reference_version != reference["reference_version"]:
         refusals.add("suite/moved", f"{target}: the suite ran against reference {reference_version!r}, this tree pins "
                      f"{reference['reference_version']}")
-    cases = suite.get("cases") or []
-    if suite.get("filter") is not None and (suite.get("matched") == 0 or not cases):
-        refusals.add("suite/zero-match", f"{target}: the filter {suite.get('filter')!r} matched zero cases")
-    elif not cases:
-        refusals.add("suite/zero-match", f"{target}: the suite ran zero cases")
-    outcomes = {case.get("name"): case.get("outcome") for case in cases}
-    for case in reference["cases"]:
-        if case not in outcomes:
-            refusals.add("suite/missing-case", f"{target}: required case {case} did not run")
-        elif outcomes[case] == "skipped":
-            refusals.add("suite/skipped-case", f"{target}: required case {case} was skipped")
+    failed = judge_cases(target, suite, reference["cases"], refusals)
 
-    installed = suite.get("installed") or {}
-    if installed.get("sha256") != facts["executable_sha256"] or installed.get("sha256") != facts["installed_sha256"]:
-        refusals.add("suite/identity", f"{target}: the installed binary {installed.get('sha256')} is not the "
+    installed = suite.get("installed")
+    if not isinstance(installed, dict):
+        installed = {}
+    if installed.get("identity_error"):
+        refusals.add("suite/identity", f"{target}: {installed['identity_error']}")
+    digest = installed.get("sha256")
+    if not digest:
+        refusals.add("suite/identity", f"{target}: the installed executable digest was not observed")
+    elif digest != facts["executable_sha256"] or digest != facts.get("installed_sha256", digest):
+        refusals.add("suite/identity", f"{target}: the installed binary {digest} is not the "
                      f"candidate's executable {facts['executable_sha256']}")
     expected_identity = f"{facts['version']}+{facts['commit'][:8]}"
-    if installed.get("identity") != expected_identity:
-        refusals.add("suite/identity", f"{target}: the installed binary reports {installed.get('identity')!r}, "
+    if not installed.get("identity"):
+        refusals.add("suite/identity", f"{target}: the installed build identity was not observed")
+    elif installed["identity"] != expected_identity:
+        refusals.add("suite/identity", f"{target}: the installed binary reports {installed['identity']!r}, "
                      f"not {expected_identity}")
+
+    version = installed.get("version")
+    if version is None:
+        refusals.add("suite/identity", f"{target}: the installed version was not observed, cannot judge skew")
+        return {"skew": None}
+    if build.release_class(version) is None or build.release_class(reference_version) is None:
+        refusals.add("suite/identity", f"{target}: invalid installed version {version!r} or reference "
+                     f"{reference_version!r}, cannot judge skew")
+        return {"skew": None}
+    if version != facts["version"]:
+        refusals.add("suite/identity", f"{target}: installed version {version!r} differs from {facts['version']!r}")
+    ahead = precedence(version) > precedence(reference_version)
     skew = None
-    try:
-        ahead = precedence(installed.get("version") or "") > precedence(reference_version or "")
-    except ValueError:
-        ahead = False
-        refusals.add("suite/identity", f"{target}: the installed version {installed.get('version')!r} or reference "
-                     f"{reference_version!r} is not a release version")
     if ahead:
-        skew = {"target": target, "installed_version": installed.get("version"),
-                "reference_version": reference_version}
-        refusals.add("suite/skew", f"{target}: version skew: the installed binary {installed.get('version')} is ahead "
+        skew = {"target": target, "installed_version": version, "reference_version": reference_version}
+        refusals.add("suite/skew", f"{target}: version skew: the installed binary {version} is ahead "
                      f"of the suite's reference {reference_version}; refresh the reference with the suite and rerun. "
-                     "Skew is not a product regression and is never release evidence")
-    failed = sorted(case for case, outcome in outcomes.items() if outcome not in ("passed", "skipped"))
-    if failed and not ahead:
-        refusals.add("suite/regression", f"{target}: cases failed: {', '.join(map(str, failed))}")
+                     "Skew is not a product regression and is never release evidence"
+                     + (f". Cases failed under skew: {', '.join(failed)}" if failed else ""))
+    elif failed:
+        refusals.add("suite/regression", f"{target}: cases failed: {', '.join(failed)}")
     return {"skew": skew, "failed_under_skew": failed if ahead else []}
 
 
@@ -569,7 +619,9 @@ def judge_package(directory, target, name, run, candidate, release_class, tree, 
     if not isinstance(record, dict):
         refusals.add("packages/format", f"{target}: the package receipt is not an object")
         return None
-    if record.get("format") != build.PACKAGE_FORMAT or record.get("kind") != build.PACKAGE_KIND:
+    diagnostic = record.get("kind") == build.PACKAGE_FAILURE_KIND
+    if not matches_identity(record, format=build.PACKAGE_FORMAT) or (
+            record.get("kind") != build.PACKAGE_KIND and not diagnostic):
         refusals.add("packages/format", f"{target}: package receipt format {record.get('format')!r} "
                      f"{record.get('kind')!r} is not one this verifier reads")
         return None
@@ -578,6 +630,9 @@ def judge_package(directory, target, name, run, candidate, release_class, tree, 
     except (KeyError, TypeError) as error:
         refusals.add("packages/format", f"{target}: the package receipt lacks {error}")
         return None
+    if diagnostic:
+        refusals.add("packages/check-failed", f"{target}: the native package check failed")
+    before_binding = len(refusals.items)
     if not matches_identity(record.get("workflow_run"), id=run["run_id"], run_attempt=run["attempt"],
                             repository_id=tree["repository_id"], head_sha=candidate):
         refusals.add("packages/mixed-attempts", f"{target}: the package receipt does not identify repository "
@@ -594,29 +649,39 @@ def judge_package(directory, target, name, run, candidate, release_class, tree, 
         refusals.add("packages/missing-target", f"{name} holds the package for {facts['target']}, not {target}")
     if facts["commit"] != candidate or facts["build_expected"].get("commit") != candidate:
         refusals.add("packages/stale-sha", f"{target}: the package is of {facts['commit']}, not the candidate")
-    if build.release_class(facts["version"]) != release_class:
-        refusals.add("packages/class", f"{target}: version {facts['version']} is a {build.release_class(facts['version'])} "
+    kind = build.release_class(facts["version"])
+    if kind is None or facts["version"].partition("-")[0] == "0.0.0":
+        refusals.add("packages/class", f"{target}: unsupported release version {facts['version']!r}")
+    elif kind != release_class:
+        refusals.add("packages/class", f"{target}: version {facts['version']} is a {kind} "
                      f"release, not {release_class}")
     if (facts["build_expected"].get("version"), facts["build_expected"].get("target")) != (facts["version"], target) \
             or facts["build_sha256"] != facts["executable_sha256"]:
         refusals.add("packages/build-receipt", f"{target}: the build receipt is not this package's build")
-    if facts["native"] != build.TARGETS[target]:
+    if diagnostic:
+        if not matches_identity(record, **{key: tree[key] for key in ("product", "release_origin", "repository_id")}):
+            refusals.add("packages/pins", f"{target}: the diagnostic names another product or repository")
+        # Never attribute a different target's or attempt's observation to this check.
+        if len(refusals.items) != before_binding:
+            return None
+    elif facts["native"] != build.TARGETS[target]:
         refusals.add("packages/native", f"{target}: the check ran on {facts['native'][0]} {facts['native'][1]}, "
                      "not the target's own CPU and OS")
     try:
         build.check_recorded_features(facts["features"])
     except ContractError as error:
         refusals.add("packages/features", f"{target}: {error}")
-    production = facts["production"]
-    if production.get("installed_copy_unchanged") is not True or \
-            (production.get("fixture_manifest") or {}).get("code") != "install/untrusted":
-        refusals.add("packages/production-claim", f"{target}: the packaged verifier's refusal of a fixture-signed "
-                     "release is not recorded")
+    if not diagnostic:
+        production = facts["production"]
+        if production.get("installed_copy_unchanged") is not True or \
+                (production.get("fixture_manifest") or {}).get("code") != "install/untrusted":
+            refusals.add("packages/production-claim", f"{target}: the packaged verifier's refusal of a fixture-signed "
+                         "release is not recorded")
 
     archive_path = path / build.archive_name(target)
     try:
         # build.py check's own first step: the file is the one its receipt names.
-        build.receipt_names(record, archive_path)
+        build.receipt_names(record, archive_path, allow_failure=True)
         entries = build.read_archive(archive_path)
         recorded = {entry["name"]: entry["sha256"] for entry in facts["archive"]["entries"]}
         actual = {entry: None if data is None else build.hashlib.sha256(data).hexdigest()
@@ -629,6 +694,8 @@ def judge_package(directory, target, name, run, candidate, release_class, tree, 
     except (ContractError, OSError, tarfile.TarError) as error:
         refusals.add("packages/replaced-archive", f"{target}: the archive is not the receipt's bytes: {error}")
     suite = judge_suite(facts, tree, refusals)
+    if diagnostic:
+        return {"suite": suite, "archive": None}
     return {"facts": facts, "suite": suite, "archive": {
         "artifact_name": name, "artifact_id": run["artifacts"][name]["id"],
         "receipt_sha256": build.hashlib.sha256(receipt).hexdigest(),
@@ -646,7 +713,7 @@ def judge_packages(directory, candidate, release_class, tree, now, refusals):
     names = package_names(run["attempt"])
     judged = {target: judge_package(directory, target, name, run, candidate, release_class, tree, refusals)
               for target, name in names.items()}
-    present = {target: item for target, item in judged.items() if item is not None}
+    present = {target: item for target, item in judged.items() if item and item["archive"] is not None}
     pins = ("product", "release_origin", "repository_id")
     for field in pins:
         values = {target: item["facts"][field] for target, item in present.items()}
@@ -655,7 +722,7 @@ def judge_packages(directory, candidate, release_class, tree, now, refusals):
         for target, value in values.items():
             if value != tree[field]:
                 refusals.add("packages/pins", f"{target}: {field} {value!r} is not the tree's {tree[field]!r}")
-    versions = {item["facts"]["version"] for item in present.values()}
+    versions = {item["facts"]["version"] for item in present.values() if isinstance(item["facts"]["version"], str)}
     if len(versions) > 1:
         refusals.add("packages/disagree", f"the packages disagree on the version: {sorted(versions)}")
     tree_roots = sorted(json.dumps(root, sort_keys=True) for root in tree["roots"])
@@ -673,7 +740,7 @@ def judge_packages(directory, candidate, release_class, tree, now, refusals):
             if item["facts"]["qualification"].get("qualified") is not True:
                 refusals.add("trust/receipt", f"{target}: the package receipt recorded no qualification")
     archives = {target: item["archive"] for target, item in present.items()}
-    skew = [item["suite"]["skew"] for item in present.values() if item["suite"]["skew"]]
+    skew = [item["suite"]["skew"] for item in judged.values() if item and item["suite"]["skew"]]
     return {"repository_id": run["repository_id"], "run_id": run["run_id"], "attempt": run["attempt"],
             "expires_at": earliest(run, names.values()), "archives": archives}, skew
 

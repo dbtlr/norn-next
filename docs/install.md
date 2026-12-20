@@ -22,7 +22,7 @@ sh scripts/release/install.sh --bin-dir "$HOME/tools/bin"
 
 | Option | Effect |
 |---|---|
-| `--version VERSION` | Install exactly this release. Without it, the installer resolves the latest stable release at the release origin. A version with `-nightly.` is a nightly. |
+| `--version VERSION` | Install exactly this release. Without it, the installer resolves the latest stable release at the release origin. A nightly version starts its prerelease with the identifier `nightly` followed by at least one more identifier, as in `0.50.0-nightly.20261219.1`. |
 | `--bin-dir DIR` | Install `norn` into `DIR`. The default is `~/.local/bin`. A missing directory is created. |
 | `--github-actions` | Append `DIR` to the file `GITHUB_PATH` names, so later workflow steps find this copy. |
 | `--replace-unmanaged` | Replace a `norn` at the destination that has no matching receipt. |

@@ -290,6 +290,15 @@ can remain listed. They supply neither files nor expiry dates. Use a fresh
 `packages/` directory each time. If a download stops partway through, fetch the
 whole set again in a new directory.
 
+A completed, failed package run can still explain a refusal. If the run,
+jobs and artifact identities check out, `fetch_packages.py` downloads the
+available target artifacts from that attempt and **exits 1**. Promotion stops.
+To diagnose the failure, run the corresponding `evidence.py` command above
+separately on that directory, even after the failed fetch. Check the target's
+`suite` in `package-receipt.json` alongside the job log. An earlier build
+failure can leave a target without any receipt. Never substitute another
+attempt's result.
+
 The report is JSON on stdout, `"format": 1` and `"kind": "norn-release-evidence"`.
 A later format adds fields and does not change what an existing field means. Each
 refusal has a `code` and a `message`, and each also prints on stderr. The command
@@ -350,9 +359,10 @@ evidence. Nothing else carries over.
 | `*/repository`, `*/workflow`, `*/event` | The run is not this repository's own run of that workflow, or a pull request run. Use a scheduled or dispatched run in the rewrite repository. |
 | `packages/replaced-archive` | The archive bytes are not the receipt's. Download the artifact again. Never repair or rebuild an archive into place: package the candidate again. |
 | `packages/pins`, `packages/disagree`, `packages/class`, `packages/native`, `packages/features`, `packages/build-receipt`, `packages/production-claim` | The packages are not one candidate's release. Package the candidate again with one dispatch of `package.yml`. |
+| `packages/failed-step`, `packages/check-failed` | Inspect the failed case in the target's diagnostic receipt and the job log. Check for skew and identity errors before treating the failure as a regression. Rerun all jobs after resolving it. |
 | `suite/skew` | Version skew, not a product regression. Refresh the reference with the suite (see [the package suite](release.md#the-package-suite-and-its-reference)), then package and verify again. |
-| `suite/identity` | The suite ran another executable. Package the candidate again and find why the installed copy differed. |
-| `suite/missing`, `suite/missing-case`, `suite/skipped-case`, `suite/zero-match`, `suite/moved`, `suite/regression` | The suite did not run in full against its reference, or a case failed. Package again from a tree whose suite and reference agree. |
+| `suite/identity` | Check which digest, build identity or version was missing or differed. If the version was unavailable, the verifier cannot judge skew. Resolve the cause and package again. |
+| `suite/missing`, `suite/missing-case`, `suite/unrun-case`, `suite/skipped-case`, `suite/invalid`, `suite/zero-match`, `suite/moved`, `suite/regression` | The suite did not run in full against its reference, or a case failed. Package again from a tree whose suite and reference agree. |
 | `trust/*` | The production roots are missing, shared, unapproved or a fixture. Only the release owner can provision them ([trust roots](release.md#trust-roots)). Until then every real candidate is refused with the missing production root, which is the expected result. |
 
 ### Release packages
@@ -364,8 +374,10 @@ CPU, then builds the fixture harness and runs
 `scripts/release/build.py package` for its target. It uploads
 `package-<target>-<attempt>` holding the archive, `receipt.json` and `package-receipt.json`. The
 [package check](release.md#the-package-check) runs inside that command, so a job that
-passes has executed every exercise and negative check on its platform. A cross build is
-never used.
+passes has executed every exercise and negative check on its platform. If the
+check fails, the job stays red and uploads the same three files with a
+[diagnostic receipt](release.md#the-package-suite-and-its-reference). Other
+targets continue independently. A cross build is never used.
 
 Choosing **Re-run all jobs** can qualify a new attempt. A partial retry cannot, even with a green
 rollup. Each package receipt must identify the same repository, candidate, run

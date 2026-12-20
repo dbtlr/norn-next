@@ -292,6 +292,25 @@ last checked against. The suite version and the reference move together in
 and `PACKAGE_CASES`). A change to a case or an expected answer raises the suite
 version in the same change.
 
+If the native check fails, `build.py package` exits nonzero and writes a
+diagnostic `package-receipt.json` with `"format": 1` and
+`"kind": "norn-package-failure"`. It retains the target, build receipt,
+archive and executable digests, hosted run identity and suite reference.
+The suite records the unpacked executable's digest and its own `--version`
+observations as they become available. An `installed.identity_error` records
+a failed identity check, including a mismatch in an installed or updated copy.
+The driver never fills a missing observation from the requested version.
+A failed check makes no trust or installation claims and cannot qualify,
+even if the workflow metadata says success.
+The completed receipt and suite versions are unchanged. To replace old
+evidence that lacks diagnostics, dispatch the current workflow again.
+
+The suite stops at the first failure. Earlier cases are `passed`, the case
+that stopped the check is `failed`, and later cases are `unrun`. If the
+check stops before the first case, all cases are `unrun`. A missing case
+has no record at all. A repeat `build.py check` against a completed receipt
+prints the new suite on failure and leaves the original receipt intact.
+
 The [release evidence verifier](ci.md#verify-a-release-candidate) judges the
 suite result of each package against the candidate's own tree, with three
 separate findings:
@@ -312,7 +331,8 @@ separate findings:
   nightly is refused with `suite/skew`.
 - **Identity failure.** The installed copy's digest is not the candidate
   executable's, or it reports another build identity. This is reported whether
-  or not the version is skewed.
+  or not the version is skewed. If the version was never observed, the
+  verifier reports the gap and makes no skew or regression judgment.
 - **Incomplete run.** A missing suite result, a required case that did not run or
   was skipped, a filter that matched zero cases, or a suite version or reference
   that is not the tree's (a moved suite). Each is its own refusal.
@@ -432,8 +452,8 @@ archive norn-aarch64-unknown-linux-musl.tar.xz 5046272 <sha256>
 | `product` | Always `norn`. |
 | `origin` | Always `https://github.com/dbtlr/norn/releases`. |
 | `repository-id` | The immutable GitHub repository ID of the rewrite, `1314137500`. It is pinned apart from the repository name, which changes when the rewrite takes over the release address. The legacy repository's ID, `1242282804`, is always refused. |
-| `class` | `stable` or `nightly`. The class decides which signing identity is valid. A stable version has no prerelease; a nightly version is a `-nightly.` prerelease. |
-| `version` | `MAJOR.MINOR.PATCH[-PRE]`, without build metadata. |
+| `class` | `stable` or `nightly`. The class decides which signing identity is valid. A stable version has no prerelease. A nightly prerelease starts with the identifier `nightly` followed by at least one more identifier. The package driver and verifier reject other prereleases, including `-nightly` alone and `-rc-nightly.1`. |
+| `version` | `MAJOR.MINOR.PATCH[-PRE]`, without build metadata. Prerelease identifiers are nonempty ASCII letters, digits or hyphens separated by dots. Numeric components and numeric identifiers fit in unsigned 64 bits and have no leading zeros. |
 | `tag` | The immutable tag, `v<version>`. |
 | `source` | The full 40-digit source commit. |
 | `build` | The build identity, `<version>+<first 8 digits of source>`, as `norn --version` reports it. |
