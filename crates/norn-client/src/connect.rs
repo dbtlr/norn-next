@@ -28,10 +28,10 @@
 //! no token are absence; a listener that fails verification is a
 //! verification failure and never launches anything.
 //!
-//! **Who is displaced.** A verified host of another build that was itself
-//! auto-launched is asked to drain once, then waited out like any draining
-//! host, and a launch replaces it. An explicit host is never displaced: a
-//! mismatch with one is reported with a restart instruction.
+//! **Who is displaced.** A command allowed to launch can ask a verified
+//! auto-launched host of another build to drain once, wait it out and
+//! replace it. An explicit host is never displaced. A bridge can outlive
+//! its executable, so only its startup connection may request a drain.
 //!
 //! **What is sent again.** A request is sent once, unless its answer is
 //! explicit evidence it did not run: `serve/draining` (dial again and send it
@@ -83,13 +83,25 @@ const DRAIN_PATH: &str = "/v1/control/drain";
 /// The most launches one invocation makes, however many races it loses.
 const LAUNCHES: u32 = 4;
 
-/// Whether this invocation may start a host.
+/// What this dial may do when a host is absent or of another build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Reach {
     /// `--config` or `--port` named the endpoint: connect, never launch.
     ConnectOnly,
-    /// The channel's own endpoint: launch where no host answers.
+    /// The channel's own endpoint: launch or take over an on-demand host.
     Launch,
+    /// After bridge startup, retain launch permission but never take over.
+    BridgeReconnect { launch: bool },
+}
+
+impl Reach {
+    pub(crate) fn may_launch(self) -> bool {
+        match self {
+            Self::ConnectOnly => false,
+            Self::Launch => true,
+            Self::BridgeReconnect { launch } => launch,
+        }
+    }
 }
 
 /// Starts a host process; the seam this crate's cases launch fakes through.
@@ -248,6 +260,8 @@ pub(crate) enum Unreached {
     /// A verified host of another build, which this invocation may not or
     /// could not replace.
     Mismatch { build: String, explicit: bool },
+    /// A running bridge met another build. Restart the bridge, not the host.
+    BridgeMismatch(String),
     /// A verified host is draining, and this invocation may not wait it out
     /// or waited past the release bound.
     Draining,
@@ -387,9 +401,15 @@ impl Service {
             match result {
                 Dialed::Verified(mut verified) => {
                     let facts = verified.answer().facts();
+                    let mismatch = !facts.is_build(BuildIdentity::new(self.build));
+                    // Even if the other build is already draining, the
+                    // bridge cannot assume its own build should follow it.
+                    if mismatch && matches!(self.reach, Reach::BridgeReconnect { .. }) {
+                        return Err(Unreached::BridgeMismatch(facts.build().to_owned()));
+                    }
                     let explicit = facts.launch() == HelloLaunch::Explicit;
                     if facts.state() == HelloState::Draining {
-                        if self.reach == Reach::ConnectOnly {
+                        if !self.reach.may_launch() {
                             return Err(Unreached::Draining);
                         }
                         let since = *draining_since.get_or_insert(now);
@@ -400,7 +420,7 @@ impl Service {
                         self.pause().await?;
                         continue;
                     }
-                    if !facts.is_build(BuildIdentity::new(self.build)) {
+                    if mismatch {
                         let build = facts.build().to_owned();
                         if self.reach == Reach::Launch && !explicit && !self.drained_stale {
                             self.drained_stale = true;
@@ -417,11 +437,11 @@ impl Service {
                     self.launch_by = None;
                     return Ok(*verified);
                 }
-                Dialed::Absent(HelloFailure::NoToken) if self.reach == Reach::ConnectOnly => {
+                Dialed::Absent(HelloFailure::NoToken) if !self.reach.may_launch() => {
                     return Err(self.knock(now + bound).await);
                 }
                 Dialed::Absent(failure) => {
-                    if self.reach == Reach::ConnectOnly {
+                    if !self.reach.may_launch() {
                         return Err(Unreached::Absent(failure));
                     }
                     self.await_launch().await?;
@@ -712,7 +732,7 @@ impl Connection {
             let now = Instant::now();
             match error.code() {
                 // Nothing ran; the next host may run it.
-                ReasonCode::ServeDraining if self.service.reach == Reach::Launch => {
+                ReasonCode::ServeDraining if self.service.reach.may_launch() => {
                     self.service.count(|c| c.draining_redials += 1);
                     checking = None;
                     let stalls = progress.stalls_at(pace.stall);

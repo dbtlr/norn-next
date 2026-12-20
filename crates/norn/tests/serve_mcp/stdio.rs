@@ -11,6 +11,9 @@
 //! never presented again, and a host the bridge launched reaped once it has
 //! exited.
 
+#[path = "stdio_takeover.rs"]
+mod takeover;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -26,7 +29,7 @@ use super::*;
 /// Long enough for a debug build to forward a message and answer.
 const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 
-/// A running `norn --port PORT mcp`, its three streams on pipes.
+/// A running `norn mcp`, its three streams on pipes.
 struct Bridge {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -46,10 +49,15 @@ impl Bridge {
 
     /// A running `norn ARGS`, its three streams on pipes.
     fn start_with(fixture: &Fixture, args: &[&str]) -> Bridge {
+        Self::start_as(fixture, args, None)
+    }
+
+    fn start_as(fixture: &Fixture, args: &[&str], build: Option<&str>) -> Bridge {
         let mut child = Command::new(&fixture.binary)
             .args(args)
             .env_clear()
             .envs(fixture.sandbox.environment())
+            .envs(build.map(|identity| ("NORN_TEST_BUILD_IDENTITY", identity)))
             .current_dir(fixture.sandbox.work_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
