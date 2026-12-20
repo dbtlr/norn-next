@@ -201,6 +201,10 @@ class TrustTests(unittest.TestCase):
         pins = build.trust_pins(build.TRUST)
         self.assertEqual(sorted(pins), sorted(build.TRUST_FILES))
         self.assertFalse(set(pins["stable.allowed_signers"]) & set(pins["nightly.allowed_signers"]))
+        compiled = build.compiled_fingerprints(build.POLICY.read_text())
+        for label, name in (("stable", "stable.allowed_signers"), ("nightly", "nightly.allowed_signers"),
+                            ("revoked", "revoked_keys")):
+            self.assertCountEqual(compiled[label], [build.fingerprint(key) for key in pins[name]], msg=label)
 
     def test_pinned_keys_are_read_without_comments(self):
         key = 'norn-stable namespaces="norn-release-manifest" ssh-ed25519 AAAAstable owner\n'
@@ -511,13 +515,12 @@ class QualificationTests(unittest.TestCase):
         return {"stable": [build.fingerprint(self.STABLE)] if self.STABLE in keys else [],
                 "nightly": [build.fingerprint(self.NIGHTLY)] if self.NIGHTLY in keys else [], "revoked": []}
 
-    def test_todays_empty_production_roots_refuse_qualification_with_the_missing_root(self):
-        roots = build.trust_roots(build.TRUST)
-        compiled = build.compiled_fingerprints(build.POLICY.read_text())
-        verdict = build.qualification(roots, compiled)
+    def test_empty_production_roots_refuse_qualification_for_both_classes(self):
+        verdict = build.qualification(self.roots(stable=None, nightly=None), self.compiled())
         self.assertFalse(verdict["qualified"])
-        self.assertIn("missing production root: no stable signing root is pinned", verdict["refusals"])
-        self.assertIn("missing production root: no nightly signing root is pinned", verdict["refusals"])
+        self.assertEqual(verdict["refusals"], [
+            "missing production root: no stable signing root is pinned",
+            "missing production root: no nightly signing root is pinned"])
 
     def test_reviewed_production_roots_qualify(self):
         verdict = build.qualification(self.roots(), self.compiled(self.STABLE, self.NIGHTLY))

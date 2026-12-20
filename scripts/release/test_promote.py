@@ -219,7 +219,7 @@ class EvidenceTests(Fixture):
         self.assert_nothing_written()
 
     def test_an_unqualified_candidate_is_refused(self):
-        tree = fixtures.todays_tree()
+        tree = fixtures.without_roots(self.tree)
         fixtures.Candidate(self.base / "unqualified", tree)
         shutil.rmtree(self.base / "evidence")
         (self.base / "unqualified").rename(self.base / "evidence")
