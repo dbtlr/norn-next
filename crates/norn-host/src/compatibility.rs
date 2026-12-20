@@ -448,7 +448,7 @@ fn unreadable(subject: &str, path: &Path, error: &str) -> CheckFinding {
         ),
     )
     .at(path_text(path))
-    .remedy("restore read access to the data directory, then check again")
+    .remedy("make sure the database files are complete and readable, then check again")
 }
 
 fn path_text(path: &Path) -> String {

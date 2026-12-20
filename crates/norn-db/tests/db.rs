@@ -854,26 +854,30 @@ mod ceremony {
         );
     }
 
-    /// The files a crashed writer leaves (a write-ahead log and a
-    /// shared-memory file no connection holds) are read where they stand:
-    /// the inspection judges the database and leaves every byte, the
-    /// shared-memory file's included, as it found them.
-    #[test]
-    #[allow(clippy::disallowed_methods)] // Harness scaffolding: copying a live writer's files out of band, as a crash leaves them.
-    fn an_at_rest_inspection_leaves_a_crashed_writers_files_unchanged() {
-        let live = Scratch::new("at-rest-live");
-        let crashed = Scratch::new("at-rest-crashed");
-        let source = live.database();
-        let database = crashed.database();
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: copy selected files while the writer holds them.
+    fn copy_files(source: &Path, database: &Path, suffixes: &[&str]) {
         std::fs::create_dir_all(database.parent().unwrap()).unwrap();
-        let (connection, _) = open(&source, Answer::Keep).expect("a first open");
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in suffixes {
             let mut from = source.as_os_str().to_os_string();
             from.push(suffix);
             let mut to = database.as_os_str().to_os_string();
             to.push(suffix);
             std::fs::copy(PathBuf::from(from), PathBuf::from(to)).expect("a live writer's file");
         }
+    }
+
+    /// The files a crashed writer leaves (a write-ahead log and a
+    /// shared-memory file no connection holds) are read where they stand:
+    /// the inspection judges the database and leaves every byte, the
+    /// shared-memory file's included, as it found them.
+    #[test]
+    fn an_at_rest_inspection_leaves_a_crashed_writers_files_unchanged() {
+        let live = Scratch::new("at-rest-live");
+        let crashed = Scratch::new("at-rest-crashed");
+        let source = live.database();
+        let database = crashed.database();
+        let (connection, _) = open(&source, Answer::Keep).expect("a first open");
+        copy_files(&source, &database, &["", "-wal", "-shm"]);
         drop(connection);
         let before = files_at(&database);
         assert!(
@@ -889,6 +893,71 @@ mod ceremony {
             files_at(&database),
             before,
             "an inspection rewrote a crashed writer's files"
+        );
+    }
+
+    #[test]
+    fn an_at_rest_inspection_accepts_an_empty_log_with_or_without_shared_memory() {
+        let live = Scratch::new("at-rest-empty-log");
+        let source = live.database();
+        let (connection, _) = open(&source, Answer::Keep).unwrap();
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        let inspect = |path: &Path| {
+            norn_db::inspect_at_rest(path, &schema(), &TrialClient::new(Answer::Keep)).unwrap()
+        };
+        assert_eq!(inspect(&source), norn_db::AtRest::Kept);
+        for suffixes in [&["", "-wal", "-shm"][..], &["", "-wal"]] {
+            let copy = Scratch::new("at-rest-empty-copy");
+            let database = copy.database();
+            copy_files(&source, &database, suffixes);
+            let before = files_at(&database);
+            assert_eq!(before[1].as_deref(), Some(&[][..]));
+            assert_eq!(inspect(&database), norn_db::AtRest::Kept);
+            assert_eq!(files_at(&database), before);
+        }
+    }
+
+    /// An inspection must not let SQLite create a missing write-ahead log,
+    /// even when the main file holds the entire schema.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: check for an unexpected log.
+    fn an_at_rest_inspection_refuses_shared_memory_without_a_log() {
+        let live = Scratch::new("at-rest-live");
+        let copy = Scratch::new("at-rest-missing-log");
+        let source = live.database();
+        let database = copy.database();
+        let (connection, _) = open(&source, Answer::Keep).unwrap();
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        copy_files(&source, &database, &["", "-shm"]);
+        drop(connection);
+
+        let before = files_at(&database);
+        assert!(before[0].is_some() && before[1].is_none() && before[2].is_some());
+        for _ in 0..2 {
+            let result =
+                norn_db::inspect_at_rest(&database, &schema(), &TrialClient::new(Answer::Keep));
+            assert!(
+                !database.with_extension("sqlite3-wal").exists(),
+                "{result:?}"
+            );
+            assert_eq!(files_at(&database), before);
+            let Err(TrialError::Db(DbError::Lifecycle { path, message, .. })) = result else {
+                panic!("expected an incomplete pair to block inspection: {result:?}");
+            };
+            assert_eq!(path, database);
+            assert!(
+                message.contains("shared-memory file") && message.contains("no write-ahead log"),
+                "{message}"
+            );
+            assert!(message.contains("restore a complete copy"), "{message}");
+        }
+        assert_eq!(
+            open(&database, Answer::Keep).unwrap().1,
+            OpenOutcome::Reused
         );
     }
 

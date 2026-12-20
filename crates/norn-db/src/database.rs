@@ -1077,10 +1077,10 @@ pub fn remove_database(path: &Path) -> Result<(), DbError> {
 /// never written: a host serving the database is joined as a reader, and the
 /// remnant a crashed host left, which no connection holds, is read through a
 /// wal-index SQLite builds in memory instead of rebuilding it into the file.
-/// A write-ahead log with content and no
-/// shared-memory file is a crash remnant only a writable open recovers, and
-/// reading the main file alone would miss what it holds, so it is refused
-/// rather than misread.
+/// Refuse shared memory without a log before opening SQLite: even with
+/// `readonly_shm`, it would create the missing log. An existing empty log
+/// needs no such write. Conversely, a nonempty log without shared memory
+/// needs a writable open to recover its pages, so refuse that case too.
 ///
 /// The connection is sealed as every read-only connection is: it can only
 /// read rows.
@@ -1110,16 +1110,23 @@ pub(crate) fn connect_at_rest(path: &Path) -> Result<Option<Connection>, DbError
     };
     let shared = present("-shm")?;
     let log = present("-wal")?;
-    let uri = if shared.is_some() {
-        format!("{}?readonly_shm=1", uri_filename(path))
-    } else if log.is_some_and(|bytes| bytes > 0) {
-        return Err(lifecycle(
-            "the database has a write-ahead log and no shared-memory file, which only a \
-             writable open recovers"
-                .into(),
-        ));
-    } else {
-        format!("{}?immutable=1", uri_filename(path))
+    let uri = match (shared, log) {
+        (Some(_), None) => {
+            return Err(lifecycle(
+                "the database has a shared-memory file (-shm) but no write-ahead log (-wal). \
+                 To recover, restore a complete copy taken after a clean shutdown"
+                    .into(),
+            ));
+        }
+        (Some(_), Some(_)) => format!("{}?readonly_shm=1", uri_filename(path)),
+        (None, None | Some(0)) => format!("{}?immutable=1", uri_filename(path)),
+        (None, Some(_)) => {
+            return Err(lifecycle(
+                "the database has a write-ahead log and no shared-memory file, which only a \
+                 writable open recovers"
+                    .into(),
+            ));
+        }
     };
     let connection =
         Connection::open_with_flags(uri, READ_ONLY_FLAGS.union(OpenFlags::SQLITE_OPEN_URI))
