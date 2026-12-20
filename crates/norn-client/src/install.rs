@@ -56,8 +56,8 @@
 //! at the destination, with this process's environment and its `--config`
 //! and `--port`.
 
-use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
@@ -96,6 +96,9 @@ const ARCHIVE_ENTRIES: [&str; 7] = [
     "completions/_norn",
     "completions/norn.fish",
 ];
+
+/// The package check's uncompressed bound, for every member.
+const ENTRY_MAX_BYTES: u64 = 128 << 20;
 
 /// The variable a GitHub Actions step appends a `PATH` directory to.
 const GITHUB_PATH: &str = "GITHUB_PATH";
@@ -502,40 +505,57 @@ pub(crate) struct Ran {
     pub(crate) stderr: Vec<u8>,
 }
 
-/// Run `program` with `args`, feeding `input` on stdin, and collect its exit
-/// and both streams. Fails only when the process cannot be started or waited
-/// for.
-pub(crate) fn run<A: AsRef<OsStr>>(
-    program: impl AsRef<OsStr>,
-    args: impl IntoIterator<Item = A>,
-    input: &[u8],
-) -> std::io::Result<Ran> {
-    let mut child = Process::new(program)
-        .args(args)
+/// Read one byte past the bound to detect excess even if the child does
+/// not know the length in advance. Close its pipe and reap it on refusal.
+pub(crate) fn run(command: &mut Process, input: &[u8], limit: u64) -> io::Result<Ran> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
-    let bytes = input.to_vec();
-    // A child that stops reading early ends the feed; its exit says why.
-    let feeder = std::thread::spawn(move || {
-        let _ = stdin.write_all(&bytes);
-    });
-    let output = child.wait_with_output();
-    let _ = feeder.join();
-    let output = output?;
-    Ok(Ran {
-        code: output.status.code(),
-        stdout: output.stdout,
-        stderr: output.stderr,
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    std::thread::scope(|scope| {
+        // Feed and drain concurrently: tar may fill either pipe before it
+        // finishes reading the archive. An early exit ends the feed.
+        scope.spawn(move || {
+            let _ = stdin.write_all(input);
+        });
+        let diagnostics = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stderr.read_to_end(&mut bytes).map(|_| bytes)
+        });
+        let mut bytes = Vec::new();
+        let read = stdout.take(limit.saturating_add(1)).read_to_end(&mut bytes);
+        if read.is_err() || bytes.len() as u64 > limit {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        read?;
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("output exceeds {limit} bytes"),
+            ));
+        }
+        Ok(Ran {
+            code: status.code(),
+            stdout: bytes,
+            stderr: diagnostics.join().expect("reading diagnostics")?,
+        })
     })
 }
 
 /// Run the system `tar` over `archive` with `args`, feeding the bytes on
 /// stdin, and return its stdout.
-fn tar(archive: &[u8], args: &[&str]) -> Result<Vec<u8>, String> {
-    let ran = run("tar", args, archive).map_err(|error| format!("cannot run tar: {error}"))?;
+fn tar(archive: &[u8], args: &[&str], limit: u64) -> Result<Vec<u8>, String> {
+    let ran = run(
+        Process::new("tar").env("LC_ALL", "C").args(args),
+        archive,
+        limit,
+    )
+    .map_err(|error| format!("cannot run tar: {error}"))?;
     if ran.code == Some(0) {
         Ok(ran.stdout)
     } else {
@@ -550,11 +570,27 @@ fn tar(archive: &[u8], args: &[&str]) -> Result<Vec<u8>, String> {
 /// and the completions directory only, each once, with the executable
 /// present. Links, other names, traversal and duplicates refuse.
 fn checked_entries(archive: &[u8]) -> Result<(), String> {
-    let listing = tar(archive, &["-tvJf", "-"])?;
+    // The seven permitted names and their numeric headers fit in 1 KiB.
+    let listing = tar(archive, &["--numeric-owner", "-tvJf", "-"], 64 * 1024)?;
     let listing = String::from_utf8_lossy(&listing);
     let mut seen = Vec::new();
     for line in listing.lines().filter(|line| !line.trim().is_empty()) {
-        let name = line.split_whitespace().last().unwrap_or_default();
+        // Numeric owners and the C locale fix the fields. GNU tar gives
+        // uid/gid, size, date, time. bsdtar gives links, uid, gid, size,
+        // month, day, time or year. Every allowed name is one word.
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        let (size, name) = match fields.as_slice() {
+            [_, owner, size, _, _, name] if owner.contains('/') => (*size, *name),
+            [_, links, _, _, size, _, _, _, name] if !links.contains('/') => (*size, *name),
+            _ => return Err(format!("cannot read the archive entry: {line}")),
+        };
+        if !size.bytes().all(|b| b.is_ascii_digit())
+            || !matches!(size.parse::<u64>(), Ok(n) if n <= ENTRY_MAX_BYTES)
+        {
+            return Err(format!(
+                "the archive's {name} must have a size of at most {ENTRY_MAX_BYTES} bytes"
+            ));
+        }
         let kind = line.chars().next().unwrap_or('?');
         let expected = if name.ends_with('/') { 'd' } else { '-' };
         if !ARCHIVE_ENTRIES.contains(&name) || kind != expected {
@@ -620,15 +656,23 @@ pub(super) fn command(
         })
 }
 
-/// The release files the options name, read whole once: the archive bytes
-/// authenticated are the bytes extracted.
-async fn read_release(path: &Path, what: &str) -> Result<Vec<u8>, Error> {
-    tokio::fs::read(path).await.map_err(|error| {
+/// Read once, so the archive bytes authenticated are the bytes extracted.
+/// Keep one extra byte for the verifier to distinguish excess from EOF.
+async fn read_release(path: &Path, what: &str, limit: u64) -> Result<Vec<u8>, Error> {
+    use tokio::io::AsyncReadExt;
+    let failed = |error| {
         usage(literal(&format!(
             "Cannot read the {what} {}: {error}",
             path.display()
         )))
-    })
+    };
+    let file = tokio::fs::File::open(path).await.map_err(failed)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(failed)?;
+    Ok(bytes)
 }
 
 /// What the options select, checked before any file is read.
@@ -751,6 +795,15 @@ impl Core<'_> {
         )
     }
 
+    pub(crate) fn untrusted(&self, message: impl std::fmt::Display) -> Error {
+        self.refuse(
+            10,
+            "untrusted",
+            &format!("The release was not authenticated, and nothing was installed: {message}"),
+            None::<()>,
+        )
+    }
+
     /// The refusal for installation state that cannot be read or written.
     pub(crate) fn state(&self, dirs: &ConfigDirs, error: &norn_config::ConfigError) -> Error {
         self.refuse(
@@ -837,9 +890,20 @@ async fn install(
         ),
     };
 
-    let manifest = read_release(&chosen.manifest, "manifest").await?;
-    let signature = read_release(&chosen.signature, "signature").await?;
-    let archive = read_release(&chosen.archive, "archive").await?;
+    let manifest = read_release(&chosen.manifest, "manifest", u64::MAX).await?;
+    let signature = read_release(&chosen.signature, "signature", u64::MAX).await?;
+    let policy = trust_policy().map_err(|error| core.untrusted(error))?;
+    let expectation = Expectation {
+        class: chosen.class,
+        version: chosen.version.clone(),
+        target: chosen.target,
+        minimum: None,
+    };
+    let signed = norn_trust::authenticate_manifest(&policy, &expectation, &manifest, &signature)
+        .map_err(|error| core.untrusted(error))?;
+    let length = super::release::archive_length(&signed, chosen.target)
+        .map_err(|error| core.untrusted(error))?;
+    let archive = read_release(&chosen.archive, "archive", length).await?;
     let release = ReleaseFiles {
         manifest: &manifest,
         signature: &signature,
@@ -848,11 +912,7 @@ async fn install(
         class: chosen.class,
         target: chosen.target,
     };
-    let policy = trust_policy();
-    let mut ask_origin = || match &policy {
-        Ok(policy) => latest_stable(policy, chosen.target),
-        Err(refusal) => Latest::Unverified(refusal.to_string()),
-    };
+    let mut ask_origin = || latest_stable(&policy, chosen.target);
     let consent = Consent {
         replace_unmanaged: inputs.replace_unmanaged,
         install_fresh: true,
@@ -974,15 +1034,7 @@ pub(crate) async fn put_in_place(
     mut consent: Consent<'_>,
 ) -> Result<Placed, Error> {
     // Authenticate before anything from the release is written or run.
-    let untrusted = |message: String| {
-        core.refuse(
-            10,
-            "untrusted",
-            &format!("The release was not authenticated, and nothing was installed: {message}"),
-            None::<()>,
-        )
-    };
-    let policy = trust_policy().map_err(|refusal| untrusted(refusal.to_string()))?;
+    let policy = trust_policy().map_err(|error| core.untrusted(error))?;
     let expectation = Expectation {
         class: release.class,
         version: release.version.clone(),
@@ -996,9 +1048,10 @@ pub(crate) async fn put_in_place(
         release.signature,
         release.archive,
     )
-    .map_err(|refusal| untrusted(refusal.to_string()))?;
-    checked_entries(release.archive).map_err(untrusted)?;
-    let executable = tar(release.archive, &["-xJOf", "-", "norn"]).map_err(untrusted)?;
+    .map_err(|error| core.untrusted(error))?;
+    checked_entries(release.archive).map_err(|error| core.untrusted(error))?;
+    let executable = tar(release.archive, &["-xJOf", "-", "norn"], ENTRY_MAX_BYTES)
+        .map_err(|error| core.untrusted(error))?;
     let staged = installations::stage(bin_dir, &executable[..]).map_err(|error| {
         core.refuse(
             25,
@@ -1329,7 +1382,8 @@ fn staged_check(
         .map(OsString::from)
         .collect();
     args.extend(inherited(globals));
-    let ran = run(staged, &args, &[]).map_err(|error| failed(format!("cannot run it: {error}")))?;
+    let ran = run(Process::new(staged).args(&args), &[], u64::MAX)
+        .map_err(|error| failed(format!("cannot run it: {error}")))?;
     let Ok(report) = serde_json::from_slice::<CompatibilityReport>(&ran.stdout) else {
         return Err(failed(failure_words(&ran)));
     };
@@ -1368,7 +1422,7 @@ fn staged_prepare(
         args.push(format!("--approve-regeneration={}", name.as_str()).into());
     }
     args.extend(inherited(globals));
-    let ran = match run(staged, &args, report) {
+    let ran = match run(Process::new(staged).args(&args), report, u64::MAX) {
         Ok(ran) => ran,
         Err(error) => {
             return PrepareOutcome::Unreached(format!(

@@ -596,7 +596,18 @@ async fn update(
     // The archive, then the installer's own replacement of this copy.
     let archive = found
         .archive(&source, target)
-        .map_err(|why| unreachable(&core, &why, changed))?;
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::FileTooLarge => core.refuse(
+                10,
+                "untrusted",
+                &format!(
+                    "The archive exceeds its size limit{}: {error}",
+                    unchanged(changed)
+                ),
+                None::<()>,
+            ),
+            _ => unreachable(&core, &error.to_string(), changed),
+        })?;
     let files = ReleaseFiles {
         manifest: &found.manifest_bytes,
         signature: &found.signature,

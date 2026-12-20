@@ -190,7 +190,18 @@ pub(super) fn publish_with(
         .status()
         .unwrap();
     assert!(status.success(), "tar");
-    let archive = std::fs::read(&archive_path).unwrap();
+    let release = Release {
+        dir,
+        version: version.to_owned(),
+        executable: executable.to_vec(),
+    };
+    sign_archive(&release, signer);
+    release
+}
+
+pub(super) fn sign_archive(release: &Release, signer: &Identity) {
+    let version = &release.version;
+    let archive = std::fs::read(release.archive()).unwrap();
     let class = if version.contains("-nightly.") {
         "nightly"
     } else {
@@ -203,28 +214,20 @@ pub(super) fn publish_with(
         build_of(version)
     );
     for target in TARGETS {
+        let placeholder = format!("the {target} archive\n");
         let bytes = if target == this_target() {
-            archive.clone()
+            &archive[..]
         } else {
-            format!("the {target} archive\n").into_bytes()
+            placeholder.as_bytes()
         };
         manifest.push_str(&format!(
             "archive norn-{target}.tar.xz {} {}\n",
             bytes.len(),
-            digest(&bytes)
+            digest(bytes)
         ));
     }
-    std::fs::write(dir.join("norn-release-manifest"), &manifest).unwrap();
-    std::fs::write(
-        dir.join("norn-release-manifest.sig"),
-        signer.sign(manifest.as_bytes()),
-    )
-    .unwrap();
-    Release {
-        dir,
-        version: version.to_owned(),
-        executable: executable.to_vec(),
-    }
+    std::fs::write(release.manifest(), &manifest).unwrap();
+    std::fs::write(release.signature(), signer.sign(manifest.as_bytes())).unwrap();
 }
 
 pub(super) fn publish(fixture: &Fixture, signers: &Signers, version: &str) -> Release {
@@ -1708,10 +1711,10 @@ fn a_later_github_actions_step_resolves_the_installed_copy() {
 
 /// The launcher, from a copy of its distribution with this case's pins, with
 /// a `curl` that serves the case's release directory and logs every URL.
-struct Launcher {
+pub(super) struct Launcher {
     script: PathBuf,
     stubs: PathBuf,
-    log: PathBuf,
+    pub(super) log: PathBuf,
 }
 
 impl Launcher {
@@ -1754,7 +1757,8 @@ case $url in
     "$origin/download/"*)
         file='{releases}'/${{url#"$origin/download/"}}
         [ -f "$file" ] || exit 22
-        cat "$file" > "$out" ;;
+        cat "$file" > "$out" || exit $?
+        case $file in *.tar.xz) echo received >> '{log}' ;; esac ;;
     *) exit 6 ;;
 esac
 "#,
@@ -1771,7 +1775,16 @@ esac
         }
     }
 
-    fn run(&self, fixture: &Fixture, signers: &Signers, args: &[&str], exit: i32) -> Outcome {
+    pub(super) fn run(
+        &self,
+        fixture: &Fixture,
+        signers: &Signers,
+        args: &[&str],
+        exit: i32,
+    ) -> Outcome {
+        // The stub shares the archive download's file size limit. Keep
+        // one invocation's trace so a tiny fixture can log its URLs.
+        std::fs::write(&self.log, "").unwrap();
         let path = format!(
             "{}:{}",
             self.stubs.display(),
@@ -1798,7 +1811,7 @@ esac
 /// The executable a launcher release of `version` carries: it hands its
 /// arguments to the binary under test running as the release's build, and
 /// leaves a marker whenever it runs.
-fn agent(fixture: &Fixture, marker: &Path, version: &str) -> Vec<u8> {
+pub(super) fn agent(fixture: &Fixture, marker: &Path, version: &str) -> Vec<u8> {
     format!(
         "#!/bin/sh\necho ran >> '{}'\n{BUILD_IDENTITY}='{}' exec '{}' \"$@\"\n",
         marker.display(),

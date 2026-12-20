@@ -19,8 +19,8 @@ use std::os::unix::fs::PermissionsExt;
 use norn_testkit::process::{Outcome, Run, RunStatus};
 
 use super::install_cli::{
-    BUILD_IDENTITY, Release, SOURCE, Signers, activated, build_of, install, installations, listing,
-    publish_with, refusal, registered, report, tree,
+    BUILD_IDENTITY, Launcher, Release, SOURCE, Signers, activated, agent, build_of, install,
+    installations, listing, publish_with, refusal, registered, report, sign_archive, tree,
 };
 use super::*;
 
@@ -120,6 +120,263 @@ impl Case {
     fn receipts(&self) -> String {
         std::fs::read_to_string(installations(&self.fixture)).unwrap()
     }
+}
+
+/// Try the same signed release through all three entry points. The marker
+/// catches even the launcher running the agent to ask it to install itself.
+fn refuse_archive(case: &Case, release: &Release, marker: &Path, reason: &str) -> Launcher {
+    let original = case.installed();
+    let receipts = case.receipts();
+    let bin = case.bin.to_str().unwrap();
+    let unchanged = |out: &Outcome| {
+        assert!(!marker.exists(), "the refused executable ran");
+        assert_eq!(case.installed(), original);
+        assert_eq!(case.receipts(), receipts);
+        assert!(
+            out.stderr_text().contains(reason) || out.stdout_text().contains(reason),
+            "{} {}",
+            out.stderr_text(),
+            out.stdout_text()
+        );
+    };
+
+    unchanged(&install(
+        &case.fixture,
+        &case.signers,
+        release,
+        &["--bin-dir", bin],
+        10,
+    ));
+    listing(&case.fixture, &[release]);
+    unchanged(&case.update(&[], 10));
+    let launcher = Launcher::new(&case.fixture, &case.signers, &release.version);
+    unchanged(&launcher.run(&case.fixture, &case.signers, &["--bin-dir", bin], 10));
+    launcher
+}
+
+const ARCHIVE_LIMIT: u64 = 64 << 20;
+const MEMBER_LIMIT: u64 = 128 << 20;
+
+/// Keep the real script or XZ stream as a prefix. XZ accepts zero padding
+/// in multiples of four, so the exact archive limit is still a valid XZ file.
+#[allow(clippy::disallowed_types)] // Sparse files inside the disposable release.
+fn pad_to(path: &Path, length: u64) {
+    std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap()
+        .set_len(length)
+        .unwrap();
+}
+
+#[test]
+fn an_oversized_member_refuses_the_whole_release_before_the_agent_runs() {
+    let case = Case::new("oversized-member");
+    case.install(&case.release("0.51.0"));
+    let marker = case.fixture.sandbox.work_dir().join("ran");
+    // The fixture sorts names, so norn.1 also checks a member that comes
+    // after the executable.
+    for (version, name) in [
+        ("0.52.0", "LICENSE"),
+        ("0.53.0", "norn"),
+        ("0.54.0", "norn.1"),
+    ] {
+        let release = publish_with(
+            &case.fixture,
+            &case.signers.stable,
+            version,
+            &agent(&case.fixture, &marker, version),
+            |dir| pad_to(&dir.join(name), MEMBER_LIMIT + 1),
+        );
+        refuse_archive(&case, &release, &marker, "134217728");
+    }
+}
+
+#[test]
+fn both_archive_limits_are_inclusive_for_install_bootstrap_and_update() {
+    let case = Case::new("archive-at-limits");
+    case.install(&case.release("0.51.0"));
+    let version = "0.52.0";
+    let release = publish_with(
+        &case.fixture,
+        &case.signers.stable,
+        version,
+        &updater(&case.fixture, version),
+        |dir| pad_to(&dir.join("norn.1"), MEMBER_LIMIT),
+    );
+    pad_to(&release.archive(), ARCHIVE_LIMIT);
+    sign_archive(&release, &case.signers.stable);
+    listing(&case.fixture, &[&release]);
+    assert_eq!(report(&case.update(&[], 0))["outcome"], "updated");
+    assert_eq!(case.installed(), release.executable);
+    let launcher = Launcher::new(&case.fixture, &case.signers, version);
+    let bin = case.fixture.sandbox.work_dir().join("bootstrap");
+    launcher.run(
+        &case.fixture,
+        &case.signers,
+        &["--bin-dir", bin.to_str().unwrap()],
+        0,
+    );
+    assert_eq!(std::fs::read(bin.join("norn")).unwrap(), release.executable);
+}
+
+#[test]
+fn a_signed_length_over_the_limit_refuses_before_reading_the_archive() {
+    let case = Case::new("oversized-archive");
+    case.install(&case.release("0.51.0"));
+    let marker = case.fixture.sandbox.work_dir().join("ran");
+    let version = "0.52.0";
+    let release = publish_with(
+        &case.fixture,
+        &case.signers.stable,
+        version,
+        &agent(&case.fixture, &marker, version),
+        |_| {},
+    );
+    pad_to(&release.archive(), ARCHIVE_LIMIT + 1);
+    sign_archive(&release, &case.signers.stable);
+    let launcher = refuse_archive(&case, &release, &marker, "67108864");
+    assert!(
+        !std::fs::read_to_string(launcher.log)
+            .unwrap()
+            .contains(".tar.xz")
+    );
+
+    // The same refusal must win over a missing local file or failed fetch.
+    std::fs::remove_file(release.archive()).unwrap();
+    install(&case.fixture, &case.signers, &release, &[], 10);
+    case.update(&[], 10);
+}
+
+#[test]
+fn the_exact_length_and_digest_still_have_to_match_the_signed_record() {
+    let case = Case::new("signed-archive");
+    case.install(&case.release("0.51.0"));
+    let marker = case.fixture.sandbox.work_dir().join("ran");
+    let version = "0.52.0";
+    let release = publish_with(
+        &case.fixture,
+        &case.signers.stable,
+        version,
+        &agent(&case.fixture, &marker, version),
+        |_| {},
+    );
+    // Align with the shell file limit. Even if the file on disk has the
+    // exact signed bytes after truncation, a failed download must refuse.
+    pad_to(&release.archive(), 4096);
+    sign_archive(&release, &case.signers.stable);
+    pad_to(&release.archive(), 4097);
+    refuse_archive(&case, &release, &marker, "4096");
+
+    let mut modified = std::fs::read(release.archive()).unwrap();
+    modified.truncate(4096);
+    modified[0] ^= 1;
+    std::fs::write(release.archive(), modified).unwrap();
+    refuse_archive(&case, &release, &marker, "archive digest");
+}
+
+/// A valid signed prefix followed by excess input. Keep the producer's
+/// completion marker separate from the agent's execution marker: refusing
+/// after buffering the entire stream would leave only the former.
+#[test]
+fn archive_readers_stop_the_producer_when_the_stream_exceeds_the_signed_length() {
+    let case = Case::new("archive-stream");
+    let fixture = &case.fixture;
+    let work = fixture.sandbox.work_dir();
+    let marker = work.join("ran");
+    let received = work.join("received");
+    case.install(&case.release("0.51.0"));
+    let original = case.installed();
+    let receipts = case.receipts();
+    let version = "0.52.0";
+    let release = publish_with(
+        fixture,
+        &case.signers.stable,
+        version,
+        &agent(fixture, &marker, version),
+        |_| {},
+    );
+    // Never re-sign this growth. It also exceeds the capacity of a pipe.
+    pad_to(&release.archive(), ARCHIVE_LIMIT + 1);
+    let refused = |out: Outcome| {
+        assert!(!received.exists(), "consumed the entire archive");
+        assert_eq!(out.status, RunStatus::Exited(10), "{}", out.stderr_text());
+        assert!(!marker.exists(), "ran the agent");
+        assert_eq!(case.installed(), original);
+        assert_eq!(case.receipts(), receipts);
+    };
+    let local = Run::new(&fixture.sandbox, "sh")
+        .env("NORN_TEST_TRUST_ROOTS", case.signers.roots())
+        .args([
+            "-c",
+            r#"file=$1; shift; (cat "$file" && : > received) | "$@""#,
+            "install",
+        ])
+        .arg(release.archive())
+        .arg(&fixture.binary)
+        .args(["install", "--manifest"])
+        .arg(release.manifest())
+        .arg("--signature")
+        .arg(release.signature())
+        .args([
+            "--archive",
+            "/dev/stdin",
+            "--release",
+            version,
+            "--target",
+            super::install_cli::this_target(),
+        ])
+        .arg("--bin-dir")
+        .arg(&case.bin)
+        .wait()
+        .unwrap();
+    refused(local);
+
+    // Emulate a curl that does not enforce --max-filesize on a stream
+    // without a known length. Use the real curl for the other files.
+    let path = &fixture.sandbox.environment()["PATH"];
+    let curl = work.join("curl");
+    std::fs::write(
+        &curl,
+        format!(
+            r#"#!/bin/sh
+for url do :; done
+case $url in
+    *.tar.xz) cat '{}' && : > received ;;
+    *) PATH=${{PATH#*:}} exec curl "$@" ;;
+esac
+"#,
+            release.archive().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let update = Run::new(&fixture.sandbox, case.copy())
+        .env("NORN_TEST_TRUST_ROOTS", case.signers.roots())
+        .env(
+            super::install_cli::RELEASE_SOURCE,
+            listing(fixture, &[&release]),
+        )
+        .env(
+            "PATH",
+            format!("{}:{}", work.display(), path.to_string_lossy()),
+        )
+        .arg("self-update")
+        .wait()
+        .unwrap();
+    refused(update);
+
+    let launcher = Launcher::new(fixture, &case.signers, version);
+    refused(launcher.run(
+        fixture,
+        &case.signers,
+        &["--bin-dir", case.bin.to_str().unwrap()],
+        10,
+    ));
+    let log = std::fs::read_to_string(launcher.log).unwrap();
+    assert!(!log.lines().any(|line| line == "received"), "{log}");
 }
 
 /// **Stable is the default, and an update takes the newest stable release
@@ -683,6 +940,34 @@ fn an_untrusted_refusal_names_a_preference_recorded_in_the_same_run() {
         "{message}"
     );
     assert!(case.receipts().contains("preference = \"stable\""));
+}
+
+#[test]
+fn an_oversized_download_reports_the_saved_nightly_preference() {
+    let case = Case::new("self-update-oversized-preference");
+    case.install(&case.release("0.51.0"));
+    let original = case.installed();
+    let nightly = case.release("0.52.0-nightly.20261217.1");
+    listing(&case.fixture, &[&nightly]);
+    let archive = std::fs::read(nightly.archive()).unwrap();
+    pad_to(&nightly.archive(), archive.len() as u64 + 4);
+
+    let out = case.update(&["--channel", "nightly"], 10);
+    let refused = refusal(&out);
+    assert_eq!(refused["error"]["code"], "self-update/untrusted");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("the update preference is now nightly"),
+        "{message}"
+    );
+    assert_eq!(case.installed(), original);
+    assert!(case.receipts().contains("preference = \"nightly\""));
+
+    std::fs::write(nightly.archive(), archive).unwrap();
+    let updated = report(&case.update(&[], 0));
+    assert_eq!(updated["outcome"], "updated");
+    assert_eq!(updated["preference"]["follows"], "nightly");
+    assert_eq!(updated["preference"]["recorded"], false);
 }
 
 /// **The text report after an update shows the release now installed.**

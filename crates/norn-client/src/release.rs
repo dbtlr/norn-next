@@ -27,6 +27,9 @@
 //! URLs; without it such a build has no release source, so no test reaches
 //! the network.
 
+use std::io;
+use std::process::Command;
+
 use norn_trust::{Class, Expectation, Manifest, Target, TrustPolicy, Version};
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +55,22 @@ const LISTING_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// The largest manifest or signature read; both are a few hundred bytes.
 const SMALL_LIMIT: u64 = 64 * 1024;
+
+/// The package check's bound on the compressed download.
+const ARCHIVE_MAX_BYTES: u64 = 64 << 20;
+
+/// Check the authenticated record before opening or fetching the archive.
+/// Only the selected platform's archive is needed.
+pub(crate) fn archive_length(manifest: &Manifest, target: Target) -> io::Result<u64> {
+    let length = manifest.archive(target).length;
+    if length > ARCHIVE_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("the archive is {length} bytes, over the {ARCHIVE_MAX_BYTES}-byte limit"),
+        ));
+    }
+    Ok(length)
+}
 
 /// The release files this module fetches by name.
 pub(crate) const MANIFEST_NAME: &str = "norn-release-manifest";
@@ -94,7 +113,7 @@ impl Source {
     /// `.curlrc` is not read (`--disable`, which must come first): a setting
     /// such as `write-out` would add bytes to every manifest. Proxies set in
     /// the environment still apply.
-    pub(crate) fn fetch(&self, url: &str, limit: u64) -> Result<Vec<u8>, String> {
+    fn fetch(&self, url: &str, limit: u64) -> io::Result<Vec<u8>> {
         let limit_text = limit.to_string();
         let args = [
             "--disable",
@@ -115,17 +134,24 @@ impl Source {
             "--",
             url,
         ];
-        let ran = run("curl", args, &[]).map_err(|error| format!("cannot run curl: {error}"))?;
+        // curl reports CURLE_FILESIZE_EXCEEDED (63) when it can enforce
+        // the limit itself. Older versions need the pipe bound as well.
+        let ran = run(Command::new("curl").args(args), &[], limit).map_err(|error| {
+            io::Error::new(error.kind(), format!("cannot fetch {url}: {error}"))
+        })?;
+        if ran.code == Some(63) {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("{url} is larger than {limit} bytes"),
+            ));
+        }
         if ran.code != Some(0) {
             let said = String::from_utf8_lossy(&ran.stderr).trim().to_owned();
-            return Err(match (ran.code, said.is_empty()) {
+            return Err(io::Error::other(match (ran.code, said.is_empty()) {
                 (_, false) => format!("curl could not fetch {url}: {said}"),
                 (Some(code), true) => format!("curl could not fetch {url}: it exited {code}"),
                 (None, true) => format!("curl could not fetch {url}: a signal stopped it"),
-            });
-        }
-        if ran.stdout.len() as u64 > limit {
-            return Err(format!("{url} is larger than {limit} bytes"));
+            }));
         }
         Ok(ran.stdout)
     }
@@ -201,11 +227,10 @@ impl Found {
         self.manifest.class
     }
 
-    /// The archive for `target`, fetched and bounded by the length its
-    /// authenticated manifest records. Its bytes are believed only after
-    /// [`norn_trust::authenticate`] checks them.
-    pub(crate) fn archive(&self, source: &Source, target: Target) -> Result<Vec<u8>, String> {
-        source.fetch(&self.archive_url, self.manifest.archive(target).length)
+    /// Fetch only within the package and signed limits. The bytes still
+    /// need the length and digest checks in [`norn_trust::authenticate`].
+    pub(crate) fn archive(&self, source: &Source, target: Target) -> io::Result<Vec<u8>> {
+        source.fetch(&self.archive_url, archive_length(&self.manifest, target)?)
     }
 }
 
@@ -280,7 +305,9 @@ pub(crate) fn newest(
     target: Target,
     accept: impl Fn(Class) -> bool,
 ) -> Result<(Option<Found>, Search), String> {
-    let listing = source.fetch(&source.listing, LISTING_LIMIT)?;
+    let listing = source
+        .fetch(&source.listing, LISTING_LIMIT)
+        .map_err(|error| error.to_string())?;
     let (candidates, mut search) = candidates(&listing)?;
     for candidate in candidates {
         if !accept(candidate.class) {
@@ -308,7 +335,7 @@ pub(crate) fn newest(
         let (manifest_bytes, signature) = match fetched {
             Ok(files) => files,
             Err(error) => {
-                search.ignored.push(ignore(error));
+                search.ignored.push(ignore(error.to_string()));
                 continue;
             }
         };
