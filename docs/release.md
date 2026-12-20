@@ -449,10 +449,12 @@ The manifest's signature is an armored SSH signature (`ssh-keygen -Y sign` outpu
   anything else cannot be replayed as a manifest signature;
 - made by a key pinned for the release's class, and not revoked.
 
-To sign a manifest with an identity (on the signing machine only):
+In `publish` mode, the release workflows sign the manifest with the production
+key for its release class. Rehearsals use disposable keys. Here, `signing_key`
+is the path to the private key.
 
 ```sh
-ssh-keygen -Y sign -n norn-release-manifest -f <private key> manifest
+ssh-keygen -Y sign -n norn-release-manifest -f "$signing_key" manifest
 ```
 
 ### Verification order
@@ -519,33 +521,64 @@ non-Ed25519 pin.
 
 #### Provision the production identities
 
-The release owner does these steps on a machine outside the build and test
-infrastructure.
+As release owner, you can generate both keys on one trusted personal computer,
+such as a Mac, outside the build and test infrastructure. A compromise of that
+computer during provisioning could expose both keys. Use separate machines if
+you want to isolate that risk.
 
-1. Generate each identity on its own signing machine or hardware token:
-   `ssh-keygen -t ed25519 -C norn-stable -f norn-stable` for stable, and the same with
-   `norn-nightly` for nightly. Never generate both on one machine with one credential.
-2. Keep each private key with its signing authority. A private key is never committed,
-   never stored as a build or test secret, and never available to a pull-request job.
-3. Record each public key's fingerprint: `ssh-keygen -l -E sha256 -f norn-stable.pub`.
-4. Supply each public key line and fingerprint to the repository through a reviewed
-   pull request, by a channel separate from the one the key file came through. The pull
-   request adds the key and its fingerprint to the class's list in `policy.rs` and the
-   key to the class's `allowed_signers` file, as
-   `norn-stable namespaces="norn-release-manifest" ssh-ed25519 <key> <comment>`.
-5. The reviewer compares the fingerprint in the pull request with the one supplied
-   out of band. The verifier refuses a pin whose fingerprint does not match its key.
+1. In a new private directory outside any checkout or synced folder, generate
+   two independent Ed25519 keypairs. Choose a different strong passphrase for
+   each key. Keep these keys exclusively for signing Norn releases.
 
-The stable signing authority is isolated from the automatic workflow and its
-credentials: only the manual stable promotion signs a stable manifest. The nightly key
-may sign from the scheduled publication workflow, in a protected environment that no
-build or test job can reach. Build and test jobs never hold either production credential.
+   ```sh
+   umask 077
+   ssh-keygen -t ed25519 -C norn-stable -f norn-stable
+   ssh-keygen -t ed25519 -C norn-nightly -f norn-nightly
+   ```
+
+2. Back up the encrypted private files `norn-stable` and `norn-nightly` in
+   separate entries in your password manager. Verify that you can recover
+   each key. Keep private keys and passphrases out of the repository, build
+   and test jobs, and pull requests.
+3. Record the two public fingerprints. Stop if they match.
+
+   ```sh
+   ssh-keygen -l -E sha256 -f norn-stable.pub
+   ssh-keygen -l -E sha256 -f norn-nightly.pub
+   ```
+
+4. Submit only the public key lines from the two `.pub` files and their
+   `SHA256:…` fingerprints in a reviewed pull request. Add each pair to
+   `STABLE_ROOTS` or `NIGHTLY_ROOTS` in `policy.rs`. Prefix the public key
+   line in each matching `allowed_signers` file as shown below.
+
+   ```text
+   norn-stable namespaces="norn-release-manifest" ssh-ed25519 <stable-base64> norn-stable
+   norn-nightly namespaces="norn-release-manifest" ssh-ed25519 <nightly-base64> norn-nightly
+   ```
+
+5. Send the reviewer each fingerprint and its release class through a trusted
+   channel separate from the public key handoff. The reviewer compares those
+   fingerprints with the pins in the pull request. The verifier also checks
+   each fingerprint against its key.
+
+Provisioning ends with the public pins. Leave both publication locks in place.
+At Graduation, give each protected GitHub environment access to its own key only.
+The [manual stable promotion](#provision-the-promotion-environment) requires
+approval. The [scheduled nightly workflow](#provision-the-nightly-environment)
+must never have access to the stable key.
+
+Both workflows run `ssh-keygen` without a passphrase prompt. At Graduation,
+each environment secret needs a separate copy of its OpenSSH private key
+without a passphrase. Keep the backups encrypted.
 
 #### Rotate a root
 
 Rotate through an already-trusted update with an overlap period:
 
-1. Provision the new identity as above.
+1. Generate one new keypair for the class you are rotating. Follow
+   [steps 1–5](#provision-the-production-identities) for that class alone.
+   Check that the new fingerprint differs from all existing roots in both classes.
 2. Release a version that pins both the old and the new key for the class. Sign it with
    the old key, so every installation can verify it.
 3. Keep both keys pinned through an overlap period long enough for installations to take
@@ -779,10 +812,11 @@ while they are absent.
    names an unknown one, so the job also requires:
 2. The environment variable `NORN_PROMOTION_ENVIRONMENT` set to `stable-release`, in that
    environment only. Without it the job stops at "Check the protected environment".
-3. The environment secret `NORN_STABLE_SIGNING_KEY`, the stable identity's private key in
-   OpenSSH format, added at Graduation and in that environment only. Without it `publish`
-   stops before it runs the driver. Its public key must be the pinned stable root; the
-   driver refuses any other (`signer/unpinned`).
+3. At Graduation, set the secret `NORN_STABLE_SIGNING_KEY` only in `stable-release`.
+   Use a separate OpenSSH copy of the [stable private key](#provision-the-production-identities)
+   without a passphrase. Without the secret, `publish` stops before it runs
+   the driver. The driver refuses a key that does not match a pinned stable
+   root (`signer/unpinned`).
 4. A tag ruleset that protects `v*` tags, excluding `v*-nightly.*`, from update and
    deletion, so a published stable tag stays immutable outside the driver as well. Nightly
    tags have [their own ruleset](#provision-the-nightly-environment), which allows the
@@ -1019,10 +1053,9 @@ promotion environment:
    job also requires:
 2. The environment variable `NORN_NIGHTLY_ENVIRONMENT` set to `nightly-release`, in that
    environment only. Without it the job stops at "Check the protected environment".
-3. The environment secret `NORN_NIGHTLY_SIGNING_KEY`, the nightly identity's private key
-   in OpenSSH format ([provision the production identities](#provision-the-production-identities)),
-   added at Graduation and in that environment only. Its public key must be the pinned
-   nightly root.
+3. At Graduation, set the secret `NORN_NIGHTLY_SIGNING_KEY` only in `nightly-release`.
+   Use a separate OpenSSH copy of the [nightly private key](#provision-the-production-identities)
+   without a passphrase. Its public key must match a pinned nightly root.
 4. A tag ruleset that protects `v*-nightly.*` tags from update, so a published nightly tag
    is never moved. Deletion stays allowed for the workflow's retention, so the stable
    promotion's `v*` ruleset, which also blocks deletion, excludes `v*-nightly.*`.
