@@ -33,6 +33,8 @@ set -eu
 
 ORIGIN=https://github.com/dbtlr/norn/releases
 MANIFEST=norn-release-manifest
+ARCHIVE_MAX_BYTES=67108864
+ENTRY_MAX_BYTES=134217728
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 
@@ -101,7 +103,7 @@ if [ -z "$version" ]; then
     # selected, and before it honours a downgrade to it `norn install` asks
     # the origin itself and authenticates the newest stable release's
     # manifest.
-    url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$ORIGIN/latest") ||
+    url=$(curl --disable -fsSL -o /dev/null -w '%{url_effective}' "$ORIGIN/latest") ||
         fail "cannot resolve the latest release at $ORIGIN/latest"
     version=${url##*/tag/v}
     [ "$version" != "$url" ] || fail "cannot read a release version from $url"
@@ -116,10 +118,34 @@ esac
 work=$(mktemp -d "${TMPDIR:-/tmp}/norn-install.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 archive=norn-$target.tar.xz
-for name in "$MANIFEST" "$MANIFEST.sig" "$archive"; do
-    curl -fsSL -o "$work/$name" "$ORIGIN/download/v$version/$name" ||
+for name in "$MANIFEST" "$MANIFEST.sig"; do
+    curl --disable -fsSL -o "$work/$name" "$ORIGIN/download/v$version/$name" ||
         fail "cannot download $name of release $version"
 done
+
+# The unverified manifest can only reduce the download limit. The verifier
+# below must still authenticate the exact manifest, signature and archive.
+length=$(LC_ALL=C awk -v name="$archive" -v limit="$ARCHIVE_MAX_BYTES" '
+    $1 == "archive" && $2 == name && $3 ~ /^[1-9][0-9]*$/ {
+        if ($3 + 0 > limit) exit 1
+        print $3
+        exit
+    }' "$work/$MANIFEST") || untrusted "the archive exceeds $ARCHIVE_MAX_BYTES bytes"
+[ -n "$length" ] || untrusted "the manifest has no length for $archive"
+# Older curl versions only enforce --max-filesize when the server tells
+# them the length. Bound the file itself too, in POSIX sh's 512-byte blocks.
+# Keep the limit local to curl. A truncated download must never pass as EOF.
+status=0
+(
+    ulimit -f "$(((length + 511) / 512))" || exit 1
+    exec curl --disable -fsSL --max-filesize "$length" -o "$work/$archive" "$ORIGIN/download/v$version/$archive"
+) || status=$?
+if [ "$status" -ne 0 ]; then
+    if [ "$status" -eq 63 ] || { [ -f "$work/$archive" ] && [ "$(wc -c <"$work/$archive")" -ge "$length" ]; }; then
+        untrusted "the archive exceeds $length bytes"
+    fi
+    fail "cannot download $archive of release $version"
+fi
 
 sh "$here/bootstrap-verify.sh" --class "$class" --version "$version" --target "$target" \
     --manifest "$work/$MANIFEST" --signature "$work/$MANIFEST.sig" \
@@ -129,15 +155,29 @@ sh "$here/bootstrap-verify.sh" --class "$class" --version "$version" --target "$
 # Only these entries, each once: regular files, and the completions
 # directory. A link, any other name and so any traversal refuse the archive.
 # `norn install` holds the same list.
-tar -tvJf "$work/$archive" >"$work/listing" || untrusted "the archive does not list"
-LC_ALL=C awk '
+# Even the complete listing is under 1 KiB. Cap the temporary file at
+# 64 KiB so an archive with repeated entries cannot fill the disk.
+(
+    ulimit -f 128 || exit 1
+    LC_ALL=C exec tar --numeric-owner -tvJf "$work/$archive"
+) >"$work/listing" || untrusted "the archive does not list"
+LC_ALL=C awk -v limit="$ENTRY_MAX_BYTES" '
     BEGIN {
         split("norn LICENSE norn.1 completions/ completions/norn.bash completions/_norn completions/norn.fish", names, " ")
         for (i in names) allowed[names[i]] = 1
     }
     NF == 0 { next }
     {
+        # Numeric owners and C dates fix the size field for GNU tar
+        # (uid/gid) and bsdtar (links uid gid). Names are one word.
+        if (NF == 6 && index($2, "/")) size = $3
+        else if (NF == 9 && !index($2, "/")) size = $5
+        else { print "unreadable entry: " $0 > "/dev/stderr"; bad = 1; next }
         name = $NF; kind = substr($0, 1, 1)
+        if (size !~ /^[0-9]+$/ || size + 0 > limit) {
+            print name " must have a size of at most " limit " bytes" > "/dev/stderr"
+            bad = 1
+        }
         expected = (name ~ /\/$/) ? "d" : "-"
         if (!(name in allowed) || kind != expected) { print "unexpected entry: " $0 > "/dev/stderr"; bad = 1 }
         if (seen[name]++) { print "duplicate entry: " name > "/dev/stderr"; bad = 1 }

@@ -155,8 +155,14 @@ The archive holds every [allowed entry](#archive-contents), in that order: the r
 `norn` with mode 0755, the source's `LICENSE`, and `norn.1` and the three completion files,
 which the packaged binary prints from its own command graph (`norn manpage` and
 `norn completions bash|zsh|fish`). Entries carry the source commit's time, owner 0 and no
-user or group names, so the same binary gives the same archive bytes. An archive is at most
-64 MiB, and an entry at most 128 MiB.
+user or group names, so the same binary gives the same archive bytes.
+
+The package check, the one-time installer, `norn install` and `norn self-update` accept
+at most **64 MiB compressed** and **128 MiB per uncompressed entry**. The installers
+and updater refuse a larger declared archive before opening or downloading it. They
+bound the bytes they read, verify the signature, length and digest, and check every
+entry before extracting or running `norn`. The same entry limit applies to the license,
+manual page and completions, even though installation extracts only the executable.
 
 ### The package check
 
