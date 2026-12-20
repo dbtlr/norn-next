@@ -351,7 +351,7 @@ class PublicationTests(Fixture):
                                          f"build {VERSION}+{COMMIT[:8]}"])
         for target in build.TARGETS:
             self.assertEqual((downloaded / build.archive_name(target)).read_bytes(),
-                             (self.evidence_for(COMMIT) / "packages" / f"package-{target}" /
+                             (self.evidence_for(COMMIT) / "packages" / f"package-{target}-1" /
                               build.archive_name(target)).read_bytes())
         verified = self.verify_with("nightly", VERSION, downloaded)
         self.assertEqual((verified.returncode, verified.stderr), (0, ""))
@@ -386,15 +386,23 @@ class NewSnapshotTests(Fixture):
         super().setUp()
         self.seed_stable()
 
+    def assert_staged_evidence(self, report, checks):
+        expected = evidence.verify("nightly", self.evidence_for(COMMIT), COMMIT, self.tree, NOW)
+        self.assertEqual(report.get("archive_evidence"), expected["archive_evidence"])
+        self.assertEqual(report["evidence_checked_at"], [t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in checks])
+
     def test_a_new_snapshot_during_the_upload_keeps_the_older_one_unexposed(self):
         # Main moves while the older run uploads; its last check before exposing sees it.
         destination = Shared(self.directory, "upload", at=3, hook=lambda: self.set_main(OTHER))
-        report = self.rehearse(destination=destination)
+        times = [NOW, NOW.replace(second=1)]
+        context = promote.Context(tree=self.tree, clock=iter(times).__next__)
+        report = nightly.rehearse(self.selection(), self.evidence_for(COMMIT), destination, context)
         self.assertEqual((report["published"], report["refusals"]), (False, []))
         self.assertEqual(report["skipped"], {"code": "stale/snapshot", "message": (
             f"main is now {OTHER}, not {COMMIT}: a newer snapshot supersedes this run, which publishes nothing")})
         self.assertTrue(self.releases()[TAG]["draft"])
         self.assertEqual(self.exposed_nightlies_of(COMMIT), [])
+        self.assert_staged_evidence(report, times)
 
     def test_a_new_snapshot_before_signing_stops_the_older_run_before_it_writes(self):
         destination = Shared(self.directory, "head", at=2, hook=lambda: self.set_main(OTHER))
@@ -402,6 +410,7 @@ class NewSnapshotTests(Fixture):
         self.assertEqual(skipped(report), "stale/snapshot")
         self.assertNotIn("signed", report["steps"])
         self.assertNotIn(TAG, self.tags())
+        self.assert_staged_evidence(report, [NOW])
 
     def test_an_older_run_cannot_replace_or_follow_a_newer_publication(self):
         # The newer snapshot publishes first, at the day's first number.
@@ -448,10 +457,32 @@ class FailedBuildTests(Fixture):
         self.assertEqual(skipped(self.rehearse()), "skip/unchanged")
         self.assertEqual(self.exposed_nightlies_of(COMMIT), [TAG])
 
+    def test_a_swapped_archive_stops_before_signing_then_a_complete_rerun_publishes_its_own_bytes(self):
+        fixture = fixtures.Candidate(self.base / "retry", self.tree, version=VERSION, stable=False)
+        target = "aarch64-apple-darwin"
+        first = fixture.package_receipt(target).parent / build.archive_name(target)
+        fixture.write_packages(attempt=2)
+        second = fixture.package_receipt(target).parent / build.archive_name(target)
+        selected = second.read_bytes()
+        shutil.copyfile(first, second)
+        report = self.rehearse(evidence_directory=fixture.root)
+        self.assertEqual(codes(report), ["packages/replaced-archive"])
+        self.assertNotIn("signed", report["steps"])
+        self.assertNotIn(TAG, self.tags())
+        second.write_bytes(selected)
+        retry = self.rehearse(evidence_directory=fixture.root)
+        self.assertTrue(retry["published"])
+        self.assertEqual(retry["archive_evidence"]["attempt"], 2)
+        self.assertEqual(retry["archive_evidence"]["archives"][target]["artifact_id"], 200)
+        downloaded = self.download(TAG)
+        for target in build.TARGETS:
+            self.assertEqual((downloaded / build.archive_name(target)).read_bytes(),
+                             (fixture.package_receipt(target).parent / build.archive_name(target)).read_bytes())
+
     def test_a_missing_package_target_is_refused(self):
         partial = self.base / "partial"
         shutil.copytree(self.evidence_for(COMMIT), partial)
-        shutil.rmtree(partial / "packages" / "package-aarch64-apple-darwin")
+        shutil.rmtree(partial / "packages" / "package-aarch64-apple-darwin-1")
         report = self.rehearse(evidence_directory=partial)
         self.assertIn("no package for aarch64-apple-darwin", messages(report, "packages/missing-target"))
         self.assertNotIn(TAG, self.tags())
@@ -602,7 +633,7 @@ class RetentionTests(Fixture):
         before = self.state_bytes()
         broken = self.base / "broken"
         shutil.copytree(self.evidence_for(COMMIT), broken)
-        (broken / "packages" / "package-x86_64-apple-darwin" / "norn-x86_64-apple-darwin.tar.xz").write_bytes(b"x")
+        (broken / "packages" / "package-x86_64-apple-darwin-1" / "norn-x86_64-apple-darwin.tar.xz").write_bytes(b"x")
         report = self.rehearse(evidence_directory=broken)
         self.assertFalse(report["published"])
         self.assertIn("packages/replaced-archive", codes(report))

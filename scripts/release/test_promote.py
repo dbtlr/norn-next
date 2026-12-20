@@ -114,7 +114,7 @@ class Fixture(unittest.TestCase):
                                 destination or self.destination, self.context(**context))
 
     def archive_of(self, target):
-        return self.evidence.path("packages", f"package-{target}", build.archive_name(target))
+        return self.evidence.package_receipt(target).parent / build.archive_name(target)
 
     def state(self):
         """The simulated destination as a reader sees it, reloaded from disk."""
@@ -199,13 +199,31 @@ class PromotionTests(Fixture):
 
 
 class EvidenceTests(Fixture):
+    def test_a_rerun_between_staging_and_signing_needs_a_fresh_rehearsal(self):
+        checks = iter([1, 2])
+
+        def clock():
+            if next(checks) == 2:
+                self.evidence.write_packages(attempt=2)
+            return NOW
+
+        report = self.rehearse(clock=clock)
+        self.assertEqual(codes(report), ["selection/changed"])
+        self.assertNotIn("signed", report["steps"])
+        self.assert_nothing_written()
+        retry = self.rehearse()
+        self.assertTrue(retry["promoted"])
+        self.assertEqual(retry["archive_evidence"]["attempt"], 2)
+        self.assertEqual(retry["archive_evidence"]["archives"]["aarch64-apple-darwin"]["artifact_id"], 200)
+        self.assert_complete_release()
+
     def test_expired_evidence_is_refused_before_anything_is_written(self):
         fixtures.edit(self.evidence.path("packages", "artifacts.json"),
                       lambda listing: listing["artifacts"][0].update(expires_at="2026-12-01T00:00:00Z"))
         report = self.rehearse()
         self.assertFalse(report["promoted"])
         self.assertEqual(messages(report, "packages/expired"), [
-            "artifact package-aarch64-apple-darwin expired at 2026-12-01T00:00:00Z: a new qualifying run is needed"])
+            "artifact package-aarch64-apple-darwin-1 expired at 2026-12-01T00:00:00Z: a new qualifying run is needed"])
         self.assert_nothing_written()
 
     def test_evidence_that_expires_during_the_promotion_is_refused_at_the_check_before_signing(self):
@@ -230,7 +248,7 @@ class EvidenceTests(Fixture):
         self.assert_nothing_written()
 
     def test_incomplete_evidence_is_refused(self):
-        shutil.rmtree(self.evidence.path("packages", "package-x86_64-unknown-linux-musl"))
+        shutil.rmtree(self.evidence.package_receipt("x86_64-unknown-linux-musl").parent)
         report = self.rehearse()
         self.assertIn("no package for x86_64-unknown-linux-musl", messages(report, "packages/missing-target"))
         self.assert_nothing_written()

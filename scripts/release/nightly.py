@@ -298,12 +298,14 @@ def publish_nightly(selection, directory, destination, signer, verifier, context
             snapshot_still_current()
             return promote.judge_evidence(selection, directory, context, found, CHANNEL)
 
+        staged = promote.staged_evidence(verdict)
         try:
-            written = promote.write_release(selection, directory, destination, signer, verifier, verdict, recheck,
+            written = promote.write_release(selection, directory, destination, signer, verifier, staged, recheck,
                                             refusals, steps, before_exposing=snapshot_still_current)
         except Skip as skip:
             # Whatever this run wrote stays an unexposed draft, which retention never counts.
-            return report(selection, mode, refusals, steps, skipped={"code": skip.code, "message": skip.message})
+            return report(selection, mode, refusals, steps, skipped={"code": skip.code, "message": skip.message},
+                          **staged)
         written["published"] = written.pop("promoted", False)
         result = report(selection, mode, refusals, steps, **written)
         if result["published"] and not result["already_published"]:

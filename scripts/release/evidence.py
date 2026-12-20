@@ -172,10 +172,20 @@ def began_before_attempt(job, run):
         return True
 
 
+def positive_id(value):
+    return type(value) is int and value > 0
+
+
+def matches_identity(record, **expected):
+    """A JSON boolean or float cannot stand for an integer ID, even when it compares equal."""
+    return isinstance(record, dict) and all(type(record.get(key)) is type(value) and record[key] == value
+                                            for key, value in expected.items())
+
+
 def judge_run(directory, workflow, candidate, tree, now, refusals):
     """The run's trusted metadata, or None when it is missing; adds every refusal it finds.
 
-    Returns {"run_id", "attempt", "artifacts": {name: expires_at}}.
+    The package index holds only unambiguous artifacts of this attempt.
     """
     kind = workflow["kind"]
     try:
@@ -186,12 +196,12 @@ def judge_run(directory, workflow, candidate, tree, now, refusals):
         refusals.add(f"{kind}/missing", f"no {kind} run metadata: {Path(missing.filename).name} is absent")
         return None
     run_id, attempt = run.get("id"), run.get("run_attempt")
-    if type(run_id) is not int or type(attempt) is not int:
+    if not positive_id(run_id) or not positive_id(attempt):
         refusals.add(f"{kind}/missing", f"the {kind} run metadata carries no numeric id and attempt")
         return None
     for field in ("repository", "head_repository"):
         found = (run.get(field) or {}).get("id")
-        if found != tree["repository_id"]:
+        if not matches_identity(run.get(field), id=tree["repository_id"]):
             refusals.add(f"{kind}/repository", f"the {kind} run's {field} is {found}, not the rewrite's "
                          f"{tree['repository_id']}")
     if run.get("path") != workflow["path"]:
@@ -222,7 +232,7 @@ def judge_run(directory, workflow, candidate, tree, now, refusals):
                          "not one")
             continue
         job = found[0]
-        if job.get("run_attempt") != attempt or job.get("run_id") != run_id:
+        if not matches_identity(job, run_attempt=attempt, run_id=run_id):
             refusals.add(f"{kind}/mixed-attempts", f"`{name}` is from run {job.get('run_id')} attempt "
                          f"{job.get('run_attempt')}, not run {run_id} attempt {attempt}")
         if began_before_attempt(job, run):
@@ -242,21 +252,25 @@ def judge_run(directory, workflow, candidate, tree, now, refusals):
                 refusals.add(f"{kind}/skipped-step", f"`{name}` step `{step}` is {ran.get(step) or 'absent'}, "
                              "not success: its obligation was not executed")
 
-    held = {}
     listed_artifacts = artifacts.get("artifacts") if isinstance(artifacts, dict) else None
     if not isinstance(listed_artifacts, list) or artifacts.get("total_count") != len(listed_artifacts):
         refusals.add(f"{kind}/artifacts-incomplete", f"the {kind} artifact list is not one complete page")
         listed_artifacts = listed_artifacts if isinstance(listed_artifacts, list) else []
-    for artifact in listed_artifacts:
-        if (artifact.get("workflow_run") or {}).get("id") != run_id:
-            refusals.add(f"{kind}/artifact-run", f"artifact {artifact.get('name')!r} belongs to another run")
-            continue
-        held[artifact.get("name")] = artifact
-    return {"run_id": run_id, "attempt": attempt, "artifacts": held, "kind": kind, "now": now}
+    if kind == "packages":
+        held = package_artifacts(listed_artifacts, run_id, attempt, candidate, tree["repository_id"], refusals)
+    else:
+        held = {}
+        for artifact in listed_artifacts:
+            if (artifact.get("workflow_run") or {}).get("id") != run_id:
+                refusals.add(f"{kind}/artifact-run", f"artifact {artifact.get('name')!r} belongs to another run")
+                continue
+            held[artifact.get("name")] = artifact
+    return {"repository_id": (run.get("repository") or {}).get("id"), "run_id": run_id,
+            "attempt": attempt, "artifacts": held, "kind": kind, "now": now}
 
 
-def artifact(run, name, directory, refusals):
-    """The downloaded directory of one required artifact, refusing an unlisted or expired one."""
+def listed_artifact(run, name, refusals):
+    """The metadata for one required artifact, refusing an unlisted or expired one."""
     kind = run["kind"]
     listed = run["artifacts"].get(name)
     if listed is None:
@@ -265,6 +279,14 @@ def artifact(run, name, directory, refusals):
     expires = listed.get("expires_at")
     if listed.get("expired") is not False or not expires or expiry(expires) <= run["now"]:
         refusals.add(f"{kind}/expired", f"artifact {name} expired at {expires}: a new qualifying run is needed")
+    return listed
+
+
+def artifact(run, name, directory, refusals):
+    """The downloaded directory of one required artifact."""
+    if listed_artifact(run, name, refusals) is None:
+        return None
+    kind = run["kind"]
     path = directory / name
     if not path.is_dir():
         refusals.add(f"{kind}/missing-artifact", f"artifact {name} was not downloaded to {kind}/{name}")
@@ -498,16 +520,54 @@ def judge_suite(facts, tree, refusals):
     return {"skew": skew, "failed_under_skew": failed if ahead else []}
 
 
-def judge_package(directory, target, run, candidate, release_class, tree, refusals):
-    name = f"package-{target}"
+def package_names(attempt):
+    return {target: f"package-{target}-{attempt}" for target in build.TARGETS}
+
+
+def package_artifacts(listed, run_id, attempt, candidate, repository_id, refusals):
+    """Select by exact attempt name before indexing. GitHub lists all attempts together."""
+    # A retry can start between reading the run and listing its artifacts.
+    for item in listed:
+        name = item.get("name")
+        if not isinstance(name, str) or not name.startswith("package-"):
+            continue
+        target, _, suffix = name.removeprefix("package-").rpartition("-")
+        if target in build.TARGETS and re.fullmatch(r"[1-9][0-9]*", suffix) and int(suffix) > attempt:
+            refusals.add("packages/mixed-attempts", f"{name} supersedes run {run_id} attempt {attempt}. "
+                         "Fetch the latest complete attempt again")
+            break
+    held = {}
+    for name in package_names(attempt).values():
+        matches = [item for item in listed if item.get("name") == name]
+        if not matches:
+            continue  # artifact() reports the missing target
+        artifact_id = matches[0].get("id")
+        if len(matches) != 1 or not positive_id(artifact_id) or sum(
+                item.get("id") == artifact_id for item in listed) != 1:
+            refusals.add("packages/ambiguous-artifact", f"run {run_id} needs one {name} with a unique artifact ID")
+            continue
+        if not matches_identity(matches[0].get("workflow_run"), id=run_id, head_sha=candidate,
+                                repository_id=repository_id, head_repository_id=repository_id):
+            refusals.add("packages/artifact-run", f"{name} does not belong to run {run_id} of repository "
+                         f"{repository_id} at {candidate}")
+            continue
+        held[name] = matches[0]
+    return held
+
+
+def judge_package(directory, target, name, run, candidate, release_class, tree, refusals):
     path = artifact(run, name, directory, refusals)
     if path is None:
         refusals.add("packages/missing-target", f"no package for {target}")
         return None
     try:
-        record = read_json(path / "package-receipt.json")
+        receipt = (path / "package-receipt.json").read_bytes()
+        record = json.loads(receipt)
     except (FileNotFoundError, ValueError):
         refusals.add("packages/missing-target", f"{name} holds no readable package-receipt.json")
+        return None
+    if not isinstance(record, dict):
+        refusals.add("packages/format", f"{target}: the package receipt is not an object")
         return None
     if record.get("format") != build.PACKAGE_FORMAT or record.get("kind") != build.PACKAGE_KIND:
         refusals.add("packages/format", f"{target}: package receipt format {record.get('format')!r} "
@@ -518,6 +578,18 @@ def judge_package(directory, target, run, candidate, release_class, tree, refusa
     except (KeyError, TypeError) as error:
         refusals.add("packages/format", f"{target}: the package receipt lacks {error}")
         return None
+    if not matches_identity(record.get("workflow_run"), id=run["run_id"], run_attempt=run["attempt"],
+                            repository_id=tree["repository_id"], head_sha=candidate):
+        refusals.add("packages/mixed-attempts", f"{target}: the package receipt does not identify repository "
+                     f"{tree['repository_id']} run {run['run_id']} attempt {run['attempt']} at {candidate}. "
+                     "Rerun all package jobs at the candidate")
+    try:
+        uploaded = read_json(path / "receipt.json")
+    except (OSError, ValueError):
+        uploaded = None
+    if uploaded != record["build_receipt"]:
+        refusals.add("packages/build-receipt", f"{target}: receipt.json is missing or differs from the build "
+                     "receipt in package-receipt.json")
     if facts["target"] != target:
         refusals.add("packages/missing-target", f"{name} holds the package for {facts['target']}, not {target}")
     if facts["commit"] != candidate or facts["build_expected"].get("commit") != candidate:
@@ -557,7 +629,13 @@ def judge_package(directory, target, run, candidate, release_class, tree, refusa
     except (ContractError, OSError, tarfile.TarError) as error:
         refusals.add("packages/replaced-archive", f"{target}: the archive is not the receipt's bytes: {error}")
     suite = judge_suite(facts, tree, refusals)
-    return {"facts": facts, "suite": suite}
+    return {"facts": facts, "suite": suite, "archive": {
+        "artifact_name": name, "artifact_id": run["artifacts"][name]["id"],
+        "receipt_sha256": build.hashlib.sha256(receipt).hexdigest(),
+        "native": record["native"], "version": facts["version"],
+        "archive": facts["archive"]["name"], "sha256": facts["archive"]["sha256"],
+        "executable_sha256": facts["executable_sha256"], "binds": "archive-digest",
+    }}
 
 
 def judge_packages(directory, candidate, release_class, tree, now, refusals):
@@ -565,8 +643,9 @@ def judge_packages(directory, candidate, release_class, tree, now, refusals):
     if run is None:
         refusals.add("packages/missing-target", "no package run: every target's package is missing")
         return None, []
-    judged = {target: judge_package(directory, target, run, candidate, release_class, tree, refusals)
-              for target in build.TARGETS}
+    names = package_names(run["attempt"])
+    judged = {target: judge_package(directory, target, name, run, candidate, release_class, tree, refusals)
+              for target, name in names.items()}
     present = {target: item for target, item in judged.items() if item is not None}
     pins = ("product", "release_origin", "repository_id")
     for field in pins:
@@ -593,12 +672,10 @@ def judge_packages(directory, candidate, release_class, tree, now, refusals):
         for target, item in present.items():
             if item["facts"]["qualification"].get("qualified") is not True:
                 refusals.add("trust/receipt", f"{target}: the package receipt recorded no qualification")
-    archives = {target: {"archive": item["facts"]["archive"]["name"], "sha256": item["facts"]["archive"]["sha256"],
-                         "executable_sha256": item["facts"]["executable_sha256"], "binds": "archive-digest"}
-                for target, item in present.items()}
+    archives = {target: item["archive"] for target, item in present.items()}
     skew = [item["suite"]["skew"] for item in present.values() if item["suite"]["skew"]]
-    return {"run_id": run["run_id"], "attempt": run["attempt"],
-            "expires_at": earliest(run, [f"package-{t}" for t in build.TARGETS]), "archives": archives}, skew
+    return {"repository_id": run["repository_id"], "run_id": run["run_id"], "attempt": run["attempt"],
+            "expires_at": earliest(run, names.values()), "archives": archives}, skew
 
 
 # ---- the decision --------------------------------------------------------------------------

@@ -535,13 +535,10 @@ def judge_evidence(selection, directory, context, refusals, release_class="stabl
         if judged is not None and judged["run_id"] != selected:
             refusals.add("selection/run", f"the selected {name} run is {selected}, but the evidence is from run "
                          f"{judged['run_id']}")
-    for target in build.TARGETS:
-        try:
-            receipt = evidence.read_json(Path(directory) / "packages" / f"package-{target}" / "package-receipt.json")
-        except (OSError, ValueError):
-            continue  # the verdict already refused it
-        if receipt.get("version") != selection.version:
-            refusals.add("selection/version", f"{target}: the package is version {receipt.get('version')}, not "
+    packages = verdict["archive_evidence"] or {}
+    for target, archive in packages.get("archives", {}).items():
+        if archive["version"] != selection.version:
+            refusals.add("selection/version", f"{target}: the package is version {archive['version']}, not "
                          f"the selected {selection.version}")
     return verdict
 
@@ -559,15 +556,16 @@ def judge_signer(signer, verifier, refusals, release_class="stable"):
 # ---- the promotion ---------------------------------------------------------------------------
 
 
-def stage(selection, directory, verdict, work):
+def stage(directory, archives, work):
     """Copies of the tested archives, each hashed again against the verdict, and their records."""
     staged, records = {}, {}
     for target in build.TARGETS:
-        name = build.archive_name(target)
+        selected = archives[target]
+        name = selected["archive"]
         copy = work / name
-        shutil.copyfile(Path(directory) / "packages" / f"package-{target}" / name, copy)
+        shutil.copyfile(Path(directory) / "packages" / selected["artifact_name"] / name, copy)
         digest = build.sha256(copy)
-        if digest != verdict["archive_evidence"]["archives"][target]["sha256"]:
+        if digest != selected["sha256"]:
             raise ContractError(f"{name} changed after the evidence was verified")
         staged[name] = copy
         records[target] = (copy.stat().st_size, digest)
@@ -628,12 +626,17 @@ def promote(selection, directory, destination, signer, verifier, context, mode):
     judge_signer(signer, verifier, refusals)
     if refusals.items:
         return report(selection, mode, refusals, steps)
-    written = write_release(selection, directory, destination, signer, verifier, verdict,
+    written = write_release(selection, directory, destination, signer, verifier, staged_evidence(verdict),
                             lambda found: judge_evidence(selection, directory, context, found), refusals, steps)
     return report(selection, mode, refusals, steps, **written)
 
 
-def write_release(selection, directory, destination, signer, verifier, verdict, recheck, refusals, steps,
+def staged_evidence(verdict):
+    """Keep the package identity and completed checks even if a newer snapshot stops the write."""
+    return {"evidence_checked_at": [verdict["checked_at"]], "archive_evidence": verdict["archive_evidence"]}
+
+
+def write_release(selection, directory, destination, signer, verifier, evidence_fields, recheck, refusals, steps,
                   before_exposing=None):
     """Sign, tag, upload, verify and expose one complete release of the verified bytes.
 
@@ -643,10 +646,10 @@ def write_release(selection, directory, destination, signer, verifier, verdict, 
     given, is the caller's last check before the draft is exposed. Any refusal stops the
     write and leaves whatever was written unexposed. Returns the report fields.
     """
-    checked = [verdict["checked_at"]]
+    packages = evidence_fields["archive_evidence"]
     with tempfile.TemporaryDirectory() as scratch:
         work = Path(scratch)
-        staged, records = stage(selection, directory, verdict, work)
+        staged, records = stage(directory, packages["archives"], work)
         # The files to publish live apart from the destination's copies under `held/`.
         local = dict(staged)
         local[MANIFEST] = work / MANIFEST
@@ -656,12 +659,16 @@ def write_release(selection, directory, destination, signer, verifier, verdict, 
         # the signature, which is compared once it exists.
         existing = judge_collision(selection, destination, local, work, refusals)
         if refusals.items:
-            return {"evidence_checked_at": checked}
+            return evidence_fields
         # The evidence once more, immediately before signing: it may have expired meanwhile.
         again = recheck(refusals)
         if refusals.items:
-            return {"evidence_checked_at": checked}
-        checked.append(again["checked_at"])
+            return evidence_fields
+        evidence_fields["evidence_checked_at"].append(again["checked_at"])
+        if again["archive_evidence"] != packages:
+            refusals.add("selection/changed", "the package evidence changed after staging. Fetch the complete "
+                         "attempt again and restart promotion")
+            return evidence_fields
         local[SIGNATURE] = signer.sign(local[MANIFEST])
         steps.append("signed")
         for target in build.TARGETS:
@@ -675,10 +682,10 @@ def write_release(selection, directory, destination, signer, verifier, verdict, 
                 refusals.add("collision/release", f"release {selection.tag} already holds {SIGNATURE} with other "
                              "bytes: it is not this candidate's publication")
         if refusals.items:
-            return {"evidence_checked_at": checked}
+            return evidence_fields
         if existing is not None and not existing["draft"]:
             steps.append("already published")
-            return {"evidence_checked_at": checked, "promoted": True, "already_published": True,
+            return {**evidence_fields, "promoted": True, "already_published": True,
                     "verified": ASSETS}
 
         if destination.tag(selection.tag) is None:
@@ -699,10 +706,10 @@ def write_release(selection, directory, destination, signer, verifier, verdict, 
         if not refusals.items and before_exposing is not None:
             before_exposing(refusals)
         if refusals.items:
-            return {"evidence_checked_at": checked, "verified": verified}
+            return {**evidence_fields, "verified": verified}
         destination.publish(selection.tag)
         steps.append(f"published {selection.tag}")
-        return {"evidence_checked_at": checked, "promoted": True, "verified": verified}
+        return {**evidence_fields, "promoted": True, "verified": verified}
 
 
 def verify_published(selection, destination, local, verifier, work, refusals):

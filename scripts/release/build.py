@@ -1449,7 +1449,23 @@ def check_recorded_features(graph):
             raise ContractError(f"{name} does not carry {LIVE_FEATURE}")
 
 
-def package_record(archive, entries, receipt, roots, evidence, qualified):
+def package_run(environment, commit):
+    """Record the producing workflow separately from the product's pinned repository."""
+    if environment.get("GITHUB_ACTIONS") != "true":
+        return {}
+    if environment.get("GITHUB_SHA") != commit:
+        raise ContractError("the package checkout differs from GITHUB_SHA")
+    run = {"head_sha": commit}
+    for key, field in (("GITHUB_REPOSITORY_ID", "repository_id"), ("GITHUB_RUN_ID", "id"),
+                       ("GITHUB_RUN_ATTEMPT", "run_attempt")):
+        value = environment.get(key, "")
+        if not re.fullmatch(r"[1-9][0-9]*", value):
+            raise ContractError(f"the package workflow needs a positive {key}")
+        run[field] = int(value)
+    return {"workflow_run": run}
+
+
+def package_record(archive, entries, receipt, roots, evidence, qualified, *, environment=os.environ):
     """The package receipt, format 1: everything that binds one archive to its evidence."""
     data = Path(archive).read_bytes()
     return {
@@ -1458,6 +1474,7 @@ def package_record(archive, entries, receipt, roots, evidence, qualified):
         "product": "norn",
         "release_origin": RELEASE_ORIGIN,
         "repository_id": REPOSITORY_ID,
+        **package_run(environment, receipt["expected"]["commit"]),
         "target": receipt["expected"]["target"],
         "version": receipt["expected"]["version"],
         "commit": receipt["expected"]["commit"],
