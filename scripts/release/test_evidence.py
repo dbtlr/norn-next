@@ -49,9 +49,9 @@ def edit(path, change):
     path.write_text(json.dumps(value))
 
 
-def todays_tree(candidate=COMMIT):
-    """This repository's real pins and suite reference, as the candidate's checkout."""
-    return {**evidence.tree_pins(ROOT), "suite": evidence.suite_reference(), "commit": candidate, "clean": True}
+def without_roots(tree):
+    """The same candidate with empty bootstrap and compiled pin lists."""
+    return dict(tree, roots=[], compiled={"stable": [], "nightly": [], "revoked": []})
 
 
 def provisioned_tree(directory, candidate=COMMIT):
@@ -246,8 +246,8 @@ class QualifyingTests(Fixture):
         self.assertEqual({a["binds"] for a in report["archive_evidence"]["archives"].values()}, {"archive-digest"})
         self.assertEqual(report["archive_evidence"]["expires_at"], LIVE_UNTIL)
 
-    def test_todays_tree_refuses_a_complete_candidate_only_for_the_missing_production_roots(self):
-        tree = todays_tree()
+    def test_a_complete_stable_candidate_is_refused_only_for_the_missing_production_roots(self):
+        tree = without_roots(self.tree)
         self.candidate(tree=tree)
         report = self.verify(tree=tree)
         self.assertFalse(report["qualified"])
@@ -263,10 +263,12 @@ class QualifyingTests(Fixture):
         self.assertEqual(report["class"], "nightly")
         self.assertEqual(report["source_evidence"], {})
 
-    def test_the_real_root_refusal_also_holds_for_a_nightly(self):
-        tree = todays_tree()
+    def test_missing_production_roots_also_refuse_a_nightly(self):
+        tree = without_roots(self.tree)
         self.candidate(tree=tree, version="0.49.0-nightly.20261219", stable=False)
-        self.assertEqual(set(codes(self.verify("nightly", tree=tree))), {"trust/missing-production-root"})
+        report = self.verify("nightly", tree=tree)
+        self.assertFalse(report["qualified"])
+        self.assertEqual(codes(report), ["trust/missing-production-root", "trust/missing-production-root"])
 
 
 class NightlyTests(Fixture):
@@ -310,29 +312,35 @@ class NightlyTests(Fixture):
 
 
 class SuiteReferenceTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.reference = self.tree["suite"]["reference_version"]
+        major, minor, _ = self.reference.split(".", 2)
+        self.ahead = f"{major}.{int(minor) + 1}.0"
+
     def test_an_installed_binary_ahead_of_the_reference_reports_skew_and_never_a_regression(self):
-        fixture = self.candidate(version="0.50.0")
+        fixture = self.candidate(version=self.ahead)
         # A case failing under skew is the expected-answer drift skew explains, not a regression.
         fixture.each_package(lambda r: r["suite"]["cases"][3].update(outcome="failed"))
         report = self.verify()
         self.assertFalse(report["qualified"])
         self.assertNotIn("suite/regression", codes(report))
         self.assertNotIn("suite/identity", codes(report))
-        self.assertEqual(report["skew"], [{"target": target, "installed_version": "0.50.0",
-                                           "reference_version": build.PACKAGE_REFERENCE_VERSION}
+        self.assertEqual(report["skew"], [{"target": target, "installed_version": self.ahead,
+                                           "reference_version": self.reference}
                                           for target in build.TARGETS])
         self.assertEqual(len(messages(report, "suite/skew")), 4)
         self.assertEqual(set(codes(report)), {"suite/skew"})
 
     def test_the_same_failure_without_skew_is_a_regression(self):
-        fixture = self.candidate()
+        fixture = self.candidate(version=self.reference)
         fixture.each_package(lambda r: r["suite"]["cases"][3].update(outcome="failed"))
         report = self.verify()
         self.assertIn("aarch64-apple-darwin: cases failed: known-query", messages(report, "suite/regression"))
         self.assertEqual(report["skew"], [])
 
     def test_a_different_executable_is_an_identity_failure_without_skew(self):
-        fixture = self.candidate()
+        fixture = self.candidate(version=self.reference)
         target = "x86_64-unknown-linux-musl"
         edit(fixture.package_receipt(target), lambda r: r["suite"]["installed"].update(sha256="e" * 64))
         report = self.verify()
@@ -340,7 +348,7 @@ class SuiteReferenceTests(Fixture):
         self.assertEqual(report["skew"], [])
 
     def test_a_different_executable_is_an_identity_failure_reported_beside_skew(self):
-        fixture = self.candidate(version="0.50.0")
+        fixture = self.candidate(version=self.ahead)
         target = "x86_64-unknown-linux-musl"
         edit(fixture.package_receipt(target), lambda r: r["suite"]["installed"].update(sha256="e" * 64))
         report = self.verify()
@@ -380,15 +388,19 @@ class SuiteReferenceTests(Fixture):
 
     def test_a_moved_suite_is_refused(self):
         fixture = self.candidate()
-        edit(fixture.package_receipt("aarch64-apple-darwin"), lambda r: r["suite"].update(version=2))
+        moved = self.tree["suite"]["version"] + 1
+        edit(fixture.package_receipt("aarch64-apple-darwin"), lambda r: r["suite"].update(version=moved))
         self.assertEqual(len(messages(self.verify(), "suite/moved")), 1)
 
     def test_a_reference_the_tree_no_longer_pins_is_refused(self):
-        fixture = self.candidate()
+        stale = build.older_release(self.reference)
+        fixture = self.candidate(version=stale)
         edit(fixture.package_receipt("aarch64-apple-darwin"),
-             lambda r: r["suite"]["reference"].update(norn_version="0.48.0"))
-        self.assertEqual(messages(self.verify(), "suite/moved"),
-                         ["aarch64-apple-darwin: the suite ran against reference '0.48.0', this tree pins 0.49.0"])
+             lambda r: r["suite"]["reference"].update(norn_version=stale))
+        report = self.verify()
+        self.assertEqual(codes(report), ["suite/moved"])
+        self.assertEqual(messages(report, "suite/moved"), [
+            f"aarch64-apple-darwin: the suite ran against reference {stale!r}, this tree pins {self.reference}"])
 
     def test_versions_order_by_semver_precedence(self):
         order = ["0.49.0-nightly.2", "0.49.0-nightly.10", "0.49.0", "0.49.1", "0.50.0", "1.0.0"]
