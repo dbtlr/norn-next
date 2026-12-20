@@ -564,11 +564,13 @@ fn a_verification_failure_is_reported_and_launches_nothing() {
         let mut fake = Fake::new(|_, _| Reply::Answer(200, json!({})));
         fake.secret = b"another secret".to_vec();
         let _serving = serve(Arc::new(fake), case.address);
-        let outcome = Connection::open(case.service(Reach::Launch, never(), None)).await;
-        assert!(matches!(
-            outcome,
-            Err((_, Unreached::Failed(HelloFailure::Verification { .. })))
-        ));
+        for reach in [Reach::Launch, Reach::BridgeReconnect { launch: true }] {
+            let outcome = Connection::open(case.service(reach, never(), None)).await;
+            assert!(matches!(
+                outcome,
+                Err((_, Unreached::Failed(HelloFailure::Verification { .. })))
+            ));
+        }
     });
     assert_eq!(case.counters().launches, 0);
 }
@@ -791,6 +793,38 @@ fn a_stale_auto_host_is_replaced_and_an_explicit_one_never() {
         ));
         assert_eq!(explicit.drains.load(Ordering::SeqCst), 0);
     });
+}
+
+/// A different build is a mismatch on every bridge reconnect, even if
+/// that host has already started to drain on its own.
+#[test]
+fn a_bridge_reconnect_stops_at_the_verified_mismatch() {
+    let case = Case::new("norn-connect-replacement");
+    runtime().block_on(async {
+        let mut host = Fake::new(|_, _| Reply::Answer(200, json!({})));
+        host.build = "0.0.0+replacement";
+        let host = Arc::new(host);
+        let _serving = serve(Arc::clone(&host), case.address);
+        for state in [HelloState::Serving, HelloState::Draining] {
+            *host.state.lock().unwrap() = state;
+            for launch in [true, false] {
+                let reach = Reach::BridgeReconnect { launch };
+                let outcome = Connection::open(case.service(reach, never(), None)).await;
+                assert!(
+                    matches!(
+                        outcome,
+                        Err((_, Unreached::BridgeMismatch(build))) if build == host.build
+                    ),
+                    "{state:?}, {reach:?}"
+                );
+            }
+        }
+        assert_eq!(host.drains.load(Ordering::SeqCst), 0);
+        assert!(host.requests.lock().unwrap().is_empty());
+    });
+    let counters = case.counters();
+    assert_eq!(counters.verified_hellos, 4);
+    assert_eq!(counters.drains, 0);
 }
 
 /// `serve/draining` (an idle exit's race) is evidence nothing ran: the

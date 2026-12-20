@@ -15,7 +15,8 @@
 //! and every one opened again after a loss, comes from the dialing every
 //! host-bound command uses ([`Client::open`]): its own hello before the
 //! bearer, launch only where the invocation may (Q35), and a failed
-//! verification that is never taken for an absent host.
+//! verification that is never taken for an absent host. Only startup can
+//! take over an on-demand host of another build.
 //!
 //! **No message is sent twice.** Messages are forwarded one at a time, in
 //! order. A connection that closed while idle is replaced before a message is
@@ -110,6 +111,11 @@ pub(super) fn command(client: Client) -> Command<NoInputs> {
                 };
                 let first = bridge.connect(Instant::now()).await;
                 bridge.verified = Some(first.map_err(Unreachable::into_error)?);
+                // The executable at our path may change while we read stdin.
+                // Even a host we launch from here on may be another build.
+                bridge.reach = Reach::BridgeReconnect {
+                    launch: bridge.reach.may_launch(),
+                };
                 bridge.run(read_stdin()).await?;
                 client.finish(&ctx, 0).await
             }

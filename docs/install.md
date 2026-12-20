@@ -297,8 +297,9 @@ recorded digests:
 
 `norn install` does not restart anything. A host that is already serving
 keeps serving its build, and the report says the change is pending its
-activation. Restart an explicitly started host or its service. The next
-command replaces an automatically started host.
+activation. Restart an explicitly started host or its service. To replace
+an automatically started host, run a command such as `norn vault list`
+without `--port` or `--config`.
 
 `norn self-update` takes over an automatically started host of the old
 build: it asks the host to drain on a verified connection, waits for it
@@ -311,10 +312,15 @@ The report says the change is pending, and tells you to run
 `norn service restart` for the user service or to restart the foreground
 `norn serve`.
 
-A long-running `norn mcp` bridge that started before the replacement still
-runs the old build, and it refuses the new build's host as a different build.
-Restart the bridge, usually by restarting its MCP client, after an update. The
-new build judges each vault again at
+Restart any [`norn mcp` bridge](mcp.md#bridge-a-stdio-client-with-norn-mcp)
+after replacing the executable, usually by restarting its MCP client.
+A new bridge can take over an on-demand host at startup. A running bridge
+keeps its original build and can still launch the new copy after an idle
+exit. With `--port` or `--config`, either bridge only connects. When a
+bridge reconnects to a different build, it leaves that host running and
+reports the message as unsent, even if the version number stayed the same.
+
+The new build judges each vault again at
 [its first use](cli.md#the-first-use-after-a-version-change).
 
 ## The transition from legacy Norn

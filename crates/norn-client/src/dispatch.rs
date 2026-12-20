@@ -723,6 +723,10 @@ fn unreachable_reason(
             local: true,
             unverifiable: false,
         },
+        Unreached::BridgeMismatch(theirs) => Reason::host(format!(
+            "The running host is a different build ({theirs}) from this norn mcp bridge \
+             ({build}). Restart the bridge with the same build as the running host."
+        )),
         Unreached::Mismatch {
             build: theirs,
             explicit,

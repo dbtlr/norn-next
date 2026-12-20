@@ -175,9 +175,11 @@ The bridge has these advantages over the HTTP entry above:
   is no `default`, so a stdio client has no token of its own to revoke.
 - **The host is verified first.** Like every norn command, the bridge runs the hello
   before it sends the bearer, on every connection it opens.
-- **A host starts when none answers.** Like other commands, the bridge starts this
-  channel's host if no host answers. With `--port` or `--config`, it only connects, for
-  example `"args": ["--port", "4100", "mcp"]`.
+- **A host starts when none answers.** The bridge can start the channel's host on
+  startup and again after an idle exit. Only at startup can it replace a verified
+  on-demand host of a different build. It never replaces an explicitly started host.
+  With `--port` or `--config`, it only connects, for example
+  `"args": ["--port", "4100", "mcp"]`.
 
 The bridge reads one JSON-RPC message per line and writes one per line. It writes nothing
 else on stdout; diagnostics go to stderr. It serves both protocol revisions: it sends the
@@ -194,6 +196,11 @@ What the bridge answers itself:
 - **No host.** A message that could not be sent gets `-32603` with no `data`. With
   `--port` or `--config`, if no host answers when the bridge starts, it exits with status
   24 and says why on stderr. Without them, it starts the channel's host first.
+- **A different build on reconnect.** The bridge leaves the host running and sends
+  it no MCP message, even if the bridge just started it. A request gets `-32603`
+  with no `data`, saying it was not sent. A notification gets a diagnostic on stderr
+  only. The bridge stays open for the next message. Restart the bridge with the same
+  build as the host, usually by restarting the MCP client.
 - **A refusal before the host reads the message**, such as `503` when the host is busy or
   draining: `-32603`, with the host's envelope and its class in `data`.
 - **A message over 256 MiB**: `-32600` with no `id`. The bridge does not hold the message
