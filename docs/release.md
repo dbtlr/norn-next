@@ -449,8 +449,9 @@ The manifest's signature is an armored SSH signature (`ssh-keygen -Y sign` outpu
   anything else cannot be replayed as a manifest signature;
 - made by a key pinned for the release's class, and not revoked.
 
-The release workflows sign the manifest with the key for its release class.
-Here, `signing_key` is the path to that private key.
+In `publish` mode, the release workflows sign the manifest with the production
+key for its release class. Rehearsals use disposable keys. Here, `signing_key`
+is the path to the private key.
 
 ```sh
 ssh-keygen -Y sign -n norn-release-manifest -f "$signing_key" manifest
@@ -575,7 +576,9 @@ without a passphrase. Keep the backups encrypted.
 
 Rotate through an already-trusted update with an overlap period:
 
-1. Provision the new identity as above.
+1. Generate one new keypair for the class you are rotating. Follow
+   [steps 1–5](#provision-the-production-identities) for that class alone.
+   Check that the new fingerprint differs from all existing roots in both classes.
 2. Release a version that pins both the old and the new key for the class. Sign it with
    the old key, so every installation can verify it.
 3. Keep both keys pinned through an overlap period long enough for installations to take
@@ -809,10 +812,11 @@ while they are absent.
    names an unknown one, so the job also requires:
 2. The environment variable `NORN_PROMOTION_ENVIRONMENT` set to `stable-release`, in that
    environment only. Without it the job stops at "Check the protected environment".
-3. The environment secret `NORN_STABLE_SIGNING_KEY`, the stable identity's private key in
-   OpenSSH format, added at Graduation and in that environment only. Without it `publish`
-   stops before it runs the driver. Its public key must be the pinned stable root; the
-   driver refuses any other (`signer/unpinned`).
+3. At Graduation, set the secret `NORN_STABLE_SIGNING_KEY` only in `stable-release`.
+   Use a separate OpenSSH copy of the [stable private key](#provision-the-production-identities)
+   without a passphrase. Without the secret, `publish` stops before it runs
+   the driver. The driver refuses a key that does not match a pinned stable
+   root (`signer/unpinned`).
 4. A tag ruleset that protects `v*` tags, excluding `v*-nightly.*`, from update and
    deletion, so a published stable tag stays immutable outside the driver as well. Nightly
    tags have [their own ruleset](#provision-the-nightly-environment), which allows the
@@ -1049,10 +1053,9 @@ promotion environment:
    job also requires:
 2. The environment variable `NORN_NIGHTLY_ENVIRONMENT` set to `nightly-release`, in that
    environment only. Without it the job stops at "Check the protected environment".
-3. The environment secret `NORN_NIGHTLY_SIGNING_KEY`, the nightly identity's private key
-   in OpenSSH format ([provision the production identities](#provision-the-production-identities)),
-   added at Graduation and in that environment only. Its public key must be the pinned
-   nightly root.
+3. At Graduation, set the secret `NORN_NIGHTLY_SIGNING_KEY` only in `nightly-release`.
+   Use a separate OpenSSH copy of the [nightly private key](#provision-the-production-identities)
+   without a passphrase. Its public key must match a pinned nightly root.
 4. A tag ruleset that protects `v*-nightly.*` tags from update, so a published nightly tag
    is never moved. Deletion stays allowed for the workflow's retention, so the stable
    promotion's `v*` ruleset, which also blocks deletion, excludes `v*-nightly.*`.
