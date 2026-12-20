@@ -149,6 +149,86 @@ fn serve_check_judges_with_its_own_readers_and_leaves_a_running_host_untouched()
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// Copy a live database and its shared memory, leaving the log behind.
+/// Neither the first check nor a retry may complete the pair on disk.
+#[test]
+fn serve_check_blocks_shared_memory_without_a_log_for_each_database() {
+    let (live, served, port, bearer) = host("cli-check-live-source", "");
+    let root = a_vault(&live, "notes");
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    cli(
+        &live,
+        port,
+        &["find", "--vault", "notes", "--format", "json"],
+        0,
+    );
+    let ready = check(&live, &["--format", "json"], 0);
+    let report: Value = serde_json::from_slice(&ready.stdout).unwrap();
+    assert_eq!(report["registrations"][0]["compatibility"], "compatible");
+    let name = norn_wire::VaultName::new("notes").unwrap();
+    let store = live.dirs().derived_dir(&name).join("store.sqlite3");
+    let sidecar = live.sandbox.work_dir().join("semantic.sqlite3");
+    let _engine = norn_semantic::Engine::open(
+        &sidecar,
+        std::sync::Arc::new(norn_embed::StubEmbedder::new()),
+    )
+    .unwrap();
+
+    for (subject, source) in [("store", store), ("sidecar", sidecar)] {
+        let fixture = Fixture::new("cli-check-missing-log");
+        let notes = a_vault(&fixture, "notes");
+        super::install_cli::registered(&fixture, &[("notes", &notes)]);
+        let derived = fixture.dirs().derived_dir(&name);
+        std::fs::create_dir_all(&derived).unwrap();
+        let database = derived.join(source.file_name().unwrap());
+        let shared = database.with_extension("sqlite3-shm");
+        let log = database.with_extension("sqlite3-wal");
+        std::fs::copy(&source, &database).unwrap();
+        std::fs::copy(source.with_extension("sqlite3-shm"), &shared).unwrap();
+        let bytes = std::fs::read(&shared).unwrap();
+        if subject == "sidecar" {
+            // Only an enabled engine depends on its sidecar.
+            check(&fixture, &[], 0);
+            std::fs::create_dir_all(notes.join(".norn")).unwrap();
+            std::fs::write(
+                notes.join(".norn/config.toml"),
+                "[engine.semantic]\nenabled = true\n",
+            )
+            .unwrap();
+        }
+        let before = tree(fixture.sandbox.root());
+        for _ in 0..2 {
+            let out = check(&fixture, &["--format", "json"], 9);
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["verdict"], "blocked", "{report}");
+            let registration = &report["registrations"][0];
+            assert_eq!(registration["compatibility"], "blocked", "{report}");
+            let finding = &registration["findings"][0];
+            assert_eq!(finding["subject"], subject, "{report}");
+            assert_eq!(finding["path"], database.to_str().unwrap());
+            assert_eq!(finding["level"], "refusal");
+            assert!(
+                finding["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no write-ahead log"),
+                "{finding}"
+            );
+            assert!(
+                finding["remedy"].as_str().unwrap().contains("complete"),
+                "{finding}"
+            );
+            assert!(!log.exists());
+            assert_eq!(std::fs::read(&shared).unwrap(), bytes);
+            assert_eq!(
+                changed(&before, &tree(fixture.sandbox.root())),
+                Vec::<PathBuf>::new()
+            );
+        }
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 /// With no host, a check starts none and writes nothing: no token is
 /// minted, no lock, log, data directory or store appears. Its exit status is
 /// its verdict — ready, a decision for an offline root, blocked over a
