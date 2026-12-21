@@ -663,7 +663,7 @@ fn the_help_the_guide_and_the_skill_give_the_same_install_locations() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
     let guide = read("docs/cli.md");
-    let skill = read("skills/norn/SKILL.md");
+    let skill = crate::support::cli_graph::installed_skill(&fixture);
     for location in [
         "~/.local/share/bash-completion/completions/norn",
         "~/.zfunc/_norn",
@@ -672,6 +672,9 @@ fn the_help_the_guide_and_the_skill_give_the_same_install_locations() {
     ] {
         assert!(help.contains(location), "help lacks {location}");
         assert!(guide.contains(location), "docs/cli.md lacks {location}");
-        assert!(skill.contains(location), "the skill lacks {location}");
+        assert!(
+            skill.iter().any(|(_, text)| text.contains(location)),
+            "the skill lacks {location}"
+        );
     }
 }

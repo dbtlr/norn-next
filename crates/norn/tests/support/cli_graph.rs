@@ -442,3 +442,63 @@ pub fn expected_cli_paths() -> Vec<String> {
     paths.sort();
     paths
 }
+
+/// Install only the files used at run time. A recipe can then open just
+/// the entry and the references that job requires.
+pub fn install_skill(fixture: &Fixture) -> std::path::PathBuf {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/norn");
+    let root = fixture.sandbox.work_dir().join("skills/norn");
+    let references = root.join("references");
+    std::fs::create_dir_all(&references).unwrap();
+    std::fs::copy(source.join("SKILL.md"), root.join("SKILL.md")).unwrap();
+    for entry in std::fs::read_dir(source.join("references")).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), references.join(entry.file_name())).unwrap();
+    }
+    root
+}
+
+/// Keep each source separate so grammar failures name the right line.
+pub fn installed_skill(fixture: &Fixture) -> Vec<(String, String)> {
+    let root = install_skill(fixture);
+    let read = |file: &str| {
+        std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("reading {file}: {e}"))
+    };
+    let entry = read("SKILL.md");
+    let mut files = vec![("SKILL.md".into(), entry.clone())];
+    for link in entry.split("](").skip(1) {
+        let (file, _) = link.split_once(')').expect("closing link delimiter");
+        assert!(
+            file.starts_with("references/") && !file.contains("..") && file.ends_with(".md"),
+            "{file}"
+        );
+        files.push((file.to_owned(), read(file)));
+    }
+    assert!(files.len() > 1, "no task guides linked from SKILL.md");
+    files
+}
+
+/// The preceding shell command and the MCP tool with its JSON arguments.
+/// Dynamic arguments (a cursor, a plan from a preview) come from real reports
+/// and are described in prose rather than as placeholder JSON.
+pub fn paired_examples(markdown: &str) -> Vec<(Example, String, serde_json::Value)> {
+    let mut shell = examples(markdown).into_iter().peekable();
+    let mut lines = markdown.lines().enumerate();
+    let mut pairs = Vec::new();
+    while let Some((index, line)) = lines.next() {
+        let Some(name) = line.strip_prefix("MCP · `") else {
+            continue;
+        };
+        let name = name.strip_suffix('`').expect("closing tool name");
+        let example = std::iter::from_fn(|| shell.next_if(|example| example.line <= index))
+            .last()
+            .expect("MCP example needs a preceding CLI example");
+        let (_, fence) = lines.find(|(_, line)| !line.is_empty()).unwrap();
+        assert_eq!(fence, "```json", "{name}");
+        let (_, args) = lines.next().unwrap();
+        let args = serde_json::from_str(args).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(lines.next().unwrap().1, "```", "{name}");
+        pairs.push((example, name.to_owned(), args));
+    }
+    pairs
+}

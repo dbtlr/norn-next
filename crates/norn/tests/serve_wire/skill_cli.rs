@@ -12,7 +12,6 @@ use std::time::Duration;
 use super::*;
 use crate::support::cli_graph::{self, Example, Graph, expected_cli_paths};
 
-const SKILL: &str = "skills/norn/SKILL.md";
 const GUIDE: &str = "docs/cli.md";
 
 /// The root help's order of commands: the contract's job grouping. Read,
@@ -191,16 +190,23 @@ fn every_command_line_in_the_skill_and_the_guide_parses_against_the_grammar() {
         let found = parse_only(&fixture, &example_of(wrong), &port);
         assert_eq!(found.code, Some(2), "{wrong:?}: {}", found.stderr);
     }
-    for (file, at_least) in [(SKILL, 40), (GUIDE, 30)] {
-        let text = repo_file(file);
-        arrange_files(&fixture);
-        fixture.write_settings(&cli_graph::toml_fences(&text));
-        let examples = cli_graph::examples(&text);
+    let skill = cli_graph::installed_skill(&fixture);
+    let guide = [(GUIDE.to_owned(), repo_file(GUIDE))];
+    for (files, minimum) in [(skill.as_slice(), 40), (guide.as_slice(), 30)] {
+        let count: usize = files
+            .iter()
+            .map(|(_, text)| cli_graph::examples(text).len())
+            .sum();
         assert!(
-            examples.len() >= at_least,
-            "{file}: found only {} command lines",
-            examples.len()
+            count >= minimum,
+            "{}: found only {count} command lines",
+            files[0].0
         );
+    }
+    arrange_files(&fixture);
+    for (file, text) in skill.iter().chain(&guide) {
+        fixture.write_settings(&cli_graph::toml_fences(text));
+        let examples = cli_graph::examples(text);
         for example in &examples {
             let found = parse_only(&fixture, example, &port);
             // `serve`, `service` and `install` end with `--vault`, which none
@@ -224,22 +230,18 @@ fn every_command_line_in_the_skill_and_the_guide_parses_against_the_grammar() {
     }
 }
 
-/// The first column of the skill's command table, in order.
-fn table_commands(skill: &str) -> Vec<String> {
-    skill
-        .lines()
-        .skip_while(|line| *line != "## Commands")
-        .skip(1)
-        .take_while(|line| !line.starts_with("## "))
-        .filter_map(|line| line.strip_prefix("| `"))
-        .filter_map(|rest| rest.split_once('`').map(|(name, _)| name.to_owned()))
-        .collect()
+/// The index is distributed across the guides. Backticks in headings
+/// identify the commands that guide owns, once each across the tree.
+fn indexed_commands(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .filter(|line| line.starts_with('#'))
+        .flat_map(|line| line.split('`').skip(1).step_by(2))
 }
 
 /// **The skill covers exactly the command set.** The commands the binary
 /// declares are the commands the wire registry serves plus the ones that run
 /// locally, whatever their number; the root help lists every one of them (a group by its name) in the
-/// contract's job order and nothing else; the skill's table names each once
+/// contract's job order and nothing else; the skill's headings name each once
 /// and no other; and every command has at least one example in the skill.
 #[test]
 fn the_skill_and_the_root_help_name_exactly_the_commands_the_graph_declares() {
@@ -253,15 +255,22 @@ fn the_skill_and_the_root_help_name_exactly_the_commands_the_graph_declares() {
         "the root help lists commands in the contract's job order"
     );
 
-    let skill = repo_file(SKILL);
-    let mut documented = table_commands(&skill);
+    let skill = cli_graph::installed_skill(&fixture);
+    let mut documented: Vec<_> = skill
+        .iter()
+        .flat_map(|(_, text)| indexed_commands(text))
+        .collect();
     let listed = documented.len();
     documented.sort();
     documented.dedup();
-    assert_eq!(documented.len(), listed, "a command is tabled twice");
-    assert_eq!(documented, expected, "the skill's command table");
+    assert_eq!(documented.len(), listed, "a command is indexed twice");
+    assert_eq!(documented, expected, "the skill's command headings");
 
-    let taught: BTreeSet<String> = cli_graph::examples(&skill)
+    let examples: Vec<_> = skill
+        .iter()
+        .flat_map(|(_, text)| cli_graph::examples(text))
+        .collect();
+    let taught: BTreeSet<String> = examples
         .iter()
         .filter_map(|example| cli_graph::command_path(&example.args, &graph))
         .collect();
@@ -273,7 +282,7 @@ fn the_skill_and_the_root_help_name_exactly_the_commands_the_graph_declares() {
     }
 
     assert!(
-        cli_graph::examples(&skill).iter().any(|example| {
+        examples.iter().any(|example| {
             example
                 .args
                 .windows(2)
@@ -290,7 +299,10 @@ fn the_skill_and_the_root_help_name_exactly_the_commands_the_graph_declares() {
         "norn audit",
         "--paths",
     ] {
-        assert!(!skill.contains(stale), "the skill teaches `{stale}`");
+        assert!(
+            !skill.iter().any(|(_, text)| text.contains(stale)),
+            "the skill teaches `{stale}`"
+        );
     }
 }
 
@@ -384,21 +396,31 @@ fn a_representative_skill_example_of_each_command_runs_on_a_disposable_host() {
         graph.commands.len(),
         "every command but serve, install, self-update and the service commands is walked"
     );
-    let examples = cli_graph::examples(&repo_file(SKILL));
+    let skill = cli_graph::installed_skill(&fixture);
+    let examples: Vec<_> = skill
+        .iter()
+        .flat_map(|(file, text)| {
+            cli_graph::examples(text)
+                .into_iter()
+                .map(move |example| (file, example))
+        })
+        .collect();
     let before = |path: &str| std::fs::read(notes.join(path)).unwrap();
     let (plan_before, retro_before) = (before("projects/plan.md"), before("retro.md"));
 
     for path in RUN_ORDER {
-        let example = examples
+        let (file, example) = examples
             .iter()
-            .find(|example| cli_graph::command_path(&example.args, &graph).as_deref() == Some(path))
+            .find(|(_, example)| {
+                cli_graph::command_path(&example.args, &graph).as_deref() == Some(path)
+            })
             .unwrap_or_else(|| panic!("the skill has no example of `{path}`"));
         let words = words_of(&fixture, example, &port.to_string());
         let found = run_with_stdin(&fixture, &words, &stdin_of(&fixture, example));
         assert_eq!(
             found.code,
             Some(0),
-            "{SKILL}:{}: `{}`\nstdout: {}\nstderr: {}",
+            "{file}:{}: `{}`\nstdout: {}\nstderr: {}",
             example.line,
             example.text,
             found.stdout,
@@ -426,5 +448,233 @@ fn a_representative_skill_example_of_each_command_runs_on_a_disposable_host() {
     assert_eq!(before("projects/plan.md"), plan_before);
     assert_eq!(before("retro.md"), retro_before);
     assert!(notes.join("obsolete.md").exists() && !notes.join("projects/ideas.md").exists());
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// Every shared job with static inputs has a paired, typed tool example.
+/// Applying a reviewed plan requires the actual preview, never a sample plan.
+#[test]
+fn paired_examples_match_their_commands_and_advertised_input_schemas() {
+    let fixture = Fixture::new("skill-pairs");
+    let graph = Graph::read(&fixture);
+    let tools = norn_mcp::ToolList::derive(Verb::ALL).unwrap().tools;
+    let mut seen = BTreeSet::new();
+    for (file, text) in cli_graph::installed_skill(&fixture) {
+        let pairs = cli_graph::paired_examples(&text);
+        assert_eq!(pairs.len(), text.matches("```json\n").count(), "{file}");
+        for (cli, name, args) in pairs {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("{file}: unknown tool {name}"));
+            let path = cli_graph::cli_path_of(tool.verb);
+            assert_eq!(
+                cli_graph::command_path(&cli.args, &graph),
+                Some(path),
+                "{file}: {name}"
+            );
+            assert_eq!(
+                name.ends_with("_preview"),
+                tool.verb.takes_mode(),
+                "{file}: {name}"
+            );
+            let dry_run = matches!(tool.verb, Verb::VaultReload | Verb::VaultRebuild);
+            if dry_run {
+                assert_eq!(args["dry_run"], true, "{file}: {name} acts immediately");
+            }
+            if tool.verb.takes_mode() || dry_run {
+                assert!(
+                    cli.args.iter().any(|word| word == "--dry-run"),
+                    "{}",
+                    cli.text
+                );
+            }
+            assert!(args.get("mode").is_none(), "{file}: {name}");
+            jsonschema::validator_for(&tool.input_schema)
+                .unwrap()
+                .validate(&args)
+                .unwrap_or_else(|e| panic!("{file}: {name}: {e}"));
+            seen.insert(tool.verb.as_str());
+        }
+    }
+    for verb in Verb::ALL {
+        if !norn_mcp::NATIVE_ONLY.contains(&verb) && verb != Verb::Apply {
+            assert!(
+                seen.contains(verb.as_str()),
+                "missing paired example for {verb}"
+            );
+        }
+    }
+}
+
+/// Select a command as printed in a single installed guide, including
+/// whether the caller has reached the explicit approval step.
+fn recipe(root: &Path, guide: &str, command: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(root.join(guide)).unwrap();
+    cli_graph::examples(&text)
+        .into_iter()
+        .find(|example| example.text.starts_with(&format!("norn {command} ")))
+        .unwrap_or_else(|| panic!("{guide}: no example for {command}"))
+        .args
+}
+
+fn report(fixture: &Fixture, port: u16, args: &[String], exit: i32) -> Value {
+    let words: Vec<_> = args.iter().map(String::as_str).collect();
+    let result = cli::cli(fixture, port, &words, exit);
+    serde_json::from_slice(if result.stdout.is_empty() {
+        &result.stderr
+    } else {
+        &result.stdout
+    })
+    .unwrap()
+}
+
+#[test]
+fn the_entry_projects_one_field_and_the_read_guide_pages_and_detects_missing_fields() {
+    let (fixture, served, port, bearer) = host("skill-read", "");
+    let notes = fixture.sandbox.work_dir().join("notes");
+    skill_vault(&notes);
+    assert_eq!(register(port, &bearer, "notes", &notes).status, 200);
+    let root = cli_graph::install_skill(&fixture);
+    let get = recipe(&root, "SKILL.md", "get");
+    let narrow = report(&fixture, port, &get, 0);
+    assert_eq!(
+        narrow["report"]["document"],
+        json!({
+            "path":"projects/plan.md",
+            "fields":{"state":"known","value":{"status":{"kind":"scalar","raw":"draft"}}}
+        })
+    );
+
+    let mut find = recipe(&root, "references/read.md", "find");
+    support::eventually("a ready selection", || {
+        report(&fixture, port, &find, 0)["reading"]["trust"]["state"] == "ready"
+    });
+    let first = report(&fixture, port, &find, 0);
+    let page = &first["report"]["page"];
+    assert_eq!(page["rows"][0]["path"], "projects/plan.md");
+    let mut missing = find.clone();
+    let field = missing.iter_mut().find(|word| *word == "--type").unwrap();
+    *field = "--unknown".into();
+    let partial = report(&fixture, port, &missing, 3);
+    assert_eq!(partial["unsatisfied"][0]["key"], "unknown");
+    assert_eq!(partial["report"]["page"]["rows"], json!([]));
+    find.extend(["--cursor".into(), page["next"].as_str().unwrap().into()]);
+    let next = report(&fixture, port, &find, 0);
+    let page = &next["report"]["page"];
+    assert_eq!(page["rows"][0]["path"], "retro.md");
+    assert_eq!(page["moved"], json!([]));
+    assert!(page["next"].is_null());
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn the_repair_guide_distinguishes_warnings_and_skipped_fixes_from_errors() {
+    let (fixture, served, port, bearer) = host("skill-validate", "");
+    let notes = fixture.sandbox.work_dir().join("notes");
+    skill_vault(&notes);
+    assert_eq!(register(port, &bearer, "notes", &notes).status, 200);
+    let root = cli_graph::install_skill(&fixture);
+    let validate = recipe(&root, "references/validate.md", "validate");
+    let summary = report(&fixture, port, &validate, 0);
+    assert_eq!(summary["report"]["has_errors"], false);
+    assert_eq!(
+        summary["report"]["by_kind"],
+        json!([
+            {"kind":"link/broken", "count":1, "severity":"warning"}
+        ])
+    );
+    let repair = recipe(&root, "references/repair.md", "repair");
+    let preview = report(&fixture, port, &repair, 0);
+    let plan = &preview["report"]["plan"];
+    assert_eq!(plan["operations"], json!([]));
+    assert_eq!(
+        plan["provenance"]["skipped"][0]["reason"],
+        "no_declared_fix"
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+#[test]
+fn the_edit_recipe_submits_the_reviewed_plan_and_refuses_a_stale_one() {
+    let (fixture, served, port, bearer) = host("skill-edit", "");
+    let work = fixture.sandbox.work_dir();
+    let notes = work.join("notes");
+    skill_vault(&notes);
+    assert_eq!(register(port, &bearer, "notes", &notes).status, 200);
+    let root = cli_graph::install_skill(&fixture);
+    let run = |guide, command, exit| report(&fixture, port, &recipe(&root, guide, command), exit);
+    let read = || std::fs::read_to_string(notes.join("projects/plan.md")).unwrap();
+    let original = read();
+    let edit = run("references/edit.md", "edit", 0);
+    let stale = run("references/set.md", "set", 0);
+    let reviewed = &edit["report"]["plan"];
+    assert_eq!(reviewed["plan"], "resolved");
+    let save = |plan: &Value| std::fs::write(work.join("plan.json"), plan.to_string()).unwrap();
+    save(reviewed);
+    assert_eq!(
+        run("references/change.md", "apply plan.json --dry-run", 0)["report"]["plan"],
+        *reviewed
+    );
+    assert_eq!(read(), original);
+    let applied = run("references/change.md", "apply plan.json --yes", 0);
+    assert_eq!(applied["report"]["plan"], *reviewed);
+    assert_eq!(applied["report"]["targets"][0]["result"], "wrote");
+    assert_eq!(applied["report"]["links"], json!([]));
+    let expected = original.replace("Ship the release plan.", "Ship tomorrow.");
+    assert_eq!(read(), expected);
+    save(&stale["report"]["plan"]);
+    let conflict = run("references/change.md", "apply plan.json --yes", 22);
+    assert_eq!(conflict["error"]["code"], "vault/plan-refused");
+    assert_eq!(read(), expected);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// The client loses its reply while the host is still able to publish.
+/// Inspect what landed with the recovery recipe, without another write.
+#[cfg(feature = "induced-failure")]
+#[test]
+fn the_recovery_guide_previews_a_timed_out_plan_without_resubmitting_the_edit() {
+    let fixture = Fixture::new("skill-recover");
+    let work = fixture.sandbox.work_dir();
+    let port = free_port();
+    let notes = work.join("notes");
+    skill_vault(&notes);
+    let mut served = fixture.start_with(&["serve", "--port", &port.to_string()], |cmd| {
+        cmd.env("NORN_FS_ARMED_STAGES", "swap@1=hold")
+            .env("NORN_FS_ARM_HITS", work.join("hits"))
+            .env("NORN_FS_HOLD_LOCK", work.join("hold"));
+    });
+    assert_eq!(served.listening_port(), port);
+    assert_eq!(
+        register(port, &fixture.default_bearer(), "notes", &notes).status,
+        200
+    );
+    let root = cli_graph::install_skill(&fixture);
+    let preview = recipe(&root, "references/set.md", "set");
+    let saved = report(&fixture, port, &preview, 0);
+    let plan = &saved["report"]["plan"];
+    std::fs::write(work.join("plan.json"), plan.to_string()).unwrap();
+
+    let gate = support::hold_file_lock(&work.join("hold"));
+    let mut apply = recipe(&root, "references/change.md", "apply plan.json --yes");
+    apply.extend(["--timeout".into(), "1s".into()]);
+    let unknown = report(&fixture, port, &apply, 7);
+    drop(gate);
+    let recovered = &unknown["error"]["detail"]["plan"];
+    assert_eq!(recovered, plan);
+    support::eventually("publication after timeout", || {
+        std::fs::read_to_string(notes.join("projects/plan.md"))
+            .unwrap()
+            .contains("status: done")
+    });
+    std::fs::write(work.join("plan.json"), recovered.to_string()).unwrap();
+    let inspect = recipe(&root, "references/recover.md", "apply");
+    let checked = report(&fixture, port, &inspect, 0);
+    assert_eq!(checked["report"]["outcome"], "previewed");
+    assert_eq!(
+        checked["report"]["forecast"]["landed"],
+        json!(["projects/plan.md"])
+    );
     assert_eq!(served.terminate().0.code(), Some(0));
 }

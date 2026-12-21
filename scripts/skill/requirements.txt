@@ -1,0 +1,9 @@
+# Locked wheels for the skill budget job. tiktoken also verifies the
+# o200k_base vocabulary against its built-in SHA-256 digest.
+tiktoken==0.14.0
+regex==2026.12.19
+requests==2.34.2
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.22
+urllib3==2.8.1

@@ -719,11 +719,10 @@ fn service_commands_refuse_vault_before_the_group_and_after_the_command() {
 #[test]
 fn the_skill_service_examples_run_in_an_isolated_session() {
     let session = Session::new("service-skill");
-    let skill = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/norn/SKILL.md"),
-    )
-    .unwrap();
-    let examples = cli_graph::examples(&skill);
+    let examples: Vec<_> = cli_graph::installed_skill(&session.fixture)
+        .iter()
+        .flat_map(|(_, text)| cli_graph::examples(text))
+        .collect();
     for command in ["install", "status", "restart", "stop", "start", "uninstall"] {
         let example = examples
             .iter()
