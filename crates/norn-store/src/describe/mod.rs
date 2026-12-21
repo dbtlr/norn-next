@@ -21,20 +21,27 @@
 //!
 //! **The observed fields are the keys documents carry**, one facet per key,
 //! each listing every container some document holds it in. They are read from
-//! the field pillar's presence rows by the one statement
+//! the field pillar's presence rows by the observed-field statement
 //! [`DescribeStatement`] names, off the presence index alone: it walks the
 //! distinct keys from the page's position, one seek per key, and seeks each
 //! key's containers, so **what an observed-field page costs is linear in the
 //! keys it pages** — not in the documents carrying them, nor their bodies, nor
 //! the keys past the page.
 //!
+//! **The folders are the directories documents stand in**, one facet per
+//! folder that directly holds a stored document, read by the folder statement
+//! [`DescribeStatement`] names off the `documents_directory` index alone: one
+//! seek per folder from the page's position, so a folder page costs the
+//! folders it pages, not the documents in them.
+//!
 //! # A page is the facets in `(kind, key)` order
 //!
 //! A page reads one kind after another, in the byte order of the kind's code
 //! ([`FacetKind::in_code_order`]) as a validate reads its finding kinds, each
 //! kind a section in the byte order of the text that keys its facets — the
-//! key a facet's cursor names. The kinds are the request's,
-//! or every kind where it names none. A page reads at most one facet past its
+//! key a facet's cursor names. The kinds are the request's, or, where it
+//! names none, every kind reported by default
+//! ([`FacetKind::reported_by_default`]): every kind but the folders. A page reads at most one facet past its
 //! bound to learn a next page exists, and the cursor it mints names the last
 //! facet's kind and key.
 //!
@@ -60,8 +67,8 @@ use crate::fields::{ContentModel, FieldContainer};
 use crate::read::{Lookups, PageRefusal, Ran, ReadStatement, Stepped, page_limit};
 use crate::store::Snapshot;
 
-use statement::compose_observed;
 pub use statement::{DESCRIBE_STATEMENTS, DescribeStatement};
+use statement::{compose_folders, compose_observed};
 
 /// What [`Snapshot::describe`] answers: a page of facets and where the next
 /// begins.
@@ -217,6 +224,7 @@ impl Snapshot {
             &mut lookups.ran,
             |record, (kind, after), rows| match kind {
                 FacetKind::ObservedField => self.read_observed(record, after, rows),
+                FacetKind::Folder => self.read_folders(record, after, rows),
                 declared_kind => Ok(declared
                     .facets_of(declared_kind, after)
                     .take(rows)
@@ -263,6 +271,23 @@ impl Snapshot {
     }
 }
 
+impl Snapshot {
+    /// At most `rows` folders that directly hold a document, each after
+    /// `after`.
+    fn read_folders(
+        &self,
+        record: &mut Vec<Ran>,
+        after: Option<&str>,
+        rows: usize,
+    ) -> Result<Vec<Facet>, StoreError> {
+        let section = Ran::new(DescribeStatement::Folders, compose_folders(after, rows));
+        self.run_statement(record, section, |row| {
+            Ok(Facet::folder(row.get::<_, String>(0)?))
+        })
+        .map_err(|problem| error::sql("reading a page of folders", problem))
+    }
+}
+
 /// The wire's spelling of a container the presence rows record.
 fn container_kind(container: FieldContainer) -> ContainerKind {
     match container {
@@ -281,8 +306,8 @@ fn position(kind: FacetKind) -> usize {
 }
 
 /// The sections a page reads from `at` on, in order: one per kind requested —
-/// every kind where `requested` names none — each with the key it resumes
-/// after.
+/// every kind reported by default where `requested` names none — each with
+/// the key it resumes after.
 ///
 /// A position stands in its kind's section and resumes there; every kind after
 /// it starts at its first facet, and every kind before it has been read. The
@@ -293,7 +318,13 @@ fn sections<'a>(
 ) -> Vec<(FacetKind, Option<&'a str>)> {
     FacetKind::in_code_order()
         .into_iter()
-        .filter(|kind| requested.is_empty() || requested.contains(kind))
+        .filter(|kind| {
+            if requested.is_empty() {
+                kind.reported_by_default()
+            } else {
+                requested.contains(kind)
+            }
+        })
         .filter_map(|kind| match at {
             None => Some((kind, None)),
             Some((at_kind, key)) if kind == at_kind => Some((kind, Some(key))),

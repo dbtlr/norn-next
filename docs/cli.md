@@ -158,10 +158,24 @@ vault containing `DIR`. Use `describe` to inspect the available fields,
 
 ```sh
 norn --vault notes describe --facets observed_field
+norn --vault notes describe --facets folder
 norn --vault notes find --type note --col status --limit 20
 norn --vault notes get 'projects/plan#Next steps'
 norn --vault notes get projects/plan --collection links --limit 10
 ```
+
+`describe --facets folder` lists the folders that directly hold a Markdown
+document the vault includes, each once, in byte order, with the vault root as
+`.`. It reports what stands in the vault, not where the schema lets documents
+stand: a rule's `allowed_paths` and a creation rule's target are declared
+placement, which `describe --facets rule` and `--facets creation_rule` report,
+and the two can differ. A folder with only other files, with notes only in its
+subfolders or with nothing is not listed. A folder under `paths.exclude` is
+not listed, and one under `paths.validation_exempt` is. The list is read from
+the stored paths, independent of any schema rule or document type, and follows
+a created, moved or deleted note once it is indexed. The kind is never part of
+a `describe` without `--facets`. Page with `--limit` and `--cursor` as for any
+facet.
 
 After `find`, `count`, `search` or `validate`, write `--FIELD VALUE` or
 `--FIELD=VALUE` for literal equality. For example, `--type note`, `--type=note`,

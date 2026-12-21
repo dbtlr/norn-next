@@ -32,6 +32,10 @@ _Avoid_: Ignore (unqualified), hidden path
 A place a vault schema keeps in the vault without judging what stands there: a vault document there, or beneath a folder there, stays indexed, searchable and a link target, while the schema and link-health findings it would originate are not reported; what its bytes fail to say still is. A schema exclusion of the same place wins, and a schema rule's exclusion differs in sparing a document only that one rule.
 _Avoid_: Ignore (unqualified), skip, template folder
 
+**Observed folder**:
+A vault folder that directly holds at least one vault document the vault includes, reported as it stands: the vault root is `.`, a folder holding notes only beneath it, only vault files or nothing is none, and a validation-exempt folder is one. It says where documents are, not where a schema rule lets them be, so it follows no schema rule, document type or declared placement and carries no judgment of its own.
+_Avoid_: Declared folder, allowed folder, directory (when the schema's placement is meant)
+
 **Schema rule**:
 A named part of a vault schema stating what the vault documents it selects must hold. It selects by what a document's frontmatter says, and a path narrows that selection or, alone, adds an area's requirements; a document is held to every schema rule that selects it at once, and where it stands never decides what it is.
 _Avoid_: Rule (unqualified; a creation rule is a different concept), folder rule, validation rule

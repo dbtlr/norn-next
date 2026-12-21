@@ -321,6 +321,96 @@ fn find_get_describe_and_count_match_the_native_and_mcp_answers() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// `describe --facets folder` lists the folders that directly hold notes: the
+/// vault root as `.`, nested folders once each, and none for a folder with
+/// only attachments, an empty folder or one holding notes only beneath it.
+/// The CLI, the MCP tool and the native verb answer the same pages.
+#[test]
+fn describe_folders_match_across_the_cli_the_native_verb_and_mcp() {
+    let (fixture, served, port, bearer) = host("cli-describe-folders", "");
+    let root = fixture.sandbox.work_dir().join("notes");
+    for (path, bytes) in [
+        ("home.md", "# Home\n"),
+        ("projects/alpha.md", "# Alpha\n"),
+        ("projects/beta.md", "# Beta\n"),
+        ("projects/archive/old/one.md", "# One\n"),
+        ("media/pic.png", "not a note"),
+        ("empty/.keep", ""),
+    ] {
+        let at = root.join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, bytes).unwrap();
+    }
+    std::fs::create_dir_all(root.join("hollow")).unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let ready = json!({"vault":address("notes"),"predicates":[],"sort":null,"columns":[],
+        "limit":null,"after":null});
+    support::eventually("the vault to reach Ready", || {
+        json_of(&call::<FindParams>(port, &bearer, Verb::Find, &ready))["reading"]["trust"]["state"]
+            == "ready"
+    });
+    let expected = [".", "projects", "projects/archive/old"];
+    let names = |answer: &Value| -> Vec<String> {
+        answer["report"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert_eq!(row["facet"], "folder");
+                row["path"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    };
+
+    // Page at 1 through every surface, following each surface's own cursor.
+    let mut cursor: Option<String> = None;
+    let mut seen = Vec::new();
+    loop {
+        let body = json!({"vault":address("notes"),"facets":["folder"],"limit":1,
+            "after":cursor});
+        let native = json_of(&call::<DescribeParams>(
+            port,
+            &bearer,
+            Verb::Describe,
+            &body,
+        ));
+        assert_eq!(mcp(port, &bearer, "describe", &body), native);
+        let mut argv = vec![
+            "--vault", "notes", "--format", "json", "describe", "--facets", "folder", "--limit",
+            "1",
+        ];
+        if let Some(after) = cursor.as_deref() {
+            argv.extend(["--cursor", after]);
+        }
+        assert_eq!(json_out(&cli(&fixture, port, &argv, 0)), native);
+        seen.extend(names(&native));
+        match native["report"]["next"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(seen, expected);
+
+    // One page answers all of them, and an ordinary describe lists none.
+    let all = json!({"vault":address("notes"),"facets":["folder"],"limit":null,"after":null});
+    assert_eq!(names(&mcp(port, &bearer, "describe", &all)), expected);
+    let ordinary = json!({"vault":address("notes"),"facets":[],"limit":null,"after":null});
+    assert!(
+        !mcp(port, &bearer, "describe", &ordinary)
+            .to_string()
+            .contains("\"folder\""),
+    );
+    let human = cli(
+        &fixture,
+        port,
+        &["--vault", "notes", "describe", "--facets", "folder"],
+        0,
+    )
+    .stdout_text();
+    assert!(human.contains("projects/archive/old"), "{human}");
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 #[test]
 fn tag_groups_and_a_field_named_tag_have_distinct_labels() {
     let (fixture, served, port, bearer) = host("cli-tag-groups", "");

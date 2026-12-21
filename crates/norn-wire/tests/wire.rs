@@ -2980,8 +2980,8 @@ mod round_trip {
         MoveSubject, Moved, NameSet, NewParams, NewSubject, NoProblems, NoRetrievalRung,
         NonFiniteScore, NotReady, Operation, OperationId, OperationKind, Page, PagedRows,
         PathProblem, PathRuleKind, PendingTransition, PlanCondition, PlanDocument, PlanFault,
-        PlannedWork, PollBackend, Predicate, Provenance, Published, ReadFailure, ReasonCode,
-        RefusedCheck, RegisterParams, RegisterReport, Registration, RegistryProblem,
+        PlannedWork, PollBackend, Predicate, Provenance, Published, ROOT_FOLDER, ReadFailure,
+        ReasonCode, RefusedCheck, RegisterParams, RegisterReport, Registration, RegistryProblem,
         RegistrySanity, ReloadFailure, ReloadOutcome, ReloadParams, ReloadReport, ReloadStage,
         RepairAdvisories, RepairAdvisory, RepairParams, RequestBound, RequestPart, RequestScope,
         RequiredField, RequiredFieldHead, ResolutionTarget, ResolveParams, ResolveReport,
@@ -4193,6 +4193,8 @@ mod round_trip {
             None,
         ));
         facets.push(Facet::inbox("inbox/{{date}}-{{seq}}.md"));
+        facets.push(Facet::folder("projects/alpha"));
+        facets.push(Facet::folder(ROOT_FOLDER));
         facets.push(Facet::rule(SchemaRule::new("bare", Severity::Warning)));
         facets.push(Facet::rule(every_part_rule()));
         facets
@@ -12266,6 +12268,25 @@ mod round_trip {
                 r#"{"facet":"inbox","target":"inbox/{{seq}}.md"}"#
             );
             assert_eq!(
+                wire(&Facet::folder("projects/alpha")),
+                r#"{"facet":"folder","path":"projects/alpha"}"#
+            );
+            assert_eq!(
+                wire(&Facet::folder(ROOT_FOLDER)),
+                r#"{"facet":"folder","path":"."}"#,
+                "the vault root is spelled as one dot"
+            );
+            let by_default: Vec<&str> = FacetKind::ALL
+                .iter()
+                .filter(|kind| kind.reported_by_default())
+                .map(FacetKind::as_str)
+                .collect();
+            assert_eq!(by_default.len(), FacetKind::ALL.len() - 1);
+            assert!(
+                !by_default.contains(&"folder"),
+                "the folder inventory is opt-in"
+            );
+            assert_eq!(
                 wire(&Facet::observed_field(
                     "aliases",
                     [
@@ -12332,6 +12353,12 @@ mod round_trip {
                     FacetKind::Inbox,
                     "inbox/{{seq}}.md",
                 ),
+                (
+                    Facet::folder("projects/alpha"),
+                    FacetKind::Folder,
+                    "projects/alpha",
+                ),
+                (Facet::folder(ROOT_FOLDER), FacetKind::Folder, "."),
             ] {
                 let cursor_key = facet.cursor_key();
                 assert_eq!(cursor_key, CursorKey::facet(kind, key));

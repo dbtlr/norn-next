@@ -723,8 +723,8 @@ pub use product::{AnswerAdvisory, ComparedBy, RungSkipReason, Unsatisfied, Vault
 pub use read::count::{CountParams, CountReport, GroupKey, Tally};
 pub use read::describe::{
     ContainerKind, DescribeParams, DescribeReport, Facet, FieldShape, FieldType, PathRuleKind,
-    RuleAllowedPaths, RuleClosedSet, RuleExclude, RuleForbiddenFix, RuleMatch, SchemaRule,
-    TagStance,
+    ROOT_FOLDER, RuleAllowedPaths, RuleClosedSet, RuleExclude, RuleForbiddenFix, RuleMatch,
+    SchemaRule, TagStance,
 };
 pub use read::find::{Direction, FindParams, FindReport, Sort, SortKey};
 pub use read::get::{CollectionPage, CollectionSelector, GetParams, GetReport};

@@ -21,7 +21,9 @@ pub(super) struct Describe {
     vault: VaultOption,
     /// Report only facets of this kind: declared_field, observed_field,
     /// declared_tag, path_rule, tag_pattern, undeclared_tags, creation_rule,
-    /// inbox or rule. Repeat for several kinds.
+    /// inbox, rule or folder. Repeat for several kinds. With none, every kind
+    /// but folder, which lists the folders that directly hold notes, is
+    /// reported.
     #[option]
     facets: Vec<String>,
     #[inputs(flatten)]
@@ -66,6 +68,7 @@ pub(super) fn command(client: Client) -> Command<Describe, ValueResult<Answer>> 
         .examples([
             CommandExample::new("describe --vault notes"),
             CommandExample::new("describe --vault notes --facets declared_field --facets rule"),
+            CommandExample::new("describe --vault notes --facets folder"),
         ]);
     Command::new("describe")
         .description("Describe what a vault declares and what its documents carry.")
@@ -92,7 +95,7 @@ pub(super) fn command(client: Client) -> Command<Describe, ValueResult<Answer>> 
 }
 
 /// The field naming a facet, by the first of these its shape carries.
-const NAMES: [&str; 4] = ["key", "name", "pattern", "target"];
+const NAMES: [&str; 5] = ["key", "name", "pattern", "target", "path"];
 
 fn human(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
     let page = &answer.report;
@@ -172,6 +175,13 @@ mod tests {
             DescribeParams::new(VaultAddress::name(name))
                 .with_facets([FacetKind::DeclaredField, FacetKind::Rule])
                 .with_limit(3)
+        );
+        assert_eq!(
+            describe(&["folder"]).query().unwrap()(VaultAddress::name(
+                VaultName::new("notes").unwrap()
+            ))
+            .facets,
+            [FacetKind::Folder]
         );
         let Err(error) = describe(&["fields"]).query() else {
             panic!("an unknown kind was accepted")

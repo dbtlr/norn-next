@@ -129,6 +129,9 @@ pub enum FacetKind {
     Inbox,
     /// A named rule the vault's schema states about the documents it selects.
     Rule,
+    /// A folder that directly holds a Markdown document the vault includes,
+    /// observed rather than declared.
+    Folder,
 }
 
 impl FacetKind {
@@ -136,7 +139,7 @@ impl FacetKind {
     /// is its name, not its place here, and the order a page reads kinds in
     /// is the byte order of those codes, so adding a kind changes no other
     /// kind's code.
-    pub const ALL: [FacetKind; 9] = [
+    pub const ALL: [FacetKind; 10] = [
         FacetKind::DeclaredField,
         FacetKind::ObservedField,
         FacetKind::DeclaredTag,
@@ -146,13 +149,14 @@ impl FacetKind {
         FacetKind::CreationRule,
         FacetKind::Inbox,
         FacetKind::Rule,
+        FacetKind::Folder,
     ];
 
     /// Every kind, in the byte order of its code, which is the order a page
     /// of facets reads the kinds in: every facet of one kind before any of the
     /// next. It is the order a finding cursor reads its kinds in too, so every
     /// cursor that names a kind orders kinds one way.
-    pub fn in_code_order() -> [FacetKind; 9] {
+    pub fn in_code_order() -> [FacetKind; 10] {
         let mut kinds = Self::ALL;
         kinds.sort_unstable_by_key(|kind| kind.as_str());
         kinds
@@ -170,7 +174,17 @@ impl FacetKind {
             FacetKind::CreationRule => "creation_rule",
             FacetKind::Inbox => "inbox",
             FacetKind::Rule => "rule",
+            FacetKind::Folder => "folder",
         }
+    }
+
+    /// Whether a request naming no kind reports this one.
+    ///
+    /// Every kind is reported by default but the folder inventory, which is
+    /// answered only where a request names it, so that an ordinary `describe`
+    /// keeps its output and its cost: it neither reads nor pages folders.
+    pub const fn reported_by_default(&self) -> bool {
+        !matches!(self, FacetKind::Folder)
     }
 }
 

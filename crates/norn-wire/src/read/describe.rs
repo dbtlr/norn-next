@@ -18,7 +18,7 @@
 //!
 //! **A facet's cursor key is the facet's own key.** [`Facet::cursor_key`] is
 //! the one function that turns a facet into the position a page stops at, and
-//! it states that position for every shape, so the nine keys cannot drift
+//! it states that position for every shape, so the ten keys cannot drift
 //! into two orders sharing a kind. What each shape is keyed by is stated
 //! there rather than restated here.
 //!
@@ -556,7 +556,23 @@ pub enum Facet {
     /// A named rule the vault's schema states about the documents it
     /// selects, as the schema writes it.
     Rule(SchemaRule),
+    /// A folder that directly holds a Markdown document the vault includes.
+    ///
+    /// Observed, not declared: it says where documents stand, not where a
+    /// schema rule lets them stand. A folder holding notes only in its
+    /// descendants, only vault files that are no documents, or nothing, is no
+    /// facet. The vault root is spelled `.`.
+    #[non_exhaustive]
+    Folder {
+        /// The folder's vault-relative path, without a trailing slash, or `.`
+        /// for the vault root.
+        path: String,
+    },
 }
+
+/// How a folder facet spells the vault root: the folder holding a document
+/// that stands at no folder. No folder is named `.`, so it names no other.
+pub const ROOT_FOLDER: &str = ".";
 
 impl Facet {
     /// The field `key`, declared as `field_type` and, where it declares one,
@@ -647,6 +663,11 @@ impl Facet {
         Facet::Rule(rule)
     }
 
+    /// The folder `path`, [`ROOT_FOLDER`] for the vault root.
+    pub fn folder(path: impl Into<String>) -> Self {
+        Facet::Folder { path: path.into() }
+    }
+
     /// What this facet is a facet of.
     ///
     /// The match carries no wildcard, so a facet minted without a kind does not
@@ -665,6 +686,7 @@ impl Facet {
             Facet::CreationRule { .. } => FacetKind::CreationRule,
             Facet::Inbox { .. } => FacetKind::Inbox,
             Facet::Rule(_) => FacetKind::Rule,
+            Facet::Folder { .. } => FacetKind::Folder,
         }
     }
 
@@ -677,7 +699,7 @@ impl Facet {
     /// path rule's pattern followed by a NUL and `validation_exempt`, a
     /// creation rule's and a schema
     /// rule's name, the inbox's target, and, for the undeclared-tags facet, the
-    /// stance spelling — `allow` or `report`.
+    /// stance spelling — `allow` or `report`, and a folder's path.
     /// Beside the kind, that names one facet within its shape, which is what a
     /// continuation resumes after.
     ///
@@ -711,6 +733,7 @@ impl Facet {
                 body: _,
             } => name.clone(),
             Facet::Inbox { target } => target.clone(),
+            Facet::Folder { path } => path.clone(),
             Facet::Rule(SchemaRule {
                 name,
                 description: _,
@@ -743,8 +766,10 @@ pub type DescribeReport = Page<Facet>;
 pub struct DescribeParams {
     /// The vault to answer about.
     pub vault: VaultAddress,
-    /// The kinds of facet to report. Empty reports every kind. Whatever order
-    /// it names them in, they are answered in the byte order of their codes.
+    /// The kinds of facet to report. Empty reports every kind that is reported
+    /// by default, which is all but `folder`, a kind a request must name.
+    /// Whatever order it names them in, they are answered in the byte order of
+    /// their codes.
     pub facets: Vec<FacetKind>,
     /// How many facets at most. `null` leaves the ceiling to the host.
     pub limit: Option<u32>,

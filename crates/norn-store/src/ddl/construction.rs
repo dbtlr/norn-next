@@ -10,6 +10,7 @@ use crate::Step;
 pub(crate) const DEFERRED: &[(&str, Step)] = &[
     ("documents_suffix_key", Step::Names),
     ("documents_admitted_suffix_key", Step::Names),
+    ("documents_directory", Step::Names),
     ("vault_files_path_nocase", Step::Names),
     ("vault_files_path_key", Step::Names),
     ("vault_files_suffix_key", Step::Names),
