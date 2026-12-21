@@ -127,6 +127,15 @@ jobs:
         run: python3 -m unittest discover -s scripts/release -v
       - name: Test the dogfood sampler
         run: python3 -m unittest discover -s scripts/dogfood -v
+      - name: Check the installed skill and workflow budgets
+        run: |
+          if ! python3 -c 'import tiktoken; assert tiktoken.__version__ == "0.14.0"' 2>/dev/null; then
+            PYTHONPATH="$(mktemp -d)"
+            export PYTHONPATH
+            python3 -m pip install --disable-pip-version-check --only-binary=:all: --target "$PYTHONPATH" -r scripts/skill/requirements.txt
+          fi
+          python3 -m unittest discover -s scripts/skill -v
+          python3 scripts/skill/check_budget.py skills/norn
       # Check shipped libraries with fault features off, plus induced-failure
       # and counters feature graphs. Heavy serving counter/memory bars run
       # nightly in regression.yml.

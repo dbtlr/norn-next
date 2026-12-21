@@ -38,6 +38,10 @@ a principle or architecture constraint before changing either.
 
 ## How we work
 
+- **Keep the agent skill current.** When changing CLI commands, options or
+  MCP tools, update the relevant task guide and executable examples. Follow
+  [the skill maintenance and token budget checks](skills/norn/README.md#maintaining-the-skill).
+
 - **No broken windows.** If you find a bug or defect, even if you didn't cause it, it is now *your* responsibility to either fix it or file it. Work with the user to understand which is the right choice.
 - **Never push to main.** All work should be done in a branch or worktree and pushed as a PR. The PR is the user review gate
 - **Small meaningful commits.** Create useful checkpoints on long tasks, that indicate a working point in time.

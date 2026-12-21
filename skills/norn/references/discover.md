@@ -1,0 +1,43 @@
+# Inspect a vault with `describe`
+
+Use `observed_field` for fields in documents, `declared_field` for schema declarations or `creation_rule` to learn how to create a note.
+
+```sh
+norn describe --vault notes --facets rule --format json
+```
+
+MCP · `describe`
+
+```json
+{"vault":{"by":"name","name":"notes"},"facets":["rule"]}
+```
+
+## Rank matches with `search`
+
+Check `report.ladder` for the methods actually used. Use `--explain` to inspect scores. An unavailable method can cause refusal.
+
+```sh
+norn search --vault notes 'release plan' --limit 5 --format json
+```
+
+MCP · `search`
+
+```json
+{"vault":{"by":"name","name":"notes"},"query":"release plan","predicates":[],"rungs":{"select":"enabled","without":[]},"columns":[],"limit":5}
+```
+
+## Group documents with `count`
+
+For a total omit CLI `--by` or set MCP `by` to an empty list. Continue with `report.next`. One note can appear in several groups, so summing groups can overcount.
+
+```sh
+norn count --vault notes --by status --format json
+```
+
+MCP · `count`
+
+```json
+{"vault":{"by":"name","name":"notes"},"predicates":[],"by":[{"by":"field","key":"status"}]}
+```
+
+For search use `report.page.next`. Repeat the query using the opaque continuation as `after` or CLI `--cursor`. Check `moved` before combining pages. Use `--by tag` for vault tags and `--by field:tag` for a field called tag.
