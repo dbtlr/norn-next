@@ -1,6 +1,6 @@
 //! The two client surfaces, the command line and MCP, held to the wire
-//! registry: every served verb has its command and, but for the three
-//! native-only token verbs, its tool; the differences between the surfaces
+//! registry: every served verb has its command and, but for the four
+//! native-only verbs, its tool; the differences between the surfaces
 //! are the named ones and no others. The token verbs are neither listed nor
 //! callable through the stdio bridge in either revision.
 use std::io::Write;
@@ -13,7 +13,7 @@ use crate::support::cli_graph::{Graph, LOCAL_COMMANDS, cli_path_of, expected_cli
 
 /// The tool names the pure derivation gives for every verb the registry
 /// lists: each served verb's tool but the native-only ones, a mode verb's
-/// preview twin after it.
+/// preview twin after it, then MCP help.
 fn derived_tool_names() -> Vec<String> {
     ToolList::derive(Verb::ALL)
         .expect("the registry derives its tools")
@@ -38,7 +38,7 @@ fn names(tools: &[Value]) -> Vec<String> {
 ///   (`mcp`, `completions` and `manpage`), with `doctor` the composite
 ///   whose registry half is the `doctor_registry` verb, and `serve` the host
 ///   entry whose `--prepare` is `transition_prepare`;
-/// - the tools are the served verbs' tools and previews, less exactly the
+/// - the tools are MCP help and the served verbs' tools and previews, less the
 ///   four names `norn_mcp::NATIVE_ONLY` holds, which have commands
 ///   (`transition_prepare`'s is `serve --prepare`);
 /// - a verb that takes a mode has `--dry-run` and `--yes` on its command and
@@ -77,6 +77,7 @@ fn the_cli_and_the_mcp_tools_follow_the_wire_registry_with_only_the_named_differ
             expected.push(format!("{}_preview", verb.as_str()));
         }
     }
+    expected.push("help".into());
     assert_eq!(derived_tool_names(), expected, "the derivation");
     let legacy = names(&Client::legacy(port, &bearer).tools());
     let modern = names(&Client::modern(port, &bearer).tools());

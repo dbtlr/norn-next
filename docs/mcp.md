@@ -237,7 +237,7 @@ Also:
 
 ## The tools
 
-`tools/list` returns all 35 tools in one page. Every served verb has a tool
+`tools/list` returns all 36 tools in one page. Every served verb has a tool
 except the four native-only verbs `token_add`, `token_list`, `token_revoke`
 and `transition_prepare`. The host prepares the list once at startup. It is
 the same for every caller and changes only when the host restarts. Under
@@ -245,13 +245,39 @@ the same for every caller and changes only when the host restarts. Under
 the list for five minutes.
 After a restart onto a new build, a client may see the old list for up to that long.
 
+### Ask for one guide
+
+The MCP-only `help` tool works over HTTP and stdio. It requires the same
+authentication as other tools. It reads no vault, runs no operation and
+grants no access to the tools it describes. Check which tools your client
+offers before following an example.
+
+Call `help` with `{}` for the topic names in `structuredContent.topics`.
+The input schema lists the same choices. Pick one topic for the job.
+
+| Topic | Use it to |
+|---|---|
+| `select` | Identify a registered vault and use its name |
+| `read` | Read one field or section and detect truncation |
+| `filter` | Filter documents, check for partial answers and continue a page |
+| `repair` | Validate, preview a batch and submit an approved plan |
+| `edit` | Preview text or field changes and use `validate` to check links after applying |
+| `control` | Confirm a starter schema or migration with an `expected` guard |
+| `recover` | Inspect a failed or interrupted write before continuing |
+
+For example, call `help` with `{"topic":"repair"}`. Read the returned
+`guide` and use each example's `name` and `arguments` with `tools/call`,
+substituting your vault and selection. An unknown topic returns a tool
+error listing the choices. For a text-only client, parse `content[0].text`
+as JSON to get the same object.
+
 ### Preview and apply
 
-Ten verbs change a vault or the registry, and each has two tools:
+Ten verbs have separate planning and writing tools.
 
 - `<verb>` applies the change.
-- `<verb>_preview` plans it and writes nothing. It answers with the plan and its
-  forecast.
+- `<verb>_preview` plans it and writes nothing. When there is a plan,
+  the answer includes its forecast.
 
 The verbs are `apply`, `set`, `edit`, `new`, `move`, `delete`, `rewrite_wikilink`,
 `repair`, `init` and `vault_migrate`. The tool's name decides the mode, so the tools
@@ -332,7 +358,7 @@ which tools a caller may see.
 
 | Group | Tools | `readOnlyHint` | `destructiveHint` |
 |---|---|---|---|
-| `read` | `find`, `search`, `get`, `count`, `validate`, `describe`, `vault_list`, `vault_resolve`, `vault_status`, `doctor_registry`, and every `_preview` tool | true | not set |
+| `read` | `help`, `find`, `search`, `get`, `count`, `validate`, `describe`, `vault_list`, `vault_resolve`, `vault_status`, `doctor_registry`, and every `_preview` tool | true | not set |
 | `write` | `new` | false | false (it only creates) |
 | `write` | `apply`, `set`, `edit`, `move`, `delete`, `rewrite_wikilink`, `repair` | false | true |
 | `admin` | `vault_register`, `vault_reload`, `init` | false | false |
@@ -343,7 +369,7 @@ tool is in the `read` group even when its verb writes, because it writes nothing
 
 ### Calling a tool
 
-The `arguments` of a call are the verb's native parameters, without `mode`. Each
+For tools with a native verb, `arguments` are its parameters without `mode`. Each
 tool's `inputSchema` describes them. Where a verb accepts one of several shapes,
 the schema lists all the properties and the tool's description says which
 combination is required, for example "Give exactly one of `path` or `where`." The
@@ -394,11 +420,11 @@ To use a `vault_resolve` result, pass its full `registration` in
 now serves a different registration, the host refuses the call with
 `host/registration-changed`. Bare names still select the current registration.
 
-A call that succeeds answers with the verb's report in two forms: as
-`structuredContent`, and as the same JSON in one text block. A call that fails
-answers with `isError: true`. Its `structuredContent` holds the error and its class:
-`{"error": {...}, "class": "..."}`. A JSON-RPC error answers only a malformed
-message, an unknown tool or method, or bad protocol headers.
+A successful call returns the same JSON in `structuredContent` and in one
+text block. A failed call returns `isError: true` and carries the error and
+its class in `structuredContent` as `{"error": {...}, "class": "..."}`.
+A JSON-RPC error answers only a malformed message, an unknown tool or
+method, or bad protocol headers.
 
 Tools declare no `outputSchema`.
 

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use norn_mcp::Target;
 use norn_wire::ReasonCode;
 use serde_json::{Value, json};
 
@@ -147,6 +148,13 @@ fn a_request_without_a_valid_bearer_is_401_before_anything_else() {
         let (status, _, body) = answer_of(&case, request);
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}");
         assert_eq!(code(&body), "serve/unauthorized");
+    }
+    for mut help in [
+        legacy_call("help", json!({})),
+        modern_call("help", json!({"topic":"edit"})),
+    ] {
+        help.headers_mut().remove(hyper::header::AUTHORIZATION);
+        assert_eq!(answer_of(&case, help).0, StatusCode::UNAUTHORIZED);
     }
     assert_eq!(case.context.mcp_counters.messages.load(Ordering::SeqCst), 0);
 }
@@ -336,11 +344,18 @@ fn both_routes_dispatch_only_verbs_with_wire_lanes() {
     });
     for tool in &case.context.mcp_tools.tools {
         let before = dispatches(&case);
+        let Target::Wire { verb, .. } = tool.target else {
+            assert_eq!(tool.name, "help");
+            let result = tool_result(&case, legacy_call(&tool.name, json!({})));
+            assert!(result["structuredContent"]["topics"].is_array());
+            assert_eq!(dispatches(&case), before);
+            continue;
+        };
         let (native, _, body) = answer_of(
             &case,
             request(
                 Method::POST,
-                &format!("/v1/wire/{}", tool.verb),
+                &format!("/v1/wire/{verb}"),
                 Some(&bearer()),
                 arguments.to_string().as_bytes(),
             ),
@@ -544,16 +559,21 @@ fn a_caller_supplied_mode_is_refused_for_every_mode_tool() {
         .mcp_tools
         .tools
         .iter()
-        .filter(|tool| tool.mode.is_some())
-        .cloned()
+        .filter_map(|tool| match tool.target {
+            Target::Wire {
+                verb,
+                mode: Some(mode),
+            } => Some((tool, verb, mode)),
+            _ => None,
+        })
         .collect();
     assert_eq!(mode_tools.len(), 20);
-    let mut verbs: Vec<Verb> = mode_tools.iter().map(|tool| tool.verb).collect();
+    let mut verbs: Vec<Verb> = mode_tools.iter().map(|(_, verb, _)| *verb).collect();
     verbs.dedup();
     assert_eq!(verbs.len(), 10, "every mode verb");
-    for tool in &mode_tools {
+    for (tool, expected_verb, expected_mode) in mode_tools {
         let arguments = |mode: Option<&str>| {
-            let mut arguments = match tool.verb {
+            let mut arguments = match expected_verb {
                 Verb::Apply => json!({"plan": {"plan": "operations", "vault": vault()}}),
                 _ => json!({"vault": vault()}),
             };
@@ -579,9 +599,9 @@ fn a_caller_supplied_mode_is_refused_for_every_mode_tool() {
         );
         tool_result(&case, modern_call(&tool.name, arguments(None)));
         let (verb, body) = case.answers.seen.lock().unwrap().pop().unwrap();
-        assert_eq!(verb, tool.verb);
+        assert_eq!(verb, expected_verb);
         let mut body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["mode"], serde_json::to_value(tool.mode).unwrap());
+        assert_eq!(body["mode"], serde_json::to_value(expected_mode).unwrap());
         body.as_object_mut().unwrap().remove("mode");
         assert_eq!(body, arguments(None), "{}: the rest as sent", tool.name);
     }
@@ -597,19 +617,22 @@ fn every_tool_takes_its_wire_calls_drain_bound_class() {
     let case = mcp_case("norn-serve-mcp-at-bound");
     let address = r#"{"by":"name","name":"notes"}"#;
     for tool in &case.context.mcp_tools.tools {
-        let arguments = match tool.verb {
+        let Target::Wire { verb, mode } = tool.target else {
+            continue;
+        };
+        let arguments = match verb {
             Verb::Apply => format!(r#"{{"plan":{{"plan":"operations","vault":{address}}}}}"#),
             Verb::VaultRegister => r#"{"registration":{"name":"notes","root":"/v"}}"#.into(),
             Verb::VaultUnregister | Verb::VaultSet => r#"{"name":"notes"}"#.into(),
             _ => format!(r#"{{"vault":{address}}}"#),
         };
-        let runs = crate::wire::lane(tool.verb).unwrap();
+        let runs = crate::wire::lane(verb).unwrap();
         let (_, at_bound) =
-            crate::mcp::pre_dispatch(tool.verb, runs, tool.mode, arguments.as_bytes()).unwrap();
-        let wire_body = norn_mcp::wire_body(arguments.as_bytes(), tool.mode).unwrap();
+            crate::mcp::pre_dispatch(verb, runs, mode, arguments.as_bytes()).unwrap();
+        let wire_body = norn_mcp::wire_body(arguments.as_bytes(), mode).unwrap();
         assert_eq!(
             at_bound,
-            crate::wire::at_bound(tool.verb, &wire_body),
+            crate::wire::at_bound(verb, &wire_body),
             "{}",
             tool.name
         );

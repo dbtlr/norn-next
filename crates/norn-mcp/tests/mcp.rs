@@ -5,6 +5,19 @@
 
 mod fixtures;
 
+use norn_mcp::{Target, Tool, ToolList};
+use norn_wire::{ApplyMode, Verb};
+
+fn wire_tools(list: &ToolList) -> impl Iterator<Item = (&Tool, Verb, Option<ApplyMode>)> {
+    list.tools.iter().filter_map(|tool| match tool.target {
+        Target::Wire { verb, mode } => Some((tool, verb, mode)),
+        Target::Help => {
+            assert_eq!(tool.name, "help");
+            None
+        }
+    })
+}
+
 mod messages {
     use super::fixtures::assert_valid;
     use norn_mcp::{
@@ -21,14 +34,14 @@ mod messages {
         static PREPARED: std::sync::OnceLock<PreparedToolLists> = std::sync::OnceLock::new();
         PREPARED.get_or_init(|| {
             let list = ToolList::derive(Verb::ALL).unwrap();
-            assert_eq!(list.tools.len(), 35);
+            assert_eq!(list.tools.len(), 36);
             list.prepare("0.0.0+test")
         })
     }
 
     // Measure every tool together before transport compression, including
-    // future additions. At 35 tools the legacy result went from 884,706 to
-    // 184,774 and then 161,059 bytes with the same test identity.
+    // future additions. The 35-tool legacy result was 184,774 bytes before
+    // compaction. With help and the revised guidance it is 161,791 bytes.
     #[test]
     fn legacy_discovery_fits_in_200_000_bytes() {
         let bytes = prepared().legacy_body.len();
@@ -36,8 +49,8 @@ mod messages {
         assert!(bytes <= 200_000, "2025-11-25 tools/list: {bytes} bytes");
     }
 
-    // Including serverInfo, the modern result went from 884,853 to 184,921
-    // and then 161,206 bytes.
+    // Including serverInfo, the modern result went from 184,921 bytes to
+    // 161,938 bytes with help and the revised guidance.
     #[test]
     fn modern_discovery_fits_in_200_000_bytes() {
         let bytes = prepared().modern_body.len();
@@ -578,7 +591,7 @@ mod messages {
             LEGACY,
             "ListToolsResult",
         );
-        assert_eq!(result["tools"].as_array().unwrap().len(), 35);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 36);
         assert!(result.get("nextCursor").is_none());
         // `params` may be absent on a 2025-era request.
         let bare = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
@@ -591,7 +604,7 @@ mod messages {
             MODERN,
             "ListToolsResult",
         );
-        assert_eq!(result["tools"].as_array().unwrap().len(), 35);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 36);
         assert_eq!(result["ttlMs"], 300_000);
         assert_eq!(result["cacheScope"], "public");
     }
@@ -636,9 +649,182 @@ mod messages {
     // § Calls.
 
     #[test]
-    fn every_served_tool_resolves_to_its_verb_and_mode_in_both_revisions() {
+    fn help_lists_topics_without_a_vault_or_dispatch() {
+        for (revision, list) in [
+            (LEGACY, &prepared().legacy_body),
+            (MODERN, &prepared().modern_body),
+        ] {
+            let params = json!({"name":"help"});
+            let answer = if revision == LEGACY {
+                answered(legacy_headers(), &request(json!(1), "tools/call", params))
+            } else {
+                answered(
+                    modern_headers("tools/call", Some("help")),
+                    &modern_request("tools/call", params),
+                )
+            };
+            let result = assert_result(&answer, revision, "CallToolResult");
+            let listed: Value = serde_json::from_slice(list).unwrap();
+            let help = listed["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "help")
+                .unwrap();
+            let choices = &help["inputSchema"]["properties"]["topic"]["enum"];
+            assert_eq!(
+                choices,
+                &json!([
+                    "select", "read", "filter", "repair", "edit", "control", "recover"
+                ])
+            );
+            assert!(answer.body.len() < 512);
+            assert_eq!(result["structuredContent"], json!({"topics":choices}));
+            assert_eq!(help["_meta"]["modgud/groups"], json!(["read"]));
+            assert_eq!(
+                help["annotations"],
+                json!({"readOnlyHint":true,"openWorldHint":false})
+            );
+        }
+    }
+
+    #[test]
+    fn help_neither_bypasses_nor_expands_the_served_tool_set() {
+        let mut list = ToolList::derive([Verb::Get]).unwrap();
+        let refused = |tools: &ToolList, name: &str| {
+            let request = request(json!(1), "tools/call", json!({"name":name,"arguments":{}}));
+            let Message::Answered(answer) = handle(
+                &tools.prepare("0.0.0+test"),
+                legacy_headers().headers(),
+                &request,
+            ) else {
+                panic!("{name} was dispatched");
+            };
+            assert_error(&answer, 200, -32602, Some(json!(1)), &[LEGACY]);
+        };
+        refused(&list, "apply");
+        refused(&list, "repair_preview");
+        list.tools.retain(|t| t.name != "help");
+        refused(&list, "help");
+    }
+
+    #[test]
+    fn help_rejects_bad_arguments_without_echoing_or_executing_them() {
+        let list: Value = serde_json::from_slice(&prepared().legacy_body).unwrap();
+        let tools = list["tools"].as_array().unwrap();
+        let tool = tools.iter().find(|t| t["name"] == "help").unwrap();
+        let schema = super::fixtures::validator(&tool["inputSchema"]);
+        assert!(schema.is_valid(&json!({})));
+        for arguments in [
+            json!({"topic":"x".repeat(10_000)}),
+            json!({"topic":null}),
+            json!({"topic":["repair"]}),
+            json!({"topic":{"repair":null}}),
+            json!({"topic":1}),
+            json!({"topic":"repair","mode":"apply"}),
+            json!({"vault":{"by":"name","name":"notes"}}),
+            json!({"name":"delete","arguments":{"path":"alpha.md"}}),
+        ] {
+            assert!(!schema.is_valid(&arguments));
+            let params = json!({"name":"help","arguments":arguments});
+            let answer = answered(
+                modern_headers("tools/call", Some("help")),
+                &modern_request("tools/call", params),
+            );
+            assert!(answer.body.len() < 1024);
+            let result = assert_result(&answer, MODERN, "CallToolResult");
+            assert_eq!(result["isError"], true);
+            let failure = &result["structuredContent"];
+            assert_eq!(failure["class"], "request");
+            assert_eq!(failure["error"]["detail"]["code"], "serve/bad-request");
+            let message = failure["error"]["message"].as_str().unwrap();
+            for choice in tool["inputSchema"]["properties"]["topic"]["enum"]
+                .as_array()
+                .unwrap()
+            {
+                assert!(message.contains(choice.as_str().unwrap()));
+            }
+        }
+        let duplicate = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"help","arguments":{"topic":"edit","topic":"repair"}}}"#;
+        let result = assert_result(
+            &answered(legacy_headers(), duplicate),
+            LEGACY,
+            "CallToolResult",
+        );
+        assert_eq!(result["isError"], true);
+    }
+
+    #[test]
+    fn help_returns_only_one_bounded_guide_with_safe_examples() {
+        let list: Value = serde_json::from_slice(&prepared().legacy_body).unwrap();
+        let tools = list["tools"].as_array().unwrap();
+        let tool = |name: &Value| tools.iter().find(|t| t["name"] == *name).unwrap();
+        let schema = &tool(&json!("help"))["inputSchema"];
+        for topic in schema["properties"]["topic"]["enum"].as_array().unwrap() {
+            let args = json!({"topic":topic});
+            super::fixtures::validator(schema).validate(&args).unwrap();
+            let params = json!({"name":"help","arguments":args});
+            let answer = answered(
+                modern_headers("tools/call", Some("help")),
+                &modern_request("tools/call", params),
+            );
+            assert!(
+                answer.body.len() <= 3_072,
+                "{topic}: {} bytes",
+                answer.body.len()
+            );
+            let result = assert_result(&answer, MODERN, "CallToolResult");
+            let report = &result["structuredContent"];
+            assert_eq!(&report["topic"], topic);
+            assert!(report.get("topics").is_none());
+            let guide = report["guide"].as_str().unwrap();
+            assert!(!guide.is_empty());
+            let examples = report["examples"].as_array().unwrap();
+            assert!(!examples.is_empty());
+            for example in examples {
+                let listed = tool(&example["name"]);
+                assert_eq!(listed["annotations"]["readOnlyHint"], true);
+                assert!(example["arguments"].get("mode").is_none());
+                super::fixtures::validator(&listed["inputSchema"])
+                    .validate(&example["arguments"])
+                    .unwrap();
+            }
+            for word in match topic.as_str().unwrap() {
+                "repair" | "edit" => &[
+                    "immediately",
+                    "structuredContent.report.plan",
+                    "unchanged",
+                    "apply",
+                    "approval",
+                    "forecast.links",
+                    "report.incomplete_link_holders",
+                    "original preview",
+                ][..],
+                "control" => &["expected", "init", "vault_migrate", "approval"],
+                "recover" => &[
+                    "landed",
+                    "unknown",
+                    "apply_preview",
+                    "report.forecast.incomplete_link_holders",
+                    "original preview",
+                ],
+                _ => &[],
+            } {
+                assert!(guide.contains(word), "{topic} missing {word}");
+            }
+            if topic == "edit" {
+                assert!(
+                    guide.contains("validate"),
+                    "edit needs a link check after apply"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_wire_tool_resolves_to_its_verb_and_mode_in_both_revisions() {
         let list = ToolList::derive(Verb::ALL).unwrap();
-        for tool in &list.tools {
+        for (tool, verb, mode) in super::wire_tools(&list) {
             let arguments = json!({"vault": {"by": "name", "name": "notes"}, "z": [1, {"a": 2}]});
             for revision in [Revision::Legacy, Revision::Modern] {
                 let (sent, body) = match revision {
@@ -661,8 +847,8 @@ mod messages {
                 let Message::Call(call) = handle(prepared(), sent.headers(), &body) else {
                     panic!("{} is a call", tool.name);
                 };
-                assert_eq!(call.verb, tool.verb, "{}", tool.name);
-                assert_eq!(call.mode, tool.mode, "{}", tool.name);
+                assert_eq!(call.verb, verb, "{}", tool.name);
+                assert_eq!(call.mode, mode, "{}", tool.name);
                 assert_eq!(call.reply.revision(), revision);
                 // The arguments are the bytes as they arrived, a slice of the body.
                 let text = std::str::from_utf8(call.arguments).unwrap();
@@ -814,25 +1000,23 @@ mod messages {
     #[test]
     fn a_caller_supplied_mode_is_refused_for_every_mode_tool() {
         let list = ToolList::derive(Verb::ALL).unwrap();
-        let mode_tools: Vec<_> = list
-            .tools
-            .iter()
-            .filter(|tool| tool.mode.is_some())
+        let mode_tools: Vec<_> = super::wire_tools(&list)
+            .filter(|(_, _, mode)| mode.is_some())
             .collect();
         assert_eq!(mode_tools.len(), 20, "ten verbs, each with its preview");
-        for tool in mode_tools {
+        for (tool, _, mode) in mode_tools {
             for supplied in [r#""apply""#, r#""preview""#, "null", "{}"] {
                 let arguments =
                     format!(r#"{{"vault":{{"by":"name","name":"n"}},"mode":{supplied}}}"#);
                 assert!(
-                    norn_mcp::wire_body(arguments.as_bytes(), tool.mode).is_err(),
+                    norn_mcp::wire_body(arguments.as_bytes(), mode).is_err(),
                     "{} {supplied}",
                     tool.name
                 );
             }
-            let spliced = norn_mcp::wire_body(br#"{ }"#, tool.mode).unwrap();
+            let spliced = norn_mcp::wire_body(br#"{ }"#, mode).unwrap();
             let spliced: Value = serde_json::from_slice(&spliced).unwrap();
-            assert_eq!(spliced["mode"], serde_json::to_value(tool.mode).unwrap());
+            assert_eq!(spliced["mode"], serde_json::to_value(mode).unwrap());
         }
         let body = br#"{"vault":{"by":"name","name":"n"},"mode":"x"}"#;
         assert_eq!(&*norn_mcp::wire_body(body, None).unwrap(), body);
@@ -848,7 +1032,7 @@ mod tools {
     #[test]
     fn both_prepared_results_validate_and_every_input_schema_compiles() {
         let list = ToolList::derive(Verb::ALL).unwrap();
-        assert_eq!(list.tools.len(), 35);
+        assert_eq!(list.tools.len(), 36);
         let prepared = list.prepare("0.0.0+test");
         for (revision, bytes) in [
             ("2025-11-25", prepared.legacy_body),
@@ -873,10 +1057,8 @@ mod tools {
     #[test]
     fn discovery_leaves_mode_to_the_tool_name() {
         let list = ToolList::derive(Verb::ALL).unwrap();
-        for direct in list
-            .tools
-            .iter()
-            .filter(|t| t.mode == Some(ApplyMode::Apply))
+        for (direct, _, _) in
+            super::wire_tools(&list).filter(|(_, _, mode)| *mode == Some(ApplyMode::Apply))
         {
             let name = format!("{}_preview", direct.name);
             let preview = list.tools.iter().find(|t| t.name == name).unwrap();
@@ -896,10 +1078,13 @@ mod tools {
 
     #[test]
     fn write_guidance_distinguishes_replanning_from_approval() {
-        for tool in ToolList::derive(Verb::ALL).unwrap().tools {
-            let Some(mode) = tool.mode else { continue };
+        for (tool, verb, mode) in super::wire_tools(&ToolList::derive(Verb::ALL).unwrap()) {
+            let Some(mode) = mode else { continue };
             let guidance = &tool.description;
-            let control = matches!(tool.verb, Verb::Init | Verb::VaultMigrate);
+            if verb == Verb::New {
+                assert!(guidance.contains("`validate`"), "{}", tool.name);
+            }
+            let control = matches!(verb, Verb::Init | Verb::VaultMigrate);
             match mode {
                 ApplyMode::Apply => {
                     assert!(guidance.contains("immediately"), "{}", tool.name);
@@ -917,7 +1102,7 @@ mod tools {
                         tool.name
                     );
                     assert!(guidance.contains("unchanged"), "{}", tool.name);
-                    let destination = if control { tool.verb.as_str() } else { "apply" };
+                    let destination = if control { verb.as_str() } else { "apply" };
                     assert!(
                         guidance.contains(&format!("`{destination}`")),
                         "{}",
@@ -934,20 +1119,27 @@ mod tools {
 
     #[test]
     fn read_guidance_distinguishes_incomplete_answers_and_page_continuations() {
-        for tool in ToolList::derive([
-            Verb::Get,
-            Verb::Find,
-            Verb::Search,
-            Verb::Count,
-            Verb::Validate,
-            Verb::Describe,
-        ])
-        .unwrap()
-        .tools
-        {
+        for (tool, verb, _) in super::wire_tools(
+            &ToolList::derive([
+                Verb::Get,
+                Verb::Find,
+                Verb::Search,
+                Verb::Count,
+                Verb::Validate,
+                Verb::Describe,
+            ])
+            .unwrap(),
+        ) {
             let guidance = &tool.description;
             assert!(guidance.contains("unsatisfied"), "{}", tool.name);
-            let cursor = match tool.verb {
+            if matches!(verb, Verb::Count | Verb::Validate) {
+                assert!(
+                    guidance.contains("`resolves` is unsatisfied"),
+                    "{}",
+                    tool.name
+                );
+            }
+            let cursor = match verb {
                 Verb::Get => "report.page.page.value.next",
                 Verb::Count | Verb::Describe => "report.next",
                 _ => "report.page.next",
@@ -962,9 +1154,9 @@ mod tools {
 
     #[test]
     fn discovery_preserves_root_fields_and_reachable_constraints() {
-        for tool in ToolList::derive(Verb::ALL).unwrap().tools {
-            let mut original = serde_json::to_value(tool.verb.params_schema()).unwrap();
-            if tool.verb.takes_mode() {
+        for (tool, verb, _) in super::wire_tools(&ToolList::derive(Verb::ALL).unwrap()) {
+            let mut original = serde_json::to_value(verb.params_schema()).unwrap();
+            if verb.takes_mode() {
                 original["properties"]
                     .as_object_mut()
                     .unwrap()
@@ -999,7 +1191,7 @@ mod tools {
             );
 
             // The reviewed envelope is the only intentionally opaque input.
-            if matches!(tool.verb, Verb::Apply | Verb::Init | Verb::VaultMigrate) {
+            if matches!(verb, Verb::Apply | Verb::Init | Verb::VaultMigrate) {
                 for (key, field) in native["ResolvedPlan"]["properties"]
                     .as_object_mut()
                     .unwrap()
@@ -1202,7 +1394,7 @@ mod tools {
                  "conditions":[{"condition":"expected_value","path":"b.md","field":"status","expect":{"state":"absent"}}]}
             ]
         }});
-        for tool in ToolList::derive([Verb::Apply]).unwrap().tools {
+        for (tool, _, _) in super::wire_tools(&ToolList::derive([Verb::Apply]).unwrap()) {
             let schema = validator(&tool.input_schema);
             schema.validate(&args).unwrap();
             for (pointer, bad) in [
@@ -1229,10 +1421,10 @@ mod tools {
     #[test]
     fn resolved_plans_keep_their_tag_required_fields_and_closed_envelope() {
         let verbs = [Verb::Apply, Verb::Init, Verb::VaultMigrate];
-        for tool in ToolList::derive(verbs).unwrap().tools {
+        for (tool, verb, _) in super::wire_tools(&ToolList::derive(verbs).unwrap()) {
             let schema = validator(&tool.input_schema);
             let mut args = json!({});
-            let key = if tool.verb == Verb::Apply {
+            let key = if verb == Verb::Apply {
                 "plan"
             } else {
                 args["vault"] = json!({"by":"name","name":"notes"});
@@ -1303,14 +1495,14 @@ mod tools {
                     .as_array()
                     .unwrap()
                     .len(),
-                35
+                36
             );
             assert_eq!(
                 serde_json::from_slice::<Value>(&prepared.modern_body).unwrap()["tools"]
                     .as_array()
                     .unwrap()
                     .len(),
-                35
+                36
             );
         }
     }
@@ -1329,14 +1521,15 @@ mod tools {
                 "new_preview",
                 "init",
                 "init_preview",
-                "vault_set"
+                "vault_set",
+                "help"
             ]
         );
         for (tool, group, destructive) in list
             .tools
             .iter()
-            .zip(["read", "write", "read", "admin", "read", "admin"])
-            .zip([None, Some(false), None, Some(false), None, Some(true)])
+            .zip(["read", "write", "read", "admin", "read", "admin", "read"])
+            .zip([None, Some(false), None, Some(false), None, Some(true), None])
             .map(|((t, g), d)| (t, g, d))
         {
             assert_eq!(tool.meta, json!({"modgud/groups":[group]}));
@@ -1587,9 +1780,9 @@ mod tools {
     }
 
     #[test]
-    fn every_tool_round_trips_to_the_native_params_type() {
-        for tool in ToolList::derive(Verb::ALL).unwrap().tools {
-            let arguments = representative(tool.verb);
+    fn every_wire_tool_round_trips_to_the_native_params_type() {
+        for (tool, verb, mode) in super::wire_tools(&ToolList::derive(Verb::ALL).unwrap()) {
+            let arguments = representative(verb);
             validator(&tool.input_schema)
                 .validate(&arguments)
                 .unwrap_or_else(|e| panic!("{}: {e}", tool.name));
@@ -1597,8 +1790,8 @@ mod tools {
             // a value parsed from them.
             let text = serde_json::to_string(&arguments).unwrap();
             let body = tool.wire_body(text.as_bytes()).unwrap();
-            let native = &native_bytes(&text, tool.mode);
-            match tool.verb {
+            let native = &native_bytes(&text, mode);
+            match verb {
                 Verb::Find => parse_equal::<FindParams>(&body, native),
                 Verb::Search => parse_equal::<SearchParams>(&body, native),
                 Verb::Get => parse_equal::<GetParams>(&body, native),
@@ -1632,14 +1825,12 @@ mod tools {
     #[test]
     fn all_new_set_delete_presence_combinations_keep_wire_refusals() {
         let list = ToolList::derive(Verb::ALL).unwrap();
-        for tool in list
-            .tools
-            .iter()
-            .filter(|tool| matches!(tool.verb, Verb::New | Verb::Set | Verb::Delete))
+        for (tool, verb, _) in super::wire_tools(&list)
+            .filter(|(_, verb, _)| matches!(verb, Verb::New | Verb::Set | Verb::Delete))
         {
             let schema = validator(&tool.input_schema);
-            let original = validator(&serde_json::to_value(tool.verb.params_schema()).unwrap());
-            let variants: Vec<(Value, bool)> = match tool.verb {
+            let original = validator(&serde_json::to_value(verb.params_schema()).unwrap());
+            let variants: Vec<(Value, bool)> = match verb {
                 Verb::New => (0..64)
                     .map(|bits| {
                         let keys = [
@@ -1713,7 +1904,7 @@ mod tools {
                     "{} {arguments}",
                     tool.name
                 );
-                let accepted = match tool.verb {
+                let accepted = match verb {
                     Verb::New => serde_json::from_slice::<NewParams>(&body).is_ok(),
                     Verb::Set => serde_json::from_slice::<SetParams>(&body).is_ok(),
                     Verb::Delete => serde_json::from_slice::<DeleteParams>(&body).is_ok(),
@@ -1736,7 +1927,7 @@ mod tools {
             prepared.legacy_body.len(),
             prepared.modern_body.len()
         );
-        assert_eq!(list.tools.len(), 35);
+        assert_eq!(list.tools.len(), 36);
     }
 
     #[test]
@@ -1747,7 +1938,7 @@ mod tools {
                 ("read", None)
             } else {
                 match tool.name.as_str() {
-                    "find" | "search" | "get" | "count" | "validate" | "describe"
+                    "help" | "find" | "search" | "get" | "count" | "validate" | "describe"
                     | "vault_list" | "vault_resolve" | "vault_status" | "doctor_registry" => {
                         ("read", None)
                     }
@@ -1779,11 +1970,11 @@ mod tools {
 
     #[test]
     fn tool_names_fix_mode_and_other_arguments_are_preserved() {
-        for tool in ToolList::derive(Verb::ALL).unwrap().tools {
-            if tool.mode.is_none() {
+        for (tool, verb, mode) in super::wire_tools(&ToolList::derive(Verb::ALL).unwrap()) {
+            if mode.is_none() {
                 continue;
             }
-            let arguments = representative(tool.verb);
+            let arguments = representative(verb);
             let body: Value =
                 serde_json::from_slice(&tool.wire_body(arguments.to_string().as_bytes()).unwrap())
                     .unwrap();
@@ -1824,10 +2015,12 @@ mod tools {
     fn a_fields_map_keeps_its_order_and_a_duplicate_key_is_refused_as_on_the_wire() {
         let list = ToolList::derive(Verb::ALL).unwrap();
         for name in ["new", "new_preview"] {
-            let tool = list.tools.iter().find(|tool| tool.name == name).unwrap();
+            let (tool, _, mode) = super::wire_tools(&list)
+                .find(|(tool, _, _)| tool.name == name)
+                .unwrap();
             let ordered = r#"{"vault":{"by":"name","name":"notes"},"fields":{"title":"T","status":"draft","aardvark":1},"body":"x"}"#;
             let body = tool.wire_body(ordered.as_bytes()).unwrap();
-            let native = native_bytes(ordered, tool.mode);
+            let native = native_bytes(ordered, mode);
             let parsed: NewParams = serde_json::from_slice(&body).unwrap();
             let expected: NewParams = serde_json::from_slice(&native).unwrap();
             assert_eq!(parsed, expected, "{name}");
@@ -1840,7 +2033,7 @@ mod tools {
 
             let duplicate = r#"{"vault":{"by":"name","name":"notes"},"fields":{"title":"a","title":"b"},"body":"x"}"#;
             let body = tool.wire_body(duplicate.as_bytes()).unwrap();
-            let native = native_bytes(duplicate, tool.mode);
+            let native = native_bytes(duplicate, mode);
             // Positions differ by the splice; the reason does not.
             let reason = |error: serde_json::Error| {
                 let text = error.to_string();

@@ -11,6 +11,9 @@
 //! never presented again, and a host the bridge launched reaped once it has
 //! exited.
 
+#[path = "help.rs"]
+mod help;
+
 #[path = "stdio_takeover.rs"]
 mod takeover;
 

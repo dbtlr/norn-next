@@ -31,6 +31,8 @@ directly from the entry with the task that calls for it.
   `` MCP · `get` ``, then a `json` fence containing one line of arguments.
   Use real values. Describe dynamic
   handoffs such as the approved plan or next cursor beside the example.
+- Keep MCP-only `help` calls inline. Every example a topic returns must
+  match a paired example in the installed skill.
 - Preserve warnings about incomplete answers and link coverage, distinguish
   previews from immediate writes, and keep approval and recovery instructions
   on the path that needs them.

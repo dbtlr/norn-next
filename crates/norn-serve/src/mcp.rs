@@ -28,8 +28,8 @@ pub(crate) struct McpCounters {
     pub(crate) tool_list_derivations: AtomicU64,
     /// Messages handed to `norn-mcp`: every `/mcp` POST whose body arrived.
     pub(crate) messages: AtomicU64,
-    /// Of those, the `tools/call`s that named a served tool with object
-    /// arguments, and so went on toward dispatch.
+    /// Of those, the `tools/call`s that named a wire tool with object
+    /// arguments and went on toward dispatch. Help is answered in translation.
     pub(crate) calls: AtomicU64,
     /// Nanoseconds the wrappers spent splicing and composing, across every
     /// call: the clock `mcp.calls` pairs with.

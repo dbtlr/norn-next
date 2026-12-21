@@ -15,3 +15,5 @@ norn apply plan.json --yes --format json
 ```
 
 On MCP pass `structuredContent.report.plan` unchanged as `plan` to `apply_preview` to check or `apply` to write. Review fresh proposals separately.
+
+After `edit` or `set`, [validate](validate.md) for broken links the preview can miss.

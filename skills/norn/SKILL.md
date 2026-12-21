@@ -24,6 +24,8 @@ Preview with MCP `_preview` tools (omit `mode`) or CLI `--dry-run --format json`
 
 Review paths and `report.forecast.links` warnings. After approval submit the exact document plan (`report.plan`) to `apply`. MCP control files use `expected`. Check `report.targets`, `report.links` and `incomplete_link_holders`. Inspect actual state after a lost reply. Never retry blindly.
 
+MCP `help` with `{}` lists topics. Request one with `{"topic":"repair"}`.
+
 ## Open only the guide the job needs
 
 - [Find, page or read sections](references/read.md)
