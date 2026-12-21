@@ -34,6 +34,16 @@
 //! key and path, so a bounded head seeks admitted candidates in ladder order
 //! without stepping through an ignored subtree.
 //!
+//! # The exemption is shaped by the declaration too
+//!
+//! `validation_exempt` is 1 where the declaration exempts the path from
+//! validation ([`crate::ContentModel::exempts`]), under the root's glob
+//! fold, and 0 elsewhere. The changeset writes it under its pinned
+//! declaration and an in-database reload rewrites it where the exemption
+//! moved, so link health reads it off the holding row beside each link and
+//! files no finding about a link an exempt document holds. It defaults to 0,
+//! which is a declaration exempting nothing.
+//!
 //! # Two indexes over one column: the root's order and the answer's
 //!
 //! `documents_path` is unique and compares bytes, which is what the store's
@@ -166,6 +176,7 @@ const STATEMENTS: &[&str] = &[
     suffix_key                   TEXT    NOT NULL,
     path_key                     TEXT    NOT NULL,
     admitting_segments           INTEGER NOT NULL CHECK (admitting_segments >= 1),
+    validation_exempt            INTEGER NOT NULL DEFAULT 0 CHECK (validation_exempt IN (0, 1)),
     content_hash                 TEXT,
     byte_length                  INTEGER,
     body                         TEXT,

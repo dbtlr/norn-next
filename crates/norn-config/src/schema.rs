@@ -34,6 +34,7 @@
 //!   undeclared: report
 //! paths:
 //!   exclude: ["private/**", "**/*.tmp"]
+//!   validation_exempt: ["templates/**"]
 //!   ambiguity_ignore: ["archive/**"]
 //! rules:
 //!   task:
@@ -93,6 +94,15 @@
 //! keeps a document in the vault and only out of the candidates a short link
 //! counts, and a schema rule's `exclude` only takes a document out of what
 //! that one rule selects. See [`VaultSchema::exclude`].
+//!
+//! **An exempt path is in the vault and is not judged.**
+//! `paths.validation_exempt` lists globs in the same grammar, matched the way
+//! `paths.exclude` matches — the path or a folder above it, under the root's
+//! case behavior — and a document there stays indexed, searchable and a link
+//! target, while the schema and link findings it would originate are not
+//! reported. What its bytes fail to say — an unreadable document, a
+//! frontmatter block nothing read — is still reported, and a path both lists
+//! name is excluded. See [`VaultSchema::validation_exempt`].
 //!
 //! Every section is optional. A schema that declares nothing — which is what
 //! `version: 1` alone is — is a valid schema that judges no document, and
@@ -204,7 +214,7 @@ const FIELD_KEYS: &[&str] = &["type", "shape"];
 const TAG_KEYS: &[&str] = &["declared", "patterns", "undeclared"];
 
 /// The keys the path rules hold.
-const PATH_KEYS: &[&str] = &["exclude", "ambiguity_ignore"];
+const PATH_KEYS: &[&str] = &["exclude", "validation_exempt", "ambiguity_ignore"];
 
 /// One vault's declaration about itself.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -212,6 +222,7 @@ pub struct VaultSchema {
     fields: BTreeMap<String, DeclaredField>,
     tags: TagFacet,
     exclude: Vec<Pattern>,
+    validation_exempt: Vec<Pattern>,
     ambiguity_ignore: Vec<Pattern>,
     rules: BTreeMap<String, Rule>,
     creation_rules: BTreeMap<String, CreationRule>,
@@ -249,7 +260,8 @@ impl VaultSchema {
         let schema = VaultSchema {
             fields,
             tags: read_tags(&document)?,
-            exclude: read_exclude(&document)?,
+            exclude: read_places(&document, "exclude")?,
+            validation_exempt: read_places(&document, "validation_exempt")?,
             ambiguity_ignore: read_ambiguity_ignore(&document)?,
             rules,
             creation_rules: creation::read_creatable(&document)?,
@@ -326,6 +338,43 @@ impl VaultSchema {
         &self.exclude
     }
 
+    /// The places whose documents the vault keeps without judging them:
+    /// `paths.validation_exempt`, in the order written.
+    ///
+    /// **A path is exempt where [`VaultSchema::exclude`] would exclude it**:
+    /// the same grammar, matched against the path or a folder above it,
+    /// by whole segments, under the root's case behavior
+    /// ([`VaultSchema::exempts`]). A template folder is the use: its notes
+    /// hold placeholders and leave required fields out on purpose.
+    ///
+    /// An exempt document **stays in the vault** — indexed, searchable,
+    /// counted, addressable, editable and a link target, and a link to it
+    /// from a judged document is judged as ever. What it is spared is the
+    /// findings it would originate: its schema rule, field declaration and
+    /// undeclared-tag findings and the link-health findings of its own
+    /// links, so neither a summary, a finding predicate nor a repair meets
+    /// them, and a write at an exempt path needs no force for them. What its
+    /// bytes fail to say — an unreadable document, a frontmatter block
+    /// nothing read, bytes or a path that are not UTF-8 — is still reported,
+    /// because that is a fact about the file and not a judgment of it.
+    ///
+    /// A path [`VaultSchema::exclude`] names is out of the vault whatever
+    /// this says. A schema rule's own `exclude` differs too: it takes a
+    /// document out of what that one rule selects, while every other rule,
+    /// the field declarations and link health still judge it.
+    pub fn validation_exempt(&self) -> &[Pattern] {
+        &self.validation_exempt
+    }
+
+    /// Whether the document at the vault-relative `path` is exempt from
+    /// validation: it, or a folder above it, matches a
+    /// [`VaultSchema::validation_exempt`] pattern, letters compared as
+    /// `case` says — the fold the vault root proved, as for every glob over
+    /// a vault path.
+    pub fn exempts(&self, path: &str, case: CaseFold) -> bool {
+        norn_wire::names_place(&self.validation_exempt, path, case)
+    }
+
     /// The creation rules, in the byte order of their names.
     ///
     /// Read by `describe`, which reports each as a facet. The planner reads
@@ -379,7 +428,12 @@ impl VaultSchema {
     /// [`VaultSchema::ambiguity_ignore`], and a link's finding is re-decided
     /// by the store over stored facts, not derived again from the document's
     /// bytes, so that declaration is no term here: what a pin owes link health
-    /// is the carrier below, whatever this answers.
+    /// is the carrier below, whatever this answers. A validation exemption is
+    /// no term either: the findings it spares a document are judged only
+    /// under one of the terms above, and the exemption the store keeps
+    /// beside each row is a function of its path, rewritten where a reload
+    /// moves it and by the re-derivation every pin owes, as the
+    /// ambiguity-ignore count is.
     ///
     /// **A dormant carrier.** Its consuming layer is the host's heal after a
     /// pin, once the store re-decides link health over every link at the pin
@@ -668,6 +722,12 @@ pub enum GlobProblem {
     /// An empty segment — a leading, trailing or doubled `/` — which no
     /// document path holds.
     EmptySegment,
+    /// A `.` or `..` segment in a `paths.exclude` or
+    /// `paths.validation_exempt` glob, which no document path holds.
+    DotSegment {
+        /// The segment, as written.
+        segment: String,
+    },
 }
 
 impl fmt::Display for GlobProblem {
@@ -690,6 +750,10 @@ impl fmt::Display for GlobProblem {
             }
             GlobProblem::EmptySegment => formatter.write_str(
                 "holds an empty segment, which no document path holds",
+            ),
+            GlobProblem::DotSegment { segment } => write!(
+                formatter,
+                "holds the segment `{segment}`, which no document path holds"
             ),
         }
     }
@@ -981,27 +1045,42 @@ fn read_ambiguity_ignore(document: &serde_yaml::Mapping) -> Result<Vec<Pattern>,
     }
 }
 
-/// `paths.exclude`: the shared pattern grammar, with no empty segment.
+/// A list of places under `paths`, `paths.exclude` or
+/// `paths.validation_exempt`: the shared pattern grammar, with no empty
+/// segment. One reader for both, because both name places the same way.
 ///
-/// **An empty segment is refused** — a leading, trailing or doubled `/` —
-/// because no vault path holds one, so the pattern would exclude nothing
-/// while its author believes a folder is out of the vault. The rule globs
-/// refuse the same typo for the same reason.
-fn read_exclude(document: &serde_yaml::Mapping) -> Result<Vec<Pattern>, VaultSchemaError> {
-    const AT: &str = "paths.exclude";
-    let Some(value) = read_paths(document)?.and_then(|paths| at(paths, "exclude")) else {
+/// **An empty or dot segment is refused** — a leading, trailing or doubled
+/// `/`, or a `.` or `..` segment such as `./archive/**` — because no vault
+/// path holds one, so the pattern would name nothing while its author
+/// believes a folder is named. The rule globs refuse an empty segment for
+/// the same reason.
+fn read_places(
+    document: &serde_yaml::Mapping,
+    key: &str,
+) -> Result<Vec<Pattern>, VaultSchemaError> {
+    let Some(value) = read_paths(document)?.and_then(|paths| at(paths, key)) else {
         return Ok(Vec::new());
     };
-    let patterns = read_patterns(AT, value)?;
-    if let Some(pattern) = patterns
-        .iter()
-        .find(|pattern| pattern.as_str().split('/').any(str::is_empty))
-    {
-        return Err(VaultSchemaError::Glob {
-            at: AT.to_string(),
-            glob: pattern.as_str().to_string(),
-            problem: GlobProblem::EmptySegment,
-        });
+    let at_path = format!("paths.{key}");
+    let patterns = read_patterns(&at_path, value)?;
+    for pattern in &patterns {
+        let problem = pattern
+            .as_str()
+            .split('/')
+            .find_map(|segment| match segment {
+                "" => Some(GlobProblem::EmptySegment),
+                "." | ".." => Some(GlobProblem::DotSegment {
+                    segment: segment.to_string(),
+                }),
+                _ => None,
+            });
+        if let Some(problem) = problem {
+            return Err(VaultSchemaError::Glob {
+                at: at_path,
+                glob: pattern.as_str().to_string(),
+                problem,
+            });
+        }
     }
     Ok(patterns)
 }

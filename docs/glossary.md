@@ -28,6 +28,10 @@ _Avoid_: Parsed schema
 A place a vault schema declares outside the vault: a Markdown file or other file there, or beneath a folder there, is not in the vault, so Norn neither reads, indexes, resolves nor writes it, and refuses to create or move anything into it. It is broader than an ambiguity-ignore path rule, which keeps a document in the vault and out of the candidates a short link counts, and than a schema rule's exclusion, which takes a document out of what that one rule selects.
 _Avoid_: Ignore (unqualified), hidden path
 
+**Validation exemption**:
+A place a vault schema keeps in the vault without judging what stands there: a vault document there, or beneath a folder there, stays indexed, searchable and a link target, while the schema and link-health findings it would originate are not reported; what its bytes fail to say still is. A schema exclusion of the same place wins, and a schema rule's exclusion differs in sparing a document only that one rule.
+_Avoid_: Ignore (unqualified), skip, template folder
+
 **Schema rule**:
 A named part of a vault schema stating what the vault documents it selects must hold. It selects by what a document's frontmatter says, and a path narrows that selection or, alone, adds an area's requirements; a document is held to every schema rule that selects it at once, and where it stands never decides what it is.
 _Avoid_: Rule (unqualified; a creation rule is a different concept), folder rule, validation rule

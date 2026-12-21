@@ -151,7 +151,7 @@ pub(crate) fn links_sql(key: SuffixKey, selected: Selected) -> String {
     let driver = match selected {
         Selected::Documents => {
             return format!(
-                "SELECT {columns}, NULL, NULL, NULL, EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= '')
+                "SELECT {columns}, NULL, NULL, NULL, EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= ''), d.validation_exempt
          FROM json_each(?1) AS j CROSS JOIN documents AS d CROSS JOIN links AS l
          LEFT JOIN link_keys AS k ON k.link = l.id
          WHERE d.path = j.value AND l.document = d.id"
@@ -159,7 +159,7 @@ pub(crate) fn links_sql(key: SuffixKey, selected: Selected) -> String {
         }
         Selected::Links => {
             return format!(
-                "SELECT {columns}, NULL, NULL, NULL, EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= '')
+                "SELECT {columns}, NULL, NULL, NULL, EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= ''), d.validation_exempt
          FROM json_each(?1) AS j CROSS JOIN links AS l CROSS JOIN documents AS d
          LEFT JOIN link_keys AS k ON k.link = l.id
          WHERE l.id = j.value AND d.id = l.document"
@@ -221,7 +221,7 @@ pub(crate) fn links_sql(key: SuffixKey, selected: Selected) -> String {
             .to_string(),
     };
     format!(
-        "SELECT {columns}, p.after_text, p.after_first, p.after_second, EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= '')
+        "SELECT {columns}, p.after_text, p.after_first, p.after_second, EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= ''), d.validation_exempt
          FROM ({driver}) AS p CROSS JOIN links AS l CROSS JOIN documents AS d
          LEFT JOIN link_keys AS k ON k.link = l.id
          WHERE l.id = p.link AND d.id = l.document"

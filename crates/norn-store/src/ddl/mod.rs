@@ -79,9 +79,11 @@ pub(crate) mod tombstones;
 pub(crate) mod vault_files;
 
 /// The store schema version: the normalized resolution key columns (3), the
-/// anchored-link index, `link_anchor_keys` (4), and the death prune's index of
-/// broken findings in the order they were filed, `findings_broken_filed` (5).
-pub const STORE_SCHEMA_VERSION: i64 = 5;
+/// anchored-link index, `link_anchor_keys` (4), the death prune's index of
+/// broken findings in the order they were filed, `findings_broken_filed` (5),
+/// and each document's validation exemption, `documents.validation_exempt`
+/// (6).
+pub const STORE_SCHEMA_VERSION: i64 = 6;
 
 /// The areas, in execution order. `meta` is first, and it is the substrate's
 /// table rather than this tree's, because it is what an open reads to decide

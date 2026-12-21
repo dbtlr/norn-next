@@ -386,8 +386,7 @@ where
     let skipped = std::mem::take(&mut composition.skipped);
     let kept = std::mem::take(&mut composition.kept);
     drop(composition);
-    let judges_place = declared.schema().reads_document_paths();
-    let carried = carried_readings(plan, &units, &contents, &states, view, links, judges_place)?;
+    let carried = carried_readings(plan, (&units, &contents, &states), view, links, declared)?;
     let mut after: Vec<Option<Holding<'_>>> = vec![None; plan.transitions.len()];
     for ((unit, content), reading) in units.iter().zip(&contents).zip(&carried) {
         let written = match unit {
@@ -770,6 +769,12 @@ struct CarriedReading {
     /// bytes decode as no document, which is judged alike wherever it
     /// stands.
     block: Option<HeldBlock>,
+    /// The judgment of the carried bytes whole at the place it leaves and the
+    /// place it lands, where the move crosses a validation exemption in a
+    /// vault that reports undeclared tags: an exempt document's tags were
+    /// judged nowhere, so the block alone would let the move introduce a tag
+    /// finding no check saw. `None` for every other carried document.
+    whole: Option<(schema::Judged, schema::Judged)>,
 }
 
 /// What each written target a move carries byte for byte holds, by unit: its
@@ -784,18 +789,29 @@ struct CarriedReading {
 /// and both are read from those bytes: the one copy a move the index lags
 /// holds, a declared limit. A carried move the index vouches for holds no
 /// copy of its document, only the projection of its frontmatter.
+///
+/// **A move across a validation exemption reads the file.** Where the vault
+/// reports undeclared tags and the document leaves an exempt place for a
+/// judged one, or the reverse, its bytes are read whole once and judged at
+/// both places ([`schema::judge`]), since its tags decide a finding the
+/// block cannot; only the two judgments are kept, never the bytes.
 fn carried_readings<V: VaultView>(
     plan: &ResolvedPlan,
-    units: &[Unit],
-    contents: &[Option<Written>],
-    states: &[TargetState],
+    (units, contents, states): (&[Unit], &[Option<Written>], &[TargetState]),
     view: &V,
     links: Links<'_>,
-    judges_place: bool,
+    declared: &Declared,
 ) -> Result<Vec<Option<CarriedReading>>, Unfit>
 where
     V::Error: std::fmt::Display,
 {
+    let schema = declared.schema();
+    let judges_place = schema.reads_document_paths();
+    let case = crate::stored_path_order(view.normalizer().case_sensitivity()).glob_case();
+    let crosses = |source: &DocumentPath, written: &DocumentPath| {
+        schema.tags().reports_undeclared()
+            && schema.exempts(source.as_str(), case) != schema.exempts(written.as_str(), case)
+    };
     let index_of = transition_index(plan, view.normalizer());
     let mut carried = Vec::with_capacity(units.len());
     for (unit, content) in units.iter().zip(contents) {
@@ -809,10 +825,11 @@ where
         }]
         .path;
         let wants_block = judges_place && state.is_document();
+        let wants_whole = state.is_document() && crosses(source, written);
         let mut held = None;
         let mut block = None;
         for at in [source, written] {
-            if held.is_none() {
+            if held.is_none() && !wants_whole {
                 held = vouched(at, state, links).map_err(Unfit::Unread)?;
                 if held.is_some() && wants_block {
                     block = vouched_block(at, state, links).map_err(Unfit::Unread)?;
@@ -820,7 +837,11 @@ where
             }
         }
         let reading = match held {
-            Some(links) if block.is_some() || !wants_block => CarriedReading { links, block },
+            Some(links) if block.is_some() || !wants_block => CarriedReading {
+                links,
+                block,
+                whole: None,
+            },
             _ => {
                 // The source where this apply still sees it at that hash,
                 // else the target the copy landed at.
@@ -828,10 +849,17 @@ where
                     .get(&identity_of(view.normalizer(), source))
                     .is_some_and(|&index| matches!(states[index], TargetState::AtBefore(Some(_))));
                 let at = if seen { source } else { written };
-                let (links, read) = read_carried(at, state, view)?;
+                let (links, read, bytes) = read_carried(at, state, view)?;
+                let whole = wants_whole.then(|| {
+                    (
+                        schema::judge(source, &bytes, declared, case),
+                        schema::judge(written, &bytes, declared, case),
+                    )
+                });
                 CarriedReading {
                     links,
                     block: read.filter(|_| wants_block),
+                    whole,
                 }
             }
         };
@@ -840,14 +868,19 @@ where
     Ok(carried)
 }
 
+/// What [`read_carried`] reads off a carried document's bytes: its links, its
+/// frontmatter block, and the bytes.
+type CarriedBytes = (Vec<LinkFact>, Option<HeldBlock>, Arc<[u8]>);
+
 /// The links and the frontmatter block of the document at `at`, read from
-/// its bytes whole where it stands at `state`; drift where it holds anything
-/// else. The block is `None` where the bytes decode as no document.
+/// its bytes whole where it stands at `state`, and the bytes; drift where it
+/// holds anything else. The block is `None` where the bytes decode as no
+/// document.
 fn read_carried<V: VaultView>(
     at: &DocumentPath,
     state: &FileState,
     view: &V,
-) -> Result<(Vec<LinkFact>, Option<HeldBlock>), Unfit>
+) -> Result<CarriedBytes, Unfit>
 where
     V::Error: std::fmt::Display,
 {
@@ -862,7 +895,7 @@ where
             hash,
             body: Body::Held(bytes),
         } if spelled == *at && state.hash() == Some(&hash) => {
-            Ok((document_links(&bytes), frontmatter_block(&bytes)))
+            Ok((document_links(&bytes), frontmatter_block(&bytes), bytes))
         }
         Entry::Document {
             at: spelled,
@@ -963,14 +996,17 @@ impl Judging<'_> {
     /// change with the path. Its bytes are the moved document's own,
     /// unchanged, and every finding they conclude but a rule's is a function
     /// of the bytes, the same wherever they stand. A rule's `match.path`,
-    /// `exclude.path` and `allowed_paths` read where a document stands, so the
+    /// `exclude.path` and `allowed_paths` read where a document stands, and so
+    /// does a validation exemption, so the
     /// same bytes can breach a rule at one place and not another: where the
-    /// schema states such a rule, the carried document's frontmatter block
+    /// schema states such a rule or an exemption, the carried document's frontmatter block
     /// ([`CarriedReading`]) is judged at the place it leaves and the place it
     /// lands ([`crate::derivation::judge_block`]), and each violation whose
     /// identity the destination introduces refuses, a changed combined
-    /// constraint included. Where no rule reads a place, nothing is judged
-    /// again.
+    /// constraint included. A move across an exemption in a vault reporting
+    /// undeclared tags is judged on its bytes whole at both places instead
+    /// ([`CarriedReading::whole`]). Where nothing reads a place, nothing is
+    /// judged again.
     ///
     /// **What each written result holds is kept in `holdings`**: every
     /// finding its judgment concludes, by the path it is written at — for a
@@ -1000,7 +1036,19 @@ impl Judging<'_> {
                     if !matches!(self.states[written], TargetState::AtBefore(_)) {
                         continue;
                     }
-                    if let Some(block) = reading.as_ref().and_then(|reading| reading.block.as_ref())
+                    if let Some((before, after)) =
+                        reading.as_ref().and_then(|reading| reading.whole.as_ref())
+                    {
+                        let path = &self.plan.transitions[written].path;
+                        holdings.insert(path.clone(), schema::Holding::of_whole(after));
+                        checks.extend(schema::introduced(
+                            path,
+                            after.clone(),
+                            std::slice::from_ref(before),
+                            citations,
+                        ));
+                    } else if let Some(block) =
+                        reading.as_ref().and_then(|reading| reading.block.as_ref())
                     {
                         let path = &self.plan.transitions[written].path;
                         let before = schema::judge_block(source, block, self.declared, case);

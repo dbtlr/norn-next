@@ -201,8 +201,8 @@ impl ContainerKind {
 
 /// Which rule a path rule states.
 ///
-/// On the wire a rule is the flat string itself: `"ambiguity_ignore"` or
-/// `"exclude"`.
+/// On the wire a rule is the flat string itself: `"ambiguity_ignore"`,
+/// `"exclude"` or `"validation_exempt"`.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -212,6 +212,9 @@ pub enum PathRuleKind {
     /// Paths the vault holds nothing at: no document or vault file there is
     /// read, indexed, resolved or written.
     Exclude,
+    /// Paths whose documents stay in the vault, indexed and linkable, while
+    /// the schema and link findings they would originate are not reported.
+    ValidationExempt,
 }
 
 /// What a schema rule selects documents by, as the rule writes it.
@@ -670,7 +673,9 @@ impl Facet {
     /// The key is the one text the facet itself spells: a declared field's
     /// and an observed field's frontmatter key, a declared tag's name, a tag
     /// pattern's and an ambiguity-ignore path rule's pattern, an exclude path
-    /// rule's pattern followed by a NUL and `exclude`, a creation rule's and a schema
+    /// rule's pattern followed by a NUL and `exclude`, a validation-exempt
+    /// path rule's pattern followed by a NUL and `validation_exempt`, a
+    /// creation rule's and a schema
     /// rule's name, the inbox's target, and, for the undeclared-tags facet, the
     /// stance spelling — `allow` or `report`.
     /// Beside the kind, that names one facet within its shape, which is what a
@@ -690,11 +695,12 @@ impl Facet {
             Facet::DeclaredTag { name } => name.clone(),
             Facet::TagPattern { pattern } => pattern.clone(),
             // An exclusion keys just after an ambiguity-ignore glob of the
-            // same text, so a schema stating one glob under both rules pages
-            // each once.
+            // same text, and a validation exemption just after both, so a
+            // schema stating one glob under several rules pages each once.
             Facet::PathRule { rule, pattern } => match rule {
                 PathRuleKind::AmbiguityIgnore => pattern.clone(),
                 PathRuleKind::Exclude => format!("{pattern}\u{0}exclude"),
+                PathRuleKind::ValidationExempt => format!("{pattern}\u{0}validation_exempt"),
             },
             Facet::UndeclaredTags { stance } => stance.as_str().to_string(),
             Facet::CreationRule {

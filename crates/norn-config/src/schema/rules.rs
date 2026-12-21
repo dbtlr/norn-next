@@ -808,17 +808,20 @@ impl VaultSchema {
         self.rules.values()
     }
 
-    /// Whether some rule reads where a document stands: a `match.path`, an
-    /// `exclude.path` or `allowed_paths`. Where none does, one frontmatter is
-    /// judged alike at every path ([`VaultSchema::judge`]), so the write gate
-    /// judges a document a move carries byte for byte again only where this
-    /// holds.
+    /// Whether judging a document reads where it stands: some rule's
+    /// `match.path`, `exclude.path` or `allowed_paths`, or a
+    /// `paths.validation_exempt` place, which decides whether the document
+    /// is judged at all ([`VaultSchema::exempts`]). Where none does, one
+    /// frontmatter is judged alike at every path ([`VaultSchema::judge`]),
+    /// so the write gate judges a document a move carries byte for byte
+    /// again only where this holds.
     pub fn reads_document_paths(&self) -> bool {
-        self.rules.values().any(|rule| {
-            rule.selector.path.is_some()
-                || !rule.selector.exclude.is_empty()
-                || rule.allowed_paths.is_some()
-        })
+        !self.validation_exempt.is_empty()
+            || self.rules.values().any(|rule| {
+                rule.selector.path.is_some()
+                    || !rule.selector.exclude.is_empty()
+                    || rule.allowed_paths.is_some()
+            })
     }
 
     /// The rule called `name`, if the schema declares one.

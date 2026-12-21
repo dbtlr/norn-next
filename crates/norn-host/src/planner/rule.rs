@@ -216,7 +216,7 @@ fn states_rule_defaults(schema: &VaultSchema) -> bool {
 /// the rule defaults fill each required field its own frontmatter leaves out
 /// ([`VaultSchema::fill_rule_defaults`]), `clock` read only where a default
 /// reading it is proposed for a field or compared with a filled value;
-/// `None` where none fills; or why it takes none. A key
+/// `None` where none fills or `path` is validation-exempt; or why it takes none. A key
 /// the frontmatter holds null stands. What the fixpoint paid is tallied on
 /// the logical rule counters, refused or not.
 ///
@@ -235,6 +235,11 @@ fn defaulted(
     clock: &mut dyn FnMut() -> Result<LocalTimestamp, NotALocalTimestamp>,
     case: CaseFold,
 ) -> Result<Option<String>, UnresolvedReason> {
+    // A document at a validation-exempt path is not judged by the rules, so
+    // it takes none of their defaults either: a template is written as sent.
+    if schema.exempts(path.as_str(), case) {
+        return Ok(None);
+    }
     let Some(fields) = crate::derivation::written_fields(content.as_bytes()) else {
         return Ok(None);
     };

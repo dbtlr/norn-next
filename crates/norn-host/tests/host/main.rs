@@ -22,6 +22,7 @@ mod derivation;
 mod early_reads;
 mod equivalence;
 mod exclusion;
+mod exemption;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fd_budget;
 mod init;

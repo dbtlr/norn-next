@@ -445,6 +445,10 @@ pub struct StoredSuffixKeys {
     /// [`crate::AmbiguityIgnore::admitting_segments`] recomputes under the
     /// declaration the row was derived under.
     pub admitting_segments: usize,
+    /// `documents.validation_exempt`, which
+    /// [`crate::ContentModel::exempts`] recomputes under the declaration the
+    /// row was derived under.
+    pub validation_exempt: bool,
 }
 
 /// The case behaviour a vault root was **proven** to have at the filesystem

@@ -73,7 +73,7 @@ use norn_wire::{
 /// pinned corpus from zero and digests every derived row, pinned beside the
 /// version it was taken under, and it fails when the digest moves while this
 /// does not.
-pub const DERIVATION_VERSION: DerivationVersion = DerivationVersion::new(18);
+pub const DERIVATION_VERSION: DerivationVersion = DerivationVersion::new(19);
 
 /// Why a path the vault holds produces no document facts.
 ///
@@ -1025,7 +1025,7 @@ pub(crate) fn plan_document(
     let mut plan = plan_mapped_document(path, mapped, stored, declared, case);
     if let Some(Change::Upsert(facts)) = &plan.change {
         plan.findings
-            .extend(plan_tag_facet(&facts.path, facts, declared.schema()));
+            .extend(plan_tag_facet(&facts.path, facts, declared.schema(), case));
     }
     plan
 }
@@ -1058,7 +1058,7 @@ pub(crate) fn plan_document_schema_only(
     let mut plan = plan_mapped_document(path, mapped, None, declared, case);
     if let Some(Change::Upsert(facts)) = &plan.change {
         plan.findings
-            .extend(plan_tag_facet(&facts.path, facts, declared.schema()));
+            .extend(plan_tag_facet(&facts.path, facts, declared.schema(), case));
     }
     plan
 }
@@ -1097,6 +1097,7 @@ pub(crate) fn plan_structure_document(
     facts: &mut DocumentFacts,
     origin: norn_text::SourceSpan,
     declared: &Declared,
+    case: CaseFold,
 ) -> Vec<PlannedFinding> {
     let DocumentFacts {
         body,
@@ -1118,7 +1119,7 @@ pub(crate) fn plan_structure_document(
     appended(tags, scan.tags(), |tag| map_tag(tag, TagSource::Body));
     drop(scan);
     facts.body_facts_derived = origin.column == 1;
-    plan_tag_facet(&facts.path, facts, declared.schema())
+    plan_tag_facet(&facts.path, facts, declared.schema(), case)
 }
 
 fn plan_mapped_document(
@@ -1225,6 +1226,7 @@ pub(crate) fn plan_reload_document(
                 .iter()
                 .map(|(name, source)| (name.as_str(), *source)),
             declared.schema(),
+            case,
         );
         findings.extend(
             tag_findings
@@ -1248,7 +1250,9 @@ pub(crate) fn plan_reload_document(
 /// field, as it derives no field row.
 ///
 /// A schema declaring no field and stating no rule judges nothing, and pays
-/// nothing to say so.
+/// nothing to say so; nor does a document the schema exempts from validation
+/// ([`VaultSchema::exempts`]), whose rule and field findings are not
+/// reported wherever they would be filed or gated.
 fn plan_rule_judgment(
     path: &Path,
     subject: &DocumentPath,
@@ -1257,6 +1261,9 @@ fn plan_rule_judgment(
     case: CaseFold,
 ) -> (Vec<PlannedFinding>, RuleWork) {
     if schema.fields().next().is_none() && schema.rules().next().is_none() {
+        return (Vec::new(), RuleWork::default());
+    }
+    if schema.exempts(subject.as_str(), case) {
         return (Vec::new(), RuleWork::default());
     }
     let judgment = schema.judge(subject.as_str(), &authored_fields(frontmatter), case);
@@ -1282,7 +1289,10 @@ fn plan_rule_judgment(
 /// ([`norn_store::Snapshot::held_frontmatter`]) and from its bytes
 /// ([`frontmatter_block`]) where it does not, so this is the one judgment
 /// either reading meets. Every other finding a document's bytes conclude is
-/// a function of its bytes alone, the same wherever it stands.
+/// a function of its bytes alone, the same wherever it stands — but for a
+/// validation exemption, which spares a document its tag findings too, so a
+/// move across one is judged on its bytes whole instead
+/// (`crate::applier::stage`).
 pub(crate) fn judge_block(
     subject: &DocumentPath,
     block: &HeldBlock,
@@ -1474,7 +1484,9 @@ impl Declared {
 /// out of ambiguity classes, which the resolver applies and `describe` reports
 /// as path rules; the exclusion patterns, which `describe` alone reports
 /// beside them, since the host keeps the places out of every walk and the
-/// store holds nothing there to apply them to; each creation rule and the inbox, every template as its
+/// store holds nothing there to apply them to; the validation-exempt
+/// patterns, which the store writes beside each document row and link health
+/// reads, and `describe` reports; each creation rule and the inbox, every template as its
 /// source text, which `describe` alone reports; and each schema rule as the
 /// schema writes it, which `describe` reports and a `validate` naming a rule
 /// is checked against.
@@ -1513,6 +1525,12 @@ fn content_model(schema: &VaultSchema, fingerprint: String) -> ContentModel {
     let declared = schema.exclude().iter().fold(declared, |declared, pattern| {
         declared.declare_exclude(pattern.as_str())
     });
+    let declared = schema
+        .validation_exempt()
+        .iter()
+        .fold(declared, |declared, pattern| {
+            declared.declare_validation_exempt(pattern.clone())
+        });
     let declared = schema.creation_rules().fold(declared, |declared, rule| {
         declared.declare_creation_rule(
             rule.name(),
@@ -1655,21 +1673,28 @@ fn plan_tag_facet(
     subject: &DocumentPath,
     facts: &DocumentFacts,
     declared: &VaultSchema,
+    case: CaseFold,
 ) -> Vec<PlannedFinding> {
     plan_tag_facet_entries(
         subject,
         facts.tags.iter().map(|tag| (tag.name.as_str(), tag.source)),
         declared,
+        case,
     )
 }
 
+/// The undeclared-tag findings of `tags`, the tags the document at `subject`
+/// carries: none where the facet reports none, and none where the schema
+/// exempts the document from validation ([`VaultSchema::exempts`]), whose
+/// glob letters compare as `case` says.
 fn plan_tag_facet_entries<'a>(
     subject: &DocumentPath,
     tags: impl IntoIterator<Item = (&'a str, TagSource)>,
     declared: &VaultSchema,
+    case: CaseFold,
 ) -> Vec<PlannedFinding> {
     let facet = declared.tags();
-    if !facet.reports_undeclared() {
+    if !facet.reports_undeclared() || declared.exempts(subject.as_str(), case) {
         return Vec::new();
     }
     let mut seen = BTreeSet::new();
@@ -2018,6 +2043,7 @@ mod tests {
                                     facts,
                                     origin.expect("read body origin"),
                                     &declared,
+                                    CaseFold::Exact,
                                 ));
                             }
                             assert_eq!(content, expected, "{source:?}");
@@ -2211,7 +2237,12 @@ mod tests {
                         rule_work = work;
                     }
                 }
-                findings.extend(plan_tag_facet(&subject, &derived.facts, declared.schema()));
+                findings.extend(plan_tag_facet(
+                    &subject,
+                    &derived.facts,
+                    declared.schema(),
+                    case,
+                ));
                 Plan {
                     change: Some(Change::Upsert(derived.facts)),
                     findings,
@@ -2478,6 +2509,7 @@ tags:
   undeclared: report
 paths:
   exclude: [\"private/**\", \"archive/**\"]
+  validation_exempt: [\"templates/**\", \"archive/**\"]
   ambiguity_ignore: [\"archive/**\"]
 creatable:
   task:
@@ -2532,7 +2564,9 @@ inbox:
             vec![
                 Facet::path_rule(PathRuleKind::AmbiguityIgnore, "archive/**"),
                 Facet::path_rule(PathRuleKind::Exclude, "archive/**"),
+                Facet::path_rule(PathRuleKind::ValidationExempt, "archive/**"),
                 Facet::path_rule(PathRuleKind::Exclude, "private/**"),
+                Facet::path_rule(PathRuleKind::ValidationExempt, "templates/**"),
             ]
         );
         // A glob stated under both rules pages each once, the exclusion
@@ -2553,12 +2587,28 @@ inbox:
             )),
             vec![
                 Facet::path_rule(PathRuleKind::Exclude, "archive/**"),
+                Facet::path_rule(PathRuleKind::ValidationExempt, "archive/**"),
                 Facet::path_rule(PathRuleKind::Exclude, "private/**"),
+                Facet::path_rule(PathRuleKind::ValidationExempt, "templates/**"),
             ]
         );
         assert_eq!(
             paged_after(Facet::path_rule(PathRuleKind::Exclude, "archive/**")),
-            vec![Facet::path_rule(PathRuleKind::Exclude, "private/**")]
+            vec![
+                Facet::path_rule(PathRuleKind::ValidationExempt, "archive/**"),
+                Facet::path_rule(PathRuleKind::Exclude, "private/**"),
+                Facet::path_rule(PathRuleKind::ValidationExempt, "templates/**"),
+            ]
+        );
+        assert_eq!(
+            paged_after(Facet::path_rule(
+                PathRuleKind::ValidationExempt,
+                "archive/**"
+            )),
+            vec![
+                Facet::path_rule(PathRuleKind::Exclude, "private/**"),
+                Facet::path_rule(PathRuleKind::ValidationExempt, "templates/**"),
+            ]
         );
         assert_eq!(
             facets(FacetKind::CreationRule),

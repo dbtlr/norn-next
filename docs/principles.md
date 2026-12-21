@@ -17,6 +17,11 @@ Moving an article into a folder of meeting notes should let Norn flag a
 filing mistake. Silently reclassifying it would hide the mistake. When
 rules conflict, show the conflict.
 
+The exception is a place the vault schema explicitly exempts from
+validation, such as a folder of templates. The author declares that its
+documents are not judged, so they raise no findings there. A document
+moved out of it is judged where it lands.
+
 ## Documents must work in Obsidian
 
 A document Norn considers correct must open and look right in Obsidian.

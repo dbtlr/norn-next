@@ -4142,7 +4142,11 @@ mod round_trip {
 
     /// Every rule a path rule states.
     fn path_rule_kinds() -> Vec<PathRuleKind> {
-        vec![PathRuleKind::AmbiguityIgnore, PathRuleKind::Exclude]
+        vec![
+            PathRuleKind::AmbiguityIgnore,
+            PathRuleKind::Exclude,
+            PathRuleKind::ValidationExempt,
+        ]
     }
 
     /// Every facet a `describe` reports, one per shape.

@@ -232,6 +232,15 @@ registry! {
     /// In-DB schema reload: update one document's admitting segment count by
     /// primary key.
     ReloadUpdateDocumentAdmitting,
+    /// In-DB schema reload: page live document paths and validation
+    /// exemptions in primary-key order when `validation_exempt` changed.
+    ReloadDocumentExemptPage,
+    /// In-DB schema reload: set one document's validation exemption by
+    /// primary key.
+    ReloadUpdateDocumentExempt,
+    /// In-DB schema reload: discard the link-health findings standing at one
+    /// document that the reload exempted from validation.
+    DiscardLinkFindingsAt,
     /// In-DB schema reload: page vault file paths and admitting counts in
     /// primary-key order when `ambiguity_ignore` changed.
     ReloadVaultFileAdmittingPage,
@@ -287,12 +296,13 @@ impl WriteStatement {
                      path, suffix_key, path_key, admitting_segments, content_hash,
                      byte_length, body, body_hash, body_offset, frontmatter,
                      frontmatter_projection_hash, frontmatter_diagnostic_count, generation,
-                     derived_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                     derived_at, validation_exempt
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(path) DO UPDATE SET
                      suffix_key                   = excluded.suffix_key,
                      path_key            = excluded.path_key,
                      admitting_segments           = excluded.admitting_segments,
+                     validation_exempt            = excluded.validation_exempt,
                      content_hash                 = excluded.content_hash,
                      byte_length                  = excluded.byte_length,
                      body                         = excluded.body,
@@ -422,7 +432,7 @@ impl WriteStatement {
             Self::ReplacedRow => {
                 "SELECT id, suffix_key, path_key, admitting_segments,
                         body IS NOT NULL AND content_hash IS NOT NULL,
-                        body_hash, body_offset, generation
+                        body_hash, body_offset, generation, validation_exempt
                  FROM documents WHERE path = ?1"
             }
             Self::ReplacedReadings => "SELECT reading FROM headings WHERE document = ?1",
@@ -596,6 +606,26 @@ impl WriteStatement {
             Self::ReloadUpdateDocumentAdmitting => {
                 "UPDATE documents SET admitting_segments = ?1 WHERE id = ?2"
             }
+            Self::ReloadDocumentExemptPage => {
+                "SELECT id, path, validation_exempt
+                 FROM documents
+                 WHERE id > ?1
+                 ORDER BY id
+                 LIMIT ?2"
+            }
+            Self::ReloadUpdateDocumentExempt => {
+                "UPDATE documents SET validation_exempt = ?1 WHERE id = ?2"
+            }
+            Self::DiscardLinkFindingsAt => {
+                "DELETE FROM findings
+                 WHERE path = ?1
+                   AND kind IN (
+                       'link/broken',
+                       'link/ambiguous',
+                       'link/missing-anchor',
+                       'link/vault-scheme'
+                   )"
+            }
             Self::ReloadVaultFileAdmittingPage => {
                 "SELECT id, path, admitting_segments
                  FROM vault_files
@@ -657,7 +687,7 @@ mod tests {
 
     #[test]
     fn a_statements_parameter_count_is_its_highest_placeholder() {
-        assert_eq!(WriteStatement::UpsertDocument.parameter_count(), 14);
+        assert_eq!(WriteStatement::UpsertDocument.parameter_count(), 15);
         assert_eq!(WriteStatement::InsertLink.parameter_count(), 16);
         assert_eq!(WriteStatement::DiscardStaleFindings.parameter_count(), 1);
         assert_eq!(WriteStatement::PutMeta.parameter_count(), 2);
