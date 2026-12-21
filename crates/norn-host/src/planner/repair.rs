@@ -773,7 +773,8 @@ mod tests {
         for name in ["a.md", "b.md"] {
             std::fs::write(scratch.join(name), "---\ntype: task\n---\n# Task\n").unwrap();
         }
-        let tree = TreeView::open(scratch.root(), &[], &SchemaPlace::default()).unwrap();
+        let tree =
+            TreeView::open(scratch.root(), &Default::default(), &SchemaPlace::default()).unwrap();
         let view = Remembered::over(&tree);
         let index = (
             EmptyStore::new(),

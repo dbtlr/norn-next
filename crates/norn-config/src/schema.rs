@@ -33,6 +33,7 @@
 //!   patterns: ["person/**"]
 //!   undeclared: report
 //! paths:
+//!   exclude: ["private/**", "**/*.tmp"]
 //!   ambiguity_ignore: ["archive/**"]
 //! rules:
 //!   task:
@@ -83,6 +84,16 @@
 //! names that fold to one are one declaration, and so are two patterns, each
 //! held at the spelling written first. See [`TagFacet`].
 //!
+//! **An excluded path is not in the vault.** `paths.exclude` lists globs in
+//! the same pattern grammar `paths.ambiguity_ignore` reads, and a document or
+//! vault file at a path one matches — or beneath a folder one matches — is
+//! out of the vault altogether: never walked, indexed, searched, judged,
+//! resolved as a link target or written. It is the broadest of three
+//! narrowings and the only one that removes anything: `ambiguity_ignore`
+//! keeps a document in the vault and only out of the candidates a short link
+//! counts, and a schema rule's `exclude` only takes a document out of what
+//! that one rule selects. See [`VaultSchema::exclude`].
+//!
 //! Every section is optional. A schema that declares nothing — which is what
 //! `version: 1` alone is — is a valid schema that judges no document, and
 //! [`VaultSchema::rederives_documents`] answers whether it is worth
@@ -131,7 +142,11 @@
 //! paths the resolution ladder does not count as candidates: derivation hands
 //! them to the store with the rest of the content model, the store's resolver
 //! applies them wherever a target's class is read, and `describe` reports the
-//! same set as path rules. `describe` reports each creation rule and the
+//! same set as path rules. The exclusion patterns are the host's to apply:
+//! it hands them to the filesystem seam as the vault's declared exclusion,
+//! so every walk, reach and plan destination answers one membership
+//! question, and `describe` reports them as path rules beside the
+//! ambiguity-ignore set. `describe` reports each creation rule and the
 //! inbox as facets, templates as their source text; no derivation reads
 //! either. Derivation judges every document against the declared fields'
 //! types and shapes and the schema rules selecting it, and files what the
@@ -189,13 +204,14 @@ const FIELD_KEYS: &[&str] = &["type", "shape"];
 const TAG_KEYS: &[&str] = &["declared", "patterns", "undeclared"];
 
 /// The keys the path rules hold.
-const PATH_KEYS: &[&str] = &["ambiguity_ignore"];
+const PATH_KEYS: &[&str] = &["exclude", "ambiguity_ignore"];
 
 /// One vault's declaration about itself.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VaultSchema {
     fields: BTreeMap<String, DeclaredField>,
     tags: TagFacet,
+    exclude: Vec<Pattern>,
     ambiguity_ignore: Vec<Pattern>,
     rules: BTreeMap<String, Rule>,
     creation_rules: BTreeMap<String, CreationRule>,
@@ -233,6 +249,7 @@ impl VaultSchema {
         let schema = VaultSchema {
             fields,
             tags: read_tags(&document)?,
+            exclude: read_exclude(&document)?,
             ambiguity_ignore: read_ambiguity_ignore(&document)?,
             rules,
             creation_rules: creation::read_creatable(&document)?,
@@ -280,6 +297,33 @@ impl VaultSchema {
     /// declaration derivation hands it.
     pub fn ambiguity_ignore(&self) -> &[Pattern] {
         &self.ambiguity_ignore
+    }
+
+    /// The places the vault keeps out of itself: `paths.exclude`, in the
+    /// order written.
+    ///
+    /// **A path one of them matches is not in the vault.** Each pattern is
+    /// matched against a vault-relative path, `/`-separated, under the case
+    /// behavior the vault root proved — ASCII case folded on a root that
+    /// folds it, bytewise on one that does not — and a path is excluded
+    /// where it, or any folder above it, matches: `archive/**` and
+    /// `archive` both keep the whole `archive` folder out, `**/*.pdf` keeps
+    /// out every PDF, and `drafts/*` keeps out everything beneath `drafts`,
+    /// at any depth, since each subfolder matches it, while the `drafts`
+    /// folder itself stays in. Matching is by whole segments, so
+    /// `archive/**` does not touch `archive-2024`.
+    ///
+    /// Documents and vault files alike: an excluded path is never walked,
+    /// indexed, searched, judged, resolved as a link target or written. The
+    /// host reads this set through the filesystem seam's exclusions, so a
+    /// walk, a watcher event and a plan all answer one membership question.
+    ///
+    /// It differs from [`VaultSchema::ambiguity_ignore`], which keeps a
+    /// document in the vault and only out of the candidates a short link
+    /// counts, and from a schema rule's `exclude`, which only takes a
+    /// document out of what that one rule selects.
+    pub fn exclude(&self) -> &[Pattern] {
+        &self.exclude
     }
 
     /// The creation rules, in the byte order of their names.
@@ -916,18 +960,50 @@ fn read_tags(document: &serde_yaml::Mapping) -> Result<TagFacet, VaultSchemaErro
     })
 }
 
-fn read_ambiguity_ignore(document: &serde_yaml::Mapping) -> Result<Vec<Pattern>, VaultSchemaError> {
+/// The `paths` section, where the schema states one.
+fn read_paths(
+    document: &serde_yaml::Mapping,
+) -> Result<Option<&serde_yaml::Mapping>, VaultSchemaError> {
     let Some(value) = at(document, "paths") else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let Value::Mapping(paths) = value else {
         return Err(section_error("paths", "a mapping", value));
     };
     known_keys_only("paths", paths, PATH_KEYS)?;
-    match at(paths, "ambiguity_ignore") {
+    Ok(Some(paths))
+}
+
+fn read_ambiguity_ignore(document: &serde_yaml::Mapping) -> Result<Vec<Pattern>, VaultSchemaError> {
+    match read_paths(document)?.and_then(|paths| at(paths, "ambiguity_ignore")) {
         None => Ok(Vec::new()),
         Some(value) => read_patterns("paths.ambiguity_ignore", value),
     }
+}
+
+/// `paths.exclude`: the shared pattern grammar, with no empty segment.
+///
+/// **An empty segment is refused** — a leading, trailing or doubled `/` —
+/// because no vault path holds one, so the pattern would exclude nothing
+/// while its author believes a folder is out of the vault. The rule globs
+/// refuse the same typo for the same reason.
+fn read_exclude(document: &serde_yaml::Mapping) -> Result<Vec<Pattern>, VaultSchemaError> {
+    const AT: &str = "paths.exclude";
+    let Some(value) = read_paths(document)?.and_then(|paths| at(paths, "exclude")) else {
+        return Ok(Vec::new());
+    };
+    let patterns = read_patterns(AT, value)?;
+    if let Some(pattern) = patterns
+        .iter()
+        .find(|pattern| pattern.as_str().split('/').any(str::is_empty))
+    {
+        return Err(VaultSchemaError::Glob {
+            at: AT.to_string(),
+            glob: pattern.as_str().to_string(),
+            problem: GlobProblem::EmptySegment,
+        });
+    }
+    Ok(patterns)
 }
 
 /// A sequence of tag names, each held at its first spelling under its fold.

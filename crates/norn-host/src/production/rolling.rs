@@ -98,7 +98,7 @@ pub(super) fn slice(
     if !attachment.rolling.due() {
         return Ok(());
     }
-    let exclusions = shadow_exclusions_for(attachment);
+    let exclusions = attachment.exclusions();
     let root = &attachment.covered_root;
     let rolling = &mut attachment.rolling;
     let store = &mut attachment.store;
@@ -382,14 +382,6 @@ pub(super) fn slice(
         Phase::Idle => {}
     }
     Ok(())
-}
-
-fn shadow_exclusions_for(attachment: &ProductionAttachment) -> Vec<PathBuf> {
-    exclusions_at(
-        &attachment.registration,
-        &attachment.shadows,
-        &attachment.covered_root,
-    )
 }
 
 const FILED_BYTES: u32 = 1;

@@ -201,13 +201,17 @@ impl ContainerKind {
 
 /// Which rule a path rule states.
 ///
-/// On the wire a rule is the flat string itself: `"ambiguity_ignore"`.
+/// On the wire a rule is the flat string itself: `"ambiguity_ignore"` or
+/// `"exclude"`.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PathRuleKind {
     /// Paths the resolution ladder does not count as candidates.
     AmbiguityIgnore,
+    /// Paths the vault holds nothing at: no document or vault file there is
+    /// read, indexed, resolved or written.
+    Exclude,
 }
 
 /// What a schema rule selects documents by, as the rule writes it.
@@ -665,7 +669,8 @@ impl Facet {
     ///
     /// The key is the one text the facet itself spells: a declared field's
     /// and an observed field's frontmatter key, a declared tag's name, a tag
-    /// pattern's and a path rule's pattern, a creation rule's and a schema
+    /// pattern's and an ambiguity-ignore path rule's pattern, an exclude path
+    /// rule's pattern followed by a NUL and `exclude`, a creation rule's and a schema
     /// rule's name, the inbox's target, and, for the undeclared-tags facet, the
     /// stance spelling — `allow` or `report`.
     /// Beside the kind, that names one facet within its shape, which is what a
@@ -684,7 +689,13 @@ impl Facet {
             Facet::ObservedField { key, containers: _ } => key.clone(),
             Facet::DeclaredTag { name } => name.clone(),
             Facet::TagPattern { pattern } => pattern.clone(),
-            Facet::PathRule { rule: _, pattern } => pattern.clone(),
+            // An exclusion keys just after an ambiguity-ignore glob of the
+            // same text, so a schema stating one glob under both rules pages
+            // each once.
+            Facet::PathRule { rule, pattern } => match rule {
+                PathRuleKind::AmbiguityIgnore => pattern.clone(),
+                PathRuleKind::Exclude => format!("{pattern}\u{0}exclude"),
+            },
             Facet::UndeclaredTags { stance } => stance.as_str().to_string(),
             Facet::CreationRule {
                 name,

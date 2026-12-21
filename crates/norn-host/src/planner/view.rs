@@ -2,6 +2,7 @@
 //! folder stands and what it lists — every name read under the identity rule
 //! the vault's root proved.
 
+use norn_fs::ExclusionSpec;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -393,7 +394,6 @@ impl<V: VaultView> VaultView for Remembered<'_, V> {
 /// root that folds case a name stands only at the spelling its folder lists.
 pub(crate) struct TreeView {
     root: PathBuf,
-    exclusions: Vec<PathBuf>,
     vault: norn_fs::Vault,
     schema: SchemaAt,
 }
@@ -517,13 +517,12 @@ impl TreeView {
     /// its schema at `schema`.
     pub(crate) fn open(
         root: &Path,
-        exclusions: &[PathBuf],
+        exclusions: &ExclusionSpec,
         schema: &SchemaPlace,
     ) -> Result<Self, TreeViewError> {
-        let vault = norn_fs::Vault::open(root, exclusions).map_err(TreeViewError::Walk)?;
+        let vault = exclusions.open(root).map_err(TreeViewError::Walk)?;
         Ok(TreeView {
             root: root.to_owned(),
-            exclusions: exclusions.to_vec(),
             vault,
             schema: SchemaAt::of(schema),
         })
@@ -657,6 +656,15 @@ impl TreeView {
                     | SkipReason::DotLed
                     | SkipReason::Shadow => (
                         format!("`{root}` is a place the vault does not read documents at"),
+                        Barrier::Closed,
+                    ),
+                    // Nothing is read, written, made or moved at a place the
+                    // schema keeps out of the vault, so the refusal names the
+                    // setting the author can change.
+                    SkipReason::Declared => (
+                        format!(
+                            "`{root}` is excluded from the vault by the schema's `paths.exclude`"
+                        ),
                         Barrier::Closed,
                     ),
                 };
@@ -888,7 +896,9 @@ impl VaultView for TreeView {
         if !self.folder_stands(folder)? {
             return Ok(None);
         }
-        let walk = norn_fs::walk_subtree(&self.root, folder.as_path(), &self.exclusions)
+        let walk = self
+            .vault
+            .walk_subtree(folder.as_path())
             .map_err(TreeViewError::Walk)?;
         let mut contents = FolderContents::default();
         for fact in walk {
@@ -1338,7 +1348,8 @@ mod tests {
         std::fs::create_dir_all(scratch.join("folder")).expect("a folder");
         std::fs::write(scratch.join("folder/a.md"), "A").expect("a document");
         std::os::unix::fs::symlink("folder", scratch.join("link")).expect("a link");
-        let view = TreeView::open(scratch.root(), &[], &SchemaPlace::default()).expect("a vault");
+        let view = TreeView::open(scratch.root(), &Default::default(), &SchemaPlace::default())
+            .expect("a vault");
         (scratch, view)
     }
 
@@ -1451,7 +1462,7 @@ mod tests {
         std::fs::write(scratch.join(".norn/schema.yaml"), "version: 1\n").expect("a schema");
         let view = TreeView::open(
             scratch.root(),
-            &[PathBuf::from(".norn/schema.yaml")],
+            &vec![PathBuf::from(".norn/schema.yaml")].into(),
             &SchemaPlace::default(),
         )
         .expect("a vault");
@@ -1510,7 +1521,7 @@ mod tests {
         )
         .expect("a shadow home");
         let read = |place: &SchemaPlace| {
-            let view = TreeView::open(&vault, &[], place).expect("a vault");
+            let view = TreeView::open(&vault, &Default::default(), place).expect("a vault");
             let schema = view
                 .normalizer()
                 .normalize(Path::new(".norn/schema.yaml"))
@@ -1630,8 +1641,12 @@ mod tests {
 
         let folding_scratch = Scratch::new("planner-view-folding");
         std::fs::write(folding_scratch.join("Note.md"), "N").expect("a document");
-        let folding_view =
-            TreeView::open(folding_scratch.root(), &[], &SchemaPlace::default()).expect("a vault");
+        let folding_view = TreeView::open(
+            folding_scratch.root(),
+            &Default::default(),
+            &SchemaPlace::default(),
+        )
+        .expect("a vault");
         let folding =
             norn_testkit::churn::folding(folding_scratch.root()).expect("the volume answers");
         if norn_testkit::churn::runs_where_the_volume_folds(
@@ -1656,8 +1671,12 @@ mod tests {
         const TEST: &str = "planner::view::tests::an_unreadable_upper_case_document_is_taken_as_a_document_of_the_folder";
 
         if let Some(root) = std::env::var_os(CHILD_ROOT) {
-            let view =
-                TreeView::open(Path::new(&root), &[], &SchemaPlace::default()).expect("a vault");
+            let view = TreeView::open(
+                Path::new(&root),
+                &Default::default(),
+                &SchemaPlace::default(),
+            )
+            .expect("a vault");
             let folder = view
                 .normalizer()
                 .normalize(Path::new("folder"))

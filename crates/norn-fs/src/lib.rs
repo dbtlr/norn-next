@@ -117,7 +117,7 @@ mod refusal;
 mod scratch;
 mod stored;
 
-pub use exclusion::{Excluded, ExclusionError, Exclusions};
+pub use exclusion::{DeclaredExclusion, Excluded, ExclusionError, ExclusionSpec, Exclusions};
 pub use gitignore::fallback_ignored;
 pub use hash::ContentHash;
 pub use identity::{Identity, PostState, path_identity, readable_directory};

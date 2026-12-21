@@ -2001,7 +2001,8 @@ mod tests {
         place("inbox/a.md", "A");
         place("b.md", "B");
         place("folder/x.md", "X");
-        let view = TreeView::open(scratch.root(), &[], &SchemaPlace::default()).expect("a vault");
+        let view = TreeView::open(scratch.root(), &Default::default(), &SchemaPlace::default())
+            .expect("a vault");
         let operations = vec![
             moving("inbox/a.md", "archive/a.md"),
             Operation::new(OperationKind::str_replace(path("b.md"), "B", "b")),

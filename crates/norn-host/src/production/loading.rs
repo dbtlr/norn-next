@@ -322,11 +322,7 @@ impl ProductionEntryOps {
             return Err(JobFailure::LostMaintainership);
         }
         let healing = progress.building();
-        let exclusions = exclusions_at(
-            &attachment.registration,
-            &attachment.shadows,
-            &attachment.covered_root,
-        );
+        let exclusions = attachment.exclusions();
         attachment.skipped_links = steps::documents(
             self,
             &mut attachment.store,

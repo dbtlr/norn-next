@@ -58,4 +58,4 @@ MCP · `vault_rebuild`
 {"vault":{"by":"name","name":"notes"},"dry_run":true}
 ```
 
-Without dry run these act immediately. Reload activates control files after a first read attaches the vault. Rebuild recreates the index even for `vault/transition-withheld`. Fix malformed control files first. Discard embeddings only with user consent and fresh `regeneration.approval` in `approve_regeneration` or `--approve-regeneration`. Follow progress with status.
+Without dry run these act immediately. Reload activates control files after a first read attaches the vault. Schema `paths.exclude` globs take paths out of the vault: Norn neither indexes nor writes them and refuses plans that would. Rebuild recreates the index even for `vault/transition-withheld`. Fix malformed control files first. Discard embeddings only with user consent and fresh `regeneration.approval` in `approve_regeneration` or `--approve-regeneration`. Follow progress with status.

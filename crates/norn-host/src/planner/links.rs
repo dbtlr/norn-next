@@ -2304,7 +2304,8 @@ pub(crate) mod testing {
                 crate::DERIVATION_VERSION,
             )
             .expect("a throwaway store");
-            crate::production::heal_from_zero(&mut store, root, &[]).expect("a heal");
+            crate::production::heal_from_zero(&mut store, root, &Default::default())
+                .expect("a heal");
             TreeStore {
                 snapshot: snapshot_of(&store),
                 declared: ContentModel::none(),
@@ -3580,7 +3581,7 @@ mod tests {
             crate::DERIVATION_VERSION,
         )
         .expect("a store");
-        crate::production::heal_from_zero(&mut store, &root, &[]).expect("a heal");
+        crate::production::heal_from_zero(&mut store, &root, &Default::default()).expect("a heal");
         let snapshot = snapshot_of(&store);
         let declared = norn_store::ContentModel::none();
         let index = crate::apply::PlanSnapshot::held(vault(), &snapshot, &declared);

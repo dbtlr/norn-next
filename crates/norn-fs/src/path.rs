@@ -384,13 +384,34 @@ impl NormalizedPath {
     /// outermost dot-led segment: the root every dot-led path beneath it
     /// shares.
     pub(crate) fn dot_led_root(&self) -> Option<Self> {
-        let len = self.dot_led_prefix_len()?;
+        Some(self.truncated(self.dot_led_prefix_len()?))
+    }
+
+    /// This path's spelling cut at each segment boundary, outermost first and
+    /// the whole path last: the spelling of each folder above it, then its
+    /// own.
+    pub(crate) fn segment_prefixes(&self) -> impl Iterator<Item = &[u8]> {
+        let path = self.access.as_os_str().as_bytes();
+        path.iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'/')
+            .map(|(at, _)| at)
+            .chain(std::iter::once(path.len()))
+            .map(move |end| &path[..end])
+    }
+
+    /// The ancestor of this path whose spelling is this one's first `len`
+    /// bytes, `len` ending at a segment boundary.
+    ///
+    /// Folding maps each byte to one byte and leaves `/` alone, so one length
+    /// cuts the access spelling and the comparison key at one boundary.
+    pub(crate) fn truncated(&self, len: usize) -> Self {
         let access = &self.access.as_os_str().as_bytes()[..len];
         let key = &self.key.as_bytes()[..len];
-        Some(Self {
+        Self {
             access: PathBuf::from(OsStr::from_bytes(access)),
             key: OsString::from_vec(key.to_vec()),
-        })
+        }
     }
 }
 

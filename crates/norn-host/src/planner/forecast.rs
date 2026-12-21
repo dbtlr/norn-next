@@ -240,7 +240,8 @@ mod tests {
         std::fs::write(scratch.join("old/locked/x.md"), "x").expect("a document");
         std::fs::create_dir_all(scratch.join("gone")).expect("a folder");
         std::fs::write(scratch.join("gone/y.md"), "y").expect("a document");
-        let view = TreeView::open(scratch.root(), &[], &SchemaPlace::default()).expect("a vault");
+        let view = TreeView::open(scratch.root(), &Default::default(), &SchemaPlace::default())
+            .expect("a vault");
         let Some(_denied) = Unlistable::deny(&scratch.join("old/locked")) else {
             return;
         };

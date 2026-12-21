@@ -52,7 +52,7 @@ fn warm_heals_mark_unreadable_documents_broken_and_recover() {
         let order = proven_order(&f);
         let mut store =
             Store::open(f.root.join("broken.sqlite3"), order, crate::DERIVATION_VERSION).unwrap();
-        heal_from_zero(&mut store, &root, &[PathBuf::from(".norn")]).unwrap();
+        heal_from_zero(&mut store, &root, &vec![PathBuf::from(".norn")].into()).unwrap();
 
         let progress = ProgressReporter::disconnected();
         let policy = ProductionPolicy::new(8, 2).unwrap();
@@ -62,7 +62,7 @@ fn warm_heals_mark_unreadable_documents_broken_and_recover() {
                 heal_documents(
                     &mut store,
                     &root,
-                    &[PathBuf::from(".norn")],
+                    &vec![PathBuf::from(".norn")].into(),
                     policy,
                     &progress.healing(),
                 )
@@ -74,7 +74,7 @@ fn warm_heals_mark_unreadable_documents_broken_and_recover() {
                 &dirty_path(&root, "notes/a.md"),
                 policy,
                 &progress.healing(),
-                &[PathBuf::from(".norn")],
+                &vec![PathBuf::from(".norn")].into(),
             )
             .unwrap(),
             "subtree" => scoped_increment(
@@ -83,7 +83,7 @@ fn warm_heals_mark_unreadable_documents_broken_and_recover() {
                 &dirty_path(&root, "notes"),
                 policy,
                 &progress.healing(),
-                &[PathBuf::from(".norn")],
+                &vec![PathBuf::from(".norn")].into(),
             )
             .unwrap(),
             _ => unreachable!(),
@@ -95,7 +95,7 @@ fn warm_heals_mark_unreadable_documents_broken_and_recover() {
         heal_documents(
             &mut store,
             &root,
-            &[PathBuf::from(".norn")],
+            &vec![PathBuf::from(".norn")].into(),
             policy,
             &progress.healing(),
         )
@@ -108,7 +108,7 @@ fn warm_heals_mark_unreadable_documents_broken_and_recover() {
         let recovered = norn_testkit::equivalence::StoreProjection::read(&mut store).unwrap();
         let mut oracle =
             Store::open(f.root.join("oracle.sqlite3"), order, crate::DERIVATION_VERSION).unwrap();
-        heal_from_zero(&mut oracle, &root, &[PathBuf::from(".norn")]).unwrap();
+        heal_from_zero(&mut oracle, &root, &vec![PathBuf::from(".norn")].into()).unwrap();
         recovered.assert_equivalent(
             &norn_testkit::equivalence::StoreProjection::read(&mut oracle).unwrap(),
             &format!("identical-byte recovery ({scope})"),
@@ -128,7 +128,7 @@ fn warm_heals_mark_unreadable_documents_broken_and_recover() {
             crate::DERIVATION_VERSION,
         )
         .unwrap();
-        heal_from_zero(&mut store, &root, &[]).unwrap();
+        heal_from_zero(&mut store, &root, &Default::default()).unwrap();
         let _failing = norn_fs::fail_document_stats(&root.join("notes/a.md"));
         let progress = ProgressReporter::disconnected();
         scoped_increment(
@@ -137,7 +137,7 @@ fn warm_heals_mark_unreadable_documents_broken_and_recover() {
             &dirty_path(&root, "notes/a.md"),
             ProductionPolicy::new(8, 2).unwrap(),
             &progress.healing(),
-            &[],
+            &Default::default(),
         )
         .expect("a path failure at the name's stat does not refuse the job");
         let stored = store
@@ -168,7 +168,8 @@ fn pending_unreadable_is_idempotent_and_quarantines_refused_spellings() {
     // 1. Still-broken document writes nothing.
     {
         let mut account = Account::default();
-        let mut pending = Pending::new(&mut store, 8, &root, &[], &mut account).unwrap();
+        let unexcluded = norn_fs::ExclusionSpec::default();
+        let mut pending = Pending::new(&mut store, 8, &root, &unexcluded, &mut account).unwrap();
         pending
             .unreadable(
                 Path::new("a.md"),
@@ -199,7 +200,8 @@ fn pending_unreadable_is_idempotent_and_quarantines_refused_spellings() {
     // 2. Still-unlistable directory writes nothing.
     {
         let mut account = Account::default();
-        let mut pending = Pending::new(&mut store, 8, &root, &[], &mut account).unwrap();
+        let unexcluded = norn_fs::ExclusionSpec::default();
+        let mut pending = Pending::new(&mut store, 8, &root, &unexcluded, &mut account).unwrap();
         pending
             .unlistable(Path::new("locked"), &std::io::Error::from_raw_os_error(13))
             .unwrap();
@@ -232,7 +234,8 @@ fn pending_unreadable_is_idempotent_and_quarantines_refused_spellings() {
         .unwrap();
         let mut account = Account::default();
         let root = f.vault();
-        let mut pending = Pending::new(&mut store, 8, &root, &[], &mut account).unwrap();
+        let unexcluded = norn_fs::ExclusionSpec::default();
+        let mut pending = Pending::new(&mut store, 8, &root, &unexcluded, &mut account).unwrap();
         pending
             .unreadable(
                 Path::new("bad\\name.md"),
@@ -307,12 +310,12 @@ fn applier_reread_and_respelling_mark_unreadable_documents_broken() {
         let bytes = b"# Heading\n";
         let path = f.vault().join("a.md");
         fs::write(&path, bytes).unwrap();
-        heal_from_zero(&mut store, &f.vault(), &[]).unwrap();
+        heal_from_zero(&mut store, &f.vault(), &Default::default()).unwrap();
         let _denied = norn_fs::deny_document_opens(&path);
         let outcome = commit_plan_changeset(
             &mut store,
             &f.vault(),
-            &[],
+            &Default::default(),
             &[PlanEffect {
                 path: DocumentPath::new("a.md").unwrap(),
                 holds: Some(norn_fs::ContentHash::of(bytes)),
@@ -357,7 +360,7 @@ fn applier_reread_and_respelling_mark_unreadable_documents_broken() {
         merge_walk(
             &mut store,
             &root,
-            &[PathBuf::from(".norn")],
+            &vec![PathBuf::from(".norn")].into(),
             norn_fs::walk(&root, &[PathBuf::from(".norn")]).unwrap(),
             norn_fs::CaseSensitivity::Insensitive,
             HealScope::Vault,
@@ -504,7 +507,7 @@ fn unlistable_directory_is_withheld_and_marked_across_heal_scopes() {
             crate::DERIVATION_VERSION,
         )
         .unwrap();
-        heal_from_zero(&mut store, &root, &[]).unwrap();
+        heal_from_zero(&mut store, &root, &Default::default()).unwrap();
         let locked = root.join("locked");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read_dir(&locked).is_ok() {
@@ -516,7 +519,7 @@ fn unlistable_directory_is_withheld_and_marked_across_heal_scopes() {
         let healed = heal_documents(
             &mut store,
             &root,
-            &[],
+            &Default::default(),
             ProductionPolicy::new(8, 2).unwrap(),
             &progress.healing(),
         );
@@ -585,7 +588,7 @@ fn unlistable_directory_is_withheld_and_marked_across_heal_scopes() {
             crate::DERIVATION_VERSION,
         )
         .unwrap();
-        heal_from_zero(&mut store, &root, &[]).unwrap();
+        heal_from_zero(&mut store, &root, &Default::default()).unwrap();
         if scope == "known" {
             fs::remove_file(root.join("locked.md")).unwrap();
             fs::create_dir(root.join("locked.md")).unwrap();
@@ -602,7 +605,7 @@ fn unlistable_directory_is_withheld_and_marked_across_heal_scopes() {
                 &dirty_path(&root, "locked/inside.md"),
                 policy,
                 &progress.healing(),
-                &[],
+                &Default::default(),
             )
             .unwrap(),
             "subtree" => scoped_increment(
@@ -611,14 +614,14 @@ fn unlistable_directory_is_withheld_and_marked_across_heal_scopes() {
                 &dirty_path(&root, "locked"),
                 policy,
                 &progress.healing(),
-                &[],
+                &Default::default(),
             )
             .unwrap(),
             "applier" => {
                 commit_plan_changeset(
                     &mut store,
                     &root,
-                    &[],
+                    &Default::default(),
                     &[PlanEffect {
                         path: DocumentPath::new("locked/inside.md").unwrap(),
                         holds: Some(norn_fs::ContentHash::of(b"# Heading\n\n[[absent]] #tag\n")),
@@ -631,7 +634,8 @@ fn unlistable_directory_is_withheld_and_marked_across_heal_scopes() {
                 let source = norn_fs::Vault::open(&root, &[]).unwrap();
                 let fact = source.fact(Path::new("locked/inside.md")).unwrap();
                 let mut account = Account::default();
-                let mut pending = Pending::new(&mut store, 8, &root, &[], &mut account).unwrap();
+                let unexcluded = norn_fs::ExclusionSpec::default();
+                let mut pending = Pending::new(&mut store, 8, &root, &unexcluded, &mut account).unwrap();
                 pending
                     .unreadable_fact(
                         match &fact {
@@ -644,7 +648,7 @@ fn unlistable_directory_is_withheld_and_marked_across_heal_scopes() {
                 pending.flush().unwrap();
             }
             "known" => {
-                heal_documents(&mut store, &root, &[], policy, &progress.healing()).unwrap();
+                heal_documents(&mut store, &root, &Default::default(), policy, &progress.healing()).unwrap();
             }
             _ => unreachable!(),
         }));
@@ -688,7 +692,7 @@ fn unlistable_directory_is_withheld_and_marked_across_heal_scopes() {
             &dirty_path(&root, directory),
             policy,
             &progress.healing(),
-            &[],
+            &Default::default(),
         )
         .unwrap();
         assert!(findings_at(&mut store, directory).is_empty());
@@ -709,7 +713,7 @@ fn unlistable_directory_is_withheld_and_marked_across_heal_scopes() {
             crate::DERIVATION_VERSION,
         )
         .unwrap();
-        heal_from_zero(&mut oracle, &root, &[]).unwrap();
+        heal_from_zero(&mut oracle, &root, &Default::default()).unwrap();
         norn_testkit::equivalence::StoreProjection::read(&mut store)
             .unwrap()
             .assert_equivalent(
@@ -827,7 +831,7 @@ fn marking_a_directory_leaves_its_readable_case_twin_untouched() {
         crate::DERIVATION_VERSION,
     )
     .unwrap();
-    heal_from_zero(&mut store, &root, &[]).unwrap();
+    heal_from_zero(&mut store, &root, &Default::default()).unwrap();
 
     let locked = root.join("Locked");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
@@ -848,7 +852,7 @@ fn marking_a_directory_leaves_its_readable_case_twin_untouched() {
             heal_documents(
                 &mut store,
                 &root,
-                &[],
+                &Default::default(),
                 ProductionPolicy::new(8, 2).unwrap(),
                 &progress.healing(),
             )
@@ -924,7 +928,8 @@ fn content_step_handles_unreadable_files_and_unlistable_directories() {
         let root = f.vault();
         let mut account = Account::default();
         let mut group = store.step_group().unwrap();
-        let mut pending = Pending::new(group.store(), 2, &root, &[], &mut account).unwrap();
+        let unexcluded = norn_fs::ExclusionSpec::default();
+        let mut pending = Pending::new(group.store(), 2, &root, &unexcluded, &mut account).unwrap();
         loading::steps::content_chunk(&ops, &mut pending, &source, &paths).unwrap();
         pending.flush().unwrap();
         drop(pending);
@@ -981,7 +986,8 @@ fn content_step_handles_unreadable_files_and_unlistable_directories() {
             let mut account = Account::default();
             let mut group = store.step_group().unwrap();
             let root = f.vault();
-            let mut pending = Pending::new(group.store(), 2, &root, &[], &mut account).unwrap();
+            let unexcluded = norn_fs::ExclusionSpec::default();
+            let mut pending = Pending::new(group.store(), 2, &root, &unexcluded, &mut account).unwrap();
             let chunk = loading::steps::content_chunk(&ops, &mut pending, &source, &paths);
             if chunk.is_ok() {
                 pending.flush().unwrap();
@@ -1045,7 +1051,8 @@ fn content_step_handles_unreadable_files_and_unlistable_directories() {
             let root = f.vault();
             let mut account = Account::default();
             let mut group = store.step_group().unwrap();
-            let mut pending = Pending::new(group.store(), 4, &root, &[], &mut account).unwrap();
+            let unexcluded = norn_fs::ExclusionSpec::default();
+            let mut pending = Pending::new(group.store(), 4, &root, &unexcluded, &mut account).unwrap();
             loading::steps::content_chunk(&ops, &mut pending, &source, &paths).unwrap();
             pending.flush().unwrap();
             drop(pending);
@@ -1107,7 +1114,8 @@ fn step_flush_combines_content_changes_marks_and_findings() {
         let root = f.vault();
         let mut account = Account::default();
         let mut group = store.step_group().unwrap();
-        let mut pending = Pending::new(group.store(), 4, &root, &[], &mut account).unwrap();
+        let unexcluded = norn_fs::ExclusionSpec::default();
+        let mut pending = Pending::new(group.store(), 4, &root, &unexcluded, &mut account).unwrap();
         loading::steps::content_chunk(&ops, &mut pending, &source, &paths[..1]).unwrap();
         pending
             .unreadable(
@@ -1162,7 +1170,8 @@ fn step_flush_combines_content_changes_marks_and_findings() {
         let root = f.vault();
         let mut account = Account::default();
         let mut group = store.step_group().unwrap();
-        let mut pending = Pending::new(group.store(), 4, &root, &[], &mut account).unwrap();
+        let unexcluded = norn_fs::ExclusionSpec::default();
+        let mut pending = Pending::new(group.store(), 4, &root, &unexcluded, &mut account).unwrap();
         loading::steps::content_chunk(&ops, &mut pending, &source, &paths).unwrap();
         pending
             .unlistable(Path::new("dir"), &std::io::Error::from_raw_os_error(13))
@@ -1201,7 +1210,8 @@ fn step_flush_combines_content_changes_marks_and_findings() {
         store.finish_step(norn_store::Step::Names).unwrap();
         let root = f.vault();
         let mut account = Account::default();
-        let mut pending = Pending::new(&mut store, 2, &root, &[], &mut account).unwrap();
+        let unexcluded = norn_fs::ExclusionSpec::default();
+        let mut pending = Pending::new(&mut store, 2, &root, &unexcluded, &mut account).unwrap();
         pending.file(
             plan_quarantine(Path::new("..md"), document_path(Path::new("..md")).unwrap_err()),
             None,

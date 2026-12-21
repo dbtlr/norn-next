@@ -82,7 +82,7 @@ pub(super) struct Fixture {
     pub(super) data: PathBuf,
     pub(super) shadows: ShadowHome,
     pub(super) root: norn_fs::Identity,
-    pub(super) exclusions: Vec<PathBuf>,
+    pub(super) exclusions: norn_fs::ExclusionSpec,
     /// Where the vault schema lives: the default, unless a case says
     /// otherwise.
     pub(super) schema: SchemaPlace,
@@ -327,7 +327,8 @@ impl Fixture {
 }
 
 fn order_of(vault: &Path) -> StoredPathOrder {
-    let view = TreeView::open(vault, &[], &SchemaPlace::default()).expect("a vault");
+    let view =
+        TreeView::open(vault, &Default::default(), &SchemaPlace::default()).expect("a vault");
     crate::stored_path_order(view.normalizer().case_sensitivity())
 }
 
@@ -1425,7 +1426,7 @@ fn invalid_plan_shapes_are_refused_before_publication() {
     assert_eq!(fixture.refuses_disagreeing(dup), vec![path("a.md")]);
 
     // Wrong case on case-sensitive root
-    let folds = TreeView::open(&fixture.vault, &[], &SchemaPlace::default())
+    let folds = TreeView::open(&fixture.vault, &Default::default(), &SchemaPlace::default())
         .expect("a vault")
         .normalizer()
         .case_sensitivity()
@@ -1581,7 +1582,7 @@ impl Fixture {
 fn a_target_where_the_vault_reads_no_documents_is_refused() {
     let mut fixture = Fixture::new(&[("a.md", "a\n")]);
     fixture.write("private/p.md", "# P\n");
-    fixture.exclusions.push(PathBuf::from("private"));
+    fixture.exclusions.push_host(PathBuf::from("private"));
     for at in [
         ".norn/tmp/x.md",
         "private/x.md",

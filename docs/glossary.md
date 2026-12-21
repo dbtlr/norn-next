@@ -24,6 +24,10 @@ _Avoid_: Doctrine, schema (unqualified)
 The typed reading of a vault schema's bytes — the declared fields with their types and shapes, the schema rules, the declared tag facet, the path rules, the creation rules, and the inbox. It is a pure function of those bytes, so its identity is the schema fingerprint, and it is what derivation and the read surface act on rather than the bytes themselves.
 _Avoid_: Parsed schema
 
+**Schema exclusion**:
+A place a vault schema declares outside the vault: a Markdown file or other file there, or beneath a folder there, is not in the vault, so Norn neither reads, indexes, resolves nor writes it, and refuses to create or move anything into it. It is broader than an ambiguity-ignore path rule, which keeps a document in the vault and out of the candidates a short link counts, and than a schema rule's exclusion, which takes a document out of what that one rule selects.
+_Avoid_: Ignore (unqualified), hidden path
+
 **Schema rule**:
 A named part of a vault schema stating what the vault documents it selects must hold. It selects by what a document's frontmatter says, and a path narrows that selection or, alone, adds an area's requirements; a document is held to every schema rule that selects it at once, and where it stands never decides what it is.
 _Avoid_: Rule (unqualified; a creation rule is a different concept), folder rule, validation rule

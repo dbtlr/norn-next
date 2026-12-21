@@ -83,6 +83,37 @@ registration changed meanwhile, the host refuses instead of writing a new
 starter. After writing, the host reloads the vault; a refused reload is
 reported beside the written schema, with the `vault reload` command.
 
+### Keep paths out of the vault
+
+List vault-relative globs under `paths.exclude` in the schema to take
+places out of the vault, such as an archive, private notes or large
+attachments:
+
+```yaml
+version: 1
+paths:
+  exclude: ["archive/**", "private/**", "**/*.pdf"]
+```
+
+A document or file at a matching path, or beneath a matching folder, is
+not part of the vault. Norn does not index, search, validate or resolve
+links to it, and no write changes it. A plan that names it, or that would
+create or move a document into it, is refused. A link from an included
+document can therefore break or resolve to another target, though
+Obsidian still opens the excluded file. The globs use the same syntax as
+`paths.ambiguity_ignore`: `*` and `?` stay within one path segment, `**`
+spans segments, and matching compares whole segments. Unlike
+`paths.ambiguity_ignore`, which always ignores case, an exclusion ignores
+ASCII case only where the vault's filesystem does. Because a path is also
+excluded when a folder above it matches, `drafts/*` keeps out everything
+beneath `drafts`, but not the folder itself. A glob with an empty segment
+is refused. Run `norn vault reload` after editing the schema: the vault is
+read again under the new exclusions, in both directions.
+
+`paths.ambiguity_ignore` is narrower: its documents stay in the vault and
+only stop counting as candidates for a short link. A schema rule's
+`exclude` only takes documents out of that one rule.
+
 ## Read documents
 
 Select a registered vault by name or run inside one. `-C DIR` selects the

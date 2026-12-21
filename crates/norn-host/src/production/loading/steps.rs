@@ -2,6 +2,7 @@
 //! ends, with requested Get targets pulled ahead at their chunk boundaries.
 use super::*;
 use crate::derivation::{plan_content_document, plan_structure_document};
+use norn_fs::ExclusionSpec;
 use norn_store::{AmbiguityIgnore, ContentWrite, Span, Step};
 use norn_wire::BuildStep;
 use std::os::unix::ffi::OsStringExt;
@@ -16,7 +17,7 @@ pub(super) fn documents(
     ops: &ProductionEntryOps,
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     progress: &Healing<'_, ProductionAttachment>,
     publisher: &Publisher<'_>,
     subscription: Option<&Subscription>,
@@ -26,7 +27,7 @@ pub(super) fn documents(
         ops.loading_boundary(LoadingBoundary::CanonicalPage);
     };
     let policy = ops.policy;
-    let walk = walk(root, exclusions).map_err(effect)?;
+    let walk = exclusions.open(root).map_err(effect)?.walk();
     let sensitivity = walk.case_sensitivity();
     let mut account = Account::default();
     merge_walk_checkpoint(
@@ -62,7 +63,7 @@ pub(super) fn documents(
     let named = progress.reported();
     progress.begin_step(BuildStep::Content, Some(named));
     let mut written = 0;
-    let source = norn_fs::Vault::open(root, exclusions).map_err(effect)?;
+    let source = exclusions.open(root).map_err(effect)?;
     let commits = store.construction_group_commits();
     let mut opening = true;
     loop {
@@ -335,7 +336,7 @@ pub(super) fn requeue(
     ops: &ProductionEntryOps,
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     source: Option<&norn_fs::Vault>,
     progress: &Healing<'_, ProductionAttachment>,
     publisher: &Publisher<'_>,
@@ -394,7 +395,7 @@ fn requeue_taken(
     ops: &ProductionEntryOps,
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     source: Option<&norn_fs::Vault>,
     progress: &Healing<'_, ProductionAttachment>,
     publisher: &Publisher<'_>,
@@ -415,7 +416,7 @@ fn requeue_taken(
         // reusing the proven case normalizer without re-probing disk.
         let vault = match source {
             Some(proven) => proven.reopen().map_err(effect)?,
-            None => norn_fs::Vault::open(root, exclusions).map_err(effect)?,
+            None => exclusions.open(root).map_err(effect)?,
         };
         walk.absorb_requeue(
             scoped_increment_closed(
@@ -798,7 +799,8 @@ fn structure_chunk(
     // Write and release each plan before scanning the next body. Holding an
     // entire chunk of scans or mapped facts would make dense bodies multiply.
     let mut account = Account::default();
-    let mut pending = Pending::new(store, 1, Path::new(""), &[], &mut account)?;
+    let unexcluded = ExclusionSpec::default();
+    let mut pending = Pending::new(store, 1, Path::new(""), &unexcluded, &mut account)?;
     for input in &mut rows {
         let mut request = pending.store.begin_request();
         request.load_structure_tags(input).map_err(store_effect)?;
