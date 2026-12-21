@@ -119,21 +119,9 @@ impl ToolList {
                         VerbEffect::Administers { destructive } => ("admin", Some(destructive)),
                     }
                 };
-                let mut description = verb.summary().to_owned();
-                if removed {
-                    description.push_str(match verb {
-                        Verb::New => " Use either `path` with `content` only, `as` with optional `variables`, `fields` and `body`, or inbox `fields` and `body` without `path`, `as`, `content` or `variables`.",
-                        Verb::Set => " Give exactly one of `path` or `where`.",
-                        Verb::Delete => " Never give `rewrite_to` together with `allow_broken_links: true`.",
-                        _ => return Err(SchemaError(verb)),
-                    });
-                }
-                if preview {
-                    description.push_str(" Previews only: writes nothing, and answers with the plan and its forecast.");
-                }
                 tools.push(Tool {
                     name: tool_name(verb, preview),
-                    description,
+                    description: discovery::description(verb, preview, removed)?,
                     input_schema: input_schema.clone(),
                     annotations: Annotations {
                         read_only_hint: group == "read",
@@ -207,9 +195,21 @@ fn tool_name(verb: Verb, preview: bool) -> String {
 /// to explain presence or constant assertions removed from the root.
 pub fn input_schema(verb: Verb, mut schema: Value) -> Result<(Value, bool), SchemaError> {
     let root = schema.as_object_mut().ok_or(SchemaError(verb))?;
+    // The native params title and examples describe the wire verb. The
+    // tool carries its own instructions, including which calls write.
+    root.remove("title");
+    root.remove("description");
     if verb.takes_mode() {
         if let Some(properties) = root.get_mut("properties").and_then(Value::as_object_mut) {
             properties.remove("mode");
+            // The native guard prose also refers to a caller-selected mode.
+            // ResolvedPlan already explains how to return the preview.
+            if let Some(guard) = properties
+                .get_mut("expected")
+                .and_then(Value::as_object_mut)
+            {
+                guard.remove("description");
+            }
         }
         if let Some(required) = root.get_mut("required").and_then(Value::as_array_mut) {
             required.retain(|key| key != "mode");

@@ -26,8 +26,9 @@ mod messages {
         })
     }
 
-    // Complete tools/list results before transport compression, with the same
-    // 35 tools and test identity. 2025-11-25 fell from 884,706 to 184,774 bytes.
+    // Measure every tool together before transport compression, including
+    // future additions. At 35 tools the legacy result went from 884,706 to
+    // 184,774 and then 161,059 bytes with the same test identity.
     #[test]
     fn legacy_discovery_fits_in_200_000_bytes() {
         let bytes = prepared().legacy_body.len();
@@ -35,7 +36,8 @@ mod messages {
         assert!(bytes <= 200_000, "2025-11-25 tools/list: {bytes} bytes");
     }
 
-    // 2026-07-28 fell from 884,853 to 184,921 bytes, including serverInfo.
+    // Including serverInfo, the modern result went from 884,853 to 184,921
+    // and then 161,206 bytes.
     #[test]
     fn modern_discovery_fits_in_200_000_bytes() {
         let bytes = prepared().modern_body.len();
@@ -869,6 +871,96 @@ mod tools {
     }
 
     #[test]
+    fn discovery_leaves_mode_to_the_tool_name() {
+        let list = ToolList::derive(Verb::ALL).unwrap();
+        for direct in list
+            .tools
+            .iter()
+            .filter(|t| t.mode == Some(ApplyMode::Apply))
+        {
+            let name = format!("{}_preview", direct.name);
+            let preview = list.tools.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(direct.input_schema, preview.input_schema, "{name}");
+            for tool in [direct, preview] {
+                let advertised = serde_json::to_string(tool).unwrap();
+                assert!(
+                    !advertised
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|word| word == "mode"),
+                    "{} advertises a native argument",
+                    tool.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_guidance_distinguishes_replanning_from_approval() {
+        for tool in ToolList::derive(Verb::ALL).unwrap().tools {
+            let Some(mode) = tool.mode else { continue };
+            let guidance = &tool.description;
+            let control = matches!(tool.verb, Verb::Init | Verb::VaultMigrate);
+            match mode {
+                ApplyMode::Apply => {
+                    assert!(guidance.contains("immediately"), "{}", tool.name);
+                    assert!(
+                        guidance.contains(&format!("{}_preview", tool.name)),
+                        "{}",
+                        tool.name
+                    );
+                }
+                ApplyMode::Preview => {
+                    assert!(guidance.contains("writes nothing"), "{}", tool.name);
+                    assert!(
+                        guidance.contains("structuredContent.report.plan"),
+                        "{}",
+                        tool.name
+                    );
+                    assert!(guidance.contains("unchanged"), "{}", tool.name);
+                    let destination = if control { tool.verb.as_str() } else { "apply" };
+                    assert!(
+                        guidance.contains(&format!("`{destination}`")),
+                        "{}",
+                        tool.name
+                    );
+                }
+            }
+            assert_eq!(guidance.contains("`expected`"), control, "{}", tool.name);
+            if !control {
+                assert!(guidance.contains("`plan`"), "{}", tool.name);
+            }
+        }
+    }
+
+    #[test]
+    fn read_guidance_distinguishes_incomplete_answers_and_page_continuations() {
+        for tool in ToolList::derive([
+            Verb::Get,
+            Verb::Find,
+            Verb::Search,
+            Verb::Count,
+            Verb::Validate,
+            Verb::Describe,
+        ])
+        .unwrap()
+        .tools
+        {
+            let guidance = &tool.description;
+            assert!(guidance.contains("unsatisfied"), "{}", tool.name);
+            let cursor = match tool.verb {
+                Verb::Get => "report.page.page.value.next",
+                Verb::Count | Verb::Describe => "report.next",
+                _ => "report.page.next",
+            };
+            assert!(
+                guidance.contains(cursor) && guidance.contains("`after`"),
+                "{}",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
     fn discovery_preserves_root_fields_and_reachable_constraints() {
         for tool in ToolList::derive(Verb::ALL).unwrap().tools {
             let mut original = serde_json::to_value(tool.verb.params_schema()).unwrap();
@@ -882,51 +974,85 @@ mod tools {
                     .unwrap()
                     .retain(|key| key != "mode");
             }
-            for key in ["oneOf", "anyOf", "allOf", "not", "$schema"] {
+            for key in ["oneOf", "anyOf", "allOf", "not", "$schema", "title"] {
                 original.as_object_mut().unwrap().remove(key);
             }
             original["type"] = json!("object");
             let mut advertised = tool.input_schema.clone();
-            let native_defs = original.as_object_mut().unwrap().remove("$defs");
-            let defs = advertised.as_object_mut().unwrap().remove("$defs");
-            assert_eq!(advertised, original, "{} root", tool.name);
-
-            // Compare every reachable definition with the wire contract. This
-            // covers all operation variants, even those without a sample call.
+            let mut native = original
+                .as_object_mut()
+                .unwrap()
+                .remove("$defs")
+                .unwrap_or_default();
+            let defs = advertised
+                .as_object_mut()
+                .unwrap()
+                .remove("$defs")
+                .unwrap_or_default();
             let mut reached = std::collections::BTreeSet::new();
             follow_refs(&advertised, &tool.input_schema, &mut reached);
-            let Some(Value::Object(defs)) = defs else {
-                assert!(reached.is_empty());
-                continue;
-            };
             assert_eq!(
                 reached.len(),
-                defs.len(),
+                defs.as_object().map_or(0, serde_json::Map::len),
                 "{} unused definitions",
                 tool.name
             );
-            let native_defs = native_defs.unwrap();
-            for (name, mut actual) in defs {
-                let mut expected = native_defs[&name].clone();
-                if name == "ResolvedPlan" {
-                    assert!(matches!(
-                        tool.verb,
-                        Verb::Apply | Verb::Init | Verb::VaultMigrate
-                    ));
-                    for (key, field) in expected["properties"].as_object_mut().unwrap() {
-                        if key != "plan" {
-                            *field = json!({});
-                        }
+
+            // The reviewed envelope is the only intentionally opaque input.
+            if matches!(tool.verb, Verb::Apply | Verb::Init | Verb::VaultMigrate) {
+                for (key, field) in native["ResolvedPlan"]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                {
+                    if key != "plan" {
+                        *field = json!({});
                     }
-                    let guidance = actual["description"].as_str().unwrap();
-                    assert!(guidance.contains("preview") && guidance.contains("unchanged"));
                 }
-                // Numeric spelling rules only exist in this description.
-                if name != "AuthoredValue" {
-                    without_descriptions(&mut expected);
-                    without_descriptions(&mut actual);
+                let guidance = tool.input_schema.to_string();
+                assert!(
+                    guidance.contains("preview unchanged") && guidance.contains("number spellings")
+                );
+            }
+
+            // Compare all branches, including operations without sample calls.
+            // References remaining in discovery must agree by name. Expand
+            // every other reference from the native contract at its use site.
+            if let Value::Object(definitions) = defs {
+                for (name, actual) in definitions {
+                    let expected = native.as_object_mut().unwrap().remove(&name).unwrap();
+                    // The numeric spelling rules only exist in this description.
+                    if name == "AuthoredValue" {
+                        assert_eq!(actual, expected);
+                    }
+                    original["$defs"][&name] = expected;
+                    advertised["$defs"][&name] = actual;
                 }
-                assert_eq!(actual, expected, "{} {name}", tool.name);
+            }
+            normalize_constraints(&mut native);
+            normalize_constraints(&mut original);
+            expand_omitted(&mut original, &mut native);
+            normalize_constraints(&mut advertised);
+            assert_eq!(advertised, original, "{}", tool.name);
+        }
+    }
+
+    fn expand_omitted(value: &mut Value, native: &mut Value) {
+        if let Some(reference) = value.get("$ref").and_then(Value::as_str) {
+            let name = reference.strip_prefix("#/$defs/").unwrap();
+            if let Some(definition) = native.as_object_mut().unwrap().remove(name) {
+                assert_eq!(
+                    value.as_object().unwrap().len(),
+                    1,
+                    "{reference} has siblings"
+                );
+                *value = definition;
+                expand_omitted(value, native);
+            }
+        } else {
+            match value {
+                Value::Object(map) => map.values_mut().for_each(|v| expand_omitted(v, native)),
+                Value::Array(items) => items.iter_mut().for_each(|v| expand_omitted(v, native)),
+                _ => {}
             }
         }
     }
@@ -961,16 +1087,78 @@ mod tools {
         }
     }
 
-    fn without_descriptions(value: &mut Value) {
+    fn normalize_constraints(value: &mut Value) {
         match value {
             Value::Object(map) => {
+                if map.get("const").is_some_and(Value::is_string) && !map.contains_key("type") {
+                    map.insert("type".to_owned(), json!("string"));
+                }
                 if map.get("description").is_some_and(Value::is_string) {
                     map.remove("description");
                 }
-                map.values_mut().for_each(without_descriptions);
+                map.values_mut().for_each(normalize_constraints);
             }
-            Value::Array(items) => items.iter_mut().for_each(without_descriptions),
+            Value::Array(items) => items.iter_mut().for_each(normalize_constraints),
             _ => {}
+        }
+    }
+
+    #[test]
+    fn a_string_tag_is_already_typed_by_its_constant() {
+        let literal = json!({"type":"string","const":"literal"});
+        let native = json!({"properties":{
+            "tag":{"type":"string","const":"document"},
+            "conflict":{"type":"integer","const":"document"},
+            "data":{"const":literal}
+        }});
+        let (schema, _) = input_schema(Verb::Find, native).unwrap();
+        assert_eq!(schema["properties"]["tag"], json!({"const":"document"}));
+        let validator = validator(&schema);
+        assert!(validator.is_valid(&json!({"tag":"document","data":literal})));
+        for invalid in [
+            json!({"tag":"other"}),
+            json!({"tag":42}),
+            json!({"conflict":"document"}),
+            json!({"data":{"const":"literal"}}),
+        ] {
+            assert!(!validator.is_valid(&invalid));
+        }
+    }
+
+    #[test]
+    fn only_single_bare_references_are_inlined() {
+        let native = json!({
+            "properties":{
+                "first":{"$ref":"#/$defs/Alias"},
+                "second":{"$ref":"#/$defs/Shared"},
+                "limited":{"$ref":"#/$defs/Number","maximum":2}
+            },
+            "$defs":{
+                "Alias":{"$ref":"#/$defs/Group"},
+                "Group":{"type":"array","items":{"$ref":"#/$defs/Shared"}},
+                "Shared":{"type":"object","properties":{"child":{"$ref":"#/$defs/Child"}}},
+                "Child":{"type":"string"},
+                "Number":{"type":"integer","minimum":1}
+            }
+        });
+        let (schema, _) = input_schema(Verb::Find, native).unwrap();
+        assert_eq!(
+            schema["properties"]["first"],
+            json!({"type":"array","items":{"$ref":"#/$defs/Shared"}})
+        );
+        assert_eq!(
+            schema["$defs"]["Shared"]["properties"]["child"],
+            json!({"type":"string"})
+        );
+        assert_eq!(schema["$defs"].as_object().unwrap().len(), 2);
+        let validator = validator(&schema);
+        assert!(validator.is_valid(&json!({"first":[{"child":"a"}],"limited":2})));
+        for invalid in [
+            json!({"second":{"child":0}}),
+            json!({"limited":0}),
+            json!({"limited":3}),
+        ] {
+            assert!(!validator.is_valid(&invalid));
         }
     }
 

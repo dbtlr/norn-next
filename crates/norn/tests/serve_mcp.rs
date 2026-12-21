@@ -203,6 +203,20 @@ fn typed_notes() -> VaultAddress {
     VaultAddress::name(VaultName::new("notes").unwrap())
 }
 
+/// Attach the vault by a first read, which the readiness retry answers
+/// once it serves, then wait for its state to read ready.
+fn wait_for_ready(client: &mut Client) {
+    let counted = client.call(
+        "count",
+        serde_json::to_value(norn_wire::CountParams::new(typed_notes())).unwrap(),
+    );
+    assert!(counted.get("isError").is_none(), "{counted}");
+    support::eventually("the served vault ready", || {
+        let status = client.call("vault_status", json!({"vault": notes()}));
+        status["structuredContent"]["status"]["published"]["state"]["state"] == "ready"
+    });
+}
+
 /// The token commands and `transition_prepare`: served on the native route,
 /// and never MCP tools.
 const NATIVE_ONLY: [&str; 4] = [
@@ -957,35 +971,49 @@ mod counters {
         let (_fixture, served, port, bearer) = host("serve-mcp-mode-counter");
         let mut legacy = Client::legacy(port, &bearer);
         let mut modern = Client::modern(port, &bearer);
+        // These six native parameter examples used to appear on both tools.
+        let cases = [
+            (
+                "set",
+                json!({"vault":notes(), "path":"a.md","changes":[{"change":"set","field":"status","value":"done"}]}),
+            ),
+            (
+                "delete",
+                json!({"vault":notes(), "path":"a.md","rewrite_to":"b"}),
+            ),
+            (
+                "rewrite_wikilink",
+                json!({"vault":notes(), "old":"a","new":"b"}),
+            ),
+            ("repair", json!({"vault":notes()})),
+            ("init", json!({"vault":notes()})),
+            ("vault_migrate", json!({"vault":notes()})),
+        ];
         for client in [&mut legacy, &mut modern] {
             let before = counters(port, &bearer);
-            let result = client.call("set_preview", json!({"vault": notes(), "mode": "apply"}));
-            assert_eq!(result["isError"], true, "{result}");
-            assert_eq!(
-                result["structuredContent"]["error"]["detail"]["code"],
-                "serve/bad-request"
-            );
+            for (verb, args) in &cases {
+                for (suffix, supplied) in [("", "preview"), ("_preview", "apply")] {
+                    let mut arguments = args.clone();
+                    arguments["mode"] = json!(supplied);
+                    let result = client.call(&format!("{verb}{suffix}"), arguments);
+                    assert_eq!(result["isError"], true, "{result}");
+                    let error = &result["structuredContent"]["error"];
+                    assert_eq!(error["detail"]["code"], "serve/bad-request");
+                    assert!(
+                        error["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("without a `mode` argument")
+                    );
+                }
+            }
             let after = counters(port, &bearer);
             assert_eq!(moved(&before, &after, "serve.dispatches"), 0);
             assert_eq!(moved(&before, &after, "host.request.requests"), 0);
-            assert_eq!(moved(&before, &after, "mcp.calls"), 1);
-            assert_eq!(moved(&before, &after, "mcp.messages"), 1);
+            assert_eq!(moved(&before, &after, "mcp.calls"), 12);
+            assert_eq!(moved(&before, &after, "mcp.messages"), 12);
         }
         assert_eq!(served.terminate().0.code(), Some(0));
-    }
-
-    /// Attach the vault by a first read, which the readiness retry answers
-    /// once it serves, then wait for its state to read ready.
-    fn wait_for_ready(client: &mut Client) {
-        let counted = client.call(
-            "count",
-            serde_json::to_value(norn_wire::CountParams::new(typed_notes())).unwrap(),
-        );
-        assert!(counted.get("isError").is_none(), "{counted}");
-        support::eventually("the served vault ready", || {
-            let status = client.call("vault_status", json!({"vault": notes()}));
-            status["structuredContent"]["status"]["published"]["state"]["state"] == "ready"
-        });
     }
 
     /// **Answers from constants cost no host work and no pool thread, the

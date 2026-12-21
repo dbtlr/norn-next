@@ -255,6 +255,130 @@ fn same_as_direct(bridge: &mut Bridge, port: u16, bearer: &str, message: &Value)
     answer
 }
 
+/// Exercise the arguments a client can copy from discovery alone. Use a
+/// large body to distinguish a projection from a bounded full record.
+#[test]
+fn discovery_examples_work_over_http_and_stdio() {
+    let (fixture, served, port, bearer) = host("mcp-examples");
+    let root = a_vault(&fixture, "notes");
+    let body = format!("# Alpha\n\n{}", "word ".repeat(18_000));
+    let source = format!("---\nstatus: draft\n---\n{body}");
+    std::fs::write(root.join("alpha.md"), &source).unwrap();
+    let mut legacy = Client::legacy(port, &bearer);
+    legacy.call(
+        "vault_register",
+        json!({"registration":{"name":"notes", "root":root}}),
+    );
+    wait_for_ready(&mut legacy);
+    let mut bridge = Bridge::start(&fixture, port);
+    bridge.ask(&legacy_init(1));
+    bridge.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let mut id = 1;
+    for (mut client, rpc) in [
+        (legacy, request as fn(u64, &str, Value) -> Value),
+        (Client::modern(port, &bearer), modern),
+    ] {
+        id += 1;
+        let list = same_as_direct(
+            &mut bridge,
+            port,
+            &bearer,
+            &rpc(id, "tools/list", json!({})),
+        );
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let example = |name: &str| {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let description = tool["description"].as_str().unwrap();
+            let arguments: Value = description
+                .split('`')
+                .find(|s| s.starts_with('{'))
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| panic!("{name} needs an argument example: {description}"));
+            validator(&tool["inputSchema"])
+                .validate(&arguments)
+                .unwrap();
+            arguments
+        };
+        id += 1;
+        let registrations = same_as_direct(
+            &mut bridge,
+            port,
+            &bearer,
+            &rpc(
+                id,
+                "tools/call",
+                json!({"name":"vault_list","arguments":example("vault_list")}),
+            ),
+        );
+        let name = &registrations["result"]["structuredContent"]["registrations"][0]["name"];
+        let mut call = |name: &str, args: Value| {
+            id += 1;
+            let params = json!({"name":name,"arguments":args});
+            let frame = bridge.ask(&rpc(id, "tools/call", params));
+            let result = client.call(name, args);
+            assert!(result.get("isError").is_none(), "{name}: {result}");
+            let answer = &result["structuredContent"];
+            assert_eq!(
+                frame["result"]["structuredContent"]["report"], answer["report"],
+                "{name}"
+            );
+            assert_eq!(
+                frame["result"]["structuredContent"]["unsatisfied"],
+                answer["unsatisfied"]
+            );
+            result
+        };
+        let mut get = example("get");
+        assert_eq!(name, &get["vault"]["name"]);
+        let narrow = call("get", get.clone());
+        let row = &narrow["structuredContent"]["report"]["document"];
+        assert_eq!(row["fields"]["value"]["status"]["raw"], "draft");
+        assert!(row.get("body").is_none());
+        get["columns"] = json!([]);
+        let full = call("get", get);
+        let text = &full["structuredContent"]["report"]["document"]["body"]["value"];
+        assert_eq!(text["byte_length"], body.len());
+        assert_eq!(text["text"], &body[..65_536]);
+        assert!(narrow.to_string().len() < full.to_string().len() / 10);
+
+        let mut find = example("find");
+        let first = call("find", find.clone());
+        let page = &first["structuredContent"]["report"]["page"];
+        assert_eq!(page["rows"], json!([{"path":"alpha.md"}]));
+        assert!(page["next"].is_string());
+        find["after"] = page["next"].clone();
+        let second = call("find", find);
+        assert_eq!(
+            second["structuredContent"]["report"]["page"]["rows"][0]["path"],
+            "beta.md"
+        );
+        let mut unknown = example("find");
+        unknown["predicates"] = json!([{"op":"has","key":"no_such_key"}]);
+        let partial = call("find", unknown);
+        let answer = &partial["structuredContent"];
+        assert_eq!(answer["report"]["page"]["rows"], json!([]));
+        assert_eq!(answer["unsatisfied"][0]["part"], "unknown_predicate_key");
+
+        let hits = call("search", example("search"));
+        assert_eq!(
+            hits["structuredContent"]["report"]["page"]["rows"][0]["path"],
+            "alpha.md"
+        );
+        let preview = call("repair_preview", example("repair_preview"));
+        assert_eq!(
+            preview["structuredContent"]["report"]["outcome"],
+            "previewed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("alpha.md")).unwrap(),
+            source
+        );
+    }
+    bridge.close_stdin();
+    assert!(bridge.wait().success());
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 /// **Both revisions, through the bridge, answer exactly as `/mcp` does.**
 /// Initialization, the notification that gets no frame, tool discovery, a
 /// successful call, a refused call and the token commands' unknown-tool
