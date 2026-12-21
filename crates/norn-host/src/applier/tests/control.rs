@@ -26,7 +26,7 @@ const CONFIG: &str = ".norn/config.toml";
 fn fixture(files: &[(&str, &str)]) -> Fixture {
     let mut fixture = Fixture::new(files);
     fixture.write(SCHEMA, "version: 1\n");
-    fixture.exclusions.push(SCHEMA.into());
+    fixture.exclusions.push_host(SCHEMA.into());
     fixture
 }
 
@@ -205,7 +205,7 @@ fn a_schema_write_lands_at_registered_outside_and_inside_sources() {
     let source = "schemas/notes.yaml";
     let mut fixture = Fixture::new(&[("a.md", "# A\n")]);
     fixture.write(source, "version: 1\n");
-    fixture.exclusions.push(source.into());
+    fixture.exclusions.push_host(source.into());
     fixture.schema = SchemaPlace::InVault(source.into());
     let schema = "version: 1\n# inside\n";
     let plan = fixture.plan(vec![writing(ControlFile::Schema, schema)]);

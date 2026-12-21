@@ -14,6 +14,9 @@
 //! not part of the vault, because Obsidian ignores every one: the walk states
 //! its outermost dot-led name as a [`SkipReason::DotLed`] root and reads
 //! nothing beneath it, so `.git`, `.obsidian` and `.trash` are never entered.
+//! A place the vault's schema declares outside the vault is the same nothing:
+//! the host hands the declaration over ([`crate::DeclaredExclusion`]), and the
+//! walk states the outermost declared place as a [`SkipReason::Declared`] root.
 //!
 //! A walk is always identified by the vault root, whether it traverses the whole
 //! vault or one subtree of it. Paths, exclusion membership and link containment
@@ -77,11 +80,7 @@ use crate::read::{Opened, PathKind};
 /// position the listing order moves is a refusing stat on a filesystem whose
 /// listing carries no entry type, and the page states it.
 pub fn walk(root: &Path, exclusions: &[PathBuf]) -> Result<Walk, WalkError> {
-    let vault = Vault::open(root, exclusions)?;
-    let first = DirectoryFrontier::new(vault.root_fd.clone(), Path::new(""));
-    let mut walk = vault.into_walk();
-    walk.stack.push(first);
-    Ok(walk)
+    Ok(Vault::open(root, exclusions)?.walk())
 }
 
 /// Begins a deterministic streaming walk of the `relative` subtree of `root`.
@@ -131,6 +130,26 @@ impl Vault {
             normalizer,
             exclusions,
         })
+    }
+
+    /// This vault with `declared` as its declared exclusion, in place of any
+    /// it held: nothing is read, and the root's proven case behavior and
+    /// descriptor are kept.
+    ///
+    /// A scope change is the one reason to call it: the same root, read
+    /// under the places the vault's schema now keeps out of it.
+    pub fn declaring(mut self, declared: Option<Arc<dyn crate::DeclaredExclusion>>) -> Self {
+        self.exclusions = self.exclusions.declaring(declared);
+        self
+    }
+
+    /// Begins a deterministic streaming walk of the whole vault, through
+    /// this vault's own root descriptor.
+    pub fn walk(&self) -> Walk {
+        let first = DirectoryFrontier::new(self.root_fd.clone(), Path::new(""));
+        let mut walk = self.clone().into_walk();
+        walk.stack.push(first);
+        walk
     }
 
     /// Open a fresh directory descriptor at this vault's root while reusing
@@ -1469,6 +1488,9 @@ pub enum SkipReason {
     /// A name that leads with a dot, which Obsidian ignores and the vault
     /// does not hold: the outermost dot-led segment of a path.
     DotLed,
+    /// A place the vault's schema declares outside the vault: the outermost
+    /// such place on a path ([`crate::DeclaredExclusion`]).
+    Declared,
     /// A Norn shadow basename, read under the root's own case behavior.
     Shadow,
     /// A symbolic link, which is never traversed.
@@ -1523,6 +1545,7 @@ impl SkipReason {
             Self::HostExclusion
             | Self::Mechanism
             | Self::DotLed
+            | Self::Declared
             | Self::Shadow
             | Self::SymbolicLink(_)
             | Self::SpecialFile(_)
@@ -1538,6 +1561,7 @@ impl From<Excluded> for SkipReason {
             Excluded::Host => Self::HostExclusion,
             Excluded::Mechanism => Self::Mechanism,
             Excluded::DotLed => Self::DotLed,
+            Excluded::Declared => Self::Declared,
         }
     }
 }

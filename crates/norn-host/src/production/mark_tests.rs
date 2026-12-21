@@ -59,7 +59,7 @@ fn store_over(f: &Fixture, folders: &[&str], files: &[&str]) -> Option<Store> {
         crate::DERIVATION_VERSION,
     )
     .unwrap();
-    heal_from_zero(&mut store, f.vault().as_path(), &[PathBuf::from(".norn")]).unwrap();
+    heal_from_zero(&mut store, f.vault().as_path(), &vec![PathBuf::from(".norn")].into()).unwrap();
     Some(store)
 }
 
@@ -73,7 +73,7 @@ fn scoped_leg(store: &mut Store, root: &Path, relatives: &[&str]) {
         batch.vault_roots(),
         ProductionPolicy::new(2, 2).unwrap(),
         &progress.healing(),
-        &[PathBuf::from(".norn")],
+        &vec![PathBuf::from(".norn")].into(),
     )
     .unwrap();
 }
@@ -84,7 +84,7 @@ fn assert_store_agrees_with_from_zero(f: &Fixture, store: &mut Store) {
     let database = f.root.join("from-zero.sqlite3");
     let _ = fs::remove_file(&database);
     let mut built = Store::open(&database, proven_order(f), crate::DERIVATION_VERSION).unwrap();
-    heal_from_zero(&mut built, f.vault().as_path(), &[PathBuf::from(".norn")]).unwrap();
+    heal_from_zero(&mut built, f.vault().as_path(), &vec![PathBuf::from(".norn")].into()).unwrap();
     assert_eq!(
         stored_paths(store),
         stored_paths(&mut built),
@@ -401,7 +401,8 @@ fn a_place_reading_keeps_the_mark_its_job_just_filed() {
     };
     let mut account = Account::default();
     {
-        let mut pending = Pending::new(&mut store, 2, &root, &[], &mut account).unwrap();
+        let unexcluded = norn_fs::ExclusionSpec::default();
+        let mut pending = Pending::new(&mut store, 2, &root, &unexcluded, &mut account).unwrap();
         pending.unreadable_fact(&fact, None).unwrap();
         pending.flush().unwrap();
         // Deterministically stage the window between the walk's mark and its
@@ -465,7 +466,8 @@ fn a_document_row_withholds_a_colliding_refused_directorys_mark() {
     );
     let mut account = Account::default();
     {
-        let mut pending = Pending::new(&mut store, 2, &root, &[], &mut account).unwrap();
+        let unexcluded = norn_fs::ExclusionSpec::default();
+        let mut pending = Pending::new(&mut store, 2, &root, &unexcluded, &mut account).unwrap();
         assert!(pending.unreadable_fact(&fact, None).unwrap());
         pending.flush().unwrap();
     }

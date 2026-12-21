@@ -16,10 +16,12 @@ use std::time::{Duration, Instant};
 use norn_config::registry::{Entry as Registration, PollBackend};
 use norn_config::schema::VaultSchema;
 use norn_config::{ConfigDirs, IN_VAULT_SCHEMA_PATH};
+#[cfg(test)]
+use norn_fs::walk;
 use norn_fs::{
-    Acquisition, Maintainership, MaintainershipKey, OwnWrites, Placement, RescanScope, ShadowHome,
-    Subscription, WatchError, canonical_spelling, discard_homes, try_acquire, walk, walk_subtree,
-    watch, watch_polling,
+    Acquisition, ExclusionSpec, Maintainership, MaintainershipKey, OwnWrites, Placement,
+    RescanScope, ShadowHome, Subscription, WatchError, canonical_spelling, discard_homes,
+    try_acquire, watch, watch_polling,
 };
 use norn_store::{
     Change, ContentModel, DerivedFinding, DirectoryPrefix, DocumentPath, FeedRead, FindingFacts,
@@ -41,6 +43,7 @@ use crate::derivation::{
 use crate::evidence::{
     JobEvidence, count_changeset, count_document_derived, count_increment_work, count_rule_work,
 };
+use crate::exclusion::SchemaExclusion;
 use crate::planner::control::{SchemaPlace, SchemaSite};
 use crate::reload::{EngineConfigReceiver, ReloadCandidate};
 use crate::{
@@ -415,6 +418,10 @@ pub struct ProductionAttachment {
     /// Taken again wherever the store's pin can have moved: where the store
     /// is opened or reopened, and after every pin.
     pinned: Arc<Declared>,
+    /// The places the schema `pinned` names keep out of the vault, read off
+    /// it wherever it is taken ([`ProductionAttachment::read_pinned_model`]),
+    /// or `None` where it keeps none out.
+    declared_exclusion: Option<Arc<dyn norn_fs::DeclaredExclusion>>,
     /// Whether the engines are owed the config `controls` carries.
     ///
     /// It is set only where a leg holds controls it could not pin because
@@ -619,12 +626,12 @@ fn apply_over(
     // The heal's paths are spelled as the vault's walk spells them, under
     // the case behaviour the root proved. A root that cannot be walked any
     // more is healed whole.
-    let heal = outcome.owes_a_heal().then(|| {
-        match norn_fs::Vault::open(&ground.root, &ground.exclusions) {
+    let heal = outcome
+        .owes_a_heal()
+        .then(|| match ground.exclusions.open(&ground.root) {
             Ok(vault) => outcome.heal(vault.normalizer()),
             Err(_) => norn_fs::Batch::rescan(RescanScope::Vault),
-        }
-    });
+        });
     ApplyEnd {
         answer: match outcome.into_wire() {
             Some(answer) => ApplyEnding::Answered(answer.map(|report| (snapshot, report))),
@@ -664,7 +671,7 @@ impl ProductionAttachment {
         PlanGround {
             root: self.covered_root.clone(),
             identity: self.root_identity,
-            exclusions: exclusions_at(&self.registration, &self.shadows, &self.covered_root),
+            exclusions: self.exclusions(),
             schema: SchemaPlace::of(&self.registration, &self.shadows),
             declared: Arc::clone(&self.pinned),
         }
@@ -679,9 +686,43 @@ impl ProductionAttachment {
 
     /// Take the content model of the schema the store pins, as a deriving
     /// act reads it.
+    ///
+    /// **Where the pin moves the vault's scope**, the declared exclusion is
+    /// taken off the new pin in the same step, so every walk, reach and plan
+    /// opened after it reads the places the pinned schema keeps out of the
+    /// vault. A rolling pass begun under the old scope is abandoned: its
+    /// inventory was enumerated over another set of places, and the heal a
+    /// scope change runs converges the store over the whole vault anyway.
     fn read_pinned_model(&mut self) -> Result<(), JobFailure> {
-        self.pinned = Arc::new(Declaration::read(&mut self.store)?.model);
+        let pinned = Arc::new(Declaration::read(&mut self.store)?.model);
+        let moved = crate::exclusion::scope_moved(self.pinned.schema(), pinned.schema());
+        self.pinned = pinned;
+        if moved {
+            self.declared_exclusion = SchemaExclusion::of(self.pinned.schema());
+            self.rolling.vault = self
+                .rolling
+                .vault
+                .clone()
+                .declaring(self.declared_exclusion.clone());
+            self.store
+                .begin_request()
+                .reset_inventory()
+                .map_err(store_effect)?;
+            self.rolling.reset_after_rebuild();
+        }
         Ok(())
+    }
+
+    /// What a walk of this coverage does not read: the host's own roots
+    /// beneath the covered root, and the places the pinned schema keeps out
+    /// of the vault.
+    fn exclusions(&self) -> ExclusionSpec {
+        exclusions_at(
+            &self.registration,
+            &self.shadows,
+            &self.covered_root,
+            self.declared_exclusion.clone(),
+        )
     }
 
     /// The case behaviour the installed coverage proved for `covered_root`,
@@ -1390,17 +1431,14 @@ impl ProductionEntryOps {
             return Ok(());
         }
         let healing = progress.healing();
+        let exclusions = attachment.exclusions();
         scoped_increment(
             &mut attachment.store,
             &attachment.covered_root,
             work.batch.vault_roots(),
             self.policy,
             &healing,
-            &exclusions_at(
-                &attachment.registration,
-                &attachment.shadows,
-                &attachment.covered_root,
-            ),
+            &exclusions,
         )?;
         self.owe_semantic(name, attachment, progress);
         Ok(())
@@ -1454,15 +1492,10 @@ impl ProductionEntryOps {
             .begin_request()
             .reset_inventory()
             .map_err(store_effect)?;
-        attachment.rolling.vault = norn_fs::Vault::open(
-            &attachment.covered_root,
-            &exclusions_at(
-                &attachment.registration,
-                &attachment.shadows,
-                &attachment.covered_root,
-            ),
-        )
-        .map_err(effect)?;
+        attachment.rolling.vault = attachment
+            .exclusions()
+            .open(&attachment.covered_root)
+            .map_err(effect)?;
         if let Err(error) = attachment.store.sweep_count_results() {
             self.record_cleanup_failure(error.to_string());
         }
@@ -1530,10 +1563,23 @@ impl ProductionEntryOps {
         // changes directly in SQLite without walking disk or re-parsing body
         // Markdown. An unbuilt or under-construction store (for example, a cold
         // attach whose initial schema was unreadable) still derives from disk.
+        //
+        // **A reload that moves the vault's scope walks the disk.** Which
+        // documents and vault files the vault holds is a question only the
+        // tree answers: a place the new schema stops excluding holds files the
+        // store never read, and a place it starts excluding holds rows the
+        // store must let go. The heal below walks the vault under the scope the
+        // pin installs, which is exactly what a build from zero under the new
+        // schema would read.
+        let scope_moved = crate::exclusion::scope_moved(
+            attachment.pinned.schema(),
+            &VaultSchema::parse(candidate.schema_bytes()).unwrap_or_default(),
+        );
         let use_in_db = !attachment.store.under_construction()
             && !attachment.store.construction_began()
             && attachment.controls.undeclarable().is_none()
-            && attachment.pinned.content_model().schema().is_some();
+            && attachment.pinned.content_model().schema().is_some()
+            && !scope_moved;
 
         if use_in_db {
             self.reload_schema_in_db(name, attachment, candidate, progress)?;
@@ -1972,11 +2018,7 @@ impl ProductionEntryOps {
         // that work counts through, so the three callers never have to
         // remember to announce it.
         let healing = progress.healing();
-        let exclusions = exclusions_at(
-            &attachment.registration,
-            &attachment.shadows,
-            &attachment.covered_root,
-        );
+        let exclusions = attachment.exclusions();
         // The caller pins the candidate before this walk, so every finding
         // below records the active schema fingerprint and every document is
         // judged under the declaration that fingerprint names.
@@ -2154,7 +2196,10 @@ impl ProductionEntryOps {
         let candidate =
             ReloadCandidate::read_at(registration, &covered_root).map_err(JobFailure::Reload)?;
         let rolling = rolling::RollingHeal::new(
-            norn_fs::Vault::open(root, &exclusions_at(registration, &shadows, root))
+            // The pin below takes the declared exclusion off the schema it
+            // pins, and moves this vault onto it.
+            exclusions_at(registration, &shadows, root, None)
+                .open(root)
                 .map_err(effect)?,
             self.policy.rolling_period(),
         );
@@ -2175,6 +2220,7 @@ impl ProductionEntryOps {
             controls: candidate.clone(),
             held_for_rung_three: None,
             pinned: Arc::new(Declared::unpinned()),
+            declared_exclusion: None,
             config_delivery_owed: false,
             maintainership,
             store,
@@ -2477,18 +2523,22 @@ fn release_owned(
 /// directory, which `strip_prefix` is what notices, and then the home is named
 /// by the path it actually has.
 #[cfg(test)]
-fn exclusions(registration: &Registration, shadows: &ShadowHome) -> Vec<PathBuf> {
-    exclusions_at(registration, shadows, registration.root.as_path())
+fn exclusions(registration: &Registration, shadows: &ShadowHome) -> ExclusionSpec {
+    exclusions_at(registration, shadows, registration.root.as_path(), None)
 }
 
 /// Schema exclusion compares path spellings, not file identity. A configured
 /// source reached through a linked folder does not exclude its target's other
 /// in-vault spelling from walks or document operations.
+///
+/// `declared` is the vault's declared exclusion: the places the pinned
+/// schema's `paths.exclude` keeps out of the vault ([`SchemaExclusion`]).
 fn exclusions_at(
     registration: &Registration,
     shadows: &ShadowHome,
     covered_root: &Path,
-) -> Vec<PathBuf> {
+    declared: Option<Arc<dyn norn_fs::DeclaredExclusion>>,
+) -> ExclusionSpec {
     let mut paths = vec![PathBuf::from(norn_config::IN_VAULT_CONFIG_PATH)];
     let root = covered_root;
     if let Some(shadows) = shadow_exclusion(shadows.placement(), shadows.directory(), root) {
@@ -2498,7 +2548,7 @@ fn exclusions_at(
     if let Ok(relative) = schema.strip_prefix(root) {
         paths.push(relative.to_owned());
     }
-    paths
+    ExclusionSpec::new(paths, declared)
 }
 
 /// The vault-relative root a walk must not read on account of staged shadows,
@@ -2682,11 +2732,11 @@ fn at_or_beneath(path: &[u8], root: &[u8]) -> bool {
 /// bound leaves out, because the walk yields in the order the list keeps.
 fn walk_skipped_links(
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     order: StoredPathOrder,
 ) -> Result<SkippedLinks, JobFailure> {
     let mut links = SkippedLinks::default();
-    for fact in walk(root, exclusions).map_err(effect)? {
+    for fact in exclusions.open(root).map_err(effect)?.walk() {
         if let norn_fs::WalkFact::Skipped(skip) = fact.map_err(effect)?
             && let norn_fs::SkipReason::SymbolicLink(_) = skip.reason()
         {
@@ -3496,11 +3546,11 @@ fn drain_settled(subscription: &norn_fs::Subscription) -> (norn_fs::Batch, Optio
 fn heal_documents(
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     policy: ProductionPolicy,
     progress: &Healing<'_, ProductionAttachment>,
 ) -> Result<SkippedLinks, JobFailure> {
-    let walk = walk(root, exclusions).map_err(effect)?;
+    let walk = exclusions.open(root).map_err(effect)?.walk();
     let sensitivity = walk.case_sensitivity();
     let mut account = Account::default();
     merge_walk(
@@ -3537,7 +3587,7 @@ fn heal_documents(
 fn merge_walk<I>(
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     facts: I,
     sensitivity: norn_fs::CaseSensitivity,
     scope: HealScope<'_>,
@@ -3566,7 +3616,7 @@ where
 fn merge_walk_checkpoint<I>(
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     facts: I,
     sensitivity: norn_fs::CaseSensitivity,
     scope: HealScope<'_>,
@@ -3617,7 +3667,7 @@ struct MergeEnd {
 fn merge_window<I>(
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     facts: I,
     sensitivity: norn_fs::CaseSensitivity,
     scope: HealScope<'_>,
@@ -4103,7 +4153,7 @@ fn scoped_increment(
     dirty: &std::collections::BTreeSet<norn_fs::NormalizedPath>,
     policy: ProductionPolicy,
     progress: &Healing<'_, ProductionAttachment>,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
 ) -> Result<(), JobFailure> {
     scoped_increment_links(store, root, dirty, policy, progress, exclusions).map(|_| ())
 }
@@ -4114,9 +4164,9 @@ fn scoped_increment_links(
     dirty: &std::collections::BTreeSet<norn_fs::NormalizedPath>,
     policy: ProductionPolicy,
     progress: &Healing<'_, ProductionAttachment>,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
 ) -> Result<SkippedLinks, JobFailure> {
-    let vault = norn_fs::Vault::open(root, exclusions).map_err(effect)?;
+    let vault = exclusions.open(root).map_err(effect)?;
     scoped_increment_closed(store, &vault, root, dirty, policy, progress, exclusions)
         .map(|account| account.links)
 }
@@ -4132,7 +4182,7 @@ fn scoped_increment_closed(
     dirty: &std::collections::BTreeSet<norn_fs::NormalizedPath>,
     policy: ProductionPolicy,
     progress: &Healing<'_, ProductionAttachment>,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
 ) -> Result<Account, JobFailure> {
     let sensitivity = vault.case_sensitivity();
     let mut account = Account::default();
@@ -4646,7 +4696,7 @@ pub(crate) struct PlanEffect {
 pub(crate) fn commit_plan_changeset(
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     effects: &[PlanEffect],
     provenance: IncrementProvenance,
 ) -> Result<norn_store::DerivationCounters, JobFailure> {
@@ -4666,7 +4716,7 @@ pub(crate) fn commit_plan_changeset(
 pub(crate) fn commit_plan_changeset_with_context(
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     effects: &[PlanEffect],
     provenance: IncrementProvenance,
     declared: Option<&Declared>,
@@ -4691,7 +4741,7 @@ pub(crate) fn commit_plan_changeset_with_context(
     let owned_vault = if deaths.is_empty() || opened_vault.is_some() {
         None
     } else {
-        Some(norn_fs::Vault::open(root, exclusions).map_err(effect)?)
+        Some(exclusions.open(root).map_err(effect)?)
     };
     let vault = opened_vault.or(owned_vault.as_ref());
     for left in deaths {
@@ -4796,7 +4846,7 @@ fn a_document_stands_at(reach: &norn_fs::Reach, path: &DocumentPath) -> bool {
 pub(crate) fn heal_from_zero(
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
 ) -> Result<(), JobFailure> {
     let progress = ProgressReporter::<ProductionAttachment>::disconnected();
     heal_documents(
@@ -4815,10 +4865,11 @@ pub(crate) fn heal_from_zero(
 /// The roots a walk of the vault at `root` does not enter on account of
 /// staged shadows in `shadows`.
 #[cfg(test)]
-pub(crate) fn shadow_exclusions(shadows: &ShadowHome, root: &Path) -> Vec<PathBuf> {
+pub(crate) fn shadow_exclusions(shadows: &ShadowHome, root: &Path) -> ExclusionSpec {
     shadow_exclusion(shadows.placement(), shadows.directory(), root)
         .into_iter()
-        .collect()
+        .collect::<Vec<_>>()
+        .into()
 }
 
 /// The declaration the store pins, which every changeset is judged under and
@@ -4846,10 +4897,13 @@ fn quarantine_subtree(
     relative_root: &Path,
     policy: ProductionPolicy,
     progress: &Healing<'_, ProductionAttachment>,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     account: &mut Account,
 ) -> Result<(), JobFailure> {
-    let walk = walk_subtree(vault_root, relative_root, exclusions).map_err(effect)?;
+    let walk = exclusions
+        .open(vault_root)
+        .and_then(|vault| vault.walk_subtree(relative_root))
+        .map_err(effect)?;
     // Nothing under this root derives, so every finding here is read from a
     // path — and the places they land at are renderings, outside the root this
     // walk enters. A content quarantine standing at such a place is read from
@@ -4927,7 +4981,7 @@ fn heal_subtree(
     scope: SubtreeScope<'_>,
     policy: ProductionPolicy,
     progress: &Healing<'_, ProductionAttachment>,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     account: &mut Account,
 ) -> Result<(), JobFailure> {
     let scope = HealScope::from(scope);
@@ -5116,7 +5170,7 @@ fn addressed_scope<'a>(
 fn prune_refused_root(
     store: &mut Store,
     vault_root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     refused: &Path,
     stands: bool,
     policy: ProductionPolicy,
@@ -5144,7 +5198,7 @@ fn prune_refused_root(
 fn prune_subtree_ordered(
     store: &mut Store,
     vault_root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     scope: SubtreeScope<'_>,
     policy: ProductionPolicy,
     progress: &Healing<'_, ProductionAttachment>,
@@ -5717,7 +5771,7 @@ fn folded_reaches(root: &str, inner: &str, order: StoredPathOrder) -> bool {
 fn close_job(
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     policy: ProductionPolicy,
     account: &mut Account,
 ) -> Result<(), JobFailure> {
@@ -5804,7 +5858,7 @@ fn prune_unaccounted(
 fn revisit_vacated(
     store: &mut Store,
     root: &Path,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     policy: ProductionPolicy,
     account: &mut Account,
 ) -> Result<(), JobFailure> {
@@ -5961,7 +6015,7 @@ struct Pending<'s> {
     root: &'s Path,
     /// The roots a walk of this vault does not read, so a revisit reads exactly
     /// the documents the vault heal reads.
-    exclusions: &'s [PathBuf],
+    exclusions: &'s ExclusionSpec,
     /// What this job's acts account for, which outlives this scope: a scoped
     /// increment runs several scopes, and the reading their deaths owe and the
     /// prune their walks license are both one act after the last of them.
@@ -6017,7 +6071,7 @@ impl<'s> Pending<'s> {
         store: &'s mut Store,
         bound: usize,
         root: &'s Path,
-        exclusions: &'s [PathBuf],
+        exclusions: &'s ExclusionSpec,
         account: &'s mut Account,
     ) -> Result<Self, JobFailure> {
         let declared = Declaration::read(store)?;
@@ -6035,7 +6089,7 @@ impl<'s> Pending<'s> {
         store: &'s mut Store,
         bound: usize,
         root: &'s Path,
-        exclusions: &'s [PathBuf],
+        exclusions: &'s ExclusionSpec,
         account: &'s mut Account,
         declared: PendingDeclared<'s>,
     ) -> Self {
@@ -6904,9 +6958,11 @@ impl<'s> Pending<'s> {
             // The vault's own root is walked as the vault, because a subtree
             // walk is named by a relative path and the root is named by none.
             let reading = if start.is_empty() {
-                walk(self.root, self.exclusions)
+                self.exclusions.open(self.root).map(|vault| vault.walk())
             } else {
-                walk_subtree(self.root, Path::new(start), self.exclusions)
+                self.exclusions
+                    .open(self.root)
+                    .and_then(|vault| vault.walk_subtree(Path::new(start)))
             };
             // A root that is gone, that is no longer a directory, or that this
             // account cannot open holds no candidate this reading can reach.
@@ -9544,7 +9600,12 @@ mod tests {
             )
             .unwrap();
             ProductionEntryOps::pin_schema(&mut store, &f.registration()).unwrap();
-            heal_from_zero(&mut store, f.vault().as_path(), &[PathBuf::from(".norn")]).unwrap();
+            heal_from_zero(
+                &mut store,
+                f.vault().as_path(),
+                &vec![PathBuf::from(".norn")].into(),
+            )
+            .unwrap();
 
             let facts = store
                 .begin_request()
@@ -9590,7 +9651,12 @@ mod tests {
             )
             .unwrap();
             ProductionEntryOps::pin_schema(&mut store, &f.registration()).unwrap();
-            heal_from_zero(&mut store, f.vault().as_path(), &[PathBuf::from(".norn")]).unwrap();
+            heal_from_zero(
+                &mut store,
+                f.vault().as_path(),
+                &vec![PathBuf::from(".norn")].into(),
+            )
+            .unwrap();
 
             let targets: Vec<Option<String>> = findings_at(&mut store, "note.md")
                 .into_iter()
@@ -9616,7 +9682,12 @@ mod tests {
             )
             .unwrap();
             let _pin = ProductionEntryOps::pin_schema(&mut store, &f.registration()).unwrap();
-            heal_from_zero(&mut store, f.vault().as_path(), &[PathBuf::from(".norn")]).unwrap();
+            heal_from_zero(
+                &mut store,
+                f.vault().as_path(),
+                &vec![PathBuf::from(".norn")].into(),
+            )
+            .unwrap();
 
             let targets: Vec<Option<String>> = findings_at(&mut store, "note.md")
                 .into_iter()
@@ -13362,7 +13433,12 @@ rules:
             crate::DERIVATION_VERSION,
         )
         .unwrap();
-        heal_from_zero(&mut store, f.vault().as_path(), &[PathBuf::from(".norn")]).unwrap();
+        heal_from_zero(
+            &mut store,
+            f.vault().as_path(),
+            &vec![PathBuf::from(".norn")].into(),
+        )
+        .unwrap();
         store
     }
 
@@ -13372,7 +13448,7 @@ rules:
         heal_documents(
             store,
             root,
-            &[PathBuf::from(".norn")],
+            &vec![PathBuf::from(".norn")].into(),
             ProductionPolicy::new(page, changeset).unwrap(),
             &progress.healing(),
         )
@@ -17130,7 +17206,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -17166,7 +17242,7 @@ rules:
         merge_walk(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             enumerated.into_iter(),
             sensitivity,
             HealScope::Vault,
@@ -17175,7 +17251,14 @@ rules:
             &mut account,
         )
         .unwrap();
-        close_job(&mut store, f.vault().as_path(), &[], policy, &mut account).unwrap();
+        close_job(
+            &mut store,
+            f.vault().as_path(),
+            &Default::default(),
+            policy,
+            &mut account,
+        )
+        .unwrap();
 
         assert_eq!(
             findings_at(&mut store, "notes/Away/bad.md").len(),
@@ -17203,8 +17286,14 @@ rules:
                 crate::DERIVATION_VERSION,
             )
             .unwrap();
-            heal_documents(&mut store, &root, &[], policy, &progress.healing())
-                .expect_err("descriptor exhaustion still refuses the heal");
+            heal_documents(
+                &mut store,
+                &root,
+                &Default::default(),
+                policy,
+                &progress.healing(),
+            )
+            .expect_err("descriptor exhaustion still refuses the heal");
             assert_eq!(findings_at(&mut store, "bad.md").len(), 1);
             return;
         }
@@ -17213,7 +17302,7 @@ rules:
         fs::write(f.vault().join("bad.md"), UNDECODABLE).unwrap();
         let mut store =
             Store::open(&database, proven_order(&f), crate::DERIVATION_VERSION).unwrap();
-        heal_from_zero(&mut store, &f.vault(), &[]).unwrap();
+        heal_from_zero(&mut store, &f.vault(), &Default::default()).unwrap();
         assert_eq!(findings_at(&mut store, "bad.md").len(), 1);
         drop(store);
         fs::remove_file(f.vault().join("bad.md")).unwrap();
@@ -17238,7 +17327,7 @@ rules:
         );
         let mut store = Store::open(database, proven_order(&f), crate::DERIVATION_VERSION).unwrap();
         assert_eq!(findings_at(&mut store, "bad.md").len(), 1);
-        heal_from_zero(&mut store, &f.vault(), &[]).unwrap();
+        heal_from_zero(&mut store, &f.vault(), &Default::default()).unwrap();
         assert_eq!(finding_total(&mut store), 0);
     }
 
@@ -17518,7 +17607,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -17537,7 +17626,7 @@ rules:
         merge_walk(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             enumerated.into_iter(),
             sensitivity,
             HealScope::Vault,
@@ -17571,7 +17660,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -17586,7 +17675,7 @@ rules:
         merge_walk(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             enumerated.into_iter(),
             sensitivity,
             HealScope::Vault,
@@ -17639,7 +17728,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -17667,7 +17756,7 @@ rules:
         merge_walk(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             enumerated.into_iter(),
             sensitivity,
             HealScope::Vault,
@@ -17718,7 +17807,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -17736,7 +17825,7 @@ rules:
         merge_walk(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             enumerated.into_iter(),
             sensitivity,
             HealScope::Vault,
@@ -17745,7 +17834,14 @@ rules:
             &mut account,
         )
         .unwrap();
-        close_job(&mut store, f.vault().as_path(), &[], policy, &mut account).unwrap();
+        close_job(
+            &mut store,
+            f.vault().as_path(),
+            &Default::default(),
+            policy,
+            &mut account,
+        )
+        .unwrap();
 
         assert_eq!(
             findings_at(&mut store, "bad.md").len(),
@@ -17783,7 +17879,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -17813,7 +17909,7 @@ rules:
         merge_walk(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             enumerated.into_iter(),
             sensitivity,
             HealScope::Vault,
@@ -17822,7 +17918,14 @@ rules:
             &mut account,
         )
         .unwrap();
-        close_job(&mut store, f.vault().as_path(), &[], policy, &mut account).unwrap();
+        close_job(
+            &mut store,
+            f.vault().as_path(),
+            &Default::default(),
+            policy,
+            &mut account,
+        )
+        .unwrap();
 
         assert_eq!(
             findings_at(&mut store, "elsewhere\u{fffd}name.md").len(),
@@ -17878,7 +17981,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -17922,7 +18025,7 @@ rules:
         merge_walk(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             enumerated.into_iter(),
             sensitivity,
             HealScope::Vault,
@@ -17931,7 +18034,14 @@ rules:
             &mut account,
         )
         .unwrap();
-        close_job(&mut store, f.vault().as_path(), &[], policy, &mut account).unwrap();
+        close_job(
+            &mut store,
+            f.vault().as_path(),
+            &Default::default(),
+            policy,
+            &mut account,
+        )
+        .unwrap();
 
         assert_eq!(
             findings_at(&mut store, "elsewhere\u{fffd}name.md").len(),
@@ -17979,7 +18089,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -18000,7 +18110,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -18173,7 +18283,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -18196,7 +18306,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -18359,7 +18469,7 @@ rules:
         heal_documents(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             policy,
             &progress.healing(),
         )
@@ -18395,7 +18505,7 @@ rules:
         merge_walk(
             &mut store,
             f.vault().as_path(),
-            &[],
+            &Default::default(),
             enumerated.into_iter(),
             sensitivity,
             HealScope::Vault,
@@ -18404,7 +18514,14 @@ rules:
             &mut account,
         )
         .unwrap();
-        close_job(&mut store, f.vault().as_path(), &[], policy, &mut account).unwrap();
+        close_job(
+            &mut store,
+            f.vault().as_path(),
+            &Default::default(),
+            policy,
+            &mut account,
+        )
+        .unwrap();
 
         assert_eq!(
             stored_paths(&mut store),
@@ -19500,8 +19617,9 @@ rules:
             assert_eq!(store.path_order(), order);
             ProductionEntryOps::pin_schema(&mut store, &f.registration()).unwrap();
             let mut account = Account::default();
+            let unexcluded = norn_fs::ExclusionSpec::default();
             let mut pending =
-                Pending::new(&mut store, 64, root.as_path(), &[], &mut account).unwrap();
+                Pending::new(&mut store, 64, root.as_path(), &unexcluded, &mut account).unwrap();
             pending
                 .derive(
                     "note.md",
@@ -21932,7 +22050,7 @@ rules:
             &dirty_path(&root, "link/sub/doc.md"),
             policy,
             &progress.healing(),
-            &exclusions,
+            &ExclusionSpec::from(exclusions.to_vec()),
         )
         .unwrap();
         let mut reference = Store::open(
@@ -21944,7 +22062,7 @@ rules:
         let expected = heal_documents(
             &mut reference,
             &root,
-            &exclusions,
+            &ExclusionSpec::from(exclusions.to_vec()),
             policy,
             &progress.healing(),
         )
@@ -23442,7 +23560,7 @@ rules:
         );
 
         let mut excluding = exclusions(&attachment.registration, &attachment.shadows);
-        excluding.push(PathBuf::from("staging"));
+        excluding.push_host(PathBuf::from("staging"));
         fs::write(f.vault().join("staging/note.md"), "edited").unwrap();
         scoped_increment(
             &mut attachment.store,
@@ -24990,7 +25108,7 @@ rules:
                 merge_walk(
                     &mut store,
                     &root,
-                    &[],
+                    &Default::default(),
                     facts.into_iter().map(Ok),
                     norn_fs::CaseSensitivity::Insensitive,
                     HealScope::Vault,
@@ -25002,7 +25120,7 @@ rules:
                 close_job(
                     &mut store,
                     &root,
-                    &[],
+                    &Default::default(),
                     ProductionPolicy::new(2, 1).unwrap(),
                     &mut account,
                 )
@@ -25091,7 +25209,7 @@ rules:
                 merge_walk(
                     &mut store,
                     &root,
-                    &[],
+                    &Default::default(),
                     walk(&root, &[]).unwrap(),
                     norn_fs::CaseSensitivity::Insensitive,
                     HealScope::Vault,
@@ -25140,7 +25258,7 @@ rules:
             merge_walk(
                 &mut store,
                 &root,
-                &[],
+                &Default::default(),
                 walk(&root, &[]).unwrap(),
                 norn_fs::CaseSensitivity::Insensitive,
                 HealScope::Vault,
@@ -25189,7 +25307,7 @@ rules:
         merge_walk(
             &mut store,
             &root,
-            &exclusions,
+            &ExclusionSpec::from(exclusions.to_vec()),
             walk(&root, &exclusions).unwrap(),
             norn_fs::CaseSensitivity::Sensitive,
             HealScope::Vault,
@@ -25252,7 +25370,7 @@ rules:
                 merge_walk(
                     &mut store,
                     &root,
-                    &exclusions,
+                    &ExclusionSpec::from(exclusions.to_vec()),
                     facts.into_iter().map(Ok),
                     norn_fs::CaseSensitivity::Insensitive,
                     HealScope::Vault,
@@ -25264,7 +25382,7 @@ rules:
                 close_job(
                     &mut store,
                     &root,
-                    &exclusions,
+                    &ExclusionSpec::from(exclusions.to_vec()),
                     ProductionPolicy::new(1, 1).unwrap(),
                     &mut account,
                 )
@@ -25325,7 +25443,7 @@ rules:
         merge_walk(
             &mut store,
             &root,
-            &[],
+            &Default::default(),
             facts.into_iter().map(Ok),
             norn_fs::CaseSensitivity::Insensitive,
             HealScope::Vault,
@@ -25334,7 +25452,7 @@ rules:
             &mut account,
         )
         .unwrap();
-        close_job(&mut store, &root, &[], policy, &mut account).unwrap();
+        close_job(&mut store, &root, &Default::default(), policy, &mut account).unwrap();
         assert!(stored_paths(&mut store).is_empty());
     }
 

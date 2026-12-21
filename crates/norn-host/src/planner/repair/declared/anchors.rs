@@ -268,7 +268,8 @@ mod tests {
             rule_sets: &[],
             threshold,
         };
-        let view = TreeView::open(scratch.root(), &[], &SchemaPlace::default()).unwrap();
+        let view =
+            TreeView::open(scratch.root(), &Default::default(), &SchemaPlace::default()).unwrap();
         let store = TreeStore::over(scratch.root());
         let index = store.index();
         plan(

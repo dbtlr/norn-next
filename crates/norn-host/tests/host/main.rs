@@ -21,6 +21,7 @@ mod derivation;
 #[cfg(feature = "induced-failure")]
 mod early_reads;
 mod equivalence;
+mod exclusion;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fd_budget;
 mod init;

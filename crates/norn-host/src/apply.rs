@@ -54,6 +54,7 @@
 //! answers, its cause a `host/read-failed` for the unreadable document, and the
 //! entry stays ready.
 
+use norn_fs::ExclusionSpec;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -111,7 +112,7 @@ pub struct PlanGround {
     /// The `(device, inode)` the root proved when the coverage was installed.
     pub(crate) identity: norn_fs::Identity,
     /// The roots, relative to the vault root, its walk does not enter.
-    pub(crate) exclusions: Vec<PathBuf>,
+    pub(crate) exclusions: ExclusionSpec,
     /// Where the vault schema the registration reads lives, which a schema
     /// write lands at.
     pub(crate) schema: SchemaPlace,
@@ -1360,7 +1361,7 @@ mod tests {
             identity: norn_fs::path_identity(root)
                 .unwrap()
                 .expect("the root stands"),
-            exclusions: Vec::new(),
+            exclusions: ExclusionSpec::default(),
             schema: SchemaPlace::default(),
             declared: Arc::new(Declared::unpinned()),
         }

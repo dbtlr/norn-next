@@ -23,6 +23,7 @@ mod common;
 
 mod anchoring;
 mod copied;
+mod declared;
 mod folders;
 mod maintainer;
 #[cfg(unix)]

@@ -89,6 +89,7 @@ mod schema;
 mod shape;
 mod stage;
 
+use norn_fs::ExclusionSpec;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -151,7 +152,7 @@ pub(crate) struct Applier<'a> {
     /// The `(device, inode)` of the vault root.
     pub(crate) root: norn_fs::Identity,
     /// The roots the vault's walk does not enter.
-    pub(crate) exclusions: &'a [PathBuf],
+    pub(crate) exclusions: &'a ExclusionSpec,
     /// Where the vault schema the registration reads lives, which a schema
     /// write lands at.
     pub(crate) schema: &'a SchemaPlace,
@@ -471,7 +472,7 @@ pub(crate) fn preview(
     plan: ResolvedPlan,
     anchor: &Path,
     root: norn_fs::Identity,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     schema: &SchemaPlace,
     declared: &Declared,
     links: Links<'_>,
@@ -508,7 +509,7 @@ pub(crate) fn preview_judged(
     plan: ResolvedPlan,
     anchor: &Path,
     root: norn_fs::Identity,
-    exclusions: &[PathBuf],
+    exclusions: &ExclusionSpec,
     schema: &SchemaPlace,
     declared: &Declared,
     links: Links<'_>,
@@ -551,7 +552,7 @@ fn previewing(
     plan: ResolvedPlan,
     anchor: &Path,
     root: norn_fs::Identity,
-    (exclusions, schema): (&[PathBuf], &SchemaPlace),
+    (exclusions, schema): (&ExclusionSpec, &SchemaPlace),
     declared: &Declared,
     links: Links<'_>,
     whole: Option<&mut Option<Whole>>,

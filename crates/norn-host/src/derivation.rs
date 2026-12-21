@@ -1472,7 +1472,9 @@ impl Declared {
 /// value into; the declared tags, the tag patterns and the stance on an
 /// undeclared tag; the ambiguity-ignore patterns, the places the schema keeps
 /// out of ambiguity classes, which the resolver applies and `describe` reports
-/// as path rules; each creation rule and the inbox, every template as its
+/// as path rules; the exclusion patterns, which `describe` alone reports
+/// beside them, since the host keeps the places out of every walk and the
+/// store holds nothing there to apply them to; each creation rule and the inbox, every template as its
 /// source text, which `describe` alone reports; and each schema rule as the
 /// schema writes it, which `describe` reports and a `validate` naming a rule
 /// is checked against.
@@ -1508,6 +1510,9 @@ fn content_model(schema: &VaultSchema, fingerprint: String) -> ContentModel {
         .fold(declared, |declared, pattern| {
             declared.declare_ambiguity_ignore(pattern.clone())
         });
+    let declared = schema.exclude().iter().fold(declared, |declared, pattern| {
+        declared.declare_exclude(pattern.as_str())
+    });
     let declared = schema.creation_rules().fold(declared, |declared, rule| {
         declared.declare_creation_rule(
             rule.name(),
@@ -2472,6 +2477,7 @@ tags:
   patterns: [\"person/**\", \"area/**\"]
   undeclared: report
 paths:
+  exclude: [\"private/**\", \"archive/**\"]
   ambiguity_ignore: [\"archive/**\"]
 creatable:
   task:
@@ -2523,10 +2529,36 @@ inbox:
         );
         assert_eq!(
             facets(FacetKind::PathRule),
-            vec![Facet::path_rule(
+            vec![
+                Facet::path_rule(PathRuleKind::AmbiguityIgnore, "archive/**"),
+                Facet::path_rule(PathRuleKind::Exclude, "archive/**"),
+                Facet::path_rule(PathRuleKind::Exclude, "private/**"),
+            ]
+        );
+        // A glob stated under both rules pages each once, the exclusion
+        // just after the ambiguity-ignore glob of its text.
+        let paged_after = |facet: Facet| {
+            let norn_wire::CursorKey::Facet { key, .. } = facet.cursor_key() else {
+                unreachable!("a facet keys as a facet")
+            };
+            declared
+                .content_model()
+                .facets_of(FacetKind::PathRule, Some(&key))
+                .collect::<Vec<Facet>>()
+        };
+        assert_eq!(
+            paged_after(Facet::path_rule(
                 PathRuleKind::AmbiguityIgnore,
                 "archive/**"
-            )]
+            )),
+            vec![
+                Facet::path_rule(PathRuleKind::Exclude, "archive/**"),
+                Facet::path_rule(PathRuleKind::Exclude, "private/**"),
+            ]
+        );
+        assert_eq!(
+            paged_after(Facet::path_rule(PathRuleKind::Exclude, "archive/**")),
+            vec![Facet::path_rule(PathRuleKind::Exclude, "private/**")]
         );
         assert_eq!(
             facets(FacetKind::CreationRule),

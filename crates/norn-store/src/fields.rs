@@ -428,6 +428,7 @@ pub struct ContentModel {
     tag_patterns: BTreeSet<String>,
     undeclared_tags: Option<TagStance>,
     ambiguity_ignore: AmbiguityIgnore,
+    exclude: BTreeSet<String>,
     creation_rules: BTreeMap<String, CreationRuleDeclaration>,
     inbox: Option<String>,
     rules: BTreeMap<String, SchemaRule>,
@@ -519,6 +520,18 @@ impl ContentModel {
     pub fn declare_ambiguity_ignore(mut self, pattern: Pattern) -> Self {
         self.schema_declares(pattern.as_str());
         self.ambiguity_ignore = self.ambiguity_ignore.with(pattern);
+        self
+    }
+
+    /// The same declaration with the places `pattern` names kept out of the
+    /// vault: the exclude path rule, stated over `pattern`, which `describe`
+    /// reports. The store applies nothing for it — the host keeps the places
+    /// out of every walk, so no row stands there — and a glob declared again
+    /// is the declaration already held.
+    pub fn declare_exclude(mut self, pattern: impl Into<String>) -> Self {
+        let pattern = pattern.into();
+        self.schema_declares(&pattern);
+        self.exclude.insert(pattern);
         self
     }
 
@@ -736,9 +749,26 @@ impl ContentModel {
                 Box::new(named_after(&self.tag_patterns, after).map(Facet::tag_pattern))
             }
             FacetKind::PathRule => {
-                Box::new(self.ambiguity_ignore.after(after).map(|pattern| {
+                // Both rules in the order of their cursor keys: an exclusion
+                // keys just after an ambiguity-ignore glob of its own text.
+                let ignore = self.ambiguity_ignore.patterns().iter().map(|pattern| {
                     Facet::path_rule(PathRuleKind::AmbiguityIgnore, pattern.as_str())
-                }))
+                });
+                let exclude = self
+                    .exclude
+                    .iter()
+                    .map(|pattern| Facet::path_rule(PathRuleKind::Exclude, pattern.as_str()));
+                let mut rules: Vec<(String, Facet)> = ignore
+                    .chain(exclude)
+                    .map(|facet| (facet_key(&facet), facet))
+                    .collect();
+                rules.sort_by(|(a, _), (b, _)| a.cmp(b));
+                Box::new(
+                    rules
+                        .into_iter()
+                        .filter(move |(key, _)| after.is_none_or(|after| key.as_str() > after))
+                        .map(|(_, facet)| facet),
+                )
             }
             FacetKind::UndeclaredTags => Box::new(
                 self.undeclared_tags
@@ -770,6 +800,14 @@ impl ContentModel {
             // declared nowhere.
             _ => Box::new(std::iter::empty()),
         }
+    }
+}
+
+/// The text a facet pages by: its cursor key's.
+fn facet_key(facet: &Facet) -> String {
+    match facet.cursor_key() {
+        norn_wire::CursorKey::Facet { key, .. } => key,
+        _ => unreachable!("a facet's cursor key is a facet key"),
     }
 }
 

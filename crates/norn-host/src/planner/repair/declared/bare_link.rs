@@ -507,7 +507,8 @@ pub(super) mod tests {
             rule_sets: &rule_sets,
             threshold,
         };
-        let view = TreeView::open(scratch.root(), &[], &SchemaPlace::default()).expect("a view");
+        let view = TreeView::open(scratch.root(), &Default::default(), &SchemaPlace::default())
+            .expect("a view");
         let store = TreeStore::over(scratch.root());
         let index = store.index();
         let reading = Over {

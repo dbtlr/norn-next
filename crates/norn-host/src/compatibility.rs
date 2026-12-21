@@ -621,6 +621,45 @@ mod tests {
         );
     }
 
+    /// A schema stating `paths.exclude` is a declaration this build reads:
+    /// over derived state it wrote, it is compatible and owes no work, and a
+    /// pattern the grammar refuses blocks with the located refusal. A build
+    /// that does not know the key refuses the schema as a key its grammar
+    /// does not hold, so the format fails closed there.
+    #[test]
+    fn a_schema_exclusion_is_read_and_a_refused_pattern_blocks() {
+        let installation = Installation::new("exclusion");
+        installation.vault(
+            "notes",
+            3,
+            Some("version: 1\npaths:\n  exclude: [\"archive/**\"]\n"),
+            Some(ENABLED),
+        );
+        installation.store("notes", crate::DERIVATION_VERSION);
+        installation.sidecar("notes", the_model());
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::Compatible, "{notes:?}");
+        assert!(notes.findings.is_empty(), "{notes:?}");
+
+        let installation = Installation::new("refused-exclusion");
+        installation.vault(
+            "notes",
+            1,
+            Some("version: 1\npaths:\n  exclude: [\"archive//old\"]\n"),
+            None,
+        );
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::Blocked);
+        assert_eq!(notes.findings[0].subject, "schema");
+        assert!(
+            notes.findings[0].message.contains("`paths.exclude`"),
+            "{:?}",
+            notes.findings[0]
+        );
+    }
+
     /// **The cost follows registrations, never documents**: a vault a hundred
     /// times larger costs the same reads.
     #[test]

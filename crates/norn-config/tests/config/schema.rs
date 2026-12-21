@@ -86,6 +86,69 @@ fn whole_schema_reads_every_section_and_is_pure() {
     );
 }
 
+/// `paths.exclude` reads the shared pattern grammar, stays apart from
+/// `paths.ambiguity_ignore`, and refuses a pattern that names nothing with a
+/// located error.
+#[test]
+fn path_exclusions_read_the_shared_grammar_and_refuse_located() {
+    let schema = VaultSchema::parse(
+        b"version: 1\npaths:\n  exclude: [\"archive/**\", \"**/*.pdf\"]\n  ambiguity_ignore: [\"old/**\"]\n",
+    )
+    .expect("a schema declaring exclusions");
+    let spelled = |patterns: &[Pattern]| {
+        patterns
+            .iter()
+            .map(Pattern::as_str)
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(spelled(schema.exclude()), ["archive/**", "**/*.pdf"]);
+    assert_eq!(spelled(schema.ambiguity_ignore()), ["old/**"]);
+    // An exclusion is no per-document declaration: it changes which
+    // documents the vault holds, not what any one of them derives.
+    assert!(!schema.rederives_documents());
+    let bare = VaultSchema::parse(b"version: 1\n").unwrap();
+    assert!(bare.exclude().is_empty());
+    let ignore_only =
+        VaultSchema::parse(b"version: 1\npaths:\n  ambiguity_ignore: [\"a/**\"]\n").unwrap();
+    assert!(ignore_only.exclude().is_empty());
+
+    assert_eq!(
+        VaultSchema::parse(b"version: 1\npaths:\n  exclude: [\"\"]\n").unwrap_err(),
+        VaultSchemaError::Section {
+            at: "paths.exclude".to_string(),
+            wanted: "a pattern",
+            found: "a pattern cannot be empty".to_string(),
+        }
+    );
+    assert_eq!(
+        VaultSchema::parse(b"version: 1\npaths:\n  exclude: archive\n").unwrap_err(),
+        VaultSchemaError::Section {
+            at: "paths.exclude".to_string(),
+            wanted: "a sequence of patterns",
+            found: "a string".to_string(),
+        }
+    );
+    for glob in ["archive//old", "/archive", "archive/"] {
+        let bytes = format!("version: 1\npaths:\n  exclude: [\"{glob}\"]\n");
+        let error = VaultSchema::parse(bytes.as_bytes()).unwrap_err();
+        assert_eq!(
+            error,
+            VaultSchemaError::Glob {
+                at: "paths.exclude".to_string(),
+                glob: glob.to_string(),
+                problem: norn_config::schema::GlobProblem::EmptySegment,
+            },
+            "{glob}"
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("`paths.exclude` holds the glob")
+        );
+    }
+}
+
 #[test]
 fn rederives_documents_boundaries() {
     let bare = VaultSchema::parse(b"version: 1\n").unwrap();
