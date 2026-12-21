@@ -3,6 +3,7 @@ use norn_wire::Verb;
 use schemars::Schema;
 use schemars::transform::{RecursiveTransform, Transform, transform_subschemas};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 use crate::SchemaError;
 
@@ -18,34 +19,62 @@ pub(super) fn compact(verb: Verb, schema: &mut Value) -> Result<(), SchemaError>
     let mut pending = Vec::new();
     references(root, &mut pending);
     let mut kept = Map::new();
-    while let Some(name) = pending.pop() {
+    let mut single = BTreeMap::<String, Schema>::new();
+    while let Some((name, bare)) = pending.pop() {
         if kept.contains_key(&name) {
             continue;
         }
-        let mut value = defs.remove(&name).ok_or(SchemaError(verb))?;
-        let definition: &mut Schema = (&mut value).try_into().map_err(|_| SchemaError(verb))?;
-        if name == "ResolvedPlan" && matches!(verb, Verb::Apply | Verb::Init | Verb::VaultMigrate) {
-            preview_envelope(verb, definition)?;
-        } else {
-            trim_descriptions(&name, definition);
+        // A second edge (including a self-reference) makes this shared.
+        if let Some(value) = single.remove(&name) {
+            kept.insert(name, value.to_value());
+            continue;
         }
-        references(definition, &mut pending);
-        kept.insert(name, value);
+        let value = defs.remove(&name).ok_or(SchemaError(verb))?;
+        let mut definition = Schema::try_from(value).map_err(|_| SchemaError(verb))?;
+        if name == "ResolvedPlan" && matches!(verb, Verb::Apply | Verb::Init | Verb::VaultMigrate) {
+            preview_envelope(verb, &mut definition)?;
+        } else {
+            trim_descriptions(&name, &mut definition);
+        }
+        references(&mut definition, &mut pending);
+        if bare {
+            single.insert(name, definition);
+        } else {
+            // Replacing a reference with siblings could lose constraints.
+            kept.insert(name, definition.to_value());
+        }
     }
     if !kept.is_empty() {
         root.insert("$defs".into(), Value::Object(kept));
     }
+    // Walk the root and retained definitions together. Follow a chain of
+    // aliases before descending into the replacement's own subschemas.
+    RecursiveTransform(|node: &mut Schema| {
+        while let Some(value) = local_ref(node).and_then(|name| single.remove(name)) {
+            *node = value;
+        }
+        // Each string discriminator already admits exactly one string.
+        if node.get("const").is_some_and(Value::is_string)
+            && node.get("type").and_then(Value::as_str) == Some("string")
+        {
+            node.remove("type");
+        }
+    })
+    .transform(root);
     Ok(())
+}
+
+fn local_ref(schema: &Schema) -> Option<&str> {
+    schema.get("$ref")?.as_str()?.strip_prefix("#/$defs/")
 }
 
 // Wire schemas use local references to named definitions. Visit schema
 // positions only: a property name or literal object is not a keyword.
-fn references(schema: &mut Schema, pending: &mut Vec<String>) {
+fn references(schema: &mut Schema, pending: &mut Vec<(String, bool)>) {
     RecursiveTransform(|node: &mut Schema| {
-        if let Some(reference) = node.get("$ref").and_then(Value::as_str)
-            && let Some(name) = reference.strip_prefix("#/$defs/")
-        {
-            pending.push(name.to_owned());
+        if let Some(name) = local_ref(node) {
+            let bare = node.as_object().is_some_and(|map| map.len() == 1);
+            pending.push((name.to_owned(), bare));
         }
     })
     .transform(schema);
@@ -95,4 +124,93 @@ fn trim_descriptions(name: &str, schema: &mut Schema) {
         }
         _ => trim.transform(schema),
     }
+}
+
+/// Keep the effect and approval path visible even to clients that load
+/// only one tool. The two names share the same argument schema.
+pub(super) fn description(verb: Verb, preview: bool, removed: bool) -> Result<String, SchemaError> {
+    let mut text = if verb.takes_mode() {
+        write_description(verb, preview)
+    } else {
+        read_or_registry_description(verb)
+    };
+    if removed {
+        text.push_str(match verb {
+            Verb::New => " Use either `path` with `content` only, `as` with optional `variables`, `fields` and `body`, or inbox `fields` and `body` without `path`, `as`, `content` or `variables`.",
+            Verb::Set => " Give exactly one of `path` or `where`.",
+            Verb::Delete => " Never give `rewrite_to` together with `allow_broken_links: true`.",
+            _ => return Err(SchemaError(verb)),
+        });
+    }
+    Ok(text)
+}
+
+fn write_description(verb: Verb, preview: bool) -> String {
+    let summary = match verb {
+        Verb::Apply => "Accepts authored operations or a resolved plan.",
+        Verb::Set => "Change frontmatter.",
+        Verb::Edit => "Edit text. For `str_replace`, `old_str` must match exactly once.",
+        Verb::New => "Create a document.",
+        Verb::Move => "Move a document or folder. Check link rewrites and warnings.",
+        Verb::RewriteWikilink => "Retarget wikilinks, including broken ones. Check skipped links.",
+        Verb::Repair => {
+            "Fix one batch of findings. Check `report.plan.provenance` for `skipped` and pass `cursor` as `after` for more."
+        }
+        _ => verb.summary(),
+    };
+    let control = matches!(verb, Verb::Init | Verb::VaultMigrate);
+    let mut text = if preview {
+        let approval = if control {
+            format!(
+                "If a plan is returned and approved, call `{verb}` with the plan's `vault` and unchanged `structuredContent.report.plan` as `expected`."
+            )
+        } else {
+            "Review targets and forecast warnings. After approval, pass `structuredContent.report.plan` unchanged as `plan` to `apply`.".to_owned()
+        };
+        format!("This preview writes nothing. {summary} {approval}")
+    } else {
+        let approval = if control {
+            "Pass the approved plan unchanged as `expected` or this replans."
+        } else if verb == Verb::Apply {
+            "Pass the approved `structuredContent.report.plan` unchanged as `plan`. Check the vault before retrying an uncertain write."
+        } else {
+            "This replans. For an approved preview, use `apply` with the unchanged `plan`."
+        };
+        format!("Writes immediately. {summary} Preview with `{verb}_preview`. {approval}")
+    };
+    if verb == Verb::Repair && preview {
+        text.push_str(r#" Try `{"vault":{"by":"name","name":"notes"}}`."#);
+    }
+    text
+}
+
+fn read_or_registry_description(verb: Verb) -> String {
+    let summary = match verb {
+        Verb::VaultList => {
+            r#"List registrations with `{}`. Use a listed name for `vault`, e.g. `{"by":"name","name":"notes"}`."#
+        }
+        Verb::Get => {
+            r#"Read one field with `{"vault":{"by":"name","name":"notes"},"target":"alpha.md","columns":[{"col":"field","key":"status"}]}`. An empty `columns` array requests the whole record. Check body text bytes against `byte_length` for truncation."#
+        }
+        Verb::Find => {
+            r#"List paths matching all predicates, e.g. `{"vault":{"by":"name","name":"notes"},"predicates":[],"columns":[],"limit":1}`."#
+        }
+        Verb::Search => {
+            r#"Rank hits with lexical search, e.g. `{"vault":{"by":"name","name":"notes"},"query":"alpha","predicates":[],"columns":[],"rungs":{"select":"exactly","rungs":["lexical"]}}`. Check `advisories`."#
+        }
+        Verb::Count => "Count matches, optionally grouped. Use `resolves` only in `find`.",
+        Verb::Validate => {
+            "List findings or summarize by kind and severity. Use `resolves` only in `find`."
+        }
+        _ => verb.summary(),
+    };
+    let (page, cursor) = match verb {
+        Verb::Find | Verb::Search | Verb::Validate => ("page", "report.page.next"),
+        Verb::Count | Verb::Describe => ("page", "report.next"),
+        Verb::Get => ("collection page", "report.page.page.value.next"),
+        _ => return summary.to_owned(),
+    };
+    format!(
+        "{summary} Nonempty `structuredContent.unsatisfied` means a partial answer. For another {page}, pass `{cursor}` unchanged as `after`."
+    )
 }
