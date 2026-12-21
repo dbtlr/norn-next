@@ -12,4 +12,4 @@ Recover the submitted plan or `error.detail.plan` if available. Check remaining 
 norn apply plan.json --dry-run --format json
 ```
 
-Check `report.forecast.landed`. Even a resolved plan can redo an edit someone reversed. Confirm approval still holds before continuing. For `incomplete_link_holders` consult the original preview for warnings.
+Check `report.forecast.landed`. Even a resolved plan can redo an edit someone reversed. Confirm approval still holds before continuing. Files in `report.forecast.incomplete_link_holders` may lack warnings. Check the original preview.

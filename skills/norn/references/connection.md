@@ -2,6 +2,8 @@
 
 For an existing MCP connection, start with `vault_list` and `{}` if the registration is unknown. Pass the vault on each vault-scoped tool call.
 
+Before selecting a vault you can call MCP `help` with `{}` for the topic names. Use `{"topic":"repair"}` for one guide and read-only examples. Check `isError`, then read `structuredContent` or parse `content[0].text` as JSON. The examples grant no access.
+
 For a client that starts a stdio process, use `norn mcp`. To connect only to an existing host on a specific port, configure the client to run this command.
 
 ```sh

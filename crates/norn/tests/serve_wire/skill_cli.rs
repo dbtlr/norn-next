@@ -467,7 +467,10 @@ fn paired_examples_match_their_commands_and_advertised_input_schemas() {
                 .iter()
                 .find(|tool| tool.name == name)
                 .unwrap_or_else(|| panic!("{file}: unknown tool {name}"));
-            let path = cli_graph::cli_path_of(tool.verb);
+            let norn_mcp::Target::Wire { verb, .. } = tool.target else {
+                panic!("{file}: {name} has no CLI command")
+            };
+            let path = cli_graph::cli_path_of(verb);
             assert_eq!(
                 cli_graph::command_path(&cli.args, &graph),
                 Some(path),
@@ -475,14 +478,14 @@ fn paired_examples_match_their_commands_and_advertised_input_schemas() {
             );
             assert_eq!(
                 name.ends_with("_preview"),
-                tool.verb.takes_mode(),
+                verb.takes_mode(),
                 "{file}: {name}"
             );
-            let dry_run = matches!(tool.verb, Verb::VaultReload | Verb::VaultRebuild);
+            let dry_run = matches!(verb, Verb::VaultReload | Verb::VaultRebuild);
             if dry_run {
                 assert_eq!(args["dry_run"], true, "{file}: {name} acts immediately");
             }
-            if tool.verb.takes_mode() || dry_run {
+            if verb.takes_mode() || dry_run {
                 assert!(
                     cli.args.iter().any(|word| word == "--dry-run"),
                     "{}",
@@ -494,7 +497,7 @@ fn paired_examples_match_their_commands_and_advertised_input_schemas() {
                 .unwrap()
                 .validate(&args)
                 .unwrap_or_else(|e| panic!("{file}: {name}: {e}"));
-            seen.insert(tool.verb.as_str());
+            seen.insert(verb.as_str());
         }
     }
     for verb in Verb::ALL {

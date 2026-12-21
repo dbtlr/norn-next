@@ -227,7 +227,7 @@ const NATIVE_ONLY: [&str; 4] = [
 ];
 
 /// The tool names the round-trip test walks: every served verb but the
-/// four native-only verbs, each mode verb followed by its preview.
+/// four native-only verbs, each mode verb followed by its preview, then MCP help.
 fn expected_tools() -> Vec<String> {
     let mut names = Vec::new();
     for verb in Verb::ALL {
@@ -239,6 +239,7 @@ fn expected_tools() -> Vec<String> {
             names.push(format!("{}_preview", verb.as_str()));
         }
     }
+    names.push("help".into());
     names
 }
 
@@ -367,7 +368,7 @@ fn reviewed_migration_round_trips() {
 /// **MCP is enrolled.** The live tool list in each revision is exactly the
 /// set the round-trip test walks; every tool's arguments here validate
 /// against the input schema it advertises; every tool is answered over
-/// loopback by its host method, never `serve/bad-request` or
+/// loopback by the protocol or its host method, never `serve/bad-request` or
 /// `serve/unknown-verb`; and every tool a call can get wrong carries that
 /// failure in band, an `isError` result with its class.
 #[test]
@@ -422,6 +423,7 @@ fn every_served_mcp_tool_is_enrolled() {
         json!({"registration": {"name": "notes", "root": root}}),
     );
     answered("vault_list", json!({}));
+    answered("help", json!({}));
     answered("vault_resolve", json!({"directory": root}));
     answered("vault_status", json!({"vault": notes()}));
     answered("doctor_registry", json!({}));
@@ -550,6 +552,7 @@ fn every_served_mcp_tool_is_enrolled() {
             "vault_unregister" | "vault_set" => json!({"name": "absent"}),
             "vault_resolve" => json!({"directory": ""}),
             "apply" => json!({"plan": {}}),
+            "help" => json!({"topic":"unknown"}),
             _ => json!({"vault": absent}),
         };
         let client = if index.is_multiple_of(2) {
@@ -1038,13 +1041,22 @@ mod counters {
             legacy.request("ping", json!({}));
             modern.request("server/discover", json!({}));
             modern.tools();
+            assert!(legacy.call("help", json!({}))["structuredContent"]["topics"].is_array());
+            assert_eq!(
+                modern.call("help", json!({"topic":"repair"}))["structuredContent"]["topic"],
+                "repair"
+            );
+            assert_eq!(
+                modern.call("help", json!({"topic":"repair","mode":"apply"}))["isError"],
+                true
+            );
         }
         let after = counters(port, &bearer);
         assert_eq!(moved(&before, &after, "serve.dispatches"), 0);
         assert_eq!(moved(&before, &after, "host.request.requests"), 0);
         assert_eq!(moved(&before, &after, "mcp.calls"), 0);
-        // Each round: a new client's two opening messages, and four requests.
-        assert_eq!(moved(&before, &after, "mcp.messages"), 30);
+        // Each round: a new client's two opening messages, and seven requests.
+        assert_eq!(moved(&before, &after, "mcp.messages"), 45);
         assert_eq!(after["mcp.tool_list_derivations"], 1);
 
         for client in [&mut legacy, &mut modern] {

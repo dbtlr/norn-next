@@ -150,7 +150,9 @@ fn write_description(verb: Verb, preview: bool) -> String {
         Verb::Apply => "Accepts authored operations or a resolved plan.",
         Verb::Set => "Change frontmatter.",
         Verb::Edit => "Edit text. For `str_replace`, `old_str` must match exactly once.",
-        Verb::New => "Create a document.",
+        Verb::New => {
+            "Create a document. Run `validate` after creation to catch broken links the preview can miss."
+        }
         Verb::Move => "Move a document or folder. Check link rewrites and warnings.",
         Verb::RewriteWikilink => "Retarget wikilinks, including broken ones. Check skipped links.",
         Verb::Repair => {
@@ -198,9 +200,11 @@ fn read_or_registry_description(verb: Verb) -> String {
         Verb::Search => {
             r#"Rank hits with lexical search, e.g. `{"vault":{"by":"name","name":"notes"},"query":"alpha","predicates":[],"columns":[],"rungs":{"select":"exactly","rungs":["lexical"]}}`. Check `advisories`."#
         }
-        Verb::Count => "Count matches, optionally grouped. Use `resolves` only in `find`.",
+        Verb::Count => {
+            "Count matches, optionally grouped. `resolves` is unsatisfied here. Use `find` to resolve a target."
+        }
         Verb::Validate => {
-            "List findings or summarize by kind and severity. Use `resolves` only in `find`."
+            "List findings or summarize by kind and severity. `resolves` is unsatisfied here. Use `find` to resolve a target."
         }
         _ => verb.summary(),
     };

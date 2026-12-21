@@ -21,7 +21,7 @@ use norn_wire::{ApplyMode, ErrorDetail, ErrorEnvelope, FaultClass, ReasonCode, V
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
-use crate::{PreparedToolLists, tool_name};
+use crate::{PreparedToolLists, Target, help, tool_name};
 
 /// The revision every 2025-era message is served as.
 pub const LEGACY_VERSION: &str = "2025-11-25";
@@ -86,7 +86,7 @@ pub struct Answer {
 pub enum Message<'a> {
     /// Answered here, from constants and the prepared bytes.
     Answered(Answer),
-    /// A `tools/call` naming a served tool, for the wire route's dispatch
+    /// A `tools/call` naming a wire tool, for the wire route's dispatch
     /// path.
     Call(Call<'a>),
 }
@@ -130,8 +130,7 @@ pub struct Reply {
 #[derive(Clone, Debug)]
 pub struct ToolRoute {
     pub name: String,
-    pub verb: Verb,
-    pub mode: Option<ApplyMode>,
+    pub target: Target,
 }
 
 /// A caller named `mode` in a mode tool's arguments: the tool's name fixes it.
@@ -255,8 +254,10 @@ struct Meta<'a> {
 
 /// A field that is present, `null` included: `Option`'s own reading takes
 /// `null` for absent.
-fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<&'de RawValue>, D::Error> {
-    <&RawValue>::deserialize(deserializer).map(Some)
+pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// The string a raw value holds, if it holds one.
@@ -512,16 +513,20 @@ impl<'a> Request<'_, 'a> {
             Some(arguments) if is_object(arguments) => arguments.get().as_bytes(),
             Some(_) => return invalid("`arguments` must be an object"),
         };
-        Message::Call(Call {
-            verb: tool.verb,
-            mode: tool.mode,
-            arguments,
-            reply: Reply {
-                id: self.id.into(),
-                revision,
-                server_info: Arc::clone(self.server_info),
-            },
-        })
+        let reply = Reply {
+            id: self.id.into(),
+            revision,
+            server_info: Arc::clone(self.server_info),
+        };
+        match tool.target {
+            Target::Help => answered(help::answer(&reply, arguments)),
+            Target::Wire { verb, mode } => Message::Call(Call {
+                verb,
+                mode,
+                arguments,
+                reply,
+            }),
+        }
     }
 }
 
@@ -716,7 +721,7 @@ impl Reply {
         ))
     }
 
-    fn bad_request(&self, message: String) -> Answer {
+    pub(super) fn bad_request(&self, message: String) -> Answer {
         self.failure(&ErrorEnvelope::new(message, ErrorDetail::bad_request()))
     }
 

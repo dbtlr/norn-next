@@ -1,5 +1,5 @@
 //! Pure MCP translation over the native wire vocabulary: the tool
-//! definitions derived from it ([`ToolList`]), and every message `/mcp`
+//! definitions derived from it and standalone help ([`ToolList`]), and every message `/mcp`
 //! reads and answers ([`message`]). No transport, no async and no I/O.
 use norn_wire::{ApplyMode, Verb, VerbEffect};
 use serde::Serialize;
@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 mod discovery;
+mod help;
 pub mod message;
 
 pub use message::{
@@ -35,7 +36,14 @@ pub struct Annotations {
     pub open_world_hint: bool,
 }
 
-/// One advertised tool and the native operation it denotes.
+/// Help is answered by the protocol layer and has no native operation.
+#[derive(Clone, Copy, Debug)]
+pub enum Target {
+    Wire { verb: Verb, mode: Option<ApplyMode> },
+    Help,
+}
+
+/// One advertised tool and how to answer it.
 #[derive(Debug, Serialize)]
 pub struct Tool {
     pub name: String,
@@ -46,9 +54,7 @@ pub struct Tool {
     #[serde(rename = "_meta")]
     pub meta: Value,
     #[serde(skip)]
-    pub verb: Verb,
-    #[serde(skip)]
-    pub mode: Option<ApplyMode>,
+    pub target: Target,
 }
 
 /// The verbs served on the native wire route and never as MCP tools: the
@@ -81,7 +87,7 @@ pub struct ToolList {
 }
 
 /// What the serving process keeps from one derivation: the two encoded
-/// `tools/list` results, the name and native operation of each tool a call is
+/// `tools/list` results, the name and target of each tool a call is
 /// resolved by, and the server identity every 2026-07-28 result carries.
 #[derive(Debug)]
 pub struct PreparedToolLists {
@@ -94,8 +100,8 @@ pub struct PreparedToolLists {
 }
 
 impl ToolList {
-    /// Derive only served verbs, retaining vocabulary order regardless of
-    /// input order, and never the [`NATIVE_ONLY`] verbs.
+    /// Derive the served verbs in vocabulary order, excluding [`NATIVE_ONLY`],
+    /// then append the protocol's own help tool.
     pub fn derive(served: impl IntoIterator<Item = Verb>) -> Result<Self, SchemaError> {
         let served: std::collections::BTreeSet<_> =
             served.into_iter().map(|verb| verb.as_str()).collect();
@@ -110,34 +116,22 @@ impl ToolList {
                 if preview && !verb.takes_mode() {
                     continue;
                 }
-                let (group, destructive) = if preview {
-                    ("read", None)
-                } else {
-                    match verb.effect() {
-                        VerbEffect::Reads => ("read", None),
-                        VerbEffect::Writes { destructive } => ("write", Some(destructive)),
-                        VerbEffect::Administers { destructive } => ("admin", Some(destructive)),
-                    }
-                };
-                tools.push(Tool {
-                    name: tool_name(verb, preview),
-                    description: discovery::description(verb, preview, removed)?,
-                    input_schema: input_schema.clone(),
-                    annotations: Annotations {
-                        read_only_hint: group == "read",
-                        destructive_hint: destructive,
-                        open_world_hint: false,
+                tools.push(Tool::new(
+                    tool_name(verb, preview),
+                    discovery::description(verb, preview, removed)?,
+                    input_schema.clone(),
+                    Target::Wire {
+                        verb,
+                        mode: verb.takes_mode().then_some(if preview {
+                            ApplyMode::Preview
+                        } else {
+                            ApplyMode::Apply
+                        }),
                     },
-                    meta: json!({"modgud/groups": [group]}),
-                    verb,
-                    mode: verb.takes_mode().then_some(if preview {
-                        ApplyMode::Preview
-                    } else {
-                        ApplyMode::Apply
-                    }),
-                });
+                ));
             }
         }
+        tools.push(help::tool());
         Ok(Self { tools })
     }
 
@@ -178,8 +172,7 @@ impl ToolList {
                 .iter()
                 .map(|tool| ToolRoute {
                     name: tool.name.clone(),
-                    verb: tool.verb,
-                    mode: tool.mode,
+                    target: tool.target,
                 })
                 .collect(),
             server_info: server_info.to_string().into(),
@@ -266,6 +259,34 @@ fn presence(value: &Value, properties: &Value) -> bool {
 }
 
 impl Tool {
+    fn new(name: String, description: String, input_schema: Value, target: Target) -> Self {
+        let effect = match target {
+            Target::Help
+            | Target::Wire {
+                mode: Some(ApplyMode::Preview),
+                ..
+            } => VerbEffect::Reads,
+            Target::Wire { verb, .. } => verb.effect(),
+        };
+        let (group, destructive_hint) = match effect {
+            VerbEffect::Reads => ("read", None),
+            VerbEffect::Writes { destructive } => ("write", Some(destructive)),
+            VerbEffect::Administers { destructive } => ("admin", Some(destructive)),
+        };
+        Self {
+            name,
+            description,
+            input_schema,
+            annotations: Annotations {
+                read_only_hint: group == "read",
+                destructive_hint,
+                open_world_hint: false,
+            },
+            meta: json!({"modgud/groups": [group]}),
+            target,
+        }
+    }
+
     /// The native params body for `arguments`, the raw JSON object a caller
     /// sent: the bytes as they arrived, with the tool's mode spliced in for a
     /// mode tool through [`wire_body`]. The arguments are never parsed and
@@ -278,7 +299,10 @@ impl Tool {
         if !object.get().starts_with('{') {
             return Err("arguments must be an object");
         }
-        wire_body(arguments, self.mode)
+        let Target::Wire { mode, .. } = self.target else {
+            return Err("help has no native parameters");
+        };
+        wire_body(arguments, mode)
             .map(std::borrow::Cow::into_owned)
             .map_err(|ModeGiven| "mode is fixed by the tool name")
     }
