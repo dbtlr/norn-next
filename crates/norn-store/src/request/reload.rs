@@ -100,6 +100,11 @@ pub struct SchemaReloadPin {
     /// Whether existing link-health findings were preserved in place because
     /// `ambiguity_ignore` did not change.
     pub preserve_link_health: bool,
+    /// Whether the documents the declaration exempts from validation may
+    /// have moved, so [`Request::apply_schema_reload`] reads every row's
+    /// exemption again: the validation-exempt globs changed, or the
+    /// declaration the store was derived under is not known.
+    pub(crate) exemption_moved: bool,
     pub(crate) typed_keys_to_fill: Vec<String>,
     pub(crate) folded_keys_to_fill: Vec<String>,
 }
@@ -124,6 +129,8 @@ pub struct SchemaReloadOutcome {
     pub readable_documents: u64,
     pub findings_written: u64,
     pub admitting_updated: u64,
+    /// Documents whose validation exemption the reload moved.
+    pub exemptions_updated: u64,
     pub fields_updated: u64,
 }
 
@@ -198,6 +205,7 @@ impl Request<'_> {
                         invalidated: Invalidation::default(),
                     },
                     preserve_link_health: true,
+                    exemption_moved: false,
                     typed_keys_to_fill: Vec::new(),
                     folded_keys_to_fill: Vec::new(),
                 });
@@ -253,6 +261,7 @@ impl Request<'_> {
                     },
                 },
                 preserve_link_health: false,
+                exemption_moved: true,
                 typed_keys_to_fill: plan.new_model.typed_keys(),
                 folded_keys_to_fill: plan.new_model.non_carrier_folding_keys(),
             });
@@ -280,6 +289,12 @@ impl Request<'_> {
             && plan
                 .old_model
                 .is_some_and(|old| old.ambiguity_ignore() == plan.new_model.ambiguity_ignore());
+        // An exemption change moves no name, so link health is kept and only
+        // the links of the documents whose exemption moved are re-decided.
+        let exemption_moved = !old_matches_pin
+            || plan
+                .old_model
+                .is_none_or(|old| old.validation_exempt() != plan.new_model.validation_exempt());
 
         // Findings filed before any schema was pinned carry the empty
         // fingerprint `""`, so handle unpinned stores the same way.
@@ -368,6 +383,7 @@ impl Request<'_> {
                 },
             },
             preserve_link_health,
+            exemption_moved,
             typed_keys_to_fill,
             folded_keys_to_fill,
         })
@@ -399,6 +415,7 @@ impl Request<'_> {
             return Ok(SchemaReloadOutcome::default());
         }
 
+        let order = self.store.path_order();
         let transaction = self
             .store
             .database
@@ -434,6 +451,12 @@ impl Request<'_> {
         if !pin.preserve_link_health {
             outcome.admitting_updated = update_admitting_segments(&transaction, declared)?;
         }
+        let exemption = if pin.exemption_moved {
+            update_validation_exempt(&transaction, declared, order)?
+        } else {
+            ExemptionMoved::default()
+        };
+        outcome.exemptions_updated = (exemption.exempted.len() + exemption.unexempted.len()) as u64;
 
         // Advance every non-Markdown vault file's generation past the new
         // schema pin so subsequent warm attaches and heals recognize them as
@@ -520,6 +543,30 @@ impl Request<'_> {
                 derive_generation,
                 &mut checkpoint,
             )?)
+        } else if !exemption.is_empty() {
+            // Link health is kept, so only the documents whose exemption moved
+            // owe anything: a newly exempt one's link findings go, and a newly
+            // judged one's links are judged, each at its own cost.
+            let mut discarded = 0u64;
+            let mut discard = transaction
+                .prepare_cached(WriteStatement::DiscardLinkFindingsAt.sql())
+                .map_err(|error| error::sql("preparing an exempt document's discard", error))?;
+            for path in &exemption.exempted {
+                discarded += discard
+                    .execute(params![path.as_str()])
+                    .map_err(|error| error::sql("discarding an exempt document's links", error))?
+                    as u64;
+            }
+            let mut judged = health::judge_documents_in_transaction(
+                &transaction,
+                &self.read_work,
+                declared.ambiguity_ignore(),
+                &exemption.unexempted,
+                fingerprint,
+                derive_generation,
+            )?;
+            judged.discarded += discarded;
+            Some(judged)
         } else {
             None
         };
@@ -628,6 +675,80 @@ fn clear_changed_field_keys(
     }
 
     Ok((cleared, typed_to_fill, folded_to_fill))
+}
+
+/// The documents an in-database reload moved across the validation
+/// exemption, by path.
+#[derive(Debug, Default)]
+struct ExemptionMoved {
+    /// Documents the new declaration exempts and the old one judged.
+    exempted: Vec<DocumentPath>,
+    /// Documents the new declaration judges and the old one exempted.
+    unexempted: Vec<DocumentPath>,
+}
+
+impl ExemptionMoved {
+    fn is_empty(&self) -> bool {
+        self.exempted.is_empty() && self.unexempted.is_empty()
+    }
+}
+
+/// Update `documents.validation_exempt` where `declared` exempts a row
+/// differently under `order`'s glob fold, and answer which rows moved.
+///
+/// It reads every document's path once, a page of [`RELOAD_PAGE_SIZE`] at a
+/// time, and writes only the rows whose exemption moved: the glob work
+/// follows the documents, and every other cost follows the ones that moved.
+fn update_validation_exempt(
+    transaction: &Connection,
+    declared: &ContentModel,
+    order: crate::StoredPathOrder,
+) -> Result<ExemptionMoved, StoreError> {
+    let mut moved = ExemptionMoved::default();
+    let mut after_id = 0i64;
+    loop {
+        let rows: Vec<(i64, String, bool)> = {
+            let mut stmt = transaction
+                .prepare_cached(WriteStatement::ReloadDocumentExemptPage.sql())
+                .map_err(|error| error::sql("preparing reload document exemption page", error))?;
+            let mapped = stmt
+                .query_map(params![after_id, RELOAD_PAGE_SIZE], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|error| error::sql("paging documents for exemption update", error))?;
+            mapped
+                .collect::<Result<_, _>>()
+                .map_err(|error| error::sql("reading document exemption row", error))?
+        };
+        let Some(&(last, _, _)) = rows.last() else {
+            break;
+        };
+        let mut update = transaction
+            .prepare_cached(WriteStatement::ReloadUpdateDocumentExempt.sql())
+            .map_err(|error| error::sql("preparing document exemption update", error))?;
+        for (id, path, was) in rows.iter() {
+            let now = declared.exempts(path, order);
+            if now == *was {
+                continue;
+            }
+            update
+                .execute(params![now, id])
+                .map_err(|error| error::sql("updating document validation_exempt", error))?;
+            let path = DocumentPath::new(path).map_err(|_| StoreError::Damaged {
+                what: format!("stored document path is invalid: {path:?}"),
+            })?;
+            if now {
+                moved.exempted.push(path);
+            } else {
+                moved.unexempted.push(path);
+            }
+        }
+        after_id = last;
+        if (rows.len() as i64) < RELOAD_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(moved)
 }
 
 /// Update `documents.admitting_segments` and `vault_files.admitting_segments`

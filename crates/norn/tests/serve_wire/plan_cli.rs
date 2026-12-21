@@ -868,3 +868,6 @@ mod init;
 
 #[path = "plan_cli/excluded.rs"]
 mod excluded;
+
+#[path = "plan_cli/exempt.rs"]
+mod exempt;

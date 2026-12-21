@@ -70,6 +70,7 @@ use norn_wire::{
     ValueMap, fold_tag,
 };
 
+use crate::facts::StoredPathOrder;
 use crate::json::{FrontmatterValue, float_text};
 use crate::path::DocumentPath;
 use crate::resolve::AmbiguityIgnore;
@@ -392,8 +393,8 @@ fn least(values: &[Option<String>]) -> Option<usize> {
 /// rule. A key declared without a typed order is ordered by its raw text,
 /// which is what a field declared as text is.
 ///
-/// **The ambiguity-ignore set is held once.** The one path rule a schema
-/// states is ambiguity-ignore, and its globs are held as the
+/// **The ambiguity-ignore set is held once.** Ambiguity-ignore is the one
+/// path rule the resolver applies, and its globs are held as the
 /// [`AmbiguityIgnore`] set the resolver applies to every class a target opens;
 /// `describe` reports each glob of that same set as a path rule, so what a
 /// resolution ignores and what `describe` says it ignores cannot disagree.
@@ -429,6 +430,7 @@ pub struct ContentModel {
     undeclared_tags: Option<TagStance>,
     ambiguity_ignore: AmbiguityIgnore,
     exclude: BTreeSet<String>,
+    validation_exempt: Vec<Pattern>,
     creation_rules: BTreeMap<String, CreationRuleDeclaration>,
     inbox: Option<String>,
     rules: BTreeMap<String, SchemaRule>,
@@ -532,6 +534,23 @@ impl ContentModel {
         let pattern = pattern.into();
         self.schema_declares(&pattern);
         self.exclude.insert(pattern);
+        self
+    }
+
+    /// The same declaration with the documents at the places `pattern` names
+    /// exempt from validation: the validation-exempt path rule, stated over
+    /// `pattern`, which `describe` reports. The store files no link-health
+    /// finding about a link an exempt document holds
+    /// ([`ContentModel::exempts`]); a glob declared again is the declaration
+    /// already held, and the globs are held in the byte order of their text.
+    pub fn declare_validation_exempt(mut self, pattern: Pattern) -> Self {
+        self.schema_declares(pattern.as_str());
+        if let Err(at) = self
+            .validation_exempt
+            .binary_search_by(|held| held.as_str().cmp(pattern.as_str()))
+        {
+            self.validation_exempt.insert(at, pattern);
+        }
         self
     }
 
@@ -715,6 +734,25 @@ impl ContentModel {
         &self.ambiguity_ignore
     }
 
+    /// The places whose documents the schema exempts from validation, each
+    /// glob once, in the byte order of its text.
+    pub fn validation_exempt(&self) -> &[Pattern] {
+        &self.validation_exempt
+    }
+
+    /// Whether the document at `path` is exempt from validation: it, or a
+    /// folder above it, matches a validation-exempt glob, letters compared
+    /// under `order`'s glob fold — the root's case behavior, the fold the
+    /// schema's own reading of the place uses — so the store and the host's
+    /// derivation answer one membership question.
+    ///
+    /// Each document row stores the answer under the declaration it was
+    /// derived under (`documents.validation_exempt`), so a link-health
+    /// judgment reads it beside the link rather than matching any glob.
+    pub fn exempts(&self, path: &str, order: StoredPathOrder) -> bool {
+        norn_wire::names_place(&self.validation_exempt, path, order.glob_case())
+    }
+
     /// The declared keys, in key order.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.keys.keys().map(String::as_str)
@@ -728,7 +766,9 @@ impl ContentModel {
     ///
     /// A pure read of the declaration: it runs no statement, and it builds a
     /// facet only as the iterator is drawn, so a page drawing the facets it
-    /// returns builds no others. Observed fields are what documents carry
+    /// returns builds no others — except the path rules, which it builds,
+    /// keys and sorts all at once, since three lists merge into one key
+    /// order and a schema declares only a handful of path globs. Observed fields are what documents carry
     /// rather than what the schema declares, so this reports none; and a
     /// declaration no schema makes reports nothing of any kind.
     pub fn facets_of<'a>(
@@ -749,8 +789,9 @@ impl ContentModel {
                 Box::new(named_after(&self.tag_patterns, after).map(Facet::tag_pattern))
             }
             FacetKind::PathRule => {
-                // Both rules in the order of their cursor keys: an exclusion
-                // keys just after an ambiguity-ignore glob of its own text.
+                // Every rule in the order of their cursor keys: an exclusion
+                // keys just after an ambiguity-ignore glob of its own text,
+                // and a validation exemption just after both.
                 let ignore = self.ambiguity_ignore.patterns().iter().map(|pattern| {
                     Facet::path_rule(PathRuleKind::AmbiguityIgnore, pattern.as_str())
                 });
@@ -758,8 +799,12 @@ impl ContentModel {
                     .exclude
                     .iter()
                     .map(|pattern| Facet::path_rule(PathRuleKind::Exclude, pattern.as_str()));
+                let exempt = self.validation_exempt.iter().map(|pattern| {
+                    Facet::path_rule(PathRuleKind::ValidationExempt, pattern.as_str())
+                });
                 let mut rules: Vec<(String, Facet)> = ignore
                     .chain(exclude)
+                    .chain(exempt)
                     .map(|facet| (facet_key(&facet), facet))
                     .collect();
                 rules.sort_by(|(a, _), (b, _)| a.cmp(b));

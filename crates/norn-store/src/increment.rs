@@ -430,7 +430,8 @@ pub(crate) fn apply(
                 }),
                 Change::Named { path } => (|| -> Result<Reach, StoreError> {
                     unreadable(&mut statements, stamp, recorded_at, path,
-                        declared.ambiguity_ignore().admitting_segments(path.as_str()), &mut tally)?;
+                        declared.ambiguity_ignore().admitting_segments(path.as_str()),
+                        declared.exempts(path.as_str(), path_order), &mut tally)?;
                     transaction.execute("INSERT INTO temp.construction_progress(document, stage) SELECT id, 1 FROM documents WHERE path = ?1 ON CONFLICT(document) DO UPDATE SET stage = 1, body_line = NULL, body_column = NULL, frontmatter_links = NULL, frontmatter_tags = NULL", [path.as_str()])
                         .map_err(|e| error::sql("recording a provisional name", e))?;
                     if step != Some(crate::Step::Names) {
@@ -448,6 +449,7 @@ pub(crate) fn apply(
                     declared
                         .ambiguity_ignore()
                         .admitting_segments(path.as_str()),
+                    declared.exempts(path.as_str(), path_order),
                     &mut tally,
                 )
                 .map(|()| Reach::Neighborhood),
@@ -457,13 +459,14 @@ pub(crate) fn apply(
                             let admitting = declared
                                 .ambiguity_ignore()
                                 .admitting_segments(facts.path.as_str());
+                            let exempt = declared.exempts(facts.path.as_str(), path_order);
                             upsert(
                                 &mut statements,
                                 stamp,
                                 schema_generation,
                                 recorded_at,
                                 facts,
-                                admitting,
+                                (admitting, exempt),
                                 &mut tally,
                             )
                         },
@@ -1239,7 +1242,7 @@ fn upsert(
     schema_generation: i64,
     derived_at: i64,
     facts: &DocumentFacts,
-    admitting: usize,
+    (admitting, exempt): (usize, bool),
     tally: &mut Tally,
 ) -> Result<Reach, StoreError> {
     #[cfg(feature = "induced-failure")]
@@ -1263,13 +1266,15 @@ fn upsert(
                 body_hash: row.get(5)?,
                 body_offset: row.get(6)?,
                 generation: row.get(7)?,
+                exempt: row.get(8)?,
             })
         })
         .optional()
         .map_err(|error| error::sql("reading the row an upsert replaces", error))?;
     let stood = replaced.is_some();
     let in_place_same_body = replaced.as_ref().filter(|row| {
-        row.in_place(facts, admitting) && row.body_hash.as_deref() == Some(body_hash.as_str())
+        row.in_place(facts, admitting, exempt)
+            && row.body_hash.as_deref() == Some(body_hash.as_str())
     });
 
     // When a real derived document replaces itself in place with an identical
@@ -1331,7 +1336,7 @@ fn upsert(
     // discard below takes them, and only where its names stay. A body-derived
     // document with an identical body hash cannot move any heading/block anchor.
     let mut reach = match &replaced {
-        Some(row) if row.in_place(facts, admitting) => {
+        Some(row) if row.in_place(facts, admitting, exempt) => {
             if preserved_body_delta.is_some() {
                 Reach::OwnLinks
             } else {
@@ -1389,6 +1394,7 @@ fn upsert(
                         facts.frontmatter_diagnostic_count,
                         generation,
                         derived_at,
+                        exempt,
                     ],
                     |row| row.get(0),
                 )
@@ -1549,17 +1555,20 @@ struct Replaced {
     body_hash: Option<String>,
     body_offset: Option<i64>,
     generation: i64,
+    /// Whether the declaration the row was derived under exempted it.
+    exempt: bool,
 }
 
 impl Replaced {
-    /// Whether writing `facts` under `admitting` over this row is an
+    /// Whether writing `facts` under `admitting` and `exempt` over this row is an
     /// **in-place rewrite**: a readable document replacing a readable
     /// document that matches it in every fact a row is matched by. The path
     /// matched it byte for byte already, since the row was sought by it; a
     /// respelling only a folding comparison calls the same path seeks no row
     /// and is a birth.
-    fn in_place(&self, facts: &DocumentFacts, admitting: usize) -> bool {
+    fn in_place(&self, facts: &DocumentFacts, admitting: usize, exempt: bool) -> bool {
         self.readable
+            && self.exempt == exempt
             && self.suffix_key == facts.path.suffix_key()
             && self.path_key == facts.path.path_key()
             && usize::try_from(self.admitting).is_ok_and(|stored| stored == admitting)
@@ -1924,6 +1933,7 @@ fn unreadable(
     derived_at: i64,
     path: &DocumentPath,
     admitting: usize,
+    exempt: bool,
     tally: &mut Tally,
 ) -> Result<(), StoreError> {
     let stood: bool = statements
@@ -1948,6 +1958,7 @@ fn unreadable(
                 0,
                 generation,
                 derived_at,
+                exempt,
             ],
             |row| row.get(0),
         )
@@ -2350,8 +2361,16 @@ mod tests {
                 .immediate_transaction("test upsert")
                 .expect("transaction");
             let mut statements = Statements::prepare(&transaction).expect("statements");
-            upsert(&mut statements, 1, 0, 1, &facts, 1, &mut Tally::default())
-                .expect("ordinary upsert");
+            upsert(
+                &mut statements,
+                1,
+                0,
+                1,
+                &facts,
+                (1, false),
+                &mut Tally::default(),
+            )
+            .expect("ordinary upsert");
             let document: i64 = transaction
                 .query_row("SELECT id FROM documents", [], |row| row.get(0))
                 .expect("document id");

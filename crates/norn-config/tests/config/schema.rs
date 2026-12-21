@@ -147,6 +147,106 @@ fn path_exclusions_read_the_shared_grammar_and_refuse_located() {
                 .starts_with("`paths.exclude` holds the glob")
         );
     }
+    // A `.` or `..` segment names nothing either: no vault path holds one.
+    for (glob, segment) in [
+        ("./archive/**", "."),
+        ("archive/./old", "."),
+        ("archive/../old", ".."),
+    ] {
+        let bytes = format!("version: 1\npaths:\n  exclude: [\"{glob}\"]\n");
+        assert_eq!(
+            VaultSchema::parse(bytes.as_bytes()).unwrap_err(),
+            VaultSchemaError::Glob {
+                at: "paths.exclude".to_string(),
+                glob: glob.to_string(),
+                problem: norn_config::schema::GlobProblem::DotSegment {
+                    segment: segment.to_string(),
+                },
+            },
+            "{glob}"
+        );
+    }
+}
+
+/// `paths.validation_exempt` reads the grammar `paths.exclude` reads, with
+/// the same located refusals, and names a place exactly as an exclusion
+/// does: the path or a folder above it, by whole segments, under the
+/// caller's fold. A schema stating no exemption exempts nothing.
+#[test]
+fn validation_exemptions_read_and_match_as_exclusions_do() {
+    let schema = VaultSchema::parse(
+        b"version: 1\npaths:\n  exclude: [\"archive/**\"]\n  validation_exempt: [\"templates/**\", \"drafts/*\", \"**/*.tpl.md\"]\n",
+    )
+    .expect("a schema declaring exemptions");
+    let spelled: Vec<&str> = schema
+        .validation_exempt()
+        .iter()
+        .map(Pattern::as_str)
+        .collect();
+    assert_eq!(spelled, ["templates/**", "drafts/*", "**/*.tpl.md"]);
+    assert_eq!(
+        schema
+            .exclude()
+            .iter()
+            .map(Pattern::as_str)
+            .collect::<Vec<_>>(),
+        ["archive/**"]
+    );
+    for case in [CaseFold::Exact, CaseFold::Ascii] {
+        assert!(schema.exempts("templates/meeting.md", case));
+        assert!(schema.exempts("templates/deep/meeting.md", case));
+        assert!(!schema.exempts("templates-old/meeting.md", case));
+        assert!(schema.exempts("drafts/one.md", case));
+        assert!(schema.exempts("drafts/one/two.md", case));
+        assert!(schema.exempts("notes/weekly.tpl.md", case));
+        assert!(!schema.exempts("notes/weekly.md", case));
+        assert_eq!(
+            schema.exempts("Templates/meeting.md", case),
+            case == CaseFold::Ascii
+        );
+    }
+    // Where a document is judged at all reads where it stands, so a move
+    // that carries a document byte for byte is judged again.
+    assert!(schema.reads_document_paths());
+
+    let bare = VaultSchema::parse(b"version: 1\n").unwrap();
+    assert!(bare.validation_exempt().is_empty());
+    assert!(!bare.exempts("templates/meeting.md", CaseFold::Ascii));
+    assert!(!bare.reads_document_paths());
+
+    assert_eq!(
+        VaultSchema::parse(b"version: 1\npaths:\n  validation_exempt: templates\n").unwrap_err(),
+        VaultSchemaError::Section {
+            at: "paths.validation_exempt".to_string(),
+            wanted: "a sequence of patterns",
+            found: "a string".to_string(),
+        }
+    );
+    for glob in ["templates//old", "/templates", "templates/"] {
+        let bytes = format!("version: 1\npaths:\n  validation_exempt: [\"{glob}\"]\n");
+        assert_eq!(
+            VaultSchema::parse(bytes.as_bytes()).unwrap_err(),
+            VaultSchemaError::Glob {
+                at: "paths.validation_exempt".to_string(),
+                glob: glob.to_string(),
+                problem: norn_config::schema::GlobProblem::EmptySegment,
+            },
+            "{glob}"
+        );
+    }
+    for glob in ["./templates/**", "templates/../x"] {
+        let bytes = format!("version: 1\npaths:\n  validation_exempt: [\"{glob}\"]\n");
+        assert!(
+            matches!(
+                VaultSchema::parse(bytes.as_bytes()).unwrap_err(),
+                VaultSchemaError::Glob {
+                    problem: norn_config::schema::GlobProblem::DotSegment { .. },
+                    ..
+                }
+            ),
+            "{glob}"
+        );
+    }
 }
 
 #[test]

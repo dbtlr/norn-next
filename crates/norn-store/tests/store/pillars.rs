@@ -4859,6 +4859,14 @@ fn write_bar(statement: WriteStatement) -> WriteBar {
             ("finding_paths", Access::PrimaryKey, "(finding=?)"),
             ("finding_classes", Access::PrimaryKey, "(finding=?)"),
         ],
+        DiscardLinkFindingsAt => &[
+            ("findings", Access::Index("findings_path"), "(path=?)"),
+            ("finding_candidates", Access::PrimaryKey, "(finding=?)"),
+            ("finding_rules", Access::PrimaryKey, "(finding=?)"),
+            ("directory_marks", Access::RowId, "(rowid=?)"),
+            ("finding_paths", Access::PrimaryKey, "(finding=?)"),
+            ("finding_classes", Access::PrimaryKey, "(finding=?)"),
+        ],
         RestampPreservedStructuralFindings | RestampPreservedLinkFindings => &[(
             "findings",
             Access::Index("findings_fingerprint_kind_nocase"),
@@ -4867,6 +4875,7 @@ fn write_bar(statement: WriteStatement) -> WriteBar {
         ReloadDocumentPage
         | ReloadDocumentPageTagOnly
         | ReloadDocumentAdmittingPage
+        | ReloadDocumentExemptPage
         | ReloadBumpAllDocumentGenerations => &[("documents", Access::RowId, "(rowid>?)")],
         ReloadDocumentTagsRange => &[(
             "document_tags",
@@ -4876,7 +4885,9 @@ fn write_bar(statement: WriteStatement) -> WriteBar {
         ReloadBumpDocumentGenerationRange => {
             &[("documents", Access::RowId, "(rowid>? AND rowid<?)")]
         }
-        ReloadUpdateDocumentAdmitting => &[("documents", Access::RowId, "(rowid=?)")],
+        ReloadUpdateDocumentAdmitting | ReloadUpdateDocumentExempt => {
+            &[("documents", Access::RowId, "(rowid=?)")]
+        }
         ReloadVaultFileAdmittingPage => &[("vault_files", Access::RowId, "(rowid>?)")],
         ReloadUpdateVaultFileAdmitting => &[("vault_files", Access::RowId, "(rowid=?)")],
         ReloadBumpAllVaultFileGenerations => &[("vault_files", Access::RowId, "(rowid<?)")],

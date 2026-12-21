@@ -660,6 +660,75 @@ mod tests {
         );
     }
 
+    /// A schema stating `paths.validation_exempt` is a declaration this build
+    /// reads: over derived state it wrote, it is compatible and owes no
+    /// work, and a pattern the grammar refuses blocks with the located
+    /// refusal. A build that does not know the key refuses the schema as a
+    /// key its grammar does not hold, so the format fails closed there, and
+    /// a store an earlier derivation wrote owes the rebuild that writes each
+    /// row's exemption.
+    #[test]
+    fn a_schema_exemption_is_read_and_a_refused_pattern_blocks() {
+        let installation = Installation::new("exemption");
+        installation.vault(
+            "notes",
+            3,
+            Some("version: 1\npaths:\n  validation_exempt: [\"templates/**\"]\n"),
+            Some(ENABLED),
+        );
+        installation.store("notes", crate::DERIVATION_VERSION);
+        installation.sidecar("notes", the_model());
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::Compatible, "{notes:?}");
+        assert!(notes.findings.is_empty(), "{notes:?}");
+
+        // A store the derivation before the exemption wrote holds no row's
+        // exemption, so it owes the lossless rebuild that writes them.
+        let installation = Installation::new("exemption-earlier-store");
+        installation.vault(
+            "notes",
+            1,
+            Some("version: 1\npaths:\n  validation_exempt: [\"templates/**\"]\n"),
+            None,
+        );
+        let earlier = DerivationVersion::new(crate::DERIVATION_VERSION.get() - 1);
+        installation.store("notes", earlier);
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(
+            notes.compatibility,
+            Compatibility::LosslessWork,
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .work
+                .iter()
+                .any(|work| matches!(work, PlannedWork::RebuildIndex { .. })),
+            "{notes:?}"
+        );
+
+        let installation = Installation::new("refused-exemption");
+        installation.vault(
+            "notes",
+            1,
+            Some("version: 1\npaths:\n  validation_exempt: [\"templates//old\"]\n"),
+            None,
+        );
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::Blocked);
+        assert_eq!(notes.findings[0].subject, "schema");
+        assert!(
+            notes.findings[0]
+                .message
+                .contains("`paths.validation_exempt`"),
+            "{:?}",
+            notes.findings[0]
+        );
+    }
+
     /// **The cost follows registrations, never documents**: a vault a hundred
     /// times larger costs the same reads.
     #[test]

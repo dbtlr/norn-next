@@ -184,8 +184,13 @@ pub enum LinkSelection<'a> {
 type Key = (String, Option<u64>, bool);
 
 /// One link under judgment: where it is held, its row, and its keys.
+#[derive(Clone)]
 struct Held {
     holder: String,
+    /// Whether the holding document is exempt from validation, as its row
+    /// says (`documents.validation_exempt`): its links are read, keyed and
+    /// discarded like any other, and judged to nothing.
+    exempt: bool,
     marks_present: bool,
     /// The write generation the holding document was last written at.
     generation: i64,
@@ -665,6 +670,45 @@ pub(crate) fn judge_every_link_in_transaction(
         total.candidates_read += summaries.candidates_read() - candidates;
         summaries.keep_only_keys_of(&links);
         checkpoint();
+    }
+    Ok(total)
+}
+
+/// Judge every link the documents at `documents` hold inside a caller-owned
+/// write transaction, filing what it finds under `fingerprint` and
+/// `generation`, each document's links a chunk at a time. Used by an
+/// in-database reload that moved documents out of the validation exemption:
+/// their links held no finding, and nothing else they name moved, so the
+/// work is their links and the keys those hold.
+pub(crate) fn judge_documents_in_transaction(
+    transaction: &Transaction<'_>,
+    work: &ReadWork,
+    ignore: &AmbiguityIgnore,
+    documents: &[DocumentPath],
+    fingerprint: &str,
+    generation: i64,
+) -> Result<Redecided, StoreError> {
+    let writer = OnWriter {
+        connection: transaction,
+        work,
+    };
+    let mut summaries = KeySummaries::default();
+    let mut total = Redecided::default();
+    for document in documents {
+        let mut pages = Pages::document(document);
+        while let Some(links) = pages.next(&writer, SuffixKey::Comparison)? {
+            let resolved = summaries.keys_resolved();
+            let candidates = summaries.candidates_read();
+            let findings = judge_links(transaction, work, ignore, &links, &mut summaries)?;
+            for finding in &findings {
+                request::write_finding_stamped(transaction, finding, fingerprint, generation)?;
+            }
+            total.links += links.len() as u64;
+            total.findings += findings.len() as u64;
+            total.keys_resolved += summaries.keys_resolved() - resolved;
+            total.candidates_read += summaries.candidates_read() - candidates;
+            summaries.keep_only_keys_of(&links);
+        }
     }
     Ok(total)
 }
@@ -1265,6 +1309,17 @@ fn judge_links(
 ) -> Result<Vec<FindingFacts>, StoreError> {
     #[cfg(feature = "induced-failure")]
     let _timing = norn_db::profiling::span("health.judge");
+    // A link an exempt document holds is judged to nothing before any key it
+    // holds is resolved, so the exemption costs nothing but the column read
+    // beside each link, and a copy of the judged links of a chunk that holds
+    // an exempt one.
+    let judged: Vec<Held>;
+    let links: &[Held] = if links.iter().any(|held| held.exempt) {
+        judged = links.iter().filter(|held| !held.exempt).cloned().collect();
+        &judged
+    } else {
+        links
+    };
     if links.is_empty() {
         return Ok(Vec::new());
     }
@@ -1353,6 +1408,7 @@ fn read_links(
             let segments: Option<i64> = row.get(18)?;
             let generation: i64 = row.get(19)?;
             let marks_present: bool = row.get(23)?;
+            let exempt: bool = row.get(24)?;
             let after = match row.get::<_, Option<String>>(20)? {
                 Some(text) => Some(After {
                     text,
@@ -1371,7 +1427,7 @@ fn read_links(
                     })
                     .transpose()?;
                 Ok((
-                    holder,
+                    (holder, exempt),
                     marks_present,
                     generation,
                     id,
@@ -1387,11 +1443,12 @@ fn read_links(
     let mut links: Vec<Held> = Vec::new();
     let mut by_id: HashMap<i64, usize> = HashMap::new();
     let mut driven: BTreeSet<After> = BTreeSet::new();
-    for (holder, marks_present, generation, id, ordinal, link, key, after) in rows {
+    for ((holder, exempt), marks_present, generation, id, ordinal, link, key, after) in rows {
         driven.extend(after);
         let at = *by_id.entry(id).or_insert_with(|| {
             links.push(Held {
                 holder,
+                exempt,
                 marks_present,
                 generation,
                 id,

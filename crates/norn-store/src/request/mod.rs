@@ -1600,7 +1600,9 @@ impl<'a> Request<'a> {
             });
         }
         self.read_all(
-            "SELECT path, suffix_key, path_key, admitting_segments FROM vault_files
+            // A vault file holds no link and is judged by no rule, so it is
+            // never exempt.
+            "SELECT path, suffix_key, path_key, admitting_segments, 0 FROM vault_files
              WHERE path > COALESCE(?1, '') ORDER BY path LIMIT ?2",
             params_from_iter(text_page_parameters(after.map(DocumentPath::as_str), limit)),
             stored_suffix_key,
@@ -3227,7 +3229,8 @@ const TOMBSTONE_PAGE_SQL: &str = "SELECT path, last_content_hash, provenance, ge
 /// column is read off the row the seek reached rather than off an index of its
 /// own, because `documents_suffix_key` orders by the key and this page orders
 /// by the path.
-const SUFFIX_KEY_PAGE_SQL: &str = "SELECT path, suffix_key, path_key, admitting_segments
+const SUFFIX_KEY_PAGE_SQL: &str = "SELECT path, suffix_key, path_key, admitting_segments,
+                    validation_exempt
              FROM documents
              WHERE path > COALESCE(?1, '')
              ORDER BY path
@@ -3441,17 +3444,19 @@ fn stored_document(row: &Row<'_>, first: usize) -> Reading<StoredDocument> {
 }
 
 /// One row's original path, suffix and complete-path comparison keys, and
-/// stored admitting count.
+/// stored admitting count and validation exemption.
 fn stored_suffix_key(row: &Row<'_>) -> Reading<StoredSuffixKeys> {
     let path: String = row.get(0)?;
     let suffix_key: String = row.get(1)?;
     let path_key: String = row.get(2)?;
     let admitting_segments: usize = row.get(3)?;
+    let validation_exempt: bool = row.get(4)?;
     Ok(DocumentPath::new(&path).map(|path| StoredSuffixKeys {
         path,
         suffix_key,
         path_key,
         admitting_segments,
+        validation_exempt,
     }))
 }
 

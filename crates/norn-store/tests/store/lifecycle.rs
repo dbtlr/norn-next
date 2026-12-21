@@ -47,7 +47,7 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 /// a durable store keeps its file across close.
 #[test]
 fn open_creates_reuses_pins_schema_and_keeps_durable_file() {
-    assert_eq!(ddl::STORE_SCHEMA_VERSION, 5);
+    assert_eq!(ddl::STORE_SCHEMA_VERSION, 6);
     let fingerprint = ddl::fingerprint();
     assert_eq!(
         fingerprint.len(),

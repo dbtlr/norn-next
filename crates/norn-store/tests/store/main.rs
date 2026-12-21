@@ -23,6 +23,7 @@ mod describe;
 mod drive;
 mod environment;
 mod equivalence;
+mod exempt;
 mod facts;
 mod feed;
 mod fields;

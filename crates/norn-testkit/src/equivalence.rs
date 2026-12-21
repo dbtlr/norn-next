@@ -161,6 +161,10 @@ pub struct ProjectedDocument {
     /// re-pinned schema and one built from zero under it agree about every
     /// typed value only if the heal refilled what the pin cleared.
     pub fields: FieldRows,
+    /// Whether the declaration the row was derived under exempts it from
+    /// validation (`documents.validation_exempt`): a reload that moves the
+    /// exemption agrees with a build from zero only if it rewrote this.
+    pub validation_exempt: bool,
 }
 
 /// One finding, with the write generation it was recorded at left out.
@@ -418,7 +422,25 @@ impl StoreProjection {
                     blocks: facts.blocks,
                     tags: facts.tags,
                     fields: facts.fields,
+                    validation_exempt: false,
                 });
+            }
+        }
+        // The exemption is read off the suffix-key page, the reader that hands
+        // out the row's declaration-shaped columns, and set on each document.
+        let mut after: Option<DocumentPath> = None;
+        loop {
+            let page = request.suffix_keys_after(after.as_ref(), PAGE)?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.path.clone());
+            for stored in page.iter().filter(|stored| stored.validation_exempt) {
+                if let Some(document) = projection
+                    .documents
+                    .iter_mut()
+                    .find(|document| document.path == stored.path.as_str())
+                {
+                    document.validation_exempt = true;
+                }
             }
         }
         assert!(
@@ -694,6 +716,10 @@ impl StoreProjection {
             entries.push((
                 format!("{at}.frontmatter"),
                 optional_text(document.frontmatter.as_deref()),
+            ));
+            entries.push((
+                format!("{at}.validation_exempt"),
+                u8::from(document.validation_exempt).to_string(),
             ));
             entries.push((
                 format!("{at}.frontmatter_diagnostic_count"),
@@ -1570,6 +1596,7 @@ mod tests {
                 blocks: Vec::new(),
                 tags: Vec::new(),
                 fields: FieldRows::default(),
+                validation_exempt: false,
             }],
             findings: Vec::new(),
             terms: vec![IndexedTerm {

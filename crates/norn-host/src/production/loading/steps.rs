@@ -811,7 +811,8 @@ fn structure_chunk(
             column: input.origin.column as usize,
             byte_offset: input.origin.byte_offset as usize,
         };
-        for finding in plan_structure_document(&mut input.facts, origin, declared) {
+        let case = pending.store.path_order().glob_case();
+        for finding in plan_structure_document(&mut input.facts, origin, declared, case) {
             pending.file(finding, None);
         }
         let findings = pending.recordable()?;

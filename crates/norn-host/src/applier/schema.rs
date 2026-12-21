@@ -72,6 +72,7 @@ pub(crate) struct PreDerived {
 
 /// What the derivation concludes about one document's bytes: each violation,
 /// with what tells it from another and what the wire says of it.
+#[derive(Clone)]
 pub(super) struct Judged {
     violations: Vec<Violation>,
 }

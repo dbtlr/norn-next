@@ -60,8 +60,8 @@ use norn_wire::{FindingKind, LinkAddressKind, ValidateParams, ValidateReport, Va
 /// The digest the corpus derives to, and the derivation version it was taken
 /// under.
 const PINNED: (DerivationVersion, &str) = (
-    DerivationVersion::new(18),
-    "7ccf06fcbad9b282ac5587d912fdd6ca775c23368297b29b60d13f93ebd31cc1",
+    DerivationVersion::new(19),
+    "dff19df383589b78cf4feaa8672b028f01c11857ebb1fe517165ae3f0ddf8e47",
 );
 
 /// The vault schema the main corpus is derived under: a field of every
@@ -103,6 +103,7 @@ tags:
   undeclared: report
 paths:
   ambiguity_ignore: [\"archive/**\"]
+  validation_exempt: [\"templates/**\"]
 rules:
   task:
     description: A tracked task
@@ -226,6 +227,14 @@ fn corpus() -> Vec<(&'static str, Vec<u8>)> {
             b"# a name no document has\n".to_vec(),
         ),
         ("assets/pic.png", b"\x89PNG not a document".to_vec()),
+        // A template the schema exempts from validation: a task breaching
+        // the task rule, a type the declaration refuses, an undeclared tag
+        // and a placeholder link, none of which is reported.
+        (
+            "templates/task.md",
+            b"---\nkind: task\nrating: \"{{rating}}\"\n---\n# {{title}}\n\n#placeholder [[{{project}}]]\n"
+                .to_vec(),
+        ),
         ("clutter.txt", b"# not a document either\n".to_vec()),
         // Values whose typed keys only a sign or an offset decides.
         (
@@ -859,6 +868,19 @@ fn assert_the_corpus_exercises_every_fact(rows: &DerivedRows) {
             .document(path)
             .unwrap_or_else(|| panic!("the corpus derived no row at `{path}`"))
     };
+
+    // The exempt template derives whole and originates no finding.
+    let template = document("templates/task.md");
+    assert!(template.validation_exempt, "the template is not exempt");
+    assert!(!template.links.is_empty() && !template.tags.is_empty());
+    assert!(
+        projection
+            .findings()
+            .iter()
+            .all(|finding| finding.path != "templates/task.md"),
+        "the exempt template originated a finding"
+    );
+    assert!(!document("Glossary.md").validation_exempt);
 
     let glossary = document("Glossary.md");
     let levels: BTreeSet<u8> = glossary

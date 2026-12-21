@@ -106,13 +106,49 @@ spans segments, and matching compares whole segments. Unlike
 `paths.ambiguity_ignore`, which always ignores case, an exclusion ignores
 ASCII case only where the vault's filesystem does. Because a path is also
 excluded when a folder above it matches, `drafts/*` keeps out everything
-beneath `drafts`, but not the folder itself. A glob with an empty segment
-is refused. Run `norn vault reload` after editing the schema: the vault is
-read again under the new exclusions, in both directions.
+beneath `drafts`, but not the folder itself. A glob with an empty
+segment, or a `.` or `..` segment such as `./archive/**`, is refused.
+Run `norn vault reload` after editing the schema: the vault is read again
+under the new exclusions, in both directions.
 
 `paths.ambiguity_ignore` is narrower: its documents stay in the vault and
 only stop counting as candidates for a short link. A schema rule's
 `exclude` only takes documents out of that one rule.
+
+### Exempt templates from validation
+
+List vault-relative globs under `paths.validation_exempt` to keep documents
+in the vault without judging them, such as templates that hold placeholders
+and leave required fields out on purpose:
+
+```yaml
+version: 1
+paths:
+  exclude: ["archive/**"]
+  validation_exempt: ["templates/**"]
+rules:
+  meeting:
+    match: { frontmatter: { type: [meeting] } }
+    required: { date: }
+```
+
+A document at a matching path, or beneath a matching folder, stays indexed,
+searchable, countable, editable and a link target. Norn does not report the
+schema rule, field type, undeclared tag or link findings it would raise,
+so they stay out of `validate`, summaries, finding filters and `repair`, and
+`new` or `edit` there needs no `--force` for them. A link from another
+document to an exempt one is judged as usual. Norn still reports a document
+it cannot read and frontmatter it cannot parse, and refuses a write that
+would cause either. A document moved out of an exempt place is judged where
+it lands, even when its bytes are unchanged: a move into a folder whose rule
+requires a field the document lacks is refused unless forced.
+
+The globs use the `paths.exclude` grammar and matching, and a path both
+lists match is excluded. `paths.exclude` takes a place out of the vault
+altogether, while a schema rule's `exclude` only spares a document that one
+rule. Run `norn vault reload` after editing the schema; a reload that
+changes only the exemption re-judges the stored documents without reading
+the vault again.
 
 ## Read documents
 

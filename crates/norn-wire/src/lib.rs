@@ -684,7 +684,9 @@ pub use finding_row::{
     RequiredField, RequiredFieldHead, VALUE_HEAD_BYTES, ValueCandidate, ValueCandidateHead,
     ValueHead,
 };
-pub use glob::{Binding, Captures, CaseFold, Pattern, PatternError, sets_share_a_document_path};
+pub use glob::{
+    Binding, Captures, CaseFold, Pattern, PatternError, names_place, sets_share_a_document_path,
+};
 pub use hello::{
     HELLO_BODY_BYTES, HelloAnswer, HelloChannel, HelloExpectation, HelloFacts, HelloFailure,
     HelloLaunch, HelloMismatch, HelloReply, HelloRequest, HelloState, Nonce, is_dialable,

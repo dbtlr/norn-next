@@ -2,7 +2,7 @@
 //! by.
 //!
 //! One grammar, three uses. A vault schema names path sets — the
-//! ambiguity-ignore set — and tag sets — the patterns a declared tag facet
+//! ambiguity-ignore, exclusion and validation-exempt sets — and tag sets — the patterns a declared tag facet
 //! admits beyond its literal names — and a request's path part carries a glob
 //! a document's path must match. All three are `/`-separated hierarchies
 //! written by the same people, so all three are read by one grammar rather
@@ -259,6 +259,30 @@ impl Pattern {
             },
         )
     }
+}
+
+/// Whether `path`, or a folder above it, is a place one of `patterns` names,
+/// letters compared as `case` says.
+///
+/// **A place names everything beneath it.** The folders of a vault-relative,
+/// `/`-separated `path` are asked from the vault root down, then `path`
+/// itself, so `archive/**` and `archive` both name `archive/old/note.md`,
+/// and `archive/**` names nothing in `archive-2024`, because a pattern
+/// matches whole segments. It decides the places a vault schema exempts
+/// from validation wherever a path is asked about. The places it keeps out
+/// of the vault ask the same question per folder through `norn-fs`'s
+/// declared-exclusion seam, by whole segments under the same case rule.
+///
+/// The cost is the patterns times the path's segments, each match bounded as
+/// [`Pattern::matches`] states; no pattern asks nothing.
+pub fn names_place(patterns: &[Pattern], path: &str, case: CaseFold) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    path.match_indices('/')
+        .map(|(at, _)| &path[..at])
+        .chain(std::iter::once(path))
+        .any(|place| patterns.iter().any(|pattern| pattern.matches(place, case)))
 }
 
 impl fmt::Display for Pattern {
@@ -898,6 +922,30 @@ mod tests {
         Pattern::parse(pattern)
             .expect("a pattern")
             .matches(subject, case)
+    }
+
+    /// A place names itself and everything beneath it, by whole segments,
+    /// under the caller's fold; no pattern names nothing.
+    #[test]
+    fn a_place_names_itself_and_everything_beneath_it() {
+        let patterns: Vec<Pattern> = ["templates/**", "drafts/*", "inbox", "**/*.tpl.md"]
+            .into_iter()
+            .map(|source| Pattern::parse(source).expect("a pattern"))
+            .collect();
+        for case in [CaseFold::Exact, CaseFold::Ascii] {
+            let named = |path: &str| names_place(&patterns, path, case);
+            assert!(named("templates"));
+            assert!(named("templates/deep/note.md"));
+            assert!(!named("templates-old/note.md"));
+            assert!(named("drafts/one.md"));
+            assert!(named("drafts/one/two.md"), "beneath a named place");
+            assert!(!named("drafts"));
+            assert!(named("inbox/a/b.md"));
+            assert!(named("notes/x.tpl.md"));
+            assert!(!named("notes/x.md"));
+            assert_eq!(named("Templates/note.md"), case == CaseFold::Ascii);
+            assert!(!names_place(&[], "templates/note.md", case));
+        }
     }
 
     /// Case folding (ASCII-only vs exact), wildcards, and non-exponential matching.
