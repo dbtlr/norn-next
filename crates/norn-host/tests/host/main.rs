@@ -25,6 +25,7 @@ mod exclusion;
 mod exemption;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fd_budget;
+mod folders;
 mod init;
 mod link_fields;
 mod migrate;

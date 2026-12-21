@@ -968,9 +968,9 @@ fn deferred_indexes_appear_at_their_step() {
         ]
     );
     for (step, count) in [
-        (Step::Names, 12),
-        (Step::Content, 17),
-        (Step::Structure, 24),
+        (Step::Names, 13),
+        (Step::Content, 18),
+        (Step::Structure, 25),
     ] {
         store.finish_step(step).unwrap();
         assert_eq!(indexes(&store).len(), count, "{step:?}");

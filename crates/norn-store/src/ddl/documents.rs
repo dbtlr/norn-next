@@ -44,6 +44,24 @@
 //! files no finding about a link an exempt document holds. It defaults to 0,
 //! which is a declaration exempting nothing.
 //!
+//! # The directory is derived from the path, and indexed for the folder inventory
+//!
+//! `directory` is the vault-relative folder a document stands directly in,
+//! without a trailing slash, and `.` for a document at the vault root. It is a
+//! generated column of `path`, so no writer states it and it cannot disagree
+//! with the path it is read from: a document moved to another folder is the
+//! same upsert as any path change. The expression keeps everything before the
+//! last `/`: `rtrim(path, replace(path, '/', ''))` strips the trailing
+//! characters that are not a slash, which leaves the folder and its slash.
+//!
+//! `documents_directory` makes the folders a vault holds one seek each. A
+//! `describe` folder page asks for the least directory after the last one it
+//! reached, so its cost follows the folders it returns and not the documents
+//! that stand in them. The index is the folder inventory's alone: it holds
+//! documents, so a folder with only vault files, only descendants' notes or
+//! nothing has no entry, and a document taken out of the vault, by exclusion
+//! or a delete, takes its entry with it.
+//!
 //! # Two indexes over one column: the root's order and the answer's
 //!
 //! `documents_path` is unique and compares bytes, which is what the store's
@@ -187,6 +205,10 @@ const STATEMENTS: &[&str] = &[
     frontmatter_diagnostic_count INTEGER NOT NULL,
     generation                   INTEGER NOT NULL,
     derived_at                   INTEGER NOT NULL,
+    directory                    TEXT    GENERATED ALWAYS AS (
+        CASE WHEN instr(path, '/') = 0 THEN '.'
+             ELSE substr(path, 1, length(rtrim(path, replace(path, '/', ''))) - 1) END
+    ) VIRTUAL,
     CHECK ((body IS NULL) = (body_hash IS NULL)),
     CHECK ((body IS NULL) = (byte_length IS NULL)),
     CHECK ((body IS NULL) = (body_offset IS NULL)),
@@ -200,6 +222,7 @@ const STATEMENTS: &[&str] = &[
     "CREATE INDEX documents_suffix_key ON documents(suffix_key)",
     "CREATE INDEX documents_admitted_suffix_key
     ON documents(admitting_segments, suffix_key, path)",
+    "CREATE INDEX documents_directory ON documents(directory)",
     "CREATE INDEX documents_change_feed ON documents(
     generation, path, content_hash, body_hash, frontmatter_projection_hash
 )",

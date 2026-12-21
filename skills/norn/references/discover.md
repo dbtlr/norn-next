@@ -1,6 +1,6 @@
 # Inspect a vault with `describe`
 
-Use `observed_field` for fields in documents, `declared_field` for schema declarations or `creation_rule` to learn how to create a note.
+Use `observed_field` for fields in documents, `declared_field` for schema declarations or `creation_rule` to learn how to create a note. Name `folder` for folders directly holding notes (root is `.`): observed, not a `rule`'s allowed paths.
 
 ```sh
 norn describe --vault notes --facets rule --format json

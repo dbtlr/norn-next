@@ -1,11 +1,12 @@
-//! The statement the describe builder emits, named, and the one composer that
-//! spells it with its parameters.
+//! The statements the describe builder emits, named, and the composers that
+//! spell them with their parameters.
 //!
 //! **A declared facet runs no statement.** The declared fields, tags, tag
 //! patterns, path rules, the undeclared-tag stance, the creation rules and
 //! the inbox are read off the declaration the snapshot pins, held in
-//! memory; only the observed field keys are read from the store, and
-//! [`DescribeStatement`] names the one statement that reads them.
+//! memory; only the observed field keys and the folders holding documents
+//! are read from the store, by the two statements [`DescribeStatement`]
+//! names.
 
 use norn_db::rusqlite::types::Value;
 
@@ -29,15 +30,21 @@ pub enum DescribeStatement {
     /// alone, never a field row, and costs the keys it pages rather than the
     /// documents that carry them.
     ObservedFields,
+    /// A page of the folders that directly hold a document, in byte order: a
+    /// walk of the least `documents.directory` after the page's position, one
+    /// seek of `documents_directory` per folder it reaches, bounded by the
+    /// page. It reads the index alone, never a document row, and costs the
+    /// folders it pages rather than the documents that stand in them.
+    Folders,
 }
 
 /// How many statement shapes [`DescribeStatement::all`] holds.
-pub const DESCRIBE_STATEMENTS: usize = 1;
+pub const DESCRIBE_STATEMENTS: usize = 2;
 
 impl DescribeStatement {
     /// Every statement shape, in slot order.
     pub fn all() -> [Self; DESCRIBE_STATEMENTS] {
-        [Self::ObservedFields]
+        [Self::ObservedFields, Self::Folders]
     }
 
     /// Where this statement stands in [`Self::all`]. Exhaustive, so a shape
@@ -45,6 +52,7 @@ impl DescribeStatement {
     pub fn slot(self) -> usize {
         let slot = match self {
             Self::ObservedFields => 0,
+            Self::Folders => 1,
         };
         assert!(
             slot < DESCRIBE_STATEMENTS,
@@ -94,6 +102,41 @@ pub(crate) fn compose_observed(after: Option<&str>, rows: usize) -> (String, Vec
          SELECT walked.key, {}
            FROM walked WHERE walked.key IS NOT NULL",
             containers.join(",\n                ")
+        ),
+        binder.into_values(),
+    )
+}
+
+/// [`DescribeStatement::Folders`]: at most `rows` folders that directly hold a
+/// document, in byte order, each after `after` — from the first folder where
+/// it is `None`.
+///
+/// Each step seeks `documents_directory` for the least directory past a bound,
+/// so a folder holding a thousand documents is one entry of the walk, as a
+/// folder holding one is. A directory is never the empty text, so a first page
+/// is bounded at the empty text inclusive.
+pub(crate) fn compose_folders(after: Option<&str>, rows: usize) -> (String, Vec<Value>) {
+    let mut binder = Binder::default();
+    let (comparison, bound) = match after {
+        None => (">=", String::new()),
+        Some(folder) => (">", folder.to_string()),
+    };
+    let bound = binder.bind(Value::Text(bound));
+    let rows = binder.bind(Value::Integer(
+        i64::try_from(rows).expect("a page's row count fits i64"),
+    ));
+    (
+        format!(
+            "WITH RECURSIVE walked(folder) AS (
+                 SELECT (SELECT MIN(d.directory) FROM documents AS d
+                          WHERE d.directory {comparison} {bound})
+                 UNION ALL
+                 SELECT (SELECT MIN(d.directory) FROM documents AS d
+                          WHERE d.directory > walked.folder)
+                   FROM walked WHERE walked.folder IS NOT NULL
+                 LIMIT {rows}
+             )
+             SELECT walked.folder FROM walked WHERE walked.folder IS NOT NULL"
         ),
         binder.into_values(),
     )

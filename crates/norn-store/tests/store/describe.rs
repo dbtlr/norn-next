@@ -1,5 +1,5 @@
 //! The describe builder: what a page of facets answers, how it pages across
-//! kinds, and the plan and work bars its one statement is judged by.
+//! kinds, and the plan and work bars its two statements are judged by.
 //!
 //! The fixture declares one of every declared shape under its schema, and
 //! writes four documents whose frontmatter holds keys in every container:
@@ -18,12 +18,14 @@
 
 use std::sync::Arc;
 
-use crate::common::{DOCUMENT_PAYLOAD, Scratch, document, reads_of, write_documents};
+use crate::common::{
+    DOCUMENT_PAYLOAD, Scratch, document, path, reads_of, record_death, write_documents,
+};
 use crate::find::{failure_of, map, rows_of, string};
 use norn_store::{
-    ContentModel, DESCRIBE_STATEMENTS, DescribePlan, DescribeStatement, DescribeWork, Described,
-    FieldDeclaration, FrontmatterValue, PageRefusal, ReadStatement, Snapshot, SnapshotReader,
-    Store, TypedOrder, induced_failure,
+    Change, ContentModel, DESCRIBE_STATEMENTS, DescribePlan, DescribeStatement, DescribeWork,
+    Described, FieldDeclaration, FrontmatterValue, IncrementProvenance, PageRefusal, Provenance,
+    ReadStatement, Snapshot, SnapshotReader, Store, TypedOrder, induced_failure,
 };
 use norn_testkit::explain::{Access, PlanRow, QueryPlan};
 use norn_wire::{
@@ -691,6 +693,7 @@ fn statement_barred_by(statement: DescribeStatement) -> &'static str {
         DescribeStatement::ObservedFields => {
             "an_observed_field_page_walks_the_presence_index_key_by_key"
         }
+        DescribeStatement::Folders => "a_folder_page_walks_the_directory_index_folder_by_folder",
     }
 }
 
@@ -808,7 +811,7 @@ fn an_observed_field_page_walks_presence_index_reads_no_payload_and_declared_is_
     let steps = |work: DescribeWork| (work.full_scan_steps, work.sorts, work.vm_steps);
     let declared_kinds: Vec<FacetKind> = FacetKind::ALL
         .into_iter()
-        .filter(|kind| *kind != FacetKind::ObservedField)
+        .filter(|kind| *kind != FacetKind::ObservedField && *kind != FacetKind::Folder)
         .collect();
     let declared_plans = describing_store.plans(&describing().with_facets(declared_kinds.clone()));
     assert!(
@@ -898,4 +901,318 @@ fn an_observed_field_pages_work_follows_the_keys_it_pages() {
 
     large.drop_index("document_fields_presence");
     failure_of("document_fields_presence dropped", || judge(&small, &large));
+}
+
+// ---- the folder inventory ----
+
+fn folders_only() -> DescribeParams {
+    describing().with_facets([FacetKind::Folder])
+}
+
+fn folder_names(facets: &[Facet]) -> Vec<String> {
+    facets
+        .iter()
+        .map(|facet| match facet {
+            Facet::Folder { path, .. } => path.clone(),
+            other => panic!("a folder page held {other:?}"),
+        })
+        .collect()
+}
+
+impl Describing {
+    /// A store pinned under the fixture's schema holding a document at each of
+    /// `documents` and a name-only vault file at each of `files`.
+    fn holding(label: &str, documents: &[&str], files: &[&str]) -> Self {
+        let scratch = Scratch::new(label);
+        let mut store = scratch.open();
+        store
+            .begin_request()
+            .pin_vault_schema(DESCRIBE_SCHEMA.as_bytes(), DESCRIBE_SCHEMA)
+            .expect("pinning the fixture's schema");
+        let declared = declared();
+        let written: Vec<_> = documents
+            .iter()
+            .map(|at| {
+                document(at, &format!("hash-{at}"), "a body\n").with_frontmatter(None, &declared)
+            })
+            .collect();
+        write_documents(&mut store.begin_request(), &written);
+        store
+            .begin_request()
+            .apply_increment(
+                IncrementProvenance::Derived,
+                files
+                    .iter()
+                    .map(|at| Change::FileBirth { path: path(at) })
+                    .collect::<Vec<_>>(),
+                &[],
+                &declared,
+            )
+            .expect("admitting vault files");
+        Self::reading(scratch, store, declared)
+    }
+
+    /// Every folder, read `size` at a time until no page continues.
+    fn folders_paged(&self, size: u32) -> Vec<String> {
+        let mut seen = Vec::new();
+        let mut params = folders_only().with_limit(size);
+        loop {
+            let page = self.describe(&params);
+            assert!(page.facets.len() <= size as usize);
+            seen.extend(folder_names(&page.facets));
+            match page.next {
+                Some(next) => params = params.with_after(next),
+                None => return seen,
+            }
+        }
+    }
+}
+
+/// The folders the fixture's notes stand directly in, in byte order: `.` is
+/// the root, `a-b` precedes `a/b/c` because `-` sorts before `/`, and `d`,
+/// `d/e` and `a/b` are no folders because their notes stand only beneath
+/// them.
+const FOLDERS: [&str; 6] = [".", "a", "a-b", "a/b/c", "d/e/f", "z"];
+
+fn folder_fixture(label: &str) -> Describing {
+    Describing::holding(
+        label,
+        &[
+            "root.md",
+            "a/x.md",
+            "a/y.md",
+            "a-b/z.md",
+            "a/b/c/deep.md",
+            "d/e/f/g.md",
+            "d/e/f/h.md",
+            "z/last.md",
+        ],
+        // Attachment-only folders: media holds a picture, and `a/b` a file
+        // beside its descendants' notes.
+        &["media/pic.png", "a/b/chart.png"],
+    )
+}
+
+/// **A folder is observed from the documents that stand directly in it**: the
+/// root as `.`, each folder once however many notes it holds, in byte order,
+/// and none for a folder that holds only attachments, notes only beneath it,
+/// or nothing.
+#[test]
+fn folders_are_the_directories_that_directly_hold_notes() {
+    let folders = folder_fixture("describe-folders");
+    let answered = folders.describe(&folders_only());
+    assert_eq!(folder_names(&answered.facets), FOLDERS);
+    assert_eq!(answered.next, None);
+    assert_eq!(
+        answered.facets[3].cursor_key(),
+        CursorKey::facet(FacetKind::Folder, "a/b/c")
+    );
+}
+
+/// **The folder inventory is opt-in**: a request naming no kind, and one
+/// naming every other kind, answer no folder.
+#[test]
+fn an_ordinary_describe_reports_no_folder() {
+    let folders = folder_fixture("describe-folders-optin");
+    for params in [
+        describing(),
+        describing().with_facets([FacetKind::ObservedField]),
+    ] {
+        let answered = folders.describe(&params);
+        assert!(
+            answered
+                .facets
+                .iter()
+                .all(|facet| facet.kind() != FacetKind::Folder),
+            "{params:?}"
+        );
+    }
+    let ordinary = folders.describe(&describing());
+    assert_eq!(ordinary.work.statements, 1, "one observed-field statement");
+    // Naming it with another kind answers both, in code order.
+    let both =
+        folders.facets(&describing().with_facets([FacetKind::Folder, FacetKind::ObservedField]));
+    assert!(
+        both.iter()
+            .position(|facet| facet.kind() == FacetKind::Folder)
+            .unwrap()
+            < both
+                .iter()
+                .position(|facet| facet.kind() == FacetKind::ObservedField)
+                .unwrap_or(usize::MAX)
+    );
+}
+
+/// **Pages concatenate to the whole inventory at every size**, including a
+/// size the folders divide into exactly, one past them, and a continuation
+/// from the last folder, which is an empty final page.
+#[test]
+fn folder_pages_concatenate_to_the_inventory_at_every_page_size() {
+    let folders = folder_fixture("describe-folders-paging");
+    for size in 1..=(FOLDERS.len() as u32 + 1) {
+        assert_eq!(folders.folders_paged(size), FOLDERS, "page size {size}");
+    }
+    // An exact multiple names no next page past the last folder.
+    let exact = folders.describe(&folders_only().with_limit(FOLDERS.len() as u32));
+    assert_eq!(exact.next, None);
+    // A cursor at the last folder continues into an empty page.
+    let last = Cursor::new(
+        folders.describe(&folders_only()).snapshot,
+        CursorKey::facet(FacetKind::Folder, "z"),
+    );
+    let past = folders.describe(&folders_only().with_limit(2).with_after(last));
+    assert_eq!(past.facets, Vec::new());
+    assert_eq!(past.next, None);
+}
+
+/// **Deleting a folder's last note drops it, and a note elsewhere in the folder
+/// keeps it**; a note written into a new folder adds it.
+#[test]
+fn the_last_note_leaving_a_folder_removes_it() {
+    let mut folders = folder_fixture("describe-folders-last");
+    record_death(
+        &mut folders.store.begin_request(),
+        &path("z/last.md"),
+        Provenance::WatcherRemoval,
+    );
+    record_death(
+        &mut folders.store.begin_request(),
+        &path("d/e/f/g.md"),
+        Provenance::WatcherRemoval,
+    );
+    assert_eq!(
+        folders.folders_paged(100),
+        [".", "a", "a-b", "a/b/c", "d/e/f"]
+    );
+    record_death(
+        &mut folders.store.begin_request(),
+        &path("d/e/f/h.md"),
+        Provenance::WatcherRemoval,
+    );
+    let declared = declared();
+    write_documents(
+        &mut folders.store.begin_request(),
+        &[document("n/new.md", "hash-new", "a body\n").with_frontmatter(None, &declared)],
+    );
+    assert_eq!(folders.folders_paged(100), [".", "a", "a-b", "a/b/c", "n"]);
+}
+
+/// Judge a folder page: the documents table read only through the directory
+/// index, by `directory>?` seeks, never end to end and nothing sorted.
+fn judge_folders(page: &QueryPlan) {
+    page.assert_no_full_scan_of("documents");
+    page.assert_no_temp_btree();
+    page.assert_searches_through("documents", Access::Index("documents_directory"));
+    rows_of(page, "d").assert_search_constraint("documents", "(directory>?)");
+}
+
+/// **A folder page walks the directory index folder by folder**, and what it
+/// costs follows the folders it pages, not the notes in them.
+///
+/// Controls: a plan seeking by equality fails; the index dropped fails.
+#[test]
+fn a_folder_page_walks_the_directory_index_folder_by_folder() {
+    let mut folders = folder_fixture("describe-folders-plan");
+    let first = plans_of(
+        &folders.plans(&folders_only().with_limit(2)),
+        DescribeStatement::Folders,
+    );
+    assert_eq!(first.len(), 1);
+    judge_folders(&first[0]);
+    for emitted in folders.plans(&folders_only()) {
+        reads_of(&emitted.plan).assert_reads_none_of(DOCUMENT_PAYLOAD);
+    }
+    let by_equality = rewritten(&first[0], |detail| {
+        detail.replace("(directory>?)", "(directory=?)")
+    });
+    failure_of("a walk that seeks one directory and stops", || {
+        judge_folders(&by_equality)
+    });
+    folders.drop_index("documents_directory");
+    let dropped = plans_of(
+        &folders.plans(&folders_only().with_limit(2)),
+        DescribeStatement::Folders,
+    );
+    failure_of("documents_directory dropped", || judge_folders(&dropped[0]));
+}
+
+/// **A folder page's work is the same over a store with many notes in each
+/// folder as over one with a note in each**, and a larger page reads more.
+#[test]
+fn a_folder_pages_work_follows_the_folders_it_pages() {
+    let sparse: Vec<String> = (0..20).map(|at| format!("f{at:02}/n.md")).collect();
+    let dense: Vec<String> = (0..20)
+        .flat_map(|at| (0..40).map(move |note| format!("f{at:02}/n{note:03}.md")))
+        .collect();
+    fn paths(all: &[String]) -> Vec<&str> {
+        all.iter().map(String::as_str).collect()
+    }
+    let small = Describing::holding("describe-folders-sparse", &paths(&sparse), &[]);
+    let large = Describing::holding("describe-folders-dense", &paths(&dense), &[]);
+    for size in [1, 5, 10] {
+        let page = folders_only().with_limit(size);
+        let (small, large) = (small.describe(&page).work, large.describe(&page).work);
+        assert_eq!(small, large, "page size {size}");
+        assert_eq!(large.full_scan_steps, 0);
+        assert_eq!(large.sorts, 0);
+    }
+    assert!(
+        large.describe(&folders_only().with_limit(10)).work.vm_steps
+            > large.describe(&folders_only().with_limit(2)).work.vm_steps
+    );
+}
+
+/// Measurement, not a bar: the warm cost of a folder page of 100 over stores
+/// holding the same folders with few and with many notes each, and over more
+/// folders. Run with
+/// `cargo test --release -p norn-store --test store folder_page_timing -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement: prints warm timings and logical work of a folder page"]
+#[allow(
+    clippy::disallowed_macros,
+    reason = "a measurement report is the output of this case"
+)]
+fn folder_page_timing_report() {
+    for (folders, per_folder) in [(200_usize, 5_usize), (200, 250), (2_000, 25)] {
+        let scratch = Scratch::new(&format!("describe-folders-timing-{folders}-{per_folder}"));
+        let mut store = scratch.open();
+        store
+            .begin_request()
+            .pin_vault_schema(DESCRIBE_SCHEMA.as_bytes(), DESCRIBE_SCHEMA)
+            .expect("pinning the fixture's schema");
+        let declared = declared();
+        for chunk in 0..folders.div_ceil(50) {
+            let written: Vec<_> = (chunk * 50..((chunk + 1) * 50).min(folders))
+                .flat_map(|folder| {
+                    let declared = &declared;
+                    (0..per_folder).map(move |note| {
+                        let at = format!("f{folder:05}/n{note:04}.md");
+                        document(&at, &format!("hash-{at}"), "a body\n")
+                            .with_frontmatter(None, declared)
+                    })
+                })
+                .collect();
+            write_documents(&mut store.begin_request(), &written);
+        }
+        let describing_store = Describing::reading(scratch, store, declared);
+        let params = folders_only().with_limit(100);
+        let first = describing_store.describe(&params);
+        assert_eq!(first.facets.len(), 100);
+        let runs = 300;
+        let started = std::time::Instant::now();
+        for _ in 0..runs {
+            let _ = describing_store.describe(&params);
+        }
+        let per_page = started.elapsed() / runs;
+        println!(
+            "folders={folders} notes/folder={per_folder} documents={}: page of 100 in {per_page:?}; \
+             statements={} facets_read={} vm_steps={} full_scan_steps={} sorts={}",
+            folders * per_folder,
+            first.work.statements,
+            first.work.facets_read,
+            first.work.vm_steps,
+            first.work.full_scan_steps,
+            first.work.sorts,
+        );
+    }
 }

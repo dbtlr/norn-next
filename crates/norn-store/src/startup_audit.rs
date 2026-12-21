@@ -29,7 +29,7 @@ const COLUMNS: &[(&str, &str)] = &[
     ),
     (
         "documents",
-        "id path suffix_key path_key admitting_segments validation_exempt content_hash byte_length body body_hash body_offset frontmatter frontmatter_projection_hash frontmatter_diagnostic_count generation derived_at",
+        "id path suffix_key path_key admitting_segments validation_exempt content_hash byte_length body body_hash body_offset frontmatter frontmatter_projection_hash frontmatter_diagnostic_count generation derived_at directory",
     ),
     (
         "vault_files",
