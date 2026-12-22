@@ -7,7 +7,7 @@ use norn_db::rusqlite::types::Value;
 use norn_wire::{OnDay, Pattern, Predicate, RequestPart, Unsatisfied, fold_tag};
 
 use super::advisory::{Compared, DateComparison};
-use super::filter::{Filter, Found, PathPart, ReadFilter};
+use super::filter::{Filter, Found, MERGED_SOURCE_VALUES, PathPart, ReadFilter, tag_tree_values};
 use super::naming::Naming;
 use super::run::StatementFailure;
 use super::{
@@ -17,7 +17,8 @@ use super::{
 use crate::error::{self, StoreError};
 use crate::fields::{ContentModel, TextPlace};
 use crate::find::{
-    FindStatement, compose_bare_directory, compose_known_key, compose_match_probe, compose_universe,
+    FindStatement, compose_bare_directory, compose_known_key, compose_match_probe,
+    compose_tag_descendants, compose_universe,
 };
 use crate::json::{FrontmatterValue, canonical_json};
 use crate::link::keys_naming;
@@ -244,7 +245,8 @@ impl Snapshot {
     /// report that it matches nothing.
     ///
     /// Only a finding part reads the fingerprint, only a path part with no
-    /// wildcard probes whether it names a bare directory, and only a match
+    /// wildcard probes whether it names a bare directory, only a tag part reads
+    /// the tags nested under it, and only a match
     /// part probes whether the full-text engine parses its query: the other
     /// parts bind nothing the snapshot has to be asked for.
     pub(crate) fn compile_predicate(
@@ -477,7 +479,12 @@ impl Snapshot {
                     ),
                 }
             }
-            Predicate::Tag { name, .. } => filter(ReadFilter::Tag, vec![text(&fold_tag(name))]),
+            Predicate::Tag { name, .. } => {
+                Ok(Part::Filter(self.tag_tree(&fold_tag(name), lookups)?))
+            }
+            Predicate::TagExact { name, .. } => {
+                filter(ReadFilter::Tag, vec![text(&fold_tag(name))])
+            }
             Predicate::HasFinding { kind, .. } => filter(
                 ReadFilter::Finding,
                 // A finding recorded under no schema is stamped with the
@@ -491,6 +498,44 @@ impl Snapshot {
                 part: RequestPart::unknown("a predicate"),
             }),
         }
+    }
+
+    /// The filter keeping the documents that carry the tag folding to `name` or
+    /// one nested under it: a [`ReadFilter::Tag`] where one
+    /// [`FindStatement::TagDescendants`] finds none nested, so such a tag costs
+    /// that seek beside its complete match, and otherwise a
+    /// [`ReadFilter::TagTree`]. An empty name is no tag, so none nests under it.
+    fn tag_tree(&self, name: &str, lookups: &mut Lookups) -> Result<Filter, StoreError> {
+        const OPERATION: &str = "reading the tags nested under a tag";
+        let values = tag_tree_values(name);
+        let nested: Vec<Value> = if name.is_empty() {
+            Vec::new()
+        } else {
+            let [_, above, below] = values.clone();
+            // With the tag itself, one name past the most a source merges.
+            let composed = compose_tag_descendants(above, below, MERGED_SOURCE_VALUES);
+            self.run_statement(
+                &mut lookups.ran,
+                Ran::new(FindStatement::TagDescendants, composed),
+                |row| row.get(0),
+            )
+            .map_err(|problem| error::sql(OPERATION, problem))?
+        };
+        let [named, ..] = values.clone();
+        let (shape, values, members) = match nested.len() {
+            0 => (ReadFilter::Tag, vec![named], Vec::new()),
+            MERGED_SOURCE_VALUES.. => (ReadFilter::TagTree, values.to_vec(), Vec::new()),
+            _ => {
+                let names = [named].into_iter().chain(nested).collect();
+                (ReadFilter::TagTree, values.to_vec(), names)
+            }
+        };
+        Ok(Filter::Bound {
+            shape,
+            values,
+            members,
+            found: Found::default(),
+        })
     }
 
     /// Probe `query` against the full-text index: whether it fails to parse,

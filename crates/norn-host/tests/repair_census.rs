@@ -233,11 +233,12 @@ fn parted_name(at: usize) -> String {
 
 /// The documents the census arranges beneath [`FOLDER`] beside
 /// [`DOCUMENTS`]: [`NOISE`] tasks under `n/`, each with `zz_m` its own name,
-/// `zz_d` a time on [`NOISE_DAY`], the tag `census`, the key `noted`, the word `noiseword` and a link to
+/// `zz_d` a time on [`NOISE_DAY`], the tags `census`, `drift`, `drift/on` and one of
+/// its own under `noise`, the key `noted`, the word `noiseword` and a link to
 /// `t/noise`; [`PARTED`] tasks under `p/`, each with `zz_n` its own name,
 /// `zz_r` counting down from `r99`, and for each row of [`KEPT`] that keeps
 /// it, that row's day among `zz_d`'s, that row's word among `zz_w`'s and in its
-/// body and a link to that row's target, the first two holding `zz_two` as well
+/// body, eight tags of its own nested under that word and a link to that row's target, the first two holding `zz_two` as well
 /// and the first [`PASSED`] the word `passed` in `zz_w`;
 /// and the targets.
 fn arranged_documents() -> Vec<(String, String)> {
@@ -250,7 +251,8 @@ fn arranged_documents() -> Vec<(String, String)> {
                 format!("n/{}.md", noise_name(at)),
                 task(
                     &format!(
-                        "zz_m: {}\nzz_d: {NOISE_DAY}T09:00:00Z\ntags: [census]\nnoted: yes\n",
+                        "zz_m: {}\nzz_d: {NOISE_DAY}T09:00:00Z\ntags: [census, drift, drift/on, noise/{}]\nnoted: yes\n",
+                        noise_name(at),
                         noise_name(at)
                     ),
                     "noiseword [[zz-repair/t/noise]]",
@@ -270,6 +272,15 @@ fn arranged_documents() -> Vec<(String, String)> {
             .map(|(_, _, word)| *word)
             .chain((at < PASSED).then_some("passed"))
             .collect();
+        // Eight each, so the row keeping two still has more names than a source
+        // merges.
+        let tags: Vec<String> = KEPT
+            .iter()
+            .filter(|(_, kept, _)| at < *kept)
+            .flat_map(|(_, _, word)| {
+                (0..8).map(move |tag| format!("{word}/{}-{tag}", parted_name(at)))
+            })
+            .collect();
         let days: Vec<String> = KEPT
             .iter()
             .enumerate()
@@ -280,11 +291,12 @@ fn arranged_documents() -> Vec<(String, String)> {
             format!("p/{}.md", parted_name(at)),
             task(
                 &format!(
-                    "zz_n: {}\nzz_r: r{:02}\nzz_d: [{}]\nzz_w: [{}]\n{}",
+                    "zz_n: {}\nzz_r: r{:02}\nzz_d: [{}]\nzz_w: [{}]\ntags: [{}]\n{}",
                     parted_name(at),
                     99 - at,
                     days.join(", "),
                     words.join(", "),
+                    tags.join(", "),
                     if at < 2 { "zz_two: two\n" } else { "" }
                 ),
                 &body.join(" "),
@@ -695,7 +707,8 @@ enum Reach {
     FirstCount,
     /// The batch walks two rounds of its budget, each short of a finding the
     /// part keeps, and the count after the second finds the part within the
-    /// ceiling, which drives the rest of the batch from what it matched.
+    /// ceiling, which drives the rest of the batch from what it matched. A tag
+    /// tree past the ceiling drives so too, one round later.
     RoundsThenMatched,
     /// The batch walks two rounds to the ceiling and no count finds the part
     /// within it, so the batch walks on unbounded.
@@ -817,6 +830,11 @@ fn every_part() -> (Vec<Part>, [usize; 2]) {
             reach: Reach::Ordered,
         },
         Part {
+            shape: ReadFilter::TagTree,
+            part: Predicate::tag("drift"),
+            reach: Reach::Ordered,
+        },
+        Part {
             shape: ReadFilter::Finding,
             part: Predicate::has_finding(FindingKind::Broken),
             reach: Reach::Ordered,
@@ -892,6 +910,15 @@ fn every_part() -> (Vec<Part>, [usize; 2]) {
                 part: Predicate::contains(key, end),
                 reach,
             },
+            Part {
+                shape: ReadFilter::TagTree,
+                part: Predicate::tag(word),
+                // Asked past the ceiling as well, so it drives there too.
+                reach: match reach {
+                    Reach::PastCeiling => Reach::RoundsThenMatched,
+                    reach => reach,
+                },
+            },
         ]);
     }
     parts.extend(
@@ -926,6 +953,7 @@ fn every_part() -> (Vec<Part>, [usize; 2]) {
                 ReadFilter::Contains(PartialText::Written),
                 Predicate::contains("zz_m", "n"),
             ),
+            (ReadFilter::TagTree, Predicate::tag("noise")),
         ]
         .map(|(shape, part)| Part {
             shape,
@@ -981,7 +1009,8 @@ fn repairs_over_every_arm(host: &attach::ServingHost, address: &VaultAddress) ->
     // Each shape is arranged under every drive the batch read takes for it,
     // as the store classes the shape: one keeping its documents in path
     // order drives from its source, a membership wider than a source merges
-    // takes every drive one keeping no path order does, and an excluding
+    // takes every drive one keeping no path order does, a tag tree of more names
+    // than it merges the same but the walk past the ceiling, and an excluding
     // part, a path part — which bounds the arms' seeks and is no document
     // part — and a resolution, which a repair does not apply, walk unasked.
     let unordered = [
@@ -998,6 +1027,12 @@ fn repairs_over_every_arm(host: &attach::ServingHost, address: &VaultAddress) ->
                 ReadFilter::PathGlob(_) | ReadFilter::Resolves(_) => vec![Reach::Unasked],
                 _ if shape.excludes() => vec![Reach::Unasked],
                 ReadFilter::Member(_) => [Reach::Ordered].into_iter().chain(unordered).collect(),
+                ReadFilter::TagTree => vec![
+                    Reach::Ordered,
+                    Reach::FirstCount,
+                    Reach::RoundsThenMatched,
+                    Reach::FilledInRound,
+                ],
                 _ if shape.is_path_ordered(false) => vec![Reach::Ordered],
                 _ => unordered.to_vec(),
             };

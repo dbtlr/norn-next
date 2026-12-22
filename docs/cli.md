@@ -192,7 +192,7 @@ that start with a hyphen, as in `--status=-draft`.
 
 Command and global options take precedence. Use `--eq tag:work` for a field
 named `tag`, `--eq on:VALUE` for a field named `on`, `--eq contains:x` for a
-field named `contains` (likewise `starts-with` and `ends-with`) and
+field named `contains` (likewise `starts-with`, `ends-with` and `tag-exact`) and
 `--eq fields:x` for the reserved name `fields`. Use `--where` for names
 containing a colon. Only `--where` reads brackets as a list.
 For `set` and `repair`, use explicit filters such as `--eq` and `--where`.
@@ -273,10 +273,24 @@ when the host is on another machine. It keeps the date of the first page: a
 from a request without `today` is refused with it (exit 2). A plan you reviewed
 changes the notes it lists, whatever the date is when you apply it.
 
-`--tag` matches a complete tag name, ignoring case. Omit the leading `#`.
-For a document tagged only `#Area/Work`, use `--tag area/work`. The parent
-filter `--tag area` misses that document, unlike
-[Obsidian’s nested tag search](https://help.obsidian.md/tags#Nested%20tags).
+`--tag` matches a tag and every tag nested under it, ignoring case, as
+[Obsidian’s nested tag search](https://help.obsidian.md/tags#Nested%20tags)
+does. Use `--tag-exact` for the complete name only. Omit the leading `#`.
+
+```sh
+norn --vault notes find --tag area
+norn --vault notes find --tag-exact area
+```
+
+`--tag area` finds notes tagged `#area`, `#Area/Work` or `#area/work/client`,
+but not `#area51` or `#subarea`. `--tag-exact area` finds only the notes tagged
+`#area`. Accents count, so `cafe` does not find `#café`. A note carrying several
+of the tags is listed and counted once, and `count --by tag` still groups by
+each complete tag. Over MCP, use the `tag` and `tag_exact` predicates.
+
+`set` and `repair` select notes the same way: `norn set --tag area` also changes
+notes tagged only `#area/work`. Use `--tag-exact area` to leave those out, and
+check the notes the preview lists before you approve it.
 
 Use `--col field:body` for a frontmatter field named `body`. The built-in
 `--col body` selects document text. When a body or nested collection is

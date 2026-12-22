@@ -52,5 +52,6 @@ mod resolution;
 mod resolve;
 mod search;
 mod stems;
+mod tag_tree;
 mod validate;
 mod verification;

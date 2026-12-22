@@ -227,8 +227,8 @@ pub(crate) use statement::{
     DocumentColumns, ListedRanges, SpellingRange, compose_bare_directory,
     compose_candidate_suffixes, compose_class_head, compose_class_total, compose_document_span,
     compose_documents, compose_finding_candidates, compose_finding_classes, compose_known_key,
-    compose_link_targets, compose_match_probe, compose_offset_spellings, compose_universe,
-    path_list, path_page_reach,
+    compose_link_targets, compose_match_probe, compose_offset_spellings, compose_tag_descendants,
+    compose_universe, path_list, path_page_reach,
 };
 pub use statement::{FIND_STATEMENTS, FindStatement, Nested, PageDirection};
 use statement::{Section, SectionStart, compose_page};

@@ -59,9 +59,10 @@ pub fn predicate(value: &Predicate) -> Boundary {
         | Predicate::EndsWith { .. }
         | Predicate::Contains { .. }
         | Predicate::Path { .. } => Boundary::Content,
-        Predicate::Tag { .. } | Predicate::LinksTo { .. } | Predicate::Resolves { .. } => {
-            Boundary::Structure
-        }
+        Predicate::Tag { .. }
+        | Predicate::TagExact { .. }
+        | Predicate::LinksTo { .. }
+        | Predicate::Resolves { .. } => Boundary::Structure,
         Predicate::HasFinding { .. } => Boundary::Relations,
         Predicate::Matches { .. } => Boundary::FullTextComplete,
         _ => Boundary::Ready,
@@ -198,6 +199,7 @@ fn every_shape_has_one_step() {
         ),
         (r#"{"op":"path","glob":"**"}"#, Boundary::Content),
         (r#"{"op":"tag","name":"x"}"#, Boundary::Structure),
+        (r#"{"op":"tag_exact","name":"x"}"#, Boundary::Structure),
         (r#"{"op":"links_to","target":"note"}"#, Boundary::Structure),
         (r#"{"op":"resolves","target":"note"}"#, Boundary::Structure),
         (

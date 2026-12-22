@@ -86,7 +86,7 @@ fn with_lab<'a>(command: &'a str, args: &'a [&'a str], tail: &'a [&'a str]) -> V
 #[test]
 fn every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared() {
     let (fixture, served, port, _bearer) = lab_host("opt-filters");
-    let cases: [(&[&str], &[&str]); 17] = [
+    let cases: [(&[&str], &[&str]); 18] = [
         (
             &["--eq", "status:draft"],
             &["archive/gamma.md", "projects/alpha.md"],
@@ -116,6 +116,7 @@ fn every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared() {
         (&["--matches", "release"], &["projects/alpha.md"]),
         (&["--path", "archive/**"], &["archive/gamma.md"]),
         (&["--tag", "work"], &["projects/alpha.md"]),
+        (&["--tag-exact", "work"], &["projects/alpha.md"]),
         (&["--links-to", "beta"], &["projects/alpha.md"]),
         (&["--resolves", "beta"], &["projects/beta.md"]),
         (&["--has-finding", "link/broken"], &["projects/alpha.md"]),
@@ -1134,6 +1135,7 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("matches", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
     ("path", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
     ("tag", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("tag-exact", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared", "a_tag_filter_keeps_one_set_of_notes_on_every_surface"]),
     ("links-to", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
     ("resolves", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
     ("has-finding", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),

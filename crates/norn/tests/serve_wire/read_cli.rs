@@ -10,6 +10,8 @@ mod count;
 mod on_day;
 #[path = "read_cli/partial_match.rs"]
 mod partial_match;
+#[path = "read_cli/tag_tree.rs"]
+mod tag_tree;
 #[path = "read_cli/validate.rs"]
 mod validate;
 

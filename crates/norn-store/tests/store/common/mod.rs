@@ -336,10 +336,22 @@ pub fn on_the_day() -> Predicate {
     Predicate::on("day", DAY.parse::<norn_wire::CalendarDay>().expect("a day"))
 }
 
+/// The tag `area` and one nested under it, so a part including the tags nested
+/// under `area` reaches a document carrying both twice.
+fn area_tags() -> Vec<TagFact> {
+    ["area", "Area/Work"]
+        .map(|name| TagFact {
+            name: name.to_string(),
+            source: TagSource::Body,
+            span: None,
+        })
+        .to_vec()
+}
+
 /// A document every driving part in [`driving_parts`] can narrow to by a fact
 /// no bulk document holds: `narrowed.md`, carrying the undeclared keys `noted`
-/// and `day`, a time on [`DAY`], the word `interloper` in its body, and a
-/// wikilink to `a`.
+/// and `day`, a time on [`DAY`], the word `interloper` in its body, a
+/// wikilink to `a`, and the tags `area` and `Area/Work`.
 pub fn narrowable() -> DocumentFacts {
     let mut facts = document("narrowed.md", "hash-narrowed", "the interloper\n").with_frontmatter(
         Some(FrontmatterValue::Map(vec![
@@ -354,6 +366,7 @@ pub fn narrowable() -> DocumentFacts {
         ])),
         &ContentModel::none(),
     );
+    facts.tags = area_tags();
     facts.links.push(LinkFact {
         field: None,
         family: LinkFamily::Wikilink,
@@ -426,6 +439,7 @@ pub fn driving_parts() -> Vec<(ReadFilter, Predicate)> {
             ReadFilter::Contains(PartialText::Written),
             Predicate::contains("noted", "e"),
         ),
+        (ReadFilter::TagTree, Predicate::tag("area")),
     ]
 }
 
@@ -446,8 +460,8 @@ pub fn assert_covers_every_driving_shape(table: &[(ReadFilter, Predicate)]) {
 
 /// A document at `at` every part of [`drained_parts`] admits: a `status` list
 /// holding `open` twice, the key `noted`, a `day` list holding two times on
-/// [`DAY`], and the tag `draft` written twice, in the body and in the
-/// frontmatter. So a part whose seek reaches a document
+/// [`DAY`], the tag `draft` written twice, in the body and in the
+/// frontmatter, and the tag `area` beside `Area/Work`. So a part whose seek reaches a document
 /// once per matching row reaches each of these twice.
 pub fn matched_by_every_part(at: &str, declared: &ContentModel) -> DocumentFacts {
     let open = || FrontmatterValue::String("open".to_string());
@@ -478,6 +492,7 @@ pub fn matched_by_every_part(at: &str, declared: &ContentModel) -> DocumentFacts
             span: None,
         });
     }
+    facts.tags.extend(area_tags());
     facts
 }
 
@@ -555,7 +570,8 @@ pub fn conjoined_parts(kind: FindingKind) -> Vec<Predicate> {
 
 /// Every selection a drain by cursor is judged under (NORN-390), each
 /// admitting every [`matched_by_every_part`] document, beside the shape of the
-/// part that drives it: an equality, a membership, a tag, a presence, a
+/// part that drives it: an equality, a membership, a tag alone and with the tags
+/// nested under it, a presence, a
 /// finding of `kind`, which the caller stands over each, a range, a
 /// full-text match, a day, a prefix, a suffix and a substring, which keep their
 /// documents in no page's order; an
@@ -577,6 +593,7 @@ pub fn drained_parts(kind: FindingKind) -> Vec<(ReadFilter, Vec<Predicate>)> {
             )],
         ),
         (ReadFilter::Tag, vec![Predicate::tag("draft")]),
+        (ReadFilter::TagTree, vec![Predicate::tag("area")]),
         (ReadFilter::Present, vec![Predicate::has("noted")]),
         (ReadFilter::Finding, vec![Predicate::has_finding(kind)]),
         (

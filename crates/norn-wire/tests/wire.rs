@@ -1969,6 +1969,7 @@ mod schema {
                     "links_to",
                     "resolves",
                     "tag",
+                    "tag_exact",
                     "has_finding",
                 ])
             );
@@ -3546,6 +3547,7 @@ mod round_trip {
             Predicate::links_to(target("glossary#Design")),
             Predicate::resolves(target("norn/glossary")),
             Predicate::tag("draft"),
+            Predicate::tag_exact("draft"),
             Predicate::has_finding(FindingKind::UndeclaredTag),
         ]
     }
@@ -7788,6 +7790,10 @@ mod round_trip {
             assert_eq!(
                 wire(&Predicate::tag("draft")),
                 r#"{"op":"tag","name":"draft"}"#
+            );
+            assert_eq!(
+                wire(&Predicate::tag_exact("draft")),
+                r#"{"op":"tag_exact","name":"draft"}"#
             );
         }
         // a_predicate_refuses_a_target_outside_the_grammar

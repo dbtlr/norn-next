@@ -1184,7 +1184,15 @@ fn tag_folding_and_first_occurrence_label_ordering() {
     assert_eq!(found("CAFÉ"), ["tags/f.md"]);
     assert_eq!(found("cafe"), ["tags/g.md"]);
     assert_eq!(found("AREA/work"), ["tags/h.md"]);
-    assert!(found("area").is_empty());
+    // A parent finds the tag nested under it, and the complete name does not.
+    assert_eq!(found("area"), ["tags/h.md"]);
+    let exact = |name: &str| {
+        counting_store
+            .count(&counting(Vec::new()).with_predicates([Predicate::tag_exact(name)]))
+            .tallies
+    };
+    assert_eq!(exact("area"), vec![tally(&[], 0)]);
+    assert_eq!(exact("AREA/work"), vec![tally(&[], 1)]);
 
     let by_tag = counting(vec![GroupKey::tag()]).with_limit(100);
     assert_eq!(
@@ -2944,6 +2952,7 @@ fn a_count_runs(statement: ReadStatement) -> bool {
                     | FindStatement::OffsetSpellings
                     | FindStatement::PartCeiling
                     | FindStatement::PartPass
+                    | FindStatement::TagDescendants
                     | FindStatement::DocumentSpan
             )
     )
