@@ -4,10 +4,14 @@
 
 use std::path::Path;
 
+use norn_host::{PendingApply, ReloadRefusal};
 use norn_testkit::process::Sandbox;
+use norn_testkit::wait::{Observed, wait_until};
 use norn_wire::{
-    DescribeParams, Facet, FacetKind, FieldShape, FieldType, FindParams, FindReport, FindingKind,
-    Predicate, Severity, ValidateParams, ValidateReport, VaultAddress, VaultName,
+    ApplyMode, ApplyReport, AuthoredValue, DescribeParams, ErrorEnvelope, Facet, FacetKind,
+    FieldChange, FieldShape, FieldType, FindParams, FindReport, FindingKind, Predicate, ReasonCode,
+    RepairParams, ResolvedPlan, SetParams, Severity, ValidateParams, ValidateReport, VaultAddress,
+    VaultName, WriteTarget,
 };
 
 use crate::attach;
@@ -320,4 +324,236 @@ fn a_find_equality_on_a_link_field_compares_by_the_link_key() {
             "zz-links/ok.md"
         ]
     );
+}
+
+/// `project` and `related` declared link fields beside a text field, and a
+/// rule whose finding a repair can fill.
+const COMPARING: &str = "\
+version: 1
+fields:
+  project: { type: link, shape: single }
+  related: { type: link, shape: list }
+  label: { type: text }
+rules:
+  tasks:
+    match: { frontmatter: { type: task } }
+    required:
+      status: { default: todo }
+";
+
+/// The same vault with `project` and `related` declared text.
+const AS_TEXT: &str = "\
+version: 1
+fields:
+  project: { type: text }
+  related: { type: text }
+  label: { type: text }
+";
+
+/// Notes whose links spell one target several ways. `projects/beta.md` is the
+/// one note `beta` and `projects/beta` both name.
+const SPELLED: &[(&str, &str)] = &[
+    ("projects/beta.md", "# H\n"),
+    (
+        "zz-bare/a.md",
+        "---\ntype: task\nproject: \"[[beta]]\"\nrelated: [\"[[beta]]\", \"[[gamma]]\"]\n\
+         label: beta\n---\n",
+    ),
+    (
+        "zz-bare/b.md",
+        "---\ntype: task\nproject: \"[[beta|B]]\"\nrelated: [\"[[projects/beta]]\"]\n\
+         label: \"[[beta]]\"\n---\n",
+    ),
+    (
+        "zz-bare/c.md",
+        "---\ntype: task\nproject: \"[[projects/beta]]\"\n---\n",
+    ),
+    (
+        "zz-bare/d.md",
+        "---\ntype: task\nproject: \"[[beta#H]]\"\n---\n",
+    ),
+];
+
+fn a_spelled_vault(label: &str) -> (Sandbox, attach::Vault, attach::ServingHost) {
+    let sandbox = Sandbox::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label).expect("a sandbox");
+    let vault = attach::Vault::generate(&sandbox.work_dir().join("attached"), "tiny").unmeasured();
+    std::fs::write(vault.path().join(".norn/schema.yaml"), COMPARING).expect("write the schema");
+    for (path, text) in SPELLED {
+        let at = vault.path().join(path);
+        std::fs::create_dir_all(at.parent().expect("a document's folder"))
+            .expect("create the document's folder");
+        std::fs::write(at, text).expect("write the document");
+    }
+    let host = vault.host();
+    (sandbox, vault, host)
+}
+
+/// The notes beneath `zz-bare/` that `part` selects, by their file stem.
+fn selected(host: &attach::ServingHost, vault: &attach::Vault, part: Predicate) -> Vec<String> {
+    let answered = host
+        .find(
+            &FindParams::new(address(vault.name()))
+                .with_predicates([Predicate::path("zz-bare/*"), part]),
+        )
+        .expect("an attached vault answers a find");
+    paths_of(&answered.answer.report)
+        .iter()
+        .map(|path| {
+            path.trim_start_matches("zz-bare/")
+                .trim_end_matches(".md")
+                .to_string()
+        })
+        .collect()
+}
+
+/// The equality, inequality and membership parts over `key` naming `value`.
+fn comparing(key: &str, value: &str) -> [Predicate; 3] {
+    [
+        Predicate::equal_to(key, value),
+        Predicate::not_equal_to(key, value),
+        Predicate::in_any(key, [value.to_string()]),
+    ]
+}
+
+#[test]
+fn a_bare_filter_value_on_a_link_field_selects_what_the_bracketed_one_does() {
+    let (_sandbox, vault, host) = a_spelled_vault("host-link-bare");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let found = |part| selected(&host, &vault, part);
+    for (key, bare, written, equal) in [
+        ("project", "beta", "[[beta]]", &["a", "b"][..]),
+        ("project", "beta|x", "[[beta]]", &["a", "b"]),
+        ("project", "beta#H", "[[beta#H]]", &["d"]),
+        ("project", "projects/beta", "[[projects/beta]]", &["c"]),
+        ("related", "beta", "[[beta]]", &["a"]),
+        ("related", "projects/beta", "[[projects/beta]]", &["b"]),
+    ] {
+        for (part, same) in comparing(key, bare)
+            .into_iter()
+            .zip(comparing(key, written))
+        {
+            assert_eq!(found(part.clone()), found(same), "{part:?}");
+        }
+        assert_eq!(found(Predicate::equal_to(key, bare)), equal, "{key} {bare}");
+    }
+    assert_eq!(
+        found(Predicate::not_equal_to("project", "beta")),
+        ["c", "d"]
+    );
+    assert_eq!(
+        found(Predicate::in_any(
+            "project",
+            ["beta".to_string(), "projects/beta".to_string()]
+        )),
+        ["a", "b", "c"]
+    );
+}
+
+#[test]
+fn a_text_field_keeps_a_bare_filter_value_literal() {
+    let (_sandbox, vault, host) = a_spelled_vault("host-link-literal");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let found = |part| selected(&host, &vault, part);
+    assert_eq!(found(Predicate::equal_to("label", "beta")), ["a"]);
+    assert_eq!(found(Predicate::equal_to("label", "[[beta]]")), ["b"]);
+}
+
+#[test]
+fn a_filter_value_that_names_no_link_is_refused() {
+    let (_sandbox, vault, host) = a_spelled_vault("host-link-malformed");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    for malformed in ["", "[[beta", "beta]]", "[[]]"] {
+        for part in comparing("project", malformed) {
+            let refused = host
+                .find(&FindParams::new(address(vault.name())).with_predicates([part.clone()]))
+                .expect_err("a value that names no link");
+            assert_eq!(
+                refused.code(),
+                &ReasonCode::VaultUnreadableBound,
+                "{part:?}"
+            );
+        }
+    }
+}
+
+/// Rewrite the vault's schema to `schema` and wait for the host to reload it.
+fn reloaded_under(host: &attach::ServingHost, vault: &attach::Vault, schema: &str) {
+    std::fs::write(vault.path().join(".norn/schema.yaml"), schema).expect("rewrite the schema");
+    wait_until(
+        "the reload to activate the rewritten schema",
+        attach::reload_budget(attach::READY_LIMIT),
+        || match host.reload(vault.name()) {
+            Ok(_) => Observed::Met(()),
+            Err(ReloadRefusal::Unavailable(standing)) => {
+                Observed::pending(format!("the entry stands at {standing:?}"))
+            }
+            Err(refused) => panic!("the reload was refused: {refused:?}"),
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+}
+
+#[test]
+fn a_filter_value_is_compared_as_the_reloaded_schema_declares_the_field() {
+    let (_sandbox, vault, host) = a_spelled_vault("host-link-reload");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let found = |value| selected(&host, &vault, Predicate::equal_to("project", value));
+    assert_eq!(found("beta"), ["a", "b"]);
+
+    reloaded_under(&host, &vault, AS_TEXT);
+    assert!(found("beta").is_empty());
+    assert_eq!(found("[[beta]]"), ["a"]);
+
+    reloaded_under(&host, &vault, COMPARING);
+    assert_eq!(found("beta"), ["a", "b"]);
+    assert_eq!(found("[[beta]]"), ["a", "b"]);
+}
+
+/// The plan a filtered write previewed.
+fn previewed(answered: Result<PendingApply, ErrorEnvelope>) -> ResolvedPlan {
+    let report = answered
+        .expect("a preview is answered")
+        .wait()
+        .expect("the verb previews")
+        .report;
+    match report {
+        ApplyReport::Previewed { plan, .. } => plan,
+        other => panic!("a preview answered {other:?}"),
+    }
+}
+
+fn written(plan: &ResolvedPlan) -> Vec<String> {
+    let mut paths: Vec<String> = plan
+        .transitions
+        .iter()
+        .map(|transition| transition.path.to_string())
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn a_filtered_write_previews_the_same_notes_for_either_spelling() {
+    let (_sandbox, vault, host) = a_spelled_vault("host-link-writes");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    for value in ["beta", "[[beta]]"] {
+        let set = previewed(host.set(SetParams::new(
+            address(vault.name()),
+            ApplyMode::Preview,
+            WriteTarget::matching([Predicate::equal_to("project", value)]),
+            vec![FieldChange::set("seen", AuthoredValue::string("yes"))],
+        )));
+        assert_eq!(written(&set), ["zz-bare/a.md", "zz-bare/b.md"], "{value}");
+        let repair = previewed(
+            host.repair(
+                RepairParams::new(address(vault.name()), ApplyMode::Preview)
+                    .with_predicates([Predicate::equal_to("project", value)]),
+            ),
+        );
+        assert_eq!(
+            written(&repair),
+            ["zz-bare/a.md", "zz-bare/b.md"],
+            "{value}"
+        );
+    }
 }

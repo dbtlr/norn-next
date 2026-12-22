@@ -241,6 +241,9 @@ fn parse_where(clause: &str) -> Result<Predicate, Error> {
         .filter(|(key, _)| !key.trim().is_empty())
         .ok_or_else(|| usage("Use --where KEY=VALUE."))?;
     let syntax = value.trim();
+    if is_wikilink(syntax) {
+        return Ok(Predicate::equal_to(key, syntax));
+    }
     if let Some(list) = syntax.strip_prefix('[') {
         let list = list.strip_suffix(']').ok_or_else(invalid_list)?;
         return Ok(Predicate::in_any(key, list_items(list)?));
@@ -252,6 +255,18 @@ fn parse_where(clause: &str) -> Result<Predicate, Error> {
         value.to_owned()
     };
     Ok(Predicate::equal_to(key, literal))
+}
+
+/// Whether a `--where` value is one wikilink, `[[…]]`, which is the value
+/// itself: a list holds no list, so the spelling is free to mean the link. A
+/// quoted word just inside the brackets is a list nested in a list, not a link.
+fn is_wikilink(syntax: &str) -> bool {
+    syntax
+        .strip_prefix("[[")
+        .and_then(|rest| rest.strip_suffix("]]"))
+        .is_some_and(|inner| {
+            !inner.is_empty() && !inner.contains(['[', ']']) && !inner.trim_start().starts_with('"')
+        })
 }
 
 fn list_items(mut list: &str) -> Result<Vec<String>, Error> {
@@ -657,6 +672,41 @@ pub(crate) mod tests {
                 Predicate::equal_to("label", " x=y "),
             ]
         );
+    }
+
+    #[test]
+    fn a_where_value_that_is_one_wikilink_is_the_link_rather_than_a_list() {
+        let filters = Filters {
+            clauses: words(&[
+                "project=[[beta]]",
+                "project= [[beta#h|x]] ",
+                r#"related=["[[a]]","[[b]]"]"#,
+                "related=[a,b]",
+            ]),
+            ..no_filters()
+        };
+        assert_eq!(
+            filters.predicates().unwrap(),
+            [
+                Predicate::equal_to("project", "[[beta]]"),
+                Predicate::equal_to("project", "[[beta#h|x]]"),
+                Predicate::in_any("related", ["[[a]]", "[[b]]"].map(str::to_owned)),
+                Predicate::in_any("related", ["a", "b"].map(str::to_owned)),
+            ]
+        );
+        for wrong in [
+            "[[]]",
+            "[[a],[b]]",
+            "[[[a]]]",
+            "[[a]],[[b]]",
+            r#"[["a","b"]]"#,
+        ] {
+            let filters = Filters {
+                clauses: vec![format!("related={wrong}")],
+                ..no_filters()
+            };
+            assert!(filters.predicates().is_err(), "{wrong}");
+        }
     }
 
     #[test]

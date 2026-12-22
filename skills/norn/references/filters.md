@@ -1,24 +1,25 @@
 # Choose filters and columns
 
-Every predicate must match. Use membership for alternatives.
+All predicates apply.
 
 ```sh
-norn find --vault notes --where 'status=[draft,review]' --col status --format json
+norn find --vault notes --where 'status=[draft,review]' --eq project:beta --col status --format json
 ```
 
 MCP · `find`
 
 ```json
-{"vault":{"by":"name","name":"notes"},"predicates":[{"op":"in","key":"status","values":["draft","review"]}],"columns":[{"col":"field","key":"status"}]}
+{"vault":{"by":"name","name":"notes"},"predicates":[{"op":"in","key":"status","values":["draft","review"]},{"op":"eq","key":"project","value":"beta"}],"columns":[{"col":"field","key":"status"}]}
 ```
 
-Continue the same query with `report.page.next` as `after` or `--cursor`.
+Pass `report.page.next` as `after` or `--cursor`.
 
-CLI `--type note` means `--eq type:note`, except on set and repair or for reserved names.
+`--type note` is `--eq type:note`; not on set, repair, reserved names.
 
-- Only `--where` reads lists. Double-quote items with commas. Use `--eq` for literal brackets.
-- `--on due:2026-12-21` matches dates written that day, offset ignored. `today` is the host's day, kept across pages.
-- `--missing FIELD` matches absent or null (blank), `--has FIELD` any value.
-- `--tag area/work` is the full vault tag, `--eq tag:work` a field.
-- `--links-to TARGET` finds backlinks. `--resolves TARGET` selects candidates, on find and set only.
-- Escape built-ins with `--col field:body` or MCP `{"col":"field","key":"body"}`.
+- Link fields: `beta` is `[[beta]]`, not `[[projects/beta]]`.
+- Only `--where` reads lists. Double-quote comma items. `--eq` keeps brackets.
+- `--on due:2026-12-21`: the written day. `today`: the host's.
+- `--missing`: absent or null. `--has`: a value.
+- `--tag area/work`: full tag; `--eq tag:work`: field.
+- `--links-to` resolves a target: all links. `--resolves` (find, set): candidates.
+- Escape: `--col field:body`, MCP `{"col":"field","key":"body"}`.

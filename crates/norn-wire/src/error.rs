@@ -525,10 +525,12 @@ pub enum ReasonCode {
     #[serde(rename = "vault/cursor-order-changed")]
     VaultCursorOrderChanged,
     /// `vault/unreadable-bound` — a value a comparing part names — an
-    /// equality, an inequality, a membership or a before/after bound — on a
-    /// key declared with a typed order does not read as that type, so it
-    /// names no place in the key's order. The detail is the key and the
-    /// value.
+    /// equality, an inequality, a membership or a before/after bound — does
+    /// not read as its key's declared type: on a key with a typed order it
+    /// names no place in that order, and on a key declared `link` an
+    /// equality, inequality or membership value names no link (a before/after
+    /// bound on a `link` key is compared as raw text and never refused). The
+    /// detail is the key and the value.
     #[serde(rename = "vault/unreadable-bound")]
     VaultUnreadableBound,
     /// `vault/plan-refused` — a check refused the apply before anything was
@@ -1131,7 +1133,7 @@ pub enum ErrorDetail {
     #[serde(rename = "vault/unreadable-bound")]
     #[non_exhaustive]
     UnreadableBound {
-        /// The key declared with the typed order the value was read against.
+        /// The key whose declared type the value was read against.
         key: String,
         /// The value that does not read as that key's declared type.
         value: String,
@@ -1558,8 +1560,8 @@ impl ErrorDetail {
         ErrorDetail::CursorOrderChanged { order }
     }
 
-    /// The detail of `vault/unreadable-bound`, for the `key` declared with
-    /// the typed order `value` does not read as.
+    /// The detail of `vault/unreadable-bound`, for the `key` whose declared
+    /// type `value` does not read as.
     pub fn unreadable_bound(key: impl Into<String>, value: impl Into<String>) -> Self {
         ErrorDetail::UnreadableBound {
             key: key.into(),
