@@ -633,7 +633,8 @@ fn control(
 
 impl Snapshot {
     /// A retained result is looked up before compiling against a newer schema.
-    /// A changed request returns None and follows ordinary tuple-position judgment.
+    /// A changed request returns None and follows ordinary tuple-position
+    /// judgment, which refuses a changed grouping.
     pub(super) fn resume_retained_count(
         &self,
         params: &CountParams,
@@ -1444,6 +1445,7 @@ impl Retained {
         let next = page.next.map(|last| {
             Cursor::retained_count(
                 self.origin.snapshot.clone(),
+                self.request.by.iter().cloned(),
                 last.group,
                 &self.id,
                 &self.digest,
@@ -1663,6 +1665,7 @@ mod tests {
                 );
             let cursor = Cursor::retained_count(
                 result.origin.snapshot.clone(),
+                base.by.iter().cloned(),
                 vec![None, None],
                 &result.id,
                 &result.digest,

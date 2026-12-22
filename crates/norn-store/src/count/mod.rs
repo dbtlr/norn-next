@@ -81,8 +81,9 @@
 //! A retained continuation keeps the original counts, typed normalizers,
 //! reports and advisories across document and schema changes. Its source is
 //! [`Counted::snapshot`] (`counted_at` on the wire); the host still acquires a
-//! current trusted reading for each request. Changed grouping or predicates
-//! detach the retained identity and use ordinary tuple-position judgment.
+//! current trusted reading for each request. Changed predicates detach the
+//! retained identity and use ordinary tuple-position judgment, which refuses a
+//! changed grouping ([`PageRefusal::CursorOtherGrouping`]).
 //!
 //! # A conjunction means what it means to a find
 //!
@@ -382,7 +383,8 @@ impl Snapshot {
         let (resume, moved) = match &params.after {
             None => (None, Vec::new()),
             Some(cursor) => {
-                let (at, moved) = self.judge_tally(cursor, &members, order, declared, lookups)?;
+                let (at, moved) =
+                    self.judge_tally(cursor, &params.by, &members, order, declared, lookups)?;
                 (Some(at), moved)
             }
         };
@@ -475,11 +477,12 @@ impl Snapshot {
         let next = next.map(|last| match &result_id {
             Some(id) => Cursor::retained_count(
                 snapshot.clone(),
+                params.by.iter().cloned(),
                 last.group,
                 id,
                 results::selection_digest(params),
             ),
-            None => Cursor::new(snapshot.clone(), last.cursor_key()),
+            None => Cursor::new(snapshot.clone(), last.cursor_key(&params.by)),
         });
         work.statements += self.counters().statements_executed() - started;
         Ok(Counted {
@@ -496,23 +499,35 @@ impl Snapshot {
     /// Judge the cursor a count continues: where it resumes — each member's
     /// sort key, `None` for `null` — and what moved since.
     ///
-    /// The cursor's reading is judged as a find's is, under the grouping's
-    /// order: typed where some member groups under a typed order. Its tuple is
-    /// read back member by member, a typed member's label as its typed sort
-    /// key, and a tuple of another width, or a label that is no place in its
-    /// member's order, names no position here.
+    /// A cursor minted under other keys than `by`, or the same keys in another
+    /// order, is refused naming both groupings: its tuple is a position among
+    /// that grouping's tallies alone. The cursor's reading is judged as a
+    /// find's is, under the grouping's order: typed where some member groups
+    /// under a typed order. Its tuple is read back member by member, a typed
+    /// member's label as its typed sort key, and a tuple of another width, or
+    /// a label that is no place in its member's order, names no position here.
     fn judge_tally(
         &self,
         cursor: &Cursor,
+        by: &[GroupKey],
         members: &[Member<'_>],
         order: Option<FieldOrder>,
         declared: &ContentModel,
         lookups: &mut Lookups,
     ) -> Result<(Vec<Option<String>>, Vec<Moved>), PageRefusal> {
         let not_taken = || PageRefusal::cursor_not_taken(cursor, PagedRows::Tally);
-        let CursorKey::Tally { group, .. } = cursor.key() else {
+        let CursorKey::Tally {
+            by: minted, group, ..
+        } = cursor.key()
+        else {
             return Err(not_taken());
         };
+        if minted != by {
+            return Err(PageRefusal::CursorOtherGrouping {
+                minted: minted.clone(),
+                asked: by.to_vec(),
+            });
+        }
         if group.len() != members.len() {
             return Err(not_taken());
         }

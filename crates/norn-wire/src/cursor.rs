@@ -99,6 +99,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::base64url;
 use crate::finding::FindingKind;
+use crate::read::count::GroupKey;
 use crate::read::find::Sort;
 use crate::read::get::CollectionSelector;
 use crate::read::search::RungSet;
@@ -298,9 +299,13 @@ pub enum CursorKey {
         /// The document's path.
         path: String,
     },
-    /// A tally row: the grouping tuple.
+    /// A tally row: the keys the page was grouped by, then the grouping tuple.
     #[non_exhaustive]
     Tally {
+        /// The keys the page was grouped by, in the grouping's own order. The
+        /// tuple is a position among the tallies of this grouping and of no
+        /// other, so a count grouped by any other keys refuses the cursor.
+        by: Vec<GroupKey>,
         /// The values the row is grouped by, in the grouping's own order, and
         /// `null` where the document carries no scalar value for that key —
         /// or, under a key declared with a typed order, no scalar that reads
@@ -396,9 +401,14 @@ impl CursorKey {
         }
     }
 
-    /// A tally row stopped at the grouping tuple `group`.
-    pub fn tally(group: impl IntoIterator<Item = Option<String>>) -> Self {
+    /// A tally row of a page grouped by `by`, stopped at the grouping tuple
+    /// `group`.
+    pub fn tally(
+        by: impl IntoIterator<Item = GroupKey>,
+        group: impl IntoIterator<Item = Option<String>>,
+    ) -> Self {
         CursorKey::Tally {
+            by: by.into_iter().collect(),
             group: group.into_iter().collect(),
         }
     }
@@ -753,13 +763,14 @@ impl Cursor {
     /// Continue an immutable count result, with its tuple position kept in the key.
     pub fn retained_count(
         snapshot: Snapshot,
+        by: impl IntoIterator<Item = GroupKey>,
         group: impl IntoIterator<Item = Option<String>>,
         id: impl Into<String>,
         binding: impl Into<String>,
     ) -> Self {
         Self {
             snapshot,
-            key: CursorKey::tally(group),
+            key: CursorKey::tally(by, group),
             retained_count: Some(RetainedCount {
                 id: id.into(),
                 binding: binding.into(),

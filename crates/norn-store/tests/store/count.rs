@@ -1384,7 +1384,7 @@ fn paged_drains_match_whole_results_across_null_empty_and_ungrouped() {
     let first = counting_store.count(&counting(vec![field("n")]).with_limit(2));
     assert_eq!(
         first.next.as_ref().map(Cursor::key),
-        Some(&CursorKey::tally([Some("3".to_string())]))
+        Some(&CursorKey::tally([field("n")], [Some("3".to_string())]))
     );
 
     // Ungrouped continuation answers empty.
@@ -1595,7 +1595,7 @@ fn unsatisfied_parts_unknown_keys_and_cursor_or_declaration_refusals() {
         }
     }
 
-    // Cursor refusals: wrong kind, wrong width, invalid typed value, raw-in-typed, schema change.
+    // Cursor refusals: wrong kind, a tuple of another width than its grouping, invalid typed value, raw-in-typed, schema change.
     let typed = counting(vec![field("n")]);
     let reading = counting_store.count(&typed).snapshot;
     let refused = |store: &Counting, params: &CountParams| {
@@ -1613,9 +1613,12 @@ fn unsatisfied_parts_unknown_keys_and_cursor_or_declaration_refusals() {
             ),
             PagedRows::Document,
         ),
-        (CursorKey::tally([None, None]), PagedRows::Tally),
         (
-            CursorKey::tally([Some("nine".to_string())]),
+            CursorKey::tally([field("n")], [None, None]),
+            PagedRows::Tally,
+        ),
+        (
+            CursorKey::tally([field("n")], [Some("nine".to_string())]),
             PagedRows::Tally,
         ),
     ] {
@@ -1641,13 +1644,16 @@ fn unsatisfied_parts_unknown_keys_and_cursor_or_declaration_refusals() {
             &counting_store,
             &typed.clone().with_after(Cursor::new(
                 raw_reading,
-                CursorKey::tally([Some("3".to_string())])
+                CursorKey::tally([field("n")], [Some("3".to_string())])
             ))
         ),
         PageRefusal::OrderChanged(_)
     ));
 
-    let cursor = Cursor::new(reading, CursorKey::tally([Some("3".to_string())]));
+    let cursor = Cursor::new(
+        reading,
+        CursorKey::tally([field("n")], [Some("3".to_string())]),
+    );
     counting_store
         .store
         .begin_request()
@@ -1666,6 +1672,71 @@ fn unsatisfied_parts_unknown_keys_and_cursor_or_declaration_refusals() {
     ));
 }
 
+/// A cursor continues only the ordered grouping its page was minted under: a
+/// count by any other keys refuses it, retained or not, and says how to start
+/// again.
+#[test]
+fn a_count_cursor_continues_only_the_grouping_it_was_minted_under() {
+    let store = Counting::new("count-cursor-grouping");
+    let next = |by: Vec<GroupKey>| {
+        store
+            .count(&counting(by).with_limit(1))
+            .next
+            .expect("a second group")
+    };
+    let single = next(vec![field("status")]);
+    assert_eq!(single.retained_count_id(), None);
+    let retained = next(vec![field("status"), field("aliases")]);
+    assert!(retained.retained_count_id().is_some());
+    let tags = next(vec![GroupKey::tag()]);
+
+    let by_status = "the field `status`";
+    let by_both = "the field `status`, then the field `aliases`";
+    for (cursor, by, minted, asked) in [
+        (&single, vec![GroupKey::tag()], by_status, "tags"),
+        (
+            &single,
+            vec![field("aliases")],
+            by_status,
+            "the field `aliases`",
+        ),
+        (
+            &single,
+            vec![field("status"), field("aliases")],
+            by_status,
+            by_both,
+        ),
+        (
+            &retained,
+            vec![field("aliases"), field("status")],
+            by_both,
+            "the field `aliases`, then the field `status`",
+        ),
+        (
+            &retained,
+            vec![field("status"), GroupKey::tag()],
+            by_both,
+            "the field `status`, then tags",
+        ),
+        (&retained, vec![field("status")], by_both, by_status),
+        (&single, Vec::new(), by_status, "nothing"),
+        (&tags, vec![field("tag")], "tags", "the field `tag`"),
+    ] {
+        let params = counting(by).with_after(cursor.clone());
+        let refused = match store.snapshot().count(&params, &declared()) {
+            Ok(counted) => panic!("{params:?} continued to {:?}", counted.tallies),
+            Err(refused) => refused,
+        };
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "the cursor continues a count grouped by {minted}, and the request groups by \
+                 {asked}; retry without the cursor to start again at the first page"
+            )
+        );
+    }
+}
+
 // ---- the plan bars ----
 
 impl Counting {
@@ -1681,7 +1752,10 @@ impl Counting {
         let reading = self.count(params).snapshot;
         params.clone().with_after(Cursor::new(
             reading,
-            CursorKey::tally(group.iter().map(|member| member.map(str::to_string))),
+            CursorKey::tally(
+                params.by.iter().cloned(),
+                group.iter().map(|member| member.map(str::to_string)),
+            ),
         ))
     }
 

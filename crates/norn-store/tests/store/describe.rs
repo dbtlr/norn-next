@@ -580,7 +580,7 @@ fn invalid_cursors_unpinned_declaration_and_zero_limit_are_refused() {
             PagedRows::Document,
         ),
         (
-            CursorKey::tally([Some("draft".to_string())]),
+            CursorKey::tally([norn_wire::GroupKey::tag()], [Some("draft".to_string())]),
             PagedRows::Tally,
         ),
     ] {

@@ -881,6 +881,7 @@ fn asked_amiss(refusal: PageRefusal) -> Result<String, PageRefusal> {
         PageRefusal::DeclarationNotPinned { .. }
         | PageRefusal::OrderChanged(_)
         | PageRefusal::CursorNotTaken { .. }
+        | PageRefusal::CursorOtherGrouping { .. }
         | PageRefusal::SummaryNotPaged
         | PageRefusal::UnknownRule { .. }
         | PageRefusal::CountCursorExpired
