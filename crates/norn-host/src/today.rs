@@ -66,9 +66,10 @@ macro_rules! selecting {
 
 selecting! {
     FindParams => PagedRows::Document, |_| true;
-    CountParams => PagedRows::Tally, |_| true;
-    SearchParams => PagedRows::Hit, |_| true;
     // A summary is not paged, and the store refuses its cursor as one.
+    CountParams => PagedRows::Tally, |params| !params.summary;
+    SearchParams => PagedRows::Hit, |_| true;
+    // A summary here as there.
     ValidateParams => PagedRows::Finding, |params| !params.summary;
     RepairParams => PagedRows::RepairDocument, |_| true;
 }
@@ -92,7 +93,10 @@ impl Continued for SearchReport {
 
 impl Continued for CountReport {
     fn next_mut(&mut self) -> Option<&mut Cursor> {
-        self.next.as_mut()
+        match self {
+            CountReport::Tallies(page) => page.next.as_mut(),
+            _ => None,
+        }
     }
 }
 

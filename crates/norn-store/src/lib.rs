@@ -51,7 +51,8 @@
 //!   through.
 //! - [`Snapshot::count`] — the count builder: a request's conjunction,
 //!   compiled as a find compiles it, and its grouping, answering a page of
-//!   tallies, the cursor the next page continues, and the parts it could not
+//!   tallies, or a summary of each key alone, the cursor the next page
+//!   continues, and the parts it could not
 //!   apply. [`Snapshot::count_plans`] explains what it ran, as
 //!   [`Snapshot::find_plans`] does for a find.
 //! - [`Snapshot::validate`] — the validate builder: the findings standing
@@ -179,7 +180,8 @@ pub use construction::{
 };
 pub use count::{
     COUNT_RESULT_STATEMENTS, COUNT_STATEMENTS, CountPlan, CountResultStatement,
-    CountRetentionPolicy, CountStatement, CountWork, Counted, GroupMember,
+    CountRetentionPolicy, CountStatement, CountWork, Counted, DEFAULT_SUMMARY_GROUPS, GroupMember,
+    STANDING_KEYS,
 };
 pub use counters::{DerivationCounters, SnapshotCounters, StorePerfCounters, perf_counters};
 pub use death_prune::{

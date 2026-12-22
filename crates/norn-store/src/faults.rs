@@ -94,6 +94,11 @@ pub mod induced_failure {
     pub fn before_next_result_population(hook: impl FnOnce() + 'static) {
         super::RESULT_POPULATION_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     }
+    /// Arrange one interleaving after a count summary has read its total and
+    /// before it reads its first key's groups.
+    pub fn before_next_summary_groups(hook: impl FnOnce() + 'static) {
+        super::SUMMARY_GROUPS_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
     use std::sync::atomic::Ordering;
 
     use norn_db::EmittedPlan;
@@ -509,6 +514,7 @@ thread_local! {
     static RESULT_PAGE_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESULT_PAGE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static RESULT_POPULATION_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static SUMMARY_GROUPS_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 pub(crate) fn result_page_failure() -> Option<rusqlite::Error> {
     RESULT_PAGE_BUSY
@@ -522,6 +528,12 @@ pub(crate) fn result_page_failure() -> Option<rusqlite::Error> {
 }
 pub(crate) fn before_result_page() {
     let hook = RESULT_PAGE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+pub(crate) fn before_summary_groups() {
+    let hook = SUMMARY_GROUPS_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }

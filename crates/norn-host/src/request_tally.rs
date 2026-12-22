@@ -318,7 +318,8 @@ mod tests {
         // A cursor of a grouping by one key continues no grouping by two.
         let by_status = CountParams::new(address).with_by([GroupKey::field("status")]);
         let first = host.count(&by_status.clone().with_limit(1)).unwrap().answer;
-        let cursor = first.report.next.clone().expect("a second group");
+        let page = first.report.page().expect("a page of tallies");
+        let cursor = page.next.clone().expect("a second group");
         let count = by_status
             .with_by([GroupKey::field("status"), GroupKey::tag()])
             .with_after(cursor);

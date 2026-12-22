@@ -1,4 +1,5 @@
-//! Process-native memory and descriptor prices for immutable count results.
+//! Process-native memory and descriptor prices for immutable count results,
+//! and the memory a count summary streams its groups in.
 //! Fixture generation belongs to the parent; SQLite allocations belong to the child.
 
 use std::path::Path;
@@ -10,13 +11,14 @@ use norn_store::{
     IncrementProvenance, PageRefusal, SnapshotReader, Store, StoredPathOrder,
 };
 use norn_testkit::process::{Run, Sandbox, open_fd_count};
-use norn_wire::{CountParams, GroupKey, VaultAddress, VaultName};
+use norn_wire::{CountParams, GroupKey, Predicate, VaultAddress, VaultName};
 
 mod baselines;
 
 const DATABASE_ENV: &str = "NORN_COUNT_RESOURCE_DATABASE";
 const SIZE_ENV: &str = "NORN_COUNT_RESOURCE_DOCUMENTS";
 const CASE: &str = "retained_results_bound_native_memory_and_price_their_descriptors";
+const SUMMARY_CASE: &str = "a_summary_holds_the_groups_it_shows_however_many_there_are";
 
 fn model() -> ContentModel {
     ContentModel::none()
@@ -133,14 +135,9 @@ fn child(path: &Path, size: usize) {
     println!("count-resource rows={rows} fd_delta={retained_fds} vm_steps={vm_steps}");
 }
 
-#[test]
-#[ignore = "memory-lane case: isolated native SQLite memory and descriptor pair"]
-fn retained_results_bound_native_memory_and_price_their_descriptors() {
-    if let Some(path) = std::env::var_os(DATABASE_ENV) {
-        let size = std::env::var(SIZE_ENV).unwrap().parse().unwrap();
-        child(Path::new(&path), size);
-        return;
-    }
+/// The peak resident bytes of `case`'s child over a fixture of 512 and of 4096
+/// documents, each below the ceiling and reporting what `reports` names.
+fn peaks_of(case: &str, reports: impl Fn(usize) -> String) -> Vec<u64> {
     let mut peaks = Vec::new();
     for size in [512, 4096] {
         let sandbox =
@@ -153,7 +150,7 @@ fn retained_results_bound_native_memory_and_price_their_descriptors() {
         let outcome = Run::new(&sandbox, &executable)
             .args([
                 "--exact",
-                CASE,
+                case,
                 "--ignored",
                 "--nocapture",
                 "--test-threads=1",
@@ -166,20 +163,77 @@ fn retained_results_bound_native_memory_and_price_their_descriptors() {
         outcome.assert_success();
         assert!(!outcome.stdout_truncated);
         assert!(
-            outcome
-                .stdout_text()
-                .contains(&format!("count-resource rows={size} fd_delta=1 vm_steps="))
+            outcome.stdout_text().contains(&reports(size)),
+            "{}",
+            outcome.stdout_text()
         );
         eprintln!(
-            "retained count at {size}: peak_rss_bytes={}, {}",
+            "{case} at {size}: peak_rss_bytes={}, {}",
             outcome.peak_rss_bytes,
             outcome.stdout_text()
         );
         assert!(outcome.peak_rss_bytes <= baselines::MEMORY_CEILING);
         peaks.push(outcome.peak_rss_bytes);
     }
+    peaks
+}
+
+#[test]
+#[ignore = "memory-lane case: isolated native SQLite memory and descriptor pair"]
+fn retained_results_bound_native_memory_and_price_their_descriptors() {
+    if let Some(path) = std::env::var_os(DATABASE_ENV) {
+        let size = std::env::var(SIZE_ENV).unwrap().parse().unwrap();
+        child(Path::new(&path), size);
+        return;
+    }
+    let peaks = peaks_of(CASE, |size| {
+        format!("count-resource rows={size} fd_delta=1 vm_steps=")
+    });
     assert!(
         peaks[1] <= peaks[0] + baselines::MEMORY_GROWTH,
         "native result memory followed result size: {peaks:?}"
+    );
+}
+
+/// Summarise a field holding one group a document, walked off its index and
+/// driven from the documents a part matched.
+#[allow(clippy::disallowed_macros)] // Machine-consumed child report.
+fn summary_child(path: &Path, size: usize) {
+    let store = Store::open(path, StoredPathOrder::Sensitive, DerivationVersion::new(1))
+        .expect("source store");
+    let budget = norn_store::ReadBudget::new(norn_store::ReadBudgetPolicy::default());
+    let reader = Arc::new(store.reader_pool(&budget));
+    for predicates in [Vec::new(), vec![Predicate::has("n")]] {
+        let request = params()
+            .with_by([GroupKey::field("status")])
+            .with_predicates(predicates)
+            .summarized();
+        let counted = snapshot(&reader)
+            .count(&request, &model())
+            .expect("a summary");
+        assert_eq!(counted.work.tallies_read, size as u64);
+        let summary = counted.summary.expect("the summary asked for");
+        assert_eq!(summary.total, size as u64);
+        assert_eq!(summary.keys[0].groups.len(), 16);
+        assert_eq!(summary.keys[0].groups_omitted, size as u64 - 16);
+    }
+    println!("count-summary groups={size}");
+}
+
+/// **A summary's memory follows the groups it shows and not the groups there
+/// are.** One field holds a 4 KiB value of its own in every document, so
+/// holding every group would keep over 14 MiB more at the larger scale.
+#[test]
+#[ignore = "memory-lane case: isolated native SQLite memory pair"]
+fn a_summary_holds_the_groups_it_shows_however_many_there_are() {
+    if let Some(path) = std::env::var_os(DATABASE_ENV) {
+        let size = std::env::var(SIZE_ENV).unwrap().parse().unwrap();
+        summary_child(Path::new(&path), size);
+        return;
+    }
+    let peaks = peaks_of(SUMMARY_CASE, |size| format!("count-summary groups={size}"));
+    assert!(
+        peaks[1] <= peaks[0] + baselines::MEMORY_GROWTH,
+        "a summary's memory followed the groups it passed: {peaks:?}"
     );
 }

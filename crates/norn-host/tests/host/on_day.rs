@@ -224,7 +224,8 @@ impl Serving {
                 .answer
                 .report
         });
-        let tallies = report
+        let page = report.page().expect("a page of tallies");
+        let tallies = page
             .rows
             .iter()
             .map(|tally| {
@@ -238,7 +239,7 @@ impl Serving {
                 (member, tally.count)
             })
             .collect();
-        (tallies, report.next, reads)
+        (tallies, page.next.clone(), reads)
     }
 
     /// What `run` answers, and how many readings the host's read account took
@@ -526,6 +527,53 @@ fn a_paged_today_keeps_its_day_past_midnight() {
         fresh,
         (0..6).map(|at| format!("b{at}.md")).collect::<Vec<_>>()
     );
+}
+
+/// **A summary reads `today` as its host's day, off one clock reading**, and
+/// is not paged: with a cursor it is refused as a summary whether or not the
+/// cursor recorded a day.
+#[test]
+fn a_summary_reads_today_once_and_continues_no_cursor() {
+    let vault = either_side_of_midnight("on-day-summary");
+    let _lease = attach::attach_and_wait(&vault.host, vault.vault.name());
+    let asked = CountParams::new(vault.address())
+        .with_by([GroupKey::field("due"), GroupKey::field("side")])
+        .with_predicates([today("due")])
+        .with_limit(1);
+    let summary = |params: &CountParams| {
+        let (report, reads) =
+            vault.reading_the_clock(|| vault.host.count(params).unwrap().answer.report);
+        let summary = report.summary().expect("a summary").clone();
+        let dates = summary.keys[0].dates.clone().expect("a date field");
+        (summary.total, dates.earliest, dates.latest, reads)
+    };
+    let named = |text: &str| Some(text.to_owned());
+    let before = summary(&asked.clone().summarized());
+    vault.cross_midnight();
+    let after = summary(&asked.clone().summarized());
+    assert_eq!(
+        [before, after],
+        ["2026-12-21", "2026-12-22"].map(|date| (
+            6,
+            named(&format!("{date}T00:00:00")),
+            named(&format!("{date}T05:00:00")),
+            1
+        ))
+    );
+
+    let recorded = vault.counted(&asked).1.expect("a second page");
+    assert!(recorded.today().is_some());
+    let unrecorded = vault
+        .counted(&asked.clone().with_predicates([]))
+        .1
+        .expect("a second page");
+    for cursor in [recorded, unrecorded] {
+        let refused = vault
+            .host
+            .count(&asked.clone().with_after(cursor).summarized())
+            .expect_err("a summary continued a cursor");
+        assert_eq!(*refused.code(), ReasonCode::RequestPartNotTaken);
+    }
 }
 
 /// **`today` with a cursor that recorded no day is refused, reading neither

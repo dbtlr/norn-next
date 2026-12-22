@@ -1,11 +1,13 @@
-//! The statements the count builder emits, named, and the one composer that
-//! spells each of them with its parameters.
+//! The statements the count builder emits, named, and the composers that spell
+//! them with their parameters.
 //!
 //! **One function writes a statement's text and binds its parameters.**
-//! [`compose_tallies`] numbers each parameter as it writes the placeholder for
-//! it, through the binder every read builder's composer numbers with, and
-//! spells a conjunction's filters through the filter fragments every read
-//! builder shares, so a part narrows a count exactly as it narrows a find.
+//! [`compose_tallies`] composes the statements of an ordinary count, and
+//! [`compose_standings`] and [`compose_ranked`] the two a summary adds. Each
+//! numbers a parameter as it writes the placeholder for it, through the binder
+//! every read builder's composer numbers with, and spells a conjunction's
+//! filters through the filter fragments every read builder shares, so a part
+//! narrows a count exactly as it narrows a find.
 
 use norn_db::rusqlite::types::{Value, ValueRef};
 use norn_db::rusqlite::{self, Row};
@@ -54,10 +56,24 @@ pub enum CountStatement {
     /// One leading value at an offset past a section's position, read from
     /// its value index with no document part: where a walk's window ends.
     ValuedWindow(GroupMember),
+    /// A summary's total and, for each of its keys, how many documents stand
+    /// in each special group: one walk of the matched documents, or of every
+    /// document where no part keeps what it seeks, probing each document once
+    /// per key.
+    Standings,
+    /// Every value group of one key a summary ranks, as its sort key and its
+    /// size, off the key's value index with no label: a label can take a read
+    /// of each row's own content, and a summary shows few of the groups. It
+    /// carries no part: a filtered summary reads each row by its document, and
+    /// its groups come labelled from [`CountStatement::ValuedLead`].
+    RankedGroups(GroupMember),
+    /// The labels of the groups a summary shows, by their sort keys, where a
+    /// member's label is not its sort key.
+    RankedLabels(GroupMember),
 }
 
 /// How many statement shapes [`CountStatement::all`] holds.
-pub const COUNT_STATEMENTS: usize = 4;
+pub const COUNT_STATEMENTS: usize = 7;
 
 impl CountStatement {
     /// Every statement shape, in slot order.
@@ -70,6 +86,9 @@ impl CountStatement {
             Self::UnvaluedLead(GroupMember::Field(FieldOrder::Raw)),
             Self::ValuedLead(GroupMember::Field(FieldOrder::Raw)),
             Self::ValuedWindow(GroupMember::Field(FieldOrder::Raw)),
+            Self::Standings,
+            Self::RankedGroups(GroupMember::Field(FieldOrder::Raw)),
+            Self::RankedLabels(GroupMember::Field(FieldOrder::Typed)),
         ]
     }
 
@@ -81,6 +100,9 @@ impl CountStatement {
             Self::UnvaluedLead(_) => 1,
             Self::ValuedLead(_) => 2,
             Self::ValuedWindow(_) => 3,
+            Self::Standings => 4,
+            Self::RankedGroups(_) => 5,
+            Self::RankedLabels(_) => 6,
         };
         assert!(
             slot < COUNT_STATEMENTS,
@@ -163,21 +185,43 @@ impl GroupMember {
         }
     }
 
+    /// Whether a group's label is its sort key: a field's raw text is both.
+    pub(crate) const fn labels_itself(self) -> bool {
+        matches!(self, GroupMember::Field(FieldOrder::Raw))
+    }
+
     /// The entry a group reads as, from the value a tally statement selected
     /// for this member at `column`: the label [`GroupMember::label`] spells,
     /// or a special group's place.
     pub(crate) fn read_entry(self, row: &Row<'_>, column: usize) -> rusqlite::Result<GroupEntry> {
         let entry = read_entry(row, column)?;
         Ok(match (self, entry.as_value()) {
-            (GroupMember::Tag, Some(ordered)) => GroupEntry::value(
-                ordered
-                    .splitn(4, ' ')
-                    .nth(3)
-                    .expect("a tag label carries its name after three ordering fields"),
-            ),
+            (GroupMember::Tag, Some(ordered)) => GroupEntry::value(tag_name(ordered)),
             _ => entry,
         })
     }
+
+    /// The label of the group of a value at `column`, borrowed from the row: a
+    /// valued section holds no special group.
+    pub(crate) fn read_label<'r>(
+        self,
+        row: &'r Row<'_>,
+        column: usize,
+    ) -> rusqlite::Result<&'r str> {
+        let label = row.get_ref(column)?.as_str()?;
+        Ok(match self {
+            GroupMember::Tag => tag_name(label),
+            GroupMember::Field(_) => label,
+        })
+    }
+}
+
+/// The tag's name in the ordered text [`GroupMember::label`] spells.
+fn tag_name(ordered: &str) -> &str {
+    ordered
+        .splitn(4, ' ')
+        .nth(3)
+        .expect("a tag label carries its name after three ordering fields")
 }
 
 /// Where the missing group stands among a member's groups, and the group with
@@ -185,6 +229,11 @@ impl GroupMember {
 /// so a value's text is never either of them.
 const MISSING_PLACE: i64 = 0;
 const NO_USABLE_VALUE_PLACE: i64 = 1;
+
+/// Where a document holding a value stands, past both special groups, and one
+/// further where it also holds something its key's order does not read.
+const VALUED_PLACE: i64 = 2;
+const PARTLY_READ_PLACE: i64 = VALUED_PLACE + 1;
 
 /// `entry` as a statement binds it or a retained result stores it: a special
 /// group's place, or the value's text.
@@ -265,6 +314,38 @@ impl Member<'_> {
             }
             GroupMember::Tag => format!("{alias}.document = {id}"),
         }
+    }
+
+    /// Where the document `d` stands under this member, as one integer: its
+    /// special group's place, or [`VALUED_PLACE`], one more where `dated` asks
+    /// whether the document also holds something other than null that its order
+    /// does not read. NULL for unknown content, which stands nowhere.
+    fn standing(self, dated: bool, binder: &mut Binder) -> String {
+        let table = self.shape.table();
+        let values = self.values_of("m", "d.id", binder);
+        let beside = if dated {
+            let key = binder.bind(key_value(self.key));
+            format!(
+                " + EXISTS (SELECT 1 FROM {table} AS u
+                        WHERE u.document = d.id AND u.key = {key} AND +u.{sort} IS NULL
+                          AND u.value_type <> 'null')",
+                sort = self.shape.sort()
+            )
+        } else {
+            String::new()
+        };
+        let special = match self.shape {
+            GroupMember::Field(_) => format!(
+                "EXISTS (SELECT 1 FROM {table} AS h WHERE {held})",
+                held = self.held_by("h", "d.id", binder)
+            ),
+            GroupMember::Tag => MISSING_PLACE.to_string(),
+        };
+        format!(
+            "CASE WHEN d.content_hash IS NULL THEN NULL
+                      WHEN EXISTS (SELECT 1 FROM {table} AS m WHERE {values}) THEN {VALUED_PLACE}{beside}
+                      ELSE {special} END"
+        )
     }
 
     /// The rows of this member, under `alias`, that a document's entries are
@@ -403,6 +484,10 @@ pub(crate) struct Tallies<'a> {
     pub(crate) after: Option<&'a [GroupEntry]>,
     pub(crate) filters: &'a [Filter],
     pub(crate) driver: Driver,
+    /// Whether a valued section no part drives walks the documents rather than
+    /// its leading index, so it tests each part once a document and not once a
+    /// value. A read that ends early walks the index.
+    pub(crate) by_document: bool,
     /// A round resumes past this whole leading group, independently of the
     /// tuple position the page started at.
     pub(crate) past: Option<&'a str>,
@@ -453,7 +538,7 @@ pub(crate) fn compose_tallies(tallies: &Tallies<'_>) -> (String, Vec<Value>) {
         Driver::Walked => None,
         Driver::Ordered(_) => unreachable!("a grouped order is not a path order"),
     };
-    let driven = driving.is_some();
+    let driven = driving.is_some() || tallies.by_document;
     let lead = tallies.members.first().copied();
     let unvalued = matches!(tallies.statement, CountStatement::UnvaluedLead(_));
     let grouped: Vec<Grouped<'_>> = if matches!(tallies.statement, CountStatement::Total) {
@@ -556,6 +641,12 @@ pub(crate) fn compose_tallies(tallies: &Tallies<'_>) -> (String, Vec<Value>) {
         ) => {
             unreachable!("a grouped section groups by a leading member")
         }
+        (
+            CountStatement::Standings
+            | CountStatement::RankedGroups(_)
+            | CountStatement::RankedLabels(_),
+            _,
+        ) => unreachable!("a summary's own statements are composed apart"),
     };
     if let Some(lead) = lead
         && matches!(
@@ -670,6 +761,111 @@ pub(crate) fn compose_tallies(tallies: &Tallies<'_>) -> (String, Vec<Value>) {
         sql.push_str(&format!("\n                     LIMIT {limit}"));
     }
     (sql, binder.into_values())
+}
+
+/// How many columns [`compose_standings`] answers for each member, past the
+/// total: the documents missing it, the ones with no usable value, and the
+/// ones holding something unread beside a value.
+pub(crate) const STANDING_COLUMNS: usize = 3;
+
+/// The statement answering how many documents `filters` match and where they
+/// stand under each of `members`, a dated one marked `true`: the total, then
+/// [`STANDING_COLUMNS`] counts per member.
+///
+/// Each document's standing under a member is read once, in the inner select,
+/// and counted three ways outside it. The inner `LIMIT -1` bounds nothing: it
+/// keeps SQLite from folding the inner select into the aggregates, which would
+/// spell, and run, each probe once per count.
+pub(crate) fn compose_standings(
+    members: &[(Member<'_>, bool)],
+    filters: &[Filter],
+    driver: Driver,
+) -> (String, Vec<Value>) {
+    let mut binder = Binder::default();
+    let driving = match driver {
+        Driver::Matched(at) => Some(at),
+        Driver::Walked => None,
+        Driver::Ordered(_) => unreachable!("a summary reads no path order"),
+    };
+    let mut counts = vec!["COUNT(*)".to_string()];
+    let mut standings = vec!["d.id".to_string()];
+    for (at, (member, dated)) in members.iter().enumerate() {
+        standings.push(format!("{} AS s{at}", member.standing(*dated, &mut binder)));
+        counts.extend(
+            [MISSING_PLACE, NO_USABLE_VALUE_PLACE, PARTLY_READ_PLACE]
+                .map(|place| format!("COALESCE(SUM(s{at} = {place}), 0)")),
+        );
+    }
+    let conditions: Vec<String> = filters
+        .iter()
+        .enumerate()
+        .map(|(at, filter)| {
+            if driving == Some(at) {
+                filter.spell("d.id", &mut binder)
+            } else {
+                filter.test_on_document("d", &mut binder)
+            }
+        })
+        .collect();
+    let narrowed = if conditions.is_empty() {
+        String::new()
+    } else {
+        where_clause(&conditions)
+    };
+    (
+        format!(
+            "SELECT {} FROM (
+                     SELECT {}
+                     FROM documents AS d{narrowed}
+                     LIMIT -1)",
+            counts.join(", "),
+            standings.join(",\n                     ")
+        ),
+        binder.into_values(),
+    )
+}
+
+/// The value groups of `member` in its order over every document, walked off
+/// its value index: each group's sort key and its size, or, where `labelled`
+/// names the sort keys of some, each of those groups' sort key and its label.
+pub(crate) fn compose_ranked(
+    member: Member<'_>,
+    labelled: Option<&[String]>,
+) -> (String, Vec<Value>) {
+    let mut binder = Binder::default();
+    let sort = format!("g1.{}", member.shape.sort());
+    let mut conditions = Vec::new();
+    if let GroupMember::Field(_) = member.shape {
+        conditions.push(format!("g1.key = {}", binder.bind(key_value(member.key))));
+    }
+    let answered = match labelled {
+        None => {
+            // Every text stands at or past the empty one, and the comparison
+            // is what lets the partial value index answer.
+            let least = binder.bind(Value::Text(String::new()));
+            conditions.push(format!("{sort} >= {least}"));
+            "COUNT(DISTINCT g1.document)".to_string()
+        }
+        Some(keys) => {
+            let keys: Vec<String> = keys
+                .iter()
+                .map(|key| binder.bind(Value::Text(key.clone())))
+                .collect();
+            conditions.push(format!("{sort} IN ({})", keys.join(", ")));
+            member.shape.label("g1", None)
+        }
+    };
+    (
+        format!(
+            "SELECT {sort}, {answered}
+                     FROM {table} AS g1{narrowed}
+                     GROUP BY {sort}
+                     ORDER BY {sort}",
+            table = member.shape.table(),
+            narrowed = where_clause(&conditions)
+        ),
+        binder.into_values(),
+    )
 }
 
 /// `conditions` as a statement's `WHERE`.

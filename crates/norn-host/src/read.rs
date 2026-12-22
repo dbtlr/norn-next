@@ -236,6 +236,7 @@ where
                 | PageRefusal::CursorOtherGrouping { .. }
                 | PageRefusal::CursorOtherDocument { .. }
                 | PageRefusal::SummaryNotPaged
+                | PageRefusal::EmptySummary
                 | PageRefusal::EmptyMembership { .. }
                 | PageRefusal::OutOfBound { .. }
                 | PageRefusal::UnknownPart { .. }
@@ -266,15 +267,16 @@ where
         })
     }
 
-    /// Answer a `count`: one page of the tallies `params` asks for, from the
-    /// vault it addresses.
+    /// Answer a `count`: one page of the tallies `params` asks for, or its
+    /// summary, from the vault it addresses.
     pub fn count(
         &self,
         params: &CountParams,
     ) -> Result<Answered<CountReport, CountWork>, ErrorEnvelope> {
         let dated = self.dated(params)?;
         let params = dated.params.as_ref();
-        let need = if params.by.len() > 1 {
+        let combines = params.by.len() > 1 && !params.summary;
+        let need = if combines {
             if params.after.is_none() {
                 norn_store::ReadNeed::SourceAndOptionalScratch
             } else {
@@ -289,9 +291,7 @@ where
             // Admission has checked the precondition. Keep the original name
             // in that binding so either spelling can continue the same page.
             let mut query = std::borrow::Cow::Borrowed(params);
-            if params.by.len() > 1
-                && matches!(params.vault, norn_wire::VaultAddress::Resolved { .. })
-            {
+            if combines && matches!(params.vault, norn_wire::VaultAddress::Resolved { .. }) {
                 query.to_mut().vault = norn_wire::VaultAddress::name(name.clone());
             }
             Ok(hold.snapshot().count(&query, hold.content_model())?.into())

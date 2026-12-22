@@ -24,10 +24,10 @@ mod verbs {
     /// here, because both are params types that derive a schema and carry no
     /// vault.
     ///
-    /// A report aliasing `Page` advertises that title whatever its row is.
-    /// Reports with additional provenance, such as `CountReport`, have their own title. Those rows name the row type as well: the title alone would hold
-    /// `find` and `count` equal. A search report holds its page beside the ladder
-    /// that ranked it, so it is a type of its own rather than a page.
+    /// A report aliasing `Page` advertises that title whatever its row is, so
+    /// that row names the row type as well. A search report holds its page beside
+    /// the ladder that ranked it, and a count report is a page of tallies or a
+    /// summary, so each is a type of its own rather than a page.
     struct Spelling {
         verb: Verb,
         /// Where the request's vault address sits.
@@ -85,7 +85,7 @@ mod verbs {
                 verb: Verb::Count,
                 params_type: "CountParams",
                 report_type: "CountReport",
-                report_rows: Some("Tally"),
+                report_rows: None,
                 params: serde_json::to_value(Verb::Count.params_schema()).unwrap(),
                 report: schema_of::<CountReport>(),
             },
@@ -3269,6 +3269,8 @@ mod round_trip {
             ErrorDetail::out_of_bound(RequestBound::page_rows(0, 1_024)),
             ErrorDetail::out_of_bound(RequestBound::membership_values("status", 257, 256)),
             ErrorDetail::out_of_bound(RequestBound::empty_membership("type")),
+            ErrorDetail::out_of_bound(RequestBound::summary_groups(3, 500, 1_024)),
+            ErrorDetail::out_of_bound(RequestBound::empty_summary()),
             ErrorDetail::part_not_taken(RequestPart::Anchor, Some(AnswerShape::CollectionPage)),
             ErrorDetail::part_not_taken(RequestPart::Column, Some(AnswerShape::Section)),
             ErrorDetail::part_not_taken(RequestPart::Column, Some(AnswerShape::Block)),
@@ -6349,6 +6351,11 @@ mod round_trip {
                     .with_by(group_keys())
                     .with_limit(20)
                     .with_after(cursors().remove(0)),
+            );
+            round_trip(
+                &CountParams::new(vault.clone())
+                    .with_by(group_keys())
+                    .summarized(),
             );
             round_trip(&ValidateParams::new(vault.clone()));
             round_trip(
@@ -12849,5 +12856,85 @@ mod search_explanations {
             let text = serde_json::to_string(&hit).unwrap();
             assert_eq!(serde_json::from_str::<Hit>(&text).unwrap(), hit, "{text}");
         }
+    }
+}
+
+mod count_summary {
+    use norn_wire::{
+        CountParams, CountReport, CountSummary, DateSummary, GroupEntry, GroupKey, KeySummary,
+        Page, Snapshot, Tally, VaultAddress, VaultName,
+    };
+    use serde_json::{Value, json};
+
+    fn wire(value: &impl serde::Serialize) -> Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    /// **An ordinary count keeps its bytes**: the request names no `summary`,
+    /// a request without one is ordinary, and the answer is the page alone.
+    #[test]
+    fn an_ordinary_count_says_nothing_of_a_summary() {
+        let vault = VaultAddress::name(VaultName::new("notes").unwrap());
+        let ordinary = CountParams::new(vault).with_by([GroupKey::field("status")]);
+        let asked = json!({"vault":{"by":"name","name":"notes"}, "predicates":[],
+            "by":[{"by":"field","key":"status"}], "limit":null, "after":null});
+        assert_eq!(wire(&ordinary), asked);
+        assert_eq!(
+            serde_json::from_value::<CountParams>(asked).unwrap(),
+            ordinary
+        );
+        assert_eq!(wire(&ordinary.summarized())["summary"], json!(true));
+
+        let page = CountReport::new(
+            Page::new(
+                vec![Tally::new([GroupEntry::value("draft")], 3)],
+                None,
+                vec![],
+            ),
+            Snapshot::new("epoch", 1, None, None),
+        );
+        assert_eq!(
+            serde_json::to_string(&page).unwrap(),
+            r#"{"rows":[{"group":[{"kind":"value","value":"draft"}],"count":3}],"next":null,"moved":[],"counted_at":{"epoch":"epoch","generation":1,"schema_fingerprint":null,"sidecar_revision":null}}"#
+        );
+        let read: CountReport = serde_json::from_value(wire(&page)).unwrap();
+        assert_eq!(read, page);
+        assert!(read.page().is_some() && read.summary().is_none());
+    }
+
+    /// **A summary says its shape and every count of each key**, the zeros
+    /// and the absent range among them, and reads back as itself.
+    #[test]
+    fn a_summary_spells_every_count_of_each_key() {
+        let summary = CountReport::Summary(CountSummary::new(
+            3,
+            [
+                KeySummary::new(
+                    GroupKey::field("due"),
+                    1,
+                    0,
+                    [Tally::new([GroupEntry::value("2026-01-09")], 2)],
+                    4,
+                )
+                .with_dates(DateSummary::new(
+                    Some("2026-01-09".into()),
+                    Some("2026-12-31".into()),
+                    0,
+                )),
+                KeySummary::new(GroupKey::tag(), 3, 0, [], 0),
+            ],
+        ));
+        let spelled = json!({"shape":"summary", "total":3, "keys":[
+            {"by":{"by":"field","key":"due"}, "missing":1, "no_usable_value":0,
+                "groups":[{"group":[{"kind":"value","value":"2026-01-09"}],"count":2}],
+                "groups_omitted":4,
+                "dates":{"earliest":"2026-01-09","latest":"2026-12-31","not_a_date":0}},
+            {"by":{"by":"tag"}, "missing":3, "no_usable_value":0, "groups":[],
+                "groups_omitted":0, "dates":null},
+        ]});
+        assert_eq!(wire(&summary), spelled);
+        let read: CountReport = serde_json::from_value(spelled).unwrap();
+        assert_eq!(read, summary);
+        assert!(read.page().is_none() && read.summary().is_some());
     }
 }

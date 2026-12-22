@@ -1,4 +1,5 @@
-//! What `count --by` groups a note without a value under, on every surface.
+//! What `count --by` groups a note without a value under, and what `count
+//! --summary` answers of each field, on every surface.
 use super::*;
 use crate::rebuild_cli::cli_past_held;
 
@@ -212,5 +213,253 @@ fn missing_and_no_usable_value_are_groups_of_their_own_on_every_surface() {
     cli_past_held(&fixture, port, &["vault", "reload", "--vault", "notes"], 0);
     settles(&rows(&[(missing(), 1), (unusable(), 5), (value("9"), 2)]));
     assert_eq!(found(["--missing", "status"]), ["absent.md"]);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// The notes [`a_summary_answers_every_number_alike_on_every_surface`] counts.
+const SUMMARISED: [(&str, &str); 9] = [
+    (
+        "a",
+        "status: draft\nproject: [p, q]\ndue: 2026-03-04T09:00:00Z\n",
+    ),
+    (
+        "b",
+        "status: draft\nproject: [p]\ndue: 2026-03-04T11:00:00+02:00\n",
+    ),
+    ("c", "status: done\nproject: [p, p]\ndue: 2026-01-09\n"),
+    ("d", "status: done\nproject: []\ndue: 2026-02-30\n"),
+    ("e", "project:\ndue: [2026-02-01, soon]\n"),
+    ("f", "status:\nproject: q\ndue: [2026-12-31, null]\n"),
+    ("g", "status: \"null\"\nproject: p\ndue: []\n"),
+    ("h", "status: \"null\"\n"),
+    ("unreadable", ""),
+];
+
+/// **A summary answers every number alike on every surface**: the total, each
+/// field's own groups with the missing and unusable ones, how many groups the
+/// limit left out, and a declared date's range with the notes whose value is
+/// not a date. No combination of fields appears, and an ordinary count of the
+/// same fields still answers them. The answer follows an edit and a reload
+/// that stops declaring the date.
+#[test]
+fn a_summary_answers_every_number_alike_on_every_surface() {
+    let (fixture, served, port, bearer) = host("cli-count-summary", "");
+    let root = fixture.sandbox.work_dir().join("notes");
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    std::fs::write(
+        root.join(".norn/schema.yaml"),
+        "version: 1\nfields:\n  due: {type: date}\n",
+    )
+    .unwrap();
+    for (name, fields) in SUMMARISED {
+        std::fs::write(
+            root.join(format!("{name}.md")),
+            format!("---\nkind: note\n{fields}---\nA body.\n"),
+        )
+        .unwrap();
+    }
+    std::fs::set_permissions(
+        root.join("unreadable.md"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+
+    let by = |keys: &[&str]| -> Value {
+        keys.iter()
+            .map(|key| json!({"by":"field","key":key}))
+            .collect()
+    };
+    let body = json!({"vault":address("notes"), "predicates":[],
+        "by":by(&["status", "project", "due"]), "limit":3, "after":null, "summary":true});
+    let native = |body: &Value| json_of(&call::<CountParams>(port, &bearer, Verb::Count, body));
+    let key = |name: &str, missing: u64, unusable: u64, groups: &[(&str, u64)], omitted: u64| {
+        let groups: Vec<_> = groups
+            .iter()
+            .map(|(text, count)| (value(text), *count))
+            .collect();
+        json!({"by":{"by":"field","key":name}, "missing":missing, "no_usable_value":unusable,
+            "groups":rows(&groups), "groups_omitted":omitted, "dates":null})
+    };
+    let shared = "2026-03-04T09:00:00Z";
+    let mut due = key(
+        "due",
+        1,
+        2,
+        &[(shared, 2), ("2026-01-09", 1), ("2026-02-01", 1)],
+        1,
+    );
+    due["dates"] = json!({"earliest":"2026-01-09", "latest":"2026-12-31", "not_a_date":3});
+    let expected = json!({"shape":"summary", "total":9, "keys":[
+        key("status", 2, 0, &[("done", 2), ("draft", 2), ("null", 2)], 0),
+        key("project", 2, 1, &[("p", 4), ("q", 2)], 0),
+        due,
+    ]});
+    support::eventually("the summary to reach the notes", || {
+        let answer = native(&body);
+        answer["reading"]["trust"]["state"] == "ready" && answer["report"] == expected
+    });
+
+    let answer = native(&body);
+    assert_eq!(
+        answer["advisories"],
+        json!([{"advisory":"mixed_offset", "key":"due", "compared_by":"group"}])
+    );
+    let summing = |extra: &[&str], code: i32| {
+        let args = [&["--vault", "notes", "count", "--summary"][..], extra].concat();
+        cli(&fixture, port, &args, code)
+    };
+    let fields = [
+        "--by", "status", "--by", "project", "--by", "due", "--limit", "3",
+    ];
+    let formatted = |format: &str| summing(&[&fields[..], &["--format", format]].concat(), 0);
+    assert_eq!(json_out(&formatted("json")), answer);
+    let lines = formatted("jsonl").stdout_text();
+    assert_eq!(lines.lines().count(), 1, "{lines}");
+    assert_eq!(serde_json::from_str::<Value>(&lines).unwrap(), answer);
+    assert_eq!(mcp(port, &bearer, "count", &body), answer);
+
+    let table = formatted("table").stdout_text();
+    let printed: Vec<String> = table
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        printed,
+        [
+            "9 documents matched.",
+            "",
+            "status Documents",
+            "(missing) 2",
+            "(no usable value) 0",
+            "\"done\" 2",
+            "\"draft\" 2",
+            "\"null\" 2",
+            "",
+            "project Documents",
+            "(missing) 2",
+            "(no usable value) 1",
+            "\"p\" 4",
+            "\"q\" 2",
+            "",
+            "due Documents",
+            "(missing) 1",
+            "(no usable value) 2",
+            "\"2026-03-04T09:00:00Z\" 2",
+            "\"2026-01-09\" 1",
+            "\"2026-02-01\" 1",
+            "1 more group not shown. Raise --limit, or list every group with count --by 'due' \
+             and the same filters.",
+            "Earliest \"2026-01-09\". Latest \"2026-12-31\". 3 documents hold something that is \
+             not a date.",
+            "Warning: Grouping by \"due\" compared dates with and without offsets and treated \
+             missing offsets as UTC. Specify offsets consistently to avoid that assumption.",
+        ],
+        "{table}"
+    );
+
+    // The ordinary count of the same fields answers their combinations, in
+    // the bytes it always had: no tag, and nothing of a summary.
+    let combined = native(&json!({"vault":address("notes"), "predicates":[],
+        "by":by(&["status", "project"]), "limit":1, "after":null}))["report"]
+        .clone();
+    let names: std::collections::BTreeSet<&str> = combined
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(names, ["counted_at", "moved", "next", "rows"].into());
+    assert_eq!(
+        combined["rows"],
+        json!([{"group":[{"kind":"missing"},{"kind":"missing"}], "count":1}])
+    );
+
+    // An unknown field is unsatisfied beside the ones that answer.
+    let partial = summing(
+        &["--by", "stauts", "--by", "project", "--format", "json"],
+        3,
+    );
+    let partial: Value = serde_json::from_str(&partial.stdout_text()).unwrap();
+    assert_eq!(partial["unsatisfied"][0]["key"], "stauts");
+    assert_eq!(partial["report"]["keys"][1], expected["keys"][1]);
+    // Tags have no group of unusable values to print.
+    let tags = summing(&["--by", "tag"], 0).stdout_text();
+    assert!(
+        tags.contains("(missing)") && !tags.contains("usable"),
+        "{tags}"
+    );
+
+    // No field, and a cursor, are refused on each surface, saying what to do.
+    for (extra, told) in [
+        (&["--limit", "3"][..], "Add --by FIELD"),
+        (
+            &["--by", "status", "--cursor", BARE_CURSOR],
+            "Remove --cursor",
+        ),
+        (
+            &["--by", "status", "--by", "due", "--limit", "513"],
+            "at most 1024 groups in all",
+        ),
+    ] {
+        let refused = summing(extra, 2).stderr_text();
+        assert!(refused.contains(told), "{refused}");
+    }
+    let cursor = combined["next"].as_str().expect("more combinations");
+    for (change, told, code) in [
+        (
+            json!({"by":[]}),
+            "name fields to group by",
+            "request/out-of-bound",
+        ),
+        (
+            json!({"after":cursor}),
+            "a summary is not paged",
+            "request/part-not-taken",
+        ),
+        (
+            json!({"limit":0}),
+            "at least 1 group",
+            "request/out-of-bound",
+        ),
+        (
+            json!({"limit":342}),
+            "at most 1024 groups in all",
+            "request/out-of-bound",
+        ),
+    ] {
+        let mut asked = body.clone();
+        for (name, part) in change.as_object().unwrap() {
+            asked[name] = part.clone();
+        }
+        let called = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"count", "arguments":asked.clone()}});
+        for (path, body) in [("/v1/wire/count", &asked), ("/mcp", &called)] {
+            let refused = support::exchange_with(
+                port,
+                "POST",
+                path,
+                Some(&bearer),
+                &[("MCP-Protocol-Version", "2025-11-25")],
+                &serde_json::to_vec(body).unwrap(),
+                std::time::Duration::from_secs(10),
+            )
+            .body_text();
+            assert!(
+                refused.contains(told) && refused.contains(code),
+                "{path}: {refused}"
+            );
+        }
+    }
+
+    // With `due` a plain field it has no range, and its instants part.
+    std::fs::write(root.join(".norn/schema.yaml"), "version: 1\n").unwrap();
+    cli_past_held(&fixture, port, &["vault", "reload", "--vault", "notes"], 0);
+    let mut undated = body.clone();
+    undated["by"] = by(&["due"]);
+    undated["limit"] = json!(1);
+    support::eventually("the summary to read the new schema", || {
+        native(&undated)["report"]["keys"] == json!([key("due", 1, 1, &[("2026-01-09", 1)], 6)])
+    });
     assert_eq!(served.terminate().0.code(), Some(0));
 }

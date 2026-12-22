@@ -105,13 +105,18 @@ pub enum ReadBound {
     /// [`IN_VALUES_CEILING`]. A part naming none is refused as
     /// [`PageRefusal::EmptyMembership`].
     MembershipValues { key: String },
+    /// The groups a count summary answers in all, `limit` of each of its
+    /// `keys` distinct keys: `1..=`[`MAX_PAGE`], so a summary holds no more
+    /// groups than a page of tallies does. One naming no key is refused as
+    /// [`PageRefusal::EmptySummary`].
+    SummaryGroups { keys: usize, limit: usize },
 }
 
 impl ReadBound {
     /// The most the count may be.
     pub const fn ceiling(&self) -> usize {
         match self {
-            ReadBound::PageRows => MAX_PAGE,
+            ReadBound::PageRows | ReadBound::SummaryGroups { .. } => MAX_PAGE,
             ReadBound::MembershipValues { .. } => IN_VALUES_CEILING,
         }
     }
@@ -386,17 +391,20 @@ pub enum PageRefusal {
         minted: String,
         asked: String,
     },
-    /// The request answers a summary and carries a cursor. A summary answers
-    /// every tally at once and is not paged, so no cursor names a position it
-    /// continues from.
+    /// The request answers a summary and carries a cursor. A summary is one
+    /// answer and is not paged, so no cursor names a position it continues
+    /// from.
     SummaryNotPaged,
+    /// The request answers a count's summary and names no key to break the
+    /// matches down by. The total alone is the count grouped by nothing.
+    EmptySummary,
     /// A membership part on `key` names no value, so no document can satisfy
     /// it. The wire refuses one on read; this is the refusal of one built
     /// in-process.
     EmptyMembership { key: String },
     /// A count the request names is outside the range `bound` holds it to:
-    /// `given` rows for a page, or `given` values for the membership part on
-    /// the key the bound names.
+    /// `given` rows for a page, `given` values for the membership part on the
+    /// key the bound names, or `given` groups over a summary's keys.
     OutOfBound { bound: ReadBound, given: usize },
     /// The request carries a part this build of the store does not know:
     /// `part` is [`RequestPart::Unknown`], naming it in words.
@@ -472,6 +480,10 @@ impl std::fmt::Display for PageRefusal {
             PageRefusal::SummaryNotPaged => {
                 formatter.write_str("a summary is not paged, so it continues no cursor")
             }
+            PageRefusal::EmptySummary => formatter.write_str(
+                "a count summary breaks the matches down by the fields it names, and none was \
+                 named; name fields to group by, or count without a summary for the total alone",
+            ),
             PageRefusal::EmptyMembership { key } => {
                 write!(formatter, "the membership part on `{key}` names no value")
             }
@@ -484,6 +496,14 @@ impl std::fmt::Display for PageRefusal {
                 ReadBound::MembershipValues { key } => write!(
                     formatter,
                     "a membership part names at most {} values, and the part on `{key}` named {given}",
+                    bound.ceiling()
+                ),
+                ReadBound::SummaryGroups { limit: 0, .. } => formatter
+                    .write_str("a count summary shows at least 1 group of each key, and 0 were asked for"),
+                ReadBound::SummaryGroups { keys, limit } => write!(
+                    formatter,
+                    "a count summary shows at most {} groups in all, and {limit} of each of {keys} \
+                     keys is {given}; ask for fewer groups or name fewer keys",
                     bound.ceiling()
                 ),
             },

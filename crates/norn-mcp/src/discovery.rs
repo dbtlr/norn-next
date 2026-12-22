@@ -201,7 +201,7 @@ fn read_or_registry_description(verb: Verb) -> String {
             r#"Rank hits with lexical search, e.g. `{"vault":{"by":"name","name":"notes"},"query":"alpha","predicates":[],"columns":[],"rungs":{"select":"exactly","rungs":["lexical"]}}`. Check `advisories`."#
         }
         Verb::Count => {
-            "Count matches, optionally grouped. `resolves` is unsatisfied here. Use `find` to resolve a target."
+            "Count matches, optionally grouped. Set `summary` for the total and each `by` key's own largest groups, with the date range of a field the schema declares a date. `resolves` is unsatisfied here. Use `find` to resolve a target."
         }
         Verb::Validate => {
             "List findings or summarize by kind and severity. `resolves` is unsatisfied here. Use `find` to resolve a target."

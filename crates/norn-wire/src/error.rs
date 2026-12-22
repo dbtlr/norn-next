@@ -139,12 +139,13 @@ impl MaintainerIdentity {
     }
 }
 
-/// Which shape rule a request's own count or membership part violated, as
-/// `request/out-of-bound` names it.
+/// Which shape rule a request's own count, membership part or summary
+/// violated, as `request/out-of-bound` names it.
 ///
-/// Two counts are bounded — how many rows a page holds and how many values
-/// one membership part names — and a membership part naming none is a third
-/// shape failure the same code carries. A count bound carries the count the
+/// Three counts are bounded: how many rows a page holds, how many values one
+/// membership part names, and how many groups one count summary shows over all
+/// its keys. The same code carries two empty shapes: a membership part naming
+/// no value and a summary naming no key. A count bound carries what the
 /// request named and the most it may be; a membership bound carries the key
 /// its part is on.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -178,6 +179,20 @@ pub enum RequestBound {
         /// The key the empty part is on.
         key: String,
     },
+    /// A count summary asking for no group of each key, or for more groups in
+    /// all than one summary holds.
+    #[non_exhaustive]
+    SummaryGroups {
+        /// How many distinct keys the summary names.
+        keys: usize,
+        /// How many groups of each key it asks for.
+        limit: usize,
+        /// The most groups one summary holds, over all its keys.
+        ceiling: usize,
+    },
+    /// A count summary naming no key to break the matches down by.
+    #[non_exhaustive]
+    EmptySummary {},
 }
 
 impl RequestBound {
@@ -198,6 +213,21 @@ impl RequestBound {
     /// A membership part on `key` naming no value at all.
     pub fn empty_membership(key: impl Into<String>) -> Self {
         RequestBound::EmptyMembership { key: key.into() }
+    }
+
+    /// A count summary of `keys` keys showing `limit` groups of each, which is
+    /// none or more than `ceiling` in all.
+    pub const fn summary_groups(keys: usize, limit: usize, ceiling: usize) -> Self {
+        RequestBound::SummaryGroups {
+            keys,
+            limit,
+            ceiling,
+        }
+    }
+
+    /// A count summary naming no key.
+    pub const fn empty_summary() -> Self {
+        RequestBound::EmptySummary {}
     }
 }
 
@@ -254,7 +284,7 @@ pub enum AnswerShape {
     Section,
     /// The block a block anchor names.
     Block,
-    /// A count's summary: every tally at once, unpaged.
+    /// A `validate` or `count` summary: one answer, unpaged.
     Summary,
 }
 
@@ -534,11 +564,12 @@ pub enum ReasonCode {
     VaultMigrationRefused,
     /// `request/out-of-bound` — a count the request names on its own shape is
     /// outside the range that count's bound holds it to — a page limit
-    /// outside 1 to the maximum, or too many values in one membership part —
-    /// or a membership part names no value at all. It answers a store's
-    /// refusal of a count outside its bound or of an empty membership part.
-    /// The detail is which bound, the count the request named and the most
-    /// it may be, and the key a membership part is on.
+    /// outside 1 to the maximum, too many values in one membership part, or a
+    /// summary's keys times its limit outside 1 to the most groups it shows —
+    /// or a membership part names no value, or a summary no key, at all. It
+    /// answers a store's refusal of each. The detail is which bound, the count
+    /// the request named and the most it may be where the bound is a range,
+    /// and the key a membership part is on.
     #[serde(rename = "request/out-of-bound")]
     RequestOutOfBound,
     /// `request/part-not-taken` — the request carries a part the answer it
@@ -1189,8 +1220,8 @@ pub enum ErrorDetail {
         reason: MigrationRefusal,
     },
     /// The detail of `request/out-of-bound`: which bound, the count the
-    /// request named and the most it may be, and the key a membership part
-    /// is on.
+    /// request named and the most it may be where the bound is a range, and
+    /// the key a membership part is on.
     #[serde(rename = "request/out-of-bound")]
     #[non_exhaustive]
     OutOfBound {
