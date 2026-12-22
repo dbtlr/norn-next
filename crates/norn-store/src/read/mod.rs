@@ -61,7 +61,7 @@ pub(crate) use conjunction::{Conjunction, KeyPlace, Part, Report, ResolvesPart, 
 pub use drive::MATCHED_DRIVE_FACTOR;
 pub(crate) use drive::{Driver, Paged, Settled};
 pub(crate) use filter::{Binder, Filter, PathPart, Reach};
-pub use filter::{MERGED_SOURCE_VALUES, READ_FILTERS, ReadFilter};
+pub use filter::{MERGED_SOURCE_VALUES, NULL_SKIP_CEILING, READ_FILTERS, ReadFilter};
 pub use finding::FindingLink;
 pub(crate) use finding::{
     FINDING_LINK_COLUMNS, FINDING_ROW_COLUMNS, FindingBase, cursor_position, finding_base,

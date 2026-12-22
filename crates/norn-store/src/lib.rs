@@ -234,9 +234,9 @@ pub use link::{
 pub use moved::{MOVED_STATEMENTS, MovedPlan, MovedStatement, MovedTombstone};
 pub use read::{
     DEFAULT_PAGE, FieldMatch, FieldOrder, FindingLink, IN_VALUES_CEILING, MATCHED_DRIVE_FACTOR,
-    MERGED_SOURCE_VALUES, MatchedColumn, PageRefusal, READ_FILTERS, ReadBound, ReadFilter,
-    ReadStatement, SimilarStems, SimilarStemsPlan, SimilarStemsWork, StemCandidate, StemMatches,
-    TargetAmbiguity, page_limit,
+    MERGED_SOURCE_VALUES, MatchedColumn, NULL_SKIP_CEILING, PageRefusal, READ_FILTERS, ReadBound,
+    ReadFilter, ReadStatement, SimilarStems, SimilarStemsPlan, SimilarStemsWork, StemCandidate,
+    StemMatches, TargetAmbiguity, page_limit,
 };
 pub use verification::{Verification, VerificationPoint, VerificationSource, VerificationStop};
 // The open ceremony's own vocabulary, which is this crate's too: a store is

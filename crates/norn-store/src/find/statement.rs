@@ -151,10 +151,16 @@ pub enum FindStatement {
     /// asked against. Read once by a page, the first time a round of its walk
     /// leaves it short.
     DocumentSpan,
+    /// Whether a key holds few enough null values for a presence part to
+    /// drive a page from its source: one seek of
+    /// `document_fields_value_type`, read to one past
+    /// [`crate::NULL_SKIP_CEILING`]. Run once by a page such a part would
+    /// drive.
+    NullCeiling,
 }
 
 /// How many statement shapes [`FindStatement::all`] holds.
-pub const FIND_STATEMENTS: usize = 21;
+pub const FIND_STATEMENTS: usize = 22;
 
 impl FindStatement {
     /// Every statement shape, in slot order.
@@ -185,6 +191,7 @@ impl FindStatement {
             Self::OffsetSpellings,
             Self::PartCeiling,
             Self::DocumentSpan,
+            Self::NullCeiling,
         ]
     }
 
@@ -213,6 +220,7 @@ impl FindStatement {
             Self::OffsetSpellings => 18,
             Self::PartCeiling => 19,
             Self::DocumentSpan => 20,
+            Self::NullCeiling => 21,
         };
         assert!(
             slot < FIND_STATEMENTS,
@@ -401,7 +409,8 @@ pub(crate) fn compose_page(section: &Section<'_>) -> (String, Vec<Value>) {
         | FindStatement::CandidateSuffixes
         | FindStatement::LinkTargets
         | FindStatement::PartCeiling
-        | FindStatement::DocumentSpan => {
+        | FindStatement::DocumentSpan
+        | FindStatement::NullCeiling => {
             unreachable!("{:?} is not a page section", section.statement)
         }
         FindStatement::PathPage(direction) => {

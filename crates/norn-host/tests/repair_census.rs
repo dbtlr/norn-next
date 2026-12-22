@@ -643,7 +643,8 @@ const REACHED: &[&[&str]] = &[
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Reach {
     /// A part keeping its documents in path order drives the batch from its
-    /// source, asking nothing.
+    /// source, asking no part's count. A presence part asks first how many
+    /// nulls its key holds.
     Ordered,
     /// No document part keeps what it seeks, so the batch walks the merged
     /// findings — within a path part's range, where one bounds it — testing
@@ -686,7 +687,9 @@ impl Reach {
         let (mut sourced, mut matched) = (false, false);
         for sql in record {
             let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-            if sql.starts_with("SELECT count(*) <=") {
+            if sql.starts_with("SELECT count(*) <= ?2 FROM (SELECT 1 FROM document_fields") {
+                // A presence part's null count, which counts no part's documents.
+            } else if sql.starts_with("SELECT count(*) <=") {
                 counts += 1;
             } else if sql == "SELECT coalesce(max(id), 0) FROM documents" {
                 spans += 1;

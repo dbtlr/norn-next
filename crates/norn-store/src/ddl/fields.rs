@@ -95,7 +95,9 @@
 //!   document)`: repair advisories seek one key's parsed types in this
 //!   order and count each document once per type, without reading frontmatter
 //!   or retaining the key's value rows. The type is a parse fact maintained
-//!   inside the document's changeset and never cleared by a schema pin.
+//!   inside the document's changeset and never cleared by a schema pin. `has`
+//!   reads a key's non-null scalars off it, and a key's null count, asked
+//!   before a `has` page drives from the presence rows, is one seek of it.
 //! - `document_fields_raw` holds the value rows, by `(key, raw, path COLLATE
 //!   NOCASE, path)`: an equality, a membership and a `before`/`after` bound on
 //!   a key with no typed order are one seek on it, and an equality's or a
@@ -112,8 +114,8 @@
 //!   one value in the answer's path order, and a document
 //!   whose field holds a set is read once.
 //! - `document_fields_presence` holds the presence rows alone, by `(key,
-//!   container, path COLLATE NOCASE, path)`: `has` and `missing` are one seek
-//!   on its leading column, the keys the vault holds are its distinct leading
+//!   container, path COLLATE NOCASE, path)`: `has` reads the lists and maps
+//!   under a key off it, the keys the vault holds are its distinct leading
 //!   column, and whether any document holds a key in a container is one seek
 //!   of both — so the containers a key is observed in are read off the index,
 //!   never the rows — and the documents holding a key in one container stand

@@ -15,9 +15,9 @@ use std::sync::Arc;
 use crate::common::{Scratch, document, unread_block, write_documents};
 use crate::find::{map, request, sorted, string};
 use norn_store::{
-    ContentModel, FieldOrder, FindStatement, FindingFacts, LinkFact, LinkFamily, ReadFilter,
-    ReadStatement, RepairSelection, Snapshot, SnapshotReader, Store, StoredPathOrder,
-    ValidateStatement, Validation,
+    ContentModel, FieldOrder, FindStatement, FindingFacts, FrontmatterValue, LinkFact, LinkFamily,
+    NULL_SKIP_CEILING, ReadFilter, ReadStatement, RepairSelection, Snapshot, SnapshotReader, Store,
+    StoredPathOrder, ValidateStatement, Validation,
 };
 use norn_wire::{
     ApplyMode, Cursor, Direction, FindParams, FindingKind, Predicate, RepairParams,
@@ -911,4 +911,144 @@ fn each_round_of_a_walk_runs_its_pinned_statements() {
         [[2, 1, 2, 2], [4, 1, 3, 4]],
         "the first two pages' counts, spans, windows and walks"
     );
+}
+
+// ---- presence over a key that holds nulls ----
+
+/// A vault of `nulls` notes holding `due: null`, then, after them in the
+/// answer's path order, one note each holding `due` as text, a list, an empty
+/// list, a list of a null and a map, and one omitting it.
+struct Due {
+    _scratch: Scratch,
+    _store: Store,
+    reader: Arc<SnapshotReader>,
+    /// The notes holding a value, in the answer's path order.
+    held: Vec<String>,
+    /// The notes holding none, in the answer's path order.
+    unheld: Vec<String>,
+}
+
+impl Due {
+    fn new(label: &str, nulls: usize) -> Self {
+        let scratch = Scratch::new(label);
+        let mut store = scratch.open_under(StoredPathOrder::Sensitive);
+        let due = |path: &str, value: Option<FrontmatterValue>| {
+            let entries = value.into_iter().map(|value| ("due", value)).collect();
+            document(path, &format!("hash-{path}"), "a body\n")
+                .with_frontmatter(Some(map(entries)), &ContentModel::none())
+        };
+        let mut documents = Vec::new();
+        let mut unheld: Vec<String> = (0..nulls).map(bulk).collect();
+        documents.extend(
+            unheld
+                .iter()
+                .map(|path| due(path, Some(FrontmatterValue::Null))),
+        );
+        let values = [
+            FrontmatterValue::Int(0),
+            FrontmatterValue::Sequence(vec![string("x"), string("y")]),
+            FrontmatterValue::Sequence(Vec::new()),
+            FrontmatterValue::Sequence(vec![FrontmatterValue::Null]),
+            map(Vec::new()),
+        ];
+        let mut held = Vec::new();
+        for (at, value) in values.into_iter().enumerate() {
+            let path = format!("held/{at}.md");
+            documents.push(due(&path, Some(value)));
+            held.push(path);
+        }
+        documents.push(due("omitted.md", None));
+        unheld.push("omitted.md".to_string());
+        write_documents(&mut store.begin_request(), &documents);
+        let reader = Arc::new(
+            store
+                .open_reader()
+                .reader
+                .expect("a live store mints a reader"),
+        );
+        Due {
+            _scratch: scratch,
+            _store: store,
+            reader,
+            held,
+            unheld,
+        }
+    }
+
+    /// The steps a first page of two of `params` takes.
+    fn drain_first(&self, params: &FindParams) -> u64 {
+        let snapshot = self.snapshot();
+        snapshot
+            .find(&params.clone().with_limit(2), &ContentModel::none())
+            .expect("a find");
+        snapshot.counters().vm_steps()
+    }
+
+    /// Every page of `params`, two rows at a time.
+    fn drain(&self, params: &FindParams) -> Vec<String> {
+        let mut paths = Vec::new();
+        let mut after: Option<Cursor> = None;
+        loop {
+            let mut page = params.clone().with_limit(2);
+            if let Some(cursor) = after.take() {
+                page = page.with_after(cursor);
+            }
+            let snapshot = self.snapshot();
+            let found = snapshot.find(&page, &ContentModel::none()).expect("a find");
+            paths.extend(found.rows.iter().map(|row| row.path.as_str().to_string()));
+            match found.next {
+                Some(next) => after = Some(next),
+                None => return paths,
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        self.reader
+            .try_take()
+            .expect("a handle nothing is reading holds its connection")
+            .establish()
+            .expect("a snapshot")
+    }
+}
+
+/// **A presence page costs no null it does not keep, and answers alike on
+/// either side of the drive's switch.** A presence part drives from its
+/// source, in path order, while its key holds no more than
+/// [`NULL_SKIP_CEILING`] nulls, and from what it matched past that. Both drain
+/// the same answer, a descending page among them, and past the switch a first
+/// page takes the same steps however many more nulls stand before the notes it
+/// keeps. A `missing` page over the same notes fills from the nulls it walks.
+#[test]
+fn a_presence_page_answers_alike_and_passes_no_bunch_of_nulls() {
+    let has = || request().with_predicates([Predicate::has("due")]);
+    let missing = || request().with_predicates([Predicate::missing("due")]);
+    // The list of a null counts toward the ceiling beside the scalar nulls.
+    for nulls in [NULL_SKIP_CEILING - 1, NULL_SKIP_CEILING] {
+        let vault = Due::new("drive-due-switch", nulls);
+        assert_eq!(vault.drain(&has()), vault.held, "{nulls} nulls");
+        assert_eq!(vault.drain(&missing()), vault.unheld, "{nulls} nulls");
+        let down =
+            sorted(SortKey::path(), Direction::Descending).with_predicates([Predicate::has("due")]);
+        let mut descending = vault.drain(&down);
+        descending.reverse();
+        assert_eq!(descending, vault.held, "{nulls} nulls, descending");
+        let sourced = vault
+            .snapshot()
+            .find_plans(&has().with_limit(2), &ContentModel::none())
+            .expect("the plans of a find")
+            .iter()
+            .any(|plan| plan.plan.sql.contains("fp.container = ?"));
+        assert_eq!(sourced, nulls < NULL_SKIP_CEILING, "{nulls} nulls");
+    }
+
+    let small = Due::new("drive-due-small", 2 * NULL_SKIP_CEILING);
+    let large = Due::new("drive-due-large", 8 * NULL_SKIP_CEILING);
+    for (name, params) in [("has", has()), ("missing", missing())] {
+        let (first_small, first_large) = (small.drain_first(&params), large.drain_first(&params));
+        assert!(
+            first_large <= first_small + first_small / 10,
+            "a first `{name}` page grew with the nulls: {first_small} -> {first_large}"
+        );
+    }
 }

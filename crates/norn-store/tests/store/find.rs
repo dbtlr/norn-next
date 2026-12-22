@@ -473,7 +473,7 @@ fn statement_barred_by(statement: FindStatement) -> &'static str {
         | FindStatement::ClassTotal
         | FindStatement::CandidateSuffixes
         | FindStatement::LinkTargets => "a_read_of_targets_seeks_the_class_or_the_path_each_names",
-        FindStatement::PartCeiling | FindStatement::DocumentSpan => {
+        FindStatement::PartCeiling | FindStatement::DocumentSpan | FindStatement::NullCeiling => {
             "a_part_ceiling_probe_reads_the_parts_own_seek_and_stops_past_the_ceiling"
         }
     }
@@ -564,7 +564,11 @@ fn the_find_bars_cover_every_statement_and_filter_once() {
         crate::find_advisory::OFFSET_PROBES.to_vec(),
         hydration_statements(),
         crate::links::LINK_READS.to_vec(),
-        vec![FindStatement::PartCeiling, FindStatement::DocumentSpan],
+        vec![
+            FindStatement::PartCeiling,
+            FindStatement::DocumentSpan,
+            FindStatement::NullCeiling,
+        ],
     ];
     let mut slots: Vec<usize> = Vec::new();
     for statements in &per_bar {
@@ -1470,7 +1474,11 @@ fn filter_bars() -> Vec<FilterBar> {
             probes: vec![(
                 Predicate::has("status"),
                 ReadFilter::Present,
-                field_seek("fp", "document_fields_presence", "(key=?)"),
+                field_seek(
+                    "fv",
+                    "document_fields_value_type",
+                    "(key=? AND value_type=?)",
+                ),
             )],
         },
         FilterBar {
@@ -1673,8 +1681,10 @@ fn judge_from_the_place(page: &QueryPlan, shape: ReadFilter, seek: &Seek) {
         panic!("{shape:?} drives a path page by an index seek");
     };
     let (access, constraint) = match shape {
+        // A presence source walks the presence rows, where its set reads the
+        // value rows.
         ReadFilter::Present => (
-            *access,
+            Access::Index("document_fields_presence"),
             "(key=? AND container=? AND (path,path)>(?,?))".to_string(),
         ),
         // The page's place, folded into the glob's range, is the one lower
@@ -1693,6 +1703,10 @@ fn judge_from_the_place(page: &QueryPlan, shape: ReadFilter, seek: &Seek) {
     };
     page.assert_no_full_scan();
     page.assert_no_temp_btree();
+    let alias = match shape {
+        ReadFilter::Present => "fp",
+        _ => alias,
+    };
     let rows = rows_of(page, alias);
     rows.assert_searches_through(table, access);
     rows.assert_search_constraint(table, &constraint);
@@ -1706,7 +1720,7 @@ fn judge_tested_at_its_key(page: &QueryPlan, shape: ReadFilter, seek: &Seek) {
         panic!("{shape:?} reads an index");
     };
     let constraint = match shape {
-        ReadFilter::Absent => "(document=? AND key=? AND ordinal=?)",
+        ReadFilter::Absent => "(document=? AND key=? AND ordinal<?)",
         _ => "(document=? AND key=?)",
     };
     page.assert_no_full_scan();
@@ -1818,6 +1832,18 @@ fn every_filter_seeks_the_index_its_values_are_bounds_for() {
                     judge_from_the_place(&plan(page), *shape, seek);
                 } else {
                     judge_filter(&plan(page), seek);
+                    // The set's other arm: the lists and maps under the key,
+                    // which hold no value row that need show them.
+                    if *shape == ReadFilter::Present {
+                        judge_filter(
+                            &plan(page),
+                            &field_seek(
+                                "fc",
+                                "document_fields_presence",
+                                "(key=? AND container=?)",
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -1876,7 +1902,14 @@ fn every_filter_seeks_the_index_its_values_are_bounds_for() {
                 ReadFilter::PathGlob(_) => "documents_path_nocase",
                 _ => index,
             };
-            if shape.is_path_ordered(false) && *index == sourced_from {
+            if *shape == ReadFilter::Present {
+                for root in &mut roots {
+                    root.drop_index("document_fields_presence");
+                }
+            }
+            if shape.is_path_ordered(false)
+                && (*index == sourced_from || *shape == ReadFilter::Present)
+            {
                 let plans = roots[on(*shape)].plans_under(
                     &request().with_predicates([part.clone()]),
                     &declared_readings(),

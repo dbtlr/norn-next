@@ -36,10 +36,17 @@ pub enum ReadFilter {
     NotEqual(FieldMatch),
     /// A value row under the key equals one of the values under the reading.
     Member(FieldMatch),
-    /// The document carries the key: its presence row, on
-    /// `document_fields_presence`.
+    /// The document holds the key with a value other than null. One
+    /// document's answer is one primary-key range over the key's presence row
+    /// and first value row. The set of them is the
+    /// key's non-null scalar rows on `document_fields_value_type` and its list
+    /// and map presence rows on `document_fields_presence`, so no null scalar
+    /// is read. A source walks the presence rows in path order and passes each
+    /// null scalar, so it drives a page only where the key holds few nulls
+    /// ([`NULL_SKIP_CEILING`]).
     Present,
-    /// A readable document does not carry the key.
+    /// A readable document holds no value for the key other than null: it
+    /// omits the key or holds null at it.
     Absent,
     /// A value row under the key sorts before the bound under the order.
     Before(FieldOrder),
@@ -410,6 +417,35 @@ impl Filter {
         self.shape().is_path_ordered(descending) && merges_few
     }
 
+    /// Whether the key this presence part names holds at most `ceiling` null
+    /// values, as one statement answers it: one seek of
+    /// `document_fields_value_type` at `(key, 'null')`, read until one past
+    /// the ceiling. A null inside a list counts too, though a presence source
+    /// passes no document for it, so the answer only ever errs toward not
+    /// driving from the source. `None` for any other part.
+    pub(crate) fn nulls_within(&self, ceiling: usize) -> Option<(String, Vec<Value>)> {
+        let Filter::Bound {
+            shape: ReadFilter::Present,
+            values,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let ceiling = i64::try_from(ceiling).expect("a ceiling fits i64");
+        Some((
+            "SELECT count(*) <= ?2 FROM (SELECT 1 FROM document_fields AS fz
+                     WHERE fz.key = ?1 AND fz.value_type = 'null'
+                     LIMIT ?3)"
+                .to_string(),
+            vec![
+                values[0].clone(),
+                Value::Integer(ceiling),
+                Value::Integer(ceiling + 1),
+            ],
+        ))
+    }
+
     /// The documents this filter keeps, in the answer's path order from
     /// `reach`'s place on, each once, as a statement's `FROM` names one: the
     /// columns `folded`, `path` and `id`, ordered by the first two and
@@ -618,10 +654,12 @@ impl Rows {
 /// The rows a filter of `shape` binding `values` reads, read for `reached`,
 /// its values bound by `binder` in the order the condition names them.
 ///
-/// Every shape reads the same rows either way but a finding's: the set of
-/// documents a finding kind stands over is its findings, each joined to the
-/// document at its path, and one document's question is whether one stands
-/// at its path, which a seek at that path answers.
+/// Every shape reads the same rows either way but two. The set of documents a
+/// finding kind stands over is its findings, each joined to the document at
+/// its path, and one document's question is whether one stands at its path,
+/// which a seek at that path answers. A presence and an absence ask one
+/// document for its presence row and first value row, and read the set off the
+/// key's non-null value rows and its list and map presence rows.
 fn rows_of(shape: ReadFilter, values: &[Value], reached: Reached, binder: &mut Binder) -> Rows {
     // The number this fragment's first value takes: a fragment's values
     // are bound in the order it names them, so they number from here.
@@ -686,11 +724,35 @@ fn rows_of(shape: ReadFilter, values: &[Value], reached: Reached, binder: &mut B
         }
         ReadFilter::Present | ReadFilter::Absent => {
             let key = next();
-            Rows::new(
-                "document_fields AS fp",
-                "fp.document",
-                format!("fp.key = {key} AND fp.ordinal = 0"),
-            )
+            match reached {
+                // One range of the primary key: the presence row and the
+                // first value row, either of which shows a value where the
+                // document holds one.
+                Reached::OneDocument => Rows::new(
+                    "document_fields AS fp",
+                    "fp.document",
+                    format!(
+                        "fp.key = {key} AND fp.ordinal <= 1
+                           AND (fp.container IN ('sequence', 'map')
+                                OR fp.value_type IN ('boolean', 'integer', 'real', 'string'))"
+                    ),
+                ),
+                // Exactly the documents holding a value, read off the rows
+                // that show one: a null scalar holds neither kind of row.
+                Reached::Set | Reached::Seek => Rows::new(
+                    &format!(
+                        "(SELECT fv.document FROM document_fields AS fv
+                             WHERE fv.key = {key}
+                               AND fv.value_type IN ('boolean', 'integer', 'real', 'string')
+                         UNION ALL
+                         SELECT fc.document FROM document_fields AS fc
+                             WHERE fc.key = {key} AND fc.ordinal = 0
+                               AND fc.container IN ('sequence', 'map')) AS fp"
+                    ),
+                    "fp.document",
+                    "1".to_string(),
+                ),
+            }
         }
         ReadFilter::Before(order) => bounded(order, "<", &mut next),
         ReadFilter::After(order) => bounded(order, ">", &mut next),
@@ -888,11 +950,13 @@ fn reading_conditions(reading: FieldMatch, next: &mut dyn FnMut() -> String) -> 
 }
 
 /// The source of a filter of `shape` binding `values`, whose documents stand
-/// in the answer's path order `reach`'s way ([`Filter::source`]): the rows the
-/// filter's set reads ([`rows_of`]), bounded by the reach. A membership is
-/// one arm per member, each the equality its member is — a membership's values
-/// are an equality's with its list where the equality's value stands — and a
-/// presence one arm per container, merged.
+/// in the answer's path order `reach`'s way ([`Filter::source`]), bounded by
+/// the reach. An equality, a tag and a finding read the rows their set reads
+/// ([`rows_of`]). A membership is one arm per member, each the equality its
+/// member is — a membership's values are an equality's with its list where the
+/// equality's value stands. A presence is one arm per container, merged, over
+/// the presence rows, which stand in path order where the value rows its set
+/// reads do not; the scalar arm leaves out the documents holding null.
 fn source_bound(
     shape: ReadFilter,
     values: &[Value],
@@ -920,11 +984,23 @@ fn source_bound(
         ReadFilter::Present => {
             let arms = FieldContainer::ALL
                 .iter()
-                .map(|container| {
-                    let mut rows = rows_of(shape, values, Reached::Set, binder);
-                    let container = binder.bind(Value::Text(container.as_str().to_string()));
-                    rows.condition
-                        .push_str(&format!(" AND fp.container = {container}"));
+                .map(|&container| {
+                    let key = binder.bind(values[0].clone());
+                    let held = binder.bind(Value::Text(container.as_str().to_string()));
+                    let mut condition =
+                        format!("fp.key = {key} AND fp.ordinal = 0 AND fp.container = {held}");
+                    // Only a scalar can be null. The key's null rows are read
+                    // once for the whole arm, at most [`NULL_SKIP_CEILING`] of
+                    // them where the part drives a page: a seek per document
+                    // would cost a read of many arms, as a validate page is,
+                    // more than the arms themselves.
+                    if container == FieldContainer::Scalar {
+                        condition.push_str(&format!(
+                            " AND fp.document NOT IN (SELECT fz.document FROM document_fields AS fz
+                         WHERE fz.key = {key} AND fz.value_type = 'null')"
+                        ));
+                    }
+                    let rows = Rows::new("document_fields AS fp", "fp.document", condition);
                     reach.rows(&rows, binder)
                 })
                 .collect();
@@ -944,6 +1020,13 @@ fn source_bound(
         }
     }
 }
+
+/// The most null values a key may hold and a presence part still drive a page
+/// from its source. The source reads presence rows in path order and passes
+/// each null scalar, so this bounds what one page passes; past it, the part
+/// drives from what it matched or the page walks, as any part in another
+/// order does.
+pub const NULL_SKIP_CEILING: usize = 1024;
 
 /// The most values a membership drives a page from its source with, one seek
 /// of each merged.

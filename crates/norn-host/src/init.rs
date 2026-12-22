@@ -88,7 +88,7 @@ pub(crate) enum InitAdmission<O: EntryOps> {
     Ready(DemandLease<O>),
 }
 
-/// One frontmatter key the vault's documents carry: how many carry it, and
+/// One frontmatter key the vault's documents carry: how many hold a value, and
 /// every container its values sit in, in the vocabulary's order.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ObservedKey {
@@ -103,7 +103,8 @@ const HEADER: &str = "\
 #
 # It declares nothing yet. Have your agent turn the commented hints below
 # into declarations: each names a frontmatter field the vault's documents
-# carry, how many documents carry it, and the shapes its values take. The
+# carry, how many documents hold a value for it (null aside), and the shapes
+# its values take. The
 # `describe` verb reports what the vault declares and what its documents
 # carry.
 version: 1
@@ -128,7 +129,9 @@ pub(crate) fn starter_schema(observed: &[ObservedKey]) -> String {
     if observed.is_empty() {
         return schema;
     }
-    schema.push_str("\n# Observed fields: the key, how many documents carry it, and its shapes.\n");
+    schema.push_str(
+        "\n# Observed fields: the key, how many documents hold a value, and its shapes.\n",
+    );
     for field in observed {
         let shapes: Vec<&str> = field
             .containers
@@ -185,7 +188,8 @@ fn comment_holds(character: char) -> bool {
 }
 
 /// Every frontmatter key `vault`'s documents carry on `snapshot`, in key
-/// order, each with the documents carrying it and its containers.
+/// order, each with the documents holding a value for it, null aside, and its
+/// containers.
 ///
 /// **Read through the Layer 3 builders, in process**: every page of the
 /// describe builder's observed-field facets, and for each key one count of
@@ -497,7 +501,7 @@ mod tests {
         assert_eq!(
             observed,
             format!(
-                "{HEADER}\n# Observed fields: the key, how many documents carry it, and its shapes.\n\
+                "{HEADER}\n# Observed fields: the key, how many documents hold a value, and its shapes.\n\
                  # \"status\": 3 documents; scalar\n\
                  # \"tags\": 1 document; scalar, sequence\n"
             )
