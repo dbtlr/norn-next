@@ -356,8 +356,7 @@ pub enum PageRefusal {
     /// kind of row's, or another collection of a document's; they are equal
     /// where the cursor's key is the paged rows' kind and names no position
     /// among them: a tally's of another width than its own grouping or with a
-    /// member naming no place in its key's order, a finding's at
-    /// another path than the document a get pages, a path order's carrying a
+    /// member naming no place in its key's order, a path order's carrying a
     /// sort value, a hit's, a facet's, a finding's or an ordinal's carrying a
     /// schema fingerprint, which no page of those rows mints, or one whose
     /// position is past what the store counts.
@@ -369,6 +368,14 @@ pub enum PageRefusal {
     CursorOtherGrouping {
         minted: Vec<GroupKey>,
         asked: Vec<GroupKey>,
+    },
+    /// The cursor continues a page of one collection of the document at
+    /// `minted`, and the request pages the same collection, whose rows are
+    /// `paged`, of the document at `asked`.
+    CursorOtherDocument {
+        paged: PagedRows,
+        minted: String,
+        asked: String,
     },
     /// The request answers a summary and carries a cursor. A summary answers
     /// every tally at once and is not paged, so no cursor names a position it
@@ -448,6 +455,10 @@ impl std::fmt::Display for PageRefusal {
                 "the cursor continues a count grouped by {}, and the request groups by {}; {RESTART}",
                 grouping_named(minted),
                 grouping_named(asked)
+            ),
+            PageRefusal::CursorOtherDocument { minted, asked, .. } => write!(
+                formatter,
+                "the cursor continues a page of `{minted}`, and the request pages `{asked}`; {RESTART}"
             ),
             PageRefusal::SummaryNotPaged => {
                 formatter.write_str("a summary is not paged, so it continues no cursor")

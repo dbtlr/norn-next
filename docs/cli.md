@@ -198,6 +198,12 @@ Use `--col field:body` for a frontmatter field named `body`. The built-in
 `--col body` selects document text. When a body or nested collection is
 truncated, the human view shows its full size.
 
+Page one collection with `get --collection`, `--limit` and `--cursor`. A
+cursor belongs to the note and collection that produced it, under any name
+for that note. For another note, or after a rename, the command exits 2 and
+names both paths. Run it again without `--cursor` to start from the first
+page.
+
 ## Search documents
 
 `search` ranks documents by relevance to a plain-text query. A bare search

@@ -938,6 +938,63 @@ fn a_count_cursor_under_another_grouping_is_refused_on_every_surface() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// A collection's cursor continues its own document under any name for it, and
+/// every surface refuses it on another document rather than answer an empty
+/// or misplaced page.
+#[test]
+fn a_collection_cursor_at_another_document_is_refused_on_every_surface() {
+    let (fixture, served, port, bearer) = host("cli-collection-cursor", "");
+    let root = a_vault(&fixture, "notes");
+    for name in ["one", "two"] {
+        std::fs::write(
+            root.join(format!("{name}.md")),
+            "# First\n\n#alpha #beta [[one]] ^b1\n\n## Second\n\n[[two]] ^b2\n",
+        )
+        .unwrap();
+    }
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let body = |target: &str, collection: &str, limit: Value, after: Value| {
+        json!({"vault":address("notes"),"target":target,"columns":[],
+            "collection":collection,"limit":limit,"after":after})
+    };
+    support::eventually("the vault to reach Ready", || {
+        let ready = body("one", "links", Value::Null, Value::Null);
+        json_of(&call::<GetParams>(port, &bearer, Verb::Get, &ready))["reading"]["trust"]["state"]
+            == "ready"
+    });
+    for collection in ["links", "headings", "blocks", "tags"] {
+        let rows = |target: &str, limit: Value, after: Value| {
+            let answer = mcp(
+                port,
+                &bearer,
+                "get",
+                &body(target, collection, limit, after),
+            );
+            answer["report"]["page"]["page"]["value"].clone()
+        };
+        let whole = rows("one", Value::Null, Value::Null)["rows"].clone();
+        assert_eq!(whole.as_array().unwrap().len(), 2, "{collection}");
+        let first = rows("one", json!(1), Value::Null);
+        let cursor = first["next"].as_str().unwrap();
+        let rest = rows("one.md", Value::Null, json!(cursor));
+        assert_eq!(
+            json!([first["rows"][0], rest["rows"][0]]),
+            whole,
+            "{collection}"
+        );
+        let body = body("two", collection, Value::Null, json!(cursor));
+        let native = call::<GetParams>(port, &bearer, Verb::Get, &body);
+        assert_cursor_refused(
+            (&fixture, port, &bearer),
+            &native,
+            ("get", &body),
+            &["get", "two", "--collection", collection, "--cursor", cursor],
+            "continues a page of `one.md`, and the request pages `two.md`",
+        );
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 #[test]
 fn field_flags_match_explicit_equality_on_every_filtered_read_in_one_dispatch() {
     let (fixture, served, port, _bearer) = validate::served_findings("cli-field-flags");

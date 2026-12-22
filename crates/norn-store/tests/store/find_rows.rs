@@ -391,7 +391,7 @@ fn cursor_order_type_and_row_refusals_enforce_minted_order_and_format() {
     // A cursor among non-document rows is refused.
     let ordinal_cursor = Cursor::new(
         WireSnapshot::new(seeded.snapshot().epoch(), 1, None, None),
-        CursorKey::ordinal(CollectionSelector::Headings, 3),
+        CursorKey::ordinal("a.md", CollectionSelector::Headings, 3),
     );
     assert_eq!(
         refusal_under(&request(), &ordinal_cursor, &declared()),

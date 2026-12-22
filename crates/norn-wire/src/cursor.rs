@@ -368,11 +368,14 @@ pub enum CursorKey {
         key: String,
     },
     /// A row of one nested collection of a document, paged by its position
-    /// in that collection. The collection is part of the key, because each
-    /// collection is its own row type and its positions are its own order: a
-    /// position among a document's headings names no place among its tags.
+    /// in that collection. The document and the collection are part of the
+    /// key, because each collection is its own row type and its positions are
+    /// its own order: a position among one document's headings names no place
+    /// among its tags, or among another document's headings.
     #[non_exhaustive]
     Ordinal {
+        /// The path of the document whose collection the page read.
+        path: String,
         /// The collection the page read.
         of: CollectionSelector,
         /// The position the page stopped at.
@@ -462,9 +465,14 @@ impl CursorKey {
         }
     }
 
-    /// The nested collection `of` stopped at `index`.
-    pub const fn ordinal(of: CollectionSelector, index: u64) -> Self {
-        CursorKey::Ordinal { of, index }
+    /// The nested collection `of` of the document at `path`, stopped at
+    /// `index`.
+    pub fn ordinal(path: impl Into<String>, of: CollectionSelector, index: u64) -> Self {
+        CursorKey::Ordinal {
+            path: path.into(),
+            of,
+            index,
+        }
     }
 
     /// The rows this key names a position among.

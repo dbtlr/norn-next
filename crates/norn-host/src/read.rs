@@ -234,6 +234,7 @@ where
                 | PageRefusal::OrderChanged(_)
                 | PageRefusal::CursorNotTaken { .. }
                 | PageRefusal::CursorOtherGrouping { .. }
+                | PageRefusal::CursorOtherDocument { .. }
                 | PageRefusal::SummaryNotPaged
                 | PageRefusal::EmptyMembership { .. }
                 | PageRefusal::OutOfBound { .. }
