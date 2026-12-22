@@ -261,7 +261,7 @@ fn every_shape_has_one_step() {
             assert_eq!(get(&page), Boundary::Structure);
             let continued = page.with_after(norn_wire::Cursor::new(
                 norn_wire::Snapshot::new("epoch", 1, None, None),
-                norn_wire::CursorKey::ordinal(selector, 1),
+                norn_wire::CursorKey::ordinal("note.md", selector, 1),
             ));
             assert_eq!(get(&continued), Boundary::Structure);
         }

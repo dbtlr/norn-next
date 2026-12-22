@@ -679,6 +679,9 @@ pub(crate) fn page_refusal(refusal: PageRefusal) -> PageRefused {
         PageRefusal::CursorOtherGrouping { .. } => {
             ErrorDetail::cursor_not_taken(PagedRows::Tally, PagedRows::Tally)
         }
+        PageRefusal::CursorOtherDocument { paged, .. } => {
+            ErrorDetail::cursor_not_taken(paged, paged)
+        }
         PageRefusal::SummaryNotPaged => {
             ErrorDetail::part_not_taken(RequestPart::Cursor, Some(AnswerShape::Summary))
         }
@@ -1838,6 +1841,7 @@ mod page_refusal_tests {
         OrderChanged,
         CursorNotTaken,
         CursorOtherGrouping,
+        CursorOtherDocument,
         SummaryNotPaged,
         EmptyMembership,
         OutOfBound,
@@ -1866,7 +1870,8 @@ mod page_refusal_tests {
                 Shape::DeclarationNotPinned => Some(Shape::OrderChanged),
                 Shape::OrderChanged => Some(Shape::CursorNotTaken),
                 Shape::CursorNotTaken => Some(Shape::CursorOtherGrouping),
-                Shape::CursorOtherGrouping => Some(Shape::SummaryNotPaged),
+                Shape::CursorOtherGrouping => Some(Shape::CursorOtherDocument),
+                Shape::CursorOtherDocument => Some(Shape::SummaryNotPaged),
                 Shape::SummaryNotPaged => Some(Shape::EmptyMembership),
                 Shape::EmptyMembership => Some(Shape::OutOfBound),
                 Shape::OutOfBound => Some(Shape::UnknownPart),
@@ -1912,6 +1917,7 @@ mod page_refusal_tests {
             PageRefusal::OrderChanged(_) => Shape::OrderChanged,
             PageRefusal::CursorNotTaken { .. } => Shape::CursorNotTaken,
             PageRefusal::CursorOtherGrouping { .. } => Shape::CursorOtherGrouping,
+            PageRefusal::CursorOtherDocument { .. } => Shape::CursorOtherDocument,
             PageRefusal::SummaryNotPaged => Shape::SummaryNotPaged,
             PageRefusal::EmptyMembership { .. } => Shape::EmptyMembership,
             PageRefusal::OutOfBound { .. } => Shape::OutOfBound,
@@ -1991,6 +1997,18 @@ mod page_refusal_tests {
                 },
                 ReasonCode::RequestCursorNotTaken,
                 ErrorDetail::cursor_not_taken(PagedRows::Tally, PagedRows::Tally),
+            ),
+            (
+                PageRefusal::CursorOtherDocument {
+                    paged: PagedRows::DocumentFinding,
+                    minted: "a.md".to_string(),
+                    asked: "b.md".to_string(),
+                },
+                ReasonCode::RequestCursorNotTaken,
+                ErrorDetail::cursor_not_taken(
+                    PagedRows::DocumentFinding,
+                    PagedRows::DocumentFinding,
+                ),
             ),
             (
                 PageRefusal::SummaryNotPaged,

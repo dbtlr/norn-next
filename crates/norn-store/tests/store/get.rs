@@ -812,7 +812,10 @@ fn broken_and_empty_documents_for_records_collections_anchors_and_loading() {
                     "{selector:?}"
                 );
                 let continued = vault.get(&getting("broken").with_collection(selector).with_after(
-                    Cursor::new(gotten.snapshot, CursorKey::ordinal(selector, 99)),
+                    Cursor::new(
+                        gotten.snapshot,
+                        CursorKey::ordinal("broken.md", selector, 99),
+                    ),
                 ));
                 assert!(continued.unsatisfied.is_empty());
                 assert_eq!(
@@ -1578,8 +1581,8 @@ fn drain(
 }
 
 /// **Every collection pages identically at limits 1/2/3, rejects wrong/overflow/
-/// fingerprinted cursors and disallowed parts, and ordinal cursors continue by
-/// position across documents.**
+/// fingerprinted cursors and disallowed parts, and answers an empty page past
+/// a collection's end.**
 #[test]
 fn collection_paging_ordinal_cursors_refusals_and_invalid_parts() {
     let vault = paged_vault("get-collections-and-cursors", 0);
@@ -1705,16 +1708,7 @@ fn collection_paging_ordinal_cursors_refusals_and_invalid_parts() {
             CollectionSelector::Findings,
             Cursor::new(
                 snapshot.clone(),
-                CursorKey::document_finding("other.md", None, FindingKind::UndeclaredTag, 1),
-            ),
-            PagedRows::DocumentFinding,
-            PagedRows::DocumentFinding,
-        ),
-        (
-            CollectionSelector::Findings,
-            Cursor::new(
-                snapshot.clone(),
-                CursorKey::ordinal(CollectionSelector::Findings, 1),
+                CursorKey::ordinal("paged.md", CollectionSelector::Findings, 1),
             ),
             collection(CollectionSelector::Findings),
             PagedRows::DocumentFinding,
@@ -1762,7 +1756,7 @@ fn collection_paging_ordinal_cursors_refusals_and_invalid_parts() {
     for (selector, key, paged) in [
         (
             CollectionSelector::Headings,
-            CursorKey::ordinal(CollectionSelector::Headings, past),
+            CursorKey::ordinal("paged.md", CollectionSelector::Headings, past),
             headings_paged,
         ),
         (
@@ -1800,7 +1794,7 @@ fn collection_paging_ordinal_cursors_refusals_and_invalid_parts() {
     for (selector, key, paged) in [
         (
             CollectionSelector::Headings,
-            CursorKey::ordinal(CollectionSelector::Headings, 1),
+            CursorKey::ordinal("paged.md", CollectionSelector::Headings, 1),
             headings_paged,
         ),
         (
@@ -1906,15 +1900,12 @@ fn collection_paging_ordinal_cursors_refusals_and_invalid_parts() {
         assert_eq!(refusal.to_string(), told);
     }
 
-    // Ordinal cursors continue positionally across documents and past end.
+    // An ordinal cursor past the end answers an empty page.
     let body: String = (0..HELD).map(|at| format!("## Heading {at}\n")).collect();
     let pos_vault = Vault::holding(
         "get-ordinal-position",
         Sensitive,
-        &[
-            parsed("one.md", &body),
-            parsed("two.md", &body.to_uppercase()),
-        ],
+        &[parsed("one.md", &body)],
     );
     let texts = |gotten: &Gotten| -> Vec<String> {
         let GetReport::Collection {
@@ -1934,14 +1925,46 @@ fn collection_paging_ordinal_cursors_refusals_and_invalid_parts() {
     let first_pos = pos_vault.get(&headings_req("one").with_limit(2));
     let (_, next_pos) = page_of(&first_pos.report);
     let pos_cursor = next_pos.expect("a next page");
-    let continued = pos_vault.get(&headings_req("two").with_after(pos_cursor.clone()));
-    assert_eq!(texts(&continued), ["HEADING 2", "HEADING 3", "HEADING 4"]);
     let beyond = pos_vault.get(&headings_req("one").with_after(Cursor::new(
         pos_cursor.snapshot().clone(),
-        CursorKey::ordinal(CollectionSelector::Headings, 99),
+        CursorKey::ordinal("one.md", CollectionSelector::Headings, 99),
     )));
     assert!(texts(&beyond).is_empty());
     assert!(page_of(&beyond.report).1.is_none());
+}
+
+/// A collection's cursor continues the document its page read, however the next
+/// request spells it, and on another document is refused, saying how to start
+/// again.
+#[test]
+fn a_collection_cursor_continues_only_the_document_it_was_minted_at() {
+    let vault = paged_vault_under("get-cursor-document", 0, Folding);
+    for selector in SELECTORS {
+        let paging = |target: &str| getting(target).with_collection(selector);
+        let (whole, _) = page_of(&vault.get(&paging("paged")).report);
+        let (_, next) = page_of(&vault.get(&paging("paged").with_limit(1)).report);
+        let cursor = next.expect("a next page");
+        for spelling in ["paged", "paged.md", "PAGED"] {
+            let rest = vault.get(&paging(spelling).with_after(cursor.clone()));
+            assert_eq!(
+                page_of(&rest.report).0,
+                whole[1..],
+                "{selector:?} of {spelling}"
+            );
+        }
+
+        let another = paging("other").with_after(cursor);
+        let refused = match vault.snapshot().get(&another, &declared(), &Text) {
+            Ok(gotten) => panic!("{selector:?} continued to {:?}", gotten.report),
+            Err(refused) => refused,
+        };
+        assert_eq!(
+            refused.to_string(),
+            "the cursor continues a page of `paged.md`, and the request pages `other.md`; retry \
+             without the cursor to start again at the first page",
+            "{selector:?}"
+        );
+    }
 }
 
 // ---- the work bar ----

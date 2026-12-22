@@ -70,21 +70,20 @@
 //! # A collection page is a keyset page by ordinal
 //!
 //! One nested collection — links, headings, block definitions or tags — is
-//! paged in document order by its ordinal, with the collection and the
-//! ordinal the page stopped at as its cursor
+//! paged in document order by its ordinal, with the document's path, the
+//! collection and the ordinal the page stopped at as its cursor
 //! ([`norn_wire::CursorKey::Ordinal`]). Each collection is its own row type,
 //! so a cursor minted paging one refuses on another
-//! ([`PageRefusal::CursorNotTaken`], naming the two). An ordinal cursor names its
-//! collection and a position in it, and no document, so it continues the same
-//! collection of any document from that position, and one past the last row
-//! answers an empty page. The findings standing over the document are paged
+//! ([`PageRefusal::CursorNotTaken`], naming the two). A position past the last
+//! row answers an empty page. The findings standing over the document are paged
 //! in `(position, kind, id)` order at its path — the findings about the
 //! document first, then each link's in the link's order — the order a find's
 //! findings column reads them in, with a document finding's cursor
-//! ([`norn_wire::CursorKey::DocumentFinding`]). That cursor names the path it
-//! was minted at, so at another document's path it names no position
-//! ([`PageRefusal::CursorNotTaken`], a document finding's cursor on a
-//! document's findings paged). A validate's finding cursor names a place in
+//! ([`norn_wire::CursorKey::DocumentFinding`]). Every collection's cursor names
+//! the path it was minted at, so it continues that document under any spelling
+//! that resolves to it, and is refused at another path
+//! ([`PageRefusal::CursorOtherDocument`]) — another document's, or the same
+//! document's after a rename. A validate's finding cursor names a place in
 //! the validate's kind-first order, and an ordinal cursor naming the findings
 //! was minted by no page, so neither names a position either. Either page
 //! reads one row past its bound to learn a next page exists, through the
@@ -387,6 +386,8 @@ struct OrdinalPage<'a> {
     selector: CollectionSelector,
     collection: Nested,
     document: i64,
+    /// The document's path, which the next page's cursor names.
+    path: &'a str,
     limit: usize,
     /// The ordinal the page continues after, and `None` on a first page.
     after: Option<i64>,
@@ -399,6 +400,21 @@ struct Named {
     document: i64,
     path: String,
     wire: norn_wire::DocumentPath,
+}
+
+impl Named {
+    /// Refuse a cursor over `paged` minted at `path`, where that is not this
+    /// document's.
+    fn minted_at(&self, path: &str, paged: PagedRows) -> Result<(), PageRefusal> {
+        if path == self.path {
+            return Ok(());
+        }
+        Err(PageRefusal::CursorOtherDocument {
+            paged,
+            minted: path.to_string(),
+            asked: self.path.clone(),
+        })
+    }
 }
 
 impl Snapshot {
@@ -827,11 +843,12 @@ impl Snapshot {
                 });
             }
         };
-        let (after, moved) = self.ordinal_after(selector, after, lookups)?;
+        let (after, moved) = self.ordinal_after(&named, selector, after, lookups)?;
         let page = OrdinalPage {
             selector,
             collection,
             document: named.document,
+            path: &named.path,
             limit,
             after,
             snapshot,
@@ -881,9 +898,11 @@ impl Snapshot {
 
     /// Where a page of `paged` continues from, and what moved since its
     /// cursor was minted; a first page starts at the first row and nothing
-    /// moved. A cursor minted paging another collection is refused.
+    /// moved. A cursor minted paging another collection, or at another
+    /// document than `named`, is refused.
     fn ordinal_after(
         &self,
+        named: &Named,
         paged: CollectionSelector,
         after: Option<&Cursor>,
         lookups: &mut Lookups,
@@ -893,12 +912,16 @@ impl Snapshot {
         };
         let not_taken =
             || PageRefusal::cursor_not_taken(cursor, PagedRows::Collection { of: paged });
-        let CursorKey::Ordinal { of, index, .. } = cursor.key() else {
+        let CursorKey::Ordinal {
+            path, of, index, ..
+        } = cursor.key()
+        else {
             return Err(not_taken());
         };
         if *of != paged {
             return Err(not_taken());
         }
+        named.minted_at(path, PagedRows::Collection { of: paged })?;
         let index = i64::try_from(*index).map_err(|_| not_taken())?;
         let moved =
             self.judge_unordered_reading(cursor, PagedRows::Collection { of: paged }, lookups)?;
@@ -946,7 +969,11 @@ impl Snapshot {
         let next = read.next.map(|(ordinal, _)| {
             Cursor::new(
                 page.snapshot.clone(),
-                CursorKey::ordinal(page.selector, u64::try_from(ordinal).unwrap_or_default()),
+                CursorKey::ordinal(
+                    page.path,
+                    page.selector,
+                    u64::try_from(ordinal).unwrap_or_default(),
+                ),
             )
         });
         Ok(Some((
@@ -973,9 +1000,7 @@ impl Snapshot {
             Some(cursor) => {
                 // The findings are paged by a document finding's cursor, so an
                 // ordinal naming them was minted by no page, a validate's
-                // finding cursor names a place in another order, and one at
-                // another path names no position among this document's
-                // findings.
+                // finding cursor names a place in another order.
                 let not_taken =
                     || PageRefusal::cursor_not_taken(cursor, PagedRows::DocumentFinding);
                 let CursorKey::DocumentFinding {
@@ -988,9 +1013,7 @@ impl Snapshot {
                 else {
                     return Err(not_taken());
                 };
-                if *path != named.path {
-                    return Err(not_taken());
-                }
+                named.minted_at(path, PagedRows::DocumentFinding)?;
                 let position = cursor_position(*ordinal).ok_or_else(not_taken)?;
                 let id = i64::try_from(*id).map_err(|_| not_taken())?;
                 let moved =

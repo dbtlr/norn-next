@@ -3582,7 +3582,7 @@ mod round_trip {
                 CollectionSelector::Tags,
             ]
             .into_iter()
-            .map(|of| CursorKey::ordinal(of, 3)),
+            .map(|of| CursorKey::ordinal("notes/a.md", of, 3)),
         );
         keys.extend(
             facet_kinds()
@@ -3605,7 +3605,7 @@ mod round_trip {
             .collect();
         cursors.push(Cursor::new(
             Snapshot::new("epoch-1", 0, None, None),
-            CursorKey::ordinal(CollectionSelector::Tags, 0),
+            CursorKey::ordinal("notes/a.md", CollectionSelector::Tags, 0),
         ));
         cursors
     }
@@ -4367,7 +4367,7 @@ mod round_trip {
     fn minted() -> Cursor {
         Cursor::new(
             Snapshot::new("epoch-1", 12, Some("fp-1".to_string()), Some(sidecar(4))),
-            CursorKey::ordinal(CollectionSelector::Headings, 1),
+            CursorKey::ordinal("notes/a.md", CollectionSelector::Headings, 1),
         )
     }
 
@@ -7753,11 +7753,11 @@ mod round_trip {
         {
             let canonical = concat!(
                 r#"{"snapshot":{"epoch":"e","generation":1,"schema_fingerprint":null,"#,
-                r#""sidecar_revision":null},"key":{"row":"ordinal","of":"headings","index":3}}"#
+                r#""sidecar_revision":null},"key":{"row":"ordinal","path":"notes/a.md","of":"headings","index":3}}"#
             );
             let minted = Cursor::new(
                 Snapshot::new("e", 1, None, None),
-                CursorKey::ordinal(CollectionSelector::Headings, 3),
+                CursorKey::ordinal("notes/a.md", CollectionSelector::Headings, 3),
             );
             assert_eq!(
                 serde_json::from_str::<Cursor>(&opaque(canonical.as_bytes()))
@@ -7771,15 +7771,15 @@ mod round_trip {
                 // An extra field the fields do not hold.
                 concat!(
                     r#"{"snapshot":{"epoch":"e","generation":1,"schema_fingerprint":null,"#,
-                    r#""sidecar_revision":null},"key":{"row":"ordinal","of":"headings","index":3},"page":2}"#
+                    r#""sidecar_revision":null},"key":{"row":"ordinal","path":"notes/a.md","of":"headings","index":3},"page":2}"#
                 ),
                 // The same fields in another order.
                 concat!(
-                    r#"{"key":{"row":"ordinal","of":"headings","index":3},"snapshot":{"epoch":"e","#,
+                    r#"{"key":{"row":"ordinal","path":"notes/a.md","of":"headings","index":3},"snapshot":{"epoch":"e","#,
                     r#""generation":1,"schema_fingerprint":null,"sidecar_revision":null}}"#
                 ),
                 // The optional parts left out rather than written null.
-                r#"{"snapshot":{"epoch":"e","generation":1},"key":{"row":"ordinal","of":"headings","index":3}}"#,
+                r#"{"snapshot":{"epoch":"e","generation":1},"key":{"row":"ordinal","path":"notes/a.md","of":"headings","index":3}}"#,
             ];
             for spelling in lax {
                 let read = serde_json::from_str::<Cursor>(&opaque(spelling.as_bytes()));
@@ -7845,7 +7845,7 @@ mod round_trip {
                     PagedRows::RepairDocument,
                 ),
                 (
-                    CursorKey::ordinal(CollectionSelector::Links, 3),
+                    CursorKey::ordinal("notes/a.md", CollectionSelector::Links, 3),
                     PagedRows::Collection {
                         of: CollectionSelector::Links,
                     },
@@ -7990,7 +7990,7 @@ mod round_trip {
         {
             let without = Cursor::new(
                 Snapshot::new("epoch-1", 12, Some("fp-1".to_string()), None),
-                CursorKey::ordinal(CollectionSelector::Headings, 1),
+                CursorKey::ordinal("notes/a.md", CollectionSelector::Headings, 1),
             );
             for revision in [None, Some(sidecar(4))] {
                 assert_eq!(
@@ -8135,7 +8135,7 @@ mod round_trip {
         {
             let typed = Cursor::new(
                 Snapshot::new("epoch-1", 12, Some("fp-1".to_string()), None),
-                CursorKey::ordinal(CollectionSelector::Headings, 1),
+                CursorKey::ordinal("notes/a.md", CollectionSelector::Headings, 1),
             );
             assert_eq!(
                 typed.continuation(&Snapshot::new(
@@ -8156,7 +8156,7 @@ mod round_trip {
         {
             let raw = Cursor::new(
                 Snapshot::new("epoch-1", 12, None, None),
-                CursorKey::ordinal(CollectionSelector::Headings, 1),
+                CursorKey::ordinal("notes/a.md", CollectionSelector::Headings, 1),
             );
             for fingerprint in [None, Some("fp-1".to_string()), Some("fp-2".to_string())] {
                 assert_eq!(
