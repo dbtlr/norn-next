@@ -140,7 +140,7 @@ _Avoid_: Reading (unqualified; a walk refusal that stands is also a reading)
 The ordered rungs a ranked search may answer from: a model-free lexical floor, then model-backed rungs a vault enables. The lexical floor and vectors are retrieval rungs, which find candidates of their own; expansion and re-ranking act on retrieval, expanding the query for or re-ordering what a retrieval rung found. Every ladder holds at least one retrieval rung. A request may run fewer rungs than the vault enables.
 
 **Field universe**:
-The exact set of field names a vault can be asked about: the keys its vault schema declares united with the keys its documents actually carry.
+The exact set of field names a vault can be asked about: the keys its vault schema names, in a field declaration or a validation rule, united with the keys its documents actually carry.
 
 **Vault request**:
 A request addressed to one vault and answered by the host from that vault's entry. Every read and reload is a vault request, and so is a status reading that names a vault.

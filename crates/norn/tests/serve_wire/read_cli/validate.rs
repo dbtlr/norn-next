@@ -2,6 +2,7 @@
 //! exit it decides, compared with the same host's native and MCP answers.
 use super::{from_lines, json_out, mcp};
 use crate::cli::cli;
+use crate::rebuild_cli::cli_past_held;
 use crate::*;
 
 /// Two rules filed under one kind at two severities, and a broken link: the
@@ -321,5 +322,161 @@ fn a_validate_on_a_ready_host_dispatches_once_whatever_its_verdict() {
             "{args:?}"
         );
     }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// A field only a schema rule names answers every read on both surfaces before
+/// a note carries it, and follows the active rules: a refused reload keeps the
+/// last good ones, and an accepted one adds and drops their fields.
+#[test]
+fn a_field_only_a_rule_names_is_known_while_the_rule_is_active() {
+    let (fixture, served, port, bearer) = host("cli-rule-fields", "");
+    let root = fixture.sandbox.work_dir().join("notes");
+    let schema = root.join(".norn/schema.yaml");
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    std::fs::write(
+        &schema,
+        "version: 1\nrules:\n  owned:\n    severity: error\n    required:\n      owner:\n  \
+         tasks:\n    severity: warning\n    match: {frontmatter: {type: task}}\n    \
+         required:\n      assignee:\n",
+    )
+    .unwrap();
+    for (name, kind) in [
+        ("a", "note"),
+        ("b", "note"),
+        ("c", "note"),
+        ("d", "task"),
+        ("e", "task"),
+    ] {
+        std::fs::write(
+            root.join(format!("{name}.md")),
+            format!("---\ntype: {kind}\n---\nA body.\n"),
+        )
+        .unwrap();
+    }
+    let every = ["a.md", "b.md", "c.md", "d.md", "e.md"];
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    support::eventually("every finding to stand on a Ready vault", || {
+        let body = validating(json!([]));
+        let answer = json_of(&call::<ValidateParams>(
+            port,
+            &bearer,
+            Verb::Validate,
+            &body,
+        ));
+        answer["reading"]["trust"]["state"] == "ready"
+            && answer["report"]["page"]["rows"].as_array().map(Vec::len) == Some(7)
+    });
+
+    // Each read over the CLI, equal to the tool's over the same predicates.
+    let read = |tool: &str, filters: &[&str], predicates: Value, exit: i32| {
+        let args = [&["--vault", "notes", "--format", "json", tool], filters].concat();
+        let answer = json_out(&cli(&fixture, port, &args, exit));
+        let body = match tool {
+            "validate" => validating(predicates),
+            "count" => json!({"vault":address("notes"),"predicates":predicates,"by":[],
+                "limit":null,"after":null}),
+            _ => json!({"vault":address("notes"),"predicates":predicates,"sort":null,
+                "columns":[],"limit":null,"after":null}),
+        };
+        assert_eq!(answer, mcp(port, &bearer, tool, &body), "{args:?}");
+        answer
+    };
+    let paths = |answer: &Value| -> Vec<String> {
+        answer["report"]["page"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let missing = |key: &str| json!([{"op":"missing","key":key}]);
+
+    let unowned = ["--missing", "owner"];
+    assert_eq!(paths(&read("find", &unowned, missing("owner"), 0)), every);
+    let counted = read("count", &unowned, missing("owner"), 0);
+    assert_eq!(counted["report"]["rows"][0]["count"], 5);
+    let findings = read("validate", &unowned, missing("owner"), 4);
+    assert_eq!(findings["report"]["has_errors"], true);
+    assert_eq!(
+        paths(&findings).len(),
+        7,
+        "five errors, and the two warnings that stand on the same notes"
+    );
+    let has = read(
+        "find",
+        &["--has", "owner"],
+        json!([{"op":"has","key":"owner"}]),
+        0,
+    );
+    assert!(paths(&has).is_empty());
+    assert_eq!(has["unsatisfied"], json!([]));
+
+    // Knowing a scoped rule's field narrows nothing to the notes it selects.
+    assert_eq!(
+        paths(&read(
+            "find",
+            &["--missing", "assignee"],
+            missing("assignee"),
+            0
+        )),
+        every
+    );
+    assert_eq!(
+        paths(&read(
+            "find",
+            &["--missing", "assignee", "--eq", "type:task"],
+            json!([{"op":"missing","key":"assignee"},{"op":"eq","key":"type","value":"task"}]),
+            0,
+        )),
+        ["d.md", "e.md"]
+    );
+    let typo = read("find", &["--missing", "ownre"], missing("ownre"), 3);
+    assert!(paths(&typo).is_empty());
+    assert_eq!(typo["unsatisfied"][0]["did_you_mean"], json!(["owner"]));
+
+    // A filtered write selects the same notes, and its preview names them.
+    let set = [
+        "--vault",
+        "notes",
+        "set",
+        "--missing",
+        "owner",
+        "--set",
+        "owner=me",
+        "--dry-run",
+    ];
+    let preview = cli(&fixture, port, &set, 0).stdout_text();
+    for path in every {
+        assert!(preview.contains(path), "{path}: {preview}");
+    }
+
+    let reload = |text: &str, exit| {
+        std::fs::write(&schema, text).unwrap();
+        cli_past_held(
+            &fixture,
+            port,
+            &["vault", "reload", "--vault", "notes"],
+            exit,
+        )
+    };
+    reload("version: 1\nrules: [\n", 25);
+    assert_eq!(paths(&read("find", &unowned, missing("owner"), 0)), every);
+
+    reload(
+        "version: 1\nrules:\n  reviewed:\n    required:\n      reviewer:\n",
+        0,
+    );
+    let dropped = read("find", &unowned, missing("owner"), 3);
+    assert_eq!(dropped["unsatisfied"][0]["key"], "owner");
+    assert_eq!(
+        paths(&read(
+            "find",
+            &["--missing", "reviewer"],
+            missing("reviewer"),
+            0
+        )),
+        every
+    );
     assert_eq!(served.terminate().0.code(), Some(0));
 }

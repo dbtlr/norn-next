@@ -11,10 +11,11 @@ use norn_store::{
     ReadStatement, SnapshotReader, Span, Store, TagFact, TagSource, Validation, induced_failure,
 };
 use norn_wire::{
-    BlockRow, CollectionSelector, Column, Cursor, CursorKey, CursorOrderChanged, Direction,
-    FieldValue, FindParams, FindingKind, LinkHealth, Moved, PagedRows, Predicate,
-    Snapshot as WireSnapshot, Sort, SortKey, TagRow, Unsatisfied, ValidateParams, VaultAddress,
-    VaultName,
+    AuthoredValue, BlockRow, CollectionSelector, Column, CountParams, Cursor, CursorKey,
+    CursorOrderChanged, Direction, FieldValue, FindParams, FindingKind, GroupKey, LinkHealth,
+    Moved, PagedRows, Predicate, RuleClosedSet, RuleForbiddenFix, RuleMatch, SchemaRule, Severity,
+    Snapshot as WireSnapshot, Sort, SortKey, TagRow, Tally, Unsatisfied, ValidateParams, ValueMap,
+    VaultAddress, VaultName,
 };
 
 use crate::common::known;
@@ -1137,6 +1138,76 @@ fn findings_column_and_row_ceilings_truncate_with_true_totals() {
 /// carries.
 fn declaring_due() -> ContentModel {
     declared().declare("due")
+}
+
+/// **A field any part of a schema rule names is in the field universe before a
+/// document carries it.** Its absence selects every readable document, its
+/// presence selects none and is satisfied, and no place a request names it
+/// reports it. A near miss still reports it, and a creation rule's default
+/// puts no field there.
+#[test]
+fn a_field_only_a_rule_names_is_known_wherever_a_request_names_it() {
+    let seeded = Seeded::new("find-rule-fields");
+    let rule = SchemaRule::new("work", Severity::Error)
+        .with_match(RuleMatch::new(
+            [("kind".to_string(), vec!["work".to_string()])],
+            None,
+        ))
+        .with_required("owner", None)
+        .with_forbidden(
+            "assignee",
+            Some(RuleForbiddenFix::RenameTo("reviewer".to_string())),
+        )
+        .with_one_of("phase", RuleClosedSet::new(["todo".to_string()], []))
+        .with_max_length("summary", 80);
+    let declared = declared().declare_rule(rule).declare_creation_rule(
+        "capture",
+        "notes/{{title}}.md",
+        Vec::new(),
+        ValueMap::new([("mood".to_string(), AuthoredValue::string("calm"))]).expect("one key"),
+        None,
+    );
+    let found = |params: FindParams| seeded.found_under(&params, &declared);
+    let every = paths(&found(request()));
+    assert_eq!(every.len(), 5);
+
+    for key in ["kind", "owner", "assignee", "reviewer", "phase", "summary"] {
+        let missing = found(request().with_predicates([Predicate::missing(key)]));
+        assert_eq!(paths(&missing), every, "{key}");
+        assert_eq!(missing.unsatisfied, [], "{key}");
+        let has = found(request().with_predicates([Predicate::has(key)]));
+        assert!(has.rows.is_empty(), "{key}");
+        assert_eq!(has.unsatisfied, [], "{key}");
+        let elsewhere = found(
+            sorted(SortKey::field(key), Direction::Ascending).with_columns([Column::field(key)]),
+        );
+        assert_eq!(paths(&elsewhere), every, "{key}");
+        assert_eq!(elsewhere.unsatisfied, [], "{key}");
+        let counted = seeded
+            .snapshot()
+            .count(
+                &CountParams::new(request().vault).with_by([GroupKey::field(key)]),
+                &declared,
+            )
+            .expect("a count");
+        assert_eq!(counted.tallies, [Tally::new([None], 5)], "{key}");
+        assert_eq!(counted.unsatisfied, [], "{key}");
+    }
+
+    let typo = found(request().with_predicates([Predicate::missing("ownre")]));
+    assert!(typo.rows.is_empty());
+    assert_eq!(
+        typo.unsatisfied,
+        [Unsatisfied::unknown_predicate_key(
+            "ownre",
+            vec!["owner".to_string()]
+        )]
+    );
+    let default = found(request().with_predicates([Predicate::missing("mood")]));
+    assert_eq!(
+        default.unsatisfied,
+        [Unsatisfied::unknown_predicate_key("mood", Vec::new())]
+    );
 }
 
 /// **Unknown keys are reported with suggestions, unmatchable path parts are

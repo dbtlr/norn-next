@@ -404,6 +404,39 @@ impl SchemaRule {
         }
     }
 
+    /// Every frontmatter field a part of the rule names: what it selects by,
+    /// requires, forbids, renames a forbidden field to, closes over a set or
+    /// limits in length. A field two parts name comes twice.
+    pub fn fields(&self) -> impl Iterator<Item = &str> {
+        // No wildcard, so a part added to a rule does not compile until this
+        // says whether it names fields.
+        let SchemaRule {
+            name: _,
+            description: _,
+            severity: _,
+            selects,
+            exclude: _,
+            required,
+            forbidden,
+            one_of,
+            max_length,
+            allowed_paths: _,
+        } = self;
+        let renamed = forbidden.values().filter_map(|fix| match fix {
+            Some(RuleForbiddenFix::RenameTo(target)) => Some(target),
+            Some(RuleForbiddenFix::Remove) | None => None,
+        });
+        selects
+            .iter()
+            .flat_map(|selects| selects.frontmatter.keys())
+            .chain(required.keys())
+            .chain(forbidden.keys())
+            .chain(renamed)
+            .chain(one_of.keys())
+            .chain(max_length.keys())
+            .map(String::as_str)
+    }
+
     /// The same rule, described as `description`.
     #[must_use]
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
