@@ -103,6 +103,11 @@
 //!   asking, up to about five times the steps such a page took when it asked
 //!   at the ceiling first, and constant in the vault.
 //!
+//! **A presence part is path-ordered only while its key holds few nulls.** Its
+//! source passes every null scalar between the documents it keeps, so past
+//! [`NULL_SKIP_CEILING`] nulls it drives as a part in another order does: from
+//! what it matched, which reads no null, or by a walk.
+//!
 //! **What stays a declared limit** is a page that walks past many rows to
 //! reach the next of a few once the budget reaches the ceiling: a part
 //! keeping more than the ceiling with its documents bunched together, or a
@@ -141,7 +146,7 @@ use crate::find::{FindStatement, compose_document_span};
 use crate::store::Snapshot;
 
 use super::page::{KeysetPage, fill_from};
-use super::{Filter, Lookups, Ran, Stepped};
+use super::{Filter, Lookups, NULL_SKIP_CEILING, Ran, Stepped};
 
 /// The fewest documents, per row a page reads, a part may keep and still
 /// drive the page from what it matched, however small the vault: a floor on
@@ -364,7 +369,7 @@ impl Snapshot {
         let mut found: Vec<P::Row> = Vec::new();
         let mut queue: VecDeque<P::Section> = sections.into();
         let settled = match settled {
-            Settled::Unasked => match settled_driver(parts, descending) {
+            Settled::Unasked => match self.ordered_driver(parts, descending, lookups)? {
                 Some(driver) => Settled::Driver(driver),
                 None => Settled::Unasked,
             },
@@ -408,6 +413,36 @@ impl Snapshot {
             settled,
             stepped,
         })
+    }
+
+    /// The driver a page takes before it walks or asks what a part keeps
+    /// ([`settled_driver`]). A presence part's source passes every null
+    /// scalar standing between the documents it keeps, so where one would
+    /// drive, one [`FindStatement::NullCeiling`] asks how many nulls its key
+    /// holds, and past [`NULL_SKIP_CEILING`] the part is left to drive as a
+    /// part in another order does.
+    fn ordered_driver(
+        &self,
+        parts: &[&Filter],
+        descending: Option<bool>,
+        lookups: &mut Lookups,
+    ) -> Result<Option<Driver>, StoreError> {
+        let mut bunched = Vec::new();
+        loop {
+            let driver = settled_driver(parts, descending, &bunched);
+            let Some(Driver::Ordered(at)) = driver else {
+                return Ok(driver);
+            };
+            let Some(statement) = parts[at].nulls_within(NULL_SKIP_CEILING) else {
+                return Ok(driver);
+            };
+            let probe = Ran::new(FindStatement::NullCeiling, statement)
+                .narrowed_by(vec![parts[at].shape()]);
+            if self.ask(&mut lookups.ran, probe, "asking how many nulls a key holds")? {
+                return Ok(driver);
+            }
+            bunched.push(at);
+        }
     }
 
     /// `found` filled to `rows` from the sections `queue` holds, each read
@@ -631,11 +666,16 @@ fn ordered_selectivity(part: &Filter) -> u8 {
 
 /// The driver a page takes without walking or asking: the most selective part
 /// that keeps its documents in the page's order where the page reads in the
-/// answer's path order, and a walk where no part keeps what it seeks.
-fn settled_driver(parts: &[&Filter], descending: Option<bool>) -> Option<Driver> {
+/// answer's path order, and a walk where no part keeps what it seeks. A part
+/// at a position in `unordered` does not drive from its source.
+fn settled_driver(
+    parts: &[&Filter],
+    descending: Option<bool>,
+    unordered: &[usize],
+) -> Option<Driver> {
     if let Some(descending) = descending
         && let Some((at, _)) = keeping(parts)
-            .filter(|(_, part)| part.is_path_ordered(descending))
+            .filter(|(at, part)| part.is_path_ordered(descending) && !unordered.contains(at))
             .min_by_key(|(_, part)| ordered_selectivity(part))
     {
         return Some(Driver::Ordered(at));

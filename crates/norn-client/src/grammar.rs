@@ -79,10 +79,10 @@ pub(crate) struct Filters {
     /// Match KEY=VALUE or any value in a bracketed list.
     #[option(name = "where")]
     pub(crate) clauses: Vec<String>,
-    /// Require that the document carries FIELD.
+    /// Require that FIELD holds a value other than null.
     #[option]
     pub(crate) has: Vec<String>,
-    /// Require that the document does not carry FIELD.
+    /// Require that FIELD is absent or null.
     #[option]
     pub(crate) missing: Vec<String>,
     /// Require a FIELD:VALUE value that sorts before VALUE.

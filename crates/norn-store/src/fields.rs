@@ -29,7 +29,8 @@
 //! because a request's value and a projected field's value both cross as that
 //! unquoted text, and a quoted spelling here would be an equality that never
 //! matches. A null, and a float JSON cannot spell, is a scalar whose raw text is
-//! SQL `NULL`: the key is still present, and no equality matches it.
+//! SQL `NULL` and whose type is null, as the canonical projection reads both:
+//! the key still carries its rows, and no equality matches it.
 //!
 //! Beside the raw text each value row records its parsed type, so a
 //! repair advisory can count types without reading a frontmatter projection.
@@ -357,7 +358,12 @@ fn value_row(value: &FrontmatterValue) -> (FieldValueType, Option<String>) {
         FrontmatterValue::Null => (FieldValueType::Null, None),
         FrontmatterValue::Bool(flag) => (FieldValueType::Boolean, Some(flag.to_string())),
         FrontmatterValue::Int(number) => (FieldValueType::Integer, Some(number.to_string())),
-        FrontmatterValue::Float(number) => (FieldValueType::Real, float_text(*number)),
+        // A float JSON cannot spell reads as null in the canonical projection,
+        // so its row says null too, and one test of the type tells a value.
+        FrontmatterValue::Float(number) => match float_text(*number) {
+            Some(text) => (FieldValueType::Real, Some(text)),
+            None => (FieldValueType::Null, None),
+        },
         FrontmatterValue::String(text) => (FieldValueType::String, Some(text.clone())),
         FrontmatterValue::Sequence(_) => (FieldValueType::Sequence, None),
         FrontmatterValue::Map(_) => (FieldValueType::Map, None),

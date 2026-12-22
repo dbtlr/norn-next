@@ -60,7 +60,7 @@ use norn_wire::{FindingKind, LinkAddressKind, ValidateParams, ValidateReport, Va
 /// The digest the corpus derives to, and the derivation version it was taken
 /// under.
 const PINNED: (DerivationVersion, &str) = (
-    DerivationVersion::new(19),
+    DerivationVersion::new(20),
     "dff19df383589b78cf4feaa8672b028f01c11857ebb1fe517165ae3f0ddf8e47",
 );
 

@@ -183,7 +183,10 @@ After `find`, `count`, `search` or `validate`, write `--FIELD VALUE` or
 Repeat filters to require every one. A field is known when the schema
 declares it, a schema rule names it or a note carries it. For example,
 `--missing owner` lists the notes without the `owner` a rule requires, even
-before any note has one. An unknown field returns an unsatisfied answer
+before any note has one. `--missing` also matches a note holding the field as
+null, such as a blank `status:` line, and `--has` excludes it, as a required
+field rule does. Empty text, an empty list or map, `false`, `0` and the text
+`"null"` are values. An unknown field returns an unsatisfied answer
 (exit 3). A missing value exits 2 before any request. Attach values
 that start with a hyphen, as in `--status=-draft`.
 

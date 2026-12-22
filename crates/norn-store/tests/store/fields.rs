@@ -221,7 +221,7 @@ fn stored_fields(request: &mut norn_store::Request<'_>, at: &str) -> FieldRows {
 /// element of a sequence in element order, is one value row carrying its type
 /// and its canonical scalar text unquoted. A top-level map yields no value
 /// rows. A nested container, a null and a float JSON cannot spell have no raw
-/// text — present, and matched by no value. A
+/// text, and match no value; such a float is typed as the null it reads as. A
 /// repeated key keeps its last value.
 #[test]
 fn a_documents_rows_are_a_presence_row_per_key_and_a_value_row_per_element() {
@@ -257,7 +257,7 @@ fn a_documents_rows_are_a_presence_row_per_key_and_a_value_row_per_element() {
         presence(at, "empty", FieldContainer::Scalar),
         raw(at, "empty", 1, None, false, FieldValueType::Null),
         presence(at, "infinite", FieldContainer::Scalar),
-        raw(at, "infinite", 1, None, false, FieldValueType::Real),
+        raw(at, "infinite", 1, None, false, FieldValueType::Null),
         presence(at, "none", FieldContainer::Sequence),
         presence(at, "nothing", FieldContainer::Map),
         presence(at, "ratio", FieldContainer::Scalar),

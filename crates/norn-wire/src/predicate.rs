@@ -71,13 +71,16 @@ pub enum Predicate {
         #[schemars(length(min = 1))]
         values: Vec<String>,
     },
-    /// The document carries `key` at all.
+    /// The document holds `key` with a value other than null. A blank `key:`
+    /// line is null. Empty text, an empty list or map, `false`, zero and the
+    /// text `"null"` are values.
     #[non_exhaustive]
     Has {
         /// The frontmatter key.
         key: String,
     },
-    /// A readable document does not carry `key`.
+    /// A readable document holds no value for `key` but null: it omits the
+    /// key or holds null at it.
     #[non_exhaustive]
     Missing {
         /// The frontmatter key.

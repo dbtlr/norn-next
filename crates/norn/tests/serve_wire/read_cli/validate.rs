@@ -4,6 +4,7 @@ use super::{from_lines, json_out, mcp};
 use crate::cli::cli;
 use crate::rebuild_cli::cli_past_held;
 use crate::*;
+use norn_wire::FindParams;
 
 /// Two rules filed under one kind at two severities, and a broken link: the
 /// findings in `(kind, path)` order are a warning at `a-note.md`, one at
@@ -478,5 +479,211 @@ fn a_field_only_a_rule_names_is_known_while_the_rule_is_active() {
         )),
         every
     );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// Presence reads agree with the required rule: a key that is absent or holds
+/// null, a blank line and a float no projection can spell among them, is
+/// missing, and any other value is present.
+/// The agreement holds through edits, a reload, pages, a count, a write
+/// preview and both surfaces, and an unreadable document stays unknown.
+#[test]
+fn missing_selects_what_the_required_rule_reports_and_has_selects_the_rest() {
+    let (fixture, served, port, bearer) = host("cli-null-presence", "");
+    let root = fixture.sandbox.work_dir().join("notes");
+    let schema = root.join(".norn/schema.yaml");
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    let owned = "version: 1\nrules:\n  owned:\n    required:\n      status:\n";
+    std::fs::write(&schema, owned).unwrap();
+    for (name, line) in [
+        ("absent", ""),
+        ("blank", "status:\n"),
+        ("explicit", "status: null\n"),
+        ("infinite", "status: -.inf\n"),
+        ("not-a-number", "status: .nan\n"),
+        ("empty-text", "status: \"\"\n"),
+        ("empty-list", "status: []\n"),
+        ("empty-map", "status: {}\n"),
+        ("zero", "status: 0\n"),
+        ("false", "status: false\n"),
+        ("quoted-null", "status: \"null\"\n"),
+        ("null-list", "status: [null]\n"),
+        ("open", "status: open\n"),
+    ] {
+        std::fs::write(
+            root.join(format!("{name}.md")),
+            format!("---\nkind: note\n{line}---\nA body.\n"),
+        )
+        .unwrap();
+    }
+    // Known by name, with content nothing can read.
+    let unreadable = root.join("unreadable.md");
+    std::fs::write(&unreadable, "---\nkind: note\n---\nA body.\n").unwrap();
+    std::fs::set_permissions(
+        &unreadable,
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let unset = [
+        "absent.md",
+        "blank.md",
+        "explicit.md",
+        "infinite.md",
+        "not-a-number.md",
+    ];
+    let set = [
+        "empty-list.md",
+        "empty-map.md",
+        "empty-text.md",
+        "false.md",
+        "null-list.md",
+        "open.md",
+        "quoted-null.md",
+        "zero.md",
+    ];
+
+    // The CLI's answer, held equal to the MCP tool's over the same predicates.
+    let read = |tool: &str, filters: &[&str], predicates: Value, exit: i32| {
+        let args = [&["--vault", "notes", "--format", "json", tool], filters].concat();
+        let answer = json_out(&cli(&fixture, port, &args, exit));
+        let body = match tool {
+            "validate" => validating(predicates),
+            "count" => json!({"vault":address("notes"),"predicates":predicates,"by":[],
+                "limit":null,"after":null}),
+            _ => json!({"vault":address("notes"),"predicates":predicates,"sort":null,
+                "columns":[],"limit":null,"after":null}),
+        };
+        assert_eq!(answer, mcp(port, &bearer, tool, &body), "{args:?}");
+        answer
+    };
+    let paths = |answer: &Value| -> Vec<String> {
+        answer["report"]["page"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let predicate = |op: &str| json!([{"op":op,"key":"status"}]);
+    // Every page of two, one after another, as one list.
+    let paged = |op: &str| {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let flag = format!("--{op}");
+            let mut args = vec![
+                "--vault", "notes", "--format", "json", "find", &flag, "status", "--limit", "2",
+            ];
+            if let Some(cursor) = &cursor {
+                args.extend(["--cursor", cursor]);
+            }
+            let answer = json_out(&cli(&fixture, port, &args, 0));
+            all.extend(paths(&answer));
+            match answer["report"]["page"]["next"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => return all,
+            }
+        }
+    };
+    let answers = |unset: &[&str], set: &[&str]| {
+        for (op, expected) in [("missing", unset), ("has", set)] {
+            let flag = format!("--{op}");
+            let filter = [flag.as_str(), "status"];
+            assert_eq!(
+                paths(&read("find", &filter, predicate(op), 0)),
+                expected,
+                "{op}"
+            );
+            let counted = read("count", &filter, predicate(op), 0);
+            assert_eq!(
+                counted["report"]["rows"][0]["count"],
+                expected.len(),
+                "{op}"
+            );
+            assert_eq!(paged(op), expected, "{op}");
+        }
+        let mut required: Vec<String> = Vec::new();
+        let answer = read("validate", &[], json!([]), 4);
+        for row in answer["report"]["page"]["rows"].as_array().unwrap() {
+            if row["kind"] == "field/required-missing" {
+                required.push(row["path"].as_str().unwrap().to_owned());
+            }
+        }
+        required.sort();
+        assert_eq!(required, unset, "the required rule");
+    };
+    let settles = |unset: &[&str]| {
+        support::eventually("the reads to reach the edit", || {
+            let body = json!({"vault":address("notes"),"predicates":predicate("missing"),
+                "sort":null,"columns":[],"limit":null,"after":null});
+            let answer = json_of(&call::<FindParams>(port, &bearer, Verb::Find, &body));
+            answer["reading"]["trust"]["state"] == "ready" && paths(&answer) == unset
+        });
+    };
+    settles(&unset);
+    answers(&unset, &set);
+    let every = read("find", &[], json!([]), 0);
+    assert!(paths(&every).contains(&"unreadable.md".to_string()));
+
+    let unknown = read(
+        "find",
+        &["--missing", "stauts"],
+        json!([{"op":"missing","key":"stauts"}]),
+        3,
+    );
+    assert!(paths(&unknown).is_empty());
+    assert_eq!(unknown["unsatisfied"][0]["did_you_mean"], json!(["status"]));
+
+    // A write selecting what is missing names the blank field's note.
+    let preview = cli(
+        &fixture,
+        port,
+        &[
+            "--vault",
+            "notes",
+            "set",
+            "--missing",
+            "status",
+            "--set",
+            "status=new",
+            "--dry-run",
+        ],
+        0,
+    )
+    .stdout_text();
+    for path in unset {
+        assert!(preview.contains(path), "{path}: {preview}");
+    }
+    for path in set {
+        assert!(!preview.contains(path), "{path}: {preview}");
+    }
+
+    // A value turned to null and back.
+    let open = root.join("open.md");
+    std::fs::write(&open, "---\nkind: note\nstatus:\n---\nA body.\n").unwrap();
+    let nulled = [
+        "absent.md",
+        "blank.md",
+        "explicit.md",
+        "infinite.md",
+        "not-a-number.md",
+        "open.md",
+    ];
+    settles(&nulled);
+    let left: Vec<&str> = set.iter().copied().filter(|p| *p != "open.md").collect();
+    answers(&nulled, &left);
+    std::fs::write(&open, "---\nkind: note\nstatus: open\n---\nA body.\n").unwrap();
+    settles(&unset);
+    answers(&unset, &set);
+
+    std::fs::write(
+        &schema,
+        format!("{owned}  kinds:\n    required:\n      kind:\n"),
+    )
+    .unwrap();
+    cli_past_held(&fixture, port, &["vault", "reload", "--vault", "notes"], 0);
+    settles(&unset);
+    answers(&unset, &set);
     assert_eq!(served.terminate().0.code(), Some(0));
 }
