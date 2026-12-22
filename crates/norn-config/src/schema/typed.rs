@@ -402,6 +402,25 @@ pub fn link_key(raw: &str) -> Option<String> {
     Some(format!("[[{protocol}{}{fragment}]]", link.target))
 }
 
+/// The key a link **a caller names** is compared by, or nothing where `value`
+/// names none.
+///
+/// A filter value on a field declared `link` may be written bare or
+/// bracketed: `beta` names what `[[beta]]` names, with [`link_key`]'s rules
+/// for both, so `beta#Plan` is `[[beta#Plan]]` and `beta|x` is `[[beta]]`.
+/// A bare value holds no bracket, which no note's name does in Obsidian, so a
+/// half-written link such as `[[beta` or `beta]]` names nothing rather than
+/// a note with a bracket in its name.
+///
+/// This reads requests only. A stored value is a link where [`link_key`]
+/// reads it, and a bare string in a document is no link.
+pub fn requested_link_key(value: &str) -> Option<String> {
+    if value.contains(['[', ']']) {
+        return link_key(value);
+    }
+    link_key(&format!("[[{value}]]"))
+}
+
 /// Whether `raw` holds a wikilink anywhere in it, an embed included: the
 /// text layer parses one link or more out of it ([`link_key`] reads a string
 /// that is exactly one).

@@ -178,7 +178,7 @@ a `describe` without `--facets`. Page with `--limit` and `--cursor` as for any
 facet.
 
 After `find`, `count`, `search` or `validate`, write `--FIELD VALUE` or
-`--FIELD=VALUE` for literal equality. For example, `--type note`, `--type=note`,
+`--FIELD=VALUE` for equality. For example, `--type note`, `--type=note`,
 `--eq type:note` and `--where type=note` all select the same documents.
 Repeat filters to require every one. A field is known when the schema
 declares it, a schema rule names it or a note carries it. For example,
@@ -194,6 +194,26 @@ Command and global options take precedence. Use `--eq tag:work` for a field
 named `tag`, `--eq on:VALUE` for a field named `on` and `--eq fields:x` for
 the reserved name `fields`. Use `--where` for names containing a colon. Only `--where` reads brackets as a list.
 For `set` and `repair`, use explicit filters such as `--eq` and `--where`.
+
+On a field the schema declares as a link (`type: link`), name the link bare or
+bracketed: `--eq project:beta` and `--eq 'project:[[beta]]'` select the same
+notes. The same holds for `--project beta`, `--where project=beta`,
+`--where 'project=[[beta]]'`, `--not-eq`, a list such as
+`--where 'project=[beta,gamma]'`, and the `eq`, `not_eq` and `in` predicates
+over MCP. In a list, write a bracketed item in double quotes, as in
+`--where 'project=["[[beta]]",gamma]'`. A `--where` value that is one
+`[[...]]` is that text, not a list, unless the link's text starts with a
+double quote or holds a square bracket; write such a link with `--eq`.
+
+The link is compared as written, ignoring display text: `beta` equals
+`[[beta|Beta]]`, and `beta#Plan` equals `[[beta#Plan]]`, but `beta` differs
+from `Beta`, `beta.md`, `beta#Plan` and `projects/beta`, even where they lead
+to one note. To find every link that resolves to a note, in frontmatter or
+body, use `--links-to`, which takes a resolution target. A value that names no
+link, such as `[[beta` or an empty value, is refused with
+`vault/unreadable-bound` (exit 2); `--where` refuses `[[beta` first, as a
+malformed list (also exit 2). Text fields and undeclared fields compare
+the value literally, so `beta` and `[[beta]]` stay different there.
 
 Use `--on FIELD:YYYY-MM-DD` to list the notes with a date in a field on one
 calendar day. The date can have any time of day, or none:

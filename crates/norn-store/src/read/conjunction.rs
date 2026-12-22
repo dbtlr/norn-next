@@ -306,15 +306,15 @@ impl Snapshot {
             shaped: declared.container(key).is_some(),
         };
         // A request's value as the reading compares it: the tag it names
-        // under a tag key, or the link it is under a link key, refused where
-        // the key's typed order cannot read it or the text is no link, as a
+        // under a tag key, or the link it names under a link key, refused where
+        // the key's typed order cannot read it or the text names no link, as a
         // typed key's value is; otherwise the place it takes in the key's
         // order.
         let matched_value = |key: &String, value: &String| match matched(key).column {
             MatchedColumn::Folded => {
                 compared(key, value)?;
                 declared
-                    .fold(key, value)
+                    .fold_request(key, value)
                     .ok_or_else(|| PageRefusal::UnreadableBound {
                         key: key.clone(),
                         value: value.clone(),

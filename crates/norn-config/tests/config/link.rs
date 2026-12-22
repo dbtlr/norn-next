@@ -1,6 +1,7 @@
 //! The `link` field type: which strings read as a link, and the one equality
 //! key link values compare by.
 
+use norn_config::schema::typed::requested_link_key;
 use norn_config::schema::{
     Breach, CaseFold, FieldType, RuleFinding, TypedValue, VaultSchema, VaultSchemaError,
 };
@@ -197,6 +198,65 @@ fn link_key_is_idempotent() {
             "`{spelling}` keyed `{key}`"
         );
     }
+}
+
+#[test]
+fn a_requested_value_keys_alike_bare_and_bracketed() {
+    for (bare, bracketed) in [
+        ("beta", "[[beta]]"),
+        ("Beta", "[[Beta]]"),
+        ("projects/beta", "[[projects/beta]]"),
+        ("beta.md", "[[beta.md]]"),
+        ("beta#h", "[[beta#h]]"),
+        ("beta#^b", "[[beta#^b]]"),
+        ("#h", "[[#h]]"),
+        ("beta|x", "[[beta]]"),
+        ("beta", "[[beta|x]]"),
+        ("vault://beta", "[[vault://beta]]"),
+    ] {
+        let key = requested_link_key(bare);
+        assert!(key.is_some(), "`{bare}` reads as a requested link");
+        assert_eq!(
+            key,
+            requested_link_key(bracketed),
+            "`{bare}` / `{bracketed}`"
+        );
+        assert_eq!(key, key_of(bracketed), "`{bracketed}` as a stored value");
+    }
+    assert_ne!(
+        requested_link_key("beta"),
+        requested_link_key("projects/beta")
+    );
+}
+
+#[test]
+fn a_malformed_requested_value_has_no_key() {
+    for malformed in [
+        "",
+        " ",
+        "|x",
+        "[[",
+        "]]",
+        "[[]]",
+        "[[beta",
+        "beta]]",
+        "[beta]",
+        "[[a]] [[b]]",
+        "see [[beta]]",
+        "![[beta]]",
+        " [[beta]]",
+        "[beta](beta.md)",
+    ] {
+        assert_eq!(requested_link_key(malformed), None, "`{malformed}`");
+    }
+}
+
+/// The bare reading is for a request's value alone: a stored one stays held
+/// to the wikilink spelling.
+#[test]
+fn a_bare_value_is_still_no_stored_link() {
+    assert_eq!(key_of("beta"), None);
+    assert!(requested_link_key("beta").is_some());
 }
 
 #[test]

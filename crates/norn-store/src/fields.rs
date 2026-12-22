@@ -675,6 +675,17 @@ impl ContentModel {
         self.link_key(key).and_then(|link| link.read(raw))
     }
 
+    /// The key **a request's** value `value` is compared by under the folding
+    /// key `key`: [`ContentModel::fold`], but a key declared `link` reads the
+    /// value by [`LinkKey::read_request`], which may take spellings no stored
+    /// value is read by.
+    pub(crate) fn fold_request(&self, key: &str, value: &str) -> Option<String> {
+        if self.is_tag_key(key) {
+            return self.fold(key, value);
+        }
+        self.link_key(key).and_then(|link| link.read_request(value))
+    }
+
     /// Whether `key` compares under the tag fold.
     fn is_tag_key(&self, key: &str) -> bool {
         key == TAG_CARRIER
@@ -989,9 +1000,15 @@ impl FieldDeclaration {
 /// builds one from the schema's reading of the type, so an equality part, a
 /// closed set and a finding's identity compare a link by one rule. A key is
 /// stored beside the raw text, in a value row's `folded`.
+///
+/// A request's value is read by the same rule, unless the host names a second
+/// reading for requests ([`LinkKey::reading_requests`]). It changes only
+/// which spellings a caller may use: both readings yield keys of one kind,
+/// which compare with the stored ones.
 #[derive(Clone)]
 pub struct LinkKey {
     read: Arc<KeyOf>,
+    request: Arc<KeyOf>,
 }
 
 /// The function a [`LinkKey`] applies: raw text in, comparison key out.
@@ -1000,14 +1017,33 @@ type KeyOf = dyn Fn(&str) -> Option<String> + Send + Sync;
 impl LinkKey {
     /// The key `read` computes for each raw text that is a link.
     pub fn new(read: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        let read: Arc<KeyOf> = Arc::new(read);
         LinkKey {
-            read: Arc::new(read),
+            request: Arc::clone(&read),
+            read,
         }
+    }
+
+    /// The same reading of stored values, reading a request's value by
+    /// `request` instead.
+    #[must_use]
+    pub fn reading_requests(
+        mut self,
+        request: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.request = Arc::new(request);
+        self
     }
 
     /// The key `raw` is compared by, or nothing where it is no link.
     pub fn read(&self, raw: &str) -> Option<String> {
         (self.read)(raw)
+    }
+
+    /// The key a request's `value` is compared by, or nothing where it names
+    /// no link.
+    pub fn read_request(&self, value: &str) -> Option<String> {
+        (self.request)(value)
     }
 }
 
