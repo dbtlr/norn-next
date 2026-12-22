@@ -1190,7 +1190,11 @@ fn a_field_only_a_rule_names_is_known_wherever_a_request_names_it() {
                 &declared,
             )
             .expect("a count");
-        assert_eq!(counted.tallies, [Tally::new([None], 5)], "{key}");
+        assert_eq!(
+            counted.tallies,
+            [Tally::new([norn_wire::GroupEntry::missing()], 5)],
+            "{key}"
+        );
         assert_eq!(counted.unsatisfied, [], "{key}");
     }
 

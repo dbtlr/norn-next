@@ -9717,14 +9717,14 @@ mod tests {
             let params =
                 norn_wire::CountParams::new(norn_wire::VaultAddress::name(f.registration().name))
                     .with_by([norn_wire::GroupKey::tag()]);
-            let labels: Vec<Vec<Option<String>>> = snapshot
+            let labels: Vec<Vec<norn_wire::GroupEntry>> = snapshot
                 .count(&params, declared.content_model())
                 .expect("a count grouped by tag")
                 .tallies
                 .into_iter()
                 .map(|tally| tally.group)
                 .collect();
-            assert_eq!(labels, vec![vec![Some("Draft".to_string())]]);
+            assert_eq!(labels, [[norn_wire::GroupEntry::value("Draft")]]);
         }
     }
 

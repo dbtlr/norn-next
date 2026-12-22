@@ -4,6 +4,8 @@ use super::cli::cli;
 use super::*;
 use norn_testkit::process::{Outcome, Run, RunStatus};
 
+#[path = "read_cli/count.rs"]
+mod count;
 #[path = "read_cli/validate.rs"]
 mod validate;
 
@@ -312,7 +314,7 @@ fn find_get_describe_and_count_match_the_native_and_mcp_answers() {
         "{grouped}"
     );
     assert!(
-        grouped.contains("\"reference\"") && grouped.contains("(absent)"),
+        grouped.contains("\"reference\"") && grouped.contains("(missing)"),
         "{grouped}"
     );
     assert!(!grouped.to_lowercase().contains("total"), "{grouped}");

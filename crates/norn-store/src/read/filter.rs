@@ -731,11 +731,7 @@ fn rows_of(shape: ReadFilter, values: &[Value], reached: Reached, binder: &mut B
                 Reached::OneDocument => Rows::new(
                     "document_fields AS fp",
                     "fp.document",
-                    format!(
-                        "fp.key = {key} AND fp.ordinal <= 1
-                           AND (fp.container IN ('sequence', 'map')
-                                OR fp.value_type IN ('boolean', 'integer', 'real', 'string'))"
-                    ),
+                    format!("fp.key = {key} AND {}", shows_held("fp")),
                 ),
                 // Exactly the documents holding a value, read off the rows
                 // that show one: a null scalar holds neither kind of row.
@@ -926,6 +922,17 @@ fn rows_of(shape: ReadFilter, values: &[Value], reached: Reached, binder: &mut B
             }
         }
     }
+}
+
+/// That the row `alias` of `document_fields`, under one document and key,
+/// shows the document holds the key as anything but null: its presence row
+/// naming a list or a map, or its first value row a type other than null.
+pub(crate) fn shows_held(alias: &str) -> String {
+    format!(
+        "{alias}.ordinal <= 1
+                           AND ({alias}.container IN ('sequence', 'map')
+                                OR {alias}.value_type IN ('boolean', 'integer', 'real', 'string'))"
+    )
 }
 
 /// The conditions a reading adds to a value row `fv` beside its comparison:

@@ -10,8 +10,8 @@
 use loomcli_core::{Context, Error, ValueResult};
 use norn_console::literal;
 use norn_wire::{
-    AnswerAdvisory, CandidateHead, ComparedBy, Cursor, ErrorDetail, FieldValue, Moved, RUNG_DEPTH,
-    RungSkipReason, TransitionDirection, Unsatisfied, VaultAddress, VaultAnswer, Verb,
+    AnswerAdvisory, CandidateHead, ComparedBy, Cursor, ErrorDetail, FieldValue, GroupEntry, Moved,
+    RUNG_DEPTH, RungSkipReason, TransitionDirection, Unsatisfied, VaultAddress, VaultAnswer, Verb,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -322,12 +322,14 @@ fn field_data(value: &FieldValue) -> String {
     }
 }
 
-/// A group member: the quoted value, or `(absent)` for a document that holds
-/// no scalar value under the key.
-pub(crate) fn group_text(value: Option<&str>) -> String {
-    match value {
-        Some(value) => literal(&json!(value).to_string()),
-        None => "(absent)".to_owned(),
+/// A group's member: the quoted value, or an unquoted name for a group of
+/// documents with no value to group by, which no quoted text can spell.
+pub(crate) fn group_text(entry: &GroupEntry) -> String {
+    match entry {
+        GroupEntry::Value { value, .. } => literal(&json!(value).to_string()),
+        GroupEntry::Missing {} => "(missing)".to_owned(),
+        GroupEntry::NoUsableValue {} => "(no usable value)".to_owned(),
+        _ => "(unknown)".to_owned(),
     }
 }
 

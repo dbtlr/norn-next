@@ -264,18 +264,29 @@ and its root, and give no setup guidance or suggested name. A root that exists
 but cannot be listed still resolves as registered; `norn doctor` reports what is
 wrong with it.
 
-The default table quotes text. The `(absent)` group includes documents with
-no scalar value for the field and those whose value cannot be read as the
-type the vault uses to order that field. A document with several values can
-appear in several groups, so adding the counts can overstate the number of
-documents.
+The default table quotes text. Two unquoted groups come first and hold the
+documents with no value to group by:
+
+- `(missing)` counts the documents without the field or with it null, the same
+  ones `--missing FIELD` finds. Under `--by tag` it counts documents with no tag.
+- `(no usable value)` counts the documents holding only something else, such as
+  an empty list, a map, a list of nulls or a value that cannot be read as the
+  number, boolean or date the schema declares. They are the ones `--has FIELD`
+  finds that stand in no value's group.
+
+Empty text is an ordinary value, shown as `""`, and so is the text `"null"` or
+`"(missing)"`. An unreadable document is in no group. A document with several
+values can appear in several groups, so adding the counts can overstate the
+number of documents.
 
 Use `--limit` to bound a page and `--cursor` to continue it. A cursor belongs
 to the `--by` keys that produced it, in the same order. With other keys the
 command exits 2 and names both groupings. Run it again without `--cursor` to
 start from the first page.
 
-JSON includes the complete answer. With `--format jsonl`, each group gets one
+JSON includes the complete answer. A row's `group` has one entry per `--by` key,
+tagged `kind`: `{"kind":"value","value":"draft"}`, `{"kind":"missing"}` or
+`{"kind":"no_usable_value"}`. With `--format jsonl`, each group gets one
 row line and a final metadata line completes the page, even when there are no
 rows. Exit 3 means the answer includes parts of the request the host could not
 satisfy.

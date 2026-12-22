@@ -587,10 +587,10 @@ mod schema {
         DocumentRow, Drift, EditParams, EngineHealth, EngineSection, EngineStatus, ErrorDetail,
         ErrorEnvelope, ExpectedField, Facet, FacetKind, FieldChange, FieldType, FieldValue,
         FilePath, FileState, FindParams, FindReport, FindingKind, FindingRow, FindingScope,
-        Fingerprints, FolderPath, Forecast, Freshness, GetParams, GetReport, GroupKey, HeadingRow,
-        Hint, Hit, HygieneConflict, InterruptionCause, KindTally, LadderDeclaration, LinkAdvisory,
-        LinkFamily, LinkHealth, LinkKey, LinkRewrite, LinkRow, ListParams, ListReport,
-        MaintainerIdentity, MoveParams, Moved, NameSet, NewParams, NotReady, Operation,
+        Fingerprints, FolderPath, Forecast, Freshness, GetParams, GetReport, GroupEntry, GroupKey,
+        HeadingRow, Hint, Hit, HygieneConflict, InterruptionCause, KindTally, LadderDeclaration,
+        LinkAdvisory, LinkFamily, LinkHealth, LinkKey, LinkRewrite, LinkRow, ListParams,
+        ListReport, MaintainerIdentity, MoveParams, Moved, NameSet, NewParams, NotReady, Operation,
         OperationId, OperationKind, Page, PathRuleKind, PlanCondition, PlanDocument, PlanFault,
         PollBackend, Predicate, Provenance, Published, ReasonCode, RefusedCheck, RegisterParams,
         RegisterReport, Registration, RegistryProblem, RegistrySanity, ReloadFailure,
@@ -765,6 +765,7 @@ mod schema {
             schema_of::<CollectionPage>(),
             schema_of::<GetReport>(),
             schema_of::<GroupKey>(),
+            schema_of::<GroupEntry>(),
             schema_of::<Tally>(),
             schema_of::<KindTally>(),
             schema_of::<ValidateReport>(),
@@ -2972,26 +2973,26 @@ mod round_trip {
         EngineStatus, ErrorDetail, ErrorEnvelope, ExpectedField, Facet, FacetKind, FieldChange,
         FieldShape, FieldType, FieldValue, FilePath, FileState, FindParams, FindReport,
         FindingKind, FindingRow, FindingScope, Fingerprints, FolderPath, Forecast, Freshness,
-        GetParams, GetReport, GroupKey, HeadingRow, Hint, Hit, HygieneConflict, IllegalContentHash,
-        IllegalOperationId, IllegalRuleSet, IllegalValueHead, InitParams, InitReport,
-        InterruptionCause, KindTally, LadderDeclaration, LinkAddress, LinkAdvisory, LinkFamily,
-        LinkHealth, LinkKey, LinkRewrite, LinkRow, ListParams, ListReport, MaintainerIdentity,
-        MalformedLadder, MigrateParams, MigrateReport, MigrationRefusal, ModelIdentity, MoveParams,
-        MoveSubject, Moved, NameSet, NewParams, NewSubject, NoProblems, NoRetrievalRung,
-        NonFiniteScore, NotReady, Operation, OperationId, OperationKind, Page, PagedRows,
-        PathProblem, PathRuleKind, PendingTransition, PlanCondition, PlanDocument, PlanFault,
-        PlannedWork, PollBackend, Predicate, Provenance, Published, ROOT_FOLDER, ReadFailure,
-        ReasonCode, RefusedCheck, RegisterParams, RegisterReport, Registration, RegistryProblem,
-        RegistrySanity, ReloadFailure, ReloadOutcome, ReloadParams, ReloadReport, ReloadStage,
-        RepairAdvisories, RepairAdvisory, RepairParams, RequestBound, RequestPart, RequestScope,
-        RequiredField, RequiredFieldHead, ResolutionTarget, ResolveParams, ResolveReport,
-        ResolvedPlan, Resolves, RewriteWikilinkParams, RollUp, RootIdentity, RuleAllowedPaths,
-        RuleClosedSet, RuleExclude, RuleForbiddenFix, RuleMatch, RuleSet, Rung, RungReport,
-        RungSelection, RungSet, RungSkipReason, SchemaHygiene, SchemaRule, SchemaSource,
-        SchemaViolation, Score, SearchParams, SearchReport, SetParams, Severity, ShapeUse,
-        SidecarRevision, SkipReason, SkippedCandidates, SkippedFinding, Snapshot, Sort, SortKey,
-        Span, SpellingUse, StatusParams, StatusReport, TagRow, TagSource, TagStance, Tally,
-        TargetResult, TotalBelowHead, Transition, TransitionDirection, TransitionWithheld,
+        GetParams, GetReport, GroupEntry, GroupKey, HeadingRow, Hint, Hit, HygieneConflict,
+        IllegalContentHash, IllegalOperationId, IllegalRuleSet, IllegalValueHead, InitParams,
+        InitReport, InterruptionCause, KindTally, LadderDeclaration, LinkAddress, LinkAdvisory,
+        LinkFamily, LinkHealth, LinkKey, LinkRewrite, LinkRow, ListParams, ListReport,
+        MaintainerIdentity, MalformedLadder, MigrateParams, MigrateReport, MigrationRefusal,
+        ModelIdentity, MoveParams, MoveSubject, Moved, NameSet, NewParams, NewSubject, NoProblems,
+        NoRetrievalRung, NonFiniteScore, NotReady, Operation, OperationId, OperationKind, Page,
+        PagedRows, PathProblem, PathRuleKind, PendingTransition, PlanCondition, PlanDocument,
+        PlanFault, PlannedWork, PollBackend, Predicate, Provenance, Published, ROOT_FOLDER,
+        ReadFailure, ReasonCode, RefusedCheck, RegisterParams, RegisterReport, Registration,
+        RegistryProblem, RegistrySanity, ReloadFailure, ReloadOutcome, ReloadParams, ReloadReport,
+        ReloadStage, RepairAdvisories, RepairAdvisory, RepairParams, RequestBound, RequestPart,
+        RequestScope, RequiredField, RequiredFieldHead, ResolutionTarget, ResolveParams,
+        ResolveReport, ResolvedPlan, Resolves, RewriteWikilinkParams, RollUp, RootIdentity,
+        RuleAllowedPaths, RuleClosedSet, RuleExclude, RuleForbiddenFix, RuleMatch, RuleSet, Rung,
+        RungReport, RungSelection, RungSet, RungSkipReason, SchemaHygiene, SchemaRule,
+        SchemaSource, SchemaViolation, Score, SearchParams, SearchReport, SetParams, Severity,
+        ShapeUse, SidecarRevision, SkipReason, SkippedCandidates, SkippedFinding, Snapshot, Sort,
+        SortKey, Span, SpellingUse, StatusParams, StatusReport, TagRow, TagSource, TagStance,
+        Tally, TargetResult, TotalBelowHead, Transition, TransitionDirection, TransitionWithheld,
         TrustState, TypeUse, UnknownPollBackend, UnregisterParams, UnregisterReport,
         UnresolvedOperation, UnresolvedReason, Unsatisfied, UntrustedReason, VALUE_HEAD_BYTES,
         ValidateParams, ValidateReport, ValueCandidate, ValueCandidateHead, ValueHead, ValueMap,
@@ -3566,7 +3567,7 @@ mod round_trip {
             CursorKey::hit(fused_ladder(), score(0.5), "notes/a.md"),
             CursorKey::tally(
                 [GroupKey::field("type"), GroupKey::tag()],
-                [Some("note".to_string()), None],
+                [GroupEntry::value("note"), GroupEntry::missing()],
             ),
             CursorKey::finding(FindingKind::UndeclaredTag, "notes/a.md", None, 7),
             CursorKey::finding(FindingKind::Broken, "notes/a.md", Some(3), 7),
@@ -4126,6 +4127,17 @@ mod round_trip {
     /// Every way an order runs.
     fn directions() -> Vec<Direction> {
         vec![Direction::Ascending, Direction::Descending]
+    }
+
+    /// Every group entry, the values that spell a special one among them.
+    fn group_entries() -> Vec<GroupEntry> {
+        vec![
+            GroupEntry::missing(),
+            GroupEntry::no_usable_value(),
+            GroupEntry::value(""),
+            GroupEntry::value("null"),
+            GroupEntry::value("(missing)"),
+        ]
     }
 
     /// Every key a `count` groups by.
@@ -5801,6 +5813,14 @@ mod round_trip {
                 "the group keys built here are not the keys the vocabulary holds"
             );
             assert_eq!(
+                group_entries()
+                    .iter()
+                    .map(|entry| tag_string(entry, "kind"))
+                    .collect::<BTreeSet<_>>(),
+                advertised::<GroupEntry>(Some("kind")),
+                "the group entries built here are not the ones the vocabulary holds"
+            );
+            assert_eq!(
                 field_types()
                     .iter()
                     .map(flat_string)
@@ -6109,20 +6129,53 @@ mod round_trip {
     fn read_query_document_and_finding_types_round_trip() {
         // a_retained_tally_cursor_carries_its_result_beside_its_grouping_and_position
         {
-            let by = [GroupKey::field("status"), GroupKey::tag()];
-            let key = CursorKey::tally(by.clone(), [Some("open".to_string()), None]);
+            let by = [
+                GroupKey::field("status"),
+                GroupKey::field("due"),
+                GroupKey::tag(),
+            ];
+            let key = CursorKey::tally(
+                by.clone(),
+                [
+                    GroupEntry::value("open"),
+                    GroupEntry::no_usable_value(),
+                    GroupEntry::missing(),
+                ],
+            );
             assert_eq!(
                 serde_json::to_value(&key).expect("a tally key"),
                 serde_json::json!({
                     "row": "tally",
-                    "by": [{"by": "field", "key": "status"}, {"by": "tag"}],
-                    "group": ["open", null],
+                    "by": [
+                        {"by": "field", "key": "status"},
+                        {"by": "field", "key": "due"},
+                        {"by": "tag"},
+                    ],
+                    "group": [
+                        {"kind": "value", "value": "open"},
+                        {"kind": "no_usable_value"},
+                        {"kind": "missing"},
+                    ],
                 })
+            );
+            // The row and the key spell the tuple one way.
+            let CursorKey::Tally { group, .. } = &key else {
+                panic!("a tally key: {key:?}");
+            };
+            let row = Tally::new(group.iter().cloned(), 3);
+            assert_eq!(row.cursor_key(&by), key);
+            assert_eq!(
+                serde_json::to_value(&row).expect("a row")["group"],
+                serde_json::to_value(&key).expect("a key")["group"]
             );
             let cursor = Cursor::retained_count(
                 Snapshot::new("epoch", 1, None, None),
                 by,
-                [Some("open".to_string()), None],
+                [
+                    GroupEntry::value("open"),
+                    GroupEntry::no_usable_value(),
+                    GroupEntry::missing(),
+                ],
                 "result-1",
                 "selection-1",
             );
@@ -6234,7 +6287,10 @@ mod round_trip {
             for key in group_keys() {
                 round_trip(&key);
             }
-            round_trip(&Tally::new([Some("note".to_string()), None], 7));
+            for entry in group_entries() {
+                round_trip(&entry);
+            }
+            round_trip(&Tally::new(group_entries(), 7));
             round_trip(&KindTally::new(
                 FindingKind::UndeclaredTag,
                 Severity::Warning,
@@ -7790,6 +7846,29 @@ mod round_trip {
                 );
             }
         }
+        // a_tally_cursor_spelling_its_members_as_bare_texts_names_no_position
+        {
+            for group in [r#""open""#, "null", r#""missing""#] {
+                for retained in ["", r#","retained_count":{"id":"r","binding":"b"}"#] {
+                    let bare = [
+                        r#"{"snapshot":{"epoch":"e","generation":1,"schema_fingerprint":null,"#,
+                        r#""sidecar_revision":null},"key":{"row":"tally","by":[{"by":"field","#,
+                        r#""key":"status"}],"group":["#,
+                        group,
+                        "]}",
+                        retained,
+                        "}",
+                    ]
+                    .concat();
+                    let error = serde_json::from_str::<Cursor>(&opaque(bare.as_bytes()))
+                        .expect_err("a member with no tag was read as an entry");
+                    assert!(
+                        error.to_string().contains("names no position"),
+                        "`{bare}` refused with another account: {error}"
+                    );
+                }
+            }
+        }
         // a_cursor_nobody_minted_refuses_the_read
         {
             for text in ["", "not base64!", "Zg==", "Zh", "Zm9vYmFy"] {
@@ -7825,7 +7904,7 @@ mod round_trip {
                     PagedRows::Hit,
                 ),
                 (
-                    CursorKey::tally([GroupKey::field("status")], [Some("open".to_string())]),
+                    CursorKey::tally([GroupKey::field("status")], [GroupEntry::value("open")]),
                     PagedRows::Tally,
                 ),
                 (
