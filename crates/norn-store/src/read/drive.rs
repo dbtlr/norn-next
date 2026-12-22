@@ -4,7 +4,8 @@
 //! those parts, or walks its own order.** A part that keeps its documents in
 //! the page's order drives it from its source, from the place the page
 //! resumes at, so a page costs the documents it reads
-//! ([`crate::ReadFilter::is_path_ordered`]). Any other part reaches its
+//! ([`crate::ReadFilter::is_path_ordered`]), unless a part in another order
+//! keeps few and fewer (below). Any other part reaches its
 //! documents in another order, so driving a page from it costs every document
 //! it matched, sorted, on every page, which over a drain is quadratic in what
 //! it matched; and walking the page's order costs the documents the walk
@@ -12,7 +13,44 @@
 //! not known before the page reads, and asking a part what it keeps costs
 //! what is asked.
 //!
-//! **So the page asks once, then walks and asks in rounds, against a budget
+//! **An ordered part drives only where no other part keeps few and fewer.** A
+//! source reads every document its part keeps until the page fills, so beside
+//! a part keeping a handful it costs what the broad part matches: the whole of
+//! it for a find, and that once per kind for a validate. So before a source
+//! drives, each part in another order that can be counted to a cap
+//! ([`crate::ReadFilter::counts_to_a_cap`]) is counted once
+//! ([`FindStatement::PartCount`]), at the ceiling below and then at one under
+//! the fewest counted. Where none is within the ceiling the source drives, and
+//! the page has paid one bounded count per such part and the vault's span.
+//! Where one is, the ordered part is asked whether it keeps no more than that
+//! ([`FindStatement::PartCeiling`]): if so its source drives, and otherwise the
+//! page is driven from what the smaller part matched. Either way the page reads
+//! at most the documents of whichever of the two keeps fewer. A request with no
+//! such part asks nothing more ([`Snapshot::driver_beside`]).
+//!
+//! **Beside an ordered part, a page of findings counts what it would sort.** A
+//! page driven from what a part matched reads and sorts every finding of the
+//! documents kept, so a drain of it is one of at most `kept / rows` pages only
+//! where `kept` counts those findings. The count is therefore taken in rows:
+//! one per finding standing at a kept document's path, of any kind, and one
+//! for a document with none, which costs its seek all the same
+//! ([`Paged::READS_FINDINGS`]). It still stops one row past its cap, and the
+//! ordered part is asked whether it keeps no more documents than those rows. A
+//! matched drain then sorts at most the ceiling squared over a page's rows: the
+//! vault's documents, or [`MATCHED_DRIVE_FACTOR`] squared per row a page reads
+//! where the floor sets the ceiling; and each of its pages seeks each kind it
+//! reads at no more than the ceiling's documents. A part keeping few documents
+//! that hold more findings than the ceiling leaves the source to drive, though
+//! the page may read few of their kinds.
+//!
+//! A part within the ceiling drives even where the source would have filled
+//! the page sooner, its documents standing thick at the page's place: that
+//! page sorts at most the ceiling's rows, which is what bounds every matched
+//! drive beside an ordered part. A full-text match is not counted beside an
+//! ordered part, so a rare one there still costs what the ordered part keeps.
+//!
+//! **Where no part keeps the page's order, the page asks once, then walks and
+//! asks in rounds, against a budget
 //! that doubles** ([`Snapshot::drive_page`]). It first asks the parts in the
 //! request's order whether one keeps no more documents than the page reads
 //! ([`FindStatement::PartCeiling`]); the first that does drives the page from
@@ -148,6 +186,9 @@ use crate::store::Snapshot;
 use super::page::{KeysetPage, fill_from};
 use super::{Filter, Lookups, NULL_SKIP_CEILING, Ran, Stepped};
 
+#[cfg(test)]
+mod tests;
+
 /// The fewest documents, per row a page reads, a part may keep and still
 /// drive the page from what it matched, however small the vault: a floor on
 /// the ceiling, so a page in a small vault sorts at most this many documents
@@ -182,6 +223,11 @@ pub(crate) trait Paged {
     type Section: Clone;
     type Row;
     type Bound: Clone;
+
+    /// Whether the page's rows are findings, of which one document may hold
+    /// many, so a part is counted beside an ordered one by the findings its
+    /// documents hold ([`Snapshot::driver_beside`]).
+    const READS_FINDINGS: bool = false;
 
     /// At most `rows` of `section`'s rows, driven by `driver`, and where
     /// `until` names one, none past it in the page's order: the walk's
@@ -336,7 +382,9 @@ impl Snapshot {
     /// A part that keeps its documents in the page's order — `descending`
     /// names which way the page reads the answer's path order, and is `None`
     /// for a page in any other order — drives it from its source, choosing the
-    /// most selective such part (with ties broken by request order). Where none
+    /// most selective such part (with ties broken by request order), unless a
+    /// part in another order keeps few and fewer documents
+    /// ([`Snapshot::driver_beside`]). Where none
     /// does and some part keeps what it seeks, the page asks the parts whether
     /// one keeps no more
     /// documents than `scale`, the rows the page reads, and the first that
@@ -369,10 +417,28 @@ impl Snapshot {
         let mut found: Vec<P::Row> = Vec::new();
         let mut queue: VecDeque<P::Section> = sections.into();
         let settled = match settled {
-            Settled::Unasked => match self.ordered_driver(parts, descending, lookups)? {
-                Some(driver) => Settled::Driver(driver),
-                None => Settled::Unasked,
-            },
+            Settled::Unasked => {
+                let (driver, bunched) = self.ordered_driver(parts, descending, lookups)?;
+                match driver {
+                    // A page with no section to read counts nothing.
+                    Some(Driver::Ordered(at)) if !queue.is_empty() => {
+                        let unordered = |(at, part): (usize, &Filter)| {
+                            bunched.contains(&at)
+                                || descending.is_none_or(|way| !part.is_path_ordered(way))
+                        };
+                        Settled::Driver(self.driver_beside(
+                            parts,
+                            at,
+                            unordered,
+                            P::READS_FINDINGS,
+                            scale,
+                            lookups,
+                        )?)
+                    }
+                    Some(driver) => Settled::Driver(driver),
+                    None => Settled::Unasked,
+                }
+            }
             settled => settled,
         };
         let settled = match settled {
@@ -415,34 +481,88 @@ impl Snapshot {
         })
     }
 
-    /// The driver a page takes before it walks or asks what a part keeps
+    /// The driver a page's parts settle by their order alone
     /// ([`settled_driver`]). A presence part's source passes every null
     /// scalar standing between the documents it keeps, so where one would
     /// drive, one [`FindStatement::NullCeiling`] asks how many nulls its key
     /// holds, and past [`NULL_SKIP_CEILING`] the part is left to drive as a
-    /// part in another order does.
+    /// part in another order does: the positions of the parts so left stand
+    /// beside the driver.
     fn ordered_driver(
         &self,
         parts: &[&Filter],
         descending: Option<bool>,
         lookups: &mut Lookups,
-    ) -> Result<Option<Driver>, StoreError> {
+    ) -> Result<(Option<Driver>, Vec<usize>), StoreError> {
         let mut bunched = Vec::new();
         loop {
             let driver = settled_driver(parts, descending, &bunched);
             let Some(Driver::Ordered(at)) = driver else {
-                return Ok(driver);
+                return Ok((driver, bunched));
             };
             let Some(statement) = parts[at].nulls_within(NULL_SKIP_CEILING) else {
-                return Ok(driver);
+                return Ok((driver, bunched));
             };
             let probe = Ran::new(FindStatement::NullCeiling, statement)
                 .narrowed_by(vec![parts[at].shape()]);
             if self.ask(&mut lookups.ran, probe, "asking how many nulls a key holds")? {
-                return Ok(driver);
+                return Ok((driver, bunched));
             }
             bunched.push(at);
         }
+    }
+
+    /// The driver of a page the part at `ordered` would drive from its source:
+    /// that source, unless a part `unordered` names, which does not keep the
+    /// page's order, keeps at most the ceiling's documents
+    /// ([`Snapshot::drive_ceiling`]) and fewer than the ordered part, and so
+    /// drives from what it matched. Where the page reads `findings`, such a
+    /// part's documents are counted by the findings they hold, one at least
+    /// each.
+    ///
+    /// Each such part that can be counted to a cap is counted once, in the
+    /// request's order, each after the first within the ceiling only as far as
+    /// it would keep fewer. The ordered part is asked last, and only against a
+    /// count within the ceiling, so a request whose other parts all keep many
+    /// pays their counts alone.
+    fn driver_beside(
+        &self,
+        parts: &[&Filter],
+        ordered: usize,
+        unordered: impl Fn((usize, &Filter)) -> bool,
+        findings: bool,
+        scale: usize,
+        lookups: &mut Lookups,
+    ) -> Result<Driver, StoreError> {
+        #[cfg(test)]
+        if tests::ORDERED_ALONE.get() {
+            return Ok(Driver::Ordered(ordered));
+        }
+        let mut countable = keeping(parts)
+            .filter(|&(at, part)| unordered((at, part)) && part.shape().counts_to_a_cap())
+            .peekable();
+        if countable.peek().is_none() {
+            return Ok(Driver::Ordered(ordered));
+        }
+        let mut cap = self.drive_ceiling(scale, lookups)?;
+        let mut fewest = None;
+        for (at, part) in countable {
+            let kept = self.kept_count(part, cap, findings, &mut lookups.ran)?;
+            if kept > cap {
+                continue;
+            }
+            fewest = Some((at, kept));
+            match kept.checked_sub(1) {
+                Some(fewer) => cap = fewer,
+                None => break,
+            }
+        }
+        Ok(match fewest {
+            Some((at, kept)) if !self.keeps_within(parts[ordered], kept, &mut lookups.ran)? => {
+                Driver::Matched(at)
+            }
+            _ => Driver::Ordered(ordered),
+        })
     }
 
     /// `found` filled to `rows` from the sections `queue` holds, each read
@@ -559,13 +679,46 @@ impl Snapshot {
         record: &mut Vec<Ran>,
     ) -> Result<Option<usize>, StoreError> {
         for (at, part) in keeping(parts) {
-            let probe = Ran::new(FindStatement::PartCeiling, part.kept_within(cap))
-                .narrowed_by(vec![part.shape()]);
-            if self.ask(record, probe, "asking how many documents a part keeps")? {
+            if self.keeps_within(part, cap, record)? {
                 return Ok(Some(at));
             }
         }
         Ok(None)
+    }
+
+    /// Whether `part` keeps at most `cap` documents: one
+    /// [`FindStatement::PartCeiling`].
+    fn keeps_within(
+        &self,
+        part: &Filter,
+        cap: usize,
+        record: &mut Vec<Ran>,
+    ) -> Result<bool, StoreError> {
+        let probe = Ran::new(FindStatement::PartCeiling, part.kept_within(cap))
+            .narrowed_by(vec![part.shape()]);
+        self.ask(record, probe, "asking how many documents a part keeps")
+    }
+
+    /// How many documents `part` keeps, or where `findings`, how many rows a
+    /// page of findings it drives sorts, one past `cap` standing for more: one
+    /// [`FindStatement::PartCount`].
+    fn kept_count(
+        &self,
+        part: &Filter,
+        cap: usize,
+        findings: bool,
+        record: &mut Vec<Ran>,
+    ) -> Result<usize, StoreError> {
+        const OPERATION: &str = "counting the documents a part keeps";
+        let count = Ran::new(FindStatement::PartCount, part.kept_count(cap, findings))
+            .narrowed_by(vec![part.shape()]);
+        let kept: i64 = self
+            .run_statement(record, count, |row| row.get(0))
+            .map_err(|problem| error::sql(OPERATION, problem))?
+            .into_iter()
+            .next()
+            .expect("a count returns a row");
+        Ok(usize::try_from(kept).expect("a count is not negative"))
     }
 
     /// The most documents a part may keep and still drive a page reading
@@ -664,7 +817,7 @@ fn ordered_selectivity(part: &Filter) -> u8 {
     }
 }
 
-/// The driver a page takes without walking or asking: the most selective part
+/// The driver a page's parts settle by their order alone: the most selective part
 /// that keeps its documents in the page's order where the page reads in the
 /// answer's path order, and a walk where no part keeps what it seeks. A part
 /// at a position in `unordered` does not drive from its source.

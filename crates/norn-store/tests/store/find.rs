@@ -476,6 +476,9 @@ fn statement_barred_by(statement: FindStatement) -> &'static str {
         FindStatement::PartCeiling | FindStatement::DocumentSpan | FindStatement::NullCeiling => {
             "a_part_ceiling_probe_reads_the_parts_own_seek_and_stops_past_the_ceiling"
         }
+        FindStatement::PartCount => {
+            "a_part_keeping_many_beside_an_ordered_one_costs_one_count_that_stops_past_the_ceiling"
+        }
     }
 }
 
@@ -542,7 +545,7 @@ fn forms_of(filter: ReadFilter) -> Vec<ReadFilter> {
 /// names and the fingerprint read; the field-sort bar judges both sections of
 /// every [`FIELD_BARS`] entry; the key-probe bar judges [`KEY_PROBES`]; the
 /// bare-directory bar, the match-probe bar, the offset-spelling bar and the
-/// part-ceiling bar their one probe each; the
+/// part-ceiling and part-count bars their one probe each; the
 /// hydration bar [`hydration_statements`]; the filter bar judges [`filter_bars`]. A bar
 /// ranges over the order and the direction a statement carries, and those are
 /// not slots, so each bar's statements are read as the set of slots it
@@ -554,7 +557,7 @@ fn forms_of(filter: ReadFilter) -> Vec<ReadFilter> {
 /// bars claim fills a slot twice.
 #[test]
 fn the_find_bars_cover_every_statement_and_filter_once() {
-    let per_bar: [Vec<FindStatement>; 9] = [
+    let per_bar: [Vec<FindStatement>; 10] = [
         PAGE_BARS.iter().map(|(statement, ..)| *statement).collect(),
         FIELD_BARS
             .iter()
@@ -571,6 +574,7 @@ fn the_find_bars_cover_every_statement_and_filter_once() {
             FindStatement::DocumentSpan,
             FindStatement::NullCeiling,
         ],
+        vec![FindStatement::PartCount],
     ];
     let mut slots: Vec<usize> = Vec::new();
     for statements in &per_bar {
@@ -638,6 +642,7 @@ fn the_find_bars_cover_every_statement_and_filter_once() {
             "a_known_key_and_the_field_universe_read_the_presence_rows_alone",
             "a_match_probe_reads_the_full_text_index_through_its_selection",
             "a_part_ceiling_probe_reads_the_parts_own_seek_and_stops_past_the_ceiling",
+            "a_part_keeping_many_beside_an_ordered_one_costs_one_count_that_stops_past_the_ceiling",
             "a_path_page_seeks_the_case_insensitive_index_in_either_direction",
             "a_read_of_targets_seeks_the_class_or_the_path_each_names",
             "every_filter_seeks_the_index_its_values_are_bounds_for",
@@ -3149,7 +3154,7 @@ impl Seeded {
 
 /// **A continuation a document part drives costs its page, not the documents
 /// the part matched, on either root (NORN-390).** Over the fixture and 50,
-/// then 500, bulk documents every part of [`drained_parts`] matches, a page of
+/// then 240, bulk documents every part of [`drained_parts`] matches, a page of
 /// three in path order, either way, narrowed by each part, costs the same at
 /// both sizes and steps through no full scan: continuing from the second bulk
 /// document the page meets, where almost every matched document stands after
@@ -3160,7 +3165,9 @@ impl Seeded {
 /// a page near the bulk's end reads what the part matched, and the bar fails.
 #[test]
 fn a_continuation_a_document_part_drives_costs_its_page_not_the_matched_set() {
-    let (fewer, more) = (50, 500);
+    // Both vaults are small enough that the ceiling a range beside the equality
+    // is counted to is its floor, eight documents per row the page reads.
+    let (fewer, more) = (50, 240);
     for order in [
         StoredPathOrder::Sensitive,
         StoredPathOrder::AsciiCaseInsensitive,

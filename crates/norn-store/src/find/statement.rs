@@ -143,13 +143,28 @@ pub enum FindStatement {
     /// documents in the page's order ([`crate::ReadFilter::is_path_ordered`]):
     /// first at the rows the page reads, then each time a window of its walk
     /// leaves it short, at the walk's budget, which doubles to a ceiling, as
-    /// the read module's drive sets it.
+    /// the read module's drive sets it. Also run once against a part that does
+    /// keep the page's order, where a part beside it was counted within the
+    /// ceiling ([`FindStatement::PartCount`]), at that count.
     PartCeiling,
+    /// How many documents a part keeping no page's order keeps, beside a part
+    /// whose source would drive the page: [`FindStatement::PartCeiling`]'s
+    /// read, answering the count rather than whether it is within the cap, one
+    /// past the cap standing for more. For a page or batch of findings each
+    /// document counts once per finding at its path, by one seek of
+    /// `findings_path`, and once where it holds none: the rows such a page
+    /// would sort. Run at most once per such part, by a
+    /// page or batch in the answer's path order, at the ceiling and then below
+    /// the fewest counted so far. Where one is within the ceiling, one
+    /// [`FindStatement::PartCeiling`] asks the ordered part whether it keeps
+    /// no more, and the part keeping fewer drives.
+    PartCount,
     /// The greatest document row id: one seek of the row ids' last entry,
     /// which bounds how many documents the vault holds — a deleted document's
     /// id is never reused below it — and so scales the ceiling a part is
     /// asked against. Read once by a page, the first time a round of its walk
-    /// leaves it short.
+    /// leaves it short, or before it counts a part beside an ordered one
+    /// ([`FindStatement::PartCount`]).
     DocumentSpan,
     /// Whether a key holds few enough null values for a presence part to
     /// drive a page from its source: one seek of
@@ -160,7 +175,7 @@ pub enum FindStatement {
 }
 
 /// How many statement shapes [`FindStatement::all`] holds.
-pub const FIND_STATEMENTS: usize = 22;
+pub const FIND_STATEMENTS: usize = 23;
 
 impl FindStatement {
     /// Every statement shape, in slot order.
@@ -192,6 +207,7 @@ impl FindStatement {
             Self::PartCeiling,
             Self::DocumentSpan,
             Self::NullCeiling,
+            Self::PartCount,
         ]
     }
 
@@ -221,6 +237,7 @@ impl FindStatement {
             Self::PartCeiling => 19,
             Self::DocumentSpan => 20,
             Self::NullCeiling => 21,
+            Self::PartCount => 22,
         };
         assert!(
             slot < FIND_STATEMENTS,
@@ -409,6 +426,7 @@ pub(crate) fn compose_page(section: &Section<'_>) -> (String, Vec<Value>) {
         | FindStatement::CandidateSuffixes
         | FindStatement::LinkTargets
         | FindStatement::PartCeiling
+        | FindStatement::PartCount
         | FindStatement::DocumentSpan
         | FindStatement::NullCeiling => {
             unreachable!("{:?} is not a page section", section.statement)
