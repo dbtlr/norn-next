@@ -112,11 +112,12 @@ pub enum ValidateStatement {
     /// NOCASE, path, position, id)`, which SQLite runs as a merge of the arms'
     /// own orders, so nothing sorts and a bounded read costs the rows it hands
     /// back. A path part bounds every arm as it bounds a section. A document
-    /// part that keeps its documents in the answer's path order makes the read
-    /// one arm instead, driven from its source at the batch's place, each
-    /// document seeking every kind read at its path; otherwise a document part
-    /// keeping few enough documents drives each arm, and those are sorted, and
-    /// where none does each arm seeks its kind, bounded above at the path a
+    /// part that drives the read makes it one arm instead, each document
+    /// seeking every kind read at its path: from its source at the batch's
+    /// place where it keeps its documents in the answer's path order and no
+    /// other part keeps few and fewer, and otherwise from the documents it
+    /// matched, whose findings are sorted together. Where none drives, each
+    /// arm seeks its kind, bounded above at the path a
     /// window of the walk ends at, as a kind page's section is. The window is
     /// each arm's own, read as its kind's page reads one, merged by no
     /// statement: it ends at the earliest path any arm's window ends at. Each
@@ -388,8 +389,9 @@ enum Drive {
 /// **A statement is its arms, ordered and bounded.** [`compose_arm`] writes one
 /// arm — one kind's findings, or every kind a summary tallies — and this adds
 /// what the statement does with them: a page orders one arm and bounds it, a
-/// summary groups one, and a merged read joins an arm per kind with `UNION ALL`
-/// and orders and bounds the join. So a kind's page and the arm it contributes
+/// summary groups one, and a merged read no part drives joins an arm per kind
+/// with `UNION ALL` and orders and bounds the join, where one a part drives
+/// orders one arm over every kind. So a kind's page and the arm it contributes
 /// to a merge are one text, written once.
 pub(crate) fn compose_findings(findings: &Findings<'_>) -> (String, Vec<Value>) {
     let mut binder = Binder::default();
@@ -424,11 +426,12 @@ pub(crate) fn compose_findings(findings: &Findings<'_>) -> (String, Vec<Value>) 
                 "{arm}\n                     ORDER BY {ordered}\n                     LIMIT {limit}"
             )
         }
-        ValidateStatement::MergedPage if matches!(drive, Drive::Ordered(_)) => {
-            // The part's documents are read once, in path order, and each
-            // seeks every kind read at its path, so the one arm is already in
-            // the merge's order, and only the findings of one document are
-            // ordered among themselves.
+        ValidateStatement::MergedPage if matches!(drive, Drive::Ordered(_) | Drive::Matched(_)) => {
+            // The part's documents are read once and each seeks every kind
+            // read at its path. A source hands them back in path order, so
+            // the one arm is already in the merge's order, and only the
+            // findings of one document are ordered among themselves; matched
+            // documents' findings are sorted, once rather than once per kind.
             assert!(!findings.kinds.is_empty(), "a merged read reads a kind");
             let arm = compose_arm(findings, &narrowed, drive, findings.kinds, &mut binder);
             let ordered = ordering(drive, MERGE_PATH);
@@ -556,9 +559,9 @@ fn compose_verdict(
 /// document a page resumes inside may hold findings past its position, and
 /// below the upper bound, so a continuation reads the documents from where it
 /// resumes until its page is full and sorts only one document's findings
-/// among themselves; a merged page reads every kind at each document in one
-/// arm. Every other document part tests the driving document's row, one seek
-/// at its key. Where no such part does, a part keeping few enough documents
+/// among themselves. A merged page a part drives, from its source or from what
+/// it matched, reads every kind at each document in one arm. Every other
+/// document part tests the driving document's row, one seek at its key. Where no such part does, a part keeping few enough documents
 /// drives the statement from the documents it matched, and on a summary the
 /// documents every keeping part matched do, so it costs what they matched and
 /// sorts that. Where none drives — every part excludes, the page walks a
@@ -637,7 +640,8 @@ fn compose_arm(
             binder.bind(Value::Text((*kind).to_string()))
         )),
         (true, kinds)
-            if statement == ValidateStatement::MergedPage && matches!(drive, Drive::Ordered(_)) =>
+            if statement == ValidateStatement::MergedPage
+                && matches!(drive, Drive::Ordered(_) | Drive::Matched(_)) =>
         {
             conditions.push(format!("{} IN ({})", column("kind"), listed(binder, kinds)))
         }

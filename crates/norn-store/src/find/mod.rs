@@ -15,7 +15,9 @@
 //! below. **A path page a filter keeping its documents in the answer's path
 //! order narrows drives from that filter's source** ([`crate::ReadFilter::is_path_ordered`]),
 //! seeking its documents from where the page resumes, so it sorts nothing and
-//! costs the documents it reads; every other filter tests each of them at its
+//! costs the documents it reads, unless a filter in another order keeps few
+//! and fewer: the page is then driven from that filter's seek and sorts what
+//! it matched. Every filter that does not drive tests each document at its
 //! key. **Any other page a filter that keeps what it seeks narrows is driven
 //! by the first such filter keeping few enough documents, or walks its order**
 //! ([`crate::read`]'s driver choice): a filter keeping at most

@@ -53,14 +53,17 @@
 //! `UNION ALL` and ordered together ([`ValidateStatement::MergedPage`]). Each
 //! arm already hands its findings back in that order, so SQLite merges the
 //! arms' orders instead of sorting them, and a bounded read costs the rows it
-//! hands back. Where a document part keeps its documents in the answer's path
-//! order, the read is one arm driven from the part's source at the batch's
-//! place, each document seeking every kind read at its path, so a
-//! continuation costs its batch however many documents the part matched;
-//! otherwise a document part keeping few enough documents drives each arm,
-//! which then sorts what that part matched, as a page's section does, and
-//! where none does each arm seeks its kind and tests each document. No index is added
-//! for the merge: the indexes a page seeks are the ones behind it. A batch holds about `limit` findings and **never splits a
+//! hands back. Where a document part drives the batch, the read is one arm
+//! instead, each document seeking every kind read at its path. A part keeping
+//! its documents in the answer's path order drives it from the part's source
+//! at the batch's place, so a continuation costs its batch however many
+//! documents the part matched, unless a part in another order keeps fewer
+//! rows than the drive's ceiling and than that part keeps documents. That
+//! part, or one keeping few enough documents where none keeps the order,
+//! drives it from what it matched, which the arm sorts, as a page's section
+//! does. Where no part drives, each arm seeks its kind and tests each
+//! document. No index is added for the merge: the indexes a page seeks are the
+//! ones behind it. A batch holds about `limit` findings and **never splits a
 //! document's selected findings**: a limit falling inside a document reads the
 //! document's remaining findings on ([`ValidateStatement::DocumentTail`]), so a
 //! batch runs past its limit only by its last document. The `batch` module
@@ -791,6 +794,7 @@ impl Paged for FindingPages<'_> {
     type Section = KindSection;
     type Row = FindingBase;
     type Bound = String;
+    const READS_FINDINGS: bool = true;
 
     fn read(
         &self,

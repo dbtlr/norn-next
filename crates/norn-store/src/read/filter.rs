@@ -140,7 +140,9 @@ impl ReadFilter {
     /// equality, a tag, a finding and a path part either way, and a
     /// membership and a presence ascending, each merging several seeks. Such
     /// a filter drives a page from the place it resumes at, so a continuation
-    /// costs its page, not what the filter keeps. A range, a day, a full-text match,
+    /// costs its page, not what the filter keeps, unless a filter in another
+    /// order keeps few and fewer and drives in its place
+    /// ([`Self::counts_to_a_cap`]). A range, a day, a full-text match,
     /// a resolution and a links-to part reach their documents in another
     /// order, and an excluding filter keeps no documents of its own.
     pub fn is_path_ordered(self, descending: bool) -> bool {
@@ -156,6 +158,43 @@ impl ReadFilter {
             | Self::FullText
             | Self::Resolves(_)
             | Self::LinksTo(_) => false,
+        }
+    }
+
+    /// Whether counting what this filter keeps, up to a cap, costs at most the
+    /// rows of the cap's documents, whatever the filter keeps: its seek hands
+    /// its rows back one at a time off an index, so
+    /// [`FindStatement::PartCount`] stops one document past the cap. Such a
+    /// filter is asked whether it keeps fewer documents than the path-ordered
+    /// filter that would otherwise drive a page, and drives in its place where
+    /// it does.
+    ///
+    /// A full-text match is left out: the engine merges a query's postings
+    /// inside its own virtual table, where a match of several common words
+    /// reads many postings per document it hands back and no counter of
+    /// SQLite's sees them. An excluding filter's seek reaches the documents a
+    /// page must not hold, so it says nothing of what the filter keeps.
+    ///
+    /// Exhaustive, so a filter added to the enum has to say which it is. One
+    /// that answers `true` owes a seek-only reading whose rows an index bounds
+    /// (`Reached::Seek` in this module's `rows_of`) that reaches every document
+    /// the filter keeps; one that reaches more is only taken to keep more.
+    ///
+    /// [`FindStatement::PartCount`]: crate::FindStatement::PartCount
+    pub fn counts_to_a_cap(self) -> bool {
+        match self {
+            Self::Equal(_)
+            | Self::Member(_)
+            | Self::Present
+            | Self::Before(_)
+            | Self::After(_)
+            | Self::OnDay
+            | Self::PathGlob(_)
+            | Self::Resolves(_)
+            | Self::Tag
+            | Self::LinksTo(_)
+            | Self::Finding => true,
+            Self::FullText | Self::NotEqual(_) | Self::Absent | Self::ExcludePathGlob(_) => false,
         }
     }
 
@@ -308,24 +347,55 @@ impl Filter {
     /// keep fewer documents than it does.
     pub(crate) fn kept_within(&self, ceiling: usize) -> (String, Vec<Value>) {
         let mut binder = Binder::default();
+        let kept = self.kept_to_one_past(ceiling, &mut binder);
+        let ceiling = i64::try_from(ceiling).expect("a ceiling fits i64");
+        let within = binder.bind(Value::Integer(ceiling));
+        (
+            format!("SELECT count(*) <= {within} FROM ({kept})"),
+            binder.into_values(),
+        )
+    }
+
+    /// How many documents this filter keeps, read and over-counted as
+    /// [`Filter::kept_within`] reads them: the count where it is at most
+    /// `ceiling`, and one past the ceiling where the filter keeps more. Where
+    /// `findings`, each document counts once per finding standing at its path,
+    /// under any fingerprint, and once where none does, so the count still
+    /// costs the ceiling's rows whatever the documents hold.
+    pub(crate) fn kept_count(&self, ceiling: usize, findings: bool) -> (String, Vec<Value>) {
+        let mut binder = Binder::default();
+        let mut kept = self.kept_to_one_past(ceiling, &mut binder);
+        if findings {
+            let ceiling = i64::try_from(ceiling).expect("a ceiling fits i64");
+            let past = binder.bind(Value::Integer(ceiling + 1));
+            kept = format!(
+                "SELECT 1 FROM ({kept}) AS k
+                     LEFT JOIN documents AS dk ON dk.id = k.document
+                     LEFT JOIN findings AS fk ON fk.path = dk.path
+                     LIMIT {past}"
+            );
+        }
+        (
+            format!("SELECT count(*) FROM ({kept})"),
+            binder.into_values(),
+        )
+    }
+
+    /// The distinct documents among the rows this filter's seek reaches, read
+    /// until one past `ceiling`.
+    fn kept_to_one_past(&self, ceiling: usize, binder: &mut Binder) -> String {
         let Rows {
             table,
             document,
             condition,
             ..
-        } = self.kept_rows(Reached::Seek, &mut binder);
+        } = self.kept_rows(Reached::Seek, binder);
         let ceiling = i64::try_from(ceiling).expect("a ceiling fits i64");
-        let (within, past) = (
-            binder.bind(Value::Integer(ceiling)),
-            binder.bind(Value::Integer(ceiling + 1)),
-        );
-        (
-            format!(
-                "SELECT count(*) <= {within} FROM (SELECT DISTINCT {document} FROM {table}
+        let past = binder.bind(Value::Integer(ceiling + 1));
+        format!(
+            "SELECT DISTINCT {document} AS document FROM {table}
                      WHERE {condition}
-                     LIMIT {past})"
-            ),
-            binder.into_values(),
+                     LIMIT {past}"
         )
     }
 

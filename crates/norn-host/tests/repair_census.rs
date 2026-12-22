@@ -51,10 +51,12 @@
 //!   read of the pinned declaration and the changeset it commits are in the
 //!   record too.
 //!
-//! What the record does not reach is a conjunction of two document parts, in
-//! which one part drives and the page tests the other: a statement of that
-//! shape is the drive's text with one more test, and the census narrows by
-//! one part at a time.
+//! What the record does not reach is a conjunction of two document parts: the
+//! census narrows by one part at a time. A page of one is the text of the part
+//! that drives it with one more test, but choosing that part may run a
+//! statement no single part does, the count of a part beside one that keeps
+//! the page's order (`FindStatement::PartCount`), whose plan the store's own
+//! drive tests hold.
 //!
 //! **The record is held to what it claims to reach.** The shapes it narrows by
 //! are compared with the store's enumeration, and the drives it arranges each

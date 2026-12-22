@@ -12,15 +12,16 @@
 
 use std::sync::Arc;
 
-use crate::common::{Scratch, document, unread_block, write_documents};
-use crate::find::{map, request, sorted, string};
+use crate::common::{DAY, Scratch, document, on_the_day, unread_block, write_documents};
+use crate::find::{map, plan_of, request, sorted, string};
 use norn_store::{
-    ContentModel, FieldOrder, FindStatement, FindingFacts, FrontmatterValue, LinkFact, LinkFamily,
-    NULL_SKIP_CEILING, ReadFilter, ReadStatement, RepairSelection, Snapshot, SnapshotReader, Store,
-    StoredPathOrder, ValidateStatement, Validation,
+    ContentModel, FieldOrder, FindPlan, FindStatement, FindingFacts, FrontmatterValue,
+    LexicalQuery, LinkFact, LinkFamily, NULL_SKIP_CEILING, ReadFilter, ReadStatement,
+    RepairSelection, Snapshot, SnapshotReader, Store, StoredPathOrder, SuffixKey, TagFact,
+    TagSource, ValidateStatement, Validation,
 };
 use norn_wire::{
-    ApplyMode, Cursor, Direction, FindParams, FindingKind, Predicate, RepairParams,
+    ApplyMode, CountParams, Cursor, Direction, FindParams, FindingKind, Predicate, RepairParams,
     ResolutionTarget, Severity, SortKey, ValidateParams, VaultAddress, VaultName,
 };
 
@@ -913,6 +914,622 @@ fn each_round_of_a_walk_runs_its_pinned_statements() {
     );
 }
 
+// ---- a part in no page's order beside one that drives from its source ----
+
+/// The notes each selective part of [`selective_parts`] keeps.
+const KEPT: usize = 20;
+
+/// A vault of `size` notes under `bulk/`, every one holding `uniq` and a
+/// warning, every third `status: draft` and the tag `draft`, and [`KEPT`] of
+/// them, drafts spread evenly through it, kept by every part of
+/// [`selective_parts`]. Beside them stand the notes the links and the
+/// resolution name.
+struct Beside(Spread);
+
+impl Beside {
+    fn new(label: &str, size: usize) -> Self {
+        // A stride of a multiple of three, so every kept note is a draft.
+        let stride = size / KEPT / 3 * 3;
+        Self::keeping(label, size, move |at| {
+            at.is_multiple_of(stride) && at / stride < KEPT
+        })
+    }
+
+    /// The same vault with the notes `kept` names kept instead.
+    fn keeping(label: &str, size: usize, kept: impl Fn(usize) -> bool) -> Self {
+        let scratch = Scratch::new(label);
+        let mut store = scratch.open_under(StoredPathOrder::Sensitive);
+        store
+            .begin_request()
+            .pin_vault_schema(DRIVE_SCHEMA.as_bytes(), DRIVE_SCHEMA)
+            .expect("pinning the fixture's schema");
+        let declared = declared();
+        let mut documents = vec![
+            document(&format!("{TARGET}.md"), "hash-target", "the target\n"),
+            document("other.md", "hash-other", "another target\n"),
+        ];
+        let mut matched = Vec::new();
+        for at in 0..size {
+            let path = bulk(at);
+            let kept = kept(at);
+            let draft = at.is_multiple_of(3);
+            let (day, group) = if kept {
+                (format!("{DAY}T09:30:00"), "kept".to_string())
+            } else {
+                (format!("2030-01-{:02}", at % 28 + 1), "rest".to_string())
+            };
+            let mut facts = document(&path, &format!("hash-{path}"), "a body\n").with_frontmatter(
+                Some(map(vec![
+                    ("status", string(if draft { "draft" } else { "done" })),
+                    ("uniq", string(&format!("u{at:05}"))),
+                    ("day", string(&day)),
+                    // The same split as `day`, reached from above.
+                    ("rank", string(if kept { "z" } else { "a" })),
+                    ("group", string(&group)),
+                ])),
+                &declared,
+            );
+            if draft {
+                facts.tags.push(TagFact {
+                    name: "draft".to_string(),
+                    source: TagSource::Body,
+                    span: None,
+                });
+            }
+            facts.links.push(LinkFact {
+                field: None,
+                family: LinkFamily::Wikilink,
+                embed: false,
+                protocol: None,
+                target: if kept { TARGET } else { "other" }.to_string(),
+                title: None,
+                anchor: None,
+                span: None,
+            });
+            documents.push(facts);
+            if kept {
+                matched.push(path);
+            }
+        }
+        let mut request = store.begin_request();
+        write_documents(&mut request, &documents);
+        for at in 0..size {
+            request
+                .record_finding(&warning(&bulk(at)))
+                .expect("recording a warning");
+        }
+        let reader = Arc::new(
+            store
+                .open_reader()
+                .reader
+                .expect("a live store mints a reader"),
+        );
+        Beside(Spread {
+            _scratch: scratch,
+            store,
+            reader,
+            size,
+            matched,
+        })
+    }
+
+    /// What a find of `parts` costs, having answered `rows` of the kept notes.
+    fn find(&self, parts: &[Predicate], limit: u32) -> Cost {
+        let found = self
+            .0
+            .snapshot()
+            .find(
+                &request().with_predicates(parts.to_vec()).with_limit(limit),
+                &declared(),
+            )
+            .expect("a find");
+        let paths: Vec<&str> = found.rows.iter().map(|row| row.path.as_str()).collect();
+        self.judge(&paths, parts, limit);
+        Cost {
+            vm_steps: found.work.page_vm_steps,
+            full_scan_steps: found.work.page_full_scan_steps,
+            sorts: found.work.page_sorts,
+        }
+    }
+
+    /// What a validate of `parts` costs, no kind named, so it reads one arm
+    /// per kind.
+    fn validate(&self, parts: &[Predicate], limit: u32) -> Cost {
+        let validated = self
+            .0
+            .snapshot()
+            .validate(
+                &ValidateParams::new(vault())
+                    .with_predicates(parts.to_vec())
+                    .with_limit(limit),
+                &declared(),
+            )
+            .expect("a validate");
+        let Validation::Findings { rows, .. } = &validated.answer else {
+            panic!("a page answered a summary");
+        };
+        let paths: Vec<&str> = rows.iter().map(|row| row.path.as_str()).collect();
+        self.judge(&paths, parts, limit);
+        Cost {
+            vm_steps: validated.work.vm_steps,
+            full_scan_steps: validated.work.full_scan_steps,
+            sorts: validated.work.sorts,
+        }
+    }
+
+    fn judge(&self, paths: &[&str], parts: &[Predicate], limit: u32) {
+        let expected = &self.0.matched[..self.0.matched.len().min(limit as usize)];
+        assert_eq!(paths, expected, "{parts:?} over {} notes", self.0.size);
+    }
+
+    /// Every statement a find of `parts` ran.
+    fn plans(&self, parts: &[Predicate], limit: u32) -> Vec<FindPlan> {
+        self.0
+            .snapshot()
+            .find_plans(
+                &request().with_predicates(parts.to_vec()).with_limit(limit),
+                &declared(),
+            )
+            .expect("the plans of a find")
+    }
+}
+
+/// What one page's statements cost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cost {
+    vm_steps: u64,
+    full_scan_steps: u64,
+    sorts: u64,
+}
+
+/// The parts that keep no page's order and are counted beside one that does,
+/// each keeping the notes [`Beside`] names kept, beside the name a failure
+/// gives it. A filter shape that answers
+/// [`ReadFilter::counts_to_a_cap`] and is not path-ordered belongs here.
+fn selective_parts() -> Vec<(&'static str, Predicate)> {
+    let mut members = vec!["kept".to_string()];
+    members.extend((0..16).map(|at| format!("v{at:02}")));
+    vec![
+        ("on", on_the_day()),
+        ("before", Predicate::before("day", "2027")),
+        ("after", Predicate::after("rank", "m")),
+        (
+            "links-to",
+            Predicate::links_to(ResolutionTarget::new(TARGET).expect("a target")),
+        ),
+        (
+            "a membership of seventeen values",
+            Predicate::in_any("group", members),
+        ),
+    ]
+}
+
+/// The parts that drive a path page from their source, each keeping every
+/// note [`Beside`] names kept and at least a third of the vault.
+fn broad_parts() -> Vec<(&'static str, Predicate)> {
+    vec![
+        ("status:draft", Predicate::equal_to("status", "draft")),
+        ("has uniq", Predicate::has("uniq")),
+        (
+            "has_finding",
+            Predicate::has_finding(FindingKind::UndeclaredTag),
+        ),
+        ("a tag", Predicate::tag("draft")),
+        (
+            "a membership of two values",
+            Predicate::in_any("status", ["draft".to_string(), "done".to_string()]),
+        ),
+    ]
+}
+
+/// **Every filter shape says whether it is counted beside an ordered part, and
+/// each that is, and keeps no order, is judged** by [`selective_parts`] or, for
+/// a resolution, which only a find takes, by its own bar below.
+#[test]
+fn every_part_counted_beside_an_ordered_one_is_judged() {
+    let counted: Vec<ReadFilter> = ReadFilter::all()
+        .into_iter()
+        .filter(|shape| shape.counts_to_a_cap() && !shape.is_path_ordered(false))
+        .collect();
+    assert_eq!(
+        counted,
+        [
+            ReadFilter::Before(FieldOrder::Raw),
+            ReadFilter::After(FieldOrder::Raw),
+            ReadFilter::Resolves(SuffixKey::Comparison),
+            ReadFilter::LinksTo(SuffixKey::Comparison),
+            ReadFilter::OnDay,
+        ]
+    );
+}
+
+/// **A selective part in no page's order costs about what it keeps, whatever
+/// stands beside it and however large the vault (NORN-752).** Over 900, then
+/// 2,700, notes of which twenty are kept, a find and a validate of every kind
+/// narrowed by each part of [`selective_parts`] beside each of
+/// [`broad_parts`] take no more than [`BESIDE_FACTOR`] times the steps the
+/// selective part takes alone, step through no more of a full scan, and grow
+/// by less than a tenth with the vault. Written the other way round, a request
+/// costs the same.
+#[test]
+fn a_selective_part_beside_a_broad_one_costs_what_it_keeps() {
+    let vaults = [
+        Beside::new("drive-beside-small", 900),
+        Beside::new("drive-beside-large", 2_700),
+    ];
+    let mut failed = Vec::new();
+    for (name, selective) in selective_parts() {
+        for (verb, read) in [
+            (
+                "find",
+                Beside::find as fn(&Beside, &[Predicate], u32) -> Cost,
+            ),
+            ("validate", Beside::validate),
+        ] {
+            let alone = vaults
+                .each_ref()
+                .map(|vault| read(vault, std::slice::from_ref(&selective), 50));
+            eprintln!("{verb} {name} alone: {alone:?}");
+            for (broad_name, broad) in broad_parts() {
+                for parts in [
+                    [selective.clone(), broad.clone()],
+                    [broad.clone(), selective.clone()],
+                ] {
+                    let beside = vaults.each_ref().map(|vault| read(vault, &parts, 50));
+                    eprintln!("{verb} {name} beside {broad_name}: {beside:?}");
+                    let within = beside.iter().zip(&alone).all(|(beside, alone)| {
+                        beside.vm_steps <= alone.vm_steps * BESIDE_FACTOR
+                            && beside.full_scan_steps <= alone.full_scan_steps
+                            && beside.sorts <= alone.sorts + 1
+                    });
+                    let level = beside[1].vm_steps <= beside[0].vm_steps * 11 / 10;
+                    if !within || !level {
+                        failed.push(format!(
+                            "{verb} {name} beside {broad_name}: {beside:?}, alone {alone:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// The most a selective part's page may cost beside another part, over what it
+/// costs alone.
+const BESIDE_FACTOR: u64 = 3;
+
+/// **A resolution beside a broad part costs its class (NORN-752).** A
+/// `resolves` part is a find's alone, and here it names one note.
+#[test]
+fn a_resolution_beside_a_broad_part_costs_its_class() {
+    let steps = [900, 2_700].map(|size| {
+        let vault = Beside::keeping(&format!("drive-resolves-{size}"), size, |at| at == 300);
+        let target = Predicate::resolves(ResolutionTarget::new("00300").expect("a target"));
+        let alone = vault.find(std::slice::from_ref(&target), 50).vm_steps;
+        for (name, broad) in broad_parts() {
+            let beside = vault.find(&[broad, target.clone()], 50).vm_steps;
+            assert!(
+                beside <= alone * BESIDE_FACTOR,
+                "a resolution beside {name} cost {beside} steps against {alone} alone"
+            );
+        }
+        vault
+            .find(&[broad_parts()[0].1.clone(), target], 50)
+            .vm_steps
+    });
+    assert!(steps[1] <= steps[0] * 11 / 10, "{steps:?}");
+}
+
+/// How many of a page's statements are the driver's own beside an ordered
+/// part: counts of a part, the vault's span, and ceilings asked.
+fn asked(plans: &[FindPlan]) -> [usize; 3] {
+    [
+        FindStatement::PartCount,
+        FindStatement::DocumentSpan,
+        FindStatement::PartCeiling,
+    ]
+    .map(|statement| {
+        plans
+            .iter()
+            .filter(|plan| plan.statement == ReadStatement::Find(statement))
+            .count()
+    })
+}
+
+/// Whether the page `plans` ends in was driven from what a part matched, which
+/// spells the path's own order out of the seek's reach, rather than from a
+/// part's source.
+fn drove_from_matches(plans: &[FindPlan]) -> bool {
+    plans
+        .iter()
+        .rfind(|plan| {
+            matches!(
+                plan.statement,
+                ReadStatement::Find(FindStatement::PathPage(_))
+            )
+        })
+        .expect("a page")
+        .plan
+        .sql
+        .contains("(+d.path")
+}
+
+/// **A part keeping many beside an ordered one costs the page one count, read
+/// off the part's own seek to one document past the ceiling, and the vault's
+/// span (NORN-752).** Over 900 notes, a page of five beside `status:draft`
+/// whose range, day, links or membership keeps 300, then 600: the page is
+/// driven from the equality's source, and the count takes the same steps at
+/// both, so it costs the ceiling and not what the part keeps. The ceiling is
+/// the square root of the six rows the page reads times the vault's 902
+/// documents, 73.
+///
+/// Control: at 60 kept, within the ceiling, the part drives.
+#[test]
+fn a_part_keeping_many_beside_an_ordered_one_costs_one_count_that_stops_past_the_ceiling() {
+    // Drafts among the kept, in each vault: every third note is one.
+    let vaults = [300, 600]
+        .map(|kept| Beside::keeping(&format!("drive-many-{kept}"), 900, move |at| at < kept));
+    let within = Beside::keeping("drive-many-within", 900, |at| at < 180 && at % 3 == 0);
+    let draft = || Predicate::equal_to("status", "draft");
+    for (name, part) in selective_parts() {
+        let parts = [draft(), part.clone()];
+        let counted = vaults.each_ref().map(|vault| {
+            let plans = vault.plans(&parts, 5);
+            assert_eq!(asked(&plans), [1, 1, 0], "{name}");
+            assert!(!drove_from_matches(&plans), "{name} drove past the ceiling");
+            let validated = vault
+                .0
+                .snapshot()
+                .validate_plans(
+                    &ValidateParams::new(self::vault())
+                        .with_predicates(parts.to_vec())
+                        .with_limit(5),
+                    &declared(),
+                )
+                .expect("the plans of a validate");
+            let counts = validated
+                .iter()
+                .filter(|plan| plan.statement == ReadStatement::Find(FindStatement::PartCount));
+            assert_eq!(counts.count(), 1, "a validate by {name}");
+            let count = plans
+                .iter()
+                .find(|plan| plan.statement == ReadStatement::Find(FindStatement::PartCount))
+                .expect("a count");
+            plan_of(&plans, FindStatement::PartCount).assert_no_full_scan();
+            count.vm_steps
+        });
+        eprintln!("{name}: {counted:?} steps counting to the ceiling");
+        assert_eq!(
+            counted[0], counted[1],
+            "{name}'s count grew with what it keeps"
+        );
+        let plans = within.plans(&parts, 5);
+        assert_eq!(asked(&plans), [1, 1, 1], "{name}");
+        assert!(drove_from_matches(&plans), "{name} did not drive");
+        within.find(&parts, 5);
+    }
+}
+
+/// A repair of every kind, narrowed by `parts`.
+fn repairing_every_kind(parts: &[Predicate]) -> RepairParams {
+    RepairParams::new(vault(), ApplyMode::Preview).with_predicates(parts.to_vec())
+}
+
+/// **A batch driven from what a smaller part matched reads that part once,
+/// not once per kind (NORN-752).** Over 900, then 2,700, notes of which twenty
+/// link to the target, a batch of every kind narrowed by `links-to` beside
+/// `status:draft` reads one merged page of one arm, naming the part's
+/// documents once. The batch that continues it, which tallies no remainder,
+/// takes no more than [`EVERY_KIND_FACTOR`] times the steps it takes with the
+/// one kind that stands named, and no more in the larger vault.
+#[test]
+fn a_batch_a_smaller_part_drives_reads_what_it_matched_once() {
+    let links = Predicate::links_to(ResolutionTarget::new(TARGET).expect("a target"));
+    let parts = [Predicate::equal_to("status", "draft"), links];
+    let steps = [900, 2_700].map(|size| {
+        let vault = Beside::new(&format!("drive-batch-once-{size}"), size);
+        let continued = |params: &RepairParams| {
+            let batches = repair_drain(&vault.0, params, 10);
+            assert_eq!(batches.paths, vault.0.matched, "{params:?}");
+            let params = params.clone().with_limit(10);
+            let plans = vault
+                .0
+                .snapshot()
+                .repair_batch_plans(&RepairSelection::from(&params), &declared())
+                .expect("the plans of a batch");
+            let merged: Vec<_> = plans
+                .iter()
+                .filter(|plan| {
+                    plan.statement == ReadStatement::Validate(ValidateStatement::MergedPage)
+                })
+                .collect();
+            let [page] = merged.as_slice() else {
+                panic!("a batch read {} merged pages", merged.len());
+            };
+            let named = page.plan.sql.matches("IN (SELECT lk.document").count();
+            assert_eq!(named, 1, "the part's documents: {}", page.plan.sql);
+            batches.vm_steps - batches.first_vm_steps
+        };
+        let every = continued(&repairing_every_kind(&parts));
+        let one = continued(&repairing_all(&parts));
+        eprintln!("a batch over {size}: {every} steps for every kind, {one} for one");
+        assert!(
+            every <= one * EVERY_KIND_FACTOR,
+            "every kind took {every} steps against {one} for the one that stands"
+        );
+        every
+    });
+    assert!(steps[1] <= steps[0] * 11 / 10, "{steps:?}");
+}
+
+/// The most a batch of every kind may cost over one naming the one kind that
+/// stands: a seek per kind at each document, beside reading the part's
+/// documents and their findings once.
+const EVERY_KIND_FACTOR: u64 = 4;
+
+/// **A page of findings counts a part by the findings its documents hold
+/// (NORN-752).** Sixty of 900 notes are kept, within the 73 rows a page of
+/// five may sort, and hold two, then eight, findings each: more rows than
+/// that, so the equality's source drives beside each part of
+/// [`selective_parts`], and a drain of a validate and of a repair costs no
+/// more per finding where the notes hold more. The count reads the part's own
+/// seek and one seek per document, and stops past the ceiling.
+///
+/// Control: holding one finding each, the sixty drive.
+#[test]
+fn a_page_of_findings_counts_a_part_by_the_findings_it_keeps() {
+    let vaults = [1, 2, 8].map(|each| {
+        let mut vault = Beside::keeping(&format!("drive-findings-{each}"), 900, |at| {
+            at < 180 && at % 3 == 0
+        });
+        let mut request = vault.0.store.begin_request();
+        for path in &vault.0.matched {
+            for _ in 1..each {
+                request
+                    .record_finding(&warning(path))
+                    .expect("recording a warning");
+            }
+        }
+        drop(request);
+        (each, vault)
+    });
+    type Drain = fn(&Spread, &[Predicate]) -> Drained;
+    let drains: [(&str, Drain); 2] = [
+        ("validate", |spread, parts| {
+            let every = ValidateParams::new(vault()).with_predicates(parts.to_vec());
+            validate_drain(spread, &every, 5)
+        }),
+        ("repair", |spread, parts| {
+            repair_drain(spread, &repairing_every_kind(parts), 5)
+        }),
+    ];
+    for (name, part) in selective_parts() {
+        let parts = [Predicate::equal_to("status", "draft"), part];
+        for (verb, drain) in drains {
+            let per_finding = vaults.each_ref().map(|(each, vault)| {
+                let drained = drain(&vault.0, &parts);
+                let expected: Vec<String> = vault
+                    .0
+                    .matched
+                    .iter()
+                    .flat_map(|path| std::iter::repeat_n(path.clone(), *each))
+                    .collect();
+                assert_eq!(drained.paths, expected, "a {verb} by {name}, {each} each");
+                drained.vm_steps / expected.len() as u64
+            });
+            eprintln!("a {verb} by {name}: {per_finding:?} steps per finding");
+            assert!(
+                per_finding[2] <= per_finding[1],
+                "a {verb} by {name} took {per_finding:?} steps per finding"
+            );
+        }
+        for (each, vault) in &vaults {
+            let plans = vault
+                .0
+                .snapshot()
+                .repair_batch_plans(
+                    &RepairSelection::from(&repairing_every_kind(&parts).with_limit(5)),
+                    &declared(),
+                )
+                .expect("the plans of a batch");
+            let ran = |statement| {
+                plans
+                    .iter()
+                    .filter(|plan| plan.statement == ReadStatement::Find(statement))
+                    .collect::<Vec<_>>()
+            };
+            let counts = ran(FindStatement::PartCount);
+            assert_eq!(counts.len(), 1, "{name}, {each} each");
+            crate::validate::plan(counts[0]).assert_no_full_scan();
+            // The ordered part is asked only against a count within the
+            // ceiling.
+            let within = ran(FindStatement::PartCeiling).len();
+            assert_eq!(within, usize::from(*each == 1), "{name}, {each} each");
+        }
+    }
+}
+
+/// **An ordered part keeping no more than the part beside it drives still
+/// (NORN-752).** One note of the twenty each part of [`selective_parts`] keeps
+/// holds `uniq: u00000`: the page is driven from the equality's source, which
+/// reads that one note, and not from the twenty.
+#[test]
+fn an_ordered_part_keeping_fewer_drives_beside_a_selective_one() {
+    let vault = Beside::new("drive-fewer", 900);
+    let one = Predicate::equal_to("uniq", "u00000");
+    for (name, part) in selective_parts() {
+        let plans = vault.plans(&[one.clone(), part], 50);
+        assert_eq!(asked(&plans), [1, 1, 1], "{name}");
+        assert!(!drove_from_matches(&plans), "{name} drove twenty for one");
+    }
+}
+
+/// **A request with no part to count asks nothing more (NORN-752).** An
+/// ordered part alone, beside another, beside an exclusion and beside a
+/// full-text match, whose count the engine's counters cannot bound, each
+/// reads its page with no count, no ceiling and no span.
+#[test]
+fn an_ordered_part_beside_no_countable_one_asks_nothing() {
+    let vault = Beside::new("drive-uncounted", 900);
+    let draft = Predicate::equal_to("status", "draft");
+    for beside in [
+        vec![],
+        vec![Predicate::tag("draft")],
+        vec![Predicate::not_equal_to("status", "done")],
+        vec![Predicate::missing("absent")],
+        vec![Predicate::matches("body")],
+    ] {
+        let parts: Vec<Predicate> = [draft.clone()].into_iter().chain(beside).collect();
+        assert_eq!(asked(&vault.plans(&parts, 5)), [0, 0, 0], "{parts:?}");
+    }
+    // A field's order is no part's, so its page asks as it did.
+    let sorted = vault
+        .0
+        .snapshot()
+        .find_plans(
+            &sorted(SortKey::field("uniq"), Direction::Ascending)
+                .with_predicates([draft, on_the_day()])
+                .with_limit(50),
+            &declared(),
+        )
+        .expect("the plans of a find");
+    assert_eq!(asked(&sorted)[0], 0, "a field's page counted a part");
+}
+
+/// **A count, a summary and a search count no part beside an ordered one
+/// (NORN-752)**: none of them reads a page in path order.
+#[test]
+fn a_count_a_summary_and_a_search_count_no_part() {
+    let vault = Beside::new("drive-unpaged", 900);
+    let parts = [Predicate::equal_to("status", "draft"), on_the_day()];
+    let snapshot = vault.0.snapshot();
+    let counted = snapshot
+        .count_plans(
+            &CountParams::new(self::vault()).with_predicates(parts.clone()),
+            &declared(),
+        )
+        .expect("the plans of a count");
+    let summarized = snapshot
+        .validate_plans(
+            &ValidateParams::new(self::vault())
+                .with_predicates(parts.clone())
+                .summarized(),
+            &declared(),
+        )
+        .expect("the plans of a summary");
+    let searched = snapshot
+        .search_plans(
+            &LexicalQuery::new("body").with_predicates(parts),
+            &declared(),
+        )
+        .expect("the plans of a search");
+    let count = ReadStatement::Find(FindStatement::PartCount);
+    assert!(counted.iter().all(|plan| plan.statement != count));
+    assert!(summarized.iter().all(|plan| plan.statement != count));
+    assert!(searched.iter().all(|plan| plan.statement != count));
+}
+
 // ---- presence over a key that holds nulls ----
 
 /// A vault of `nulls` notes holding `due: null`, then, after them in the
@@ -1010,6 +1627,32 @@ impl Due {
             .establish()
             .expect("a snapshot")
     }
+}
+
+/// **A presence part whose key holds many nulls is counted beside a path part
+/// (NORN-752).** Its nulls keep it from driving from its source, so the path
+/// part would, reading every note that holds a null to reach the five that
+/// hold a value: the page is driven from those five instead, and takes the
+/// same steps however many more nulls stand before them.
+#[test]
+fn a_presence_part_past_the_null_ceiling_drives_beside_a_path_part() {
+    let params = request().with_predicates([Predicate::has("due"), Predicate::path("**/*.md")]);
+    let steps = [2, 8].map(|times| {
+        let vault = Due::new(
+            &format!("drive-due-beside-{times}"),
+            times * NULL_SKIP_CEILING,
+        );
+        assert_eq!(vault.drain(&params), vault.held);
+        let plans = vault
+            .snapshot()
+            .find_plans(&params.clone().with_limit(2), &ContentModel::none())
+            .expect("the plans of a find");
+        assert_eq!(asked(&plans), [1, 1, 1]);
+        assert!(drove_from_matches(&plans), "the path part drove");
+        vault.drain_first(&params)
+    });
+    eprintln!("a first page of a presence beside a path part: {steps:?} steps");
+    assert!(steps[1] <= steps[0] * 11 / 10, "{steps:?}");
 }
 
 /// **A presence page costs no null it does not keep, and answers alike on

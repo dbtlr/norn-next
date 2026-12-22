@@ -1141,7 +1141,7 @@ fn validate_refusals_for_cursors_declarations_and_summary_paging() {
 // ---- the plan bars ----
 
 /// The plan the store reported for one statement, in the harness's shape.
-fn plan(emitted: &ValidatePlan) -> QueryPlan {
+pub(crate) fn plan(emitted: &ValidatePlan) -> QueryPlan {
     emitted_plan(&emitted.plan)
 }
 
