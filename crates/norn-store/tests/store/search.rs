@@ -1520,6 +1520,15 @@ fn filtered() -> Vec<(Predicate, ReadFilter)> {
             Predicate::has_finding(FindingKind::BodyBytesNotUtf8),
             ReadFilter::Finding,
         ),
+        (
+            Predicate::on(
+                "status",
+                "2026-12-21"
+                    .parse::<norn_wire::CalendarDay>()
+                    .expect("a day"),
+            ),
+            ReadFilter::OnDay,
+        ),
     ]
 }
 

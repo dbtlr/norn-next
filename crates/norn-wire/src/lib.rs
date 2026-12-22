@@ -30,7 +30,9 @@
 //! from, the [`Predicate`] list a read filters by, whose path part is a glob
 //! read by the
 //! [`Pattern`] grammar a schema's path and tag sets are written in too, and
-//! whose tag part compares under the one tag fold, [`fold_tag`], and
+//! whose tag part compares under the one tag fold, [`fold_tag`], and whose day
+//! part asks for a [`CalendarDay`] or for today ([`OnDay`]) of the values
+//! [`WrittenDate`] reads as dates, the one definition of a date, and
 //! the [`ResolutionTarget`] one
 //! document is addressed by. What a read answers with is spelled here as
 //! well: the [`AnswerReading`] every answer carries — its [`TrustState`] and
@@ -614,6 +616,7 @@ mod address;
 mod apply;
 mod base64url;
 mod build;
+mod calendar;
 mod compatibility;
 mod cursor;
 mod doctor;
@@ -653,6 +656,7 @@ pub use apply::{
     AppliedTarget, ApplyMode, ApplyParams, ApplyReport, ChangesetOutcome, TargetResult,
 };
 pub use build::BuildIdentity;
+pub use calendar::{CalendarDay, IllegalDay, OnDay, WrittenDate};
 pub use compatibility::{
     CheckCost, CheckFinding, CheckLevel, CheckVerdict, Compatibility, CompatibilityReport,
     EngineSetting, InstallationsFileState, LedgerFileState, MachineCheck, PlannedWork,

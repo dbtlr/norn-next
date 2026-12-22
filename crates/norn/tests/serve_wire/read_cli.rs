@@ -6,6 +6,8 @@ use norn_testkit::process::{Outcome, Run, RunStatus};
 
 #[path = "read_cli/count.rs"]
 mod count;
+#[path = "read_cli/on_day.rs"]
+mod on_day;
 #[path = "read_cli/validate.rs"]
 mod validate;
 
@@ -757,6 +759,9 @@ fn bad_read_syntax_exits_two_before_any_dispatch_and_help_needs_no_host() {
         vec!["describe", "--fields", "rows"],
         vec!["find", "--eq", "nocolon"],
         vec!["find", "--not-eq", ":x"],
+        vec!["find", "--on", "due"],
+        vec!["count", "--on", "due:2026-02-30"],
+        vec!["set", "--on", "due:yesterday", "--set", "a=b"],
         vec!["find", "--col", "status", "--all-cols"],
         vec!["find", "--col", "field:"],
         vec!["find", "--has-finding", "nope"],
@@ -801,6 +806,7 @@ fn bad_read_syntax_exits_two_before_any_dispatch_and_help_needs_no_host() {
     for (args, expected) in [
         (vec!["find", "-h"], "Find documents"),
         (vec!["find", "--help"], "--not-eq"),
+        (vec!["set", "--help"], "FIELD:today"),
         (vec!["get", "--help"], "--collection"),
         (vec!["describe", "--help"], "--facets"),
         (vec!["count", "--help"], "--by"),

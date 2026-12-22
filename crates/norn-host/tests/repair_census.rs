@@ -105,8 +105,8 @@ use norn_testkit::explain::{Access, PlanRow, QueryPlan};
 use norn_testkit::process::Sandbox;
 use norn_testkit::wait::{Observed, wait_until};
 use norn_wire::{
-    ApplyMode, ApplyReport, Confidence, FindingKind, Predicate, Provenance, ReasonCode,
-    RepairParams, ResolutionTarget, ResolvedPlan, Severity, VaultAddress,
+    ApplyMode, ApplyReport, CalendarDay, Confidence, FindingKind, Predicate, Provenance,
+    ReasonCode, RepairParams, ResolutionTarget, ResolvedPlan, Severity, VaultAddress,
 };
 
 /// The schema the census vault pins: a task rule with a default, a synonym
@@ -206,6 +206,14 @@ const KEPT: [(Reach, usize, &str); 3] = [
     (Reach::PastCeiling, PARTED, "forty"),
 ];
 
+/// The day every `n/` document's `zz_d` is written on.
+const NOISE_DAY: &str = "2026-12-01";
+
+/// The day the `zz_d` of what the row of [`KEPT`] at `row` keeps holds.
+fn parted_day(row: usize) -> String {
+    format!("2026-12-{:02}", 20 + row)
+}
+
 /// The name of the `n/` document at `at`, which its `zz_m` holds too.
 fn noise_name(at: usize) -> String {
     format!("n{at:03}")
@@ -218,10 +226,10 @@ fn parted_name(at: usize) -> String {
 
 /// The documents the census arranges beneath [`FOLDER`] beside
 /// [`DOCUMENTS`]: [`NOISE`] tasks under `n/`, each with `zz_m` its own name,
-/// the tag `census`, the key `noted`, the word `noiseword` and a link to
+/// `zz_d` a time on [`NOISE_DAY`], the tag `census`, the key `noted`, the word `noiseword` and a link to
 /// `t/noise`; [`PARTED`] tasks under `p/`, each with `zz_n` its own name,
 /// `zz_r` counting down from `r99`, and for each row of [`KEPT`] that keeps
-/// it, that row's word and a link to that row's target; and the targets.
+/// it, that row's day among `zz_d`'s, that row's word and a link to that row's target; and the targets.
 fn arranged_documents() -> Vec<(String, String)> {
     let task = |fields: &str, body: &str| {
         format!("---\ntype: task\n{fields}---\nSee [[nowhere-a]] and [[nowhere-b]]. {body}\n")
@@ -231,7 +239,10 @@ fn arranged_documents() -> Vec<(String, String)> {
             (
                 format!("n/{}.md", noise_name(at)),
                 task(
-                    &format!("zz_m: {}\ntags: [census]\nnoted: yes\n", noise_name(at)),
+                    &format!(
+                        "zz_m: {}\nzz_d: {NOISE_DAY}T09:00:00Z\ntags: [census]\nnoted: yes\n",
+                        noise_name(at)
+                    ),
                     "noiseword [[zz-repair/t/noise]]",
                 ),
             )
@@ -243,10 +254,21 @@ fn arranged_documents() -> Vec<(String, String)> {
             .filter(|(_, kept, _)| at < *kept)
             .map(|(_, _, word)| format!("{word}word [[zz-repair/t/{word}]]"))
             .collect();
+        let days: Vec<String> = KEPT
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, kept, _))| at < *kept)
+            .map(|(row, _)| parted_day(row))
+            .collect();
         documents.push((
             format!("p/{}.md", parted_name(at)),
             task(
-                &format!("zz_n: {}\nzz_r: r{:02}\n", parted_name(at), 99 - at),
+                &format!(
+                    "zz_n: {}\nzz_r: r{:02}\nzz_d: [{}]\n",
+                    parted_name(at),
+                    99 - at,
+                    days.join(", ")
+                ),
                 &body.join(" "),
             ),
         ));
@@ -613,7 +635,7 @@ const REACHED: &[&[&str]] = &[
     &["finding_rules_fingerprint_rule_kind_nocase"],
     &["finding_rules_fingerprint_rule_kind_severity_nocase"],
     // A document part driving the batch, from its source or from what it
-    // matched: an equality, a range and a membership on the raw value, a
+    // matched: an equality, a range, a day and a membership on the raw value, a
     // presence and a tag. A links-to part's link keys are the route's below.
     &["document_fields_raw"],
     &["document_fields_presence"],
@@ -735,6 +757,7 @@ struct Part {
 /// to `n/`.
 fn every_part() -> (Vec<Part>, [usize; 2]) {
     let target = |text: &str| ResolutionTarget::new(text).expect("a target");
+    let day = |text: &str| text.parse::<CalendarDay>().expect("a day");
     // The first `kept` names `name` gives, and names no document holds past
     // them, `width` values in all.
     let listed = |name: fn(usize) -> String, width: usize, kept: usize| -> Vec<String> {
@@ -797,7 +820,7 @@ fn every_part() -> (Vec<Part>, [usize; 2]) {
             reach: Reach::Unasked,
         },
     ];
-    for (reach, kept, word) in KEPT {
+    for (row, (reach, kept, word)) in KEPT.into_iter().enumerate() {
         parts.extend([
             Part {
                 shape: ReadFilter::Before(FieldOrder::Raw),
@@ -824,6 +847,11 @@ fn every_part() -> (Vec<Part>, [usize; 2]) {
                 part: Predicate::in_any("zz_n", listed(parted_name, wide.max(kept), kept)),
                 reach,
             },
+            Part {
+                shape: ReadFilter::OnDay,
+                part: Predicate::on("zz_d", day(&parted_day(row))),
+                reach,
+            },
         ]);
     }
     parts.extend(
@@ -845,6 +873,7 @@ fn every_part() -> (Vec<Part>, [usize; 2]) {
                 ReadFilter::Member(FieldMatch::RAW),
                 Predicate::in_any("zz_m", listed(noise_name, wide, NOISE)),
             ),
+            (ReadFilter::OnDay, Predicate::on("zz_d", day(NOISE_DAY))),
         ]
         .map(|(shape, part)| Part {
             shape,

@@ -14,6 +14,11 @@
 //! a tag's name crosses as written and compares under the wire's tag fold,
 //! [`crate::fold_tag`], not behind the content model.
 //!
+//! **A day is a day, not a value.** The day an `on` part names is read here,
+//! and a request spelling none is refused where it is read. What a document
+//! writes is a date by one definition ([`crate::WrittenDate`]), whatever type
+//! the vault declares the field.
+//!
 //! **A match query is carried verbatim.** The full-text syntax belongs to the
 //! engine that answers it, and this layer neither parses nor rewrites it. It
 //! is a filter and never an order: what a ranked answer is ordered by is the
@@ -30,6 +35,7 @@ use schemars::JsonSchema;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::calendar::OnDay;
 use crate::finding::FindingKind;
 use crate::target::ResolutionTarget;
 
@@ -101,6 +107,15 @@ pub enum Predicate {
         key: String,
         /// The bound, as text.
         value: String,
+    },
+    /// One of the values the document holds for `key` is a date or timestamp
+    /// written on `day`. Its offset is not applied.
+    #[non_exhaustive]
+    On {
+        /// The frontmatter key.
+        key: String,
+        /// `YYYY-MM-DD`, or `today`: the host's local day, kept by a cursor.
+        day: OnDay,
     },
     /// The document matches `query` in full text. This filters; it does not
     /// order. The full-text index compares a word by its first 32768 bytes,
@@ -212,6 +227,14 @@ impl Predicate {
         }
     }
 
+    /// `key` holds a date written on `day`.
+    pub fn on(key: impl Into<String>, day: impl Into<OnDay>) -> Self {
+        Predicate::On {
+            key: key.into(),
+            day: day.into(),
+        }
+    }
+
     /// The full text matches `query`.
     pub fn matches(query: impl Into<String>) -> Self {
         Predicate::Matches {
@@ -288,6 +311,9 @@ impl fmt::Display for Predicate {
             Predicate::After { key, value } => {
                 write!(f, "{{op: after, key: {key:?}, value: {value:?}}}")
             }
+            Predicate::On { key, day } => {
+                write!(f, "{{op: on, key: {key:?}, day: \"{day}\"}}")
+            }
             Predicate::Matches { query } => write!(f, "{{op: matches, query: {query:?}}}"),
             Predicate::Path { glob } => write!(f, "{{op: path, glob: {glob:?}}}"),
             Predicate::LinksTo { target } => {
@@ -362,6 +388,17 @@ mod tests {
                     value: "2026".into(),
                 },
                 r#"{op: after, key: "due", value: "2026"}"#,
+            ),
+            (
+                Predicate::on("due", OnDay::Today),
+                r#"{op: on, key: "due", day: "today"}"#,
+            ),
+            (
+                Predicate::on(
+                    "due",
+                    "2026-12-21".parse::<OnDay>().expect("a calendar day"),
+                ),
+                r#"{op: on, key: "due", day: "2026-12-21"}"#,
             ),
             (
                 Predicate::Matches { query: "q".into() },

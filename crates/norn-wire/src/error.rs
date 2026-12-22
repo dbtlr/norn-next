@@ -558,7 +558,8 @@ pub enum ReasonCode {
     /// document than the one a get pages, a path order's document cursor carrying a sort
     /// value, a hit's, a facet's, a finding's, a document finding's or an
     /// ordinal's cursor carrying a schema fingerprint, which no page of those rows mints, or a position
-    /// past what the store counts. The detail is the rows the cursor names a
+    /// past what the store counts. It also answers a request filtering by
+    /// `today` whose cursor recorded no day, so continues another request. The detail is the rows the cursor names a
     /// position among and the rows the request pages.
     #[serde(rename = "request/cursor-not-taken")]
     RequestCursorNotTaken,

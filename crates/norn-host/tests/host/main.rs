@@ -31,6 +31,8 @@ mod link_fields;
 mod migrate;
 mod obsidian_parity;
 #[cfg(feature = "induced-failure")]
+mod on_day;
+#[cfg(feature = "induced-failure")]
 mod provisional_registration;
 mod reads;
 mod repair;

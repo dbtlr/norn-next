@@ -14,7 +14,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use crate::common::{
-    Scratch, conjoined_parts, document, drained_parts, matched_by_every_part, mixed_documents,
+    DAY, Scratch, conjoined_parts, document, drained_parts, matched_by_every_part, mixed_documents,
     path_names_no_document_in_class, violation, write_documents,
 };
 use norn_store::{
@@ -27,8 +27,8 @@ use norn_store::{
 };
 use norn_testkit::explain::{Access, PlanRow, QueryPlan};
 use norn_wire::{
-    Column, Cursor, CursorKey, Direction, FieldShape, FindParams, FindingKind, Pattern, Predicate,
-    ResolutionTarget, Sort, SortKey, Unsatisfied, VaultAddress, VaultName,
+    CalendarDay, Column, Cursor, CursorKey, Direction, FieldShape, FindParams, FindingKind,
+    Pattern, Predicate, ResolutionTarget, Sort, SortKey, Unsatisfied, VaultAddress, VaultName,
 };
 
 // ---- fixtures ----
@@ -493,6 +493,7 @@ fn filter_barred_by(filter: ReadFilter) -> &'static str {
         | ReadFilter::Absent
         | ReadFilter::Before(_)
         | ReadFilter::After(_)
+        | ReadFilter::OnDay
         | ReadFilter::FullText
         | ReadFilter::PathGlob(_)
         | ReadFilter::Resolves(_)
@@ -529,6 +530,7 @@ fn forms_of(filter: ReadFilter) -> Vec<ReadFilter> {
         .to_vec(),
         ReadFilter::Present
         | ReadFilter::Absent
+        | ReadFilter::OnDay
         | ReadFilter::FullText
         | ReadFilter::Tag
         | ReadFilter::Finding => vec![filter],
@@ -1518,6 +1520,18 @@ fn filter_bars() -> Vec<FilterBar> {
                     field_seek("fb", "document_fields_typed", "(key=? AND typed>?)"),
                 ),
             ],
+        },
+        FilterBar {
+            shape: ReadFilter::OnDay,
+            probes: vec![(
+                Predicate::on("status", DAY.parse::<CalendarDay>().expect("a day")),
+                ReadFilter::OnDay,
+                field_seek(
+                    "fd",
+                    "document_fields_raw",
+                    "(key=? AND raw>? AND raw<?)",
+                ),
+            )],
         },
         FilterBar {
             shape: ReadFilter::FullText,

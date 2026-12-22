@@ -384,8 +384,9 @@ pub struct EvidenceReading {
     /// so every count here is the sum of what each one paid.
     pub rule_work: RuleWork,
     /// Readings the jobs' plans took of the host's clock: at most one per
-    /// plan, and none for a plan no template or rule default of which
-    /// reads `{{now}}`, `{{date}}` or `{{time}}` (`crate::clock::local_now`).
+    /// plan, and none for a plan no `where` target of which asks for `today`
+    /// and no template or rule default of which reads `{{now}}`, `{{date}}`
+    /// or `{{time}}` (`crate::clock::local_now`).
     pub clock_reads: u64,
     /// Rewrite entries processed while indexing, logical key probes, shared
     /// candidate places examined and retarget matches accumulated.
@@ -1124,11 +1125,11 @@ thread_local! {
 }
 
 /// Record that one reading of the host's clock was taken: the one seam every
-/// plan reads the clock through ([`crate::clock::local_now`]) calls it.
+/// request reads the clock through ([`crate::clock::local_now`]) calls it.
 ///
-/// Tallied on the thread that planned, and folded into the account of whoever
-/// that thread planned for: the job's, when a job ends, as a changeset is; the
-/// read account's, where a request plans on a read hold
+/// Tallied on the thread that read it, and folded into the account of whoever
+/// that thread worked for: the job's, when a job ends, as a changeset is; the
+/// read account's, where a request reads, or plans on a read hold
 /// ([`clock_reads_of`]).
 pub(crate) fn count_clock_read() {
     CLOCK_READS.with(|cell| cell.set(cell.get() + 1));
@@ -1626,10 +1627,11 @@ pub struct ReadReading {
     /// What the read holds this host planned on ran on their snapshots, over
     /// every preview and repair.
     pub planning_holds: PlanningHoldCost,
-    /// Readings of the host's clock the plans this host resolved on its read
-    /// holds took, over every preview and repair: at most one per plan, and
-    /// none for a plan no template or rule default of which reads
-    /// `{{now}}`, `{{date}}` or `{{time}}`.
+    /// Readings of the host's clock its reads took and the plans it resolved
+    /// on its read holds took, over every read, preview and repair: at most
+    /// one per request, none for a request that neither asks for `today` nor
+    /// fills `{{now}}`, `{{date}}` or `{{time}}`, and none for a read
+    /// continuing a cursor, which records the day.
     pub clock_reads: u64,
     /// Logical rewrite selection work on planning holds.
     pub rewrite_selection_steps: u64,

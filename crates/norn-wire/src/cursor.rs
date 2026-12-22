@@ -13,15 +13,17 @@
 //! byte that re-encoding names no position: a spelling that carries a field
 //! the fields do not hold, writes them in another order, or leaves an optional
 //! one out where its canonical form includes it is a string this crate never
-//! minted. Retained-count metadata is omitted for legacy tuple envelopes. Canonicality is what makes the
+//! minted. Retained-count metadata is omitted for legacy tuple envelopes, and the day
+//! `today` was read as for a request that did not say it. Canonicality is what makes the
 //! opaque string comparable as a value rather than as a structure a reader
 //! would have to normalize first.
 //!
 //! **Opaque is not encrypted, and it is not a promise of privacy.** Anyone may
 //! decode one; what the rendering buys is that nobody *builds* one. A position
 //! spelled by a client is a position no answer minted, and the parts a cursor
-//! carries — the establishment it was taken under, and the key its order
-//! stopped at — are exactly the parts a continuation is judged against.
+//! carries — the establishment it was taken under, the key its order stopped
+//! at, and the day its request's `today` was read as, where it said `today` —
+//! are the parts a continuation is judged against.
 //!
 //! **The key carries the order's parts, not an offset.** Paging by offset
 //! re-reads rows under a moving corpus and skips or repeats them; a key is the
@@ -29,6 +31,13 @@
 //! whatever was written in between. One variant per paged row type, each
 //! carrying its own total order, because two row types with one key shape
 //! would be two orders sharing a spelling.
+//!
+//! **A cursor carries no filter, and one day.** A continuation repeats the
+//! request's filters itself. The word `today` in one means another day once
+//! midnight passes, so a page answered for `today` records in its cursor the
+//! day that was ([`Cursor::today`]), and a continuation asking for `today`
+//! reads that day and no clock. The cursor of a request that did not say
+//! `today` records none and is spelled as if there were no such part.
 //!
 //! **Movement is reported against the source being paged.** A retained count
 //! continuation reads its original result and reports no movement relative to
@@ -98,6 +107,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::base64url;
+use crate::calendar::CalendarDay;
 use crate::finding::FindingKind;
 use crate::read::count::{GroupEntry, GroupKey};
 use crate::read::find::Sort;
@@ -279,9 +289,10 @@ pub enum CursorKey {
         /// are a position in this order and in no other.
         order: Sort,
         /// The sort field's value as its string sort key, and `null` for a
-        /// document that does not carry the sort field. A document missing it
-        /// orders before every document that has it under an ascending sort,
-        /// and after every one of them under a descending sort.
+        /// document holding no value the order reads: the field is absent or
+        /// null, or holds nothing usable, such as an empty list. Such a
+        /// document orders before every document with a value under an
+        /// ascending sort, and after every one of them under a descending one.
         sort: Option<String>,
         /// The document's path.
         path: String,
@@ -525,6 +536,20 @@ pub enum PagedRows {
     },
 }
 
+impl PagedRows {
+    /// Whether the answer paging these rows filters them by a conjunction.
+    const fn are_filtered(self) -> bool {
+        match self {
+            PagedRows::Document
+            | PagedRows::Hit
+            | PagedRows::Tally
+            | PagedRows::Finding
+            | PagedRows::RepairDocument => true,
+            PagedRows::DocumentFinding | PagedRows::Facet | PagedRows::Collection { .. } => false,
+        }
+    }
+}
+
 /// Which sidecar state an answer read: the sidecar's own epoch, and how many
 /// commits the sidecar had made within that epoch.
 ///
@@ -753,6 +778,7 @@ pub struct Cursor {
     snapshot: Snapshot,
     key: CursorKey,
     retained_count: Option<RetainedCount>,
+    today: Option<CalendarDay>,
 }
 
 impl Cursor {
@@ -763,7 +789,21 @@ impl Cursor {
             snapshot,
             key,
             retained_count: None,
+            today: None,
         }
+    }
+
+    /// This cursor, of a page answered with `today` read as `day`.
+    #[must_use]
+    pub const fn with_today(mut self, day: CalendarDay) -> Self {
+        self.today = Some(day);
+        self
+    }
+
+    /// The day `today` was read as when this cursor's page was answered, or
+    /// `None` where the request did not say `today`.
+    pub const fn today(&self) -> Option<CalendarDay> {
+        self.today
     }
 
     /// Continue an immutable count result, with its tuple position kept in the key.
@@ -781,6 +821,7 @@ impl Cursor {
                 id: id.into(),
                 binding: binding.into(),
             }),
+            today: None,
         }
     }
 
@@ -800,7 +841,10 @@ impl Cursor {
 
     /// The tuple position, detached from a retained result when the request changes.
     pub fn without_retained_count(&self) -> Self {
-        Self::new(self.snapshot.clone(), self.key.clone())
+        Cursor {
+            retained_count: None,
+            ..self.clone()
+        }
     }
 
     /// The establishment this page was answered from, which is what a
@@ -903,6 +947,8 @@ struct CursorFields {
     key: CursorKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retained_count: Option<RetainedCount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    today: Option<CalendarDay>,
 }
 
 /// The characters a cursor is spelled in.
@@ -922,6 +968,7 @@ impl Serialize for Cursor {
             snapshot: self.snapshot.clone(),
             key: self.key.clone(),
             retained_count: self.retained_count.clone(),
+            today: self.today,
         };
         let json = serde_json::to_vec(&fields).map_err(serde::ser::Error::custom)?;
         serializer.serialize_str(&base64url::encode(&json))
@@ -952,10 +999,15 @@ impl<'de> Deserialize<'de> for Cursor {
         if fields.retained_count.is_some() && !matches!(fields.key, CursorKey::Tally { .. }) {
             return Err(D::Error::custom(NO_POSITION));
         }
+        // Only an answer that filters documents reads `today`.
+        if fields.today.is_some() && !fields.key.rows().are_filtered() {
+            return Err(D::Error::custom(NO_POSITION));
+        }
         Ok(Cursor {
             snapshot: fields.snapshot,
             key: fields.key,
             retained_count: fields.retained_count,
+            today: fields.today,
         })
     }
 }

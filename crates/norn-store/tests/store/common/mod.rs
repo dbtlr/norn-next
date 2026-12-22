@@ -328,15 +328,30 @@ pub fn document(text: &str, hash: &str, body: &str) -> DocumentFacts {
     DocumentFacts::new(path(text), hash, body, body.len() as u64)
 }
 
+/// The day the shared fixtures' day part asks for.
+pub const DAY: &str = "2026-12-21";
+
+/// The part keeping documents whose `day` is written on [`DAY`].
+pub fn on_the_day() -> Predicate {
+    Predicate::on("day", DAY.parse::<norn_wire::CalendarDay>().expect("a day"))
+}
+
 /// A document every driving part in [`driving_parts`] can narrow to by a fact
-/// no bulk document holds: `narrowed.md`, carrying the undeclared key `noted`,
-/// the word `interloper` in its body, and a wikilink to `a`.
+/// no bulk document holds: `narrowed.md`, carrying the undeclared keys `noted`
+/// and `day`, a time on [`DAY`], the word `interloper` in its body, and a
+/// wikilink to `a`.
 pub fn narrowable() -> DocumentFacts {
     let mut facts = document("narrowed.md", "hash-narrowed", "the interloper\n").with_frontmatter(
-        Some(FrontmatterValue::Map(vec![(
-            "noted".to_string(),
-            FrontmatterValue::String("yes".to_string()),
-        )])),
+        Some(FrontmatterValue::Map(vec![
+            (
+                "noted".to_string(),
+                FrontmatterValue::String("yes".to_string()),
+            ),
+            (
+                "day".to_string(),
+                FrontmatterValue::String(format!("{DAY}T09:30:00+02:00")),
+            ),
+        ])),
         &ContentModel::none(),
     );
     facts.links.push(LinkFact {
@@ -398,6 +413,7 @@ pub fn driving_parts() -> Vec<(ReadFilter, Predicate)> {
             ReadFilter::LinksTo(SuffixKey::Comparison),
             Predicate::links_to(target("a")),
         ),
+        (ReadFilter::OnDay, on_the_day()),
     ]
 }
 
@@ -417,8 +433,9 @@ pub fn assert_covers_every_driving_shape(table: &[(ReadFilter, Predicate)]) {
 }
 
 /// A document at `at` every part of [`drained_parts`] admits: a `status` list
-/// holding `open` twice, the key `noted`, and the tag `draft` written twice,
-/// in the body and in the frontmatter. So a part whose seek reaches a document
+/// holding `open` twice, the key `noted`, a `day` list holding two times on
+/// [`DAY`], and the tag `draft` written twice, in the body and in the
+/// frontmatter. So a part whose seek reaches a document
 /// once per matching row reaches each of these twice.
 pub fn matched_by_every_part(at: &str, declared: &ContentModel) -> DocumentFacts {
     let open = || FrontmatterValue::String("open".to_string());
@@ -431,6 +448,13 @@ pub fn matched_by_every_part(at: &str, declared: &ContentModel) -> DocumentFacts
             (
                 "noted".to_string(),
                 FrontmatterValue::String("yes".to_string()),
+            ),
+            (
+                "day".to_string(),
+                FrontmatterValue::Sequence(vec![
+                    FrontmatterValue::String(DAY.to_string()),
+                    FrontmatterValue::String(format!("{DAY}T23:59:59Z")),
+                ]),
             ),
         ])),
         declared,
@@ -520,8 +544,8 @@ pub fn conjoined_parts(kind: FindingKind) -> Vec<Predicate> {
 /// Every selection a drain by cursor is judged under (NORN-390), each
 /// admitting every [`matched_by_every_part`] document, beside the shape of the
 /// part that drives it: an equality, a membership, a tag, a presence, a
-/// finding of `kind`, which the caller stands over each, a range and a
-/// full-text match, which keep their documents in no page's order; an
+/// finding of `kind`, which the caller stands over each, a range, a
+/// full-text match and a day, which keep their documents in no page's order; an
 /// equality beside a
 /// tag, a full-text match and a range, each of which matches the documents
 /// the equality does; and a tag beside an inequality that excludes none of
@@ -547,6 +571,7 @@ pub fn drained_parts(kind: FindingKind) -> Vec<(ReadFilter, Vec<Predicate>)> {
             vec![Predicate::before("status", "p")],
         ),
         (ReadFilter::FullText, vec![Predicate::matches("body")]),
+        (ReadFilter::OnDay, vec![on_the_day()]),
         (
             ReadFilter::Equal(FieldMatch::RAW),
             vec![

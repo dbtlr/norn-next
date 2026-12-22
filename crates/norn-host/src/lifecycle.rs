@@ -622,6 +622,14 @@ pub trait EntryOps: Send + Sync + 'static {
     /// mints land, so ops that wrap another implementation forward this to it
     /// rather than dropping the count, and ops that keep no account say so.
     fn count_leg_mint(&self, statements: u64);
+    /// The host's local time now, as `today` and a plan's templates read it:
+    /// the machine's clock, unless a case sets another. Each call is one
+    /// counted reading.
+    fn local_now(
+        &self,
+    ) -> Result<norn_config::schema::LocalTimestamp, norn_config::schema::NotALocalTimestamp> {
+        crate::clock::local_now()
+    }
     /// The semantic engines these ops compose, where they compose them: what a
     /// search's vector rung is answered through.
     ///
@@ -8182,8 +8190,8 @@ impl<O: EntryOps> Host<O> {
         self.shared.reads.count_planning_hold(cost);
     }
 
-    /// Record `reads` readings of the clock one planning hold's plan took, in
-    /// the read account the hold is counted in.
+    /// Record `reads` readings of the clock one read or planning hold's plan
+    /// took, in the read account the hold is counted in.
     pub(crate) fn count_clock_reads(&self, reads: u64) {
         self.shared.reads.count_clock_reads(reads);
     }

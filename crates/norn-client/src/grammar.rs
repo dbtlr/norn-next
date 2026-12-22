@@ -8,7 +8,7 @@
 //!
 //! | Set | Options | Wire value |
 //! | --- | --- | --- |
-//! | [`Filters`] | `--eq`, `--not-eq`, `--where`, `--has`, `--missing`, `--before`, `--after`, `--matches`, `--path`, `--tag`, `--links-to`, `--resolves`, `--has-finding` | `Vec<Predicate>` (a conjunction) |
+//! | [`Filters`] | `--eq`, `--not-eq`, `--where`, `--has`, `--missing`, `--before`, `--after`, `--on`, `--matches`, `--path`, `--tag`, `--links-to`, `--resolves`, `--has-finding` | `Vec<Predicate>` (a conjunction) |
 //! | [`Projection`] | `--col`, `--all-cols` | `Vec<Column>` |
 //! | [`Order`] | `--sort`, `--desc` | `Option<Sort>` |
 //! | [`Paging`] | `--limit`, `--cursor` | [`PageRequest`] |
@@ -21,7 +21,9 @@
 //! `body` or `tag` stays reachable.
 //!
 //! **Values stay text.** Every field value crosses as the text written; the
-//! host, against the vault's schema, decides how it compares. No schema is
+//! host, against the vault's schema, decides how it compares. A day is the
+//! exception: `--on` reads it here, so a malformed one stops before any
+//! connection, while `today` crosses as the word for the host to read. No schema is
 //! fetched to check a field name: the host reports an unknown one as an
 //! unsatisfied part.
 
@@ -29,8 +31,8 @@ use std::ffi::OsString;
 
 use loomcli_core::{Error, Inputs, OptionClaim, Plugin};
 use norn_wire::{
-    Column, Cursor, Direction, FindingKind, GroupKey, Predicate, ResolutionTarget, Severity, Sort,
-    SortKey,
+    Column, Cursor, Direction, FindingKind, GroupKey, OnDay, Predicate, ResolutionTarget, Severity,
+    Sort, SortKey,
 };
 use serde_json::Value;
 
@@ -38,7 +40,8 @@ use super::usage;
 
 pub(crate) const FIELD_FLAG_HELP: &str = "Use --FIELD VALUE for literal equality. \
     Both --type note and --type=note mean --eq type:note. Command and global options \
-    take precedence. Use --eq tag:work for a field named tag. An unknown field \
+    take precedence. Use --eq tag:work for a field named tag, and --eq on:VALUE \
+    for one named on. An unknown field \
     makes the request unsatisfied (exit 3).";
 
 /// Only the four reads accept free field names. Loom offers an undeclared
@@ -91,6 +94,10 @@ pub(crate) struct Filters {
     /// Require a FIELD:VALUE value that sorts after VALUE.
     #[option]
     pub(crate) after: Vec<String>,
+    /// Require a date in FIELD written on a day, as FIELD:YYYY-MM-DD or
+    /// FIELD:today.
+    #[option]
+    pub(crate) on: Vec<String>,
     /// Require a full-text match for QUERY. Quote a hyphenated term as
     /// --matches='"-draft"'.
     #[option]
@@ -143,6 +150,16 @@ impl Filters {
         for pair in &self.after {
             let (key, value) = field_pair(pair, "--after")?;
             parts.push(Predicate::after(key, value));
+        }
+        for pair in &self.on {
+            let (key, day) = pair
+                .split_once(':')
+                .filter(|(key, _)| !key.is_empty())
+                .ok_or_else(|| usage("Use --on FIELD:YYYY-MM-DD or --on FIELD:today."))?;
+            let day: OnDay = day
+                .parse()
+                .map_err(|problem| usage(format!("{problem}.")))?;
+            parts.push(Predicate::on(key, day));
         }
         for query in &self.matches {
             parts.push(Predicate::matches(nonempty(query, "--matches QUERY")?));
@@ -508,6 +525,7 @@ pub(crate) mod tests {
             missing: vec![],
             before: vec![],
             after: vec![],
+            on: vec![],
             matches: vec![],
             path: vec![],
             tag: vec![],
@@ -651,6 +669,7 @@ pub(crate) mod tests {
             missing: words(&["owner"]),
             before: words(&["due:2026-01-01"]),
             after: words(&["due:2025-01-01"]),
+            on: words(&["due:2026-12-21", "start:today", "on:2028-02-29"]),
             matches: words(&["-negated words", "plain"]),
             path: words(&["archive/**"]),
             tag: words(&["#Work", "draft"]),
@@ -672,6 +691,9 @@ pub(crate) mod tests {
                 Predicate::missing("owner"),
                 Predicate::before("due", "2026-01-01"),
                 Predicate::after("due", "2025-01-01"),
+                Predicate::on("due", "2026-12-21".parse::<OnDay>().unwrap()),
+                Predicate::on("start", OnDay::Today),
+                Predicate::on("on", "2028-02-29".parse::<OnDay>().unwrap()),
                 Predicate::matches("-negated words"),
                 Predicate::matches("plain"),
                 Predicate::path("archive/**"),
@@ -686,7 +708,17 @@ pub(crate) mod tests {
 
     #[test]
     fn malformed_filters_name_the_option_before_dispatch() {
-        let cases: [(Filters, &str); 8] = [
+        let on = |word: &str| Filters {
+            on: words(&[word]),
+            ..no_filters()
+        };
+        let cases: [(Filters, &str); 14] = [
+            (on("due"), "--on FIELD:YYYY-MM-DD"),
+            (on(":today"), "--on FIELD:today"),
+            (on("due:"), "write a real date as YYYY-MM-DD"),
+            (on("due:2026-02-30"), "\"2026-02-30\" is not a calendar day"),
+            (on("due:2026-12-21T00:00:00Z"), "or the word today"),
+            (on("due:tomorrow"), "or the word today"),
             (
                 Filters {
                     eq: words(&["bad"]),

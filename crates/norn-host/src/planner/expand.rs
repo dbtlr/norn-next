@@ -9,6 +9,11 @@
 //! snapshot its job takes inside the entry's claim. A [`Matcher`] is that
 //! seam, so this module holds no query of its own.
 //!
+//! **A target's `today` is one day, the plan's.** Before it is matched, each
+//! `today` a target asks for is replaced by the local day the plan's one clock
+//! reading names ([`crate::today`]), so every target of a plan selects by the
+//! day its templates write, and an operation left unresolved names that day.
+//!
 //! **The match set is not a condition.** Each expanded operation is an
 //! ordinary operation with a path target: the planner reads its document's
 //! bytes and guards it by the before-state hash of what it composed from, as
@@ -173,12 +178,24 @@ where
             }
             continue;
         }
+        let mut operation = operation;
+        let mut unreadable_clock = false;
+        if let Some(WriteTarget::Where(predicates)) = operation.kind.target()
+            && let Some(read) = crate::today::read_through(predicates, rules.clock)
+        {
+            match read {
+                Ok(dated) => operation = at_target(&operation, WriteTarget::Where(dated)),
+                Err(_) => unreadable_clock = true,
+            }
+        }
         let Some(WriteTarget::Where(predicates)) = operation.kind.target() else {
             expanded.push(operation);
             origin.push(position);
             continue;
         };
-        let matched = if predicates.is_empty() {
+        let matched = if unreadable_clock {
+            Err(crate::clock::cannot_fill("a `where` target's `today`"))
+        } else if predicates.is_empty() {
             Err("a `where` target names at least one predicate, since a conjunction of none matches every document".to_string())
         } else {
             match matcher
@@ -204,7 +221,7 @@ where
                     {
                         left_out.insert(expanded.len(), changed);
                     }
-                    expanded.push(at_path(&operation, document.path));
+                    expanded.push(at_target(&operation, WriteTarget::path(document.path)));
                     origin.push(position);
                 }
             }
@@ -381,10 +398,9 @@ pub(crate) fn listed<T: std::fmt::Display>(parts: &[T]) -> String {
     format!("[{}]", spelled.join(", "))
 }
 
-/// `operation`, its `where` target replaced by the one document `path`.
-fn at_path(operation: &Operation, path: DocumentPath) -> Operation {
+/// `operation`, its `where` target replaced by `target`.
+fn at_target(operation: &Operation, target: WriteTarget) -> Operation {
     let mut expanded = operation.clone();
-    let target = WriteTarget::path(path);
     match &mut expanded.kind {
         OperationKind::SetFrontmatter { target: at, .. }
         | OperationKind::RemoveFrontmatter { target: at, .. }

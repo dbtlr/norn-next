@@ -40,6 +40,7 @@ mod judgment;
 mod lifecycle;
 mod links;
 mod moved;
+mod on_day;
 mod paths;
 mod pillars;
 mod projection;
