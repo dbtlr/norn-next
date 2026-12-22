@@ -686,6 +686,20 @@ impl ContentModel {
         self.link_key(key).and_then(|link| link.read_request(value))
     }
 
+    /// The text a partial match of `text` at `place` looks for in the values of
+    /// `key`, a key declared `link`, or nothing where no link's could hold it
+    /// there ([`LinkKey::reading_partial`]).
+    pub(crate) fn partial_link(&self, key: &str, place: TextPlace, text: &str) -> Option<String> {
+        self.link_key(key)
+            .and_then(|link| (link.partial)(place, text))
+    }
+
+    /// Whether the values of `key` are compared as links: it is declared
+    /// `link`, and is not the tag carrier, whose folds are tags under any type.
+    pub(crate) fn is_link(&self, key: &str) -> bool {
+        !self.is_tag_key(key) && self.link_key(key).is_some()
+    }
+
     /// Whether `key` compares under the tag fold.
     fn is_tag_key(&self, key: &str) -> bool {
         key == TAG_CARRIER
@@ -1005,14 +1019,34 @@ impl FieldDeclaration {
 /// reading for requests ([`LinkKey::reading_requests`]). It changes only
 /// which spellings a caller may use: both readings yield keys of one kind,
 /// which compare with the stored ones.
+///
+/// A partial match names a piece of a link rather than one, so the host says
+/// what a stored key holds where a link holds that piece
+/// ([`LinkKey::reading_partial`]).
 #[derive(Clone)]
 pub struct LinkKey {
     read: Arc<KeyOf>,
     request: Arc<KeyOf>,
+    partial: Arc<PartialOf>,
+}
+
+/// Where in a value a partial match looks for its text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextPlace {
+    /// The value starts with it.
+    Start,
+    /// The value ends with it.
+    End,
+    /// The value holds it anywhere.
+    Anywhere,
 }
 
 /// The function a [`LinkKey`] applies: raw text in, comparison key out.
 type KeyOf = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+/// The function a [`LinkKey`] reads a partial match's text by: where a link is
+/// to hold it and the text in, what the link's key holds there out.
+type PartialOf = dyn Fn(TextPlace, &str) -> Option<String> + Send + Sync;
 
 impl LinkKey {
     /// The key `read` computes for each raw text that is a link.
@@ -1021,7 +1055,21 @@ impl LinkKey {
         LinkKey {
             request: Arc::clone(&read),
             read,
+            partial: Arc::new(|_, _| None),
         }
+    }
+
+    /// The same reading, reading a partial match's text by `partial`: what a
+    /// link's key starts with, ends with or holds where the link does so with
+    /// the text, or nothing where no link could. A reading that names none
+    /// refuses every partial match.
+    #[must_use]
+    pub fn reading_partial(
+        mut self,
+        partial: impl Fn(TextPlace, &str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.partial = Arc::new(partial);
+        self
     }
 
     /// The same reading of stored values, reading a request's value by

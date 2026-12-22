@@ -1,10 +1,12 @@
 //! The filters a conjunction's parts spell, named, and the binder every
 //! read builder's composer numbers its parameters with.
 
+use std::cell::OnceCell;
+
 use norn_db::rusqlite::types::Value;
 use norn_wire::Pattern;
 
-use super::{FieldMatch, FieldOrder, MatchedColumn};
+use super::{FieldMatch, FieldOrder, MatchedColumn, PartialText};
 use crate::facts::StoredPathOrder;
 use crate::fields::FieldContainer;
 use crate::path::SuffixKey;
@@ -60,6 +62,18 @@ pub enum ReadFilter {
     /// each value a range reaches. One document's answer reads the document's
     /// own rows under the key.
     OnDay,
+    /// A value row under the key starts with the text, bytewise: one range of
+    /// `document_fields_raw`, or of `document_fields_folded` under a key
+    /// declared `link`, from the text to the least text past every one starting
+    /// with it, which holds those values and no others.
+    StartsWith(PartialText),
+    /// A value row under the key ends with the text, bytewise. No index holds a
+    /// value by its end, so its set reads every value under the key, off the
+    /// index a [`ReadFilter::StartsWith`] seeks.
+    EndsWith(PartialText),
+    /// A value row under the key contains the text, bytewise, read as a
+    /// [`ReadFilter::EndsWith`] is.
+    Contains(PartialText),
     /// The body matches a full-text query, through `documents_fts`.
     FullText,
     /// The path matches a glob under the root's path order: the glob's
@@ -97,7 +111,7 @@ pub enum ReadFilter {
 }
 
 /// How many filter shapes [`ReadFilter::all`] holds.
-pub const READ_FILTERS: usize = 15;
+pub const READ_FILTERS: usize = 18;
 
 impl ReadFilter {
     /// Every filter shape, in slot order. A filter that compares values is
@@ -121,6 +135,9 @@ impl ReadFilter {
             Self::LinksTo(SuffixKey::Comparison),
             Self::ExcludePathGlob(StoredPathOrder::Sensitive),
             Self::OnDay,
+            Self::StartsWith(PartialText::Written),
+            Self::EndsWith(PartialText::Written),
+            Self::Contains(PartialText::Written),
         ]
     }
 
@@ -142,9 +159,9 @@ impl ReadFilter {
     /// a filter drives a page from the place it resumes at, so a continuation
     /// costs its page, not what the filter keeps, unless a filter in another
     /// order keeps few and fewer and drives in its place
-    /// ([`Self::counts_to_a_cap`]). A range, a day, a full-text match,
-    /// a resolution and a links-to part reach their documents in another
-    /// order, and an excluding filter keeps no documents of its own.
+    /// ([`Self::counts_to_a_cap`]). A range, a day, a partial match, a
+    /// full-text match, a resolution and a links-to part reach their documents
+    /// in another order, and an excluding filter keeps no documents of its own.
     pub fn is_path_ordered(self, descending: bool) -> bool {
         match self {
             Self::Equal(_) | Self::Tag | Self::Finding | Self::PathGlob(_) => true,
@@ -155,6 +172,9 @@ impl ReadFilter {
             | Self::Before(_)
             | Self::After(_)
             | Self::OnDay
+            | Self::StartsWith(_)
+            | Self::EndsWith(_)
+            | Self::Contains(_)
             | Self::FullText
             | Self::Resolves(_)
             | Self::LinksTo(_) => false,
@@ -173,7 +193,11 @@ impl ReadFilter {
     /// inside its own virtual table, where a match of several common words
     /// reads many postings per document it hands back and no counter of
     /// SQLite's sees them. An excluding filter's seek reaches the documents a
-    /// page must not hold, so it says nothing of what the filter keeps.
+    /// page must not hold, so it says nothing of what the filter keeps. A suffix
+    /// and a substring are counted by the documents holding their key, which is
+    /// what an index bounds of them: a key few documents hold drives, and any
+    /// other is one the count takes to keep many
+    /// ([`ReadFilter::is_found_by_a_pass`]).
     ///
     /// Exhaustive, so a filter added to the enum has to say which it is. One
     /// that answers `true` owes a seek-only reading whose rows an index bounds
@@ -189,12 +213,52 @@ impl ReadFilter {
             | Self::Before(_)
             | Self::After(_)
             | Self::OnDay
+            | Self::StartsWith(_)
+            | Self::EndsWith(_)
+            | Self::Contains(_)
             | Self::PathGlob(_)
             | Self::Resolves(_)
             | Self::Tag
             | Self::LinksTo(_)
             | Self::Finding => true,
             Self::FullText | Self::NotEqual(_) | Self::Absent | Self::ExcludePathGlob(_) => false,
+        }
+    }
+
+    /// Whether only a pass over every value its key holds says which documents
+    /// this filter keeps: a suffix and a substring, which no index bounds.
+    ///
+    /// The pass costs the key's values however few match. A page takes it once
+    /// at most, only after reading as many documents as it may be driven from
+    /// without filling, and only where it costs less than the page expects to
+    /// pay for reading on ([`FindStatement::PartPass`]). A count has no order
+    /// to read on in, and takes the pass at once where every filter that keeps
+    /// documents is of this kind. The filter
+    /// keeps the documents the pass found, so a request of many statements does
+    /// not read the key's values once for each.
+    ///
+    /// Exhaustive, so a filter added to the enum has to say which it is.
+    ///
+    /// [`FindStatement::PartPass`]: crate::FindStatement::PartPass
+    pub fn is_found_by_a_pass(self) -> bool {
+        match self {
+            Self::EndsWith(_) | Self::Contains(_) => true,
+            Self::Equal(_)
+            | Self::NotEqual(_)
+            | Self::Member(_)
+            | Self::Present
+            | Self::Absent
+            | Self::Before(_)
+            | Self::After(_)
+            | Self::OnDay
+            | Self::StartsWith(_)
+            | Self::FullText
+            | Self::PathGlob(_)
+            | Self::ExcludePathGlob(_)
+            | Self::Resolves(_)
+            | Self::Tag
+            | Self::LinksTo(_)
+            | Self::Finding => false,
         }
     }
 
@@ -217,6 +281,9 @@ impl ReadFilter {
             Self::LinksTo(_) => 12,
             Self::ExcludePathGlob(_) => 13,
             Self::OnDay => 14,
+            Self::StartsWith(_) => 15,
+            Self::EndsWith(_) => 16,
+            Self::Contains(_) => 17,
         };
         assert!(
             slot < READ_FILTERS,
@@ -250,8 +317,17 @@ pub(crate) enum Filter {
         /// each of apart ([`Filter::source`]); `values` binds them as one list.
         /// Empty for every other shape.
         members: Vec<Value>,
+        /// The documents the filter keeps, once a page's pass has read them.
+        found: Found,
     },
 }
+
+/// The documents a pass found a filter keeps ([`ReadFilter::is_found_by_a_pass`]),
+/// as the JSON array a statement binds; empty until a page runs the pass.
+///
+/// A filter is compiled for one request against one snapshot, so what a pass
+/// found stays what the filter keeps for as long as the filter stands.
+pub(crate) type Found = OnceCell<String>;
 
 /// A path part as compiled: its glob, parsed, and the root's path order the
 /// glob matches under.
@@ -313,7 +389,13 @@ impl Filter {
     /// This filter's fragment: a membership test of `id`, the column holding
     /// the page's document id, against the set of documents the filter keeps,
     /// its placeholders numbered by `binder`.
+    ///
+    /// A filter a pass has read is spelled as the documents the pass found.
     pub(crate) fn spell(&self, id: &str, binder: &mut Binder) -> String {
+        if let Some(found) = self.found() {
+            let found = binder.bind(Value::Text(found.to_string()));
+            return format!("{id} IN (SELECT value FROM json_each({found}))");
+        }
         let Rows {
             table,
             document,
@@ -336,6 +418,83 @@ impl Filter {
         }
     }
 
+    /// The documents a pass found this filter keeps, where one has run.
+    pub(crate) fn found(&self) -> Option<&str> {
+        match self {
+            Filter::Bound { found, .. } => found.get().map(String::as_str),
+            Filter::Path(_) | Filter::ExcludedPath(_) => None,
+        }
+    }
+
+    /// Keep `documents` as the ones this filter keeps, which a pass read whole.
+    pub(crate) fn keep_found(&self, documents: &[i64]) {
+        let Filter::Bound { found, .. } = self else {
+            unreachable!("a path part is found by no pass");
+        };
+        let listed: Vec<String> = documents.iter().map(i64::to_string).collect();
+        found
+            .set(format!("[{}]", listed.join(",")))
+            .expect("a filter is passed over once");
+    }
+
+    /// How many documents this filter's source hands back over `reach`, which it
+    /// keeps an order for ([`Filter::source`]). Where one seek is the source,
+    /// its rows are counted ungrouped, so a document holding several of them,
+    /// which a list naming one value twice does, counts once for each.
+    pub(crate) fn source_count(&self, reach: &Reach) -> (String, Vec<Value>) {
+        let mut binder = Binder::default();
+        let source = match self {
+            Filter::Bound {
+                shape: shape @ (ReadFilter::Equal(_) | ReadFilter::Tag | ReadFilter::Finding),
+                values,
+                ..
+            } => {
+                let rows = rows_of(*shape, values, Reached::Set, &mut binder);
+                let rows = reach.rows(&rows, &mut binder);
+                reach.cut(rows, &mut binder)
+            }
+            _ => self
+                .source(reach, &mut binder)
+                .expect("a filter that keeps its documents in path order has a source"),
+        };
+        (
+            format!("SELECT count(*) FROM ({source})"),
+            binder.into_values(),
+        )
+    }
+
+    /// The distinct documents this filter keeps, read until one past `ceiling`:
+    /// for a filter only a pass finds, one read of its key's values.
+    pub(crate) fn pass(&self, ceiling: usize) -> (String, Vec<Value>) {
+        let mut binder = Binder::default();
+        let sql = self.to_one_past(ceiling, Reached::Set, &mut binder);
+        (sql, binder.into_values())
+    }
+
+    /// Whether the key a filter only a pass finds names holds at most `ceiling`
+    /// values the pass would read, as one statement answers it: the rows of the
+    /// pass's own seek, untested, passed until one stands past the ceiling.
+    pub(crate) fn values_within(&self, ceiling: usize) -> (String, Vec<Value>) {
+        let Filter::Bound {
+            shape: ReadFilter::EndsWith(text) | ReadFilter::Contains(text),
+            values,
+            ..
+        } = self
+        else {
+            unreachable!("{:?} is found by no pass", self.shape());
+        };
+        let ceiling = i64::try_from(ceiling).expect("a ceiling fits i64");
+        (
+            format!(
+                "SELECT (SELECT 1 FROM document_fields AS fx
+                     WHERE fx.key = ?1 AND fx.{} > ''
+                     LIMIT 1 OFFSET ?2) IS NULL",
+                text.column()
+            ),
+            vec![values[0].clone(), Value::Integer(ceiling)],
+        )
+    }
+
     /// Whether the documents this filter keeps are at most `ceiling`, as one
     /// statement answers it: the distinct documents among the rows its index
     /// seek reaches, read until one past the ceiling and counted. Every
@@ -347,7 +506,7 @@ impl Filter {
     /// keep fewer documents than it does.
     pub(crate) fn kept_within(&self, ceiling: usize) -> (String, Vec<Value>) {
         let mut binder = Binder::default();
-        let kept = self.kept_to_one_past(ceiling, &mut binder);
+        let kept = self.to_one_past(ceiling, Reached::Seek, &mut binder);
         let ceiling = i64::try_from(ceiling).expect("a ceiling fits i64");
         let within = binder.bind(Value::Integer(ceiling));
         (
@@ -364,7 +523,7 @@ impl Filter {
     /// costs the ceiling's rows whatever the documents hold.
     pub(crate) fn kept_count(&self, ceiling: usize, findings: bool) -> (String, Vec<Value>) {
         let mut binder = Binder::default();
-        let mut kept = self.kept_to_one_past(ceiling, &mut binder);
+        let mut kept = self.to_one_past(ceiling, Reached::Seek, &mut binder);
         if findings {
             let ceiling = i64::try_from(ceiling).expect("a ceiling fits i64");
             let past = binder.bind(Value::Integer(ceiling + 1));
@@ -381,15 +540,21 @@ impl Filter {
         )
     }
 
-    /// The distinct documents among the rows this filter's seek reaches, read
-    /// until one past `ceiling`.
-    fn kept_to_one_past(&self, ceiling: usize, binder: &mut Binder) -> String {
+    /// The distinct documents among the rows this filter reads for `reached`,
+    /// read until one past `ceiling`, or among those a pass found it keeps.
+    fn to_one_past(&self, ceiling: usize, reached: Reached, binder: &mut Binder) -> String {
+        if let Some(found) = self.found() {
+            let found = binder.bind(Value::Text(found.to_string()));
+            let past = i64::try_from(ceiling).expect("a ceiling fits i64") + 1;
+            let past = binder.bind(Value::Integer(past));
+            return format!("SELECT value AS document FROM json_each({found}) LIMIT {past}");
+        }
         let Rows {
             table,
             document,
             condition,
             ..
-        } = self.kept_rows(Reached::Seek, binder);
+        } = self.kept_rows(reached, binder);
         let ceiling = i64::try_from(ceiling).expect("a ceiling fits i64");
         let past = binder.bind(Value::Integer(ceiling + 1));
         format!(
@@ -547,7 +712,7 @@ impl Filter {
         if !self.is_path_ordered(reach.descending) {
             return None;
         }
-        match self {
+        let source = match self {
             Filter::Path(part) => {
                 // The reach is the seek: a page a path part drives folds the
                 // part's range in the answer order into where its source
@@ -567,8 +732,10 @@ impl Filter {
                 shape,
                 values,
                 members,
+                ..
             } => Some(source_bound(*shape, values, members, reach, binder)),
-        }
+        }?;
+        Some(reach.cut(source, binder))
     }
 }
 
@@ -591,6 +758,9 @@ pub(crate) struct Reach {
     /// folding at or above it — a path part's range, from the end the source
     /// runs toward.
     pub(crate) until: Option<Value>,
+    /// The most documents the source hands back, or `None` where the statement
+    /// alone says when it stops.
+    pub(crate) documents: Option<usize>,
 }
 
 impl Reach {
@@ -637,6 +807,17 @@ impl Reach {
                      WHERE {}",
             conditions.join(" AND ")
         )
+    }
+
+    /// `source`, stopped after the documents this reach bounds it to.
+    fn cut(&self, source: String, binder: &mut Binder) -> String {
+        match self.documents {
+            None => source,
+            Some(documents) => {
+                let documents = i64::try_from(documents).expect("a ceiling fits i64");
+                format!("{source} LIMIT {}", binder.bind(Value::Integer(documents)))
+            }
+        }
     }
 
     /// The order a source hands its documents back in.
@@ -734,6 +915,10 @@ impl Rows {
 
 /// The rows a filter of `shape` binding `values` reads, read for `reached`,
 /// its values bound by `binder` in the order the condition names them.
+///
+/// A suffix and a substring read every value under their key off the index
+/// holding it and test each there, so their seek alone reaches every document
+/// holding a value.
 ///
 /// Every shape reads the same rows either way but three. A day's set is
 /// sought in the ranges its dates are written in, and one document's question
@@ -861,6 +1046,40 @@ fn rows_of(shape: ReadFilter, values: &[Value], reached: Reached, binder: &mut B
                     "fd.key = {key} AND fd.raw >= dy.value ->> 0 AND fd.raw < dy.value ->> 1{decided}"
                 ),
             )
+        }
+        ReadFilter::StartsWith(text) => {
+            let column = format!("{compared}fx.{}", text.column());
+            let (key, lower, upper) = (next(), next(), next());
+            Rows::new(
+                "document_fields AS fx",
+                "fx.document",
+                format!("fx.key = {key} AND {column} >= {lower} AND {column} < {upper}"),
+            )
+        }
+        ReadFilter::EndsWith(text) | ReadFilter::Contains(text) => {
+            let column = format!("fx.{}", text.column());
+            let key = next();
+            // Every text a match stands in sorts past the empty one, and the
+            // comparison is what lets the partial index holding it answer.
+            let held = format!("fx.key = {key} AND {column} > ''");
+            if seek_only {
+                return Rows::new("document_fields AS fx", "fx.document", held);
+            }
+            let tested = if matches!(shape, ReadFilter::EndsWith(_)) {
+                // Compared as bytes: a text's own functions count characters
+                // and stop at a NUL. The text opens with a character's first
+                // byte, so equal bytes start at a character.
+                let (from, text) = (next(), next());
+                format!("substr(CAST({column} AS BLOB), {from}) = {text}")
+            } else {
+                format!("instr({column}, {}) > 0", next())
+            };
+            let condition = if reached == Reached::OneDocument {
+                format!("fx.key = {key} AND {tested}")
+            } else {
+                format!("{held} AND {tested}")
+            };
+            Rows::new("document_fields AS fx", "fx.document", condition)
         }
         ReadFilter::FullText => {
             let query = next();
@@ -1129,6 +1348,9 @@ fn source_bound(
         | ReadFilter::Before(_)
         | ReadFilter::After(_)
         | ReadFilter::OnDay
+        | ReadFilter::StartsWith(_)
+        | ReadFilter::EndsWith(_)
+        | ReadFilter::Contains(_)
         | ReadFilter::FullText
         | ReadFilter::PathGlob(_)
         | ReadFilter::ExcludePathGlob(_)
@@ -1154,6 +1376,25 @@ pub const NULL_SKIP_CEILING: usize = 1024;
 /// preparing a source whose rows took a fraction of that, so a wider
 /// membership drives a page as a part in no page's order does.
 pub const MERGED_SOURCE_VALUES: usize = 16;
+
+/// The values a [`ReadFilter::StartsWith`] of `text` under `key` binds: the key,
+/// and the range of texts starting with it.
+pub(crate) fn starts_with_values(key: &str, text: String) -> Vec<Value> {
+    let (lower, upper) = super::glob::prefix_range(text);
+    vec![Value::Text(key.to_string()), Value::Text(lower), upper]
+}
+
+/// The values a [`ReadFilter::EndsWith`] of `text` under `key` binds: the key,
+/// where in a value the text's bytes start, counted back from its end, and the
+/// bytes.
+pub(crate) fn ends_with_values(key: &str, text: String) -> Vec<Value> {
+    let bytes = i64::try_from(text.len()).expect("a request's text fits i64");
+    vec![
+        Value::Text(key.to_string()),
+        Value::Integer(-bytes),
+        Value::Blob(text.into_bytes()),
+    ]
+}
 
 /// How many values a links-to filter binds after the keys it seeks: the
 /// named document's row id, which also reaches its stored admitting count.

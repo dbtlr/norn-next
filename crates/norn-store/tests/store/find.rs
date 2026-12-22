@@ -20,10 +20,10 @@ use crate::common::{
 use norn_store::{
     BlockFact, ContentModel, DEFAULT_PAGE, FIND_STATEMENTS, FieldDeclaration, FieldMatch,
     FieldOrder, FindPlan, FindStatement, Found, FrontmatterValue, HeadingFact, IN_VALUES_CEILING,
-    LinkFact, LinkFamily, MAX_PAGE, MatchedColumn, NESTED_ROW_CEILING, Nested, PageDirection,
-    PageRefusal, READ_FILTERS, ReadBound, ReadFilter, ReadStatement, Snapshot, SnapshotReader,
-    Span, Store, StoreError, StoredPathOrder, SuffixKey, TagFact, TagSource, TypedOrder,
-    induced_failure,
+    LinkFact, LinkFamily, LinkKey, MAX_PAGE, MatchedColumn, NESTED_ROW_CEILING, Nested,
+    PageDirection, PageRefusal, PartialText, READ_FILTERS, ReadBound, ReadFilter, ReadStatement,
+    Snapshot, SnapshotReader, Span, Store, StoreError, StoredPathOrder, SuffixKey, TagFact,
+    TagSource, TypedOrder, induced_failure,
 };
 use norn_testkit::explain::{Access, PlanRow, QueryPlan};
 use norn_wire::{
@@ -93,6 +93,13 @@ fn declared_readings() -> ContentModel {
         .declare_field(
             "labels",
             FieldDeclaration::tags().with_shape(Some(FieldShape::List)),
+        )
+        .declare_field(
+            "up",
+            FieldDeclaration::link(
+                LinkKey::new(|raw| Some(raw.to_string()))
+                    .reading_partial(|_, text| Some(text.to_string())),
+            ),
         )
 }
 
@@ -479,6 +486,9 @@ fn statement_barred_by(statement: FindStatement) -> &'static str {
         FindStatement::PartCount => {
             "a_part_keeping_many_beside_an_ordered_one_costs_one_count_that_stops_past_the_ceiling"
         }
+        FindStatement::PartPass | FindStatement::ValueCeiling => {
+            "a_pass_reads_its_keys_values_once_and_only_past_the_ceiling"
+        }
     }
 }
 
@@ -497,6 +507,9 @@ fn filter_barred_by(filter: ReadFilter) -> &'static str {
         | ReadFilter::Before(_)
         | ReadFilter::After(_)
         | ReadFilter::OnDay
+        | ReadFilter::StartsWith(_)
+        | ReadFilter::EndsWith(_)
+        | ReadFilter::Contains(_)
         | ReadFilter::FullText
         | ReadFilter::PathGlob(_)
         | ReadFilter::Resolves(_)
@@ -517,6 +530,9 @@ fn forms_of(filter: ReadFilter) -> Vec<ReadFilter> {
         ReadFilter::Member(_) => FieldMatch::ALL.map(ReadFilter::Member).to_vec(),
         ReadFilter::Before(_) => orders.map(ReadFilter::Before).to_vec(),
         ReadFilter::After(_) => orders.map(ReadFilter::After).to_vec(),
+        ReadFilter::StartsWith(_) => PartialText::ALL.map(ReadFilter::StartsWith).to_vec(),
+        ReadFilter::EndsWith(_) => PartialText::ALL.map(ReadFilter::EndsWith).to_vec(),
+        ReadFilter::Contains(_) => PartialText::ALL.map(ReadFilter::Contains).to_vec(),
         ReadFilter::Resolves(_) => [SuffixKey::Comparison].map(ReadFilter::Resolves).to_vec(),
         ReadFilter::LinksTo(_) => [SuffixKey::Comparison].map(ReadFilter::LinksTo).to_vec(),
         ReadFilter::PathGlob(_) | ReadFilter::ExcludePathGlob(_) => [
@@ -545,7 +561,8 @@ fn forms_of(filter: ReadFilter) -> Vec<ReadFilter> {
 /// names and the fingerprint read; the field-sort bar judges both sections of
 /// every [`FIELD_BARS`] entry; the key-probe bar judges [`KEY_PROBES`]; the
 /// bare-directory bar, the match-probe bar, the offset-spelling bar and the
-/// part-ceiling and part-count bars their one probe each; the
+/// part-ceiling and part-count bars their one probe each, and the pass bar a
+/// pass and the count that weighs it; the
 /// hydration bar [`hydration_statements`]; the filter bar judges [`filter_bars`]. A bar
 /// ranges over the order and the direction a statement carries, and those are
 /// not slots, so each bar's statements are read as the set of slots it
@@ -557,7 +574,7 @@ fn forms_of(filter: ReadFilter) -> Vec<ReadFilter> {
 /// bars claim fills a slot twice.
 #[test]
 fn the_find_bars_cover_every_statement_and_filter_once() {
-    let per_bar: [Vec<FindStatement>; 10] = [
+    let per_bar: [Vec<FindStatement>; 11] = [
         PAGE_BARS.iter().map(|(statement, ..)| *statement).collect(),
         FIELD_BARS
             .iter()
@@ -575,6 +592,7 @@ fn the_find_bars_cover_every_statement_and_filter_once() {
             FindStatement::NullCeiling,
         ],
         vec![FindStatement::PartCount],
+        vec![FindStatement::PartPass, FindStatement::ValueCeiling],
     ];
     let mut slots: Vec<usize> = Vec::new();
     for statements in &per_bar {
@@ -643,6 +661,7 @@ fn the_find_bars_cover_every_statement_and_filter_once() {
             "a_match_probe_reads_the_full_text_index_through_its_selection",
             "a_part_ceiling_probe_reads_the_parts_own_seek_and_stops_past_the_ceiling",
             "a_part_keeping_many_beside_an_ordered_one_costs_one_count_that_stops_past_the_ceiling",
+            "a_pass_reads_its_keys_values_once_and_only_past_the_ceiling",
             "a_path_page_seeks_the_case_insensitive_index_in_either_direction",
             "a_read_of_targets_seeks_the_class_or_the_path_each_names",
             "every_filter_seeks_the_index_its_values_are_bounds_for",
@@ -1448,6 +1467,28 @@ fn readings(
         .collect()
 }
 
+/// A partial match spelled by `part` in each text it compares
+/// ([`PartialText::ALL`]), with the seek its rows are read by: `status` as
+/// written, and `up`, declared a link, by the link's key.
+fn partials(
+    part: impl Fn(&str) -> Predicate,
+    shape: fn(PartialText) -> ReadFilter,
+    [written, link]: [&'static str; 2],
+) -> Vec<(Predicate, ReadFilter, Seek)> {
+    vec![
+        (
+            part("status"),
+            shape(PartialText::Written),
+            field_seek("fx", "document_fields_raw", written),
+        ),
+        (
+            part("up"),
+            shape(PartialText::Link),
+            field_seek("fx", "document_fields_folded", link),
+        ),
+    ]
+}
+
 /// Every filter slot, once. A filter that compares values is spelled under
 /// every reading of a key's values ([`readings`]), and a filter that orders
 /// under both orders: `status` is declared without a type and `count` with
@@ -1537,6 +1578,30 @@ fn filter_bars() -> Vec<FilterBar> {
                     "(key=? AND raw>? AND raw<?)",
                 ),
             )],
+        },
+        FilterBar {
+            shape: ReadFilter::StartsWith(PartialText::Written),
+            probes: partials(
+                |key| Predicate::starts_with(key, "op"),
+                ReadFilter::StartsWith,
+                ["(key=? AND raw>? AND raw<?)", "(key=? AND folded>? AND folded<?)"],
+            ),
+        },
+        FilterBar {
+            shape: ReadFilter::EndsWith(PartialText::Written),
+            probes: partials(
+                |key| Predicate::ends_with(key, "en"),
+                ReadFilter::EndsWith,
+                ["(key=? AND raw>?)", "(key=? AND folded>?)"],
+            ),
+        },
+        FilterBar {
+            shape: ReadFilter::Contains(PartialText::Written),
+            probes: partials(
+                |key| Predicate::contains(key, "pe"),
+                ReadFilter::Contains,
+                ["(key=? AND raw>?)", "(key=? AND folded>?)"],
+            ),
         },
         FilterBar {
             shape: ReadFilter::FullText,

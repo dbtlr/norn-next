@@ -49,6 +49,43 @@
 //! drive beside an ordered part. A full-text match is not counted beside an
 //! ordered part, so a rare one there still costs what the ordered part keeps.
 //!
+//! **A part no index bounds is read by one pass, taken where reading on costs
+//! more.** A suffix or a substring is counted, as every part is, by its seek
+//! alone, which reaches every document holding its key: where no more hold it
+//! than the page reads rows, it drives as a range does. Where more do, only a
+//! read of every value the key holds says which documents it keeps
+//! ([`crate::ReadFilter::is_found_by_a_pass`]), a cost bounded by the key and
+//! not by a cap. A page that took that pass before reading would pay it on
+//! every page of a drain a broad match fills at once. So the page first reads
+//! as many documents as the ceiling: beside an ordered part, the first its
+//! source hands back ([`Driver::Tried`]), and otherwise the rounds below. Where
+//! that leaves it short, what it read says what reading on would cost: the
+//! steps each document took, times the documents the rows found so far say the
+//! page still needs, or every document left where its section holds fewer
+//! ([`Snapshot::worth_a_pass`]). Each section left reads the source again, so a
+//! validate naming no kind, which has one per kind, counts each; a repair's
+//! merged page is one. The pass runs ([`FindStatement::PartPass`]) where the
+//! key holds few enough values to cost less ([`FindStatement::ValueCeiling`]).
+//! The rows already read stand whatever drives the rest.
+//!
+//! A part the pass finds within the ceiling, counted in the rows the page would
+//! sort as any part beside an ordered one is, drives the rest from the documents
+//! the pass read. Every later statement of the request binds those documents
+//! rather than read the key's values again. One keeping more leaves the page to
+//! the source or the walk.
+//!
+//! **What a pass can cost.** A page pays for it no more than it expected to pay
+//! for reading on, so where one part's matches stand evenly through a source
+//! that fills pages, a page costs at most about twice what it would with no
+//! pass, and far less where they are few. The expectation can be wrong three
+//! ways. Where matches stand unevenly the page may have filled sooner, and has
+//! paid for one read of the key's values it did not need: a find drain over
+//! clumps of matches has measured five times one with no pass. Where a walk's
+//! rows are findings and the vault holds few of them, the walk is sized by the
+//! vault's documents and takes a pass it did not need: a validate of a nearly
+//! clean vault has measured twelve times the walk alone. And each part only a
+//! pass finds may take a pass of its own, so the cost grows with their number.
+//!
 //! **Where no part keeps the page's order, the page asks once, then walks and
 //! asks in rounds, against a budget
 //! that doubles** ([`Snapshot::drive_page`]). It first asks the parts in the
@@ -110,8 +147,10 @@
 //! keeping parts at doubling caps instead ([`Snapshot::matched_driver`]),
 //! from the page's scale to the document span. Its probes cost about the
 //! smallest part's seek per part asked, and a part fitting the cap drives;
-//! with no keeping part it walks documents. It has no window, so its `read`
-//! chooses this driver even where the page's driver walks.
+//! with no keeping part it walks documents. Where only a pass finds every
+//! keeping part, no cap is doubled: the first such part is passed over at
+//! once, with no reading before it, and drives. It has no window, so its
+//! `read` chooses this driver even where the page's driver walks.
 //!
 //! - **A part spread through the vault**, keeping a share of its documents,
 //!   leaves a page to walk its rows over that share; the rounds stop at the
@@ -179,12 +218,14 @@
 
 use std::collections::VecDeque;
 
+use norn_db::rusqlite::types::Value;
+
 use crate::error::{self, StoreError};
 use crate::find::{FindStatement, compose_document_span};
 use crate::store::Snapshot;
 
 use super::page::{KeysetPage, fill_from};
-use super::{Filter, Lookups, NULL_SKIP_CEILING, Ran, Stepped};
+use super::{Filter, Lookups, NULL_SKIP_CEILING, Ran, Reach, Stepped};
 
 #[cfg(test)]
 mod tests;
@@ -196,6 +237,10 @@ mod tests;
 /// row: what a page walks before it asks any part what it keeps.
 pub const MATCHED_DRIVE_FACTOR: usize = 8;
 
+/// The steps a pass takes for each value its key holds: about three to count it
+/// against what the page can afford, and seven to test it.
+const PASS_STEPS_PER_VALUE: u64 = 10;
+
 /// How a page reaches the documents its parts keep, by the part's position
 /// among the parts a page tests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,12 +248,74 @@ pub(crate) enum Driver {
     /// The part keeps its documents in the page's order and drives the page
     /// from its source ([`Filter::source`]).
     Ordered(usize),
+    /// The part at `at` drives as [`Driver::Ordered`] does, from the first
+    /// `documents` its source hands back and no more: a page this leaves short
+    /// may have rows past them, which the driver it settles on reads.
+    Tried { at: usize, documents: usize },
     /// The part keeps at most the budget's documents, and drives the page
     /// from what it matched, which is sorted.
     Matched(usize),
     /// No part drives: the page walks its own order and tests each part at
     /// every document it reads.
     Walked,
+}
+
+impl Driver {
+    /// The part whose source drives, and the most documents it hands back where
+    /// that is bounded; `None` where no source drives.
+    pub(crate) fn source(self) -> Option<(usize, Option<usize>)> {
+        match self {
+            Driver::Ordered(at) => Some((at, None)),
+            Driver::Tried { at, documents } => Some((at, Some(documents))),
+            Driver::Matched(_) | Driver::Walked => None,
+        }
+    }
+}
+
+/// What a page has read without filling, and what is left to read.
+struct Reading {
+    /// The steps the reading took.
+    steps: u64,
+    /// The documents it read, or the rows a walk passed.
+    documents: usize,
+    /// The documents left in the section it reads.
+    left: usize,
+    /// The documents the sections after it hold, once for each.
+    later: usize,
+    /// The page's rows found among those read.
+    found: usize,
+    /// The rows the page still wants.
+    wanted: usize,
+}
+
+impl Reading {
+    /// The documents the page is expected to read before it fills: as many for
+    /// each row it wants as it read for each it found, where its section holds
+    /// that many more, and otherwise every document left. What it found says
+    /// nothing of a later section, whose kind may stand at no document.
+    fn ahead(&self) -> usize {
+        self.documents
+            .saturating_mul(self.wanted)
+            .checked_div(self.found)
+            .filter(|expected| *expected <= self.left)
+            .unwrap_or_else(|| self.left.saturating_add(self.later))
+    }
+
+    /// The steps those documents take, each taking what one read so far did.
+    fn steps_ahead(&self) -> u64 {
+        self.steps
+            .saturating_mul(self.ahead() as u64)
+            .checked_div(self.documents as u64)
+            .unwrap_or(0)
+    }
+}
+
+/// The steps the statements recorded from `before` on took.
+fn steps_since(record: &[Ran], before: usize) -> u64 {
+    record[before..]
+        .iter()
+        .map(|ran| ran.stepped.vm_steps)
+        .sum()
 }
 
 /// The sections of one page, read as the drive reads them.
@@ -260,6 +367,17 @@ pub(crate) trait Paged {
 
     /// `section`, resumed past `bound` and every row at it.
     fn resumed(&self, section: &Self::Section, bound: &Self::Bound) -> Self::Section;
+
+    /// The place `row` stands at, in a page an ordered part can drive.
+    fn place(&self, _row: &Self::Row) -> Self::Bound {
+        unreachable!("only a page in the answer's path order is driven from a source")
+    }
+
+    /// Where a source driving `section` reads from and stops, in a page an
+    /// ordered part can drive.
+    fn reach(&self, _section: &Self::Section) -> Reach {
+        unreachable!("only a page in the answer's path order is driven from a source")
+    }
 }
 
 /// What a read of a page has established about how its request is driven,
@@ -312,7 +430,7 @@ pub(crate) struct Round<R> {
     asked: usize,
     /// The ceiling the budget stops at, once a round has read the vault's
     /// span.
-    ceiling: Option<usize>,
+    ceiling: Option<Ceiling>,
     /// Where the round's window ends.
     window: Window<R>,
 }
@@ -341,6 +459,14 @@ impl<R> Round<R> {
             ..self
         }
     }
+}
+
+/// The most documents a part may keep and drive a page, and the vault's span
+/// it is scaled by.
+#[derive(Clone, Copy, Debug)]
+struct Ceiling {
+    rows: usize,
+    span: usize,
 }
 
 /// Where a round's window ends.
@@ -426,14 +552,25 @@ impl Snapshot {
                             bunched.contains(&at)
                                 || descending.is_none_or(|way| !part.is_path_ordered(way))
                         };
-                        Settled::Driver(self.driver_beside(
+                        let driver = self.driver_beside(
                             parts,
                             at,
                             unordered,
                             P::READS_FINDINGS,
                             scale,
                             lookups,
-                        )?)
+                        )?;
+                        if driver == Driver::Ordered(at) && passed(parts).next().is_some() {
+                            // The page a try fills settles nothing: a later read
+                            // of the request may find the source thin where it
+                            // resumes, and tries it again.
+                            self.driver_past_a_try(
+                                paged, parts, at, scale, rows, &mut queue, &mut found, lookups,
+                            )?
+                            .map_or(Settled::Unasked, Settled::Driver)
+                        } else {
+                            Settled::Driver(driver)
+                        }
                     }
                     Some(driver) => Settled::Driver(driver),
                     None => Settled::Unasked,
@@ -446,8 +583,8 @@ impl Snapshot {
                 self.read_rest(paged, rows, driver, &mut found, &mut queue, lookups)?;
                 Settled::Driver(driver)
             }
-            // A page with no section to read asks nothing.
-            settled if queue.is_empty() => settled,
+            // A page with no section to read, or already full, asks nothing.
+            settled if queue.is_empty() || found.len() >= rows => settled,
             // A part keeping no more documents than the page reads drives it
             // from what it matched before anything is walked.
             Settled::Unasked
@@ -522,7 +659,9 @@ impl Snapshot {
     ///
     /// Each such part that can be counted to a cap is counted once, in the
     /// request's order, each after the first within the ceiling only as far as
-    /// it would keep fewer. The ordered part is asked last, and only against a
+    /// it would keep fewer. A part only a pass finds is counted no further than
+    /// the rows the page reads: its count reaches every document holding its
+    /// key, which says nothing of a key many hold. The ordered part is asked last, and only against a
     /// count within the ceiling, so a request whose other parts all keep many
     /// pays their counts alone.
     fn driver_beside(
@@ -544,11 +683,15 @@ impl Snapshot {
         if countable.peek().is_none() {
             return Ok(Driver::Ordered(ordered));
         }
-        let mut cap = self.drive_ceiling(scale, lookups)?;
+        let mut cap = self.drive_ceiling(scale, lookups)?.rows;
         let mut fewest = None;
         for (at, part) in countable {
-            let kept = self.kept_count(part, cap, findings, &mut lookups.ran)?;
-            if kept > cap {
+            let cap_here = match part.shape().is_found_by_a_pass() {
+                true => cap.min(scale),
+                false => cap,
+            };
+            let kept = self.kept_count(part, cap_here, findings, &mut lookups.ran)?;
+            if kept > cap_here {
                 continue;
             }
             fewest = Some((at, kept));
@@ -563,6 +706,154 @@ impl Snapshot {
             }
             _ => Driver::Ordered(ordered),
         })
+    }
+
+    /// The driver of a page the part at `ordered` would drive from its source,
+    /// where a part only a pass finds stands beside it: that source, unless it
+    /// reads the ceiling's documents of the first section of `queue`, which
+    /// holds one at least, without filling the page, a pass costs less than
+    /// reading on, and the pass finds that part within the ceiling. `None` where
+    /// those documents filled the page.
+    ///
+    /// The rows read stand in `found`, and `queue` resumes past the last of
+    /// them, or at the next section where the first was read to its end.
+    #[allow(clippy::too_many_arguments)] // One page's every input, each named at its call.
+    fn driver_past_a_try<P: Paged>(
+        &self,
+        paged: &P,
+        parts: &[&Filter],
+        ordered: usize,
+        scale: usize,
+        rows: usize,
+        queue: &mut VecDeque<P::Section>,
+        found: &mut Vec<P::Row>,
+        lookups: &mut Lookups,
+    ) -> Result<Option<Driver>, StoreError> {
+        let source = Some(Driver::Ordered(ordered));
+        if passes_skipped() {
+            return Ok(source);
+        }
+        let ceiling = self.drive_ceiling(scale, lookups)?.rows;
+        let tried = Driver::Tried {
+            at: ordered,
+            documents: ceiling,
+        };
+        let ran_before = lookups.ran.len();
+        *found = paged.read(self, &mut lookups.ran, &queue[0], tried, None, rows)?;
+        if found.len() >= rows {
+            return Ok(None);
+        }
+        let mut reading = Reading {
+            steps: steps_since(&lookups.ran, ran_before),
+            documents: ceiling,
+            left: usize::MAX,
+            later: 0,
+            found: found.len(),
+            wanted: rows - found.len(),
+        };
+        // The source is counted from where the try started, no further than
+        // the documents the page is expected to need.
+        let reach = Reach {
+            documents: Some(ceiling.saturating_add(reading.ahead()).min(MOST_DOCUMENTS)),
+            ..paged.reach(&queue[0])
+        };
+        let handed = self.source_count(parts[ordered], &reach, &mut lookups.ran)?;
+        // A later section reads the source from its own start, however near
+        // its end this one resumed. So where this one resumed, the source is
+        // counted once more from there, as far as this count went, rather
+        // than taken to hold what this section had left.
+        let whole = match queue.get(1).map(|next| paged.reach(next)) {
+            Some(start) if start.from == reach.from && start.inclusive == reach.inclusive => handed,
+            Some(start) => {
+                let start = Reach {
+                    documents: reach.documents,
+                    ..start
+                };
+                self.source_count(parts[ordered], &start, &mut lookups.ran)?
+            }
+            None => 0,
+        };
+        // A section is finished only where the source held fewer documents
+        // than the try read. A page of findings resumes at its cursor's own
+        // document, which the try reads and the count starts past, so a
+        // count equal to the ceiling leaves one document unread.
+        if handed < ceiling {
+            queue.pop_front();
+        } else if let Some(last) = found.last() {
+            queue[0] = paged.resumed(&queue[0], &paged.place(last));
+        }
+        let later = queue.len() - usize::from(handed >= ceiling);
+        reading.documents = handed.min(ceiling);
+        reading.left = handed.saturating_sub(ceiling);
+        reading.later = whole.saturating_mul(later);
+        let worth = self.worth_a_pass(parts, &reading, &mut lookups.ran)?;
+        Ok(self
+            .passed_within(parts, &worth, ceiling, P::READS_FINDINGS, &mut lookups.ran)?
+            .map(Driver::Matched)
+            .or(source))
+    }
+
+    /// The parts only a pass finds, by their positions, whose pass costs less
+    /// than `reading` on: those whose key holds no more values than the steps
+    /// that would take pay for, asked by one [`FindStatement::ValueCeiling`]
+    /// each.
+    fn worth_a_pass(
+        &self,
+        parts: &[&Filter],
+        reading: &Reading,
+        record: &mut Vec<Ran>,
+    ) -> Result<Vec<usize>, StoreError> {
+        let mut worth = Vec::new();
+        let values = reading.steps_ahead() / PASS_STEPS_PER_VALUE;
+        if values == 0 || passes_skipped() {
+            return Ok(worth);
+        }
+        let values = usize::try_from(values)
+            .unwrap_or(usize::MAX)
+            .min(MOST_DOCUMENTS);
+        for (at, part) in passed(parts) {
+            let probe = Ran::new(FindStatement::ValueCeiling, part.values_within(values))
+                .narrowed_by(vec![part.shape()]);
+            if self.ask(record, probe, "asking how many values a key holds")? {
+                worth.push(at);
+            }
+        }
+        Ok(worth)
+    }
+
+    /// The first of the parts standing at `asked` among `parts`, each one only
+    /// a pass finds, that keeps at most `ceiling` documents, and where the page
+    /// reads `findings`, no more rows than that for it to sort: one
+    /// [`FindStatement::PartPass`] per part asked, in the request's order, and
+    /// one [`FindStatement::PartCount`] of the documents it found. They are kept
+    /// for every later statement of the request ([`Filter::keep_found`]).
+    fn passed_within(
+        &self,
+        parts: &[&Filter],
+        asked: &[usize],
+        ceiling: usize,
+        findings: bool,
+        record: &mut Vec<Ran>,
+    ) -> Result<Option<usize>, StoreError> {
+        const OPERATION: &str = "reading the documents a part keeps";
+        for &at in asked {
+            let part = parts[at];
+            if part.found().is_none() {
+                let pass = Ran::new(FindStatement::PartPass, part.pass(ceiling))
+                    .narrowed_by(vec![part.shape()]);
+                let documents: Vec<i64> = self
+                    .run_statement(record, pass, |row| row.get(0))
+                    .map_err(|problem| error::sql(OPERATION, problem))?;
+                if documents.len() > ceiling {
+                    continue;
+                }
+                part.keep_found(&documents);
+            }
+            if !findings || self.kept_count(part, ceiling, true, record)? <= ceiling {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
     }
 
     /// `found` filled to `rows` from the sections `queue` holds, each read
@@ -593,8 +884,10 @@ impl Snapshot {
     /// it is not known —
     /// and where that leaves the page short, asks `parts` whether one keeps
     /// at most the budget; the first that does drives the rest of the page,
-    /// and otherwise the budget doubles, to the ceiling, where the page walks
-    /// on. The driver the page settled on, or the round it filled — or read
+    /// and otherwise the budget doubles, to the ceiling, where a part only a
+    /// pass finds is passed over where that costs less than walking on, and the
+    /// page walks on unless it keeps no more than the ceiling. The driver the page settled on, or the round it filled
+    /// — or read
     /// every section — in.
     #[allow(clippy::too_many_arguments)] // One walk's every input, each named at its call.
     fn walk_rounds<P: Paged>(
@@ -608,6 +901,8 @@ impl Snapshot {
         queue: &mut VecDeque<P::Section>,
         lookups: &mut Lookups,
     ) -> Result<Settled<P::Bound>, StoreError> {
+        let (ran_before, found_before) = (lookups.ran.len(), found.len());
+        let mut rows_passed = 0_usize;
         loop {
             let Some(section) = queue.front().cloned() else {
                 return Ok(Settled::Walking(round));
@@ -642,7 +937,11 @@ impl Snapshot {
                 continue;
             };
             queue[0] = paged.resumed(&section, &end);
-            let ceiling = match round.ceiling {
+            rows_passed = rows_passed.saturating_add(round.budget);
+            let Ceiling {
+                rows: ceiling,
+                span,
+            } = match round.ceiling {
                 Some(ceiling) => ceiling,
                 None => *round.ceiling.insert(self.drive_ceiling(scale, lookups)?),
             };
@@ -656,7 +955,20 @@ impl Snapshot {
             };
             let driver = match within {
                 Some(at) => Driver::Matched(at),
-                None if cap >= ceiling => Driver::Walked,
+                None if cap >= ceiling => {
+                    let reading = Reading {
+                        steps: steps_since(&lookups.ran, ran_before),
+                        documents: rows_passed,
+                        left: span.saturating_sub(rows_passed),
+                        later: span.saturating_mul(queue.len() - 1),
+                        found: found.len() - found_before,
+                        wanted: rows - found.len(),
+                    };
+                    let worth = self.worth_a_pass(parts, &reading, &mut lookups.ran)?;
+                    let findings = P::READS_FINDINGS;
+                    self.passed_within(parts, &worth, ceiling, findings, &mut lookups.ran)?
+                        .map_or(Driver::Walked, Driver::Matched)
+                }
                 None => {
                     round.asked = round.asked.max(cap);
                     round.budget = round.budget.saturating_mul(2).min(ceiling);
@@ -709,9 +1021,18 @@ impl Snapshot {
         findings: bool,
         record: &mut Vec<Ran>,
     ) -> Result<usize, StoreError> {
+        self.counted(part, part.kept_count(cap, findings), record)
+    }
+
+    /// The count `composed`, over what `part` keeps, answers.
+    fn counted(
+        &self,
+        part: &Filter,
+        composed: (String, Vec<Value>),
+        record: &mut Vec<Ran>,
+    ) -> Result<usize, StoreError> {
         const OPERATION: &str = "counting the documents a part keeps";
-        let count = Ran::new(FindStatement::PartCount, part.kept_count(cap, findings))
-            .narrowed_by(vec![part.shape()]);
+        let count = Ran::new(FindStatement::PartCount, composed).narrowed_by(vec![part.shape()]);
         let kept: i64 = self
             .run_statement(record, count, |row| row.get(0))
             .map_err(|problem| error::sql(OPERATION, problem))?
@@ -726,11 +1047,23 @@ impl Snapshot {
     /// stops doubling: the greater of [`MATCHED_DRIVE_FACTOR`] per row and
     /// the square root of `rows` times the vault's greatest document row id.
     /// One [`FindStatement::DocumentSpan`].
-    fn drive_ceiling(&self, rows: usize, lookups: &mut Lookups) -> Result<usize, StoreError> {
+    fn drive_ceiling(&self, rows: usize, lookups: &mut Lookups) -> Result<Ceiling, StoreError> {
         let span = self.document_span(&mut lookups.ran)?;
-        Ok(rows
+        let rows = rows
             .saturating_mul(MATCHED_DRIVE_FACTOR)
-            .max(rows.saturating_mul(span).isqrt()))
+            .max(rows.saturating_mul(span).isqrt());
+        Ok(Ceiling { rows, span })
+    }
+
+    /// How many documents the source of `part` hands back over `reach`: one
+    /// [`FindStatement::PartCount`].
+    fn source_count(
+        &self,
+        part: &Filter,
+        reach: &Reach,
+        record: &mut Vec<Ran>,
+    ) -> Result<usize, StoreError> {
+        self.counted(part, part.source_count(reach), record)
     }
 
     /// A driver for a section with no order to walk: ask the keeping parts
@@ -739,6 +1072,9 @@ impl Snapshot {
     /// that is greater, per part asked. The document span bounds the caps;
     /// where no part fits by then, the first keeping part drives, since a
     /// seek counting rows it rejects may over-count the documents it keeps.
+    /// Where only a pass finds every keeping part, the first is passed over
+    /// once and drives: its documents are kept, so a request of several
+    /// statements reads the key's values once.
     pub(crate) fn matched_driver(
         &self,
         parts: &[&Filter],
@@ -748,6 +1084,11 @@ impl Snapshot {
         let Some((first, _)) = keeping(parts).next() else {
             return Ok(Driver::Walked);
         };
+        if keeping(parts).all(|(_, part)| part.shape().is_found_by_a_pass()) {
+            let span = self.document_span(record)?.max(1);
+            self.passed_within(parts, &[first], span, false, record)?;
+            return Ok(Driver::Matched(first));
+        }
         let mut cap = scale.max(1);
         let mut span = None;
         loop {
@@ -791,6 +1132,22 @@ fn keeping<'a>(parts: &'a [&'a Filter]) -> impl Iterator<Item = (usize, &'a Filt
         .copied()
         .enumerate()
         .filter(|(_, part)| !part.shape().excludes())
+}
+
+/// A cap no part's documents reach, for a count read whole.
+const MOST_DOCUMENTS: usize = u32::MAX as usize;
+
+/// The parts only a pass finds, each beside its position among `parts`.
+fn passed<'a>(parts: &'a [&'a Filter]) -> impl Iterator<Item = (usize, &'a Filter)> + 'a {
+    keeping(parts).filter(|(_, part)| part.shape().is_found_by_a_pass())
+}
+
+/// Whether a test has every page driven with no pass, to compare the two.
+fn passes_skipped() -> bool {
+    #[cfg(test)]
+    return tests::ORDERED_ALONE.get();
+    #[cfg(not(test))]
+    false
 }
 
 /// Static selectivity rank for path-ordered drivers (lower is more selective).

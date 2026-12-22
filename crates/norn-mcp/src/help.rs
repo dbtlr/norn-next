@@ -122,7 +122,8 @@ fn read() -> (String, Value) {
 fn filter() -> (String, Value) {
     (
         "All predicates must match. Use the in operator for alternatives and empty columns \
-         for paths only. Check isError and structuredContent.unsatisfied. Correct unknown \
+         for paths only. Use starts_with, ends_with or contains for part of a frontmatter \
+         value or list item. Case counts and there are no wildcards. Check isError and structuredContent.unsatisfied. Correct unknown \
          fields even if report.page.rows is empty. Repeat the same find with report.page.next \
          unchanged as after until null. Check report.page.moved before combining pages. \
          Restart without after if the cursor is refused."

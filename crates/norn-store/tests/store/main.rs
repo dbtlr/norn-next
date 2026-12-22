@@ -41,6 +41,7 @@ mod lifecycle;
 mod links;
 mod moved;
 mod on_day;
+mod partial_match;
 mod paths;
 mod pillars;
 mod projection;

@@ -2943,6 +2943,7 @@ fn a_count_runs(statement: ReadStatement) -> bool {
                     | FindStatement::MatchProbe
                     | FindStatement::OffsetSpellings
                     | FindStatement::PartCeiling
+                    | FindStatement::PartPass
                     | FindStatement::DocumentSpan
             )
     )

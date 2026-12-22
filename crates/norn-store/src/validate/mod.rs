@@ -132,8 +132,9 @@ use norn_wire::{
 
 use crate::error::{self, StoreError};
 use crate::fields::ContentModel;
+use crate::find::path_page_reach;
 use crate::read::{
-    Conjunction, Driver, Filter, FindingBase, Lookups, PageRefusal, Paged, Ran, ReadFilter,
+    Conjunction, Driver, Filter, FindingBase, Lookups, PageRefusal, Paged, Ran, Reach, ReadFilter,
     ReadStatement, ResolvesPart, Settled, Stepped, answer_place, cursor_position, finding_base,
     linked_finding_base, page_limit,
 };
@@ -875,5 +876,17 @@ impl Paged for FindingPages<'_> {
     fn resumed(&self, section: &KindSection, bound: &String) -> KindSection {
         let (path, position, id) = past_document(bound);
         (section.0, Some((path.to_string(), position, id)))
+    }
+
+    fn place(&self, row: &FindingBase) -> String {
+        row.path.clone()
+    }
+
+    fn reach(&self, section: &KindSection) -> Reach {
+        path_page_reach(
+            section.1.as_ref().map(|(path, ..)| path.as_str()),
+            self.path_parts.iter().filter_map(Filter::path_part),
+            false,
+        )
     }
 }

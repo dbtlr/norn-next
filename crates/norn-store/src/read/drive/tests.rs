@@ -21,7 +21,8 @@ use crate::{
 
 thread_local! {
     /// Whether a page an ordered part can drive is driven from its source
-    /// whatever stands beside it, so a test compares the two drives.
+    /// whatever stands beside it, and no page takes a pass, so a test compares
+    /// the two drives.
     pub(super) static ORDERED_ALONE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -269,6 +270,9 @@ impl Vault {
                 .iter()
                 .any(|plan| plan.statement == ReadStatement::Find(statement))
         };
+        if ran(FindStatement::PartPass) {
+            return Drove::PassedOver;
+        }
         if !ran(FindStatement::PartCount) {
             return Drove::Uncounted;
         }
@@ -291,6 +295,8 @@ enum Drove {
     PastTheCeiling,
     TheOrderedSmaller,
     TheSmaller,
+    /// A pass ran, whichever part it left to drive.
+    PassedOver,
 }
 
 fn named(row: &norn_wire::FindingRow) -> (String, FindingKind, String) {
@@ -409,6 +415,19 @@ fn other_parts() -> Vec<Judged> {
             note.days.iter().any(|day| *day > "2030")
         }),
         (Predicate::links_to(target), |note| note.links),
+        (Predicate::starts_with("day", "2026-12-21"), |note| {
+            note.days.contains(&DAY)
+        }),
+        (Predicate::ends_with("day", "12-21"), |note| {
+            note.days.contains(&DAY)
+        }),
+        (Predicate::contains("day", "T09"), |note| {
+            note.days.iter().any(|day| day.contains("T09"))
+        }),
+        (Predicate::contains("day", "0-0"), |note| {
+            note.days.contains(&"2030-06-01")
+        }),
+        (Predicate::ends_with("day", "nowhere"), |_| false),
         (
             Predicate::in_any(
                 "day",
@@ -432,7 +451,7 @@ fn other_parts() -> Vec<Judged> {
 /// the ordered part's own source hands back, page for page, and those are the
 /// notes the vault was written to hold; and a count agrees. The space meets
 /// every way a page can go: a part past the ceiling, an ordered part keeping
-/// the fewer, and a smaller part driving.
+/// the fewer, a smaller part driving, and a pass over a key's values.
 #[test]
 fn a_page_answers_alike_whichever_part_drives_it() {
     let mut draw = Draw(0x0752_2026_1221_0001);
@@ -465,12 +484,195 @@ fn a_page_answers_alike_whichever_part_drives_it() {
         Drove::PastTheCeiling,
         Drove::TheOrderedSmaller,
         Drove::TheSmaller,
+        Drove::PassedOver,
     ] {
         assert!(
             met.get(&way).copied().unwrap_or(0) >= 10,
             "the space met {way:?} too rarely: {met:?}"
         );
     }
+}
+
+/// Every page of a request, its rows' notes handed back and its steps added up.
+type Drain<'a> = &'a dyn Fn(&mut u64) -> Vec<String>;
+
+/// **On this fixture, a drain a pass may drive costs at most about twice what
+/// it costs with no pass (NORN-714).** Matches stand evenly here and every note
+/// holds findings; a drain over clumps of matches, or a validate of a vault
+/// with few findings, can cost more, as the drive module's account of what a
+/// pass can cost says. Over 3,000 notes that all hold `title` and `items`, a
+/// thousand of them drafts, a substring keeps two, 30, 55 and 170 of the drafts:
+/// too few to fill a page, and as many as a page of ten may be driven from,
+/// counted in findings and in notes. Each note holds three findings. A drain
+/// of a find, a validate of every kind and a repair, beside `status:draft` and
+/// alone, answers alike with passes and without, and takes no more than
+/// [`DRAIN_FACTOR`] times the steps.
+#[test]
+fn a_drain_a_pass_may_drive_costs_little_more_than_one_with_none() {
+    const NOTES: usize = 3_000;
+    const DRAIN_FACTOR: f64 = 2.0;
+    let sizes = [("rarest", 500), ("rare", 33), ("some", 18), ("many", 6)];
+    let kept = |at: usize, stride: usize| at.is_multiple_of(3) && (at / 3).is_multiple_of(stride);
+    let text = |text: String| FrontmatterValue::String(text);
+    let at_path = |at: usize| format!("bulk/{at:05}.md");
+    let documents: Vec<Change> = (0..NOTES)
+        .map(|at| {
+            let words: Vec<&str> = sizes
+                .iter()
+                .filter(|(_, stride)| kept(at, *stride))
+                .map(|(word, _)| *word)
+                .collect();
+            let title = format!("note {at:05} <{}> on a subject", words.join("><"));
+            let status = if at.is_multiple_of(3) {
+                "draft"
+            } else {
+                "done"
+            };
+            let mut items: Vec<FrontmatterValue> = (0..4)
+                .map(|item| text(format!("team:{item}:{at:05}")))
+                .collect();
+            items.push(text(title.clone()));
+            let fields = vec![
+                ("title".to_string(), text(title)),
+                ("status".to_string(), text(status.to_string())),
+                ("items".to_string(), FrontmatterValue::Sequence(items)),
+            ];
+            Change::Upsert(
+                DocumentFacts::new(path(&at_path(at)), format!("h{at}"), "a body\n", 7)
+                    .with_frontmatter(Some(FrontmatterValue::Map(fields)), &declared()),
+            )
+        })
+        .collect();
+    let scratch = Scratch::new("norn-store-drive-drains");
+    let mut store = Store::open_throwaway(
+        scratch.join("store.sqlite3"),
+        StoredPathOrder::Sensitive,
+        DerivationVersion::new(1),
+    )
+    .expect("opening a store");
+    let mut request = store.begin_request();
+    request
+        .pin_vault_schema(SCHEMA.as_bytes(), SCHEMA)
+        .expect("pinning a schema");
+    request
+        .apply_increment(IncrementProvenance::Derived, documents, &[], &declared())
+        .expect("writing the notes");
+    for at in 0..NOTES {
+        for kind in [
+            FindingKind::UndeclaredTag,
+            FindingKind::UndeclaredTag,
+            FindingKind::FrontmatterUnreadable,
+        ] {
+            request
+                .record_finding(&finding(&at_path(at), kind))
+                .expect("recording a finding");
+        }
+    }
+    drop(request);
+    let vault = Vault {
+        _scratch: scratch,
+        reader: Arc::new(store.open_reader().reader.expect("a read handle")),
+        _store: store,
+        notes: Vec::new(),
+    };
+
+    let mut failed = Vec::new();
+    for (word, stride) in sizes {
+        let expected: Vec<String> = (0..NOTES)
+            .filter(|at| kept(*at, stride))
+            .map(at_path)
+            .collect();
+        for key in ["title", "items"] {
+            let part = Predicate::contains(key, format!("<{word}>"));
+            for parts in [
+                vec![Predicate::equal_to("status", "draft"), part.clone()],
+                vec![part],
+            ] {
+                let read = |drain: Drain<'_>| {
+                    let mut steps = 0;
+                    let rows = drain(&mut steps);
+                    (rows, steps)
+                };
+                let found = |steps: &mut u64| {
+                    let mut request = FindParams::new(address())
+                        .with_predicates(parts.clone())
+                        .with_limit(10);
+                    let mut paths = Vec::new();
+                    loop {
+                        let snapshot = vault.snapshot();
+                        let page = snapshot.find(&request, &declared()).expect("a find");
+                        *steps += snapshot.counters().vm_steps();
+                        paths.extend(page.rows.iter().map(|row| row.path.to_string()));
+                        match page.next {
+                            Some(next) => request = request.with_after(next),
+                            None => return paths,
+                        }
+                    }
+                };
+                let validated = |steps: &mut u64| {
+                    let mut request = ValidateParams::new(address())
+                        .with_predicates(parts.clone())
+                        .with_limit(10);
+                    let mut paths = Vec::new();
+                    loop {
+                        let snapshot = vault.snapshot();
+                        let answer = snapshot
+                            .validate(&request, &declared())
+                            .expect("a validate")
+                            .answer;
+                        *steps += snapshot.counters().vm_steps();
+                        let Validation::Findings { rows, next, .. } = answer else {
+                            panic!("a page answered a summary");
+                        };
+                        paths.extend(rows.iter().map(|row| row.path.to_string()));
+                        match next {
+                            Some(next) => request = request.with_after(next),
+                            None => return paths,
+                        }
+                    }
+                };
+                let repaired = |steps: &mut u64| {
+                    let mut request = RepairParams::new(address(), ApplyMode::Preview)
+                        .with_predicates(parts.clone())
+                        .with_limit(10);
+                    let mut paths = Vec::new();
+                    loop {
+                        let snapshot = vault.snapshot();
+                        let batch = snapshot
+                            .repair_batch(&RepairSelection::from(&request), &declared())
+                            .expect("a batch");
+                        *steps += snapshot.counters().vm_steps();
+                        paths.extend(batch.rows.iter().map(|row| row.path.to_string()));
+                        match batch.next {
+                            Some(next) => request = request.with_after(next),
+                            None => return paths,
+                        }
+                    }
+                };
+                let drains: [(&str, usize, Drain<'_>); 3] = [
+                    ("find", 1, &found),
+                    ("validate", 3, &validated),
+                    ("repair", 3, &repaired),
+                ];
+                for (verb, each, drain) in drains {
+                    let (rows, steps) = read(drain);
+                    let (without, base) = ordered_alone(|| read(drain));
+                    assert_eq!(rows, without, "a {verb} by {parts:?}");
+                    assert_eq!(rows.len(), expected.len() * each, "a {verb} by {parts:?}");
+                    let mut kept = rows;
+                    kept.sort();
+                    kept.dedup();
+                    assert_eq!(kept, expected, "a {verb} by {parts:?}");
+                    let ratio = steps as f64 / base as f64;
+                    eprintln!("a {verb} drain by {parts:?}: {steps} against {base}, {ratio:.2}");
+                    if ratio > DRAIN_FACTOR {
+                        failed.push(format!("a {verb} by {parts:?}: {steps} against {base}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 fn compare(vault: &Vault, judged: &[Judged], draw: &mut Draw, met: &mut BTreeMap<Drove, usize>) {
@@ -525,4 +727,142 @@ fn compare(vault: &Vault, judged: &[Judged], draw: &mut Draw, met: &mut BTreeMap
         context()
     );
     assert_eq!(repaired.concat().len(), findings, "{}", context());
+}
+
+/// A try that ends where the source does, and the page after it: the two
+/// places a page a try began must read on rather than stop or skip a pass.
+mod a_try_at_the_end_of_its_source {
+    use super::*;
+
+    /// A vault whose note `at` holds `title`, `status: open` where `open`, and `each(at)` warnings.
+    fn built(
+        size: usize,
+        title: impl Fn(usize) -> String,
+        open: impl Fn(usize) -> bool,
+        each: impl Fn(usize) -> usize,
+    ) -> Vault {
+        let text = |text: &str| FrontmatterValue::String(text.to_string());
+        let at_path = |at: usize| format!("n/{at:06}.md");
+        let scratch = Scratch::new("norn-store-drive-try");
+        let mut store = Store::open_throwaway(
+            scratch.join("store.sqlite3"),
+            StoredPathOrder::Sensitive,
+            DerivationVersion::new(1),
+        )
+        .unwrap();
+        let mut request = store.begin_request();
+        request.pin_vault_schema(SCHEMA.as_bytes(), SCHEMA).unwrap();
+        let documents: Vec<Change> = (0..size)
+            .map(|at| {
+                let fields = vec![
+                    ("title".to_string(), text(&title(at))),
+                    (
+                        "status".to_string(),
+                        text(if open(at) { "open" } else { "done" }),
+                    ),
+                ];
+                Change::Upsert(
+                    DocumentFacts::new(path(&at_path(at)), format!("h{at}"), "a body\n", 7)
+                        .with_frontmatter(Some(FrontmatterValue::Map(fields)), &declared()),
+                )
+            })
+            .collect();
+        request
+            .apply_increment(IncrementProvenance::Derived, documents, &[], &declared())
+            .unwrap();
+        for at in 0..size {
+            for _ in 0..each(at) {
+                request
+                    .record_finding(&finding(&at_path(at), FindingKind::UndeclaredTag))
+                    .unwrap();
+            }
+        }
+        drop(request);
+        Vault {
+            _scratch: scratch,
+            reader: Arc::new(store.open_reader().reader.unwrap()),
+            _store: store,
+            notes: Vec::new(),
+        }
+    }
+
+    /// A page of findings resumes at its cursor's own document, which the try
+    /// reads and the count of the source starts past. So where exactly the
+    /// ceiling's documents stand past the cursor, the try has left the last
+    /// one unread, and the section is not finished. Each case here puts one
+    /// matching note last, at and around that distance.
+    #[test]
+    fn a_try_the_source_outlasts_by_one_document_reads_that_document() {
+        for limit in [1u32, 10] {
+            let rows = limit as usize;
+            let ceiling = crate::read::drive::MATCHED_DRIVE_FACTOR * (rows + 1);
+            for gap in (ceiling - 4)..(ceiling + 4) {
+                let size = rows + gap + 1;
+                let keeps = |at: usize| at < rows || at == size - 1;
+                let title =
+                    |at: usize| String::from(if keeps(at) { "x KEEP y" } else { "x drop y" });
+                let vault = built(size, title, |_| true, |_| 1);
+                let parts = [
+                    Predicate::equal_to("status", "open"),
+                    Predicate::contains("title", "KEEP"),
+                ];
+                let validated = vault.validated(&parts, limit);
+                assert_eq!(
+                    validated.concat().len(),
+                    rows + 1,
+                    "a validate of {size} notes at limit {limit} lists every matching note"
+                );
+                assert_eq!(validated, ordered_alone(|| vault.validated(&parts, limit)));
+                let repaired = vault.repaired(&parts, limit);
+                assert_eq!(repaired.concat().len(), rows + 1);
+                assert_eq!(repaired, ordered_alone(|| vault.repaired(&parts, limit)));
+            }
+        }
+    }
+
+    /// A validate naming no kind reads the ordered part's source once for
+    /// each kind. A page that resumes near the end of its own kind's section
+    /// still has every later kind's to read whole, so it takes the pass as
+    /// its first page does, and costs no more than that page.
+    #[test]
+    fn the_last_page_of_a_validate_weighs_the_sections_still_to_read() {
+        for size in [1_000usize, 4_000] {
+            let title = |at: usize| {
+                if at + 15 >= size {
+                    format!("zz KEEP {at}")
+                } else {
+                    format!("aa drop {at}")
+                }
+            };
+            let vault = built(size, title, |_| true, |_| 1);
+            let parts = [
+                Predicate::equal_to("status", "open"),
+                Predicate::contains("title", "KEEP"),
+            ];
+            let mut query = ValidateParams::new(address())
+                .with_predicates(parts.to_vec())
+                .with_limit(10);
+            let mut pages = Vec::new();
+            loop {
+                let snapshot = vault.snapshot();
+                let Validation::Findings { rows, next, .. } =
+                    snapshot.validate(&query, &declared()).unwrap().answer
+                else {
+                    panic!("a validate naming no summary answers findings");
+                };
+                pages.push((rows.len(), snapshot.counters().vm_steps()));
+                match next {
+                    Some(cursor) => query = query.with_after(cursor),
+                    None => break,
+                }
+            }
+            let [(10, first), (5, last)] = pages[..] else {
+                panic!("15 findings at 10 a page are two pages, not {pages:?}");
+            };
+            assert!(
+                last <= first,
+                "the last page of {size} notes took {last} steps and the first {first}"
+            );
+        }
+    }
 }

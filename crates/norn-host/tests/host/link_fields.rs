@@ -509,6 +509,61 @@ fn a_filter_value_is_compared_as_the_reloaded_schema_declares_the_field() {
     assert_eq!(found("[[beta]]"), ["a", "b"]);
 }
 
+/// **A partial match reads a link's target and fragment, and follows the
+/// reloaded schema.** Declared a link, `project` is matched without its brackets
+/// and display text, and a bracketed or half-written text is refused; declared
+/// text, it is matched as the note writes it.
+#[test]
+fn a_partial_match_reads_a_link_field_as_the_reloaded_schema_declares_it() {
+    let (_sandbox, vault, host) = a_spelled_vault("host-link-partial");
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let found = |part| selected(&host, &vault, part);
+    let as_a_link = || {
+        assert_eq!(
+            found(Predicate::starts_with("project", "be")),
+            ["a", "b", "d"]
+        );
+        assert_eq!(
+            found(Predicate::ends_with("project", "beta")),
+            ["a", "b", "c"]
+        );
+        assert_eq!(found(Predicate::ends_with("project", "#H")), ["d"]);
+        assert_eq!(found(Predicate::contains("project", "s/b")), ["c"]);
+    };
+    let refused = |part: Predicate| {
+        host.find(&FindParams::new(address(vault.name())).with_predicates([part.clone()]))
+            .expect_err("a text no link's target holds")
+            .code()
+            .clone()
+    };
+
+    as_a_link();
+    for text in ["[[be", "beta]]", "[[beta]]", "beta|B"] {
+        for part in [
+            Predicate::starts_with("project", text),
+            Predicate::ends_with("project", text),
+            Predicate::contains("project", text),
+        ] {
+            assert_eq!(refused(part), ReasonCode::VaultUnreadableBound, "{text}");
+        }
+    }
+    // Any item of a list, and a field declared text beside it.
+    assert_eq!(found(Predicate::starts_with("related", "gam")), ["a"]);
+    assert_eq!(found(Predicate::starts_with("label", "[[be")), ["b"]);
+    assert_eq!(found(Predicate::starts_with("label", "be")), ["a"]);
+
+    reloaded_under(&host, &vault, AS_TEXT);
+    assert!(found(Predicate::starts_with("project", "be")).is_empty());
+    assert_eq!(
+        found(Predicate::starts_with("project", "[[be")),
+        ["a", "b", "d"]
+    );
+    assert_eq!(found(Predicate::contains("project", "|B")), ["b"]);
+
+    reloaded_under(&host, &vault, COMPARING);
+    as_a_link();
+}
+
 /// The plan a filtered write previewed.
 fn previewed(answered: Result<PendingApply, ErrorEnvelope>) -> ResolvedPlan {
     let report = answered

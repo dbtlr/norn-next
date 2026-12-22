@@ -14,7 +14,7 @@ use crate::facts::StoredPathOrder;
 use crate::json::{FrontmatterValue, canonical_json, write_string};
 use crate::path::SuffixKey;
 use crate::read::{
-    AnswerSeek, Binder, Driver, FINDING_ROW_COLUMNS, FieldOrder, Filter, Reach, Term,
+    AnswerSeek, Binder, Driver, FINDING_ROW_COLUMNS, FieldOrder, Filter, PathPart, Reach, Term,
     answer_ordering, answer_place, answer_range, key_walk,
 };
 use crate::resolve::{self, TargetClass};
@@ -158,7 +158,28 @@ pub enum FindStatement {
     /// the fewest counted so far. Where one is within the ceiling, one
     /// [`FindStatement::PartCeiling`] asks the ordered part whether it keeps
     /// no more, and the part keeping fewer drives.
+    ///
+    /// Beside a part only a pass finds, which is counted to the rows the page
+    /// reads and no further, it also answers how many documents the ordered
+    /// part's source has left, once the first of them leave the page short, and
+    /// how many rows the documents a pass found hold.
     PartCount,
+    /// The documents a part kept, where only one pass over its key's values
+    /// says which ([`crate::ReadFilter::is_found_by_a_pass`]): the distinct
+    /// documents among them, read until one past the ceiling a page may be
+    /// driven from. It costs the values the key holds, so a page runs it at
+    /// most once per such part, and only after reading as many documents as the
+    /// ceiling without filling. A count has no order to read on in, so it runs
+    /// the pass at once where only a pass finds every part that keeps
+    /// documents. The documents it hands back drive every statement the request
+    /// runs after it.
+    PartPass,
+    /// Whether a key holds few enough values for a [`FindStatement::PartPass`]
+    /// over them to cost less than the page expects to pay for reading on: the
+    /// pass's own seek, read to one past the values that would pay for. Run at
+    /// most once per part a pass finds, by a page an ordered part's source, or
+    /// its walk, left short past the ceiling.
+    ValueCeiling,
     /// The greatest document row id: one seek of the row ids' last entry,
     /// which bounds how many documents the vault holds — a deleted document's
     /// id is never reused below it — and so scales the ceiling a part is
@@ -175,7 +196,7 @@ pub enum FindStatement {
 }
 
 /// How many statement shapes [`FindStatement::all`] holds.
-pub const FIND_STATEMENTS: usize = 23;
+pub const FIND_STATEMENTS: usize = 25;
 
 impl FindStatement {
     /// Every statement shape, in slot order.
@@ -208,6 +229,8 @@ impl FindStatement {
             Self::DocumentSpan,
             Self::NullCeiling,
             Self::PartCount,
+            Self::PartPass,
+            Self::ValueCeiling,
         ]
     }
 
@@ -238,6 +261,8 @@ impl FindStatement {
             Self::DocumentSpan => 20,
             Self::NullCeiling => 21,
             Self::PartCount => 22,
+            Self::PartPass => 23,
+            Self::ValueCeiling => 24,
         };
         assert!(
             slot < FIND_STATEMENTS,
@@ -397,15 +422,17 @@ pub(crate) struct Section<'a> {
 pub(crate) fn compose_page(section: &Section<'_>) -> (String, Vec<Value>) {
     let mut binder = Binder::default();
     let text = |value: Option<&str>| value.map_or(Value::Null, |value| Value::Text(value.into()));
-    if let (FindStatement::PathPage(direction), Driver::Ordered(at)) =
-        (section.statement, section.driver)
+    if let (FindStatement::PathPage(direction), Some((at, tried))) =
+        (section.statement, section.driver.source())
     {
-        return compose_ordered_path_page(section, direction, at, binder);
+        return compose_ordered_path_page(section, direction, at, tried, binder);
     }
     let driving = match section.driver {
         Driver::Matched(at) => Some(at),
         Driver::Walked => None,
-        Driver::Ordered(_) => unreachable!("only a path page is driven from a source"),
+        Driver::Ordered(_) | Driver::Tried { .. } => {
+            unreachable!("only a path page is driven from a source")
+        }
     };
     let order_seek = if driving.is_some() { "+" } else { "" };
     let (head, ordering, id) = match section.statement {
@@ -427,6 +454,8 @@ pub(crate) fn compose_page(section: &Section<'_>) -> (String, Vec<Value>) {
         | FindStatement::LinkTargets
         | FindStatement::PartCeiling
         | FindStatement::PartCount
+        | FindStatement::PartPass
+        | FindStatement::ValueCeiling
         | FindStatement::DocumentSpan
         | FindStatement::NullCeiling => {
             unreachable!("{:?} is not a page section", section.statement)
@@ -607,15 +636,24 @@ fn path_until(section: &Section<'_>, direction: PageDirection, binder: &mut Bind
 /// tested against every other filter at its key. So a page reads the
 /// documents the filter keeps from where it resumes until it is full, sorts
 /// nothing, and costs the same however many the filter keeps before it or
-/// after it.
+/// after it. Where `tried` bounds it, the source stops after that many
+/// documents, whether or not the page is full ([`Driver::Tried`]).
 fn compose_ordered_path_page(
     section: &Section<'_>,
     direction: PageDirection,
     at: usize,
+    tried: Option<usize>,
     mut binder: Binder,
 ) -> (String, Vec<Value>) {
     let descending = direction == PageDirection::Descending;
-    let reach = path_page_reach(section, descending);
+    let reach = Reach {
+        documents: tried,
+        ..path_page_reach(
+            section.start.path,
+            section.filters.iter().filter_map(Filter::path_part),
+            descending,
+        )
+    };
     let source = section.filters[at]
         .source(&reach, &mut binder)
         .expect("a filter that keeps its documents in path order has a source");
@@ -650,14 +688,13 @@ fn compose_ordered_path_page(
 /// ([`answer_range`]) — from the range's near end where that stands past the
 /// place, and to its far end — so a source driven beside a path part reads no
 /// document the part's range leaves out, whichever part drives.
-fn path_page_reach(section: &Section<'_>, descending: bool) -> Reach {
-    let place = section.start.path.map(answer_place);
-    let ranges: Vec<(String, Value)> = section
-        .filters
-        .iter()
-        .filter_map(Filter::path_part)
-        .map(|part| answer_range(&part.pattern))
-        .collect();
+pub(crate) fn path_page_reach<'p>(
+    after: Option<&str>,
+    paths: impl Iterator<Item = &'p PathPart>,
+    descending: bool,
+) -> Reach {
+    let place = after.map(answer_place);
+    let ranges: Vec<(String, Value)> = paths.map(|part| answer_range(&part.pattern)).collect();
     let text = |text: String| Value::Text(text);
     if descending {
         // A range's near end is its upper bound, exclusive: the paths folding
@@ -684,6 +721,7 @@ fn path_page_reach(section: &Section<'_>, descending: bool) -> Reach {
             from,
             inclusive: false,
             until: until.map(text),
+            documents: None,
         }
     } else {
         // A range's near end is its lower bound, inclusive: every path folding
@@ -711,6 +749,7 @@ fn path_page_reach(section: &Section<'_>, descending: bool) -> Reach {
             from,
             inclusive,
             until: until.map(text),
+            documents: None,
         }
     }
 }

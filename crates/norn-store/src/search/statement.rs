@@ -150,7 +150,8 @@ pub(crate) struct LexicalPage<'a> {
 /// the index as a constraint: a row-id constraint would have the index answer
 /// the query once per document the filter kept. Excluded paths and prefixless
 /// path globs test `d.path` directly via [`Filter::test_on_document`] instead
-/// of scanning all documents in a subquery. The filters stand before the
+/// of scanning all documents in a subquery, and a suffix or a substring tests
+/// the match's own values instead of every value of its key. The filters stand before the
 /// score's terms, which read the index alone, so SQLite tests a match against
 /// them first, and a match a filter rejects is not scored.
 pub(crate) fn compose_lexical_page(page: &LexicalPage<'_>) -> (String, Vec<Value>) {
@@ -163,6 +164,9 @@ pub(crate) fn compose_lexical_page(page: &LexicalPage<'_>) -> (String, Vec<Value
             let fragment = match filter {
                 Filter::ExcludedPath(_) => filter.test_on_document("d", &mut binder),
                 Filter::Path(part) if !part.has_literal_prefix() => {
+                    filter.test_on_document("d", &mut binder)
+                }
+                _ if filter.shape().is_found_by_a_pass() => {
                     filter.test_on_document("d", &mut binder)
                 }
                 _ => filter.spell("+ft.rowid", &mut binder),

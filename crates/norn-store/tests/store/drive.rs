@@ -16,7 +16,7 @@ use crate::common::{DAY, Scratch, document, on_the_day, unread_block, write_docu
 use crate::find::{map, plan_of, request, sorted, string};
 use norn_store::{
     ContentModel, FieldOrder, FindPlan, FindStatement, FindingFacts, FrontmatterValue,
-    LexicalQuery, LinkFact, LinkFamily, NULL_SKIP_CEILING, ReadFilter, ReadStatement,
+    LexicalQuery, LinkFact, LinkFamily, NULL_SKIP_CEILING, PartialText, ReadFilter, ReadStatement,
     RepairSelection, Snapshot, SnapshotReader, Store, StoredPathOrder, SuffixKey, TagFact,
     TagSource, ValidateStatement, Validation,
 };
@@ -1093,6 +1093,7 @@ fn selective_parts() -> Vec<(&'static str, Predicate)> {
         ("on", on_the_day()),
         ("before", Predicate::before("day", "2027")),
         ("after", Predicate::after("rank", "m")),
+        ("starts-with", Predicate::starts_with("group", "ke")),
         (
             "links-to",
             Predicate::links_to(ResolutionTarget::new(TARGET).expect("a target")),
@@ -1123,8 +1124,10 @@ fn broad_parts() -> Vec<(&'static str, Predicate)> {
 }
 
 /// **Every filter shape says whether it is counted beside an ordered part, and
-/// each that is, and keeps no order, is judged** by [`selective_parts`] or, for
-/// a resolution, which only a find takes, by its own bar below.
+/// each that is, and keeps no order, is judged** by [`selective_parts`]; for
+/// a resolution, which only a find takes, by its own bar below; and for a
+/// suffix and a substring, which a count bounds by their key's holders alone,
+/// by the partial matches' own bars.
 #[test]
 fn every_part_counted_beside_an_ordered_one_is_judged() {
     let counted: Vec<ReadFilter> = ReadFilter::all()
@@ -1139,6 +1142,9 @@ fn every_part_counted_beside_an_ordered_one_is_judged() {
             ReadFilter::Resolves(SuffixKey::Comparison),
             ReadFilter::LinksTo(SuffixKey::Comparison),
             ReadFilter::OnDay,
+            ReadFilter::StartsWith(PartialText::Written),
+            ReadFilter::EndsWith(PartialText::Written),
+            ReadFilter::Contains(PartialText::Written),
         ]
     );
 }

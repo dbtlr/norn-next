@@ -353,7 +353,9 @@ impl<'a> Narrowed<'a> {
             // separately because it can switch within the statement.
             (ValidateStatement::DocumentTail | ValidateStatement::Verdict, _, _)
             | (_, false, _) => Drive::Tested,
-            (_, true, Some(Driver::Ordered(at))) if paged => Drive::Ordered(at),
+            (_, true, Some(Driver::Ordered(at) | Driver::Tried { at, .. })) if paged => {
+                Drive::Ordered(at)
+            }
             (_, true, Some(Driver::Matched(at))) if paged => Drive::Matched(Some(at)),
             (_, true, Some(Driver::Walked)) if paged => Drive::Tested,
             (_, true, _) => Drive::Matched(None),
@@ -710,6 +712,10 @@ fn compose_arm(
         from: (Value::Text(folded.clone()), Value::Text(path.clone())),
         inclusive: true,
         until: upper.clone(),
+        documents: narrowed
+            .driver
+            .and_then(Driver::source)
+            .and_then(|(_, tried)| tried),
     };
     if statement == ValidateStatement::DocumentTail {
         // The tail is the one path's findings after a position and an id, so

@@ -536,7 +536,9 @@ pub(crate) fn compose_tallies(tallies: &Tallies<'_>) -> (String, Vec<Value>) {
     let driving = match tallies.driver {
         Driver::Matched(at) => Some(at),
         Driver::Walked => None,
-        Driver::Ordered(_) => unreachable!("a grouped order is not a path order"),
+        Driver::Ordered(_) | Driver::Tried { .. } => {
+            unreachable!("a grouped order is not a path order")
+        }
     };
     let driven = driving.is_some() || tallies.by_document;
     let lead = tallies.members.first().copied();
@@ -785,7 +787,9 @@ pub(crate) fn compose_standings(
     let driving = match driver {
         Driver::Matched(at) => Some(at),
         Driver::Walked => None,
-        Driver::Ordered(_) => unreachable!("a summary reads no path order"),
+        Driver::Ordered(_) | Driver::Tried { .. } => {
+            unreachable!("a summary reads no path order")
+        }
     };
     let mut counts = vec!["COUNT(*)".to_string()];
     let mut standings = vec!["d.id".to_string()];

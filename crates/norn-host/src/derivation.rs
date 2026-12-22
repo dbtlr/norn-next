@@ -42,7 +42,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use norn_config::schema::typed::{link_key, requested_link_key};
+use norn_config::schema::typed::{
+    link_key, requested_link_end, requested_link_key, requested_link_start, requested_link_text,
+};
 use norn_config::schema::{
     Breach, FieldType, FindingIdentity, ForbiddenFix, Offset, Rule, RuleFinding, RuleWork, Shape,
     TypedValue, UndeclaredTags, VaultSchema,
@@ -51,7 +53,7 @@ use norn_store::{
     AnchorReadings, BlockFact, Change, ContentModel, DerivationVersion, DiscardScope,
     DocumentFacts, DocumentPath, FieldDeclaration, FindingFacts, FrontmatterValue, HeadingFact,
     HeldBlock, LinkAnchor, LinkFact, LinkFamily, LinkKey, OffsetSpelling, Provenance,
-    ReloadDocument, Span, StoreError, TagFact, TagSource, TypedOrder,
+    ReloadDocument, Span, StoreError, TagFact, TagSource, TextPlace, TypedOrder,
 };
 use norn_text::{BlockRefusal, Document, SourceSpan, Value};
 use norn_wire::{
@@ -1649,10 +1651,16 @@ fn field_declaration(kind: FieldType) -> FieldDeclaration {
         // The store compares a link by the key the schema reads it into and
         // reads no link syntax itself, so the reading crosses as a closure,
         // as a typed order does. A request's value may also name the link
-        // bare; a stored one may not.
-        FieldType::Link => {
-            FieldDeclaration::link(LinkKey::new(link_key).reading_requests(requested_link_key))
-        }
+        // bare; a stored one may not. A partial match names a piece of one.
+        FieldType::Link => FieldDeclaration::link(
+            LinkKey::new(link_key)
+                .reading_requests(requested_link_key)
+                .reading_partial(|place, text| match place {
+                    TextPlace::Start => requested_link_start(text),
+                    TextPlace::End => requested_link_end(text),
+                    TextPlace::Anywhere => requested_link_text(text),
+                }),
+        ),
     }
 }
 

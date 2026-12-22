@@ -525,11 +525,13 @@ pub enum ReasonCode {
     #[serde(rename = "vault/cursor-order-changed")]
     VaultCursorOrderChanged,
     /// `vault/unreadable-bound` — a value a comparing part names — an
-    /// equality, an inequality, a membership or a before/after bound — does
-    /// not read as its key's declared type: on a key with a typed order it
-    /// names no place in that order, and on a key declared `link` an
-    /// equality, inequality or membership value names no link (a before/after
-    /// bound on a `link` key is compared as raw text and never refused). The
+    /// equality, an inequality, a membership, a before/after bound or a
+    /// partial match — does not read as its key's declared type: on a key with
+    /// a typed order it names no place in that order, and on a key declared
+    /// `link` an equality, inequality or membership value names no link (a
+    /// before/after bound on a `link` key is compared as raw text and never
+    /// refused), and a partial match's text holds a square bracket or a
+    /// vertical bar, which is refused rather than read as part of a link. The
     /// detail is the key and the value.
     #[serde(rename = "vault/unreadable-bound")]
     VaultUnreadableBound,
