@@ -93,6 +93,12 @@ pub enum ReadFilter {
     /// The document carries the tag: its folded name, bound folded, on
     /// `document_tags_folded_name`.
     Tag,
+    /// The document carries the tag or a tag nested under it, where the vault
+    /// holds one nested: on `document_tags_folded_name`, the tag's folded name,
+    /// and the range of the names starting with it and a `/` and holding more. A
+    /// tag nothing is nested under is a [`ReadFilter::Tag`]. A source merges
+    /// one seek per name, where there are at most [`MERGED_SOURCE_VALUES`].
+    TagTree,
     /// The document holds a link that resolves to exactly the one document a
     /// links-to part's target names: an equality seek of `link_keys_key`
     /// at each normalized key that document is named by, then
@@ -111,7 +117,7 @@ pub enum ReadFilter {
 }
 
 /// How many filter shapes [`ReadFilter::all`] holds.
-pub const READ_FILTERS: usize = 18;
+pub const READ_FILTERS: usize = 19;
 
 impl ReadFilter {
     /// Every filter shape, in slot order. A filter that compares values is
@@ -138,6 +144,7 @@ impl ReadFilter {
             Self::StartsWith(PartialText::Written),
             Self::EndsWith(PartialText::Written),
             Self::Contains(PartialText::Written),
+            Self::TagTree,
         ]
     }
 
@@ -155,7 +162,8 @@ impl ReadFilter {
     /// Whether this filter hands the documents it keeps back in the answer's
     /// path order, running `descending` or not, from any place in it: an
     /// equality, a tag, a finding and a path part either way, and a
-    /// membership and a presence ascending, each merging several seeks. Such
+    /// membership, a tag beside the tags under it and a presence ascending, each
+    /// merging several seeks. Such
     /// a filter drives a page from the place it resumes at, so a continuation
     /// costs its page, not what the filter keeps, unless a filter in another
     /// order keeps few and fewer and drives in its place
@@ -165,7 +173,7 @@ impl ReadFilter {
     pub fn is_path_ordered(self, descending: bool) -> bool {
         match self {
             Self::Equal(_) | Self::Tag | Self::Finding | Self::PathGlob(_) => true,
-            Self::Member(_) | Self::Present => !descending,
+            Self::Member(_) | Self::TagTree | Self::Present => !descending,
             Self::NotEqual(_)
             | Self::ExcludePathGlob(_)
             | Self::Absent
@@ -219,6 +227,7 @@ impl ReadFilter {
             | Self::PathGlob(_)
             | Self::Resolves(_)
             | Self::Tag
+            | Self::TagTree
             | Self::LinksTo(_)
             | Self::Finding => true,
             Self::FullText | Self::NotEqual(_) | Self::Absent | Self::ExcludePathGlob(_) => false,
@@ -228,8 +237,8 @@ impl ReadFilter {
     /// Whether only a pass over every value its key holds says which documents
     /// this filter keeps: a suffix and a substring, which no index bounds.
     ///
-    /// The pass costs the key's values however few match. A page takes it once
-    /// at most, only after reading as many documents as it may be driven from
+    /// The pass costs the key's values however few match. Each read of a page
+    /// takes it once at most, only after reading as many documents as it may be driven from
     /// without filling, and only where it costs less than the page expects to
     /// pay for reading on ([`FindStatement::PartPass`]). A count has no order
     /// to read on in, and takes the pass at once where every filter that keeps
@@ -257,6 +266,7 @@ impl ReadFilter {
             | Self::ExcludePathGlob(_)
             | Self::Resolves(_)
             | Self::Tag
+            | Self::TagTree
             | Self::LinksTo(_)
             | Self::Finding => false,
         }
@@ -284,6 +294,7 @@ impl ReadFilter {
             Self::StartsWith(_) => 15,
             Self::EndsWith(_) => 16,
             Self::Contains(_) => 17,
+            Self::TagTree => 18,
         };
         assert!(
             slot < READ_FILTERS,
@@ -315,7 +326,9 @@ pub(crate) enum Filter {
         values: Vec<Value>,
         /// The values a membership names, one by one, which its source seeks
         /// each of apart ([`Filter::source`]); `values` binds them as one list.
-        /// Empty for every other shape.
+        /// For a [`ReadFilter::TagTree`], the tag's folded name and each the
+        /// vault holds under it, or none where they are more than a source
+        /// merges. Empty for every other shape.
         members: Vec<Value>,
         /// The documents the filter keeps, once a page's pass has read them.
         found: Found,
@@ -654,9 +667,14 @@ impl Filter {
     /// Whether this filter hands the documents it keeps back in the answer's
     /// path order, running `descending` or not: its shape does
     /// ([`ReadFilter::is_path_ordered`]), and a membership names at most
-    /// [`MERGED_SOURCE_VALUES`] values.
+    /// [`MERGED_SOURCE_VALUES`] values, or a tag tree at most as many names.
     pub(crate) fn is_path_ordered(&self, descending: bool) -> bool {
         let merges_few = match self {
+            Filter::Bound {
+                shape: ReadFilter::TagTree,
+                members,
+                ..
+            } => !members.is_empty(),
             Filter::Bound { members, .. } => members.len() <= MERGED_SOURCE_VALUES,
             Filter::Path(_) | Filter::ExcludedPath(_) => true,
         };
@@ -705,7 +723,8 @@ impl Filter {
     /// rows, a key's presence rows in each container, a finding kind's rows,
     /// or the documents in a path part's folded range — grouped by the path
     /// where one document holds several of the rows. A membership merges one
-    /// seek per value it names, and a presence one per container, which
+    /// seek per value it names, a tag tree one per name, so a document holding
+    /// several stands once, and a presence one per container, which
     /// SQLite merges in either direction but hands back in order only
     /// ascending.
     pub(crate) fn source(&self, reach: &Reach, binder: &mut Binder) -> Option<String> {
@@ -1138,6 +1157,31 @@ fn rows_of(shape: ReadFilter, values: &[Value], reached: Reached, binder: &mut B
                 format!("{compared}tg.folded_name = {name}"),
             )
         }
+        ReadFilter::TagTree => {
+            let (name, above, below) = (next(), next(), next());
+            if reached == Reached::OneDocument {
+                return Rows::new(
+                    "document_tags AS tg",
+                    "tg.document",
+                    format!(
+                        "(+tg.folded_name = {name}
+                           OR (+tg.folded_name > {above} AND +tg.folded_name < {below}))"
+                    ),
+                );
+            }
+            // Two seeks, handed on a row at a time, so a count stops at its cap.
+            Rows::new(
+                &format!(
+                    "(SELECT tn.document FROM document_tags AS tn
+                             WHERE tn.folded_name = {name}
+                         UNION ALL
+                         SELECT tu.document FROM document_tags AS tu
+                             WHERE tu.folded_name > {above} AND tu.folded_name < {below}) AS tg"
+                ),
+                "tg.document",
+                "1".to_string(),
+            )
+        }
         ReadFilter::LinksTo(key) => {
             let listed: Vec<String> = (0..values.len() - LINKS_TO_PARAMETERS)
                 .map(|_| next())
@@ -1290,7 +1334,8 @@ fn reading_conditions(reading: FieldMatch, next: &mut dyn FnMut() -> String) -> 
 /// the reach. An equality, a tag and a finding read the rows their set reads
 /// ([`rows_of`]). A membership is one arm per member, each the equality its
 /// member is — a membership's values are an equality's with its list where the
-/// equality's value stands. A presence is one arm per container, merged, over
+/// equality's value stands. A tag tree is one arm per name, each the tag that
+/// name is. A presence is one arm per container, merged, over
 /// the presence rows, which stand in path order where the value rows its set
 /// reads do not; the scalar arm leaves out the documents holding null.
 fn source_bound(
@@ -1312,6 +1357,17 @@ fn source_bound(
                     let mut equal = values.to_vec();
                     equal[1] = member.clone();
                     let rows = rows_of(ReadFilter::Equal(matched), &equal, Reached::Set, binder);
+                    reach.rows(&rows, binder)
+                })
+                .collect();
+            reach.merged(arms)
+        }
+        ReadFilter::TagTree => {
+            let arms = members
+                .iter()
+                .map(|name| {
+                    let name = std::slice::from_ref(name);
+                    let rows = rows_of(ReadFilter::Tag, name, Reached::Set, binder);
                     reach.rows(&rows, binder)
                 })
                 .collect();
@@ -1368,8 +1424,8 @@ fn source_bound(
 /// order does.
 pub const NULL_SKIP_CEILING: usize = 1024;
 
-/// The most values a membership drives a page from its source with, one seek
-/// of each merged.
+/// The most values a membership drives a page from its source with, and the most
+/// names a tag tree does, one seek of each merged.
 ///
 /// Every read prepares its statement afresh, and a merge of one arm per value
 /// costs its preparation per arm: at 256 values a page spent about 9 ms
@@ -1382,6 +1438,13 @@ pub const MERGED_SOURCE_VALUES: usize = 16;
 pub(crate) fn starts_with_values(key: &str, text: String) -> Vec<Value> {
     let (lower, upper) = super::glob::prefix_range(text);
     vec![Value::Text(key.to_string()), Value::Text(lower), upper]
+}
+
+/// The values a [`ReadFilter::TagTree`] of the folded `name` binds: the name, and
+/// the two texts every name nested under it stands strictly between.
+pub(crate) fn tag_tree_values(name: &str) -> [Value; 3] {
+    let (above, below) = super::glob::prefix_range(format!("{name}/"));
+    [Value::Text(name.to_string()), Value::Text(above), below]
 }
 
 /// The values a [`ReadFilter::EndsWith`] of `text` under `key` binds: the key,

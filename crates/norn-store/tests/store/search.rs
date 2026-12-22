@@ -1516,6 +1516,7 @@ fn filtered() -> Vec<(Predicate, ReadFilter)> {
             ReadFilter::PathGlob(norn_store::StoredPathOrder::Sensitive),
         ),
         (Predicate::tag("draft"), ReadFilter::Tag),
+        (Predicate::tag_exact("draft"), ReadFilter::Tag),
         (
             Predicate::has_finding(FindingKind::BodyBytesNotUtf8),
             ReadFilter::Finding,

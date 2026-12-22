@@ -5,7 +5,8 @@
 //! the page's order drives it from its source, from the place the page
 //! resumes at, so a page costs the documents it reads
 //! ([`crate::ReadFilter::is_path_ordered`]), unless a part in another order
-//! keeps few and fewer (below). Any other part reaches its
+//! keeps few and fewer, or a tag tree stands beside a part ranked weaker than
+//! it (both below). Any other part reaches its
 //! documents in another order, so driving a page from it costs every document
 //! it matched, sorted, on every page, which over a drain is quadratic in what
 //! it matched; and walking the page's order costs the documents the walk
@@ -26,7 +27,11 @@
 //! ([`FindStatement::PartCeiling`]): if so its source drives, and otherwise the
 //! page is driven from what the smaller part matched. Either way the page reads
 //! at most the documents of whichever of the two keeps fewer. A request with no
-//! such part asks nothing more ([`Snapshot::driver_beside`]).
+//! such part asks nothing more ([`Snapshot::driver_beside`]). A tag beside the
+//! tags nested under it ([`crate::ReadFilter::TagTree`]) keeps the page's order
+//! where its names are few, and is counted this way too where another part's
+//! source would drive: which ordered part drives is otherwise settled by its
+//! shape, never by what it keeps.
 //!
 //! **Beside an ordered part, a page of findings counts what it would sort.** A
 //! page driven from what a part matched reads and sorts every finding of the
@@ -86,9 +91,13 @@
 //! clean vault has measured twelve times the walk alone. And each part only a
 //! pass finds may take a pass of its own, so the cost grows with their number.
 //!
-//! **Where no part keeps the page's order, the page asks once, then walks and
+//! **Where no part drives from its source, the page asks once, then walks and
 //! asks in rounds, against a budget
-//! that doubles** ([`Snapshot::drive_page`]). It first asks the parts in the
+//! that doubles** ([`Snapshot::drive_page`]). That is where no part keeps the
+//! page's order, and also where the only parts that do are a presence or a path
+//! part beside a tag tree: such a part is ranked weaker than the tree and does
+//! not drive from its source, so a tree too wide to merge, or read descending,
+//! leaves the page to walk (`settled_driver`). It first asks the parts in the
 //! request's order whether one keeps no more documents than the page reads
 //! ([`FindStatement::PartCeiling`]); the first that does drives the page from
 //! what it matched, walking nothing. Otherwise, a round walks at most a
@@ -104,7 +113,14 @@
 //! the rows the page reads times the documents the vault holds
 //! ([`FindStatement::DocumentSpan`], read once, the first time a round of the
 //! walk leaves the page short). A page
-//! asked at the ceiling that no part drives walks on unbounded.
+//! asked at the ceiling that no part drives walks on unbounded, unless a tag
+//! tree narrows it: past the ceiling its rounds go on doubling and ask the tree
+//! alone, whose count is exact, so the page costs a few times the documents the
+//! tree keeps at most, wherever they stand. The rows such a page walks before the
+//! tree drives it are about two to four times the documents the tree keeps:
+//! the budget doubles until it reaches that count, and each round walks its
+//! whole budget. No later page of a drain walks them again, so the drain stays
+//! linear in the vault.
 //!
 //! **A window is counted in the section's source rows**, read by the seek
 //! that walks them, so it costs the rows the walk passes and never what stands
@@ -138,7 +154,8 @@
 //! window ends on, and on that one the budget's rows and the rest at the end
 //! path.
 //! The budgets double, so a page costs about the last budget it reached,
-//! which is never past the ceiling, times the arms it reads. A part asked
+//! which is never past the ceiling unless a tag tree narrows the page (above),
+//! times the arms it reads. A part asked
 //! its documents among the rows its seek reaches alone over-counts where the
 //! seek reaches documents the part then rejects, and is only ever taken to
 //! keep more than it does.
@@ -225,7 +242,7 @@ use crate::find::{FindStatement, compose_document_span};
 use crate::store::Snapshot;
 
 use super::page::{KeysetPage, fill_from};
-use super::{Filter, Lookups, NULL_SKIP_CEILING, Ran, Reach, Stepped};
+use super::{Filter, Lookups, NULL_SKIP_CEILING, Ran, Reach, ReadFilter, Stepped};
 
 #[cfg(test)]
 mod tests;
@@ -390,9 +407,9 @@ pub(crate) enum Settled<R> {
     /// The driver the read settled on, which a later read takes as it is.
     Driver(Driver),
     /// The read filled — or read to its end — within a round of its walk,
-    /// before any part was found to drive it or its budget reached the
-    /// ceiling; a later read walks on from that round's window, and asks no
-    /// count it answered.
+    /// before any part was found to drive it: a round within the ceiling, or
+    /// one past it where a tag tree keeps the rounds doubling. A later read
+    /// walks on from that round's window, and asks no count it answered.
     Walking(Round<R>),
 }
 
@@ -523,7 +540,9 @@ impl Snapshot {
     /// of the page from what it matched, and otherwise the budget doubles.
     /// The budget starts at [`MATCHED_DRIVE_FACTOR`] per row of `scale` and
     /// stops at the ceiling ([`Snapshot::drive_ceiling`]); a page no part
-    /// within the ceiling drives walks on unbounded past it. `settled` is
+    /// within the ceiling drives walks on unbounded past it, unless a tag tree
+    /// narrows it, whose rounds go on doubling until the tree fits one and
+    /// drives. `settled` is
     /// what an earlier read of the same request established, which this read
     /// takes up without asking again: the driver it settled on, or the round
     /// its walk filled in, which this read walks on from.
@@ -548,9 +567,12 @@ impl Snapshot {
                 match driver {
                     // A page with no section to read counts nothing.
                     Some(Driver::Ordered(at)) if !queue.is_empty() => {
-                        let unordered = |(at, part): (usize, &Filter)| {
-                            bunched.contains(&at)
+                        // A tag tree is counted beside the part that drives, though
+                        // it too keeps the page's order: one keeping few drives instead.
+                        let unordered = |(other, part): (usize, &Filter)| {
+                            bunched.contains(&other)
                                 || descending.is_none_or(|way| !part.is_path_ordered(way))
+                                || (other != at && part.shape() == ReadFilter::TagTree)
                         };
                         let driver = self.driver_beside(
                             parts,
@@ -651,7 +673,8 @@ impl Snapshot {
 
     /// The driver of a page the part at `ordered` would drive from its source:
     /// that source, unless a part `unordered` names, which does not keep the
-    /// page's order, keeps at most the ceiling's documents
+    /// page's order or is a tag tree of few names that does, keeps at most the
+    /// ceiling's documents
     /// ([`Snapshot::drive_ceiling`]) and fewer than the ordered part, and so
     /// drives from what it matched. Where the page reads `findings`, such a
     /// part's documents are counted by the findings they hold, one at least
@@ -886,7 +909,9 @@ impl Snapshot {
     /// at most the budget; the first that does drives the rest of the page,
     /// and otherwise the budget doubles, to the ceiling, where a part only a
     /// pass finds is passed over where that costs less than walking on, and the
-    /// page walks on unless it keeps no more than the ceiling. The driver the page settled on, or the round it filled
+    /// page walks on unless it keeps no more than the ceiling. Beside a tag tree
+    /// the budget doubles on past the ceiling, until the tree keeps no more than
+    /// it. The driver the page settled on, or the round it filled
     /// — or read
     /// every section — in.
     #[allow(clippy::too_many_arguments)] // One walk's every input, each named at its call.
@@ -953,8 +978,22 @@ impl Snapshot {
             } else {
                 None
             };
+            // A tag tree's count stops at its cap and holds no document the part
+            // rejects, so past the ceiling the walk goes on in rounds and asks it
+            // alone: a page passes two to four times as many rows as the tree
+            // keeps documents before they drive it, each round walking its
+            // whole doubled budget.
+            let past = round.budget > ceiling;
+            let within = match within {
+                None if past => self.tree_within(parts, round.budget, &mut lookups.ran)?,
+                within => within,
+            };
             let driver = match within {
                 Some(at) => Driver::Matched(at),
+                None if past => {
+                    round.budget = round.budget.saturating_mul(2);
+                    continue;
+                }
                 None if cap >= ceiling => {
                     let reading = Reading {
                         steps: steps_since(&lookups.ran, ran_before),
@@ -966,8 +1005,15 @@ impl Snapshot {
                     };
                     let worth = self.worth_a_pass(parts, &reading, &mut lookups.ran)?;
                     let findings = P::READS_FINDINGS;
-                    self.passed_within(parts, &worth, ceiling, findings, &mut lookups.ran)?
-                        .map_or(Driver::Walked, Driver::Matched)
+                    match self.passed_within(parts, &worth, ceiling, findings, &mut lookups.ran)? {
+                        Some(at) => Driver::Matched(at),
+                        None if trees(parts).next().is_some() => {
+                            round.asked = round.asked.max(cap);
+                            round.budget = round.budget.saturating_mul(2);
+                            continue;
+                        }
+                        None => Driver::Walked,
+                    }
                 }
                 None => {
                     round.asked = round.asked.max(cap);
@@ -991,6 +1037,22 @@ impl Snapshot {
         record: &mut Vec<Ran>,
     ) -> Result<Option<usize>, StoreError> {
         for (at, part) in keeping(parts) {
+            if self.keeps_within(part, cap, record)? {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first tag tree among `parts` that keeps at most `cap` documents, by its
+    /// position, asked as [`Snapshot::first_within`] asks.
+    fn tree_within(
+        &self,
+        parts: &[&Filter],
+        cap: usize,
+        record: &mut Vec<Ran>,
+    ) -> Result<Option<usize>, StoreError> {
+        for (at, part) in trees(parts) {
             if self.keeps_within(part, cap, record)? {
                 return Ok(Some(at));
             }
@@ -1142,6 +1204,11 @@ fn passed<'a>(parts: &'a [&'a Filter]) -> impl Iterator<Item = (usize, &'a Filte
     keeping(parts).filter(|(_, part)| part.shape().is_found_by_a_pass())
 }
 
+/// The tag trees, each beside its position among `parts`.
+fn trees<'a>(parts: &'a [&'a Filter]) -> impl Iterator<Item = (usize, &'a Filter)> + 'a {
+    keeping(parts).filter(|(_, part)| part.shape() == ReadFilter::TagTree)
+}
+
 /// Whether a test has every page driven with no pass, to compare the two.
 fn passes_skipped() -> bool {
     #[cfg(test)]
@@ -1149,6 +1216,10 @@ fn passes_skipped() -> bool {
     #[cfg(not(test))]
     false
 }
+
+/// The rank of a tag tree, and of a membership, among path-ordered drivers
+/// ([`ordered_selectivity`]).
+const TREE_RANK: u8 = 3;
 
 /// Static selectivity rank for path-ordered drivers (lower is more selective).
 /// Used to break choice among multiple path-ordered filters without extra SQL
@@ -1159,7 +1230,7 @@ fn ordered_selectivity(part: &Filter) -> u8 {
             crate::read::ReadFilter::Finding => 0,
             crate::read::ReadFilter::Equal(_) => 1,
             crate::read::ReadFilter::Tag => 2,
-            crate::read::ReadFilter::Member(_) => 3,
+            crate::read::ReadFilter::Member(_) | crate::read::ReadFilter::TagTree => TREE_RANK,
             crate::read::ReadFilter::Present => 5,
             _ => 6,
         },
@@ -1178,15 +1249,36 @@ fn ordered_selectivity(part: &Filter) -> u8 {
 /// that keeps its documents in the page's order where the page reads in the
 /// answer's path order, and a walk where no part keeps what it seeks. A part
 /// at a position in `unordered` does not drive from its source.
+///
+/// Nor does a part ranked weaker than a tag tree where a tree stands among the
+/// parts. A tree few enough names make keeps the page's order and outranks
+/// such a part anyway. One too wide, or read descending, does not, and a
+/// presence or a path part most documents pass would then drive from its
+/// source, reading the vault for the few the tree keeps, the count beside it
+/// stopping at the ceiling. Left with no ordered part, the page walks, and its
+/// rounds ask the tree past the ceiling.
+///
+/// A tree also loses a tie of rank, whichever part the request names first: a
+/// tree is counted beside the part that drives and takes the page from it where
+/// it keeps fewer, and a membership ranked with it is not, so the membership
+/// drives and the request's order changes no cost.
 fn settled_driver(
     parts: &[&Filter],
     descending: Option<bool>,
     unordered: &[usize],
 ) -> Option<Driver> {
+    let outranked =
+        |part: &Filter| trees(parts).next().is_some() && ordered_selectivity(part) > TREE_RANK;
     if let Some(descending) = descending
         && let Some((at, _)) = keeping(parts)
             .filter(|(at, part)| part.is_path_ordered(descending) && !unordered.contains(at))
-            .min_by_key(|(_, part)| ordered_selectivity(part))
+            .filter(|(_, part)| !outranked(part))
+            .min_by_key(|(_, part)| {
+                (
+                    ordered_selectivity(part),
+                    part.shape() == ReadFilter::TagTree,
+                )
+            })
     {
         return Some(Driver::Ordered(at));
     }

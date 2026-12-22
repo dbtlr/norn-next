@@ -231,6 +231,19 @@ impl Seeded {
         Self::with_bulk_under(label, 0, order)
     }
 
+    /// This fixture beside a note carrying the tag `nest/ed`, so the tag `nest`
+    /// has one nested under it.
+    fn nesting(mut self) -> Self {
+        let mut facts = document("nesting.md", "hash-nesting", "a body\n");
+        facts.tags.push(TagFact {
+            name: "nest/ed".to_string(),
+            source: TagSource::Body,
+            span: None,
+        });
+        write_documents(&mut self.store.begin_request(), &[facts]);
+        self
+    }
+
     /// The fixture beside `padding` documents no part matches standing
     /// before it in the answer's path order and as many after it, none
     /// carrying a field: so a page in path order either way, or a field's
@@ -486,6 +499,7 @@ fn statement_barred_by(statement: FindStatement) -> &'static str {
         FindStatement::PartCount => {
             "a_part_keeping_many_beside_an_ordered_one_costs_one_count_that_stops_past_the_ceiling"
         }
+        FindStatement::TagDescendants => "a_tags_descendants_are_one_seek_per_name",
         FindStatement::PartPass | FindStatement::ValueCeiling => {
             "a_pass_reads_its_keys_values_once_and_only_past_the_ceiling"
         }
@@ -514,6 +528,7 @@ fn filter_barred_by(filter: ReadFilter) -> &'static str {
         | ReadFilter::PathGlob(_)
         | ReadFilter::Resolves(_)
         | ReadFilter::Tag
+        | ReadFilter::TagTree
         | ReadFilter::Finding
         | ReadFilter::LinksTo(_) => "every_filter_seeks_the_index_its_values_are_bounds_for",
     }
@@ -552,6 +567,7 @@ fn forms_of(filter: ReadFilter) -> Vec<ReadFilter> {
         | ReadFilter::OnDay
         | ReadFilter::FullText
         | ReadFilter::Tag
+        | ReadFilter::TagTree
         | ReadFilter::Finding => vec![filter],
     }
 }
@@ -574,7 +590,7 @@ fn forms_of(filter: ReadFilter) -> Vec<ReadFilter> {
 /// bars claim fills a slot twice.
 #[test]
 fn the_find_bars_cover_every_statement_and_filter_once() {
-    let per_bar: [Vec<FindStatement>; 11] = [
+    let per_bar: [Vec<FindStatement>; 12] = [
         PAGE_BARS.iter().map(|(statement, ..)| *statement).collect(),
         FIELD_BARS
             .iter()
@@ -593,6 +609,7 @@ fn the_find_bars_cover_every_statement_and_filter_once() {
         ],
         vec![FindStatement::PartCount],
         vec![FindStatement::PartPass, FindStatement::ValueCeiling],
+        vec![FindStatement::TagDescendants],
     ];
     let mut slots: Vec<usize> = Vec::new();
     for statements in &per_bar {
@@ -664,6 +681,7 @@ fn the_find_bars_cover_every_statement_and_filter_once() {
             "a_pass_reads_its_keys_values_once_and_only_past_the_ceiling",
             "a_path_page_seeks_the_case_insensitive_index_in_either_direction",
             "a_read_of_targets_seeks_the_class_or_the_path_each_names",
+            "a_tags_descendants_are_one_seek_per_name",
             "every_filter_seeks_the_index_its_values_are_bounds_for",
             "hydration_reads_the_page_rows_by_id_and_each_collection_by_its_ordinal_index",
         ]
@@ -1691,6 +1709,20 @@ fn filter_bars() -> Vec<FilterBar> {
                 .collect(),
         },
         FilterBar {
+            shape: ReadFilter::TagTree,
+            probes: vec![(
+                Predicate::tag("nest"),
+                ReadFilter::TagTree,
+                Seek::Index {
+                    alias: "tu",
+                    table: "document_tags",
+                    access: Access::Index("document_tags_folded_name"),
+                    constraint: "(folded_name>? AND folded_name<?)",
+                    dropped: "document_tags_folded_name",
+                },
+            )],
+        },
+        FilterBar {
             shape: ReadFilter::LinksTo(SuffixKey::Comparison),
             probes: vec![
                 (
@@ -1778,6 +1810,9 @@ fn judge_from_the_place(page: &QueryPlan, shape: ReadFilter, seek: &Seek) {
             Access::Index("documents_path_nocase"),
             "((path,path)>(?,?) AND path<?)".to_string(),
         ),
+        // A tag tree's source seeks each name it merges, where its set seeks
+        // their range.
+        ReadFilter::TagTree => (*access, "(folded_name=? AND (path,path)>(?,?))".to_string()),
         _ => {
             let leading = constraint
                 .strip_suffix(')')
@@ -1789,6 +1824,7 @@ fn judge_from_the_place(page: &QueryPlan, shape: ReadFilter, seek: &Seek) {
     page.assert_no_temp_btree();
     let alias = match shape {
         ReadFilter::Present => "fp",
+        ReadFilter::TagTree => "tg",
         _ => alias,
     };
     let rows = rows_of(page, alias);
@@ -1854,7 +1890,8 @@ fn judge_filter(page: &QueryPlan, seek: &Seek) {
 /// `documents_path` where the root tells spellings apart, and the folded
 /// prefix's range on `documents_path_nocase` where it folds ASCII case; the
 /// resolution part each suffix range the target opens;
-/// the tag part `(name)`; the finding part `(kind, fingerprint)`; and the
+/// the tag part `(name)`, and with the tags nested under it their range of names
+/// too; the finding part `(kind, fingerprint)`; and the
 /// links-to part the link index at each key the named document is named by,
 /// under the shared comparison key on every root. No step of any of these
 /// pages reads a relation end to end.
@@ -1879,8 +1916,8 @@ fn every_filter_seeks_the_index_its_values_are_bounds_for() {
     // One fixture per root: a filter form is compiled on the root its case
     // behaviour belongs to, and a snapshot reads under its store's order.
     let mut roots = [
-        Seeded::under("find-filters", StoredPathOrder::Sensitive),
-        Seeded::under("find-filters-folded", StoredPathOrder::AsciiCaseInsensitive),
+        Seeded::under("find-filters", StoredPathOrder::Sensitive).nesting(),
+        Seeded::under("find-filters-folded", StoredPathOrder::AsciiCaseInsensitive).nesting(),
     ];
     let on = |shape: ReadFilter| match root_of(shape) {
         StoredPathOrder::Sensitive => 0,
@@ -1918,6 +1955,18 @@ fn every_filter_seeks_the_index_its_values_are_bounds_for() {
                     judge_filter(&plan(page), seek);
                     // The set's other arm: the lists and maps under the key,
                     // which hold no value row that need show them.
+                    if *shape == ReadFilter::TagTree {
+                        judge_filter(
+                            &plan(page),
+                            &Seek::Index {
+                                alias: "tn",
+                                table: "document_tags",
+                                access: Access::Index("document_tags_folded_name"),
+                                constraint: "(folded_name=?)",
+                                dropped: "document_tags_folded_name",
+                            },
+                        );
+                    }
                     if *shape == ReadFilter::Present {
                         judge_filter(
                             &plan(page),
@@ -2029,8 +2078,8 @@ fn every_filter_seeks_the_index_its_values_are_bounds_for() {
 #[test]
 fn a_part_ceiling_probe_reads_the_parts_own_seek_and_stops_past_the_ceiling() {
     let roots = [
-        Seeded::under("find-ceiling", StoredPathOrder::Sensitive),
-        Seeded::under("find-ceiling-folded", StoredPathOrder::AsciiCaseInsensitive),
+        Seeded::under("find-ceiling", StoredPathOrder::Sensitive).nesting(),
+        Seeded::under("find-ceiling-folded", StoredPathOrder::AsciiCaseInsensitive).nesting(),
     ];
     let on = |shape: ReadFilter| match root_of(shape) {
         StoredPathOrder::Sensitive => &roots[0],
@@ -2123,9 +2172,16 @@ fn a_part_ceiling_probe_reads_the_parts_own_seek_and_stops_past_the_ceiling() {
             rows_of(&span, "documents").assert_searches("documents");
             let at_fewer = probed(&fewer, &parts);
             assert!(!at_fewer.is_empty(), "{shape:?} was asked nothing");
+            let mut at_more = probed(&more, &parts);
+            // A tag tree is asked past the ceiling too, until it is within a
+            // budget, so the one keeping more is asked again.
+            if shape == ReadFilter::TagTree {
+                at_more.truncate(at_fewer.len() - 1);
+                assert_eq!(at_fewer[..at_more.len()], at_more);
+                continue;
+            }
             assert_eq!(
-                at_fewer,
-                probed(&more, &parts),
+                at_fewer, at_more,
                 "a {shape:?} part's probe grew with what it keeps under {order:?}"
             );
         }

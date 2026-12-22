@@ -147,7 +147,8 @@ pub enum FindStatement {
     /// keep the page's order, where a part beside it was counted within the
     /// ceiling ([`FindStatement::PartCount`]), at that count.
     PartCeiling,
-    /// How many documents a part keeping no page's order keeps, beside a part
+    /// How many documents a part keeping no page's order keeps, or a tag tree
+    /// of few names that does keep it, beside a part
     /// whose source would drive the page: [`FindStatement::PartCeiling`]'s
     /// read, answering the count rather than whether it is within the cap, one
     /// past the cap standing for more. For a page or batch of findings each
@@ -167,9 +168,12 @@ pub enum FindStatement {
     /// The documents a part kept, where only one pass over its key's values
     /// says which ([`crate::ReadFilter::is_found_by_a_pass`]): the distinct
     /// documents among them, read until one past the ceiling a page may be
-    /// driven from. It costs the values the key holds, so a page runs it at
-    /// most once per such part, and only after reading as many documents as the
-    /// ceiling without filling. A count has no order to read on in, so it runs
+    /// driven from. It costs the values the key holds, so each read of a page
+    /// runs it at most once per such part, and only after reading as many
+    /// documents as the ceiling without filling. A repair batch cut inside a
+    /// document reads once more, and where a tag tree kept the first read
+    /// walking past the ceiling, that read weighs and may run the pass again.
+    /// A count has no order to read on in, so it runs
     /// the pass at once where only a pass finds every part that keeps
     /// documents. The documents it hands back drive every statement the request
     /// runs after it.
@@ -177,15 +181,16 @@ pub enum FindStatement {
     /// Whether a key holds few enough values for a [`FindStatement::PartPass`]
     /// over them to cost less than the page expects to pay for reading on: the
     /// pass's own seek, read to one past the values that would pay for. Run at
-    /// most once per part a pass finds, by a page an ordered part's source, or
-    /// its walk, left short past the ceiling.
+    /// most once per part a pass finds by each read of a page an ordered part's
+    /// source, or its walk, left short past the ceiling.
     ValueCeiling,
     /// The greatest document row id: one seek of the row ids' last entry,
     /// which bounds how many documents the vault holds — a deleted document's
     /// id is never reused below it — and so scales the ceiling a part is
-    /// asked against. Read once by a page, the first time a round of its walk
+    /// asked against. Read by a page the first time a round of its walk
     /// leaves it short, or before it counts a part beside an ordered one
-    /// ([`FindStatement::PartCount`]).
+    /// ([`FindStatement::PartCount`]), and once more where the page then tries
+    /// that ordered part's source for a part only a pass finds.
     DocumentSpan,
     /// Whether a key holds few enough null values for a presence part to
     /// drive a page from its source: one seek of
@@ -193,10 +198,16 @@ pub enum FindStatement {
     /// [`crate::NULL_SKIP_CEILING`]. Run once by a page such a part would
     /// drive.
     NullCeiling,
+    /// The distinct folded names of the tags nested under a tag, in name order:
+    /// one seek of `document_tags_folded_name` to each name past the one before,
+    /// so it costs the names it hands back and never the documents carrying them.
+    /// Read to one past the most a source merges beside the tag itself
+    /// ([`crate::MERGED_SOURCE_VALUES`]), once per tag part that includes them.
+    TagDescendants,
 }
 
 /// How many statement shapes [`FindStatement::all`] holds.
-pub const FIND_STATEMENTS: usize = 25;
+pub const FIND_STATEMENTS: usize = 26;
 
 impl FindStatement {
     /// Every statement shape, in slot order.
@@ -231,6 +242,7 @@ impl FindStatement {
             Self::PartCount,
             Self::PartPass,
             Self::ValueCeiling,
+            Self::TagDescendants,
         ]
     }
 
@@ -263,6 +275,7 @@ impl FindStatement {
             Self::PartCount => 22,
             Self::PartPass => 23,
             Self::ValueCeiling => 24,
+            Self::TagDescendants => 25,
         };
         assert!(
             slot < FIND_STATEMENTS,
@@ -457,7 +470,8 @@ pub(crate) fn compose_page(section: &Section<'_>) -> (String, Vec<Value>) {
         | FindStatement::PartPass
         | FindStatement::ValueCeiling
         | FindStatement::DocumentSpan
-        | FindStatement::NullCeiling => {
+        | FindStatement::NullCeiling
+        | FindStatement::TagDescendants => {
             unreachable!("{:?} is not a page section", section.statement)
         }
         FindStatement::PathPage(direction) => {
@@ -784,6 +798,30 @@ fn spelled(direction: PageDirection) -> (&'static str, &'static str, &'static st
 fn id_list(ids: &[i64]) -> Value {
     let listed: Vec<String> = ids.iter().map(i64::to_string).collect();
     Value::Text(format!("[{}]", listed.join(",")))
+}
+
+/// [`FindStatement::TagDescendants`]: the first `rows` distinct names standing
+/// strictly between `above` and `below`.
+pub(crate) fn compose_tag_descendants(
+    above: Value,
+    below: Value,
+    rows: usize,
+) -> (String, Vec<Value>) {
+    let rows = i64::try_from(rows).expect("a ceiling fits i64");
+    (
+        "WITH RECURSIVE nested(name) AS (
+             SELECT (SELECT MIN(tn.folded_name) FROM document_tags AS tn
+                      WHERE tn.folded_name > ?1 AND tn.folded_name < ?2)
+             UNION ALL
+             SELECT (SELECT MIN(tn.folded_name) FROM document_tags AS tn
+                      WHERE tn.folded_name > nested.name AND tn.folded_name < ?2)
+               FROM nested WHERE nested.name IS NOT NULL
+             LIMIT ?3
+         )
+         SELECT name FROM nested WHERE name IS NOT NULL"
+            .to_string(),
+        vec![above, below, Value::Integer(rows)],
+    )
 }
 
 /// [`FindStatement::DocumentSpan`]: the greatest document row id, zero where

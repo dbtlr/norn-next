@@ -969,6 +969,13 @@ impl Beside {
                 ])),
                 &declared,
             );
+            if kept {
+                facts.tags.push(TagFact {
+                    name: format!("kept/{}", at / 3 % 5),
+                    source: TagSource::Body,
+                    span: None,
+                });
+            }
             if draft {
                 facts.tags.push(TagFact {
                     name: "draft".to_string(),
@@ -1082,7 +1089,7 @@ struct Cost {
     sorts: u64,
 }
 
-/// The parts that keep no page's order and are counted beside one that does,
+/// The parts counted beside one that keeps the page's order,
 /// each keeping the notes [`Beside`] names kept, beside the name a failure
 /// gives it. A filter shape that answers
 /// [`ReadFilter::counts_to_a_cap`] and is not path-ordered belongs here.
@@ -1102,6 +1109,8 @@ fn selective_parts() -> Vec<(&'static str, Predicate)> {
             "a membership of seventeen values",
             Predicate::in_any("group", members),
         ),
+        // It keeps the page's order, and is counted beside another part that does.
+        ("a tag and those nested under it", Predicate::tag("kept")),
     ]
 }
 

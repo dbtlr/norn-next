@@ -193,11 +193,19 @@ pub enum Predicate {
         /// The target being resolved.
         target: ResolutionTarget,
     },
-    /// The document carries the tag `name`, with Unicode case folded and
-    /// accents kept: `Work` finds `#work` and `#WORK`.
+    /// The document carries the tag `name` or a tag nested under it: `area`
+    /// finds `#area` and `#Area/Work`, and not `#area51`. Unicode case is folded
+    /// and accents are kept.
     #[non_exhaustive]
     Tag {
         /// The tag, without its `#`.
+        name: String,
+    },
+    /// The document carries the tag `name` itself, compared as `tag` compares
+    /// it: `area` finds `#Area` and not `#area/work`.
+    #[non_exhaustive]
+    TagExact {
+        /// The complete tag, without its `#`.
         name: String,
     },
     /// A finding of `kind` stands over the document.
@@ -325,9 +333,14 @@ impl Predicate {
         Predicate::Resolves { target }
     }
 
-    /// The tag `name` stands on the document.
+    /// The tag `name`, or one nested under it, stands on the document.
     pub fn tag(name: impl Into<String>) -> Self {
         Predicate::Tag { name: name.into() }
+    }
+
+    /// The tag `name` itself stands on the document.
+    pub fn tag_exact(name: impl Into<String>) -> Self {
+        Predicate::TagExact { name: name.into() }
     }
 
     /// A finding of `kind` stands over the document.
@@ -416,6 +429,7 @@ impl fmt::Display for Predicate {
                 write!(f, "{{op: resolves, target: {:?}}}", target.to_string())
             }
             Predicate::Tag { name } => write!(f, "{{op: tag, name: {name:?}}}"),
+            Predicate::TagExact { name } => write!(f, "{{op: tag_exact, name: {name:?}}}"),
             Predicate::HasFinding { kind } => {
                 write!(f, "{{op: has_finding, kind: {:?}}}", kind.as_str())
             }
@@ -530,6 +544,10 @@ mod tests {
                     name: "draft".into(),
                 },
                 r#"{op: tag, name: "draft"}"#,
+            ),
+            (
+                Predicate::tag_exact("draft"),
+                r#"{op: tag_exact, name: "draft"}"#,
             ),
             (
                 Predicate::HasFinding {

@@ -123,7 +123,8 @@ fn filter() -> (String, Value) {
     (
         "All predicates must match. Use the in operator for alternatives and empty columns \
          for paths only. Use starts_with, ends_with or contains for part of a frontmatter \
-         value or list item. Case counts and there are no wildcards. Check isError and structuredContent.unsatisfied. Correct unknown \
+         value or list item. Case counts and there are no wildcards. The tag operator also finds nested tags: area finds \
+         area/work. Use tag_exact for the complete name only. Check isError and structuredContent.unsatisfied. Correct unknown \
          fields even if report.page.rows is empty. Repeat the same find with report.page.next \
          unchanged as after until null. Check report.page.moved before combining pages. \
          Restart without after if the cursor is refused."
@@ -149,7 +150,8 @@ fn repair() -> (String, Value) {
             "Check isError and structuredContent.unsatisfied before trusting validate. \
              Read report.by_kind even when has_errors is false. Set summary false for rows. \
              Choose kinds from the findings. repair_preview writes nothing. Direct repair \
-             replans and writes immediately. The declared threshold admits schema fixes. \
+             replans and writes immediately. tag also selects nested tags; tag_exact \
+             does not. The declared threshold admits schema fixes. \
              The default derived adds unique answers. Use suggested only for guesses you \
              will review. Check report.plan.provenance for skipped findings and advisories. \
              Skipped findings remain unresolved. {APPROVAL} Validate again. For another \
@@ -172,7 +174,8 @@ fn edit() -> (String, Value) {
             "Use edit_preview for text or set_preview for fields. Each writes nothing. \
              Direct edit and set replan and write immediately. For str_replace, old_str \
              must match exactly once. Read the current text and add context if needed. \
-             For set_preview give exactly one of path or where. Check isError before \
+             For set_preview give exactly one of path or where. In where, tag also selects \
+             nested tags and tag_exact only the complete name. Check isError before \
              reading the preview. Neither preview checks for links added or broken by \
              your changes. {APPROVAL} Run validate after applying to check links."
         ),

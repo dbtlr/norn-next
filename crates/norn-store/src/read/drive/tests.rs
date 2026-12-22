@@ -59,6 +59,10 @@ struct Note {
     path: String,
     status: Option<&'static str>,
     tagged: bool,
+    /// The tags nested under `t`, each a number.
+    nested: Vec<usize>,
+    /// The tags nested under `rare`, on the notes a selective part keeps.
+    rare: Vec<usize>,
     /// The dates `day` lists.
     days: Vec<&'static str>,
     links: bool,
@@ -108,6 +112,12 @@ impl Vault {
                     path: format!("{folder}/{:04}.md", at / 3),
                     status: [Some("draft"), Some("done"), None][draw.below(3)],
                     tagged: draw.one_in(3),
+                    nested: (0..draw.below(3)).map(|_| draw.below(3)).collect(),
+                    rare: if chosen {
+                        vec![draw.below(3), draw.below(3)]
+                    } else {
+                        Vec::new()
+                    },
                     days,
                     links: chosen != draw.one_in(20),
                     warnings: draw.below(3),
@@ -338,6 +348,11 @@ fn finding(at: &str, kind: FindingKind) -> FindingFacts {
     }
 }
 
+/// A name of `note`'s own, so the tags holding one are as many as the notes.
+fn at_name(note: &Note) -> String {
+    note.path.trim_end_matches(".md").replace('/', "_")
+}
+
 /// The note as the store takes it.
 fn facts(note: &Note) -> DocumentFacts {
     let text = |text: &str| FrontmatterValue::String(text.to_string());
@@ -350,13 +365,21 @@ fn facts(note: &Note) -> DocumentFacts {
     }
     let mut facts = DocumentFacts::new(path(&note.path), note.path.clone(), "a body\n", 7)
         .with_frontmatter(Some(FrontmatterValue::Map(fields)), &declared());
+    let mut names: Vec<String> = note.nested.iter().map(|at| format!("T/{at}")).collect();
+    names.extend(
+        note.nested
+            .iter()
+            .map(|at| format!("wide/{}{at}", at_name(note))),
+    );
+    names.extend(note.rare.iter().map(|at| format!("rare/{at}")));
     if note.tagged {
-        facts.tags.push(TagFact {
-            name: "t".to_string(),
-            source: TagSource::Body,
-            span: None,
-        });
+        names.push("t".to_string());
     }
+    facts.tags.extend(names.into_iter().map(|name| TagFact {
+        name,
+        source: TagSource::Body,
+        span: None,
+    }));
     if note.links {
         facts.links.push(LinkFact {
             field: None,
@@ -382,7 +405,11 @@ fn ordered_parts() -> Vec<Judged> {
             note.status == Some("draft")
         }),
         (Predicate::has("status"), |note| note.status.is_some()),
-        (Predicate::tag("t"), |note| note.tagged),
+        (Predicate::tag_exact("t"), |note| note.tagged),
+        // Four names, merged.
+        (Predicate::tag("t"), |note| {
+            note.tagged || !note.nested.is_empty()
+        }),
         (Predicate::has_finding(FindingKind::UndeclaredTag), |note| {
             note.warnings > 0
         }),
@@ -437,6 +464,10 @@ fn other_parts() -> Vec<Judged> {
             ),
             |note| note.days.contains(&DAY),
         ),
+        // A tag tree is counted beside an ordered part too: one of a few names,
+        // which it keeps the page's order by, and one of more than a source merges.
+        (Predicate::tag("rare"), |note| !note.rare.is_empty()),
+        (Predicate::tag("wide"), |note| !note.nested.is_empty()),
         (Predicate::matches("body"), |_| true),
         (Predicate::not_equal_to("status", "done"), |note| {
             note.status != Some("done")

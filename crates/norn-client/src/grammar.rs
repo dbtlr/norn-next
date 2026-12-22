@@ -8,7 +8,7 @@
 //!
 //! | Set | Options | Wire value |
 //! | --- | --- | --- |
-//! | [`Filters`] | `--eq`, `--not-eq`, `--where`, `--has`, `--missing`, `--before`, `--after`, `--on`, `--starts-with`, `--ends-with`, `--contains`, `--matches`, `--path`, `--tag`, `--links-to`, `--resolves`, `--has-finding` | `Vec<Predicate>` (a conjunction) |
+//! | [`Filters`] | `--eq`, `--not-eq`, `--where`, `--has`, `--missing`, `--before`, `--after`, `--on`, `--starts-with`, `--ends-with`, `--contains`, `--matches`, `--path`, `--tag`, `--tag-exact`, `--links-to`, `--resolves`, `--has-finding` | `Vec<Predicate>` (a conjunction) |
 //! | [`Projection`] | `--col`, `--all-cols` | `Vec<Column>` |
 //! | [`Order`] | `--sort`, `--desc` | `Option<Sort>` |
 //! | [`Paging`] | `--limit`, `--cursor` | [`PageRequest`] |
@@ -116,9 +116,13 @@ pub(crate) struct Filters {
     /// Require a path matching GLOB.
     #[option]
     pub(crate) path: Vec<String>,
-    /// Require the tag NAME, without its #.
+    /// Require the tag NAME or a tag nested under it, such as NAME/part.
+    /// Omit the #.
     #[option]
     pub(crate) tag: Vec<String>,
+    /// Require the tag NAME itself, not a tag nested under it.
+    #[option(name = "tag-exact")]
+    pub(crate) tag_exact: Vec<String>,
     /// Require a link resolving to the one document TARGET names.
     #[option(name = "links-to")]
     pub(crate) links_to: Vec<String>,
@@ -191,8 +195,10 @@ impl Filters {
             parts.push(Predicate::path(nonempty(glob, "--path GLOB")?));
         }
         for name in &self.tag {
-            let name = name.strip_prefix('#').unwrap_or(name);
-            parts.push(Predicate::tag(nonempty(name, "--tag NAME")?));
+            parts.push(Predicate::tag(tag_name(name, "--tag NAME")?));
+        }
+        for name in &self.tag_exact {
+            parts.push(Predicate::tag_exact(tag_name(name, "--tag-exact NAME")?));
         }
         for target in &self.links_to {
             parts.push(Predicate::links_to(resolution_target(
@@ -236,6 +242,11 @@ fn partial_pair<'a>(pair: &'a str, option: &str) -> Result<(&'a str, &'a str), E
 
 fn field_name<'a>(key: &'a str, option: &str) -> Result<&'a str, Error> {
     nonempty(key, &format!("{option} FIELD"))
+}
+
+/// A tag's name, written with or without its `#`.
+fn tag_name<'a>(name: &'a str, shape: &str) -> Result<&'a str, Error> {
+    nonempty(name.strip_prefix('#').unwrap_or(name), shape)
 }
 
 fn nonempty<'a>(word: &'a str, shape: &str) -> Result<&'a str, Error> {
@@ -583,6 +594,7 @@ pub(crate) mod tests {
             matches: vec![],
             path: vec![],
             tag: vec![],
+            tag_exact: vec![],
             links_to: vec![],
             resolves: vec![],
             has_finding: vec![],
@@ -765,6 +777,7 @@ pub(crate) mod tests {
             matches: words(&["-negated words", "plain"]),
             path: words(&["archive/**"]),
             tag: words(&["#Work", "draft"]),
+            tag_exact: words(&["#Work", "area/"]),
             links_to: words(&["beta"]),
             resolves: words(&["notes/alpha#Intro"]),
             has_finding: words(&["link/broken"]),
@@ -797,6 +810,8 @@ pub(crate) mod tests {
                 Predicate::path("archive/**"),
                 Predicate::tag("Work"),
                 Predicate::tag("draft"),
+                Predicate::tag_exact("Work"),
+                Predicate::tag_exact("area/"),
                 Predicate::links_to(target("beta")),
                 Predicate::resolves(target("notes/alpha#Intro")),
                 Predicate::has_finding(FindingKind::Broken),
@@ -822,8 +837,22 @@ pub(crate) mod tests {
             contains: words(&[word]),
             ..no_filters()
         };
-        let cases: [(Filters, &str); 19] = [
+        let cases: [(Filters, &str); 21] = [
             (starts_with("title"), "--starts-with FIELD:VALUE"),
+            (
+                Filters {
+                    tag: words(&["#"]),
+                    ..no_filters()
+                },
+                "--tag NAME",
+            ),
+            (
+                Filters {
+                    tag_exact: words(&[""]),
+                    ..no_filters()
+                },
+                "--tag-exact NAME",
+            ),
             (ends_with(":x"), "--ends-with FIELD:VALUE"),
             (
                 starts_with("title:"),
