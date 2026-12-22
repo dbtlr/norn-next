@@ -1529,6 +1529,18 @@ fn filtered() -> Vec<(Predicate, ReadFilter)> {
             ),
             ReadFilter::OnDay,
         ),
+        (
+            Predicate::starts_with("status", "op"),
+            ReadFilter::StartsWith(norn_store::PartialText::Written),
+        ),
+        (
+            Predicate::ends_with("status", "en"),
+            ReadFilter::EndsWith(norn_store::PartialText::Written),
+        ),
+        (
+            Predicate::contains("status", "pe"),
+            ReadFilter::Contains(norn_store::PartialText::Written),
+        ),
     ]
 }
 

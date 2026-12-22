@@ -117,6 +117,45 @@ pub enum Predicate {
         /// `YYYY-MM-DD`, or `today`: the host's local day, kept by a cursor.
         day: OnDay,
     },
+    /// One of the values the document holds for `key` starts with `value`, case
+    /// and every character compared as written: nothing in it is a wildcard. A
+    /// key the vault declares a link compares each link's target and fragment,
+    /// without its brackets and display text, and refuses a `value` holding a
+    /// square bracket or a vertical bar; any other key compares its values as
+    /// the vault's index spells them: text as written, and an unquoted number
+    /// or boolean in its normalized spelling (`1.10` as `1.1`, `True` as
+    /// `true`).
+    #[non_exhaustive]
+    StartsWith {
+        /// The frontmatter key.
+        key: String,
+        /// The text, at least one character.
+        #[serde(deserialize_with = "nonempty_text")]
+        #[schemars(length(min = 1))]
+        value: String,
+    },
+    /// One of the values the document holds for `key` ends with `value`, read as
+    /// `starts_with` reads it.
+    #[non_exhaustive]
+    EndsWith {
+        /// The frontmatter key.
+        key: String,
+        /// The text, at least one character.
+        #[serde(deserialize_with = "nonempty_text")]
+        #[schemars(length(min = 1))]
+        value: String,
+    },
+    /// One of the values the document holds for `key` contains `value`, read as
+    /// `starts_with` reads it.
+    #[non_exhaustive]
+    Contains {
+        /// The frontmatter key.
+        key: String,
+        /// The text, at least one character.
+        #[serde(deserialize_with = "nonempty_text")]
+        #[schemars(length(min = 1))]
+        value: String,
+    },
     /// The document matches `query` in full text. This filters; it does not
     /// order. The full-text index compares a word by its first 32768 bytes,
     /// in the index and in the query alike, so two words that share those
@@ -235,6 +274,33 @@ impl Predicate {
         }
     }
 
+    /// A value under `key` starts with `value`, literally.
+    ///
+    /// The read path refuses an empty `value`; this constructor does not, and
+    /// the store refuses one it is handed.
+    pub fn starts_with(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Predicate::StartsWith {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    /// A value under `key` ends with `value`, literally.
+    pub fn ends_with(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Predicate::EndsWith {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    /// A value under `key` contains `value`, literally.
+    pub fn contains(key: impl Into<String>, value: impl Into<String>) -> Self {
+        Predicate::Contains {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
     /// The full text matches `query`.
     pub fn matches(query: impl Into<String>) -> Self {
         Predicate::Matches {
@@ -287,6 +353,24 @@ where
     Ok(values)
 }
 
+/// A partial match's text as the read path takes it: at least one character.
+/// Every text starts with, ends with and contains the empty one, so an empty
+/// part would keep every note holding a value: what `has` says, and more likely
+/// an unset variable than a request. An equality's empty value is a value a note
+/// can hold, so it stays one.
+fn nonempty_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    if text.is_empty() {
+        return Err(D::Error::custom(
+            "a partial match names at least one character; use `has` for any value",
+        ));
+    }
+    Ok(text)
+}
+
 /// A predicate in the wire's own names, for a person reading why a request
 /// matched nothing: its `op` and its fields, each value quoted,
 /// `{op: eq, key: "type", value: "note"}`. The wire carries it as JSON; this
@@ -313,6 +397,15 @@ impl fmt::Display for Predicate {
             }
             Predicate::On { key, day } => {
                 write!(f, "{{op: on, key: {key:?}, day: \"{day}\"}}")
+            }
+            Predicate::StartsWith { key, value } => {
+                write!(f, "{{op: starts_with, key: {key:?}, value: {value:?}}}")
+            }
+            Predicate::EndsWith { key, value } => {
+                write!(f, "{{op: ends_with, key: {key:?}, value: {value:?}}}")
+            }
+            Predicate::Contains { key, value } => {
+                write!(f, "{{op: contains, key: {key:?}, value: {value:?}}}")
             }
             Predicate::Matches { query } => write!(f, "{{op: matches, query: {query:?}}}"),
             Predicate::Path { glob } => write!(f, "{{op: path, glob: {glob:?}}}"),
@@ -399,6 +492,18 @@ mod tests {
                     "2026-12-21".parse::<OnDay>().expect("a calendar day"),
                 ),
                 r#"{op: on, key: "due", day: "2026-12-21"}"#,
+            ),
+            (
+                Predicate::starts_with("tags", "a\"b"),
+                r#"{op: starts_with, key: "tags", value: "a\"b"}"#,
+            ),
+            (
+                Predicate::ends_with("tags", "%"),
+                r#"{op: ends_with, key: "tags", value: "%"}"#,
+            ),
+            (
+                Predicate::contains("tags", "_"),
+                r#"{op: contains, key: "tags", value: "_"}"#,
             ),
             (
                 Predicate::Matches { query: "q".into() },

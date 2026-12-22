@@ -1961,6 +1961,9 @@ mod schema {
                     "before",
                     "after",
                     "on",
+                    "starts_with",
+                    "ends_with",
+                    "contains",
                     "matches",
                     "path",
                     "links_to",
@@ -1985,6 +1988,17 @@ mod schema {
                 Some(1),
                 "the in branch advertises a membership in no value: {schema}"
             );
+            for op in ["starts_with", "ends_with", "contains"] {
+                assert_eq!(
+                    property_names(&branch(op)),
+                    ["op", "key", "value"].into_iter().collect()
+                );
+                assert_eq!(
+                    branch(op)["properties"]["value"]["minLength"].as_u64(),
+                    Some(1),
+                    "the {op} branch advertises an empty text"
+                );
+            }
             for op in ["links_to", "resolves"] {
                 assert_eq!(
                     branch(op)["properties"]["target"]["$ref"].as_str(),
@@ -3524,6 +3538,9 @@ mod round_trip {
             Predicate::before("due", "2026-01-01"),
             Predicate::after("due", "2026-01-01"),
             Predicate::on("due", norn_wire::OnDay::Today),
+            Predicate::starts_with("tags", "release:"),
+            Predicate::ends_with("tags", ":docs"),
+            Predicate::contains("tags", "%"),
             Predicate::matches("norn NEAR vault"),
             Predicate::path("docs/**"),
             Predicate::links_to(target("glossary#Design")),
@@ -7809,6 +7826,27 @@ mod round_trip {
                     refused.contains(day) && refused.contains("write a real date as YYYY-MM-DD"),
                     "{refused}"
                 );
+            }
+        }
+        // a_partial_match_part_carries_its_text_and_refuses_an_empty_one
+        {
+            for (op, part) in [
+                ("starts_with", Predicate::starts_with("tags", "50%_:é")),
+                ("ends_with", Predicate::ends_with("tags", "50%_:é")),
+                ("contains", Predicate::contains("tags", "50%_:é")),
+            ] {
+                let spelled = format!(r#"{{"op":"{op}","key":"tags","value":"50%_:é"}}"#);
+                assert_eq!(wire(&part), spelled);
+                assert_eq!(
+                    serde_json::from_str::<Predicate>(&spelled).expect("a partial match"),
+                    part
+                );
+                let refused = serde_json::from_str::<Predicate>(&format!(
+                    r#"{{"op":"{op}","key":"tags","value":""}}"#
+                ))
+                .expect_err("an empty text")
+                .to_string();
+                assert!(refused.contains("at least one character"), "{refused}");
             }
         }
         // a_membership_part_refuses_bytes_that_name_no_value

@@ -191,8 +191,10 @@ field rule does. Empty text, an empty list or map, `false`, `0` and the text
 that start with a hyphen, as in `--status=-draft`.
 
 Command and global options take precedence. Use `--eq tag:work` for a field
-named `tag`, `--eq on:VALUE` for a field named `on` and `--eq fields:x` for
-the reserved name `fields`. Use `--where` for names containing a colon. Only `--where` reads brackets as a list.
+named `tag`, `--eq on:VALUE` for a field named `on`, `--eq contains:x` for a
+field named `contains` (likewise `starts-with` and `ends-with`) and
+`--eq fields:x` for the reserved name `fields`. Use `--where` for names
+containing a colon. Only `--where` reads brackets as a list.
 For `set` and `repair`, use explicit filters such as `--eq` and `--where`.
 
 On a field the schema declares as a link (`type: link`), name the link bare or
@@ -214,6 +216,37 @@ link, such as `[[beta` or an empty value, is refused with
 `vault/unreadable-bound` (exit 2); `--where` refuses `[[beta` first, as a
 malformed list (also exit 2). Text fields and undeclared fields compare
 the value literally, so `beta` and `[[beta]]` stay different there.
+
+Use `--starts-with`, `--ends-with` and `--contains` to match part of a
+frontmatter value, as `FIELD:VALUE`:
+
+```sh
+norn --vault notes find --starts-with tags:release:
+norn --vault notes find --ends-with 'title:(draft)'
+norn --vault notes count --contains title:50% --by status
+```
+
+The value splits at the first colon, so the first example finds items of `tags`
+that begin `release:`. A list matches when any one item does, and the note is
+listed once. Upper and lower case differ, and every character matches itself:
+`%`, `_`, `*`, `?`, `[` and `\` are not wildcards. Text and dates match as the
+note writes them. An unquoted number or boolean matches in its normalized
+spelling: `version: 1.10` is read as `1.1` and `done: True` as `true`, so
+`--starts-with version:1.10` misses that note. Quote the value in the note, as
+in `version: "1.10"`, to keep its spelling. A note without the field, or with
+it null, never matches. An empty value exits 2, because every value contains it; use
+`--has FIELD` for any value.
+
+On a field declared `type: link`, these read the link's target and its
+`#heading`, without the brackets or display text: `--starts-with project:be`
+finds `[[beta|B]]` and `[[beta#Plan]]`, and `--ends-with project:beta` finds
+`[[projects/beta]]`. A value holding `[`, `]` or `|` is refused with
+`vault/unreadable-bound` (exit 2). A value in the note that is not a link never
+matches.
+
+These filters read frontmatter only. `--matches` finds whole words in a note's
+body, or words by how they begin with `--matches 'harb*'`. No filter finds the
+middle or the end of a word there.
 
 Use `--on FIELD:YYYY-MM-DD` to list the notes with a date in a field on one
 calendar day. The date can have any time of day, or none:

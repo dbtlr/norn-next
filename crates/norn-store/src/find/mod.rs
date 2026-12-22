@@ -212,8 +212,8 @@ use crate::error::{self, StoreError};
 use crate::fields::ContentModel;
 use crate::read::{
     Compared, DateComparison, Driver, FieldOrder, Filter, KeyPlace, Lookups, PageRefusal, Paged,
-    Part, PathPart, Ran, ReadFilter, ReadStatement, Report, ResolvesPart, Settled, page_limit,
-    predicate_key,
+    Part, PathPart, Ran, Reach, ReadFilter, ReadStatement, Report, ResolvesPart, Settled,
+    page_limit, predicate_key,
 };
 use crate::store::Snapshot;
 use crate::validate::ValidateWork;
@@ -228,7 +228,7 @@ pub(crate) use statement::{
     compose_candidate_suffixes, compose_class_head, compose_class_total, compose_document_span,
     compose_documents, compose_finding_candidates, compose_finding_classes, compose_known_key,
     compose_link_targets, compose_match_probe, compose_offset_spellings, compose_universe,
-    path_list,
+    path_list, path_page_reach,
 };
 pub use statement::{FIND_STATEMENTS, FindStatement, Nested, PageDirection};
 use statement::{Section, SectionStart, compose_page};
@@ -1236,5 +1236,21 @@ impl Paged for FindPages<'_> {
 
     fn resumed(&self, section: &FindSection, bound: &FindPosition) -> FindSection {
         FindSection::resumed(section.statement, bound)
+    }
+
+    fn place(&self, row: &PagedKey) -> FindPosition {
+        row.key.position()
+    }
+
+    fn reach(&self, section: &FindSection) -> Reach {
+        let descending = matches!(
+            section.statement,
+            FindStatement::PathPage(PageDirection::Descending)
+        );
+        path_page_reach(
+            section.path.as_deref(),
+            self.compiled.filters.iter().filter_map(Filter::path_part),
+            descending,
+        )
     }
 }

@@ -86,7 +86,7 @@ fn with_lab<'a>(command: &'a str, args: &'a [&'a str], tail: &'a [&'a str]) -> V
 #[test]
 fn every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared() {
     let (fixture, served, port, _bearer) = lab_host("opt-filters");
-    let cases: [(&[&str], &[&str]); 14] = [
+    let cases: [(&[&str], &[&str]); 17] = [
         (
             &["--eq", "status:draft"],
             &["archive/gamma.md", "projects/alpha.md"],
@@ -107,6 +107,12 @@ fn every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared() {
         (&["--before", "due:2026-02-01"], &["projects/alpha.md"]),
         (&["--after", "due:2026-02-01"], &["projects/beta.md"]),
         (&["--on", "due:2026-03-01"], &["projects/beta.md"]),
+        (&["--starts-with", "tags:wo"], &["projects/alpha.md"]),
+        (&["--ends-with", "status:ne"], &["projects/beta.md"]),
+        (
+            &["--contains", "status:raf"],
+            &["archive/gamma.md", "projects/alpha.md"],
+        ),
         (&["--matches", "release"], &["projects/alpha.md"]),
         (&["--path", "archive/**"], &["archive/gamma.md"]),
         (&["--tag", "work"], &["projects/alpha.md"]),
@@ -1122,6 +1128,9 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("before", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
     ("after", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
     ("on", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("starts-with", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("ends-with", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
+    ("contains", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
     ("matches", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
     ("path", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),
     ("tag", &["every_shared_filter_option_narrows_the_answer_and_the_grammar_is_shared"]),

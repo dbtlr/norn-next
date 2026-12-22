@@ -103,7 +103,10 @@
 //!   a key with no typed order are one seek on it, and an equality's or a
 //!   membership's documents stand in the answer's path order at each value, so
 //!   a page they drive seeks its documents from where it resumes. The dates
-//!   written on one day are a few ranges of it on any key, declared or not.
+//!   written on one day are a few ranges of it on any key, declared or not. The
+//!   values starting with a text are one range of it, and a suffix or a substring
+//!   reads the key's whole range, since no index holds a value by its end or its
+//!   middle.
 //! - `document_fields_typed` holds the rows that carry a typed value, by
 //!   `(key, typed, path COLLATE NOCASE, path)`: the same parts on a key with a
 //!   typed order seek it, and it is the set a pin clears, so the clear reads
@@ -130,7 +133,8 @@
 //!   folded, path COLLATE NOCASE, path)`: an equality, an inequality and a
 //!   membership on a tag key or a link key are one seek of it, its documents
 //!   in the answer's path order at each fold, and the folds a pin clears are
-//!   read off it.
+//!   read off it. A prefix, a suffix and a substring of a link read it as those
+//!   of any other value read the raw index.
 
 use crate::fields::FieldContainer;
 

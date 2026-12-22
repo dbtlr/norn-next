@@ -12,8 +12,8 @@ use norn_store::{
     BlockFact, CandidateFact, Change, ClassKey, ContentModel, DerivationCounters, DocumentFacts,
     DocumentPath, EmittedPlan, FieldMatch, FieldOrder, FindingFacts, FrontmatterValue, GetPlan,
     GetWork, HeadingFact, IncrementOutcome, IncrementProvenance, LinkAnchor, LinkFact, LinkFamily,
-    OffsetSpelling, PathKey, Provenance, ReadFilter, Request, Span, Store, StoredFacts,
-    StoredPathOrder, SuffixKey, TagFact, TagSource, TypedOrder, suffix_probe,
+    OffsetSpelling, PartialText, PathKey, Provenance, ReadFilter, Request, Span, Store,
+    StoredFacts, StoredPathOrder, SuffixKey, TagFact, TagSource, TypedOrder, suffix_probe,
 };
 use norn_testkit::counters::CounterSnapshot;
 use norn_testkit::explain::StatementReads;
@@ -414,6 +414,18 @@ pub fn driving_parts() -> Vec<(ReadFilter, Predicate)> {
             Predicate::links_to(target("a")),
         ),
         (ReadFilter::OnDay, on_the_day()),
+        (
+            ReadFilter::StartsWith(PartialText::Written),
+            Predicate::starts_with("noted", "ye"),
+        ),
+        (
+            ReadFilter::EndsWith(PartialText::Written),
+            Predicate::ends_with("noted", "es"),
+        ),
+        (
+            ReadFilter::Contains(PartialText::Written),
+            Predicate::contains("noted", "e"),
+        ),
     ]
 }
 
@@ -545,7 +557,8 @@ pub fn conjoined_parts(kind: FindingKind) -> Vec<Predicate> {
 /// admitting every [`matched_by_every_part`] document, beside the shape of the
 /// part that drives it: an equality, a membership, a tag, a presence, a
 /// finding of `kind`, which the caller stands over each, a range, a
-/// full-text match and a day, which keep their documents in no page's order; an
+/// full-text match, a day, a prefix, a suffix and a substring, which keep their
+/// documents in no page's order; an
 /// equality beside a
 /// tag, a full-text match and a range, each of which matches the documents
 /// the equality does; and a tag beside an inequality that excludes none of
@@ -572,6 +585,18 @@ pub fn drained_parts(kind: FindingKind) -> Vec<(ReadFilter, Vec<Predicate>)> {
         ),
         (ReadFilter::FullText, vec![Predicate::matches("body")]),
         (ReadFilter::OnDay, vec![on_the_day()]),
+        (
+            ReadFilter::StartsWith(PartialText::Written),
+            vec![Predicate::starts_with("status", "op")],
+        ),
+        (
+            ReadFilter::EndsWith(PartialText::Written),
+            vec![Predicate::ends_with("status", "en")],
+        ),
+        (
+            ReadFilter::Contains(PartialText::Written),
+            vec![Predicate::contains("status", "pe")],
+        ),
         (
             ReadFilter::Equal(FieldMatch::RAW),
             vec![

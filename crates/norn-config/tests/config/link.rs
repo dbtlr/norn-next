@@ -1,7 +1,9 @@
 //! The `link` field type: which strings read as a link, and the one equality
 //! key link values compare by.
 
-use norn_config::schema::typed::requested_link_key;
+use norn_config::schema::typed::{
+    link_key, requested_link_end, requested_link_key, requested_link_start, requested_link_text,
+};
 use norn_config::schema::{
     Breach, CaseFold, FieldType, RuleFinding, TypedValue, VaultSchema, VaultSchemaError,
 };
@@ -282,4 +284,72 @@ rules:
     assert!(!selects("[[alpha#Plan]]"));
     assert!(!selects("[[Alpha]]"));
     assert!(!selects("alpha"));
+}
+
+/// **A partial match reads the text inside a link's brackets**, its target
+/// and its fragment, without its display text. Each case names a text, and
+/// the links of a known list whose key starts with it, ends with it and holds
+/// it.
+#[test]
+fn a_partial_text_is_compared_inside_the_links_brackets() {
+    let links = [
+        "[[beta|B]]",
+        "[[projects/beta]]",
+        "[[beta#Plan]]",
+        "[[#Plan]]",
+        "[[Été%_]]",
+    ];
+    let keys = links.map(|link| link_key(link).expect("a link"));
+    let kept = |test: &dyn Fn(&str) -> bool| -> Vec<&str> {
+        links
+            .iter()
+            .zip(&keys)
+            .filter(|(_, key)| test(key))
+            .map(|(link, _)| *link)
+            .collect()
+    };
+    for (text, starts, ends, holds) in [
+        (
+            "be",
+            &["[[beta|B]]", "[[beta#Plan]]"][..],
+            &[][..],
+            &["[[beta|B]]", "[[projects/beta]]", "[[beta#Plan]]"][..],
+        ),
+        (
+            "beta",
+            &["[[beta|B]]", "[[beta#Plan]]"],
+            &["[[beta|B]]", "[[projects/beta]]"],
+            &["[[beta|B]]", "[[projects/beta]]", "[[beta#Plan]]"],
+        ),
+        (
+            "#Plan",
+            &["[[#Plan]]"],
+            &["[[beta#Plan]]", "[[#Plan]]"],
+            &["[[beta#Plan]]", "[[#Plan]]"],
+        ),
+        ("B", &[], &[], &[]),
+        ("%_", &[], &["[[Été%_]]"], &["[[Été%_]]"]),
+        ("é", &[], &[], &["[[Été%_]]"]),
+    ] {
+        let (start, end, held) = (
+            requested_link_start(text).expect("a start"),
+            requested_link_end(text).expect("an end"),
+            requested_link_text(text).expect("a text"),
+        );
+        assert_eq!(kept(&|key| key.starts_with(&start)), starts, "{text}");
+        assert_eq!(kept(&|key| key.ends_with(&end)), ends, "{text}");
+        assert_eq!(kept(&|key| key.contains(&held)), holds, "{text}");
+    }
+}
+
+/// A bracket and the `|` before display text stand in no link's target, so a
+/// text holding one could match nothing and is refused, as a half-written
+/// link is under an equality.
+#[test]
+fn a_partial_text_no_link_target_can_hold_is_refused() {
+    for text in ["", "[[be", "ta]]", "[[beta]]", "be[", "]", "beta|B", "|"] {
+        assert_eq!(requested_link_start(text), None, "`{text}`");
+        assert_eq!(requested_link_end(text), None, "`{text}`");
+        assert_eq!(requested_link_text(text), None, "`{text}`");
+    }
 }

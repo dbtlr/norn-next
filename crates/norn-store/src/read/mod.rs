@@ -149,6 +149,29 @@ impl FieldOrder {
     }
 }
 
+/// The text a partial match compares: a value's own, or a link's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PartialText {
+    /// The canonical text, as written, whatever type the key is declared.
+    Written,
+    /// The comparison key of a value under a key declared `link`, which drops
+    /// its display text; a value that is no link has none, and never matches.
+    Link,
+}
+
+impl PartialText {
+    /// Every text a partial match compares: the forms its bar probes.
+    pub const ALL: [PartialText; 2] = [PartialText::Written, PartialText::Link];
+
+    /// The column holding this text.
+    pub(crate) fn column(self) -> &'static str {
+        match self {
+            PartialText::Written => "raw",
+            PartialText::Link => "folded",
+        }
+    }
+}
+
 /// How an equality, an inequality or a membership part reads a key's values:
 /// the column it compares a value in, and whether the key's declared shape
 /// decides which of the values the key holds are its values.
@@ -350,7 +373,8 @@ pub enum PageRefusal {
     /// A value a comparing part names — an equality, an inequality, a
     /// membership or a `before`/`after` bound — on a key declared with a typed
     /// order does not read as that type, so it names no place in the key's
-    /// order.
+    /// order; or a partial match names no text, or on a key declared `link` one
+    /// that stands in no link.
     UnreadableBound { key: String, value: String },
     /// The declaration the request was compiled under was read from a schema
     /// other than the one the snapshot pins, so its typed orders are not the

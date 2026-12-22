@@ -421,6 +421,33 @@ pub fn requested_link_key(value: &str) -> Option<String> {
     link_key(&format!("[[{value}]]"))
 }
 
+/// What a link's key starts with where the text inside its brackets starts with
+/// `text`, or nothing where no link's could ([`requested_link_text`]).
+pub fn requested_link_start(text: &str) -> Option<String> {
+    requested_link_text(text).map(|text| format!("[[{text}"))
+}
+
+/// What a link's key ends with where the text inside its brackets ends with
+/// `text`, or nothing where no link's could ([`requested_link_text`]).
+pub fn requested_link_end(text: &str) -> Option<String> {
+    requested_link_text(text).map(|text| format!("{text}]]"))
+}
+
+/// What a link's key holds where the text inside its brackets holds `text`, or
+/// nothing where no link's could.
+///
+/// That text is the link's target and its fragment, as [`link_key`] writes
+/// them: a key drops display text, and an equality compares the fragment, so
+/// a text an equality matches whole matches here too. A caller's text holding
+/// a bracket or a `|` is refused rather than read as part of a link, as
+/// [`requested_link_key`] refuses a half-written one: a `|` starts display
+/// text, and a bracket is nearly always a link's own. A target can hold one,
+/// as `[[a[b]]` links to `a[b`, and is then matched only by the text around
+/// it. A key's own brackets therefore never stand inside a match.
+pub fn requested_link_text(text: &str) -> Option<String> {
+    (!text.is_empty() && !text.contains(['[', ']', '|'])).then(|| text.to_string())
+}
+
 /// Whether `raw` holds a wikilink anywhere in it, an embed included: the
 /// text layer parses one link or more out of it ([`link_key`] reads a string
 /// that is exactly one).

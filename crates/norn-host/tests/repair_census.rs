@@ -51,12 +51,12 @@
 //!   read of the pinned declaration and the changeset it commits are in the
 //!   record too.
 //!
-//! What the record does not reach is a conjunction of two document parts: the
-//! census narrows by one part at a time. A page of one is the text of the part
-//! that drives it with one more test, but choosing that part may run a
-//! statement no single part does, the count of a part beside one that keeps
-//! the page's order (`FindStatement::PartCount`), whose plan the store's own
-//! drive tests hold.
+//! What the record does not reach is every conjunction of two document parts:
+//! the census narrows by one part at a time, but for one substring beside an
+//! equality. A page of two is the text of the part that drives it with one more
+//! test, but choosing that part may run a statement no single part does, the
+//! count of a part beside one that keeps the page's order
+//! (`FindStatement::PartCount`), whose plan the store's own drive tests hold.
 //!
 //! **The record is held to what it claims to reach.** The shapes it narrows by
 //! are compared with the store's enumeration, and the drives it arranges each
@@ -100,8 +100,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use norn_store::{
-    FieldMatch, FieldOrder, MERGED_SOURCE_VALUES, ReadFilter, RepairAdvisoryStatement, Store,
-    StoredPathOrder, SuffixKey, induced_failure,
+    FieldMatch, FieldOrder, MERGED_SOURCE_VALUES, PartialText, ReadFilter, RepairAdvisoryStatement,
+    Store, StoredPathOrder, SuffixKey, induced_failure,
 };
 use norn_testkit::explain::{Access, PlanRow, QueryPlan};
 use norn_testkit::process::Sandbox;
@@ -208,6 +208,11 @@ const KEPT: [(Reach, usize, &str); 3] = [
     (Reach::PastCeiling, PARTED, "forty"),
 ];
 
+/// How many `p/` documents hold the word `passed` in `zz_w`: a page of findings
+/// is driven from what a pass found only where that is no more findings than
+/// the ceiling, and these hold sixteen.
+const PASSED: usize = 4;
+
 /// The day every `n/` document's `zz_d` is written on.
 const NOISE_DAY: &str = "2026-12-01";
 
@@ -231,7 +236,10 @@ fn parted_name(at: usize) -> String {
 /// `zz_d` a time on [`NOISE_DAY`], the tag `census`, the key `noted`, the word `noiseword` and a link to
 /// `t/noise`; [`PARTED`] tasks under `p/`, each with `zz_n` its own name,
 /// `zz_r` counting down from `r99`, and for each row of [`KEPT`] that keeps
-/// it, that row's day among `zz_d`'s, that row's word and a link to that row's target; and the targets.
+/// it, that row's day among `zz_d`'s, that row's word among `zz_w`'s and in its
+/// body and a link to that row's target, the first two holding `zz_two` as well
+/// and the first [`PASSED`] the word `passed` in `zz_w`;
+/// and the targets.
 fn arranged_documents() -> Vec<(String, String)> {
     let task = |fields: &str, body: &str| {
         format!("---\ntype: task\n{fields}---\nSee [[nowhere-a]] and [[nowhere-b]]. {body}\n")
@@ -256,6 +264,12 @@ fn arranged_documents() -> Vec<(String, String)> {
             .filter(|(_, kept, _)| at < *kept)
             .map(|(_, _, word)| format!("{word}word [[zz-repair/t/{word}]]"))
             .collect();
+        let words: Vec<&str> = KEPT
+            .iter()
+            .filter(|(_, kept, _)| at < *kept)
+            .map(|(_, _, word)| *word)
+            .chain((at < PASSED).then_some("passed"))
+            .collect();
         let days: Vec<String> = KEPT
             .iter()
             .enumerate()
@@ -266,10 +280,12 @@ fn arranged_documents() -> Vec<(String, String)> {
             format!("p/{}.md", parted_name(at)),
             task(
                 &format!(
-                    "zz_n: {}\nzz_r: r{:02}\nzz_d: [{}]\n",
+                    "zz_n: {}\nzz_r: r{:02}\nzz_d: [{}]\nzz_w: [{}]\n{}",
                     parted_name(at),
                     99 - at,
-                    days.join(", ")
+                    days.join(", "),
+                    words.join(", "),
+                    if at < 2 { "zz_two: two\n" } else { "" }
                 ),
                 &body.join(" "),
             ),
@@ -823,6 +839,13 @@ fn every_part() -> (Vec<Part>, [usize; 2]) {
         },
     ];
     for (row, (reach, kept, word)) in KEPT.into_iter().enumerate() {
+        // Forty documents hold `zz_w`, past the ceiling, so no count takes a
+        // suffix or a substring of it to keep few.
+        let (key, end) = match reach {
+            Reach::FirstCount => ("zz_two", "wo"),
+            Reach::RoundsThenMatched => ("zz_w", "assed"),
+            _ => ("zz_w", &word[1..]),
+        };
         parts.extend([
             Part {
                 shape: ReadFilter::Before(FieldOrder::Raw),
@@ -854,6 +877,21 @@ fn every_part() -> (Vec<Part>, [usize; 2]) {
                 part: Predicate::on("zz_d", day(&parted_day(row))),
                 reach,
             },
+            Part {
+                shape: ReadFilter::StartsWith(PartialText::Written),
+                part: Predicate::starts_with("zz_w", word),
+                reach,
+            },
+            Part {
+                shape: ReadFilter::EndsWith(PartialText::Written),
+                part: Predicate::ends_with(key, end),
+                reach,
+            },
+            Part {
+                shape: ReadFilter::Contains(PartialText::Written),
+                part: Predicate::contains(key, end),
+                reach,
+            },
         ]);
     }
     parts.extend(
@@ -876,6 +914,18 @@ fn every_part() -> (Vec<Part>, [usize; 2]) {
                 Predicate::in_any("zz_m", listed(noise_name, wide, NOISE)),
             ),
             (ReadFilter::OnDay, Predicate::on("zz_d", day(NOISE_DAY))),
+            (
+                ReadFilter::StartsWith(PartialText::Written),
+                Predicate::starts_with("zz_m", "n"),
+            ),
+            (
+                ReadFilter::EndsWith(PartialText::Written),
+                Predicate::ends_with("noted", "yes"),
+            ),
+            (
+                ReadFilter::Contains(PartialText::Written),
+                Predicate::contains("zz_m", "n"),
+            ),
         ]
         .map(|(shape, part)| Part {
             shape,
@@ -1051,6 +1101,13 @@ fn repairs_over_every_arm(host: &attach::ServingHost, address: &VaultAddress) ->
         repairing(ApplyMode::Preview)
             .with_rule("hubs")
             .with_predicates([Predicate::path(format!("{FOLDER}**"))]),
+        // A pass weighed against the part whose source would drive the batch.
+        repairing(ApplyMode::Preview)
+            .with_limit(1)
+            .with_predicates([
+                Predicate::equal_to("type", "task"),
+                Predicate::contains("zz_w", "ighteen"),
+            ]),
     ] {
         repair(params);
     }
@@ -1258,10 +1315,16 @@ fn census(plans: &[QueryPlan]) -> Vec<String> {
 ///   than the cap it was asked at, which is never past the ceiling, so each
 ///   sort holds at most the findings of that many documents past the batch's
 ///   place.
-/// - **A part's count** (`FindStatement::PartCeiling`, NORN-393). The count
+/// - **A part's count** (`FindStatement::PartCeiling`, NORN-393, and
+///   `FindStatement::PartCount`, NORN-752). The count
 ///   reads the distinct documents among its part's own seek, and the
 ///   `DISTINCT` b-tree holds each document once, the subquery's `LIMIT`
-///   stopping the read at most one document past the cap.
+///   stopping the read at most one document past the cap. A batch counts
+///   those documents' findings, each by a seek at its document's path.
+/// - **A pass over a key's values** (`FindStatement::PartPass`). The pass
+///   reads the values of the one key a suffix or a substring names off their
+///   index, and its `DISTINCT` b-tree holds each document it kept once, the
+///   `LIMIT` stopping the read one document past the ceiling.
 /// - **A summary a document part drives.** The summary
 ///   (`ValidateStatement::Summary` and its rule form) reads the documents a
 ///   part matched by row id and seeks their findings, so its `GROUP BY` is
@@ -1303,7 +1366,18 @@ fn admitted_sort(plan: &QueryPlan, normalized_sql: &str, sort: &PlanRow) -> Opti
         .any(|row| row.detail == "SEARCH dv USING INTEGER PRIMARY KEY (rowid=?)");
     let a_summary = opens_with("SELECT f.kind, f.severity, COUNT(*)")
         || opens_with("SELECT fr.kind, fr.severity, COUNT(*)");
-    let a_count = opens_with("SELECT count(*) <=");
+    let a_count = opens_with("SELECT count(*) <=")
+        || opens_with("SELECT count(*) FROM (SELECT DISTINCT ")
+        || opens_with("SELECT count(*) FROM (SELECT 1 FROM (SELECT DISTINCT ");
+    let a_pass = opens_with("SELECT DISTINCT fx.document AS document FROM document_fields AS fx")
+        && plan.rows().iter().any(|row| {
+            row.searches() == Some("fx")
+                && matches!(
+                    (row.index(), row.constraint()),
+                    (Some("document_fields_raw"), Some("(key=? AND raw>?)"))
+                        | (Some("document_fields_folded"), Some("(key=? AND folded>?)"))
+                )
+        });
     let a_class_head = opens_with("SELECT dr.id, dr.path FROM (");
     let a_suffix_head =
         opens_with("SELECT j.key, m.value FROM json_each(?1) AS j CROSS JOIN json_each((");
@@ -1323,6 +1397,7 @@ fn admitted_sort(plan: &QueryPlan, normalized_sql: &str, sort: &PlanRow) -> Opti
             Some("a page the documents a part matched drive")
         }
         "USE TEMP B-TREE FOR DISTINCT" if a_count => Some("a part's count"),
+        "USE TEMP B-TREE FOR DISTINCT" if a_pass => Some("a pass over a key's values"),
         "USE TEMP B-TREE FOR GROUP BY" if matched && a_summary => {
             Some("a summary a document part drives")
         }
@@ -1337,6 +1412,8 @@ const COUNT_ONLY_RUN: &str =
     "SEARCH dl USING INDEX documents_admitted_suffix_key (admitting_segments=?)";
 const CHANGE_FEED_SEARCH: &str = "SEARCH documents USING INDEX documents_change_feed (path>?)";
 const PATH_SEARCH: &str = "SEARCH documents USING INDEX documents_path (path>?)";
+const PASS_SEARCH: &str = "SEARCH fx USING COVERING INDEX document_fields_raw (key=? AND raw>?)";
+const PASS_BY_DOCUMENT: &str = "SEARCH fx USING PRIMARY KEY (document=? AND key=?)";
 const SOURCE_CO_ROUTINE: &str = "CO-ROUTINE dv";
 const MATCHED_SEARCH: &str = "SEARCH dv USING INTEGER PRIMARY KEY (rowid=?)";
 
@@ -1351,6 +1428,11 @@ const CLASS_HEAD: &str = "SELECT dr.id, dr.path FROM (x";
 const COUNT: &str = "SELECT count(*) <= ?1 FROM (x";
 const PAGE: &str = "SELECT f.id, f.kind, f.severity, f.path, f.x FROM t";
 const SUMMARY: &str = "SELECT f.kind, f.severity, COUNT(*) FROM t";
+const PASS: &str = "SELECT DISTINCT fx.document AS document FROM document_fields AS fx WHERE x";
+const FINDINGS_COUNT: &str =
+    "SELECT count(*) FROM (SELECT 1 FROM (SELECT DISTINCT fv.document AS document FROM t))";
+const ROWS_COUNT: &str = "SELECT count(*) FROM (SELECT 1 FROM t)";
+const PART_COUNT: &str = "SELECT count(*) FROM (SELECT DISTINCT fv.document FROM t)";
 const OTHER: &str = "SELECT a, b FROM t";
 
 /// One constructed input to [`admitted_sort`]: the admission the row guards,
@@ -1391,6 +1473,31 @@ fn admitted_sort_refuses_the_shape_outside_each_admission() {
             Some("a class's head"),
         ),
         ("count", COUNT, NONE, DISTINCT, Some("a part's count")),
+        (
+            "pass",
+            PASS,
+            &[PASS_SEARCH],
+            DISTINCT,
+            Some("a pass over a key's values"),
+        ),
+        (
+            "count of a part",
+            PART_COUNT,
+            NONE,
+            DISTINCT,
+            Some("a part's count"),
+        ),
+        (
+            "count of a part's findings",
+            FINDINGS_COUNT,
+            NONE,
+            DISTINCT,
+            Some("a part's count"),
+        ),
+        ("count of findings: list", ROWS_COUNT, NONE, DISTINCT, None),
+        ("pass: seek", PASS, &[PASS_BY_DOCUMENT], DISTINCT, None),
+        ("pass: select list", OTHER, &[PASS_SEARCH], DISTINCT, None),
+        ("pass: sort detail", PASS, &[PASS_SEARCH], ORDER_BY, None),
         (
             "written links",
             OTHER,

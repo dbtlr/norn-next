@@ -7,15 +7,15 @@ use norn_db::rusqlite::types::Value;
 use norn_wire::{OnDay, Pattern, Predicate, RequestPart, Unsatisfied, fold_tag};
 
 use super::advisory::{Compared, DateComparison};
-use super::filter::{Filter, PathPart, ReadFilter};
+use super::filter::{Filter, Found, PathPart, ReadFilter};
 use super::naming::Naming;
 use super::run::StatementFailure;
 use super::{
-    FieldMatch, FieldOrder, IN_VALUES_CEILING, Lookups, MatchedColumn, PageRefusal, Ran, ReadBound,
-    suggest,
+    FieldMatch, FieldOrder, IN_VALUES_CEILING, Lookups, MatchedColumn, PageRefusal, PartialText,
+    Ran, ReadBound, suggest,
 };
 use crate::error::{self, StoreError};
-use crate::fields::ContentModel;
+use crate::fields::{ContentModel, TextPlace};
 use crate::find::{
     FindStatement, compose_bare_directory, compose_known_key, compose_match_probe, compose_universe,
 };
@@ -270,6 +270,7 @@ impl Snapshot {
                 shape,
                 values,
                 members: Vec::new(),
+                found: Found::default(),
             }))
         };
         // The order a key's values compare under, and a request's value as a
@@ -372,6 +373,7 @@ impl Snapshot {
                         .chain(reading_values(key))
                         .collect(),
                     members,
+                    found: Found::default(),
                 }))
             }
             Predicate::Has { key, .. } => filter(ReadFilter::Present, vec![text(key)]),
@@ -393,6 +395,27 @@ impl Snapshot {
                     part: RequestPart::unknown("`today`, which the host reads as a day"),
                 }),
             },
+            Predicate::StartsWith { key, value, .. } => {
+                let (compared, text) = partial_text(key, TextPlace::Start, value, declared)?;
+                filter(
+                    ReadFilter::StartsWith(compared),
+                    super::filter::starts_with_values(key, text),
+                )
+            }
+            Predicate::EndsWith { key, value, .. } => {
+                let (compared, text) = partial_text(key, TextPlace::End, value, declared)?;
+                filter(
+                    ReadFilter::EndsWith(compared),
+                    super::filter::ends_with_values(key, text),
+                )
+            }
+            Predicate::Contains { key, value, .. } => {
+                let (compared, held) = partial_text(key, TextPlace::Anywhere, value, declared)?;
+                filter(
+                    ReadFilter::Contains(compared),
+                    vec![text(key), Value::Text(held)],
+                )
+            }
             // A query the engine parses can still hold no word — a quoted run
             // of punctuation, or every phrase of an `AND`, `OR`, `NOT` or
             // `NEAR` alike — which FTS5 reads as a phrase of no token, so the
@@ -570,10 +593,37 @@ fn query_problem(problem: &norn_db::rusqlite::Error) -> Option<String> {
     }
 }
 
+/// The text a partial match of `text` at `place` compares under `key`, and
+/// which of a value's texts it compares it in: under a key declared `link`, the
+/// link as the host's reading spells the piece, refused where no link could
+/// hold it; and under any other key, whatever type it is declared, `text` in the
+/// value as written. An empty text, which the wire refuses on read, is refused.
+fn partial_text(
+    key: &str,
+    place: TextPlace,
+    text: &str,
+    declared: &ContentModel,
+) -> Result<(PartialText, String), PageRefusal> {
+    let read = if text.is_empty() {
+        None
+    } else if declared.is_link(key) {
+        declared
+            .partial_link(key, place, text)
+            .map(|text| (PartialText::Link, text))
+    } else {
+        Some((PartialText::Written, text.to_string()))
+    };
+    read.ok_or_else(|| PageRefusal::UnreadableBound {
+        key: key.to_string(),
+        value: text.to_string(),
+    })
+}
+
 /// The comparison `predicate` makes over a key with a dated order, naming the
 /// spellings of the values it compares the key's dates against, or `None`
 /// where it compares no value against a dated key. A day part compares the
-/// days as written and applies no offset, so it assumes none.
+/// days as written and applies no offset, so it assumes none, and a partial
+/// match compares text.
 ///
 /// Called on a part that compiled, so every value it names reads as a date.
 fn date_comparison(predicate: &Predicate, declared: &ContentModel) -> Option<DateComparison> {
@@ -603,7 +653,10 @@ pub(crate) fn predicate_key(predicate: &Predicate) -> Option<&str> {
         | Predicate::Missing { key, .. }
         | Predicate::Before { key, .. }
         | Predicate::After { key, .. }
-        | Predicate::On { key, .. } => Some(key),
+        | Predicate::On { key, .. }
+        | Predicate::StartsWith { key, .. }
+        | Predicate::EndsWith { key, .. }
+        | Predicate::Contains { key, .. } => Some(key),
         _ => None,
     }
 }

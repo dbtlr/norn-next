@@ -8,7 +8,7 @@
 //!
 //! | Set | Options | Wire value |
 //! | --- | --- | --- |
-//! | [`Filters`] | `--eq`, `--not-eq`, `--where`, `--has`, `--missing`, `--before`, `--after`, `--on`, `--matches`, `--path`, `--tag`, `--links-to`, `--resolves`, `--has-finding` | `Vec<Predicate>` (a conjunction) |
+//! | [`Filters`] | `--eq`, `--not-eq`, `--where`, `--has`, `--missing`, `--before`, `--after`, `--on`, `--starts-with`, `--ends-with`, `--contains`, `--matches`, `--path`, `--tag`, `--links-to`, `--resolves`, `--has-finding` | `Vec<Predicate>` (a conjunction) |
 //! | [`Projection`] | `--col`, `--all-cols` | `Vec<Column>` |
 //! | [`Order`] | `--sort`, `--desc` | `Option<Sort>` |
 //! | [`Paging`] | `--limit`, `--cursor` | [`PageRequest`] |
@@ -40,8 +40,8 @@ use super::usage;
 
 pub(crate) const FIELD_FLAG_HELP: &str = "Use --FIELD VALUE for literal equality. \
     Both --type note and --type=note mean --eq type:note. Command and global options \
-    take precedence. Use --eq tag:work for a field named tag, and --eq on:VALUE \
-    for one named on. An unknown field \
+    take precedence. Use --eq tag:work for a field named tag, --eq on:VALUE \
+    for one named on, and --eq contains:VALUE for one named contains. An unknown field \
     makes the request unsatisfied (exit 3).";
 
 /// Only the four reads accept free field names. Loom offers an undeclared
@@ -98,6 +98,17 @@ pub(crate) struct Filters {
     /// FIELD:today.
     #[option]
     pub(crate) on: Vec<String>,
+    /// Require a FIELD value or list item that starts with VALUE, as
+    /// FIELD:VALUE. Case counts, and no character is a wildcard.
+    #[option(name = "starts-with")]
+    pub(crate) starts_with: Vec<String>,
+    /// Require a FIELD value or list item that ends with VALUE, as FIELD:VALUE.
+    #[option(name = "ends-with")]
+    pub(crate) ends_with: Vec<String>,
+    /// Require a FIELD value or list item that contains VALUE, as FIELD:VALUE.
+    /// Use --matches to search body text.
+    #[option]
+    pub(crate) contains: Vec<String>,
     /// Require a full-text match for QUERY. Quote a hyphenated term as
     /// --matches='"-draft"'.
     #[option]
@@ -161,6 +172,18 @@ impl Filters {
                 .map_err(|problem| usage(format!("{problem}.")))?;
             parts.push(Predicate::on(key, day));
         }
+        for pair in &self.starts_with {
+            let (key, value) = partial_pair(pair, "--starts-with")?;
+            parts.push(Predicate::starts_with(key, value));
+        }
+        for pair in &self.ends_with {
+            let (key, value) = partial_pair(pair, "--ends-with")?;
+            parts.push(Predicate::ends_with(key, value));
+        }
+        for pair in &self.contains {
+            let (key, value) = partial_pair(pair, "--contains")?;
+            parts.push(Predicate::contains(key, value));
+        }
         for query in &self.matches {
             parts.push(Predicate::matches(nonempty(query, "--matches QUERY")?));
         }
@@ -196,6 +219,19 @@ fn field_pair<'a>(pair: &'a str, option: &str) -> Result<(&'a str, &'a str), Err
     pair.split_once(':')
         .filter(|(key, _)| !key.is_empty())
         .ok_or_else(|| usage(format!("Use {option} FIELD:VALUE.")))
+}
+
+/// [`field_pair`] for a partial match, whose value may not be empty: every
+/// value starts with, ends with and contains the empty text, so an unset shell
+/// variable would select every note holding the field.
+fn partial_pair<'a>(pair: &'a str, option: &str) -> Result<(&'a str, &'a str), Error> {
+    let (key, value) = field_pair(pair, option)?;
+    if value.is_empty() {
+        return Err(usage(format!(
+            "Supply text to match: {option} FIELD:VALUE. Use --has FIELD for any value."
+        )));
+    }
+    Ok((key, value))
 }
 
 fn field_name<'a>(key: &'a str, option: &str) -> Result<&'a str, Error> {
@@ -541,6 +577,9 @@ pub(crate) mod tests {
             before: vec![],
             after: vec![],
             on: vec![],
+            starts_with: vec![],
+            ends_with: vec![],
+            contains: vec![],
             matches: vec![],
             path: vec![],
             tag: vec![],
@@ -720,6 +759,9 @@ pub(crate) mod tests {
             before: words(&["due:2026-01-01"]),
             after: words(&["due:2025-01-01"]),
             on: words(&["due:2026-12-21", "start:today", "on:2028-02-29"]),
+            starts_with: words(&["tags:release:", "starts-with:-x"]),
+            ends_with: words(&["title: draft "]),
+            contains: words(&["title:50%_[a]", "tags:a", "tags:b"]),
             matches: words(&["-negated words", "plain"]),
             path: words(&["archive/**"]),
             tag: words(&["#Work", "draft"]),
@@ -744,6 +786,12 @@ pub(crate) mod tests {
                 Predicate::on("due", "2026-12-21".parse::<OnDay>().unwrap()),
                 Predicate::on("start", OnDay::Today),
                 Predicate::on("on", "2028-02-29".parse::<OnDay>().unwrap()),
+                Predicate::starts_with("tags", "release:"),
+                Predicate::starts_with("starts-with", "-x"),
+                Predicate::ends_with("title", " draft "),
+                Predicate::contains("title", "50%_[a]"),
+                Predicate::contains("tags", "a"),
+                Predicate::contains("tags", "b"),
                 Predicate::matches("-negated words"),
                 Predicate::matches("plain"),
                 Predicate::path("archive/**"),
@@ -762,7 +810,30 @@ pub(crate) mod tests {
             on: words(&[word]),
             ..no_filters()
         };
-        let cases: [(Filters, &str); 14] = [
+        let starts_with = |word: &str| Filters {
+            starts_with: words(&[word]),
+            ..no_filters()
+        };
+        let ends_with = |word: &str| Filters {
+            ends_with: words(&[word]),
+            ..no_filters()
+        };
+        let contains = |word: &str| Filters {
+            contains: words(&[word]),
+            ..no_filters()
+        };
+        let cases: [(Filters, &str); 19] = [
+            (starts_with("title"), "--starts-with FIELD:VALUE"),
+            (ends_with(":x"), "--ends-with FIELD:VALUE"),
+            (
+                starts_with("title:"),
+                "text to match: --starts-with FIELD:VALUE",
+            ),
+            (
+                ends_with("title:"),
+                "text to match: --ends-with FIELD:VALUE",
+            ),
+            (contains("title:"), "text to match: --contains FIELD:VALUE"),
             (on("due"), "--on FIELD:YYYY-MM-DD"),
             (on(":today"), "--on FIELD:today"),
             (on("due:"), "write a real date as YYYY-MM-DD"),
