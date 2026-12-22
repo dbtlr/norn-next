@@ -100,7 +100,7 @@ fn named_count_reads_one_page_through_the_verified_host() {
         0,
     )
     .stdout_text();
-    for value in ["draft", "(absent)", "\"null\""] {
+    for value in ["draft", "(missing)", "\"null\""] {
         assert!(human.contains(value), "{human}");
     }
     assert_eq!(served.terminate().0.code(), Some(0));
@@ -138,7 +138,8 @@ fn where_count_matches_a_native_conjunction_in_one_dispatch() {
     let expected = native();
     assert_eq!(
         expected["report"]["rows"],
-        json!([{"group":["draft"], "count":1}, {"group":["review"], "count":1}])
+        json!([{"group":[{"kind":"value", "value":"draft"}], "count":1},
+            {"group":[{"kind":"value", "value":"review"}], "count":1}])
     );
     #[cfg(feature = "counters")]
     let before = counted::counters(port, &bearer);
@@ -195,7 +196,7 @@ fn quoted_where_and_eq_match_literal_brackets_in_native_and_mcp() {
     let expected = native();
     assert_eq!(
         expected["report"]["rows"],
-        json!([{"group":["[draft]"], "count":1}])
+        json!([{"group":[{"kind":"value", "value":"[draft]"}], "count":1}])
     );
 
     let mcp = support::exchange_with(
@@ -567,7 +568,7 @@ fn serve_and_count_follow_the_settings_symlink_before_its_parent() {
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
         answer["report"]["rows"],
-        json!([{"group":["draft"],"count":1}])
+        json!([{"group":[{"kind":"value","value":"draft"}],"count":1}])
     );
     assert_eq!(served.terminate().0.code(), Some(0));
 }

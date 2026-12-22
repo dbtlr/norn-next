@@ -465,7 +465,7 @@ mod tests {
             Reading::new("epoch", 1, None, None),
             CursorKey::tally(
                 [norn_wire::GroupKey::field("status")],
-                [Some(after.to_string())],
+                [norn_wire::GroupEntry::value(after)],
             ),
         )
     }

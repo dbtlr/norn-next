@@ -87,7 +87,7 @@ pub enum Unsatisfied {
         did_you_mean: Vec<String>,
     },
     /// A count grouped by a field key the vault's field universe does not
-    /// hold, so every document's member for that key is `null`.
+    /// hold, so every document's member for that key is `missing`.
     #[non_exhaustive]
     UnknownGroupKey {
         /// The key the request named.

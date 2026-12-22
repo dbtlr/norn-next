@@ -19,15 +19,23 @@
 //! groups**: the tallies of a page can sum past the documents the conjunction
 //! matches.
 //!
-//! **`null` is a readable document holding no scalar value under the key**:
-//! the key missing, a map, an empty sequence, a sequence of nulls, and — under
-//! a key the declaration gives a typed order — no value that reads as the
-//! declared type. A document holding any value under the key is in that
-//! value's group and not in `null`'s.
+//! **A readable document holding no value to group by stands in one of two
+//! special groups** ([`GroupEntry`]). It is **missing** where it omits the key
+//! or holds null at it, which is what a `missing` part keeps. The test of one
+//! document for a held key is spelled once for the two; a part read as a set
+//! spells the same rule over the key's own rows. It has **no usable value** where it holds the
+//! key as anything else: a map, an empty sequence, a sequence of only nulls,
+//! sequences and maps, and — under a key the declaration gives a typed order —
+//! no value that reads as the declared type. A document holding any value
+//! under the key is in that value's group and in neither of these. **A tag
+//! grouping has only the missing group**, a document with no tag from any
+//! source: an empty `tags` list beside a tag in the body carries a tag, and
+//! beside none is no different from an omitted one.
 //!
-//! **Broken content is unknown, never absent.** A broken document belongs to
-//! no field or tag group, including `null` in any tuple position. Ungrouped
-//! counts include it when their predicates require only its path or nothing.
+//! **Broken content is unknown, never missing.** A broken document belongs to
+//! no field or tag group, a special one included, in any tuple position.
+//! Ungrouped counts include it when their predicates require only its path or
+//! nothing.
 //!
 //! **A key with a typed order groups by typed equality.** Where the
 //! declaration gives the key a typed order, a group is the values sharing one
@@ -50,8 +58,8 @@
 //! paging, and a tally's agreement with a find of its labels, hold tally by
 //! tally.
 //!
-//! **Tallies are ordered by the tuple, ascending, with `null` first in each
-//! member.** A page holds at most the request's bound of them; the cursor the
+//! **Tallies are ordered by the tuple, ascending, with missing first in each
+//! member, then no usable value, then the values.** A page holds at most the request's bound of them; the cursor the
 //! next page continues is the last tally's labels, and a continuation reads a
 //! typed member's position back as its label's typed sort key — which is the
 //! group's, because the typed key is a function of the raw value under the
@@ -61,10 +69,11 @@
 //!
 //! # Source aggregation and retained results
 //!
-//! Tallies with a null leading member come from a document walk, probing for
-//! absence under that key. Valued tallies use the leading value index or the
+//! Tallies whose leading member is no value come from one document walk, which
+//! probes for a value under that key and tells the two special groups apart
+//! where there is none. Valued tallies use the leading value index or the
 //! matched documents. The shared adaptive page drive bounds single-key valued
-//! windows and chooses a keeping filter at doubling budgets. A null section
+//! windows and chooses a keeping filter at doubling budgets. That walk
 //! costs the smallest keeping filter's seek, or a document walk without one.
 //!
 //! Multi-key aggregation cannot stream arbitrary tuple order from a per-key
@@ -108,12 +117,12 @@ mod results;
 mod statement;
 pub(crate) use results::CountResults;
 pub use results::{COUNT_RESULT_STATEMENTS, CountResultStatement, CountRetentionPolicy};
-use results::{CountOrigin, CountSource, CountTime, RetainPage, TallyPage};
+use results::{CountOrigin, CountSource, CountTime, Order, RetainPage, TallyPage};
 
 use norn_db::EmittedPlan;
 use norn_wire::{
-    AnswerAdvisory, CountParams, CountReport, Cursor, CursorKey, GroupKey, Moved, Page, PagedRows,
-    RequestPart, Tally, Unsatisfied, fold_tag,
+    AnswerAdvisory, CountParams, CountReport, Cursor, CursorKey, GroupEntry, GroupKey, Moved, Page,
+    PagedRows, RequestPart, Tally, Unsatisfied,
 };
 
 use crate::error::{self, StoreError};
@@ -497,7 +506,7 @@ impl Snapshot {
     }
 
     /// Judge the cursor a count continues: where it resumes — each member's
-    /// sort key, `None` for `null` — and what moved since.
+    /// entry, a value as its sort key — and what moved since.
     ///
     /// A cursor minted under other keys than `by`, or the same keys in another
     /// order, is refused naming both groupings: its tuple is a position among
@@ -505,7 +514,7 @@ impl Snapshot {
     /// find's is, under the grouping's order: typed where some member groups
     /// under a typed order. Its tuple is read back member by member, a typed
     /// member's label as its typed sort key, and a tuple of another width, or
-    /// a label that is no place in its member's order, names no position here.
+    /// an entry that is no place in its member's order, names no position here.
     fn judge_tally(
         &self,
         cursor: &Cursor,
@@ -514,7 +523,7 @@ impl Snapshot {
         order: Option<FieldOrder>,
         declared: &ContentModel,
         lookups: &mut Lookups,
-    ) -> Result<(Vec<Option<String>>, Vec<Moved>), PageRefusal> {
+    ) -> Result<(Vec<GroupEntry>, Vec<Moved>), PageRefusal> {
         let not_taken = || PageRefusal::cursor_not_taken(cursor, PagedRows::Tally);
         let CursorKey::Tally {
             by: minted, group, ..
@@ -535,13 +544,12 @@ impl Snapshot {
         let at = members
             .iter()
             .zip(group)
-            .map(|(member, label)| match label {
-                None => Ok(None),
-                Some(label) => sort_key(member, label, declared)
-                    .map(Some)
-                    .ok_or_else(not_taken),
+            .map(|(member, entry)| {
+                Order::of(member, declared)
+                    .place(entry)
+                    .ok_or_else(not_taken)
             })
-            .collect::<Result<Vec<Option<String>>, PageRefusal>>()?;
+            .collect::<Result<Vec<GroupEntry>, PageRefusal>>()?;
         Ok((at, moved))
     }
 
@@ -556,7 +564,7 @@ impl Snapshot {
         members: &[Member<'_>],
         conjunction: &Conjunction,
         limit: usize,
-        at: Option<&[Option<String>]>,
+        at: Option<&[GroupEntry]>,
         lookups: &mut Lookups,
         work: &mut CountWork,
     ) -> Result<(Vec<Tally>, Option<Tally>), StoreError> {
@@ -580,7 +588,7 @@ impl Snapshot {
             .into_iter()
             .map(|(statement, after)| CountSection {
                 statement,
-                after: after.map(<[Option<String>]>::to_vec),
+                after: after.map(<[GroupEntry]>::to_vec),
                 past: None,
             })
             .collect();
@@ -612,55 +620,59 @@ impl Snapshot {
         Ok((page.rows, page.next))
     }
 
-    /// Run one tally statement over a grouping `width` members wide.
+    /// Run one tally statement grouping by `members`: a row per tally, each
+    /// member's entry and then the count.
     fn read_tallies(
         &self,
         record: &mut Vec<Ran>,
         section: Ran,
         members: &[Member<'_>],
     ) -> Result<Vec<Tally>, StoreError> {
-        let width = members.len();
-        // A `null`-lead section selects no leading member: the tuple's first
-        // member is `null` on every row it answers.
-        let (lead_null, selected) = match section.statement {
-            ReadStatement::Count(CountStatement::NullLead(_)) => (true, width - 1),
-            ReadStatement::Count(CountStatement::ValuedLead(_)) => (false, width),
-            ReadStatement::Count(CountStatement::Total)
-            | ReadStatement::Count(CountStatement::ValuedWindow(_))
-            | ReadStatement::Find(_)
-            | ReadStatement::Validate(_)
-            | ReadStatement::Describe(_)
-            | ReadStatement::Search(_)
-            | ReadStatement::Get(_)
-            | ReadStatement::Resolution(_)
-            | ReadStatement::HeldLinks(_)
-            | ReadStatement::StemRarity
-            | ReadStatement::StemPostings
-            | ReadStatement::CandidateDocument
-            | ReadStatement::Moved(_)
-            | ReadStatement::HeldFrontmatter(_)
-            | ReadStatement::RepairAdvisory(_)
-            | ReadStatement::CountResult(_) => (false, 0),
-        };
         self.run_statement(record, section, |row| {
-            let mut group: Vec<Option<String>> = Vec::with_capacity(width);
-            if lead_null {
-                group.push(None);
-            }
-            // The selected columns are the members after the ones the
-            // section leaves `null`.
-            for (column, member) in members[width - selected..].iter().enumerate() {
-                group.push(member.shape.read_label(row.get(column)?));
-            }
-            let count: i64 = row.get(selected)?;
+            let group = members
+                .iter()
+                .enumerate()
+                .map(|(column, member)| member.shape.read_entry(row, column))
+                .collect::<Result<Vec<GroupEntry>, _>>()?;
+            let count: i64 = row.get(members.len())?;
             Ok(Tally::new(group, u64::try_from(count).unwrap_or_default()))
         })
         .map_err(|problem| error::sql("reading a page of tallies", problem))
     }
 
+    /// Run the unvalued section of a grouping by one key, whose one row is how
+    /// many documents hold no value and how many of those have no usable one:
+    /// the two special tallies past `after`, each where a document is in it.
+    fn read_special_tallies(
+        &self,
+        record: &mut Vec<Ran>,
+        section: Ran,
+        after: Option<&GroupEntry>,
+    ) -> Result<Vec<Tally>, StoreError> {
+        let (unvalued, unusable) = self
+            .run_statement(record, section, |row| {
+                Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?))
+            })
+            .map_err(|problem| error::sql("reading a count's special tallies", problem))?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        // The section is read only from before its second group, so a set
+        // position stands at its first.
+        let missing = after
+            .is_none()
+            .then(|| (GroupEntry::missing(), unvalued.saturating_sub(unusable)));
+        Ok(missing
+            .into_iter()
+            .chain([(GroupEntry::no_usable_value(), unusable)])
+            .filter(|(_, count)| *count > 0)
+            .map(|(entry, count)| Tally::new([entry], count))
+            .collect())
+    }
+
     /// The members `by` groups by, each read under the order the declaration
     /// gives its key, with a field key outside the field universe reported —
-    /// its member still groups, and every document's member for it is `null`.
+    /// its member still groups, and every document's member for it is missing.
     /// A tag member is never unknown.
     fn members<'a>(
         &self,
@@ -697,52 +709,44 @@ impl Snapshot {
     }
 }
 
-/// The sort key a group labelled `label` stands at under `member`'s order: the
-/// label's typed sort key under a typed order, which is `None` where the label
-/// does not read as the type; a tag label's fold, so every spelling of a tag
-/// names its one group; and the label itself otherwise.
-fn sort_key(member: &Member<'_>, label: &str, declared: &ContentModel) -> Option<String> {
-    match (member.shape, member.key) {
-        (GroupMember::Field(FieldOrder::Typed), Some(key)) => declared
-            .typed_order(key)
-            .and_then(|order| order.sort_key(label)),
-        (GroupMember::Tag, _) => Some(fold_tag(label)),
-        _ => Some(label.to_string()),
-    }
-}
-
 /// The sections a page reads from `at` on, in order, each with the position
 /// it resumes after.
 ///
 /// A count grouped by nothing is one tally, which a continuation has already
-/// passed. A grouped count reads its `null`-lead section, then its valued
-/// section. A position whose leading member is `null` stands in the `null`
-/// section, resuming at its trailing members — where there are none, the
-/// section's one tally is the position itself, and the section is passed. A
-/// position whose leading member holds a value stands in the valued section.
+/// passed. A grouped count reads its unvalued section, then its valued
+/// section. A position whose leading member is no value stands in the unvalued
+/// section, resuming there unless the section holds no tally past it: under
+/// one key, the group with no usable value is its last, and a tag's missing
+/// group its only one. A position whose leading member is a value stands in
+/// the valued section.
 fn sections<'a>(
     members: &[Member<'_>],
-    at: Option<&'a [Option<String>]>,
-) -> Vec<(CountStatement, Option<&'a [Option<String>]>)> {
+    at: Option<&'a [GroupEntry]>,
+) -> Vec<(CountStatement, Option<&'a [GroupEntry]>)> {
     let Some(lead) = members.first() else {
         return match at {
             None => vec![(CountStatement::Total, None)],
             Some(_) => Vec::new(),
         };
     };
-    let null = CountStatement::NullLead(lead.shape);
+    let unvalued = CountStatement::UnvaluedLead(lead.shape);
     let valued = CountStatement::ValuedLead(lead.shape);
     match at {
-        None => vec![(null, None), (valued, None)],
-        Some(at) if at.first().is_some_and(Option::is_none) => {
+        None => vec![(unvalued, None), (valued, None)],
+        Some(at) if at.first().is_some_and(|lead| lead.as_value().is_some()) => {
+            vec![(valued, Some(at))]
+        }
+        Some(at) => {
+            let passed = members.len() == 1
+                && (lead.shape == GroupMember::Tag
+                    || matches!(at.first(), Some(GroupEntry::NoUsableValue {})));
             let mut sections = Vec::new();
-            if members.len() > 1 {
-                sections.push((null, Some(&at[1..])));
+            if !passed {
+                sections.push((unvalued, Some(at)));
             }
             sections.push((valued, None));
             sections
         }
-        Some(at) => vec![(valued, Some(at))],
     }
 }
 
@@ -750,7 +754,7 @@ fn sections<'a>(
 #[derive(Clone)]
 struct CountSection {
     statement: CountStatement,
-    after: Option<Vec<Option<String>>>,
+    after: Option<Vec<GroupEntry>>,
     past: Option<String>,
 }
 
@@ -758,7 +762,7 @@ struct CountSection {
 /// order. Its walk budgets the leading index's value rows, before any part
 /// tests them: a window ends at one leading sort key, reads every row at it,
 /// and resumes past that whole group, so no tally or label is split between
-/// rounds. Trailing members stay within the leading group's window. A null
+/// rounds. Trailing members stay within the leading group's window. An unvalued
 /// section has no leading value to seek: it asks for a small keeping part
 /// to drive its document probes, even where the valued section walks.
 struct CountPages<'a> {
@@ -780,9 +784,8 @@ impl Paged for CountPages<'_> {
         until: Option<&String>,
         rows: usize,
     ) -> Result<Vec<Tally>, StoreError> {
-        let driver = if matches!(section.statement, CountStatement::NullLead(_))
-            && driver == Driver::Walked
-        {
+        let unvalued = matches!(section.statement, CountStatement::UnvaluedLead(_));
+        let driver = if unvalued && driver == Driver::Walked {
             let parts: Vec<&Filter> = self.filters.iter().collect();
             snapshot.matched_driver(&parts, rows, record)?
         } else {
@@ -801,6 +804,12 @@ impl Paged for CountPages<'_> {
         });
         let read = Ran::new(section.statement, composed)
             .narrowed_by(self.filters.iter().map(Filter::shape).collect());
+        if unvalued && self.members.len() == 1 {
+            let after = section.after.as_ref().and_then(|after| after.first());
+            let mut tallies = snapshot.read_special_tallies(record, read, after)?;
+            tallies.truncate(rows);
+            return Ok(tallies);
+        }
         snapshot.read_tallies(record, read, self.members)
     }
 

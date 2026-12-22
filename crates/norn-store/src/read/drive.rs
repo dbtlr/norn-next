@@ -68,7 +68,7 @@
 //! seek reaches documents the part then rejects, and is only ever taken to
 //! keep more than it does.
 //!
-//! A section with no order to walk — a count's `null` section — asks the
+//! A section with no order to walk — a count's unvalued section — asks the
 //! keeping parts at doubling caps instead ([`Snapshot::matched_driver`]),
 //! from the page's scale to the document span. Its probes cost about the
 //! smallest part's seek per part asked, and a part fitting the cap drives;
@@ -186,7 +186,7 @@ pub(crate) trait Paged {
     /// At most `rows` of `section`'s rows, driven by `driver`, and where
     /// `until` names one, none past it in the page's order: the walk's
     /// window, which only a walked read is given. A section with no order to
-    /// walk may choose a matched driver when given `Walked`: a count's `null`
+    /// walk may choose a matched driver when given `Walked`: a count's unvalued
     /// section asks the keeping parts at doubling caps instead of walking.
     fn read(
         &self,
@@ -203,7 +203,7 @@ pub(crate) trait Paged {
     /// of its row `offset` rows past the section's,
     /// and the earliest of those in the page's order — or `None` where no arm
     /// holds more than `offset` past it, or the section has no order to walk,
-    /// as a count's `null` section does: its `read` may choose a matched driver.
+    /// as a count's unvalued section does: its `read` may choose a matched driver.
     fn window(
         &self,
         snapshot: &Snapshot,

@@ -1,11 +1,11 @@
 //! `count`: how many documents match, grouped by the keys a request names.
 //!
-//! **The grouping tuple has one spelling.** A group member for which the
-//! document carries no scalar value — and, under a key the vault declares with
-//! a typed order, no scalar that reads as that type — is `null`, on the row and
-//! in the cursor key alike, and [`Tally::cursor_key`] is the one function that
-//! turns the row into the key, so the two cannot drift into two orders sharing
-//! a name.
+//! **The grouping tuple has one spelling.** Each member is a tagged
+//! [`GroupEntry`] — a value, a missing one, or one that is present and gives
+//! nothing to group by — on the row and in the cursor key alike, so the two
+//! cannot drift into two orders sharing a name. The tag is what
+//! keeps a value whose text is empty, `null` or a special group's name apart
+//! from the special groups.
 //!
 //! **A tally counts documents, and one document may stand in several
 //! groups.** A key holding a set groups the document once per element, and a
@@ -64,6 +64,61 @@ impl GroupKey {
     }
 }
 
+/// What a document holds under one key of a grouping.
+///
+/// On the wire an entry is an object tagged `kind`:
+/// `{"kind":"value","value":"draft"}`, `{"kind":"missing"}`,
+/// `{"kind":"no_usable_value"}`. Every text is a value, the empty text and
+/// `null` spelled as text among them. Entries are ordered as they are listed
+/// here: missing, then no usable value, then the values.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum GroupEntry {
+    /// The document omits the field or holds null at it, which are the
+    /// readable documents a `missing` predicate on the field matches. Under a
+    /// tag grouping, the document carries no tag.
+    Missing {},
+    /// The document holds the field, and not as null, with nothing in it to
+    /// group by: an empty list, a map, a list holding only nulls, lists and
+    /// maps, or, under a field declared with a typed order, no value that
+    /// reads as that type. A tag grouping has none.
+    NoUsableValue {},
+    /// A value the document holds.
+    #[non_exhaustive]
+    Value {
+        /// The value's text, which labels the group.
+        value: String,
+    },
+}
+
+impl GroupEntry {
+    /// The document omits the field or holds null at it.
+    pub const fn missing() -> Self {
+        GroupEntry::Missing {}
+    }
+
+    /// The document holds the field with nothing in it to group by.
+    pub const fn no_usable_value() -> Self {
+        GroupEntry::NoUsableValue {}
+    }
+
+    /// The value labelled `value`.
+    pub fn value(value: impl Into<String>) -> Self {
+        GroupEntry::Value {
+            value: value.into(),
+        }
+    }
+
+    /// The value's text, and `None` for an entry that is no value.
+    pub fn as_value(&self) -> Option<&str> {
+        match self {
+            GroupEntry::Value { value } => Some(value),
+            GroupEntry::Missing {} | GroupEntry::NoUsableValue {} => None,
+        }
+    }
+}
+
 /// One group and how many documents are in it.
 ///
 /// Under a key the vault declares with a typed order, a group is the values
@@ -75,18 +130,15 @@ impl GroupKey {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct Tally {
-    /// One value per group key the request named, in the request's own order,
-    /// and `null` where the document carries no scalar value for that key —
-    /// or, under a key declared with a typed order, no scalar that reads as
-    /// that type.
-    pub group: Vec<Option<String>>,
+    /// One entry per group key the request named, in the request's own order.
+    pub group: Vec<GroupEntry>,
     /// How many documents are in the group.
     pub count: u64,
 }
 
 impl Tally {
     /// The `count` of documents in `group`.
-    pub fn new(group: impl IntoIterator<Item = Option<String>>, count: u64) -> Self {
+    pub fn new(group: impl IntoIterator<Item = GroupEntry>, count: u64) -> Self {
         Tally {
             group: group.into_iter().collect(),
             count,
@@ -97,10 +149,8 @@ impl Tally {
     ///
     /// The destructuring carries no wildcard, so a field added to a tally does
     /// not compile until this says what the order stops at. The grouping tuple
-    /// is spelled one way on the row and in the key alike — a member for which
-    /// the document carries no scalar value, or under a key declared with a
-    /// typed order none that reads as that type, is `null` in both — so a
-    /// continuation names the position the page actually reached.
+    /// is spelled one way on the row and in the key alike, so a continuation
+    /// names the position the page actually reached.
     pub fn cursor_key(&self, by: &[GroupKey]) -> CursorKey {
         let Tally { group, count: _ } = self;
         CursorKey::tally(by.iter().cloned(), group.clone())

@@ -55,6 +55,8 @@ pub(super) fn command(client: Client) -> Command<Count, ValueResult<Shown<CountR
             "{SELECT_HELP} {FILTER_HELP} {FIELD_FLAG_HELP} \
             Use --by tag for vault tags and --by field:tag \
             for a frontmatter field named tag. A document can occur in several groups. \
+            (missing) counts documents without the field or with it null, as --missing does. \
+            (no usable value) counts those holding only something else, such as an empty list. \
             Omit --by for the total. Use --cursor to request the next page."
         ))
         .examples([
@@ -110,7 +112,7 @@ fn human(shown: &Shown<CountReport>, ctx: &ViewContext) -> Result<String, Error>
                 Column::new("group")
                     .header(label.clone())
                     .format(move |_, row: &Tally, _| {
-                        group_text(row.group.get(at).and_then(Option::as_deref))
+                        row.group.get(at).map(group_text).unwrap_or_default()
                     })
             })
             .collect();

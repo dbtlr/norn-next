@@ -1018,7 +1018,10 @@ fn the_human_and_machine_formats_render_one_report() {
         (
             &["count", "--vault", "lab", "--by", "status"],
             "/report/rows",
-            |row| row["group"][0].as_str().unwrap_or("(absent)").to_owned(),
+            |row| match &row["group"][0] {
+                member if member["kind"] == "missing" => "(missing)".to_owned(),
+                member => member["value"].as_str().unwrap().to_owned(),
+            },
         ),
         (
             &["validate", "--vault", "lab"],

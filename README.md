@@ -22,7 +22,7 @@ only articles?
 ```console
 $ norn count --eq type:article --by status
 status       Documents
-(absent)     1
+(missing)    1
 "draft"      6
 "published"  12
 

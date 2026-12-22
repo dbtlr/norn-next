@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use norn_db::rusqlite::{self, Row, params_from_iter, types::Value};
 use norn_db::{TemporaryDatabase, TemporaryFile};
 use norn_wire::{
-    AnswerAdvisory, CountParams, Cursor, CursorKey, Moved, PagedRows, Snapshot as Reading, Tally,
-    Unsatisfied, fold_tag,
+    AnswerAdvisory, CountParams, Cursor, CursorKey, GroupEntry, Moved, PagedRows,
+    Snapshot as Reading, Tally, Unsatisfied, fold_tag,
 };
 
+use super::statement::{entry_value, read_entry};
 use super::{CountStatement, CountWork, Counted, Member, Tallies, compose_tallies};
 use crate::fields::{ContentModel, TypedOrder};
 use crate::read::{
@@ -99,7 +100,7 @@ pub(super) struct RetainPage<'a> {
     pub params: &'a CountParams,
     pub origin: CountOrigin,
     pub limit: usize,
-    pub after: Option<&'a [Option<String>]>,
+    pub after: Option<&'a [GroupEntry]>,
     pub time: CountTime,
 }
 
@@ -415,13 +416,15 @@ impl Drop for Retained {
     }
 }
 
-enum Order {
+/// How one member of a grouping reads a label back as its group's sort key:
+/// the label itself, its typed sort key, or a tag's fold.
+pub(super) enum Order {
     Raw,
     Typed(TypedOrder),
     Tag,
 }
 impl Order {
-    fn of(member: &Member<'_>, declared: &ContentModel) -> Self {
+    pub(super) fn of(member: &Member<'_>, declared: &ContentModel) -> Self {
         match member.shape {
             super::GroupMember::Field(FieldOrder::Raw) => Self::Raw,
             super::GroupMember::Field(FieldOrder::Typed) => Self::Typed(
@@ -438,6 +441,20 @@ impl Order {
             Self::Raw => Some(label.to_string()),
             Self::Typed(order) => order.sort_key(label),
             Self::Tag => Some(fold_tag(label)),
+        }
+    }
+    /// Where a group labelled `entry` stands under this order: a special
+    /// group as it is, and a value as its label's sort key. `None` is an entry
+    /// no group of this order is labelled by: a label the typed order does not
+    /// read, or a tag with no usable value.
+    pub(super) fn place(&self, entry: &GroupEntry) -> Option<GroupEntry> {
+        match entry {
+            GroupEntry::Missing {} => Some(GroupEntry::missing()),
+            GroupEntry::NoUsableValue {} => {
+                (!matches!(self, Self::Tag)).then(GroupEntry::no_usable_value)
+            }
+            GroupEntry::Value { value, .. } => self.read(value).map(GroupEntry::value),
+            _ => None,
         }
     }
 }
@@ -460,13 +477,16 @@ impl CountTime {
     }
 }
 
-fn tuple_key(members: impl IntoIterator<Item = Option<String>>) -> Vec<u8> {
+/// A tuple of placed entries ([`Order::place`]) as bytes in the tuple's own
+/// order: a special group is its byte, and a value a greater one, then its
+/// sort key, terminated so that a prefix orders first.
+fn tuple_key<'a>(members: impl IntoIterator<Item = &'a GroupEntry>) -> Vec<u8> {
     let mut encoded = Vec::new();
     for member in members {
-        match member {
-            None => encoded.push(0),
+        match member.as_value() {
+            None => encoded.push(u8::from(matches!(member, GroupEntry::NoUsableValue {}))),
             Some(text) => {
-                encoded.push(1);
+                encoded.push(2);
                 for byte in text.bytes() {
                     if byte == 0 {
                         encoded.extend_from_slice(&[0, 255]);
@@ -674,12 +694,10 @@ impl Snapshot {
         let normalized = group
             .iter()
             .zip(&retained.orders)
-            .map(|(label, order)| match label {
-                None => Ok(None),
-                Some(label) => order
-                    .read(label)
-                    .map(Some)
-                    .ok_or_else(|| PageRefusal::cursor_not_taken(cursor, PagedRows::Tally)),
+            .map(|(entry, order)| {
+                order
+                    .place(entry)
+                    .ok_or_else(|| PageRefusal::cursor_not_taken(cursor, PagedRows::Tally))
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut work = CountWork::default();
@@ -850,7 +868,7 @@ impl Snapshot {
             match populated {
                 Populated::Retained(retained) => break retained,
                 Populated::Inline(rows) => {
-                    let after_key = after.map(|tuple| tuple_key(tuple.iter().cloned()));
+                    let after_key = after.map(tuple_key);
                     let filtered: Vec<Tally> = rows
                         .iter()
                         .filter(|(k, _)| {
@@ -898,7 +916,7 @@ impl Snapshot {
         &self,
         retained: &Arc<Retained>,
         limit: usize,
-        after: Option<&[Option<String>]>,
+        after: Option<&[GroupEntry]>,
         lookups: &mut Lookups,
         work: &mut CountWork,
         time: CountTime,
@@ -913,9 +931,7 @@ impl Snapshot {
                 .map(|at| format!("label{at}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let key = after
-                .map(|tuple| tuple_key(tuple.iter().cloned()))
-                .unwrap_or_default();
+            let key = after.map(tuple_key).unwrap_or_default();
             let rows = result_rows_checked(
                 db,
                 CountResultStatement::Page,
@@ -927,8 +943,8 @@ impl Snapshot {
                 work,
                 |row| {
                     let group = (0..retained.orders.len())
-                        .map(|at| row.get(at))
-                        .collect::<rusqlite::Result<Vec<Option<String>>>>()?;
+                        .map(|at| read_entry(row, at))
+                        .collect::<rusqlite::Result<Vec<GroupEntry>>>()?;
                     Ok(Tally::new(group, row.get::<_, u64>(retained.orders.len())?))
                 },
                 Some(&retained.healthy),
@@ -1033,8 +1049,10 @@ impl Snapshot {
             declared,
         } = source;
         let budget = reservation.limit;
+        // A label column has no declared type, so it keeps a special group's
+        // integer apart from the text of a value spelled as that integer.
         let labels_ddl = (0..members.len())
-            .map(|at| format!("label{at} TEXT"))
+            .map(|at| format!("label{at}"))
             .collect::<Vec<_>>()
             .join(", ");
         let placeholders = (1..=members.len() + 2)
@@ -1113,7 +1131,7 @@ impl Snapshot {
         };
 
         const SPILL_BATCH: usize = 64;
-        type BufferedTally = (Vec<u8>, i64, Vec<Option<String>>);
+        type BufferedTally = (Vec<u8>, i64, Vec<GroupEntry>);
 
         let mut setup_ran: Vec<Ran> = Vec::new();
         let mut setup_at: Option<usize> = None;
@@ -1141,16 +1159,12 @@ impl Snapshot {
                            values: &mut Vec<Value>,
                            key: Vec<u8>,
                            count: i64,
-                           labels: Vec<Option<String>>|
+                           labels: Vec<GroupEntry>|
          -> Result<(), PageRefusal> {
             values.clear();
             values.push(Value::Blob(key));
             values.push(Value::Integer(count));
-            values.extend(
-                labels
-                    .into_iter()
-                    .map(|label| label.map_or(Value::Null, Value::Text)),
-            );
+            values.extend(labels.iter().map(entry_value));
             if inserted.is_none() {
                 let mut ran = record_run(
                     database,
@@ -1209,7 +1223,7 @@ impl Snapshot {
                 work.stepped(ran.stepped);
             }
             for statement in [
-                CountStatement::NullLead(members[0].shape),
+                CountStatement::UnvaluedLead(members[0].shape),
                 CountStatement::ValuedLead(members[0].shape),
             ] {
                 let source = Ran::new(
@@ -1235,23 +1249,30 @@ impl Snapshot {
                 );
                 let source_start = lookups.ran.len();
                 let parse_row = |row: &Row<'_>| -> Result<BufferedTally, PageRefusal> {
-                    let first = usize::from(matches!(statement, CountStatement::NullLead(_)));
-                    let mut labels = Vec::with_capacity(members.len());
-                    if first == 1 {
-                        labels.push(None);
-                    }
-                    for (column, member) in members[first..].iter().enumerate() {
-                        labels.push(member.shape.read_label(row.get(column).map_err(|error| {
-                            PageRefusal::from(crate::error::sql("reading complete tallies", error))
-                        })?));
-                    }
-                    let count: i64 = row.get(members.len() - first).map_err(|error| {
+                    let damaged = |error| {
                         PageRefusal::from(crate::error::sql("reading complete tallies", error))
-                    })?;
-                    let key =
-                        tuple_key(orders.iter().zip(&labels).map(|(order, label)| {
-                            label.as_ref().and_then(|label| order.read(label))
-                        }));
+                    };
+                    let labels = members
+                        .iter()
+                        .enumerate()
+                        .map(|(column, member)| member.shape.read_entry(row, column))
+                        .collect::<rusqlite::Result<Vec<GroupEntry>>>()
+                        .map_err(damaged)?;
+                    let count: i64 = row.get(members.len()).map_err(damaged)?;
+                    let places = orders
+                        .iter()
+                        .zip(&labels)
+                        .map(|(order, entry)| {
+                            order.place(entry).ok_or_else(|| {
+                                PageRefusal::from(crate::StoreError::Damaged {
+                                    what: format!(
+                                        "a tally's label {entry:?} is no place in its order"
+                                    ),
+                                })
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let key = tuple_key(&places);
                     Ok((key, count, labels))
                 };
                 let stream = if let Some(database) = db.as_ref() {
@@ -1666,7 +1687,7 @@ mod tests {
             let cursor = Cursor::retained_count(
                 result.origin.snapshot.clone(),
                 base.by.iter().cloned(),
-                vec![None, None],
+                vec![GroupEntry::missing(), GroupEntry::missing()],
                 &result.id,
                 &result.digest,
             );

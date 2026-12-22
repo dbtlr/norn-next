@@ -720,7 +720,7 @@ pub use plan::value::{
 pub use plan::write_target::WriteTarget;
 pub use predicate::Predicate;
 pub use product::{AnswerAdvisory, ComparedBy, RungSkipReason, Unsatisfied, VaultAnswer};
-pub use read::count::{CountParams, CountReport, GroupKey, Tally};
+pub use read::count::{CountParams, CountReport, GroupEntry, GroupKey, Tally};
 pub use read::describe::{
     ContainerKind, DescribeParams, DescribeReport, Facet, FieldShape, FieldType, PathRuleKind,
     ROOT_FOLDER, RuleAllowedPaths, RuleClosedSet, RuleExclude, RuleForbiddenFix, RuleMatch,

@@ -99,7 +99,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::base64url;
 use crate::finding::FindingKind;
-use crate::read::count::GroupKey;
+use crate::read::count::{GroupEntry, GroupKey};
 use crate::read::find::Sort;
 use crate::read::get::CollectionSelector;
 use crate::read::search::RungSet;
@@ -306,11 +306,9 @@ pub enum CursorKey {
         /// tuple is a position among the tallies of this grouping and of no
         /// other, so a count grouped by any other keys refuses the cursor.
         by: Vec<GroupKey>,
-        /// The values the row is grouped by, in the grouping's own order, and
-        /// `null` where the document carries no scalar value for that key —
-        /// or, under a key declared with a typed order, no scalar that reads
-        /// as that type.
-        group: Vec<Option<String>>,
+        /// The entries the row is grouped by, in the grouping's own order,
+        /// spelled as the row spells them.
+        group: Vec<GroupEntry>,
     },
     /// A finding row as a validate pages findings: the kind, in the byte
     /// order of its code, then the path, then the ordinal of the link the
@@ -408,7 +406,7 @@ impl CursorKey {
     /// `group`.
     pub fn tally(
         by: impl IntoIterator<Item = GroupKey>,
-        group: impl IntoIterator<Item = Option<String>>,
+        group: impl IntoIterator<Item = GroupEntry>,
     ) -> Self {
         CursorKey::Tally {
             by: by.into_iter().collect(),
@@ -772,7 +770,7 @@ impl Cursor {
     pub fn retained_count(
         snapshot: Snapshot,
         by: impl IntoIterator<Item = GroupKey>,
-        group: impl IntoIterator<Item = Option<String>>,
+        group: impl IntoIterator<Item = GroupEntry>,
         id: impl Into<String>,
         binding: impl Into<String>,
     ) -> Self {

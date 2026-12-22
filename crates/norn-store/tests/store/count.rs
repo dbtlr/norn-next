@@ -22,8 +22,8 @@ use norn_store::{
 };
 use norn_testkit::explain::{Access, PlanRow, QueryPlan};
 use norn_wire::{
-    Column, CountParams, Cursor, CursorKey, Direction, FindParams, GroupKey, PagedRows, Predicate,
-    ResolutionTarget, Sort, SortKey, Tally, Unsatisfied, VaultAddress, VaultName,
+    Column, CountParams, Cursor, CursorKey, Direction, FindParams, GroupEntry, GroupKey, PagedRows,
+    Predicate, ResolutionTarget, Sort, SortKey, Tally, Unsatisfied, VaultAddress, VaultName,
 };
 
 // ---- fixtures ----
@@ -848,14 +848,22 @@ fn field(key: &str) -> GroupKey {
     GroupKey::field(key)
 }
 
-/// A tally as the fixture's tables spell it: `None` for `null`.
+/// A member as the fixture's tables spell it: a value, or `None` for missing.
+fn entry(member: Option<&str>) -> GroupEntry {
+    member.map_or_else(GroupEntry::missing, GroupEntry::value)
+}
+
+/// The member holding a key with nothing to group by.
+const UNUSABLE: GroupEntry = GroupEntry::no_usable_value();
+
+/// A tally of values and missing members.
 fn tally(group: &[Option<&str>], count: u64) -> Tally {
-    Tally::new(group.iter().map(|member| member.map(str::to_string)), count)
+    Tally::new(group.iter().copied().map(entry), count)
 }
 
 // ---- what a tally counts ----
 
-/// Unknown content belongs to no field or tag group, including `null`.
+/// Unknown content belongs to no field or tag group, a special one included.
 /// Names-only documents still contribute to totals and path-only matches.
 #[test]
 fn broken_content_is_excluded_from_groups_but_its_name_still_counts() {
@@ -885,6 +893,13 @@ fn broken_content_is_excluded_from_groups_but_its_name_still_counts() {
             positive("scope/positive.md"),
             document("scope/missing.md", "hash", "body\n")
                 .with_frontmatter(Some(map(vec![("n", string("9"))])), &declared),
+            tagged(
+                document("scope/unusable.md", "hash", "body\n").with_frontmatter(
+                    Some(map(vec![("status", texts(&[])), ("n", string("9"))])),
+                    &declared,
+                ),
+                &["held"],
+            ),
         ],
     );
     let mut finding = crate::common::unread_block("scope/broken.md");
@@ -914,27 +929,31 @@ fn broken_content_is_excluded_from_groups_but_its_name_still_counts() {
                 .unwrap()
                 .tallies
         };
-        assert_eq!(count(Vec::new()), vec![tally(&[], 3)]);
-        for (key, label) in [(field("status"), "open"), (GroupKey::tag(), "draft")] {
+        assert_eq!(count(Vec::new()), vec![tally(&[], 4)]);
+        for (key, groups) in [
+            (
+                field("status"),
+                [entry(None), UNUSABLE, entry(Some("open"))],
+            ),
+            (
+                GroupKey::tag(),
+                [entry(None), entry(Some("draft")), entry(Some("held"))],
+            ),
+        ] {
+            let nine = || entry(Some("9"));
             assert_eq!(
                 count(vec![key.clone()]),
-                vec![tally(&[None], 1), tally(&[Some(label)], 1)],
+                groups.clone().map(|group| Tally::new([group], 1)),
                 "{key:?} under {predicates:?}"
             );
             assert_eq!(
                 count(vec![key.clone(), field("n")]),
-                vec![
-                    tally(&[None, Some("9")], 1),
-                    tally(&[Some(label), Some("9")], 1),
-                ],
+                groups.clone().map(|group| Tally::new([group, nine()], 1)),
                 "leading {key:?} under {predicates:?}"
             );
             assert_eq!(
                 count(vec![field("n"), key.clone()]),
-                vec![
-                    tally(&[Some("9"), None], 1),
-                    tally(&[Some("9"), Some(label)], 1),
-                ],
+                groups.map(|group| Tally::new([nine(), group], 1)),
                 "trailing {key:?} under {predicates:?}"
             );
         }
@@ -964,7 +983,8 @@ fn grouping_semantics_set_typed_tags_empty_and_null_dedup() {
     assert_eq!(
         counted.tallies,
         vec![
-            tally(&[None], 4),
+            tally(&[None], 2),
+            Tally::new([UNUSABLE], 2),
             tally(&[Some("x")], 2),
             tally(&[Some("y")], 2),
         ]
@@ -977,7 +997,8 @@ fn grouping_semantics_set_typed_tags_empty_and_null_dedup() {
     assert_eq!(
         typed.tallies,
         vec![
-            tally(&[None], 2),
+            tally(&[None], 1),
+            Tally::new([UNUSABLE], 1),
             tally(&[Some("3")], 1),
             tally(&[Some("09")], 3),
             tally(&[Some("10")], 1),
@@ -1010,8 +1031,9 @@ fn grouping_semantics_set_typed_tags_empty_and_null_dedup() {
             .count(&counting(vec![field("aliases"), GroupKey::tag()]))
             .tallies,
         vec![
-            tally(&[None, None], 3),
-            tally(&[None, Some("idea")], 1),
+            tally(&[None, None], 2),
+            Tally::new([UNUSABLE, entry(None)], 1),
+            Tally::new([UNUSABLE, entry(Some("idea"))], 1),
             tally(&[Some("x"), Some("draft")], 2),
             tally(&[Some("x"), Some("idea")], 1),
             tally(&[Some("y"), Some("draft")], 2),
@@ -1062,12 +1084,14 @@ fn grouping_semantics_set_typed_tags_empty_and_null_dedup() {
             .count(&counting(vec![field("status"), field("aliases")]))
             .tallies,
         vec![
-            tally(&[None, None], 2),
+            tally(&[None, None], 1),
+            Tally::new([entry(None), UNUSABLE], 1),
             tally(&[None, Some("")], 1),
             tally(&[None, Some("x")], 1),
             tally(&[Some(""), Some("")], 1),
             tally(&[Some(""), Some("x")], 1),
-            tally(&[Some("closed"), None], 2),
+            tally(&[Some("closed"), None], 1),
+            Tally::new([entry(Some("closed")), UNUSABLE], 1),
             tally(&[Some("open"), Some("x")], 2),
             tally(&[Some("open"), Some("y")], 2),
         ]
@@ -1109,7 +1133,7 @@ fn work_labels(label: &str, documents: Vec<norn_store::DocumentFacts>) -> [Vec<T
             .into_iter()
             .filter(|tally| {
                 tally.group[0]
-                    .as_deref()
+                    .as_value()
                     .is_some_and(|name| name.eq_ignore_ascii_case("work"))
             })
             .collect()
@@ -1251,14 +1275,12 @@ fn member_part(key: &GroupKey, label: &str) -> Predicate {
 /// `eq key:<label>` for a field, `tag:<label>` for a tag — holds number exactly
 /// the tally's count.
 ///
-/// A `null` member is no single find part: it holds the readable documents
-/// that carry no scalar value for the key, which is a missing key, a map, an
-/// empty sequence or, under a typed key, no value that reads as the type. For
-/// this readable fixture, the equivalent is the complement: the documents
-/// the find of the other members holds, less every document a find of this
-/// key's labels holds. The labels are every label the count returned for the
-/// key, which is every value the matched documents carry under it, since a
-/// document carrying a value is counted in that value's group.
+/// **A special member has its find too.** A field's missing member is the one
+/// part `missing key`. Its member with no usable value is `has key` less every
+/// document a find of the key's labels holds, the labels being every one the
+/// count returned for the key, since a document carrying a value is counted in
+/// that value's group. A tag has no presence part, so its missing member is
+/// the documents of the other members' find less those of the tag's labels.
 #[test]
 fn every_tally_agrees_with_a_find_of_its_members() {
     let counting_store = Counting::new("count-agreement");
@@ -1276,6 +1298,7 @@ fn every_tally_agrees_with_a_find_of_its_members() {
         vec![Predicate::equal_to("status", "open")],
         vec![Predicate::tag("draft")],
         vec![Predicate::missing("status")],
+        vec![Predicate::missing("aliases")],
         vec![Predicate::not_equal_to("status", "closed")],
     ];
     for predicates in &conjunctions {
@@ -1293,21 +1316,36 @@ fn every_tally_agrees_with_a_find_of_its_members() {
             let mut labels: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
             for tally in &counted.tallies {
                 for (at, member) in tally.group.iter().enumerate() {
-                    if let Some(label) = member {
-                        labels.entry(at).or_default().insert(label.clone());
+                    if let Some(label) = member.as_value() {
+                        labels.entry(at).or_default().insert(label.to_string());
                     }
                 }
             }
             for tally in &counted.tallies {
                 let mut parts = predicates.clone();
                 for (key, member) in by.iter().zip(&tally.group) {
-                    if let Some(label) = member {
-                        parts.push(member_part(key, label));
+                    match (key, member) {
+                        (_, GroupEntry::Value { value, .. }) => {
+                            parts.push(member_part(key, value));
+                        }
+                        (GroupKey::Field { key, .. }, GroupEntry::Missing {}) => {
+                            parts.push(Predicate::missing(key));
+                        }
+                        (GroupKey::Field { key, .. }, GroupEntry::NoUsableValue {}) => {
+                            parts.push(Predicate::has(key));
+                        }
+                        (GroupKey::Tag { .. }, GroupEntry::Missing {}) => {}
+                        _ => panic!("{key:?} has no group {member:?}"),
                     }
                 }
                 let mut held = found_paths(&counting_store, parts.clone());
                 for (at, (key, member)) in by.iter().zip(&tally.group).enumerate() {
-                    if member.is_some() {
+                    let whole = matches!(
+                        (key, member),
+                        (_, GroupEntry::Value { .. })
+                            | (GroupKey::Field { .. }, GroupEntry::Missing {})
+                    );
+                    if whole {
                         continue;
                     }
                     for label in labels.get(&at).into_iter().flatten() {
@@ -1381,10 +1419,10 @@ fn paged_drains_match_whole_results_across_null_empty_and_ungrouped() {
             }
         }
     }
-    let first = counting_store.count(&counting(vec![field("n")]).with_limit(2));
+    let first = counting_store.count(&counting(vec![field("n")]).with_limit(3));
     assert_eq!(
         first.next.as_ref().map(Cursor::key),
-        Some(&CursorKey::tally([field("n")], [Some("3".to_string())]))
+        Some(&CursorKey::tally([field("n")], [GroupEntry::value("3")]))
     );
 
     // Ungrouped continuation answers empty.
@@ -1404,10 +1442,12 @@ fn paged_drains_match_whole_results_across_null_empty_and_ungrouped() {
         let params = counting(by.clone());
         let whole = blank_store.count(&params.clone().with_limit(1000)).tallies;
         assert!(
-            whole.iter().any(|tally| tally.group[0].is_none())
+            whole
+                .iter()
+                .any(|tally| tally.group[0] == GroupEntry::missing())
                 && whole
                     .iter()
-                    .any(|tally| tally.group[0].as_deref() == Some(""))
+                    .any(|tally| tally.group[0].as_value() == Some(""))
         );
         for limit in [1, 2, 3] {
             assert_eq!(drained(&blank_store, &params, limit), whole);
@@ -1466,6 +1506,443 @@ fn paged_drains_match_whole_results_across_null_empty_and_ungrouped() {
         .flat_map(|label| ["", "\0", "z", "é"].map(|tail| tally(&[label, Some(tail)], 1)))
         .collect::<Vec<_>>();
     assert_eq!(rows, expected);
+}
+
+/// One document of [`mixed_corpus`]: its path, what it holds under each key,
+/// and its tag.
+struct Held {
+    path: String,
+    status: Option<FrontmatterValue>,
+    n: Option<FrontmatterValue>,
+    tag: Option<&'static str>,
+}
+
+impl Held {
+    fn facts(&self, declared: &ContentModel) -> norn_store::DocumentFacts {
+        let mut fields = Vec::new();
+        for (key, value) in [("status", &self.status), ("n", &self.n)] {
+            if let Some(value) = value {
+                fields.push((key, value.clone()));
+            }
+        }
+        tagged(
+            document(&self.path, &format!("hash-{}", self.path), "body\n")
+                .with_frontmatter(Some(map(fields)), declared),
+            self.tag.as_slice(),
+        )
+    }
+
+    /// The groups the document stands in under `key`, as `(place, sort key,
+    /// raw text)`: read off the frontmatter value itself, by the rules the
+    /// count states and none of its code.
+    fn groups(&self, key: &GroupKey) -> BTreeSet<(u8, String, String)> {
+        let special = |place| BTreeSet::from([(place, String::new(), String::new())]);
+        let (held, typed) = match key {
+            GroupKey::Tag { .. } => {
+                return self.tag.map_or_else(
+                    || special(0),
+                    |tag| BTreeSet::from([(2, tag.to_string(), tag.to_string())]),
+                );
+            }
+            GroupKey::Field { key, .. } if key == "n" => (&self.n, true),
+            _ => (&self.status, false),
+        };
+        let items = match held {
+            None | Some(FrontmatterValue::Null) => return special(0),
+            // The projection has no spelling for one and writes null.
+            Some(FrontmatterValue::Float(number)) if !number.is_finite() => return special(0),
+            Some(FrontmatterValue::Sequence(items)) => items.clone(),
+            Some(value) => vec![value.clone()],
+        };
+        let values: BTreeSet<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                FrontmatterValue::String(text) => Some(text.clone()),
+                FrontmatterValue::Int(number) => Some(number.to_string()),
+                FrontmatterValue::Bool(flag) => Some(flag.to_string()),
+                _ => None,
+            })
+            .filter_map(|raw| {
+                let sort = if typed {
+                    decimal_order().sort_key(&raw)?
+                } else {
+                    raw.clone()
+                };
+                Some((2, sort, raw))
+            })
+            .collect();
+        if values.is_empty() {
+            special(1)
+        } else {
+            values
+        }
+    }
+}
+
+/// Documents pairing every shape a raw key holds with every shape a typed key
+/// does, some tagged. The texts that spell a special group's name, or the
+/// integer one is stored as, stand beside the special groups themselves.
+fn mixed_corpus() -> Vec<Held> {
+    use FrontmatterValue::{Bool, Float, Int, Null, Sequence};
+    let statuses = [
+        None,
+        Some(Null),
+        Some(Float(f64::NAN)),
+        Some(Sequence(vec![Float(f64::INFINITY)])),
+        Some(Sequence(Vec::new())),
+        Some(map(Vec::new())),
+        Some(map(vec![("k", string("v"))])),
+        Some(Sequence(vec![Null, Null])),
+        Some(Sequence(vec![Sequence(vec![string("deep")]), Null])),
+        Some(Sequence(vec![map(Vec::new())])),
+        Some(string("")),
+        Some(string("null")),
+        Some(string("(missing)")),
+        Some(string("(no usable value)")),
+        Some(Sequence(vec![Null, string("draft"), string("draft")])),
+        Some(texts(&["draft", "", "-1"])),
+        Some(Int(0)),
+        Some(Int(1)),
+        Some(Bool(false)),
+    ];
+    let numbers = [
+        None,
+        Some(Null),
+        Some(Float(f64::NEG_INFINITY)),
+        Some(string("nine")),
+        Some(Sequence(Vec::new())),
+        Some(Sequence(vec![string("nine"), Null])),
+        Some(string("9")),
+        Some(string("9.0")),
+        Some(Sequence(vec![string("nine"), Int(9), string("10")])),
+        Some(Int(0)),
+    ];
+    // The two lengths share no factor, so stepping both meets every pair.
+    (0..statuses.len() * numbers.len())
+        .map(|at| Held {
+            path: format!("mixed/{at:03}.md"),
+            status: statuses[at % statuses.len()].clone(),
+            n: numbers[at % numbers.len()].clone(),
+            tag: [None, Some("idea"), None, Some("work")][at % 4],
+        })
+        .collect()
+}
+
+/// Every tally of `corpus` grouped by `by`, in order, computed from the
+/// documents' own frontmatter.
+fn oracle(corpus: &[Held], by: &[GroupKey]) -> Vec<Tally> {
+    type Place = Vec<(u8, String)>;
+    let mut groups: BTreeMap<Place, (BTreeSet<&str>, Vec<String>)> = BTreeMap::new();
+    for held in corpus {
+        let mut tuples: Vec<Vec<(u8, String, String)>> = vec![Vec::new()];
+        for key in by {
+            let members = held.groups(key);
+            tuples = tuples
+                .iter()
+                .flat_map(|tuple| {
+                    members.iter().map(|member| {
+                        let mut tuple = tuple.clone();
+                        tuple.push(member.clone());
+                        tuple
+                    })
+                })
+                .collect();
+        }
+        for tuple in tuples {
+            let (place, labels): (Place, Vec<String>) = tuple
+                .into_iter()
+                .map(|(place, sort, raw)| ((place, sort), raw))
+                .unzip();
+            let (documents, least) = groups
+                .entry(place)
+                .or_insert_with(|| (BTreeSet::new(), labels.clone()));
+            documents.insert(&held.path);
+            for (least, label) in least.iter_mut().zip(labels) {
+                if label < *least {
+                    *least = label;
+                }
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(place, (documents, labels))| {
+            let group = place
+                .iter()
+                .zip(labels)
+                .map(|((place, _), label)| match place {
+                    0 => GroupEntry::missing(),
+                    1 => GroupEntry::no_usable_value(),
+                    _ => GroupEntry::value(label),
+                });
+            Tally::new(group, documents.len() as u64)
+        })
+        .collect()
+}
+
+fn mixed_store(label: &str, corpus: &[Held]) -> Counting {
+    let documents = corpus.iter().map(|held| held.facts(&declared())).collect();
+    Counting::with_documents(label, documents)
+}
+
+/// Every page of `params` through the source fallback, `limit` tallies each.
+fn drained_from_source(store: &Counting, params: &CountParams, limit: u32) -> Vec<Tally> {
+    let mut page = params.clone().with_limit(limit);
+    let mut rows = Vec::new();
+    loop {
+        let counted = store
+            .snapshot()
+            .count_without_retention(&page, &declared())
+            .expect("a source page");
+        rows.extend(counted.tallies);
+        let Some(next) = counted.next else {
+            return rows;
+        };
+        assert_eq!(next.retained_count_id(), None);
+        page = page.with_after(next);
+    }
+}
+
+/// **Each group stands once across the pages, in one order, however the pages
+/// are read.** Groupings of one, two and three keys mixing missing, no usable
+/// value and values, narrowed and whole, equal an oracle read off the
+/// frontmatter: whole, at one and two tallies a page, at a page the tallies
+/// fill exactly and one they do not, through retained results and through the
+/// source alone.
+#[test]
+fn special_groups_page_once_in_order_and_match_an_oracle() {
+    let corpus = mixed_corpus();
+    let store = mixed_store("count-special-groups", &corpus);
+    let mixed = Predicate::path("mixed/**");
+    let tagged_work = [mixed.clone(), Predicate::tag("work")];
+    let work: Vec<Held> = mixed_corpus()
+        .into_iter()
+        .filter(|held| held.tag == Some("work"))
+        .collect();
+    for by in [
+        vec![field("status")],
+        vec![field("n")],
+        vec![GroupKey::tag()],
+        vec![field("status"), field("n")],
+        vec![field("n"), field("status")],
+        vec![GroupKey::tag(), field("status")],
+        vec![field("status"), GroupKey::tag()],
+        vec![GroupKey::tag(), field("n"), field("status")],
+    ] {
+        for (corpus, predicates) in [
+            (&corpus, vec![mixed.clone()]),
+            (&work, tagged_work.to_vec()),
+        ] {
+            let params = counting(by.clone()).with_predicates(predicates);
+            let expected = oracle(corpus, &by);
+            let every = u32::try_from(expected.len()).expect("a small oracle");
+            assert_eq!(
+                store.count(&params.clone().with_limit(1000)).tallies,
+                expected,
+                "{by:?} whole"
+            );
+            // A page a divisor of the tallies fills exactly, last page too.
+            let exact = (2..every).find(|size| every % size == 0).unwrap_or(every);
+            for limit in [1, 2, exact, every, every + 1] {
+                let mut page = params.clone().with_limit(limit);
+                let mut rows = Vec::new();
+                loop {
+                    let counted = store.count(&page);
+                    rows.extend(counted.tallies);
+                    let Some(next) = counted.next else { break };
+                    assert_eq!(next.retained_count_id().is_some(), by.len() > 1);
+                    page = page.with_after(next);
+                }
+                assert_eq!(rows, expected, "{by:?} paged {limit} at a time");
+                // The source aggregates every page anew, so one tally a page
+                // is left to the smaller selection.
+                if limit > 1 || by.len() == 1 || expected.len() < 60 {
+                    assert_eq!(
+                        drained_from_source(&store, &params, limit),
+                        expected,
+                        "{by:?} paged {limit} at a time from the source"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A store edited into a corpus, and one whose key's declared type changed
+/// under it, answer what a store built from that corpus does.
+#[test]
+fn special_groups_after_edits_and_a_new_schema_match_a_build_from_zero() {
+    let corpus = mixed_corpus();
+    let by = [
+        vec![field("status")],
+        vec![field("n")],
+        vec![field("n"), field("status"), GroupKey::tag()],
+    ];
+    let mut edited = mixed_store("count-special-edited", &corpus);
+    // Every document takes the values of another one, so each special group
+    // loses documents to the others and gains some from them.
+    let turned: Vec<Held> = (0..corpus.len())
+        .map(|at| {
+            let from = &corpus[(at + 5) % corpus.len()];
+            Held {
+                path: corpus[at].path.clone(),
+                status: from.status.clone(),
+                n: from.n.clone(),
+                tag: from.tag,
+            }
+        })
+        .collect();
+    let write = |store: &mut Counting, held: &[Held], declared: &ContentModel| {
+        let documents: Vec<_> = held.iter().map(|held| held.facts(declared)).collect();
+        write_documents(&mut store.store.begin_request(), &documents);
+    };
+    write(&mut edited, &turned, &declared());
+    let rebuilt = mixed_store("count-special-rebuilt", &turned);
+    let mixed = |by: &Vec<GroupKey>| {
+        counting(by.clone())
+            .with_predicates([Predicate::path("mixed/**")])
+            .with_limit(1000)
+    };
+    for by in &by {
+        let tallies = edited.count(&mixed(by)).tallies;
+        assert_eq!(tallies, oracle(&turned, by), "{by:?} after the edits");
+        assert_eq!(tallies, rebuilt.count(&mixed(by)).tallies, "{by:?}");
+    }
+
+    // Under a schema declaring `n` as text, a text no number reads is a value.
+    let text = ContentModel::under("text-schema")
+        .declare("status")
+        .declare("n");
+    edited
+        .store
+        .begin_request()
+        .pin_vault_schema(b"text-schema", "text-schema")
+        .expect("pinning a schema");
+    write(&mut edited, &turned, &text);
+    let tallies = edited
+        .snapshot()
+        .count(&mixed(&vec![field("n")]), &text)
+        .expect("a count under the new schema")
+        .tallies;
+    let holding = |entry: GroupEntry| {
+        tallies
+            .iter()
+            .find(|tally| tally.group[0] == entry)
+            .map_or(0, |tally| tally.count)
+    };
+    // Of ten shapes of `n` over 190 documents, three are missing, the empty
+    // list alone has no usable value, and three hold `nine`.
+    assert_eq!(holding(GroupEntry::missing()), 57);
+    assert_eq!(holding(UNUSABLE), 19);
+    assert_eq!(holding(GroupEntry::value("nine")), 57);
+}
+
+/// **The special groups cost the one walk that finds them.** Over a key null
+/// or an empty list in most documents, a count reads the documents once at
+/// either size, sorts nothing by one key and once a section by two, and grows
+/// with the documents and no faster. A page of values past the special groups
+/// walks none.
+#[test]
+fn special_groups_add_no_walk_no_sort_and_no_quadratic_work() {
+    let build = |label: &str, size: usize| {
+        let documents = (0..size)
+            .map(|at| {
+                let status = match at % 10 {
+                    0 => string(&format!("v{at:05}")),
+                    odd if odd % 2 == 1 => FrontmatterValue::Null,
+                    _ => texts(&[]),
+                };
+                document(
+                    &format!("sparse/{at:05}.md"),
+                    &format!("hash-{at}"),
+                    "body\n",
+                )
+                .with_frontmatter(
+                    Some(map(vec![("status", status.clone()), ("aliases", status)])),
+                    &declared(),
+                )
+            })
+            .collect();
+        Counting::with_documents(label, documents)
+    };
+    let sizes = [200_usize, 800];
+    let stores = [
+        build("count-sparse-small", sizes[0]),
+        build("count-sparse-large", sizes[1]),
+    ];
+    for (by, sorts) in [
+        (vec![field("status")], 0),
+        (vec![field("status"), field("aliases")], 2),
+        (vec![GroupKey::tag(), field("status")], 2),
+    ] {
+        let params = counting(by.clone()).with_limit(1000);
+        let work = [0, 1].map(|at| {
+            let counted = stores[at].count(&params);
+            // The fixture's seven documents stand beside the corpus, and a
+            // walk of a b-tree steps between its rows.
+            assert_eq!(
+                counted.work.full_scan_steps,
+                sizes[at] as u64 + 6,
+                "{by:?} walked the documents more than once"
+            );
+            assert!(counted.work.sorts <= sorts, "{by:?}: {:?}", counted.work);
+            counted.work.vm_steps
+        });
+        assert_linear_drain(work[0], work[1], &format!("{by:?}"));
+    }
+
+    let by_status = counting(vec![field("status")]).with_limit(2);
+    let first = stores[1].count(&by_status);
+    assert_eq!(first.tallies[0].group, [GroupEntry::missing()]);
+    assert_eq!(first.tallies[1].group, [UNUSABLE]);
+    let next = by_status.with_after(first.next.expect("values past the special groups"));
+    let work = [0, 1].map(|at| {
+        let counted = stores[at]
+            .snapshot()
+            .count(&next, &declared())
+            .expect("a page of values");
+        assert_eq!(counted.tallies.len(), 2);
+        counted.work
+    });
+    assert_eq!(work[0], work[1], "a page of values grew with the vault");
+    assert_eq!(work[1].full_scan_steps, 0);
+}
+
+/// **Each key a grouping names adds its own cost and multiplies nothing.** A
+/// list whose texts the typed order does not read shows its key held on two
+/// rows, its presence row and its first value; joined on both, a document
+/// would stand on twice the rows for every such key.
+#[test]
+fn keys_with_no_usable_value_add_their_costs_and_never_multiply_them() {
+    let keys: Vec<String> = (0..6).map(|at| format!("n{at}")).collect();
+    let model = keys.iter().fold(declared(), |model, key| {
+        model.declare_field(key, FieldDeclaration::number(decimal_order()))
+    });
+    let documents = (0..200)
+        .map(|at| {
+            let fields = keys
+                .iter()
+                .map(|key| (key.as_str(), texts(&["soon", "later"])))
+                .collect();
+            document(&format!("typed/{at:03}.md"), &format!("hash-{at}"), "b\n")
+                .with_frontmatter(Some(map(fields)), &model)
+        })
+        .collect();
+    let store = Counting::with_documents("count-many-unusable", documents);
+    let [two, four, six] = [2, 4, 6].map(|width| {
+        let by = keys[..width].iter().map(|key| field(key)).collect();
+        let params = counting(by).with_predicates([Predicate::path("typed/**")]);
+        let counted = store
+            .snapshot()
+            .count(&params, &model)
+            .expect("a count by typed keys");
+        assert_eq!(counted.tallies, [Tally::new(vec![UNUSABLE; width], 200)]);
+        counted.work.vm_steps
+    });
+    assert!(
+        six - four <= 2 * (four - two),
+        "two keys cost {two} steps, four {four} and six {six}"
+    );
 }
 
 // ---- the parts a count cannot apply & cursor/declaration refusals ----
@@ -1556,7 +2033,7 @@ fn unsatisfied_parts_unknown_keys_and_cursor_or_declaration_refusals() {
         vec![Unsatisfied::query_names_no_word("\"!!!\"")]
     );
 
-    // Unknown group key reports near key and answers null; known key reports nothing.
+    // Unknown group key reports near key and answers missing; known key reports nothing.
     let unknown_group = counting_store.count(&counting(vec![field("staus")]));
     assert_eq!(unknown_group.tallies, vec![tally(&[None], 7)]);
     assert_eq!(
@@ -1614,20 +2091,28 @@ fn unsatisfied_parts_unknown_keys_and_cursor_or_declaration_refusals() {
             PagedRows::Document,
         ),
         (
-            CursorKey::tally([field("n")], [None, None]),
+            CursorKey::tally([field("n")], [GroupEntry::missing(), GroupEntry::missing()]),
             PagedRows::Tally,
         ),
         (
-            CursorKey::tally([field("n")], [Some("nine".to_string())]),
+            CursorKey::tally([field("n")], [GroupEntry::value("nine")]),
+            PagedRows::Tally,
+        ),
+        // A tag grouping holds no group without a usable value.
+        (
+            CursorKey::tally([GroupKey::tag()], [UNUSABLE]),
             PagedRows::Tally,
         ),
     ] {
+        let by = match &key {
+            CursorKey::Tally { by, .. } => by.clone(),
+            _ => typed.by.clone(),
+        };
+        let reading = counting_store.count(&counting(by.clone())).snapshot;
         assert_eq!(
             refused(
                 &counting_store,
-                &typed
-                    .clone()
-                    .with_after(Cursor::new(reading.clone(), key.clone()))
+                &counting(by).with_after(Cursor::new(reading, key.clone()))
             ),
             PageRefusal::CursorNotTaken {
                 cursor: rows,
@@ -1644,7 +2129,7 @@ fn unsatisfied_parts_unknown_keys_and_cursor_or_declaration_refusals() {
             &counting_store,
             &typed.clone().with_after(Cursor::new(
                 raw_reading,
-                CursorKey::tally([field("n")], [Some("3".to_string())])
+                CursorKey::tally([field("n")], [GroupEntry::value("3")])
             ))
         ),
         PageRefusal::OrderChanged(_)
@@ -1652,7 +2137,7 @@ fn unsatisfied_parts_unknown_keys_and_cursor_or_declaration_refusals() {
 
     let cursor = Cursor::new(
         reading,
-        CursorKey::tally([field("n")], [Some("3".to_string())]),
+        CursorKey::tally([field("n")], [GroupEntry::value("3")]),
     );
     counting_store
         .store
@@ -1752,10 +2237,7 @@ impl Counting {
         let reading = self.count(params).snapshot;
         params.clone().with_after(Cursor::new(
             reading,
-            CursorKey::tally(
-                params.by.iter().cloned(),
-                group.iter().map(|member| member.map(str::to_string)),
-            ),
+            CursorKey::tally(params.by.iter().cloned(), group.iter().copied().map(entry)),
         ))
     }
 
@@ -1815,8 +2297,8 @@ fn statement_barred_by(statement: CountStatement) -> &'static str {
         CountStatement::Total => {
             "an_ungrouped_count_counts_the_documents_or_reaches_them_by_its_filters_seek"
         }
-        CountStatement::NullLead(_) => {
-            "a_null_lead_section_probes_each_document_for_its_leading_key_by_the_document"
+        CountStatement::UnvaluedLead(_) => {
+            "an_unvalued_section_probes_each_document_for_its_leading_key_by_the_document"
         }
         CountStatement::ValuedLead(_) => {
             "a_valued_section_seeks_its_leading_index_from_the_pages_position"
@@ -1837,7 +2319,7 @@ fn the_count_bars_cover_every_statement_once_and_ungrouped_plans_use_indexes() {
         vec![CountStatement::Total],
         LEAD_BARS
             .iter()
-            .map(|bar| CountStatement::NullLead(bar.member))
+            .map(|bar| CountStatement::UnvaluedLead(bar.member))
             .collect(),
         LEAD_BARS
             .iter()
@@ -1873,7 +2355,7 @@ fn the_count_bars_cover_every_statement_once_and_ungrouped_plans_use_indexes() {
     assert_eq!(
         bars,
         [
-            "a_null_lead_section_probes_each_document_for_its_leading_key_by_the_document",
+            "an_unvalued_section_probes_each_document_for_its_leading_key_by_the_document",
             "a_valued_section_seeks_its_leading_index_from_the_pages_position",
             "an_ungrouped_count_counts_the_documents_or_reaches_them_by_its_filters_seek",
             "a_walked_valued_section_seeks_its_position_and_tests_each_document",
@@ -2187,15 +2669,28 @@ fn a_valued_section_seeks_its_leading_index_from_the_pages_position() {
     });
 }
 
-/// Judge a `null`-lead section: each document probed for a value under the
-/// leading key by the document, and no read of the leading key's rows end to
-/// end. With no filter the section walks the documents — the one read of a
+/// Judge an unvalued section: each document probed for a value under the
+/// leading key by the document, and one holding none probed the same way for
+/// the key held at all — under the alias `h` where the section counts one key
+/// apart, and `g1` where it groups by more — with no read of the leading key's
+/// rows end to end, and no sort where it groups by one key. With no filter the section walks the documents — the one read of a
 /// relation end to end it makes — and with one it reaches the matched
 /// documents by row id and reads nothing end to end.
-fn judge_null(plan: &QueryPlan, member: GroupMember, driven: bool) {
+fn judge_unvalued(plan: &QueryPlan, member: GroupMember, driven: bool) {
     plan.assert_no_full_scan_of("document_fields");
     plan.assert_no_full_scan_of("document_tags");
     judge_by_document(plan, "m", member);
+    let single = plan.rows().iter().all(|row| !row.detail.contains(" g2 "));
+    if let GroupMember::Field(_) = member {
+        let held = rows_of(plan, if single { "h" } else { "g1" });
+        held.assert_searches_through("document_fields", Access::PrimaryKey);
+        held.assert_search_constraint("document_fields", "(document=? AND key=? AND ordinal<?)");
+    }
+    assert!(
+        !single || !sorts_the_page(plan),
+        "one key's special groups were sorted: {:?}",
+        plan.rows()
+    );
     if driven {
         plan.assert_no_full_scan();
         rows_of(plan, "d").assert_searches_through("documents", Access::RowId);
@@ -2204,7 +2699,7 @@ fn judge_null(plan: &QueryPlan, member: GroupMember, driven: bool) {
             plan.unbounded_steps()
                 .iter()
                 .all(|row| row.scans() == Some("d") && row.index().is_some()),
-            "an unfiltered null section reads more than the documents end to end: {:?}\n\
+            "an unfiltered unvalued section reads more than the documents end to end: {:?}\n\
              emitted SQL: {}",
             plan.rows(),
             plan.sql()
@@ -2212,7 +2707,7 @@ fn judge_null(plan: &QueryPlan, member: GroupMember, driven: bool) {
     }
 }
 
-/// **A `null`-lead section probes each document for its leading key by the
+/// **An unvalued section probes each document for its leading key by the
 /// document.** Whether a document holds a value under the leading key is one
 /// seek of that document's rows — the primary key's `(document, key)` prefix
 /// for a field, the `(document, ordinal)` index for a tag — so no document
@@ -2227,12 +2722,12 @@ fn judge_null(plan: &QueryPlan, member: GroupMember, driven: bool) {
 /// index dropped, the tag probe reads something else; a driven plan rebuilt
 /// to walk the documents fails.
 #[test]
-fn a_null_lead_section_probes_each_document_for_its_leading_key_by_the_document() {
+fn an_unvalued_section_probes_each_document_for_its_leading_key_by_the_document() {
     let mut counting_store = Counting::new("count-null-plan");
     for bar in LEAD_BARS {
-        let statement = CountStatement::NullLead(bar.member);
+        let statement = CountStatement::UnvaluedLead(bar.member);
         let alone = counting(vec![(bar.key)()]);
-        judge_null(
+        judge_unvalued(
             &plan_of(&counting_store.plans(&alone), statement),
             bar.member,
             false,
@@ -2243,7 +2738,7 @@ fn a_null_lead_section_probes_each_document_for_its_leading_key_by_the_document(
             counting_store.resumed(&crossed, &[None, None, Some("x")]),
         ] {
             let plan = plan_of(&counting_store.plans(&params), statement);
-            judge_null(&plan, bar.member, false);
+            judge_unvalued(&plan, bar.member, false);
             judge_by_document(&plan, "g2", GroupMember::Tag);
             judge_by_document(&plan, "g3", GroupMember::Field(FieldOrder::Raw));
         }
@@ -2251,7 +2746,7 @@ fn a_null_lead_section_probes_each_document_for_its_leading_key_by_the_document(
             &counting_store.plans(&alone.clone().with_predicates([Predicate::tag("draft")])),
             statement,
         );
-        judge_null(&driven, bar.member, true);
+        judge_unvalued(&driven, bar.member, true);
 
         // Control: a driven section that walks the documents.
         let walked = rewritten(&driven, |detail| {
@@ -2260,8 +2755,8 @@ fn a_null_lead_section_probes_each_document_for_its_leading_key_by_the_document(
                 "SCAN d USING COVERING INDEX documents_suffix_key",
             )
         });
-        failure_of("a driven null section that walks the documents", || {
-            judge_null(&walked, bar.member, true)
+        failure_of("a driven unvalued section that walks the documents", || {
+            judge_unvalued(&walked, bar.member, true)
         });
         if let GroupMember::Field(_) = bar.member {
             // Control: the probe through the leading key's value index.
@@ -2279,7 +2774,7 @@ fn a_null_lead_section_probes_each_document_for_its_leading_key_by_the_document(
                 },
             );
             failure_of("a probe that reads the key's value index", || {
-                judge_null(&unkeyed, bar.member, false)
+                judge_unvalued(&unkeyed, bar.member, false)
             });
         }
     }
@@ -2287,8 +2782,8 @@ fn a_null_lead_section_probes_each_document_for_its_leading_key_by_the_document(
     counting_store.drop_index("document_tags_document_ordinal");
     let plans = counting_store.plans(&counting(vec![GroupKey::tag()]));
     failure_of("document_tags_document_ordinal dropped", || {
-        judge_null(
-            &plan_of(&plans, CountStatement::NullLead(GroupMember::Tag)),
+        judge_unvalued(
+            &plan_of(&plans, CountStatement::UnvaluedLead(GroupMember::Tag)),
             GroupMember::Tag,
             false,
         )
@@ -2333,7 +2828,7 @@ fn judge_narrow(small: &Counting, large: &Counting, params: &CountParams) {
 /// whatever excluding part stands beside it.
 ///
 /// **An unfiltered grouped count is linear in the vault, and says so.** Its
-/// `null`-lead section walks every document once, so its full-scan steps grow
+/// unvalued section walks every document once, so its full-scan steps grow
 /// by exactly one per document added; its valued section reads the leading
 /// key's rows from the page's position, so its VM steps grow with them too.
 /// An unfiltered ungrouped count is the b-tree's own count of `documents`,
@@ -3010,10 +3505,10 @@ fn null_section_scales_with_matches_and_small_part_in_either_order() {
                 plan.statement,
                 ReadStatement::Count(CountStatement::ValuedWindow(_))
             )));
-            judge_null(
+            judge_unvalued(
                 &plan_of(
                     &plans,
-                    CountStatement::NullLead(GroupMember::Field(FieldOrder::Typed)),
+                    CountStatement::UnvaluedLead(GroupMember::Field(FieldOrder::Typed)),
                 ),
                 GroupMember::Field(FieldOrder::Typed),
                 true,
@@ -3097,9 +3592,9 @@ fn null_section_scales_with_matches_and_small_part_in_either_order() {
             for store in [&small, &large] {
                 let null = plan_of(
                     &store.plans(&params),
-                    CountStatement::NullLead(GroupMember::Field(FieldOrder::Typed)),
+                    CountStatement::UnvaluedLead(GroupMember::Field(FieldOrder::Typed)),
                 );
-                judge_null(&null, GroupMember::Field(FieldOrder::Typed), true);
+                judge_unvalued(&null, GroupMember::Field(FieldOrder::Typed), true);
                 rows_of(&null, "tg").assert_searches_through(
                     "document_tags",
                     Access::Index("document_tags_folded_name"),
@@ -3287,7 +3782,7 @@ fn single_page_multi_key_count_stays_inline_without_temp_db_and_spills_past_limi
             matches!(
                 plan.statement,
                 ReadStatement::Count(
-                    norn_store::CountStatement::NullLead(_)
+                    norn_store::CountStatement::UnvaluedLead(_)
                         | norn_store::CountStatement::ValuedLead(_)
                 )
             )
