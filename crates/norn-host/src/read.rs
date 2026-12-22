@@ -272,6 +272,8 @@ where
         &self,
         params: &CountParams,
     ) -> Result<Answered<CountReport, CountWork>, ErrorEnvelope> {
+        let dated = self.dated(params)?;
+        let params = dated.params.as_ref();
         let need = if params.by.len() > 1 {
             if params.after.is_none() {
                 norn_store::ReadNeed::SourceAndOptionalScratch
@@ -281,8 +283,9 @@ where
         } else {
             norn_store::ReadNeed::Source
         };
-        self.answer_read_on_hold_for(&params.vault, need, |name, hold| {
-            // A retained count binds its cursor to the serialized selection.
+        let mut answered = self.answer_read_on_hold_for(&params.vault, need, |name, hold| {
+            // A retained count binds its cursor to the serialized selection,
+            // its `today` already the day the cursor records.
             // Admission has checked the precondition. Keep the original name
             // in that binding so either spelling can continue the same page.
             let mut query = std::borrow::Cow::Borrowed(params);
@@ -292,7 +295,9 @@ where
                 query.to_mut().vault = norn_wire::VaultAddress::name(name.clone());
             }
             Ok(hold.snapshot().count(&query, hold.content_model())?.into())
-        })
+        })?;
+        dated.record_in(&mut answered.answer.report);
+        Ok(answered)
     }
 
     /// Answer a `find`: one page of the documents `params` asks for, from the
@@ -301,11 +306,15 @@ where
         &self,
         params: &FindParams,
     ) -> Result<Answered<FindReport, FindWork>, ErrorEnvelope> {
-        self.answer_query(
+        let dated = self.dated(params)?;
+        let params = dated.params.as_ref();
+        let mut answered = self.answer_query(
             &params.vault,
             crate::lifecycle::loading::Request::Find(params),
             |hold| Ok(hold.find(params)?.into()),
-        )
+        )?;
+        dated.record_in(&mut answered.answer.report);
+        Ok(answered)
     }
 
     /// Answer a `validate`: one page of the findings `params` asks for, or
@@ -314,11 +323,15 @@ where
         &self,
         params: &ValidateParams,
     ) -> Result<Answered<ValidateReport, ValidateWork>, ErrorEnvelope> {
-        self.answer_query(
+        let dated = self.dated(params)?;
+        let params = dated.params.as_ref();
+        let mut answered = self.answer_query(
             &params.vault,
             crate::lifecycle::loading::Request::Validate(params),
             |hold| Ok(hold.validate(params)?.into()),
-        )
+        )?;
+        dated.record_in(&mut answered.answer.report);
+        Ok(answered)
     }
 
     /// Answer a `describe`: one page of the facets `params` asks for, from

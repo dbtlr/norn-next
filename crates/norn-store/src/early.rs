@@ -54,6 +54,7 @@ pub fn predicate(value: &Predicate) -> Boundary {
         | Predicate::Missing { .. }
         | Predicate::Before { .. }
         | Predicate::After { .. }
+        | Predicate::On { .. }
         | Predicate::Path { .. } => Boundary::Content,
         Predicate::Tag { .. } | Predicate::LinksTo { .. } | Predicate::Resolves { .. } => {
             Boundary::Structure
@@ -176,6 +177,10 @@ fn every_shape_has_one_step() {
             Boundary::Content,
         ),
         (r#"{"op":"after","key":"k","value":"v"}"#, Boundary::Content),
+        (
+            r#"{"op":"on","key":"k","day":"2026-12-21"}"#,
+            Boundary::Content,
+        ),
         (r#"{"op":"path","glob":"**"}"#, Boundary::Content),
         (r#"{"op":"tag","name":"x"}"#, Boundary::Structure),
         (r#"{"op":"links_to","target":"note"}"#, Boundary::Structure),

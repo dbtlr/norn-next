@@ -191,9 +191,34 @@ field rule does. Empty text, an empty list or map, `false`, `0` and the text
 that start with a hyphen, as in `--status=-draft`.
 
 Command and global options take precedence. Use `--eq tag:work` for a field
-named `tag` and `--eq fields:x` for the reserved name `fields`. Use `--where`
-for names containing a colon. Only `--where` reads brackets as a list.
+named `tag`, `--eq on:VALUE` for a field named `on` and `--eq fields:x` for
+the reserved name `fields`. Use `--where` for names containing a colon. Only `--where` reads brackets as a list.
 For `set` and `repair`, use explicit filters such as `--eq` and `--where`.
+
+Use `--on FIELD:YYYY-MM-DD` to list the notes with a date in a field on one
+calendar day. The date can have any time of day, or none:
+
+```sh
+norn --vault notes find --on due:2026-12-21
+norn --vault notes find --on due:today
+```
+
+The day is the one written in the note. Norn does not convert the time zone.
+A note with `due: 2026-12-21T00:30:00+02:00` is on December 21. The same
+instant written as `2026-12-20T22:30:00Z` is on December 20. `--eq`,
+`--before` and `--after` still compare the instants on a field declared
+`date`.
+
+The field does not have to be declared a date. Only real dates match, so
+`2026-02-30` and `2026-12-21 maybe` are on no day. A list matches when one of
+its values is on the day. A malformed day in the command exits 2 before any
+request.
+
+`today` is the local date where `norn serve` runs, which can differ from yours
+when the host is on another machine. It keeps the date of the first page: a
+`--cursor` from `--on due:today` continues that day after midnight. A cursor
+from a request without `today` is refused with it (exit 2). A plan you reviewed
+changes the notes it lists, whatever the date is when you apply it.
 
 `--tag` matches a complete tag name, ignoring case. Omit the leading `#`.
 For a document tagged only `#Area/Work`, use `--tag area/work`. The parent

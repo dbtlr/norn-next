@@ -24,6 +24,7 @@
 mod advisory;
 mod answer_order;
 mod conjunction;
+mod day;
 mod drive;
 mod filter;
 mod finding;
@@ -67,10 +68,18 @@ pub(crate) use finding::{
     FINDING_LINK_COLUMNS, FINDING_ROW_COLUMNS, FindingBase, cursor_position, finding_base,
     linked_finding_base, projected_findings,
 };
-pub(crate) use glob::register_functions;
 pub(crate) use keys::key_walk;
 pub(crate) use naming::{Naming, SuffixSpellings, wire_path};
 pub(crate) use run::{Lookups, Ran, StatementFailure, Stepped, StreamFailure};
+
+/// Register every function a read builder's statements call on a read
+/// connection.
+pub(crate) fn register_functions(
+    connection: &norn_db::rusqlite::Connection,
+) -> Result<(), StoreError> {
+    glob::register_functions(connection)?;
+    day::register_function(connection)
+}
 
 /// How many rows a page holds when a request names no bound.
 ///

@@ -17,7 +17,9 @@ use crate::resolve;
 /// as a test of one document at its key, and — where it keeps its documents in
 /// the answer's path order ([`ReadFilter::is_path_ordered`]) — as those
 /// documents from a place in that order, a seek of the same index past its
-/// key and value, or one such seek per value or container, merged.
+/// key and value, or one such seek per value or container, merged. A day
+/// ([`ReadFilter::OnDay`]) seeks a few ranges rather than one place and costs
+/// the values they hold, of which it keeps the dates on the day.
 /// [`ReadFilter::all`] and [`ReadFilter::slot`] keep the same discipline as
 /// [`crate::FindStatement`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,6 +54,12 @@ pub enum ReadFilter {
     Before(FieldOrder),
     /// A value row under the key sorts after the bound under the order.
     After(FieldOrder),
+    /// A value row under the key is a date written on the day, whatever type
+    /// the key is declared. Its set seeks each range the day's dates are
+    /// written in on `document_fields_raw`, and the written-day function reads
+    /// each value a range reaches. One document's answer reads the document's
+    /// own rows under the key.
+    OnDay,
     /// The body matches a full-text query, through `documents_fts`.
     FullText,
     /// The path matches a glob under the root's path order: the glob's
@@ -89,7 +97,7 @@ pub enum ReadFilter {
 }
 
 /// How many filter shapes [`ReadFilter::all`] holds.
-pub const READ_FILTERS: usize = 14;
+pub const READ_FILTERS: usize = 15;
 
 impl ReadFilter {
     /// Every filter shape, in slot order. A filter that compares values is
@@ -112,6 +120,7 @@ impl ReadFilter {
             Self::Finding,
             Self::LinksTo(SuffixKey::Comparison),
             Self::ExcludePathGlob(StoredPathOrder::Sensitive),
+            Self::OnDay,
         ]
     }
 
@@ -131,7 +140,7 @@ impl ReadFilter {
     /// equality, a tag, a finding and a path part either way, and a
     /// membership and a presence ascending, each merging several seeks. Such
     /// a filter drives a page from the place it resumes at, so a continuation
-    /// costs its page, not what the filter keeps. A range, a full-text match,
+    /// costs its page, not what the filter keeps. A range, a day, a full-text match,
     /// a resolution and a links-to part reach their documents in another
     /// order, and an excluding filter keeps no documents of its own.
     pub fn is_path_ordered(self, descending: bool) -> bool {
@@ -143,6 +152,7 @@ impl ReadFilter {
             | Self::Absent
             | Self::Before(_)
             | Self::After(_)
+            | Self::OnDay
             | Self::FullText
             | Self::Resolves(_)
             | Self::LinksTo(_) => false,
@@ -167,6 +177,7 @@ impl ReadFilter {
             Self::Finding => 11,
             Self::LinksTo(_) => 12,
             Self::ExcludePathGlob(_) => 13,
+            Self::OnDay => 14,
         };
         assert!(
             slot < READ_FILTERS,
@@ -654,7 +665,9 @@ impl Rows {
 /// The rows a filter of `shape` binding `values` reads, read for `reached`,
 /// its values bound by `binder` in the order the condition names them.
 ///
-/// Every shape reads the same rows either way but two. The set of documents a
+/// Every shape reads the same rows either way but three. A day's set is
+/// sought in the ranges its dates are written in, and one document's question
+/// is asked of its own rows under the key. The set of documents a
 /// finding kind stands over is its findings, each joined to the document at
 /// its path, and one document's question is whether one stands at its path,
 /// which a seek at that path answers. A presence and an absence ask one
@@ -752,6 +765,33 @@ fn rows_of(shape: ReadFilter, values: &[Value], reached: Reached, binder: &mut B
         }
         ReadFilter::Before(order) => bounded(order, "<", &mut next),
         ReadFilter::After(order) => bounded(order, ">", &mut next),
+        ReadFilter::OnDay => {
+            let key = binder.bind(values[0].clone());
+            let mut read_on_the_day = || {
+                let day = binder.bind(values[1].clone());
+                format!("{}(fd.raw, {day})", super::day::WRITTEN_ON_FUNCTION)
+            };
+            if reached == Reached::OneDocument {
+                return Rows::new(
+                    "document_fields AS fd",
+                    "fd.document",
+                    format!("fd.key = {key} AND {}", read_on_the_day()),
+                );
+            }
+            let decided = if seek_only {
+                String::new()
+            } else {
+                format!(" AND {}", read_on_the_day())
+            };
+            let ranges = binder.bind(values[2].clone());
+            Rows::new(
+                &format!("json_each({ranges}) AS dy CROSS JOIN document_fields AS fd"),
+                "fd.document",
+                format!(
+                    "fd.key = {key} AND fd.raw >= dy.value ->> 0 AND fd.raw < dy.value ->> 1{decided}"
+                ),
+            )
+        }
         ReadFilter::FullText => {
             let query = next();
             Rows::new(
@@ -1018,6 +1058,7 @@ fn source_bound(
         | ReadFilter::Absent
         | ReadFilter::Before(_)
         | ReadFilter::After(_)
+        | ReadFilter::OnDay
         | ReadFilter::FullText
         | ReadFilter::PathGlob(_)
         | ReadFilter::ExcludePathGlob(_)

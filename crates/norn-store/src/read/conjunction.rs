@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use norn_db::rusqlite::types::Value;
-use norn_wire::{Pattern, Predicate, RequestPart, Unsatisfied, fold_tag};
+use norn_wire::{OnDay, Pattern, Predicate, RequestPart, Unsatisfied, fold_tag};
 
 use super::advisory::{Compared, DateComparison};
 use super::filter::{Filter, PathPart, ReadFilter};
@@ -385,6 +385,14 @@ impl Snapshot {
                 };
                 filter(shape, vec![text(key), Value::Text(bound)])
             }
+            Predicate::On { key, day, .. } => match day {
+                OnDay::Day(day) => filter(ReadFilter::OnDay, super::day::filter_values(key, *day)?),
+                // The host reads `today` as a day before a request reaches the
+                // store, which holds no clock.
+                OnDay::Today => Err(PageRefusal::UnknownPart {
+                    part: RequestPart::unknown("`today`, which the host reads as a day"),
+                }),
+            },
             // A query the engine parses can still hold no word — a quoted run
             // of punctuation, or every phrase of an `AND`, `OR`, `NOT` or
             // `NEAR` alike — which FTS5 reads as a phrase of no token, so the
@@ -564,7 +572,8 @@ fn query_problem(problem: &norn_db::rusqlite::Error) -> Option<String> {
 
 /// The comparison `predicate` makes over a key with a dated order, naming the
 /// spellings of the values it compares the key's dates against, or `None`
-/// where it compares no value against a dated key.
+/// where it compares no value against a dated key. A day part compares the
+/// days as written and applies no offset, so it assumes none.
 ///
 /// Called on a part that compiled, so every value it names reads as a date.
 fn date_comparison(predicate: &Predicate, declared: &ContentModel) -> Option<DateComparison> {
@@ -593,7 +602,8 @@ pub(crate) fn predicate_key(predicate: &Predicate) -> Option<&str> {
         | Predicate::Has { key, .. }
         | Predicate::Missing { key, .. }
         | Predicate::Before { key, .. }
-        | Predicate::After { key, .. } => Some(key),
+        | Predicate::After { key, .. }
+        | Predicate::On { key, .. } => Some(key),
         _ => None,
     }
 }

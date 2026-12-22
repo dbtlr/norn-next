@@ -1960,6 +1960,7 @@ mod schema {
                     "missing",
                     "before",
                     "after",
+                    "on",
                     "matches",
                     "path",
                     "links_to",
@@ -1994,6 +1995,10 @@ mod schema {
             assert_eq!(
                 branch("has_finding")["properties"]["kind"]["$ref"].as_str(),
                 Some("#/$defs/FindingKind")
+            );
+            assert_eq!(
+                branch("on")["properties"]["day"]["pattern"].as_str(),
+                Some("^(today|[0-9]{4}-[0-9]{2}-[0-9]{2})$")
             );
             for definition in ["ResolutionTarget", "FindingKind"] {
                 assert!(
@@ -3516,6 +3521,7 @@ mod round_trip {
             Predicate::missing("due"),
             Predicate::before("due", "2026-01-01"),
             Predicate::after("due", "2026-01-01"),
+            Predicate::on("due", norn_wire::OnDay::Today),
             Predicate::matches("norn NEAR vault"),
             Predicate::path("docs/**"),
             Predicate::links_to(target("glossary#Design")),
@@ -7734,6 +7740,15 @@ mod round_trip {
                 r#"{"op":"in","key":"type","values":["note","task"]}"#
             );
             assert_eq!(wire(&Predicate::has("due")), r#"{"op":"has","key":"due"}"#);
+            for text in ["today", "2026-12-21"] {
+                let day: norn_wire::OnDay = text.parse().expect("a day a request asks for");
+                let spelled = format!(r#"{{"op":"on","key":"due","day":"{text}"}}"#);
+                assert_eq!(wire(&Predicate::on("due", day)), spelled);
+                assert_eq!(
+                    serde_json::from_str::<Predicate>(&spelled).expect("a day part"),
+                    Predicate::on("due", day)
+                );
+            }
             assert_eq!(
                 wire(&Predicate::matches("norn NEAR vault")),
                 r#"{"op":"matches","query":"norn NEAR vault"}"#
@@ -7769,6 +7784,25 @@ mod round_trip {
                 serde_json::from_str::<Predicate>(r#"{"op":"near","query":"x"}"#).is_err(),
                 "a part nobody minted read back as one"
             );
+        }
+        // a_day_part_refuses_a_malformed_day_and_says_what_to_write
+        {
+            for day in [
+                r#""2026-02-30""#,
+                r#""2026-12-21T00:00:00Z""#,
+                r#""Today""#,
+                r#""today ""#,
+            ] {
+                let refused = serde_json::from_str::<Predicate>(&format!(
+                    r#"{{"op":"on","key":"due","day":{day}}}"#
+                ))
+                .expect_err(day)
+                .to_string();
+                assert!(
+                    refused.contains(day) && refused.contains("write a real date as YYYY-MM-DD"),
+                    "{refused}"
+                );
+            }
         }
         // a_membership_part_refuses_bytes_that_name_no_value
         {
@@ -7844,6 +7878,58 @@ mod round_trip {
                     error.to_string().contains("names no position"),
                     "`{spelling}` refused with another account: {error}"
                 );
+            }
+        }
+        // a_cursor_records_today_after_its_other_fields_and_only_where_it_was_read
+        {
+            let day: norn_wire::CalendarDay = "2026-12-21".parse().expect("a calendar day");
+            let order = Sort::new(SortKey::path(), Direction::Ascending);
+            let plain = Cursor::new(
+                Snapshot::new("e", 1, None, None),
+                CursorKey::document(order, None, "notes/a.md"),
+            );
+            assert_eq!(plain.today(), None);
+            let fields = concat!(
+                r#"{"snapshot":{"epoch":"e","generation":1,"schema_fingerprint":null,"#,
+                r#""sidecar_revision":null},"key":{"row":"document","order":{"key":{"by":"path"},"#,
+                r#""direction":"ascending"},"sort":null,"path":"notes/a.md"}"#
+            );
+            assert_eq!(wire(&plain), opaque(format!("{fields}}}").as_bytes()));
+            let dated = plain.clone().with_today(day);
+            assert_eq!(
+                wire(&dated),
+                opaque(format!(r#"{fields},"today":"2026-12-21"}}"#).as_bytes())
+            );
+            let read: Cursor = serde_json::from_str(&wire(&dated)).expect("reading a cursor back");
+            assert_eq!((read.today(), &read), (Some(day), &dated));
+
+            let retained = Cursor::retained_count(
+                Snapshot::new("e", 1, None, None),
+                [GroupKey::field("status")],
+                [GroupEntry::value("open")],
+                "result-1",
+                "selection-1",
+            )
+            .with_today(day);
+            round_trip(&retained);
+            assert_eq!(retained.without_retained_count().today(), Some(day));
+
+            // A null day, a day in another spelling, and a day on rows no
+            // filter selects are cursors nobody minted.
+            for forged in [
+                format!(r#"{fields},"today":null}}"#),
+                format!(r#"{fields},"today":"today"}}"#),
+                concat!(
+                    r#"{"snapshot":{"epoch":"e","generation":1,"schema_fingerprint":null,"#,
+                    r#""sidecar_revision":null},"key":{"row":"facet","kind":"path_rule","#,
+                    r#""key":"a"},"today":"2026-12-21"}"#
+                )
+                .to_string(),
+            ] {
+                let refused = serde_json::from_str::<Cursor>(&opaque(forged.as_bytes()))
+                    .expect_err(&forged)
+                    .to_string();
+                assert!(refused.contains("names no position"), "{refused}");
             }
         }
         // a_tally_cursor_spelling_its_members_as_bare_texts_names_no_position

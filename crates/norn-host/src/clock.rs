@@ -1,10 +1,13 @@
-//! The one clock reading a plan's templates are filled from.
+//! The one clock reading a request's `today` and a plan's templates are read
+//! from.
 //!
 //! A creation rule's `{{now}}`, `{{date}}` and `{{time}}` are local: they
 //! state the day and the time where the host runs, and the offset that zone
-//! stood at. `norn-config` fills a template from a [`LocalTimestamp`] it is
-//! handed and reads no clock, so the clock is read here, once per plan, and
-//! the reading is what every template of that plan fills from.
+//! stood at. A filter's `today` is the same local day ([`crate::today`]).
+//! `norn-config` fills a template from a [`LocalTimestamp`] it is
+//! handed and reads no clock, so the clock is read here, once per request that
+//! needs it, and the reading is what every template and every `today` of that
+//! request reads.
 
 use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
@@ -19,8 +22,10 @@ use norn_config::schema::{LocalTimestamp, NotALocalTimestamp};
 /// zone whose offset is a day or more from UTC, which POSIX allows and
 /// RFC 3339 cannot write, reads as UTC here.
 ///
-/// **Read once per plan**, and only by a plan whose creations or repairs need
-/// it: the planner's expansion of each creation (`crate::planner::rule`) reads
+/// **Read once per request**, and only by one that needs it: a read or a
+/// repair whose filters ask for `today` on their first page
+/// ([`crate::today`]), and a plan whose `where` targets ask for it or whose
+/// creations or repairs fill from it. The planner's expansion of each creation (`crate::planner::rule`) reads
 /// it the first time a creation by rule, or a rule default reading a clock
 /// token that is proposed for a field or compared with a filled value, asks,
 /// and a repair (`crate::planner::repair`) the first time a rule default or a
@@ -28,26 +33,58 @@ use norn_config::schema::{LocalTimestamp, NotALocalTimestamp};
 /// the plan fills from that one reading ([`OneReading`]).
 ///
 /// **The one seam the host reads the clock through, and counted**: each call
-/// is one reading, tallied on the account the planning thread works for
-/// ([`crate::evidence::count_clock_read`]), so a bar can hold a plan to one.
+/// is one reading, tallied on the account the reading thread works for
+/// ([`crate::evidence::count_clock_read`]), so a bar can hold a request to one.
 pub(crate) fn local_now() -> Result<LocalTimestamp, NotALocalTimestamp> {
     crate::evidence::count_clock_read();
     local_timestamp(Timestamp::now(), &TimeZone::system())
 }
 
+/// A clock a case sets, in place of the machine's: what it reads is counted as
+/// a reading of the machine's is.
+#[cfg(any(test, feature = "induced-failure"))]
+#[derive(Clone)]
+pub struct SetClock(std::sync::Arc<std::sync::Mutex<LocalTimestamp>>);
+
+#[cfg(any(test, feature = "induced-failure"))]
+impl SetClock {
+    /// A clock standing at `now`.
+    pub fn at(now: LocalTimestamp) -> Self {
+        SetClock(std::sync::Arc::new(std::sync::Mutex::new(now)))
+    }
+
+    /// Move the clock to `now`.
+    pub fn set(&self, now: LocalTimestamp) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+    }
+
+    pub(crate) fn read(&self) -> LocalTimestamp {
+        crate::evidence::count_clock_read();
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// The refusal in words of a plan that needs a local time from a clock that
 /// gives none: `named` is what could not be filled, as the refusal names it.
-/// The one wording a creation and a repair refuse an unreadable clock in.
+/// The one wording a creation, a repair and a read asking for `today` refuse an
+/// unreadable clock in.
 pub(crate) fn cannot_fill(named: &str) -> String {
     format!(
         "the host's clock cannot be read as a local time {named} can fill: {NotALocalTimestamp}"
     )
 }
 
-/// A plan's one clock reading: taken from `clock` the first time something
-/// asks, and answered from then on, so every part of one plan that reads the
-/// clock — a repair's rule defaults and the creations its planning expands —
-/// fills from the same instant, and a plan nothing of which asks takes none.
+/// A request's one clock reading: taken from `clock` the first time something
+/// asks, and answered from then on, so every part of one request that reads the
+/// clock — a filter's `today`, a repair's rule defaults and the creations a
+/// plan expands — reads the same instant, and a request nothing of which asks
+/// takes none.
 pub(crate) struct OneReading<'c> {
     clock: &'c dyn Fn() -> Result<LocalTimestamp, NotALocalTimestamp>,
     read: std::cell::Cell<Option<Result<LocalTimestamp, NotALocalTimestamp>>>,

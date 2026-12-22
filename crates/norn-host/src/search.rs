@@ -607,12 +607,16 @@ where
         &self,
         params: &SearchParams,
     ) -> Result<Answered<SearchReport, SearchCost>, ErrorEnvelope> {
+        let dated = self.dated(params)?;
+        let params = dated.params.as_ref();
         let vault = params.vault.registered_name();
-        self.answer_query(&params.vault, Request::Search(params), |hold| {
+        let mut answered = self.answer_query(&params.vault, Request::Search(params), |hold| {
             hold.search(params, |snapshot, declared, early| {
                 self.search_on(vault, snapshot, declared, params, early)
             })
-        })
+        })?;
+        dated.record_in(&mut answered.answer.report);
+        Ok(answered)
     }
 
     /// One search's answer on `snapshot`. An early hold samples no vector

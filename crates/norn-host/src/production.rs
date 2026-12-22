@@ -35,6 +35,7 @@ use norn_wire::{
 
 use crate::applier::Applier;
 use crate::apply::PlanGround;
+use crate::clock::OneReading;
 use crate::derivation::{
     Cause, Decided, Declared, Plan, PlannedFinding, Quarantine, SIDES, UNREAD_BLOCK_KINDS,
     WALKED_KINDS, decodes, document_path, plan_document, plan_quarantine, plan_reload_document,
@@ -370,6 +371,9 @@ pub struct ProductionEntryOps {
     /// write, as a crash there would leave it.
     #[cfg(any(test, feature = "induced-failure"))]
     interrupt_before_activation: std::sync::atomic::AtomicBool,
+    /// The clock a case set in place of the machine's.
+    #[cfg(any(test, feature = "induced-failure"))]
+    set_clock: Option<crate::clock::SetClock>,
 }
 
 /// The build identity a host is given where its composition names none: the
@@ -535,6 +539,7 @@ fn apply_over(
     progress: &ApplyProgress,
     reporter: &ProgressReporter<ProductionAttachment>,
     evidence: &JobEvidence,
+    clock: &OneReading<'_>,
 ) -> ApplyEnd {
     let ground = attachment.plan_ground();
     let snapshot = {
@@ -588,7 +593,7 @@ fn apply_over(
     let resolved = match plan {
         PlanDocument::Resolved(resolved) => resolved,
         PlanDocument::Operations(authored) => {
-            match crate::apply::resolve_on(authored, &ground, name, &planned_on) {
+            match crate::apply::resolve_on(authored, &ground, name, &planned_on, clock) {
                 Ok(resolution) => match crate::apply::fully_resolved(resolution) {
                     Ok(resolution) => resolution.plan,
                     Err(refused) => return ApplyEnd::answered(Err(refused)),
@@ -922,7 +927,18 @@ impl ProductionEntryOps {
             regeneration_resources: crate::RegenerationResources::Available,
             #[cfg(any(test, feature = "induced-failure"))]
             interrupt_before_activation: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(any(test, feature = "induced-failure"))]
+            set_clock: None,
         }
+    }
+
+    /// Read the time off `clock` rather than the machine's, so a case can
+    /// stand a host at a day and move it past midnight.
+    #[cfg(any(test, feature = "induced-failure"))]
+    #[must_use]
+    pub fn with_clock(mut self, clock: crate::clock::SetClock) -> Self {
+        self.set_clock = Some(clock);
+        self
     }
 
     /// Serve as `build`: the identity the transition ledger records this
@@ -2943,7 +2959,16 @@ impl EntryOps for ProductionEntryOps {
             return Err(JobFailure::LostMaintainership);
         }
         rolling::controls_changed(attachment)?;
-        let ended = apply_over(name, attachment, plan, progress, reporter, &self.evidence);
+        let clock = || self.local_now();
+        let ended = apply_over(
+            name,
+            attachment,
+            plan,
+            progress,
+            reporter,
+            &self.evidence,
+            &OneReading::of(&clock),
+        );
         // Any answered apply may have committed lane-1 work: publication,
         // or confirmation of another writer's completed targets, even when
         // this attempt published nothing and answered a refusal.
@@ -3098,6 +3123,16 @@ impl EntryOps for ProductionEntryOps {
     /// spent.
     fn count_leg_mint(&self, statements: u64) {
         self.evidence.count_mint_under_the_gate(statements);
+    }
+
+    #[cfg(any(test, feature = "induced-failure"))]
+    fn local_now(
+        &self,
+    ) -> Result<norn_config::schema::LocalTimestamp, norn_config::schema::NotALocalTimestamp> {
+        match &self.set_clock {
+            Some(clock) => Ok(clock.read()),
+            None => crate::clock::local_now(),
+        }
     }
 
     fn semantic(&self) -> Option<&crate::semantic::SemanticEngines> {

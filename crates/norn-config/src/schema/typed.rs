@@ -46,6 +46,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use norn_text::{LinkFamily, parse_wikilinks_in_text};
+use norn_wire::WrittenDate;
 
 /// The declared type of a frontmatter field.
 ///
@@ -146,7 +147,8 @@ impl FieldType {
                 "false" => Ok(TypedValue::Boolean(false)),
                 _ => Err(NotThisType { declared: self }),
             },
-            FieldType::Date => read_date(raw.trim())
+            FieldType::Date => WrittenDate::read(raw)
+                .map(DateValue::of)
                 .map(TypedValue::Date)
                 .ok_or(NotThisType { declared: self }),
         }
@@ -196,6 +198,17 @@ pub struct DateValue {
 }
 
 impl DateValue {
+    /// The value a date as written names. [`WrittenDate::read`] is the one
+    /// definition of a date, which the day filter reads values by too.
+    fn of(written: WrittenDate) -> Self {
+        DateValue {
+            seconds: written.seconds(),
+            offset: written
+                .offset_minutes()
+                .map_or(Offset::Unstated, Offset::Stated),
+        }
+    }
+
     /// The UTC second this value names, reading an unstated offset as zero.
     pub fn seconds(self) -> i64 {
         self.seconds
@@ -409,141 +422,4 @@ fn orderable_float(number: f64) -> u64 {
 /// The bit pattern whose unsigned order is `value`'s signed order.
 fn orderable_integer(value: i64) -> u64 {
     (value as u64) ^ (1 << 63)
-}
-
-/// Reads a calendar day or an instant, or nothing.
-fn read_date(raw: &str) -> Option<DateValue> {
-    let (day, rest) = raw.split_at_checked(10)?;
-    let days = civil_days(day)?;
-    if rest.is_empty() {
-        return Some(DateValue {
-            seconds: days * 86_400,
-            offset: Offset::Unstated,
-        });
-    }
-    let rest = rest.strip_prefix(['T', 't', ' '])?;
-    let (clock, zone) = split_zone(rest);
-    let seconds_in_day = clock_seconds(clock)?;
-    let offset = read_offset(zone)?;
-    let applied = match offset {
-        Offset::Unstated => 0,
-        Offset::Stated(minutes) => i64::from(minutes) * 60,
-    };
-    Some(DateValue {
-        seconds: days * 86_400 + seconds_in_day - applied,
-        offset,
-    })
-}
-
-/// Splits a time from the zone suffix written after it.
-fn split_zone(rest: &str) -> (&str, &str) {
-    match rest
-        .char_indices()
-        .find(|(index, ch)| matches!(ch, 'Z' | 'z') || (matches!(ch, '+' | '-') && *index > 0))
-    {
-        Some((index, _)) => rest.split_at(index),
-        None => (rest, ""),
-    }
-}
-
-/// The number of days from 1970-01-01 to the `YYYY-MM-DD` in `day`.
-///
-/// Howard Hinnant's `days_from_civil`, which is exact for every proleptic
-/// Gregorian date and needs no table.
-///
-/// **A day the calendar does not have is refused rather than rolled.** The
-/// arithmetic below happily carries `2026-02-30` into `2026-03-02`, which would
-/// make a value that is not a date silently become a different date that is
-/// one; the reading's contract is that a value which is not its declared type
-/// is a refusal the caller decides about.
-fn civil_days(day: &str) -> Option<i64> {
-    let mut parts = day.split('-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: i64 = two_digits(parts.next()?)?;
-    let calendar_day: i64 = two_digits(parts.next()?)?;
-    if parts.next().is_some()
-        || !(1..=12).contains(&month)
-        || !(1..=days_in_month(year, month)).contains(&calendar_day)
-    {
-        return None;
-    }
-    let year = year - i64::from(month <= 2);
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + calendar_day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    Some(era * 146_097 + day_of_era - 719_468)
-}
-
-/// How many days the month has, in the proleptic Gregorian calendar a
-/// `YYYY-MM-DD` is read under. `month` is already known to be 1..=12.
-pub(crate) fn days_in_month(year: i64, month: i64) -> i64 {
-    match month {
-        2 if is_leap_year(year) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-/// Whether February has twenty-nine days in `year`.
-fn is_leap_year(year: i64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
-}
-
-/// The seconds into the day that `clock` names, reading `hh:mm[:ss[.fff]]`.
-///
-/// **A leap second is refused.** `23:59:60` names a second no day in this
-/// arithmetic has — every day here is exactly 86,400 seconds — so admitting it
-/// would read one written time as the midnight after it, which is the same
-/// aliasing a non-existent calendar day would be.
-fn clock_seconds(clock: &str) -> Option<i64> {
-    let clock = clock.split('.').next()?;
-    let mut parts = clock.split(':');
-    let hours = two_digits(parts.next()?)?;
-    let minutes = two_digits(parts.next()?)?;
-    let seconds = match parts.next() {
-        Some(field) => two_digits(field)?,
-        None => 0,
-    };
-    if parts.next().is_some() || hours > 23 || minutes > 59 || seconds > 59 {
-        return None;
-    }
-    Some(hours * 3_600 + minutes * 60 + seconds)
-}
-
-/// The offset a zone suffix states, or that it states none.
-fn read_offset(zone: &str) -> Option<Offset> {
-    if zone.is_empty() {
-        return Some(Offset::Unstated);
-    }
-    if matches!(zone, "Z" | "z") {
-        return Some(Offset::Stated(0));
-    }
-    let (sign, rest) = zone.split_at_checked(1)?;
-    let sign = match sign {
-        "+" => 1,
-        "-" => -1,
-        _ => return None,
-    };
-    let (hours, minutes) = match rest.split_once(':') {
-        Some((hours, minutes)) => (hours, minutes),
-        None if rest.len() == 4 => rest.split_at(2),
-        None => (rest, "00"),
-    };
-    let hours = i32::try_from(two_digits(hours)?).ok()?;
-    let minutes = i32::try_from(two_digits(minutes)?).ok()?;
-    if hours > 23 || minutes > 59 {
-        return None;
-    }
-    Some(Offset::Stated(sign * (hours * 60 + minutes)))
-}
-
-/// A field of ASCII digits, read as a number. A field that is not all digits is
-/// not a field of this grammar — `+1` and ` 1` are refusals rather than ones.
-fn two_digits(field: &str) -> Option<i64> {
-    if field.is_empty() || !field.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    field.parse().ok()
 }

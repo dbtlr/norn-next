@@ -33,6 +33,7 @@ mod search;
 mod semantic;
 mod status;
 mod text;
+mod today;
 mod transition;
 mod verification;
 
@@ -78,6 +79,8 @@ pub fn copied_sources(
 ) -> Vec<norn_wire::DocumentPath> {
     applier::copied_sources(plan, &norn_fs::PathNormalizer::for_sensitivity(sensitivity))
 }
+#[cfg(any(test, feature = "induced-failure"))]
+pub use clock::SetClock;
 pub use lifecycle::{
     ApplyEnd, ApplyEnding, ApplyProgress, BackgroundUnit, Demand, DemandLease, EntryOps,
     EntryReloadFailure, Established, Healing, HoldReading, Host, HostError, JobFailure,

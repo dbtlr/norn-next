@@ -171,22 +171,17 @@ impl PlanGround {
 /// The answer is the resolution, or the code planning ended in: a fault in
 /// the plan's own shape, a vault the planner could not read, or the refusal
 /// of the snapshot the `where` targets are matched on — answered as a read
-/// meeting it is, damage included.
+/// meeting it is, damage included. Every template and every `today` of the
+/// plan reads the one reading `clock` takes.
 pub(crate) fn resolve_on(
     authored: AuthoredPlan,
     ground: &PlanGround,
     name: &VaultName,
     snapshot: &PlanSnapshot<'_>,
+    clock: &OneReading<'_>,
 ) -> Result<Resolution, PageRefused> {
     let view = planning_view(ground, name).map_err(PageRefused::Answered)?;
-    resolve_through(
-        authored,
-        ground,
-        name,
-        snapshot,
-        &view,
-        &OneReading::of(&crate::clock::local_now),
-    )
+    resolve_through(authored, ground, name, snapshot, &view, clock)
 }
 
 /// The vault on `ground` as the planner reads it, or the refusal of a root
@@ -1169,6 +1164,13 @@ where
         ErrorEnvelope,
     > {
         let name = params.vault.registered_name();
+        // One clock reading serves every route and default the plan fills, and
+        // the selection's `today` on a first page. A continuation selects by
+        // the day its cursor recorded.
+        let clock = || self.ops().local_now();
+        let reading = OneReading::of(&clock);
+        let dated = self.dated_by(params, &reading)?;
+        let params = dated.params.as_ref();
         self.planning_on_hold(name, params.vault.clone(), |ground, snapshot, refused| {
             let selection = RepairSelection::from(params);
             let batch = snapshot
@@ -1197,12 +1199,9 @@ where
             // find's rows).
             // One view of the vault serves the fixes and the planning
             // they resolve through, so a document a fix is made to is read
-            // once and composed from the bytes its fix was judged on; and
-            // one clock reading serves every route and default the plan
-            // fills.
+            // once and composed from the bytes its fix was judged on.
             let view = planning_view(ground, name)?;
             let view = Remembered::over(&view);
-            let reading = OneReading::of(&crate::clock::local_now);
             let repaired = repaired(
                 Findings {
                     rows: &batch.rows,
@@ -1224,7 +1223,7 @@ where
                 provenance = provenance.with_remaining(remaining);
             }
             if let Some(next) = batch.next {
-                provenance = provenance.continued_by(next);
+                provenance = provenance.continued_by(dated.recorded(next));
             }
             if params.after.is_none() {
                 let advisories = if params.predicates.is_empty() {
@@ -1321,6 +1320,7 @@ where
     /// whether its root still stands there is asked of the filesystem after
     /// the gate is given back, as an apply's planning asks it.
     pub(crate) fn preview(&self, name: &VaultName, plan: PlanDocument) -> ApplyAnswer {
+        let clock = || self.ops().local_now();
         let (reading, report) =
             self.planning_on_hold(name, plan.vault().clone(), |ground, snapshot, answered| {
                 match plan {
@@ -1330,7 +1330,8 @@ where
                     // resolved plan's does.
                     PlanDocument::Operations(authored) => {
                         let resolution =
-                            resolve_on(authored, ground, name, snapshot).map_err(answered)?;
+                            resolve_on(authored, ground, name, snapshot, &OneReading::of(&clock))
+                                .map_err(answered)?;
                         let resolution = fully_resolved(resolution)?;
                         preview_resolved(
                             resolution.plan,

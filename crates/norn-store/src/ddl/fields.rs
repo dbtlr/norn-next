@@ -102,7 +102,8 @@
 //!   NOCASE, path)`: an equality, a membership and a `before`/`after` bound on
 //!   a key with no typed order are one seek on it, and an equality's or a
 //!   membership's documents stand in the answer's path order at each value, so
-//!   a page they drive seeks its documents from where it resumes.
+//!   a page they drive seeks its documents from where it resumes. The dates
+//!   written on one day are a few ranges of it on any key, declared or not.
 //! - `document_fields_typed` holds the rows that carry a typed value, by
 //!   `(key, typed, path COLLATE NOCASE, path)`: the same parts on a key with a
 //!   typed order seek it, and it is the set a pin clears, so the clear reads

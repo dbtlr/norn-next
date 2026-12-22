@@ -43,7 +43,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use norn_wire::Captures;
+use norn_wire::{CalendarDay, Captures};
 
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -315,13 +315,12 @@ pub(crate) fn is_identifier(name: &str) -> bool {
 /// One clock reading in the local zone: the calendar day, the time to the
 /// second, and the offset from UTC that zone stood at.
 ///
-/// It is a reading, not a clock. The host reads the clock once for a plan and
-/// builds one of these; every template the plan fills reads the same one.
+/// It is a reading, not a clock. The host reads the clock once for a request
+/// and builds one of these; every template a plan fills, and every `today` the
+/// request's filters say, reads the same one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalTimestamp {
-    year: i32,
-    month: u8,
-    day: u8,
+    day: CalendarDay,
     hour: u8,
     minute: u8,
     second: u8,
@@ -343,18 +342,13 @@ impl LocalTimestamp {
         second: u8,
         offset_minutes: i16,
     ) -> Result<Self, NotALocalTimestamp> {
-        let in_calendar = (0..=9999).contains(&year)
-            && (1..=12).contains(&month)
-            && day >= 1
-            && i64::from(day) <= super::typed::days_in_month(year.into(), month.into());
+        let day = CalendarDay::new(year.into(), month.into(), day.into());
         let in_clock = hour < 24 && minute < 60 && second < 60;
         let in_offset = offset_minutes.unsigned_abs() < 24 * 60;
-        if !(in_calendar && in_clock && in_offset) {
+        let Some(day) = day.filter(|_| in_clock && in_offset) else {
             return Err(NotALocalTimestamp);
-        }
+        };
         Ok(LocalTimestamp {
-            year,
-            month,
             day,
             hour,
             minute,
@@ -363,9 +357,14 @@ impl LocalTimestamp {
         })
     }
 
+    /// The calendar day in the local zone.
+    pub const fn day(self) -> CalendarDay {
+        self.day
+    }
+
     /// `{{date}}`: `YYYY-MM-DD`.
     fn date(self) -> String {
-        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+        self.day.to_string()
     }
 
     /// `{{time}}`: `HH:MM`.
