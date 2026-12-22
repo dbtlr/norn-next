@@ -315,8 +315,7 @@ mod tests {
         let (answer, tally) = host.tallied(|| host.get(&get));
         assert!(answer.is_err(), "a get of a missing target answered");
         assert!(tally.statements > 0, "the refused get counted {tally:?}");
-        // A cursor of a grouping by one key names no position among the
-        // tallies of a grouping by two.
+        // A cursor of a grouping by one key continues no grouping by two.
         let by_status = CountParams::new(address).with_by([GroupKey::field("status")]);
         let first = host.count(&by_status.clone().with_limit(1)).unwrap().answer;
         let cursor = first.report.next.clone().expect("a second group");

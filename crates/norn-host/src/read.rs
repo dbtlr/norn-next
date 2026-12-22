@@ -233,6 +233,7 @@ where
                 | PageRefusal::DeclarationNotPinned { .. }
                 | PageRefusal::OrderChanged(_)
                 | PageRefusal::CursorNotTaken { .. }
+                | PageRefusal::CursorOtherGrouping { .. }
                 | PageRefusal::SummaryNotPaged
                 | PageRefusal::EmptyMembership { .. }
                 | PageRefusal::OutOfBound { .. }
@@ -461,7 +462,10 @@ mod tests {
     fn cursor(after: &str) -> Cursor {
         Cursor::new(
             Reading::new("epoch", 1, None, None),
-            CursorKey::tally([Some(after.to_string())]),
+            CursorKey::tally(
+                [norn_wire::GroupKey::field("status")],
+                [Some(after.to_string())],
+            ),
         )
     }
 

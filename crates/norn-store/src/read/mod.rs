@@ -39,8 +39,9 @@ mod suggest;
 pub use stems::{SimilarStems, SimilarStemsPlan, SimilarStemsWork, StemCandidate, StemMatches};
 
 use norn_wire::{
-    AnswerShape, CandidateHead, CollectionSelector, Cursor, CursorOrderChanged, Direction, Hint,
-    OrderPair, PagedRows, RequestPart, ResolutionTarget, Rung, RungSet, Sort, SortKey,
+    AnswerShape, CandidateHead, CollectionSelector, Cursor, CursorOrderChanged, Direction,
+    GroupKey, Hint, OrderPair, PagedRows, RequestPart, ResolutionTarget, Rung, RungSet, Sort,
+    SortKey,
 };
 
 use crate::count::CountStatement;
@@ -354,13 +355,21 @@ pub enum PageRefusal {
     /// rows the request pages. The two differ where the cursor is another
     /// kind of row's, or another collection of a document's; they are equal
     /// where the cursor's key is the paged rows' kind and names no position
-    /// among them: a tally's of another grouping width than the request's or
-    /// with a member naming no place in its key's order, a finding's at
+    /// among them: a tally's of another width than its own grouping or with a
+    /// member naming no place in its key's order, a finding's at
     /// another path than the document a get pages, a path order's carrying a
     /// sort value, a hit's, a facet's, a finding's or an ordinal's carrying a
     /// schema fingerprint, which no page of those rows mints, or one whose
     /// position is past what the store counts.
     CursorNotTaken { cursor: PagedRows, paged: PagedRows },
+    /// The cursor continues a count grouped by the keys `minted`, in that
+    /// order, and the request groups by `asked`: its tuple is a position among
+    /// the other grouping's tallies, so a page read from it would leave groups
+    /// out.
+    CursorOtherGrouping {
+        minted: Vec<GroupKey>,
+        asked: Vec<GroupKey>,
+    },
     /// The request answers a summary and carries a cursor. A summary answers
     /// every tally at once and is not paged, so no cursor names a position it
     /// continues from.
@@ -434,6 +443,12 @@ impl std::fmt::Display for PageRefusal {
                 rows_named(*cursor),
                 rows_named(*paged)
             ),
+            PageRefusal::CursorOtherGrouping { minted, asked } => write!(
+                formatter,
+                "the cursor continues a count grouped by {}, and the request groups by {}; {RESTART}",
+                grouping_named(minted),
+                grouping_named(asked)
+            ),
             PageRefusal::SummaryNotPaged => {
                 formatter.write_str("a summary is not paged, so it continues no cursor")
             }
@@ -488,6 +503,27 @@ impl PageRefusal {
             cursor: cursor.key().rows(),
             paged,
         }
+    }
+}
+
+/// How a caller goes on from a cursor another request minted.
+const RESTART: &str = "retry without the cursor to start again at the first page";
+
+/// An ordered grouping as a refusal names it. A field is told from the tags,
+/// whatever it is called.
+fn grouping_named(by: &[GroupKey]) -> String {
+    let keys: Vec<String> = by
+        .iter()
+        .map(|key| match key {
+            GroupKey::Field { key, .. } => format!("the field `{key}`"),
+            GroupKey::Tag { .. } => "tags".to_string(),
+            _ => "another key".to_string(),
+        })
+        .collect();
+    if keys.is_empty() {
+        "nothing".to_string()
+    } else {
+        keys.join(", then ")
     }
 }
 

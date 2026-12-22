@@ -858,6 +858,86 @@ fn a_named_and_directory_count_share_one_retained_result() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// Assert that the native verb, the MCP tool and the CLI refuse one request
+/// whose cursor another request minted, in the same words, and that a person
+/// reads how to start again.
+fn assert_cursor_refused(
+    (fixture, port, bearer): (&Fixture, u16, &str),
+    native: &support::Reply,
+    (tool, body): (&str, &Value),
+    args: &[&str],
+    differs: &str,
+) {
+    assert_eq!(native.code(), "request/cursor-not-taken", "{args:?}");
+    let refusal = json!({"error":json_of(native),"class":"request"});
+    let message = refusal["error"]["message"].as_str().unwrap();
+    assert!(message.contains(differs), "{message}");
+    assert_eq!(mcp(port, bearer, tool, body), refusal);
+    let run = |format: &str| {
+        let out = cli(
+            fixture,
+            port,
+            &[&["--vault", "notes", "--format", format], args].concat(),
+            2,
+        );
+        assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout_text());
+        out
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(&run("json").stderr).unwrap(),
+        refusal
+    );
+    let human = run("table").stderr_text();
+    for words in [differs, "retry without the cursor"] {
+        assert!(human.contains(words), "{human}");
+    }
+}
+
+/// A count's cursor continues its own ordered grouping, retained or not, and
+/// every surface refuses it on another rather than leave groups out.
+#[test]
+fn a_count_cursor_under_another_grouping_is_refused_on_every_surface() {
+    let (fixture, served, port, bearer) = served_vault("cli-count-cursor");
+    let topic = json!({"by":"field","key":"topic"});
+    let status = json!({"by":"field","key":"status"});
+    for (minted, asked, args, differs) in [
+        (
+            json!([topic]),
+            json!([status]),
+            &["--by", "status"][..],
+            "grouped by the field `topic`, and the request groups by the field `status`",
+        ),
+        (
+            json!([topic, status]),
+            json!([status, topic]),
+            &["--by", "status", "--by", "topic"],
+            "and the request groups by the field `status`, then the field `topic`",
+        ),
+    ] {
+        let body = |by: &Value, limit: Value, after: Value| {
+            json!({"vault":address("notes"),"predicates":[],"by":by,"limit":limit,
+                "after":after})
+        };
+        let first = mcp(
+            port,
+            &bearer,
+            "count",
+            &body(&minted, json!(1), Value::Null),
+        );
+        let cursor = first["report"]["next"].as_str().unwrap();
+        let body = body(&asked, Value::Null, json!(cursor));
+        let native = call::<CountParams>(port, &bearer, Verb::Count, &body);
+        assert_cursor_refused(
+            (&fixture, port, &bearer),
+            &native,
+            ("count", &body),
+            &[&["count"], args, &["--cursor", cursor]].concat(),
+            differs,
+        );
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 #[test]
 fn field_flags_match_explicit_equality_on_every_filtered_read_in_one_dispatch() {
     let (fixture, served, port, _bearer) = validate::served_findings("cli-field-flags");

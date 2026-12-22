@@ -60,8 +60,8 @@ use norn_semantic::EngineError;
 use norn_store::{PageRefusal, ReadBound, StoreError};
 use norn_wire::{
     AnswerShape, ControlFile, ControlFileFailure, ErrorDetail, ErrorEnvelope, MaintainerIdentity,
-    Published, ReadFailure, ReloadFailure, RequestBound, RequestPart, TrustState, UntrustedReason,
-    VaultName,
+    PagedRows, Published, ReadFailure, ReloadFailure, RequestBound, RequestPart, TrustState,
+    UntrustedReason, VaultName,
 };
 
 use crate::lifecycle::{Demand, HostError, JobFailure, ReadRefusal, StandingPark, Unserved};
@@ -675,6 +675,9 @@ pub(crate) fn page_refusal(refusal: PageRefusal) -> PageRefused {
         PageRefusal::OrderChanged(changed) => ErrorDetail::cursor_order_changed(changed),
         PageRefusal::CursorNotTaken { cursor, paged } => {
             ErrorDetail::cursor_not_taken(cursor, paged)
+        }
+        PageRefusal::CursorOtherGrouping { .. } => {
+            ErrorDetail::cursor_not_taken(PagedRows::Tally, PagedRows::Tally)
         }
         PageRefusal::SummaryNotPaged => {
             ErrorDetail::part_not_taken(RequestPart::Cursor, Some(AnswerShape::Summary))
@@ -1821,8 +1824,8 @@ mod read_tests {
 mod page_refusal_tests {
     use norn_store::{MAX_PAGE, PageRefusal, ReadBound, StoreError, TargetAmbiguity};
     use norn_wire::{
-        AnswerShape, CandidateHead, CursorOrderChanged, ErrorDetail, Hint, PagedRows, ReadFailure,
-        ReasonCode, RequestBound, RequestPart, ResolutionTarget,
+        AnswerShape, CandidateHead, CursorOrderChanged, ErrorDetail, GroupKey, Hint, PagedRows,
+        ReadFailure, ReasonCode, RequestBound, RequestPart, ResolutionTarget,
     };
 
     use super::{ErrorEnvelope, PageRefused, page_refusal};
@@ -1834,6 +1837,7 @@ mod page_refusal_tests {
         DeclarationNotPinned,
         OrderChanged,
         CursorNotTaken,
+        CursorOtherGrouping,
         SummaryNotPaged,
         EmptyMembership,
         OutOfBound,
@@ -1861,7 +1865,8 @@ mod page_refusal_tests {
                 Shape::UnreadableBound => Some(Shape::DeclarationNotPinned),
                 Shape::DeclarationNotPinned => Some(Shape::OrderChanged),
                 Shape::OrderChanged => Some(Shape::CursorNotTaken),
-                Shape::CursorNotTaken => Some(Shape::SummaryNotPaged),
+                Shape::CursorNotTaken => Some(Shape::CursorOtherGrouping),
+                Shape::CursorOtherGrouping => Some(Shape::SummaryNotPaged),
                 Shape::SummaryNotPaged => Some(Shape::EmptyMembership),
                 Shape::EmptyMembership => Some(Shape::OutOfBound),
                 Shape::OutOfBound => Some(Shape::UnknownPart),
@@ -1906,6 +1911,7 @@ mod page_refusal_tests {
             PageRefusal::DeclarationNotPinned { .. } => Shape::DeclarationNotPinned,
             PageRefusal::OrderChanged(_) => Shape::OrderChanged,
             PageRefusal::CursorNotTaken { .. } => Shape::CursorNotTaken,
+            PageRefusal::CursorOtherGrouping { .. } => Shape::CursorOtherGrouping,
             PageRefusal::SummaryNotPaged => Shape::SummaryNotPaged,
             PageRefusal::EmptyMembership { .. } => Shape::EmptyMembership,
             PageRefusal::OutOfBound { .. } => Shape::OutOfBound,
@@ -1977,6 +1983,14 @@ mod page_refusal_tests {
                 },
                 ReasonCode::RequestCursorNotTaken,
                 ErrorDetail::cursor_not_taken(PagedRows::Hit, PagedRows::Document),
+            ),
+            (
+                PageRefusal::CursorOtherGrouping {
+                    minted: vec![GroupKey::field("status")],
+                    asked: vec![GroupKey::tag()],
+                },
+                ReasonCode::RequestCursorNotTaken,
+                ErrorDetail::cursor_not_taken(PagedRows::Tally, PagedRows::Tally),
             ),
             (
                 PageRefusal::SummaryNotPaged,

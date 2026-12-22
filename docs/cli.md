@@ -258,7 +258,10 @@ type the vault uses to order that field. A document with several values can
 appear in several groups, so adding the counts can overstate the number of
 documents.
 
-Use `--limit` to bound a page and `--cursor` to continue it. JSON includes
+Use `--limit` to bound a page and `--cursor` to continue it. A cursor belongs
+to the `--by` keys that produced it, in the same order. With other keys the
+command exits 2 and names both groupings. Run it again without `--cursor` to
+start from the first page. JSON includes
 the complete answer. With `--format jsonl`, each group gets one row line and
 a final metadata line completes the page, even when there are no rows. Exit 3
 means the answer includes parts of the request the host could not satisfy.

@@ -93,7 +93,7 @@ impl Tally {
         }
     }
 
-    /// Where a page of tallies stops at this row.
+    /// Where a page of tallies grouped by `by` stops at this row.
     ///
     /// The destructuring carries no wildcard, so a field added to a tally does
     /// not compile until this says what the order stops at. The grouping tuple
@@ -101,9 +101,9 @@ impl Tally {
     /// the document carries no scalar value, or under a key declared with a
     /// typed order none that reads as that type, is `null` in both — so a
     /// continuation names the position the page actually reached.
-    pub fn cursor_key(&self) -> CursorKey {
+    pub fn cursor_key(&self, by: &[GroupKey]) -> CursorKey {
         let Tally { group, count: _ } = self;
-        CursorKey::tally(group.clone())
+        CursorKey::tally(by.iter().cloned(), group.clone())
     }
 }
 

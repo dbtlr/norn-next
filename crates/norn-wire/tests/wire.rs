@@ -3564,7 +3564,10 @@ mod round_trip {
             ),
             CursorKey::hit(RungSet::lexical(), score(0.5), "notes/a.md"),
             CursorKey::hit(fused_ladder(), score(0.5), "notes/a.md"),
-            CursorKey::tally([Some("note".to_string()), None]),
+            CursorKey::tally(
+                [GroupKey::field("type"), GroupKey::tag()],
+                [Some("note".to_string()), None],
+            ),
             CursorKey::finding(FindingKind::UndeclaredTag, "notes/a.md", None, 7),
             CursorKey::finding(FindingKind::Broken, "notes/a.md", Some(3), 7),
             CursorKey::document_finding("notes/a.md", None, FindingKind::UndeclaredTag, 7),
@@ -6104,20 +6107,26 @@ mod round_trip {
     /// Read requests, reports, documents, findings, cursors, readings, and retained count cursors survive JSON round-trip.
     #[test]
     fn read_query_document_and_finding_types_round_trip() {
-        // a_retained_tally_cursor_carries_its_result_without_changing_legacy_keys
+        // a_retained_tally_cursor_carries_its_result_beside_its_grouping_and_position
         {
-            let legacy = CursorKey::tally([Some("open".to_string()), None]);
+            let by = [GroupKey::field("status"), GroupKey::tag()];
+            let key = CursorKey::tally(by.clone(), [Some("open".to_string()), None]);
             assert_eq!(
-                serde_json::to_value(&legacy).expect("legacy key"),
-                serde_json::json!({"row": "tally", "group": ["open", null]})
+                serde_json::to_value(&key).expect("a tally key"),
+                serde_json::json!({
+                    "row": "tally",
+                    "by": [{"by": "field", "key": "status"}, {"by": "tag"}],
+                    "group": ["open", null],
+                })
             );
             let cursor = Cursor::retained_count(
                 Snapshot::new("epoch", 1, None, None),
+                by,
                 [Some("open".to_string()), None],
                 "result-1",
                 "selection-1",
             );
-            assert_eq!(cursor.key(), &legacy);
+            assert_eq!(cursor.key(), &key);
             assert_eq!(cursor.retained_count_id(), Some("result-1"));
             let rendered = serde_json::to_string(&cursor).expect("an opaque cursor");
             assert_eq!(
@@ -7816,7 +7825,7 @@ mod round_trip {
                     PagedRows::Hit,
                 ),
                 (
-                    CursorKey::tally([Some("open".to_string())]),
+                    CursorKey::tally([GroupKey::field("status")], [Some("open".to_string())]),
                     PagedRows::Tally,
                 ),
                 (
