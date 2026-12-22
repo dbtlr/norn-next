@@ -168,7 +168,8 @@ fn documents(
 
 /// The documents a count's rows tally.
 fn tallied(report: &CountReport) -> usize {
-    let tallied: u64 = report.rows.iter().map(|tally| tally.count).sum();
+    let page = report.page().expect("a page of tallies");
+    let tallied: u64 = page.rows.iter().map(|tally| tally.count).sum();
     usize::try_from(tallied).unwrap()
 }
 
@@ -382,6 +383,7 @@ fn read_mix(port: u16, bearer: &str, address: &VaultAddress) -> Vec<(&'static st
             .with_by([GroupKey::field("type")])
             .with_limit(PAGE),
     );
+    let tallies = tallies.page().expect("a page of tallies");
     answered.push(("count", tallies.rows.len()));
 
     let target = || ResolutionTarget::new(PROBE_STEM).unwrap();

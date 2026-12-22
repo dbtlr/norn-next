@@ -309,6 +309,60 @@ to the `--by` keys that produced it, in the same order. With other keys the
 command exits 2 and names both groupings. Run it again without `--cursor` to
 start from the first page.
 
+### Summarize several fields
+
+Several `--by` keys count combinations. Add `--summary` to count each key on
+its own instead, with the total, in one request:
+
+```sh
+norn --vault notes count --summary --by status --by due --type task
+```
+
+```text
+42 documents matched.
+
+status             Documents
+(missing)          2
+(no usable value)  0
+"open"             31
+"done"             9
+
+due                Documents
+(missing)          12
+(no usable value)  1
+"2026-03-04"       3
+"2026-01-09"       2
+...
+16 more groups not shown. Raise --limit, or list every group with count --by 'due' and the same filters.
+Earliest "2026-01-09". Latest "2026-12-31". 2 documents hold something that is not a date.
+```
+
+The total counts each document once. Every number comes from the same state of
+the vault, and each key's groups are the ones `count --by KEY` gives it alone.
+
+- The two unquoted groups are always shown, even at zero. Tags have only
+  `(missing)`.
+- Then come the 10 largest groups, or `--limit` of them, largest first. Groups of
+  one size keep the order `count --by KEY` lists them in. The summary says how
+  many more each key has. `--limit` times the number of keys can be at most 1024,
+  and a larger request exits 2.
+- A field the schema declares a date shows its earliest and latest date, as the
+  notes write them, in the order `--sort` compares dates. A note with a list of
+  dates counts with every one. The line also counts the notes holding something
+  other than null that is not a date, including those with a date beside it.
+  A field that only looks like a date has no range.
+
+A summary covers only the keys you name and needs at least one. It has no next
+page, so it takes no `--cursor`. A key named twice is shown once. In JSON the
+report has `"shape":"summary"`, `total` and one entry per key in `keys`, with
+`groups_omitted` for the groups left out. JSON Lines writes it as one line. Use
+`--eq summary:VALUE` for a field named `summary`.
+
+If you used `describe --data` in norn 0.48 for value counts and date ranges,
+use `count --summary` and name the fields you need.
+
+### Read a count as JSON
+
 JSON includes the complete answer. A row's `group` has one entry per `--by` key,
 tagged `kind`: `{"kind":"value","value":"draft"}`, `{"kind":"missing"}` or
 `{"kind":"no_usable_value"}`. With `--format jsonl`, each group gets one

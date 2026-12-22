@@ -454,11 +454,9 @@ fn read_reading_case_behaviour_gate_discipline_and_count_snapshot() {
         .expect("an attached vault answers a count");
     assert_read_from_its_snapshot(&answered.answer.reading, &vault);
     assert!(answered.answer.is_complete());
-    let [tally] = answered.answer.report.rows.as_slice() else {
-        panic!(
-            "an ungrouped count answered {} tallies",
-            answered.answer.report.rows.len()
-        );
+    let page = answered.answer.report.page().expect("a page of tallies");
+    let [tally] = page.rows.as_slice() else {
+        panic!("an ungrouped count answered {} tallies", page.rows.len());
     };
     assert!(tally.count > 0);
     assert_eq!(answered.snapshot.snapshots_opened(), 1);
@@ -566,8 +564,9 @@ fn hold_declaration_and_retained_count_across_schema_reload() {
         .with_by([GroupKey::field("retained"), GroupKey::field("kind")])
         .with_limit(2);
     let first = host.count(&params).unwrap().answer;
-    let source = first.report.counted_at.clone();
-    let cursor = first.report.next.clone().expect("more groups");
+    let first = first.report.page().expect("a page of tallies");
+    let source = first.counted_at.clone();
+    let cursor = first.next.clone().expect("more groups");
 
     std::fs::write(
         vault.path().join(".norn/schema.yaml"),
@@ -599,11 +598,13 @@ fn hold_declaration_and_retained_count_across_schema_reload() {
         .unwrap()
         .answer;
     assert_eq!(page.reading.trust, TrustState::Ready);
-    assert_eq!(page.report.counted_at, source);
     assert!(page.reading.generation > source.generation);
-    assert!(page.report.moved.is_empty());
+    let page = page.report.page().expect("a page of tallies");
+    assert_eq!(page.counted_at, source);
+    assert!(page.moved.is_empty());
     let fresh = host.count(&params).unwrap().answer;
-    assert!(fresh.report.counted_at.generation > source.generation);
+    let fresh = fresh.report.page().expect("a page of tallies");
+    assert!(fresh.counted_at.generation > source.generation);
 }
 
 /// Counts over an unreadable schema keep answering the cause without starting
@@ -1513,6 +1514,8 @@ fn snapshot_bodies_and_every_read_verb_read_no_file_on_thread() {
                         .expect("count")
                         .answer
                         .report
+                        .page()
+                        .expect("a page of tallies")
                         .rows
                         .len()
                 }),

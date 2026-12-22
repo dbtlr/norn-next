@@ -17,6 +17,13 @@
 //! wants `find`. Tallies of findings are `validate --summary` rather than a
 //! grouping here.
 //!
+//! **A summary groups by each key on its own.** An ordinary count crosses the
+//! keys it names and pages the combinations. One asked for its `summary`
+//! answers, unpaged and from one snapshot, the total and one [`KeySummary`]
+//! per key: its largest groups, how many it left out, and the range of a field
+//! declared a date. The two are told apart by the answer's own members, so an
+//! ordinary answer carries no tag.
+//!
 //! **A resolution predicate is not applicable.** `resolves` answers which
 //! documents a target names, which is a `find`; a `count` carrying one is
 //! answered with the tallies it earned and reports the part as
@@ -28,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::address::VaultAddress;
 use crate::cursor::{Cursor, CursorKey, Moved, Page, Snapshot};
+use crate::plan::document::is_false;
 use crate::predicate::Predicate;
 
 /// What a tally is grouped by.
@@ -157,14 +165,58 @@ impl Tally {
     }
 }
 
-/// What `count` answers with: one page of tallies.
+/// What `count` answers with.
+///
+/// On the wire an ordinary count is the page itself, holding `rows`, and a
+/// summary is an object holding `"shape":"summary"` and no `rows`.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(untagged)]
+#[non_exhaustive]
+#[allow(clippy::large_enum_variant)] // One per answer, moved once: a page is the common answer, and boxing it would allocate for the rarer summary's sake.
+pub enum CountReport {
+    /// One page of the tallies of the keys' combinations.
+    Tallies(CountPage),
+    /// The total and each key's own breakdown.
+    Summary(CountSummary),
+}
+
+impl CountReport {
+    /// One page of tallies, counted at `counted_at`.
+    pub fn new(page: Page<Tally>, counted_at: Snapshot) -> Self {
+        let Page { rows, next, moved } = page;
+        CountReport::Tallies(CountPage {
+            rows,
+            next,
+            moved,
+            counted_at,
+        })
+    }
+
+    /// The page of an ordinary count, and `None` for a summary.
+    pub const fn page(&self) -> Option<&CountPage> {
+        match self {
+            CountReport::Tallies(page) => Some(page),
+            CountReport::Summary(_) => None,
+        }
+    }
+
+    /// The summary, and `None` for a page of tallies.
+    pub const fn summary(&self) -> Option<&CountSummary> {
+        match self {
+            CountReport::Tallies(_) => None,
+            CountReport::Summary(summary) => Some(summary),
+        }
+    }
+}
+
+/// One page of tallies.
 ///
 /// Each tally counts the documents in its group, and a document holding
 /// several values under a grouped key stands in the group of each, so the
 /// counts can sum past the documents the request matched.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[non_exhaustive]
-pub struct CountReport {
+pub struct CountPage {
     pub rows: Vec<Tally>,
     pub next: Option<Cursor>,
     pub moved: Vec<Moved>,
@@ -173,22 +225,112 @@ pub struct CountReport {
     pub counted_at: Snapshot,
 }
 
-impl CountReport {
-    pub fn new(page: Page<Tally>, counted_at: Snapshot) -> Self {
-        let Page { rows, next, moved } = page;
-        Self {
-            rows,
-            next,
-            moved,
-            counted_at,
+/// The total and one breakdown per key, all read from one snapshot.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "shape", rename = "summary")]
+#[non_exhaustive]
+pub struct CountSummary {
+    /// How many documents match, each counted once.
+    pub total: u64,
+    /// One breakdown per key the request named, in the request's order. A key
+    /// named twice is broken down once, where it was named first.
+    pub keys: Vec<KeySummary>,
+}
+
+impl CountSummary {
+    /// The `total` of matching documents and the breakdowns `keys`.
+    pub fn new(total: u64, keys: impl IntoIterator<Item = KeySummary>) -> Self {
+        CountSummary {
+            total,
+            keys: keys.into_iter().collect(),
+        }
+    }
+}
+
+/// The matching documents grouped by one key alone.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct KeySummary {
+    /// The key the documents are grouped by.
+    pub by: GroupKey,
+    /// How many documents stand in the `missing` group.
+    pub missing: u64,
+    /// How many documents stand in the `no_usable_value` group.
+    pub no_usable_value: u64,
+    /// The largest groups of a value, largest first, at most the request's
+    /// limit of them. Groups of one size keep the order an ordinary count
+    /// grouped by the key gives them.
+    pub groups: Vec<Tally>,
+    /// How many groups of a value the limit left out of `groups`.
+    pub groups_omitted: u64,
+    /// The dates the documents hold, for a field declared a date, and `null`
+    /// for any other key.
+    pub dates: Option<DateSummary>,
+}
+
+impl KeySummary {
+    /// The breakdown by `by` with `missing` and `no_usable_value` documents in
+    /// those groups, its largest `groups`, and `groups_omitted` more.
+    pub fn new(
+        by: GroupKey,
+        missing: u64,
+        no_usable_value: u64,
+        groups: impl IntoIterator<Item = Tally>,
+        groups_omitted: u64,
+    ) -> Self {
+        KeySummary {
+            by,
+            missing,
+            no_usable_value,
+            groups: groups.into_iter().collect(),
+            groups_omitted,
+            dates: None,
+        }
+    }
+
+    /// The breakdown with the `dates` its field holds.
+    #[must_use]
+    pub fn with_dates(mut self, dates: DateSummary) -> Self {
+        self.dates = Some(dates);
+        self
+    }
+}
+
+/// The dates the matching documents hold under one field declared a date.
+///
+/// The bounds stand in the order a sort by the field compares dates in, over
+/// every date a document holds, and each is written as a document writes it:
+/// the byte-least spelling where documents write one instant several ways.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct DateSummary {
+    /// The earliest date, and `null` where no document holds one.
+    pub earliest: Option<String>,
+    /// The latest date, and `null` where no document holds one.
+    pub latest: Option<String>,
+    /// How many documents hold something other than null that is not a date:
+    /// every one in the `no_usable_value` group, and each holding such a value
+    /// beside a date.
+    pub not_a_date: u64,
+}
+
+impl DateSummary {
+    /// The range from `earliest` to `latest`, with `not_a_date` documents
+    /// holding a value that is none.
+    pub const fn new(earliest: Option<String>, latest: Option<String>, not_a_date: u64) -> Self {
+        DateSummary {
+            earliest,
+            latest,
+            not_a_date,
         }
     }
 }
 
 /// What a `count` request carries.
 ///
-/// A count answers how many documents match, in one tally per group the
-/// request names, and it carries no projection. A `resolves` predicate is
+/// A count answers how many documents match, in one tally per combination of
+/// the groups the request names or, for a `summary`, in one breakdown per key,
+/// and it carries no projection. A `resolves` predicate is
 /// answered with the tallies the rest of the request earned and reported back
 /// as the unsatisfied part `resolves_not_applicable`.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -200,12 +342,20 @@ pub struct CountParams {
     /// every document.
     pub predicates: Vec<Predicate>,
     /// What to group by, in the order the groups are reported in. Empty
-    /// answers one tally over the whole match.
+    /// answers one tally over the whole match, and is refused for a summary.
     pub by: Vec<GroupKey>,
-    /// How many tallies at most. `null` leaves the ceiling to the host.
+    /// How many tallies at most. `null` leaves the ceiling to the host. For a
+    /// summary, how many of its largest groups each key shows: `null` is 10,
+    /// and the limit times the keys is at most 1024.
     pub limit: Option<u32>,
-    /// Where to continue from. `null` starts at the first tally.
+    /// Where to continue from. `null` starts at the first tally. A summary is
+    /// not paged, and a request for one carrying a cursor is refused.
     pub after: Option<Cursor>,
+    /// Whether to answer the total and each key's own breakdown instead of
+    /// the keys' combinations. Absent is `false`, and `false` is written as no
+    /// field, so an ordinary request keeps the bytes it always had.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub summary: bool,
 }
 
 impl CountParams {
@@ -217,6 +367,7 @@ impl CountParams {
             by: Vec::new(),
             limit: None,
             after: None,
+            summary: false,
         }
     }
 
@@ -234,7 +385,15 @@ impl CountParams {
         self
     }
 
-    /// The request bounded at `limit` tallies.
+    /// The request answering the total and each key's own breakdown.
+    #[must_use]
+    pub const fn summarized(mut self) -> Self {
+        self.summary = true;
+        self
+    }
+
+    /// The request bounded at `limit` tallies, or a summary at `limit` groups
+    /// of each key.
     #[must_use]
     pub const fn with_limit(mut self, limit: u32) -> Self {
         self.limit = Some(limit);

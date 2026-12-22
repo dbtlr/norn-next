@@ -685,6 +685,7 @@ pub(crate) fn page_refusal(refusal: PageRefusal) -> PageRefused {
         PageRefusal::SummaryNotPaged => {
             ErrorDetail::part_not_taken(RequestPart::Cursor, Some(AnswerShape::Summary))
         }
+        PageRefusal::EmptySummary => ErrorDetail::out_of_bound(RequestBound::empty_summary()),
         PageRefusal::EmptyMembership { key } => {
             ErrorDetail::out_of_bound(RequestBound::empty_membership(key))
         }
@@ -694,6 +695,9 @@ pub(crate) fn page_refusal(refusal: PageRefusal) -> PageRefused {
                 ReadBound::PageRows => RequestBound::page_rows(given, ceiling),
                 ReadBound::MembershipValues { key } => {
                     RequestBound::membership_values(key, given, ceiling)
+                }
+                ReadBound::SummaryGroups { keys, limit } => {
+                    RequestBound::summary_groups(keys, limit, ceiling)
                 }
             })
         }
@@ -1843,6 +1847,7 @@ mod page_refusal_tests {
         CursorOtherGrouping,
         CursorOtherDocument,
         SummaryNotPaged,
+        EmptySummary,
         EmptyMembership,
         OutOfBound,
         UnknownPart,
@@ -1872,7 +1877,8 @@ mod page_refusal_tests {
                 Shape::CursorNotTaken => Some(Shape::CursorOtherGrouping),
                 Shape::CursorOtherGrouping => Some(Shape::CursorOtherDocument),
                 Shape::CursorOtherDocument => Some(Shape::SummaryNotPaged),
-                Shape::SummaryNotPaged => Some(Shape::EmptyMembership),
+                Shape::SummaryNotPaged => Some(Shape::EmptySummary),
+                Shape::EmptySummary => Some(Shape::EmptyMembership),
                 Shape::EmptyMembership => Some(Shape::OutOfBound),
                 Shape::OutOfBound => Some(Shape::UnknownPart),
                 Shape::UnknownPart => Some(Shape::AmbiguousTarget),
@@ -1919,6 +1925,7 @@ mod page_refusal_tests {
             PageRefusal::CursorOtherGrouping { .. } => Shape::CursorOtherGrouping,
             PageRefusal::CursorOtherDocument { .. } => Shape::CursorOtherDocument,
             PageRefusal::SummaryNotPaged => Shape::SummaryNotPaged,
+            PageRefusal::EmptySummary => Shape::EmptySummary,
             PageRefusal::EmptyMembership { .. } => Shape::EmptyMembership,
             PageRefusal::OutOfBound { .. } => Shape::OutOfBound,
             PageRefusal::UnknownPart { .. } => Shape::UnknownPart,
@@ -2014,6 +2021,22 @@ mod page_refusal_tests {
                 PageRefusal::SummaryNotPaged,
                 ReasonCode::RequestPartNotTaken,
                 ErrorDetail::part_not_taken(RequestPart::Cursor, Some(AnswerShape::Summary)),
+            ),
+            (
+                PageRefusal::EmptySummary,
+                ReasonCode::RequestOutOfBound,
+                ErrorDetail::out_of_bound(RequestBound::empty_summary()),
+            ),
+            (
+                PageRefusal::OutOfBound {
+                    bound: ReadBound::SummaryGroups {
+                        keys: 3,
+                        limit: 500,
+                    },
+                    given: 1_500,
+                },
+                ReasonCode::RequestOutOfBound,
+                ErrorDetail::out_of_bound(RequestBound::summary_groups(3, 500, MAX_PAGE)),
             ),
             (
                 PageRefusal::EmptyMembership {

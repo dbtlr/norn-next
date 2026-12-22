@@ -639,15 +639,16 @@ fn a_vault_a_path_a_field_and_a_kind_are_spelled_one_way_in_every_command() {
 /// Every option description that two commands give must be the same words:
 /// the same option is spelled one way in help. The named exceptions are
 /// options whose meaning differs by command.
-const DESCRIBED_DIFFERENTLY: [&str; 7] = [
+const DESCRIBED_DIFFERENTLY: [&str; 8] = [
     "dry-run", // `vault reload` validates, `vault rebuild` reports; the others preview.
     // `serve --prepare` names a vault; `vault rebuild` gives back an approval.
     "approve-regeneration",
     "set", // `new` fills a rule's field; `set` assigns.
     "set-json",
-    "name",   // `init` registers under it; `vault register` names the vault.
-    "check",  // `serve` judges the installation; `self-update` reports the update it would make.
-    "schema", // `vault register` reads a file instead of the default; `vault set` reads this file.
+    "name",    // `init` registers under it; `vault register` names the vault.
+    "check",   // `serve` judges the installation; `self-update` reports the update it would make.
+    "summary", // `validate` tallies findings by kind; `count` breaks fields down.
+    "schema",  // `vault register` reads a file instead of the default; `vault set` reads this file.
 ];
 
 /// **Help spells one thing one way.** Short and long help of every command
@@ -1145,7 +1146,7 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("kind", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
     ("severity", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
     ("rule", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
-    ("summary", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
+    ("summary", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept", "a_summary_answers_every_number_alike_on_every_surface"]),
     ("dry-run", &["explicit_modes_ci_and_no_input_never_prompt_and_a_no_op_needs_no_approval", "every_dry_run_labels_its_forecast_and_an_applied_write_carries_none"]),
     ("yes", &["explicit_modes_ci_and_no_input_never_prompt_and_a_no_op_needs_no_approval", "every_dry_run_labels_its_forecast_and_an_applied_write_carries_none"]),
     ("condition", &["author_conditions_are_host_checks_and_bad_input_stops_before_dispatch"]),

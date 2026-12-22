@@ -3665,6 +3665,14 @@ const READ_SHAPES: &[ReadShape] = &[
         grows: &["count_full_scan_steps", "vm_steps"],
     },
     ReadShape {
+        name: "count summary",
+        bounded: |reader| count_summary(reader, [Predicate::path(format!("{PLANTED}/fixed/**"))]),
+        working: &["count_statements", "count_tallies_read", "count_vm_steps"],
+        statements: 6,
+        control: |reader| count_summary(reader, []),
+        grows: &["count_full_scan_steps", "vm_steps"],
+    },
+    ReadShape {
         name: "suffix / stem resolve",
         bounded: get_the_lodestar,
         working: &["get_statements", "get_vm_steps"],
@@ -3767,9 +3775,33 @@ fn count(reader: &Reader<'_>, predicates: impl IntoIterator<Item = Predicate>) -
                 .with_predicates(predicates),
         )
         .unwrap_or_else(|refusal| panic!("a count was refused: {refusal:?}"));
+    let page = answered.answer.report.page().expect("a page of tallies");
     assert!(
-        answered.answer.is_complete() && !answered.answer.report.rows.is_empty(),
+        answered.answer.is_complete() && !page.rows.is_empty(),
         "a count answered no tally, or could not apply its parts: {:?}",
+        answered.answer
+    );
+    cost(answered.work.readings(), &answered.snapshot)
+}
+
+/// A summary of the documents `predicates` admits by `type` and by tag.
+fn count_summary(
+    reader: &Reader<'_>,
+    predicates: impl IntoIterator<Item = Predicate>,
+) -> CounterSnapshot {
+    let answered = reader
+        .host
+        .count(
+            &CountParams::new(reader.vault())
+                .with_by([GroupKey::field("type"), GroupKey::tag()])
+                .with_predicates(predicates)
+                .summarized(),
+        )
+        .unwrap_or_else(|refusal| panic!("a count summary was refused: {refusal:?}"));
+    let summary = answered.answer.report.summary().expect("a summary");
+    assert!(
+        answered.answer.is_complete() && summary.total > 0 && !summary.keys[0].groups.is_empty(),
+        "a count summary counted nothing, or could not apply its parts: {:?}",
         answered.answer
     );
     cost(answered.work.readings(), &answered.snapshot)

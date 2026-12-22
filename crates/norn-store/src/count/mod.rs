@@ -94,6 +94,12 @@
 //! retained identity and use ordinary tuple-position judgment, which refuses a
 //! changed grouping ([`PageRefusal::CursorOtherGrouping`]).
 //!
+//! # A summary breaks the matches down by each key alone
+//!
+//! A request asking for its summary crosses no keys and is not paged: it
+//! answers the total and, per key, the groups an ordinary count of that key
+//! alone answers, ranked by size ([`summary`]).
+//!
 //! # A conjunction means what it means to a find
 //!
 //! The conjunction is compiled by the one compilation every read builder
@@ -115,14 +121,16 @@
 
 mod results;
 mod statement;
+mod summary;
 pub(crate) use results::CountResults;
 pub use results::{COUNT_RESULT_STATEMENTS, CountResultStatement, CountRetentionPolicy};
 use results::{CountOrigin, CountSource, CountTime, Order, RetainPage, TallyPage};
+pub use summary::{DEFAULT_SUMMARY_GROUPS, STANDING_KEYS};
 
 use norn_db::EmittedPlan;
 use norn_wire::{
-    AnswerAdvisory, CountParams, CountReport, Cursor, CursorKey, GroupEntry, GroupKey, Moved, Page,
-    PagedRows, RequestPart, Tally, Unsatisfied,
+    AnswerAdvisory, CountParams, CountReport, CountSummary, Cursor, CursorKey, GroupEntry,
+    GroupKey, Moved, Page, PagedRows, RequestPart, Tally, Unsatisfied,
 };
 
 use crate::error::{self, StoreError};
@@ -137,12 +145,16 @@ use crate::store::Snapshot;
 pub use statement::{COUNT_STATEMENTS, CountStatement, GroupMember};
 use statement::{Member, Tallies, compose_tallies};
 
-/// What [`Snapshot::count`] answers: a page of tallies, where the next begins,
-/// what the request could not apply, and what the parts it applied assumed.
+/// What [`Snapshot::count`] answers: a page of tallies and where the next
+/// begins, or a summary; what the request could not apply, and what the parts
+/// it applied assumed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Counted {
-    /// The tallies, at most the page bound of them, in tuple order.
+    /// The tallies, at most the page bound of them, in tuple order. None on a
+    /// summary, which holds its own.
     pub tallies: Vec<Tally>,
+    /// The summary, where the request asked for one, and `None` for a page.
+    pub summary: Option<CountSummary>,
     /// Where the next page begins, and `None` where this page is the last.
     pub next: Option<Cursor>,
     /// What moved between the cursor this page continued and the snapshot it
@@ -167,14 +179,14 @@ impl Counted {
     /// The unsatisfied parts, the advisories and the report a handler wraps
     /// in a [`norn_wire::VaultAnswer`].
     pub fn into_report(self) -> (Vec<Unsatisfied>, Vec<AnswerAdvisory>, CountReport) {
-        (
-            self.unsatisfied,
-            self.advisories,
-            CountReport::new(
+        let report = match self.summary {
+            Some(summary) => CountReport::Summary(summary),
+            None => CountReport::new(
                 Page::new(self.tallies, self.next, self.moved),
                 self.snapshot,
             ),
-        )
+        };
+        (self.unsatisfied, self.advisories, report)
     }
 }
 
@@ -252,7 +264,10 @@ impl Snapshot {
     /// how a conjunction's part compares, and — beside the keys documents
     /// carry — which predicate keys are known. The page holds `params.limit`
     /// tallies, [`crate::DEFAULT_PAGE`] where it names none. A request that
-    /// groups by nothing answers one tally over the whole match.
+    /// groups by nothing answers one tally over the whole match. One asking
+    /// for its summary answers that instead ([`Counted::summary`]), its limit
+    /// the groups each key shows, [`DEFAULT_SUMMARY_GROUPS`] where it names
+    /// none.
     ///
     /// Refused as a find is refused, through the same compilation: a page
     /// bound outside `1..=`[`crate::MAX_PAGE`], a membership part naming no
@@ -262,7 +277,10 @@ impl Snapshot {
     /// And refused as a cursor that names no position among the request's
     /// tallies ([`PageRefusal::CursorNotTaken`]), or one minted under
     /// another schema fingerprint than the grouping reads under
-    /// ([`PageRefusal::OrderChanged`]).
+    /// ([`PageRefusal::OrderChanged`]). A summary is refused where it carries
+    /// a cursor ([`PageRefusal::SummaryNotPaged`]), names no key
+    /// ([`PageRefusal::EmptySummary`]), or asks for no group or more than a
+    /// page's rows of them ([`crate::ReadBound::SummaryGroups`]).
     pub fn count(
         &self,
         params: &CountParams,
@@ -351,6 +369,9 @@ impl Snapshot {
         lookups: &mut Lookups,
         time: CountTime,
     ) -> Result<Counted, PageRefusal> {
+        if params.summary {
+            return self.run_summary(params, declared, lookups);
+        }
         let started = self.counters().statements_executed();
         let limit = page_limit(params.limit)?;
         let detached;
@@ -385,10 +406,7 @@ impl Snapshot {
             declared,
             lookups,
         )?;
-        let order = members
-            .iter()
-            .any(|member| member.shape == GroupMember::Field(FieldOrder::Typed))
-            .then_some(FieldOrder::Typed);
+        let order = typed_member(&members);
         let (resume, moved) = match &params.after {
             None => (None, Vec::new()),
             Some(cursor) => {
@@ -399,16 +417,10 @@ impl Snapshot {
         };
 
         let snapshot = self.reading_facts(order, lookups)?;
-        let grouped_dates = members
-            .iter()
-            .filter_map(|member| match (member.shape, member.key) {
-                (GroupMember::Field(_), Some(key)) => {
-                    DateComparison::of_dated(key, Compared::Group, declared)
-                }
-                _ => None,
-            });
-        let advisories =
-            self.offset_advisories(&conjunction.date_comparisons(grouped_dates), lookups)?;
+        let advisories = self.offset_advisories(
+            &conjunction.date_comparisons(date_comparisons(&members, &Compared::Group, declared)),
+            lookups,
+        )?;
         reports.extend(std::mem::take(&mut conjunction.reports));
         let unsatisfied = self.resolve(reports, declared, lookups)?;
         let origin = CountOrigin {
@@ -496,8 +508,56 @@ impl Snapshot {
         work.statements += self.counters().statements_executed() - started;
         Ok(Counted {
             tallies,
+            summary: None,
             next,
             moved,
+            unsatisfied,
+            advisories,
+            snapshot,
+            work,
+        })
+    }
+
+    /// The summary [`Snapshot::run_count`] answers for a request asking for
+    /// one, compiled as its page is and read by `Snapshot::summarize_count`.
+    ///
+    /// It is advised of mixed offsets as a grouping, once per dated key, as the
+    /// count grouped by that key alone is.
+    fn run_summary(
+        &self,
+        params: &CountParams,
+        declared: &ContentModel,
+        lookups: &mut Lookups,
+    ) -> Result<Counted, PageRefusal> {
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_db::profiling::span("read.count.summary");
+        let started = self.counters().statements_executed();
+        let asked = summary::Asked::of(params)?;
+        self.declaration_pinned(declared, lookups)?;
+        let by = asked.by.clone();
+        let (members, mut reports) = self.members(&by, declared, lookups)?;
+        let mut conjunction = self.compile_conjunction(
+            &params.predicates,
+            ResolvesPart::NotApplicable,
+            declared,
+            lookups,
+        )?;
+        let snapshot = self.reading_facts(typed_member(&members), lookups)?;
+        let advisories = self.offset_advisories(
+            &conjunction.date_comparisons(date_comparisons(&members, &Compared::Group, declared)),
+            lookups,
+        )?;
+        reports.extend(std::mem::take(&mut conjunction.reports));
+        let unsatisfied = self.resolve(reports, declared, lookups)?;
+        let mut work = CountWork::default();
+        let summary =
+            self.summarize_count(asked, &members, &conjunction, declared, lookups, &mut work)?;
+        work.statements = self.counters().statements_executed() - started;
+        Ok(Counted {
+            tallies: Vec::new(),
+            summary: Some(summary),
+            next: None,
+            moved: Vec::new(),
             unsatisfied,
             advisories,
             snapshot,
@@ -709,6 +769,27 @@ impl Snapshot {
     }
 }
 
+/// The order a reading of `members` is judged under: typed where some member
+/// groups under a typed order.
+fn typed_member(members: &[Member<'_>]) -> Option<FieldOrder> {
+    members
+        .iter()
+        .any(|member| member.shape == GroupMember::Field(FieldOrder::Typed))
+        .then_some(FieldOrder::Typed)
+}
+
+/// The comparisons of dates grouping by `members` makes, `compared` so.
+fn date_comparisons(
+    members: &[Member<'_>],
+    compared: &Compared,
+    declared: &ContentModel,
+) -> Vec<DateComparison> {
+    members
+        .iter()
+        .filter_map(|member| DateComparison::of_dated(member.key?, compared.clone(), declared))
+        .collect()
+}
+
 /// The sections a page reads from `at` on, in order, each with the position
 /// it resumes after.
 ///
@@ -797,6 +878,7 @@ impl Paged for CountPages<'_> {
             after: section.after.as_deref(),
             filters: self.filters,
             driver,
+            by_document: false,
             past: section.past.as_deref(),
             until: until.map(String::as_str),
             rows: Some(rows),
@@ -830,6 +912,7 @@ impl Paged for CountPages<'_> {
             after: section.after.as_deref(),
             filters: &[],
             driver: Driver::Walked,
+            by_document: false,
             past: section.past.as_deref(),
             until: None,
             rows: Some(1),

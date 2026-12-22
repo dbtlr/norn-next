@@ -224,6 +224,8 @@ fn documents_held(serving: &Serving, vault: &attach::Vault) -> Result<u64, Strin
     Ok(counted
         .answer
         .report
+        .page()
+        .ok_or("the count answered no page")?
         .rows
         .iter()
         .map(|tally| tally.count)

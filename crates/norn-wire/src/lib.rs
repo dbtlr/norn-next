@@ -64,7 +64,9 @@
 //! [`LadderDeclaration`] of [`RungReport`]s it ran beside the [`Hit`]s it
 //! ranked,
 //! [`GetParams`] answering [`GetReport`], [`CountParams`] answering
-//! [`CountReport`] of [`Tally`]s, [`ValidateParams`] answering
+//! [`CountReport`] — a [`CountPage`] of [`Tally`]s, or a [`CountSummary`] of
+//! one [`KeySummary`] a key, with the [`DateSummary`] of a date field —
+//! [`ValidateParams`] answering
 //! [`ValidateReport`], and [`DescribeParams`] answering [`DescribeReport`] of
 //! [`Facet`]s, one of which reports the [`TagStance`] a vault takes on a tag
 //! it did not declare. What they page is spelled here too: the
@@ -306,6 +308,12 @@
 //! fields that name it, because `path` is the key every other kind names its
 //! document by; which key is written is what the target is.
 //!
+//! **One answer is told apart by its members.** A [`CountReport`] is a
+//! [`CountPage`], written as it was before a count had a second answer, or a
+//! [`CountSummary`]. The two share no required member, so a reader needs no
+//! tag. The summary writes `"shape":"summary"` for a reader that looks for
+//! one, which its schema does not advertise and its own reading does not check.
+//!
 //! **A tagged object or a flat string** is decided by whether the variants
 //! carry data. A closed vocabulary whose members carry nothing is a flat
 //! string, as [`ReasonCode`], [`FindingKind`], [`Severity`],
@@ -387,7 +395,8 @@
 //! [`FindingRow::new`],
 //! [`Sort::new`], [`RungSet::lexical`], [`RungSet::of`],
 //! [`RungSubtraction::none`], [`RungSubtraction::of`], [`Hit::new`],
-//! [`Tally::new`], [`KindTally::new`], and the `new` on each of the six read
+//! [`Tally::new`], [`CountSummary::new`], [`KeySummary::new`],
+//! [`DateSummary::new`], [`KindTally::new`], and the `new` on each of the six read
 //! params types;
 //! [`Registration::new`], [`Published::state`], [`Published::parked`],
 //! [`Fingerprints::new`], [`Drift::inactive`],
@@ -724,7 +733,10 @@ pub use plan::value::{
 pub use plan::write_target::WriteTarget;
 pub use predicate::Predicate;
 pub use product::{AnswerAdvisory, ComparedBy, RungSkipReason, Unsatisfied, VaultAnswer};
-pub use read::count::{CountParams, CountReport, GroupEntry, GroupKey, Tally};
+pub use read::count::{
+    CountPage, CountParams, CountReport, CountSummary, DateSummary, GroupEntry, GroupKey,
+    KeySummary, Tally,
+};
 pub use read::describe::{
     ContainerKind, DescribeParams, DescribeReport, Facet, FieldShape, FieldType, PathRuleKind,
     ROOT_FOLDER, RuleAllowedPaths, RuleClosedSet, RuleExclude, RuleForbiddenFix, RuleMatch,

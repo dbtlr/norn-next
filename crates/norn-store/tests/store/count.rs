@@ -26,6 +26,8 @@ use norn_wire::{
     Predicate, ResolutionTarget, Sort, SortKey, Tally, Unsatisfied, VaultAddress, VaultName,
 };
 
+mod summary;
+
 // ---- fixtures ----
 
 #[test]
@@ -382,7 +384,8 @@ fn retained_count_frozen_view_expiry_and_reuse_lifetime() {
                 .expect("frozen page");
             assert_eq!(counted.snapshot, source);
             assert!(counted.moved.is_empty());
-            assert_eq!(counted.clone().into_report().2.counted_at, source);
+            let report = counted.clone().into_report().2;
+            assert_eq!(report.page().expect("a page").counted_at, source);
             rows.extend(counted.tallies);
             next = counted.next;
         }
@@ -2306,6 +2309,11 @@ fn statement_barred_by(statement: CountStatement) -> &'static str {
         CountStatement::ValuedWindow(_) => {
             "a_walked_valued_section_seeks_its_position_and_tests_each_document"
         }
+        CountStatement::Standings
+        | CountStatement::RankedGroups(_)
+        | CountStatement::RankedLabels(_) => {
+            "a_summary_walks_the_documents_once_and_reads_each_keys_groups_off_its_index"
+        }
     }
 }
 
@@ -2315,7 +2323,7 @@ fn statement_barred_by(statement: CountStatement) -> &'static str {
 /// member a leading key is read from.
 #[test]
 fn the_count_bars_cover_every_statement_once_and_ungrouped_plans_use_indexes() {
-    let per_bar: [Vec<CountStatement>; 4] = [
+    let per_bar: [Vec<CountStatement>; 5] = [
         vec![CountStatement::Total],
         LEAD_BARS
             .iter()
@@ -2329,6 +2337,12 @@ fn the_count_bars_cover_every_statement_once_and_ungrouped_plans_use_indexes() {
             .iter()
             .map(|bar| CountStatement::ValuedWindow(bar.member))
             .collect(),
+        [
+            CountStatement::Standings,
+            CountStatement::RankedGroups(GroupMember::Field(FieldOrder::Raw)),
+            CountStatement::RankedLabels(GroupMember::Field(FieldOrder::Typed)),
+        ]
+        .to_vec(),
     ];
     let mut slots: Vec<usize> = Vec::new();
     for statements in &per_bar {
@@ -2359,6 +2373,7 @@ fn the_count_bars_cover_every_statement_once_and_ungrouped_plans_use_indexes() {
             "a_valued_section_seeks_its_leading_index_from_the_pages_position",
             "an_ungrouped_count_counts_the_documents_or_reaches_them_by_its_filters_seek",
             "a_walked_valued_section_seeks_its_position_and_tests_each_document",
+            "a_summary_walks_the_documents_once_and_reads_each_keys_groups_off_its_index",
         ]
         .into_iter()
         .collect()
@@ -3007,6 +3022,10 @@ fn count_ignores_body_bytes_never_reads_payload_and_plans_retained_results() {
                 .with_limit(1)
                 .with_predicates([Predicate::tag("bulk")]),
         );
+    }
+    for predicates in payload_narrowing() {
+        let keys = vec![field("status"), field("n"), GroupKey::tag()];
+        shapes.push(counting(keys).with_predicates(predicates).summarized());
     }
     let mut reached: Vec<ReadStatement> = Vec::new();
     for params in &shapes {

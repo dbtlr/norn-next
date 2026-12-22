@@ -142,6 +142,14 @@ The ordered rungs a ranked search may answer from: a model-free lexical floor, t
 **Field universe**:
 The exact set of field names a vault can be asked about: the keys its vault schema names, in a field declaration or a validation rule, united with the keys its documents actually carry.
 
+**Missing**:
+What a document's field is when the document omits it or holds null at it, which a required field rule reports and the missing filter and count group select.
+_Avoid_: Absent (a document read tells an absent field from a null one), empty
+
+**No usable value**:
+What a document's field has when the document holds it, not as null, with nothing in it to group or order by: an empty list, a map, or no value that reads as the field's declared number, boolean or date. The field is not missing. A sort places both kinds of document together, apart from the documents with a value.
+_Avoid_: Missing, invalid
+
 **Vault request**:
 A request addressed to one vault and answered by the host from that vault's entry. Every read and reload is a vault request, and so is a status reading that names a vault.
 

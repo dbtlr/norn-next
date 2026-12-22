@@ -2124,7 +2124,7 @@ impl Shape for Count {
     const NAME: &'static str = "count";
     type Report = CountReport;
     fn rows(report: &CountReport) -> usize {
-        report.rows.len()
+        report.page().map_or(0, |page| page.rows.len())
     }
 }
 
@@ -2140,7 +2140,8 @@ impl Shape for LinksTo {
     const NAME: &'static str = "links-to";
     type Report = CountReport;
     fn rows(report: &CountReport) -> usize {
-        let linking: u64 = report.rows.iter().map(|tally| tally.count).sum();
+        let page = report.page().expect("a page of tallies");
+        let linking: u64 = page.rows.iter().map(|tally| tally.count).sum();
         usize::try_from(linking).expect("a tally fits a usize")
     }
 }

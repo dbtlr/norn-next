@@ -1234,6 +1234,7 @@ impl Snapshot {
                         after: None,
                         filters: &conjunction.filters,
                         driver,
+                        by_document: false,
                         past: None,
                         until: None,
                         rows: None,
@@ -1473,6 +1474,7 @@ impl Retained {
             )
         });
         Counted {
+            summary: None,
             tallies: page.rows,
             next,
             moved,
