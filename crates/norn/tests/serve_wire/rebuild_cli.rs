@@ -44,7 +44,7 @@ fn refusal_of(out: &Outcome) -> Value {
 /// carries no code, so it is known by the words the three refusals of a held
 /// registration share. A withdrawn entry's refusal has the same code and other
 /// words, and no call here meets one.
-fn cli_past_held(fixture: &Fixture, port: u16, args: &[&str], exit: i32) -> Outcome {
+pub(super) fn cli_past_held(fixture: &Fixture, port: u16, args: &[&str], exit: i32) -> Outcome {
     let mut last = None;
     support::eventually("the vault to be free of held work", || {
         let output = Run::new(&fixture.sandbox, &fixture.binary)

@@ -106,8 +106,8 @@
 //! one exception**: it is reported, and the page is answered as the first
 //! entry below states. Every other entry below empties the page.
 //!
-//! - **A key outside the field universe** — the keys the declaration names
-//!   and the keys some document carries — is reported with the keys near it,
+//! - **A key outside the field universe** — the keys the schema names, in a
+//!   declaration or a rule, and the keys some document carries — is reported with the keys near it,
 //!   by the one did-you-mean rule every read builder shares. An unknown sort
 //!   key orders the page by path, ascending; an unknown projected key carries nothing under it; an
 //!   unknown predicate key's part matches no document. Whether a key is known is a

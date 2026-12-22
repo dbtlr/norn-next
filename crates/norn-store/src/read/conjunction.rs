@@ -91,16 +91,16 @@ enum MatchProbeOutcome {
 }
 
 impl Snapshot {
-    /// Whether `key` is in the field universe: declared, or carried by some
-    /// document. A declared key asks the snapshot nothing; any other is one
-    /// existence seek, asked once per request.
+    /// Whether `key` is in the field universe: named by the schema, or carried
+    /// by some document. A key the schema names asks the snapshot nothing; any
+    /// other is one existence seek, asked once per request.
     pub(crate) fn is_known(
         &self,
         key: &str,
         declared: &ContentModel,
         lookups: &mut Lookups,
     ) -> Result<bool, StoreError> {
-        if declared.is_declared(key) {
+        if declared.names_field(key) {
             return Ok(true);
         }
         if let Some(known) = lookups.known.get(key) {
@@ -115,8 +115,8 @@ impl Snapshot {
         Ok(known)
     }
 
-    /// The field universe: every declared key, and every key a document
-    /// carries.
+    /// The field universe: every key the schema names, in a declaration or a
+    /// rule, and every key a document carries.
     fn field_universe(
         &self,
         declared: &ContentModel,
@@ -132,7 +132,7 @@ impl Snapshot {
             .map_err(|problem| error::sql(OPERATION, problem))?;
         Ok(carried
             .into_iter()
-            .chain(declared.keys().map(str::to_string))
+            .chain(declared.named_fields().map(str::to_string))
             .collect())
     }
 
@@ -178,7 +178,7 @@ impl Snapshot {
     /// means one thing on every verb. A part whose key is outside the field
     /// universe is reported with the keys near it and matches no document,
     /// as a part that cannot be applied is reported and matches nothing: a
-    /// key neither declared nor carried by any document is read as a likely
+    /// key neither named by the schema nor carried by any document is read as a likely
     /// misspelling and not applied, so a typo never widens an answer. That
     /// holds for an absence or an inequality too, which over a key no
     /// document carries would otherwise match every document. A `resolves` part is compiled into a

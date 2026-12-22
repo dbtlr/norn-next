@@ -145,8 +145,8 @@
 //!
 //! Derivation reads the tag facet and files the facet's findings, and reads
 //! each declared field's [`FieldType`] to fill the typed column the field
-//! pillar sorts by. The read surface reads the declared fields to answer the
-//! field universe, and reads
+//! pillar sorts by. The read surface reads the declared fields and the fields
+//! the rules name to answer the field universe, and reads
 //! [`FieldType`] to give one comparison rule to sorts, ranges and comparison
 //! operators alike — see [`typed`]. The ambiguity-ignore patterns name the
 //! paths the resolution ladder does not count as candidates: derivation hands
@@ -276,8 +276,8 @@ impl VaultSchema {
     ///
     /// Read by derivation, which hands the store every declaration and the
     /// typed order each typed field carries: the field pillar's typed column is
-    /// filled under this schema, a find reads the declared keys as the declared
-    /// half of the field universe it judges a key against, and `describe`
+    /// filled under this schema, a find reads the declared keys into the field
+    /// universe it judges a key against, beside those the rules name, and `describe`
     /// reports each declaration as a facet.
     pub fn fields(&self) -> impl Iterator<Item = (&str, &DeclaredField)> {
         self.fields.iter().map(|(key, field)| (key.as_str(), field))

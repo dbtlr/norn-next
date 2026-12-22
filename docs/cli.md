@@ -180,8 +180,11 @@ facet.
 After `find`, `count`, `search` or `validate`, write `--FIELD VALUE` or
 `--FIELD=VALUE` for literal equality. For example, `--type note`, `--type=note`,
 `--eq type:note` and `--where type=note` all select the same documents.
-Repeat filters to require every one. An unknown field returns an unsatisfied
-answer (exit 3). A missing value exits 2 before any request. Attach values
+Repeat filters to require every one. A field is known when the schema
+declares it, a schema rule names it or a note carries it. For example,
+`--missing owner` lists the notes without the `owner` a rule requires, even
+before any note has one. An unknown field returns an unsatisfied answer
+(exit 3). A missing value exits 2 before any request. Attach values
 that start with a hyphen, as in `--status=-draft`.
 
 Command and global options take precedence. Use `--eq tag:work` for a field
@@ -267,10 +270,12 @@ documents.
 Use `--limit` to bound a page and `--cursor` to continue it. A cursor belongs
 to the `--by` keys that produced it, in the same order. With other keys the
 command exits 2 and names both groupings. Run it again without `--cursor` to
-start from the first page. JSON includes
-the complete answer. With `--format jsonl`, each group gets one row line and
-a final metadata line completes the page, even when there are no rows. Exit 3
-means the answer includes parts of the request the host could not satisfy.
+start from the first page.
+
+JSON includes the complete answer. With `--format jsonl`, each group gets one
+row line and a final metadata line completes the page, even when there are no
+rows. Exit 3 means the answer includes parts of the request the host could not
+satisfy.
 See [CLI outcomes](#cli-outcomes) for the other exits.
 
 ## CLI outcomes

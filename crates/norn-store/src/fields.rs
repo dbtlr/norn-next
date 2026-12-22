@@ -434,6 +434,8 @@ pub struct ContentModel {
     creation_rules: BTreeMap<String, CreationRuleDeclaration>,
     inbox: Option<String>,
     rules: BTreeMap<String, SchemaRule>,
+    /// Every field a rule of `rules` names.
+    rule_fields: BTreeSet<String>,
 }
 
 /// One creation rule as `describe` reports it: every template as its source
@@ -595,6 +597,7 @@ impl ContentModel {
     /// the host declares each name once.
     pub fn declare_rule(mut self, rule: SchemaRule) -> Self {
         self.schema_declares(&rule.name);
+        self.rule_fields.extend(rule.fields().map(str::to_string));
         self.rules.insert(rule.name.clone(), rule);
         self
     }
@@ -621,6 +624,23 @@ impl ContentModel {
     /// Whether the schema declares `key`.
     pub fn is_declared(&self, key: &str) -> bool {
         self.keys.contains_key(key)
+    }
+
+    /// Whether the schema names the field `key`: it declares the key, or a
+    /// schema rule names it. Such a field is in the field universe whatever
+    /// the documents carry. A creation rule's defaults name none: they are
+    /// what a new document starts with, and constrain no document.
+    pub(crate) fn names_field(&self, key: &str) -> bool {
+        self.is_declared(key) || self.rule_fields.contains(key)
+    }
+
+    /// Every field the schema names, as [`ContentModel::names_field`] answers,
+    /// a field both declared and named by a rule twice.
+    pub(crate) fn named_fields(&self) -> impl Iterator<Item = &str> {
+        self.keys
+            .keys()
+            .chain(&self.rule_fields)
+            .map(String::as_str)
     }
 
     /// Whether the schema declares a rule named `name`.
