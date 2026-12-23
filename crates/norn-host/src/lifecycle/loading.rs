@@ -15,7 +15,7 @@ use super::*;
 use norn_fs::watch::BuildAuthority;
 use norn_store::Step;
 use norn_store::early::Boundary;
-use norn_wire::{Column, FindParams, GetParams, SearchParams, ValidateParams};
+use norn_wire::{Column, FindParams, GetParams, GetTarget, SearchParams, ValidateParams};
 use std::task::Waker;
 
 /// What a read asks of its entry: the shape early admission classifies, or
@@ -48,9 +48,13 @@ impl<'a> Request<'a> {
     /// The target a build may publish ready for this request ahead of
     /// vault-wide Structure: a Get admitted at Structure that names no
     /// undeclared field, whose absence only the complete key universe
-    /// settles. Every other request waits for its vault-wide step.
+    /// settles. Every other request waits for its vault-wide step: a list of
+    /// targets among them, which one ready target would not complete.
     fn pulled_ahead_target(self, model: &ContentModel) -> Option<&'a str> {
         let Self::Get(params) = self else {
+            return None;
+        };
+        let GetTarget::One(target) = &params.target else {
             return None;
         };
         let undeclared = params
@@ -58,7 +62,7 @@ impl<'a> Request<'a> {
             .iter()
             .any(|column| matches!(column, Column::Field { key, .. } if !model.is_declared(key)));
         (norn_store::early::get(params) == Boundary::Structure && !undeclared)
-            .then(|| params.target.address())
+            .then(|| target.address())
     }
 }
 

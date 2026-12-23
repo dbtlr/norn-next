@@ -63,7 +63,9 @@
 //! [`SearchReport`] over the [`RungSelection`] it asks for, declaring the
 //! [`LadderDeclaration`] of [`RungReport`]s it ran beside the [`Hit`]s it
 //! ranked,
-//! [`GetParams`] answering [`GetReport`], [`CatParams`] answering [`CatReport`]
+//! [`GetParams`], whose [`GetTarget`] names one document or up to
+//! [`MAX_TARGETS`], answering [`GetReport`] with one [`GetResult`] for each
+//! of several, [`CatParams`] answering [`CatReport`]
 //! or refused for a [`SourceRefusal`], [`CountParams`] answering
 //! [`CountReport`] — a [`CountPage`] of [`Tally`]s, or a [`CountSummary`] of
 //! one [`KeySummary`] a key, with the [`DateSummary`] of a date field —
@@ -387,7 +389,7 @@
 //! [`MaintainerIdentity::named`] and
 //! [`MaintainerIdentity::unknown`];
 //! the constructor on each [`Column`], [`FieldValue`], [`SortKey`],
-//! [`GroupKey`], [`Hint`], [`CollectionPage`], [`GetReport`],
+//! [`GroupKey`], [`Hint`], [`CollectionPage`], [`GetReport`], [`GetResult`],
 //! [`ValidateReport`] and [`Facet`] variant,
 //! [`Span::new`], [`Collection::new`], [`BodyText::new`], [`LinkRow::new`],
 //! [`HeadingRow::new`],
@@ -745,7 +747,9 @@ pub use read::describe::{
     SchemaRule, TagStance,
 };
 pub use read::find::{Direction, FindParams, FindReport, Sort, SortKey};
-pub use read::get::{CollectionPage, CollectionSelector, GetParams, GetReport};
+pub use read::get::{
+    CollectionPage, CollectionSelector, GetParams, GetReport, GetResult, GetTarget, MAX_TARGETS,
+};
 pub use read::search::{
     FusionMethod, Hit, HitExplanation, NoRetrievalRung, RUNG_DEPTH, RungContribution,
     RungSelection, RungSet, RungSubtraction, ScoringMethod, SearchParams, SearchReport,

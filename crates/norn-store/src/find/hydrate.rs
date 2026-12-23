@@ -609,11 +609,17 @@ fn body_text(head: Option<Vec<u8>>, length: Option<u64>) -> Result<BodyText, Sto
 /// [`BODY_ROW_CEILING`] bytes, beside its whole length in bytes. The one bound a
 /// body is held to, whichever part of a document the text is.
 pub(crate) fn bounded_body(text: &str) -> BodyText {
-    let mut cut = text.len().min(BODY_ROW_CEILING);
+    BodyText::new(head_within(text, BODY_ROW_CEILING), text.len() as u64)
+        .expect("a head is never longer than its whole")
+}
+
+/// `text` cut to the last whole character at or before `ceiling` bytes.
+pub(crate) fn head_within(text: &str, ceiling: usize) -> &str {
+    let mut cut = text.len().min(ceiling);
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    BodyText::new(&text[..cut], text.len() as u64).expect("a head is never longer than its whole")
+    &text[..cut]
 }
 
 /// A head longer than the whole it heads, which one snapshot's two reads of

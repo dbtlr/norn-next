@@ -32,6 +32,8 @@ use crate::find::{failure_of, map, rows_of, string};
 
 use StoredPathOrder::{AsciiCaseInsensitive as Folding, Sensitive};
 
+mod several;
+
 // ---- fixtures ----
 
 /// The fingerprint the suite's schema is pinned under.
@@ -74,9 +76,13 @@ impl DocumentText for Text {
         })
     }
 
-    fn block(&self, body: &str, body_offset: usize, marker: u64) -> Range<usize> {
-        let marker = usize::try_from(marker).expect("an offset fits usize");
-        BodyScan::new(body).block_extent(marker - body_offset)
+    fn blocks(&self, body: &str, body_offset: usize, markers: &[u64]) -> Vec<Range<usize>> {
+        let scan = BodyScan::new(body);
+        markers
+            .iter()
+            .map(|marker| usize::try_from(*marker).expect("an offset fits usize"))
+            .map(|marker| scan.block_extent(marker - body_offset))
+            .collect()
     }
 }
 
@@ -1061,10 +1067,12 @@ fn crowd_body() -> String {
 }
 
 /// The suite's document reader, keeping every run of headings a get hands
-/// its section lookup, one run per call.
+/// its section lookup, one run per call, and how many block markers each call
+/// for blocks was handed.
 #[derive(Default)]
 struct Recording {
     handed: RefCell<Vec<Vec<HeadingFact>>>,
+    markers: RefCell<Vec<usize>>,
 }
 
 impl DocumentText for Recording {
@@ -1079,8 +1087,9 @@ impl DocumentText for Recording {
         Text.section(headings, body, body_offset, anchor)
     }
 
-    fn block(&self, body: &str, body_offset: usize, marker: u64) -> Range<usize> {
-        Text.block(body, body_offset, marker)
+    fn blocks(&self, body: &str, body_offset: usize, markers: &[u64]) -> Vec<Range<usize>> {
+        self.markers.borrow_mut().push(markers.len());
+        Text.blocks(body, body_offset, markers)
     }
 }
 
@@ -2744,5 +2753,41 @@ fn a_document_is_named_as_a_get_names_it_and_nothing_else_is_read() {
             small.refusal(&getting(text)).to_string(),
             "{text}"
         );
+    }
+}
+
+/// **A get of one target runs these statements, in this order, and no
+/// other**, so naming several targets costs a get of one nothing.
+#[test]
+fn one_target_runs_exactly_its_own_statements() {
+    let vault = paged_vault("get-one-statements", 0);
+    let ran = |params: &GetParams| -> Vec<String> {
+        vault
+            .plans(params)
+            .iter()
+            .map(|plan| format!("{:?}", plan.statement))
+            .collect()
+    };
+    let class = "Find(ClassHead)";
+    for (params, expected) in [
+        (getting("paged").with_columns([Column::path()]), vec![class]),
+        (
+            getting("paged").with_columns([Column::field("status")]),
+            vec![class, "Find(HydrateDocuments)"],
+        ),
+        (
+            getting("paged#Heading 3"),
+            vec![class, "Get(DocumentHeadings)", "Get(DocumentBody)"],
+        ),
+        (
+            getting("paged#Nope"),
+            vec![class, "Get(DocumentHeadings)", "Get(DocumentBody)"],
+        ),
+        (
+            getting("paged#^b2"),
+            vec![class, "Get(DocumentBody)", "Get(BlockDefinition)"],
+        ),
+    ] {
+        assert_eq!(ran(&params), expected, "{params:?}");
     }
 }

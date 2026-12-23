@@ -1,6 +1,7 @@
 //! The get builder: one document, named by a resolution target, answered on a
 //! read snapshot as its record, as the section or the block its target's
-//! anchor names, or as one page of one of its nested collections.
+//! anchor names, or as one page of one of its nested collections; or several
+//! documents, each named by its own target ([`several`]).
 //!
 //! The builder is inherent methods on [`Snapshot`], as the find, count and
 //! validate builders are, so every statement it runs reads the one instant
@@ -94,6 +95,7 @@
 //! read as one set in a fixed number of statements, however many links the
 //! page holds.
 
+mod several;
 mod statement;
 
 use std::ops::Range;
@@ -102,9 +104,9 @@ use crate::read::projected_findings;
 use norn_db::EmittedPlan;
 use norn_db::rusqlite::Row;
 use norn_wire::{
-    Anchor, AnswerShape, BodyText, CollectionPage, CollectionSelector, Content, Cursor, CursorKey,
-    DocumentRow, GetParams, GetReport, Hint, Page, PagedRows, RequestPart, ResolutionTarget,
-    UnknownReason, Unsatisfied,
+    Anchor, AnswerShape, BlockRow, BodyText, CollectionPage, CollectionSelector, Content, Cursor,
+    CursorKey, DocumentRow, GetParams, GetReport, GetTarget, HeadingRow, Hint, Page, PagedRows,
+    RequestPart, ResolutionTarget, UnknownReason, Unsatisfied,
 };
 
 use crate::error::{self, StoreError};
@@ -122,6 +124,7 @@ use crate::read::{
 use crate::request::{Reading, stored_block, stored_heading};
 use crate::store::Snapshot;
 
+pub use several::ANSWER_BODY_CEILING;
 pub use statement::{GET_STATEMENTS, GetStatement};
 use statement::{Spelled, compose};
 
@@ -165,10 +168,13 @@ pub trait DocumentText {
         anchor: &str,
     ) -> Option<SectionAt>;
 
-    /// The bytes of `body`, which begins at `body_offset` in the document, the
-    /// block holds whose definition's `^` marker stands at `marker` in the
-    /// document.
-    fn block(&self, body: &str, body_offset: usize, marker: u64) -> Range<usize>;
+    /// For each of `markers`, in their order, the bytes of `body`, which
+    /// begins at `body_offset` in the document, the block holds whose
+    /// definition's `^` marker stands there in the document.
+    ///
+    /// **An implementation reads `body` once however many markers it is
+    /// handed**, and a get hands one document's markers in one call.
+    fn blocks(&self, body: &str, body_offset: usize, markers: &[u64]) -> Vec<Range<usize>>;
 }
 
 /// The section a heading anchor names: which heading opens it, by its index
@@ -197,11 +203,12 @@ pub struct HeldHeadings {
 /// apply.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gotten {
-    /// The record, the section, the block, or the collection page.
+    /// The record, the section, the block, the collection page, or one result
+    /// for each target the request lists.
     pub report: GetReport,
     /// The parts of the request that could not be applied as asked: an
     /// unknown projected key, a section or a block the document does not
-    /// carry.
+    /// carry, a listed target that names no document or several.
     pub unsatisfied: Vec<Unsatisfied>,
     /// The reading the answer was established under, as a cursor carries it.
     /// A get's order is no field's, so it names no fingerprint.
@@ -236,9 +243,9 @@ pub struct GetWork {
     /// Virtual-machine operations the statements ran.
     pub vm_steps: u64,
     /// The heading rows the section lookup handed the document reader to
-    /// match its anchor over: the named document's headings, each once. What
-    /// the in-memory match compares is bounded by this count times the
-    /// passes [`DocumentText::section`] is held to. Zero where the get looks
+    /// match its anchor over: the named document's headings, each once for
+    /// each distinct heading anchor the get names on it. What the in-memory
+    /// match compares is bounded by this count times the passes [`DocumentText::section`] is held to. Zero where the get looks
     /// up no section.
     pub anchor_headings: u64,
     /// The candidate rows the resolution of the links the get answers read:
@@ -318,6 +325,52 @@ pub struct GetPlan {
     pub work: GetWork,
 }
 
+/// The one place in its document a target asks about: the whole of it, or the
+/// section or block its anchor names.
+///
+/// An empty anchor ([`Anchor::is_empty`]) names no place, so it is read as no
+/// anchor.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Place<'a> {
+    Record,
+    Section(&'a str),
+    Block(&'a str),
+}
+
+impl<'a> Place<'a> {
+    /// The place `target` asks about, or the refusal of an anchor this build
+    /// does not know.
+    fn of(target: &'a ResolutionTarget) -> Result<Self, PageRefusal> {
+        match named_anchor(target) {
+            None => Ok(Place::Record),
+            Some(Anchor::Heading { text, .. }) => Ok(Place::Section(text)),
+            Some(Anchor::Block { id, .. }) => Ok(Place::Block(id)),
+            Some(_) => Err(PageRefusal::UnknownPart {
+                part: RequestPart::unknown("an anchor"),
+            }),
+        }
+    }
+
+    /// The shape of the answer about this place.
+    fn answer(self) -> AnswerShape {
+        match self {
+            Place::Record => AnswerShape::Record,
+            Place::Section(_) => AnswerShape::Section,
+            Place::Block(_) => AnswerShape::Block,
+        }
+    }
+}
+
+/// The anchor `target` names a place by, and `None` for an empty one.
+fn named_anchor(target: &ResolutionTarget) -> Option<&Anchor> {
+    target.anchor().filter(|anchor| !anchor.is_empty())
+}
+
+/// The refusal of `part` on a request whose answer is an `answer`.
+fn not_taken<T>(part: RequestPart, answer: AnswerShape) -> Result<T, PageRefusal> {
+    Err(PageRefusal::PartNotTaken { part, answer })
+}
+
 /// What a request asks of its one document.
 enum Shape<'a> {
     Record(Projection<'a>),
@@ -337,14 +390,9 @@ impl<'a> Shape<'a> {
     /// this build does not know classifies as no answer, so it is refused
     /// ([`PageRefusal::UnknownPart`]) ahead of any other part the request
     /// carries.
-    ///
-    /// An empty anchor ([`Anchor::is_empty`]) names no place, so it is read as
-    /// no anchor.
-    fn of(params: &'a GetParams) -> Result<Self, PageRefusal> {
-        let not_taken = |part, answer| Err(PageRefusal::PartNotTaken { part, answer });
-        let anchor = params.target.anchor().filter(|anchor| !anchor.is_empty());
+    fn of(params: &'a GetParams, target: &'a ResolutionTarget) -> Result<Self, PageRefusal> {
         if let Some(selector) = params.collection {
-            if anchor.is_some() {
+            if named_anchor(target).is_some() {
                 return not_taken(RequestPart::Anchor, AnswerShape::CollectionPage);
             }
             if !params.columns.is_empty() {
@@ -352,31 +400,76 @@ impl<'a> Shape<'a> {
             }
             return Ok(Shape::Collection(selector));
         }
-        let (answer, anchored) = match anchor {
-            None => (AnswerShape::Record, None),
-            Some(Anchor::Heading { text, .. }) => {
-                (AnswerShape::Section, Some(Shape::Section(text.as_str())))
-            }
-            Some(Anchor::Block { id, .. }) => (AnswerShape::Block, Some(Shape::Block(id.as_str()))),
-            Some(_) => {
-                return Err(PageRefusal::UnknownPart {
-                    part: RequestPart::unknown("an anchor"),
-                });
-            }
-        };
+        let place = Place::of(target)?;
+        let answer = place.answer();
         if params.after.is_some() {
             return not_taken(RequestPart::Cursor, answer);
         }
         if params.limit.is_some() {
             return not_taken(RequestPart::Limit, answer);
         }
-        match anchored {
-            None if params.columns.is_empty() => Ok(Shape::Record(Projection::whole())),
-            None => Ok(Shape::Record(Projection::of(&params.columns)?)),
-            Some(_) if !params.columns.is_empty() => not_taken(RequestPart::Column, answer),
-            Some(anchored) => Ok(anchored),
+        match place {
+            Place::Record => Ok(Shape::Record(record_projection(params)?)),
+            _ if !params.columns.is_empty() => not_taken(RequestPart::Column, answer),
+            Place::Section(anchor) => Ok(Shape::Section(anchor)),
+            Place::Block(id) => Ok(Shape::Block(id)),
         }
     }
+}
+
+/// The columns a record of `params` carries: those it names, or every column
+/// where it names none.
+fn record_projection(params: &GetParams) -> Result<Projection<'_>, PageRefusal> {
+    if params.columns.is_empty() {
+        Ok(Projection::whole())
+    } else {
+        Projection::of(&params.columns)
+    }
+}
+
+/// What one target's place in its document answered, before it is the whole
+/// report of a get of one target or one result of several.
+#[derive(Clone)]
+enum Answered {
+    Record(DocumentRow),
+    Section {
+        path: norn_wire::DocumentPath,
+        heading: Content<HeadingRow>,
+        body: Content<BodyText>,
+    },
+    Block {
+        path: norn_wire::DocumentPath,
+        block: Content<BlockRow>,
+        body: Content<BodyText>,
+    },
+}
+
+/// What a section or a block of a document answered, and the report that the
+/// document carries no such place.
+type PlaceAnswer = (Answered, Option<Unsatisfied>);
+
+impl Answered {
+    /// The report of a get of the one target, whose rows cite no rule set.
+    fn into_report(self) -> GetReport {
+        match self {
+            Answered::Record(document) => GetReport::record(document, []),
+            Answered::Section {
+                path,
+                heading,
+                body,
+            } => GetReport::section(path, heading, body),
+            Answered::Block { path, block, body } => GetReport::block(path, block, body),
+        }
+    }
+}
+
+/// What the store holds of one document that its anchors are read from, each
+/// read when an anchor first needs it and once however many name it.
+#[derive(Default)]
+struct AnchorSource {
+    headings: Option<Vec<HeadingFact>>,
+    /// The body, and `None` inside where the document is unreadable.
+    body: Option<Option<HeldBody>>,
 }
 
 /// One page of one collection a get pages by ordinal.
@@ -396,6 +489,7 @@ struct OrdinalPage<'a> {
 }
 
 /// The document a target named.
+#[derive(Clone)]
 struct Named {
     document: i64,
     path: String,
@@ -415,6 +509,14 @@ impl Named {
             asked: self.path.clone(),
         })
     }
+}
+
+/// What a target's address names.
+enum Resolved {
+    Nothing,
+    One(Named),
+    /// More than one document, and the bounded head of them.
+    Several(norn_wire::CandidateHead),
 }
 
 impl Snapshot {
@@ -444,7 +546,8 @@ impl Snapshot {
         }))
     }
 
-    /// The document `params.target` names, answered as `params` asks.
+    /// The document `params.target` names, answered as `params` asks, or one
+    /// result for each target its list names.
     ///
     /// `declared` is the vault's declaration, read from the schema the
     /// snapshot pins: its ambiguity-ignore set narrows the target's class, and
@@ -460,7 +563,10 @@ impl Snapshot {
     /// build of the store does not know; a cursor that names no position in
     /// the collection paged, that was minted paging another collection, or
     /// that the snapshot's reading refuses; and a part the answer asked for
-    /// does not take ([`PageRefusal::PartNotTaken`]).
+    /// does not take ([`PageRefusal::PartNotTaken`]). A list is refused as a
+    /// whole for holding none or more than [`norn_wire::MAX_TARGETS`], and for
+    /// a part it or one of its anchored targets does not take; a target in it
+    /// naming several documents or none is that target's own result.
     pub fn get(
         &self,
         params: &GetParams,
@@ -544,7 +650,39 @@ impl Snapshot {
         lookups: &mut Lookups,
     ) -> Result<Gotten, PageRefusal> {
         let started = self.counters().statements_executed();
-        let shape = Shape::of(params)?;
+        let mut work = GetWork::default();
+        let (report, unsatisfied, snapshot) = match &params.target {
+            GetTarget::One(target) => {
+                self.get_one(params, target, declared, text, lookups, &mut work)?
+            }
+            GetTarget::Several(targets) => {
+                self.get_several(params, targets, declared, text, lookups, &mut work)?
+            }
+        };
+        work.statements = self.counters().statements_executed() - started;
+        for ran in &lookups.ran {
+            work.add(ran.stepped);
+        }
+        Ok(Gotten {
+            report,
+            unsatisfied,
+            snapshot,
+            work,
+        })
+    }
+
+    /// What `params` asks of the one document `target` names, the parts it
+    /// could not apply, and the reading it was answered under.
+    fn get_one(
+        &self,
+        params: &GetParams,
+        target: &ResolutionTarget,
+        declared: &ContentModel,
+        text: &dyn DocumentText,
+        lookups: &mut Lookups,
+        work: &mut GetWork,
+    ) -> Result<(GetReport, Vec<Unsatisfied>, norn_wire::Snapshot), PageRefusal> {
+        let shape = Shape::of(params, target)?;
         let limit = match shape {
             Shape::Collection(_) => page_limit(params.limit)?,
             _ => 0,
@@ -553,10 +691,9 @@ impl Snapshot {
             #[cfg(feature = "induced-failure")]
             let _timing = norn_db::profiling::span("read.get.resolve");
             self.declaration_pinned(declared, lookups)?;
-            self.named(&params.target, declared, lookups)?
+            self.named(target, declared, lookups)?
         };
         let snapshot = self.reading_facts(None, lookups)?;
-        let mut work = GetWork::default();
         let (report, unsatisfied) = {
             #[cfg(feature = "induced-failure")]
             let _timing = norn_db::profiling::span("read.get.hydrate");
@@ -581,8 +718,18 @@ impl Snapshot {
                         self.rule_sets(&mut lookups.ran, projected_findings([&document]))?;
                     (GetReport::record(document, rule_sets), unsatisfied)
                 }
-                Shape::Section(anchor) => self.section(named, anchor, text, lookups, &mut work)?,
-                Shape::Block(id) => self.block(named, id, text, lookups)?,
+                Shape::Section(anchor) => {
+                    let source = &mut AnchorSource::default();
+                    let (answered, missing) =
+                        self.section(&named, anchor, source, text, lookups, work)?;
+                    (answered.into_report(), missing.into_iter().collect())
+                }
+                Shape::Block(id) => {
+                    let source = &mut AnchorSource::default();
+                    let mut answers = self.blocks(&named, &[id], source, text, lookups)?;
+                    let (answered, missing) = answers.remove(0);
+                    (answered.into_report(), missing.into_iter().collect())
+                }
                 Shape::Collection(selector) => {
                     let path = named.wire.clone();
                     let page = self.collection(
@@ -593,22 +740,13 @@ impl Snapshot {
                         &snapshot,
                         declared,
                         lookups,
-                        &mut work,
+                        work,
                     )?;
                     (GetReport::collection(path, page), Vec::new())
                 }
             }
         };
-        work.statements = self.counters().statements_executed() - started;
-        for ran in &lookups.ran {
-            work.add(ran.stepped);
-        }
-        Ok(Gotten {
-            report,
-            unsatisfied,
-            snapshot,
-            work,
-        })
+        Ok((report, unsatisfied, snapshot))
     }
 
     /// The one document `target` names, or the refusal of a target naming
@@ -619,68 +757,85 @@ impl Snapshot {
         declared: &ContentModel,
         lookups: &mut Lookups,
     ) -> Result<Named, PageRefusal> {
-        match self.name_target(
-            target.address(),
-            declared.ambiguity_ignore(),
-            &mut lookups.ran,
-        )? {
-            Naming::Nothing
-            | Naming::One {
-                document: ..=-1, ..
-            } => Err(PageRefusal::UnknownTarget {
+        match self.resolved(target.address(), declared, lookups)? {
+            Resolved::Nothing => Err(PageRefusal::UnknownTarget {
                 target: target.clone(),
             }),
-            Naming::One { document, path } => Ok(Named {
-                document,
-                wire: wire_path(&path)?,
-                path,
-            }),
-            Naming::Several(head) => {
-                let address = ResolutionTarget::new(target.address())
-                    .expect("a target's address is a target of its own");
+            Resolved::One(named) => Ok(named),
+            Resolved::Several(head) => {
                 Err(PageRefusal::AmbiguousTarget(Box::new(TargetAmbiguity {
                     target: target.clone(),
                     head,
-                    hint: Hint::resolves(address),
+                    hint: class_hint(target),
                 })))
             }
         }
     }
 
+    /// What the suffix address `address` names, a vault file being no
+    /// document.
+    fn resolved(
+        &self,
+        address: &str,
+        declared: &ContentModel,
+        lookups: &mut Lookups,
+    ) -> Result<Resolved, StoreError> {
+        Ok(
+            match self.name_target(address, declared.ambiguity_ignore(), &mut lookups.ran)? {
+                Naming::Nothing
+                | Naming::One {
+                    document: ..=-1, ..
+                } => Resolved::Nothing,
+                Naming::One { document, path } => Resolved::One(Named {
+                    document,
+                    wire: wire_path(&path)?,
+                    path,
+                }),
+                Naming::Several(head) => Resolved::Several(head),
+            },
+        )
+    }
+
     /// The section `anchor` names in the named document, or the record of its
     /// path and the report that it carries no such section, counting in
-    /// `work` the heading rows the anchor is matched over.
+    /// `work` the heading rows the anchor is matched over. The document's
+    /// headings and body are read into `source` where it holds neither yet.
     fn section(
         &self,
-        named: Named,
+        named: &Named,
         anchor: &str,
+        source: &mut AnchorSource,
         text: &dyn DocumentText,
         lookups: &mut Lookups,
         work: &mut GetWork,
-    ) -> Result<(GetReport, Vec<Unsatisfied>), StoreError> {
-        let headings: Vec<HeadingFact> = self
-            .run_statement(
-                &mut lookups.ran,
-                compose(&Spelled::DocumentHeadings {
-                    document: named.document,
-                }),
-                stored_heading,
-            )
-            .map_err(|problem| error::sql("reading a document's headings", problem))?
-            .into_iter()
-            .collect::<Result<_, StoreError>>()?;
+    ) -> Result<PlaceAnswer, StoreError> {
+        let headings = match &mut source.headings {
+            Some(headings) => headings,
+            unread => unread.insert(
+                self.run_statement(
+                    &mut lookups.ran,
+                    compose(&Spelled::DocumentHeadings {
+                        document: named.document,
+                    }),
+                    stored_heading,
+                )
+                .map_err(|problem| error::sql("reading a document's headings", problem))?
+                .into_iter()
+                .collect::<Result<_, StoreError>>()?,
+            ),
+        };
         work.anchor_headings += headings.len() as u64;
-        let Some(held) = self.body_of(named.document, lookups)? else {
+        let Some(held) = self.held_body(named.document, &mut source.body, lookups)? else {
             return Ok((
-                GetReport::section(
-                    named.wire,
-                    norn_wire::Content::unknown(norn_wire::UnknownReason::Unreadable),
-                    norn_wire::Content::unknown(norn_wire::UnknownReason::Unreadable),
-                ),
-                Vec::new(),
+                Answered::Section {
+                    path: named.wire.clone(),
+                    heading: Content::unknown(UnknownReason::Unreadable),
+                    body: Content::unknown(UnknownReason::Unreadable),
+                },
+                None,
             ));
         };
-        for heading in &headings {
+        for heading in headings.iter() {
             let at = held.offset(heading.span.byte_offset, "a heading's offset")?;
             let body_at = held.offset(heading.body_offset, "a heading's body offset")?;
             if body_at < at {
@@ -692,12 +847,11 @@ impl Snapshot {
                 });
             }
         }
-        let start = held.start;
-        let body = held.text;
-        let Some(at) = text.section(&headings, &body, start, anchor) else {
+        let body = &held.text;
+        let Some(at) = text.section(headings, body, held.start, anchor) else {
             return Ok((
-                GetReport::record(DocumentRow::new(named.wire), []),
-                vec![Unsatisfied::missing_section(anchor)],
+                Answered::Record(DocumentRow::new(named.wire.clone())),
+                Some(Unsatisfied::missing_section(anchor)),
             ));
         };
         let heading = headings
@@ -708,68 +862,111 @@ impl Snapshot {
             .get(at.body.clone())
             .ok_or_else(|| outside("a section's bytes", at.body.end))?;
         Ok((
-            GetReport::section(named.wire, wire_heading(heading), bounded_body(owned)),
-            Vec::new(),
+            Answered::Section {
+                path: named.wire.clone(),
+                heading: wire_heading(heading).into(),
+                body: bounded_body(owned).into(),
+            },
+            None,
         ))
     }
 
-    /// The block `id` names in the named document, or the record of its path
-    /// and the report that it defines no such block.
-    fn block(
+    /// What each block of `ids` names in the named document answered, in their
+    /// order: the block, or the record of the document's path and the report
+    /// that it defines no such block. The document's body is read into
+    /// `source` where it does not hold it yet, and handed to the reader once,
+    /// with every marker the ids name.
+    fn blocks(
         &self,
-        named: Named,
-        id: &str,
+        named: &Named,
+        ids: &[&str],
+        source: &mut AnchorSource,
         text: &dyn DocumentText,
         lookups: &mut Lookups,
-    ) -> Result<(GetReport, Vec<Unsatisfied>), StoreError> {
-        let Some(held) = self.body_of(named.document, lookups)? else {
-            return Ok((
-                GetReport::block(
-                    named.wire,
-                    norn_wire::Content::unknown(norn_wire::UnknownReason::Unreadable),
-                    norn_wire::Content::unknown(norn_wire::UnknownReason::Unreadable),
-                ),
-                Vec::new(),
-            ));
+    ) -> Result<Vec<PlaceAnswer>, StoreError> {
+        let Some(held) = self.held_body(named.document, &mut source.body, lookups)? else {
+            let unreadable = Answered::Block {
+                path: named.wire.clone(),
+                block: Content::unknown(UnknownReason::Unreadable),
+                body: Content::unknown(UnknownReason::Unreadable),
+            };
+            return Ok(vec![(unreadable, None); ids.len()]);
         };
-        let definition: Option<BlockFact> = self
-            .run_statement(
-                &mut lookups.ran,
-                compose(&Spelled::BlockDefinition {
-                    document: named.document,
-                    id,
-                }),
-                stored_block,
-            )
-            .map_err(|problem| error::sql("reading a block definition", problem))?
-            .into_iter()
-            .next()
-            .transpose()?;
-        let Some(definition) = definition else {
-            return Ok((
-                GetReport::record(DocumentRow::new(named.wire), []),
-                vec![Unsatisfied::missing_block(id)],
-            ));
-        };
-        // A definition recorded with no position names no marker, so no
-        // block's bytes can be read for it.
-        let body = match definition.span {
-            None => BodyText::new("", 0).expect("an empty head heads an empty whole"),
-            Some(span) => {
-                let body = held;
-                body.offset(span.byte_offset, "a block's marker")?;
-                let range = text.block(&body.text, body.start, span.byte_offset);
-                let held = body
-                    .text
-                    .get(range.clone())
-                    .ok_or_else(|| outside("a block's bytes", range.end))?;
-                bounded_body(held)
+        let mut definitions = Vec::with_capacity(ids.len());
+        let mut markers = Vec::new();
+        for id in ids {
+            let definition: Option<BlockFact> = self
+                .run_statement(
+                    &mut lookups.ran,
+                    compose(&Spelled::BlockDefinition {
+                        document: named.document,
+                        id,
+                    }),
+                    stored_block,
+                )
+                .map_err(|problem| error::sql("reading a block definition", problem))?
+                .into_iter()
+                .next()
+                .transpose()?;
+            if let Some(span) = definition.as_ref().and_then(|found| found.span) {
+                held.offset(span.byte_offset, "a block's marker")?;
+                markers.push(span.byte_offset);
             }
-        };
-        Ok((
-            GetReport::block(named.wire, wire_block(definition), body),
-            Vec::new(),
-        ))
+            definitions.push(definition);
+        }
+        let mut ranges = if markers.is_empty() {
+            Vec::new()
+        } else {
+            text.blocks(&held.text, held.start, &markers)
+        }
+        .into_iter();
+        ids.iter()
+            .zip(definitions)
+            .map(|(id, definition)| {
+                let Some(definition) = definition else {
+                    return Ok((
+                        Answered::Record(DocumentRow::new(named.wire.clone())),
+                        Some(Unsatisfied::missing_block(*id)),
+                    ));
+                };
+                // A definition recorded with no position names no marker, so
+                // no block's bytes can be read for it.
+                let body = if definition.span.is_none() {
+                    BodyText::new("", 0).expect("an empty head heads an empty whole")
+                } else {
+                    let range = ranges
+                        .next()
+                        .expect("a reader answers one range for each marker");
+                    bounded_body(
+                        held.text
+                            .get(range.clone())
+                            .ok_or_else(|| outside("a block's bytes", range.end))?,
+                    )
+                };
+                Ok((
+                    Answered::Block {
+                        path: named.wire.clone(),
+                        block: wire_block(definition).into(),
+                        body: body.into(),
+                    },
+                    None,
+                ))
+            })
+            .collect()
+    }
+
+    /// The body `source` holds of `document`, read into it the first time,
+    /// and `None` for an unreadable document.
+    fn held_body<'s>(
+        &self,
+        document: i64,
+        source: &'s mut Option<Option<HeldBody>>,
+        lookups: &mut Lookups,
+    ) -> Result<Option<&'s HeldBody>, StoreError> {
+        if source.is_none() {
+            *source = Some(self.body_of(document, lookups)?);
+        }
+        Ok(source.as_ref().and_then(Option::as_ref))
     }
 
     /// One document's whole body, with where it begins in the document.
@@ -1065,6 +1262,14 @@ impl Snapshot {
         let rows = self.finding_rows(&mut lookups.ran, page.rows)?;
         Ok(Page::new(rows, next, moved))
     }
+}
+
+/// The hint a target naming several documents carries: the target whose
+/// `find` resolves them all, its anchor left off.
+fn class_hint(target: &ResolutionTarget) -> Hint {
+    Hint::resolves(
+        ResolutionTarget::new(target.address()).expect("a target's address is a target of its own"),
+    )
 }
 
 /// One document's body and where it begins in the document, as the store

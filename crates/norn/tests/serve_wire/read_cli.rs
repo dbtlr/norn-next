@@ -14,6 +14,8 @@ mod count;
 mod on_day;
 #[path = "read_cli/partial_match.rs"]
 mod partial_match;
+#[path = "read_cli/several.rs"]
+mod several;
 #[path = "read_cli/tag_tree.rs"]
 mod tag_tree;
 #[path = "read_cli/validate.rs"]
@@ -842,6 +844,7 @@ fn a_named_read_on_a_ready_host_dispatches_once() {
     for args in [
         vec!["find", "--eq", "status:draft"],
         vec!["get", "alpha"],
+        vec!["get", "alpha", "beta", "long", "--col", "status"],
         vec!["describe"],
         vec!["count", "--by", "status", "--by", "tag"],
     ] {

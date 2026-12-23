@@ -143,9 +143,9 @@ impl MaintainerIdentity {
 /// Which shape rule a request's own count, membership part or summary
 /// violated, as `request/out-of-bound` names it.
 ///
-/// Three counts are bounded: how many rows a page holds, how many values one
-/// membership part names, and how many groups one count summary shows over all
-/// its keys. The same code carries two empty shapes: a membership part naming
+/// Four counts are bounded: how many rows a page holds, how many values one
+/// membership part names, how many groups one count summary shows over all its
+/// keys, and how many `targets` one `get` names. The same code carries two empty shapes: a membership part naming
 /// no value and a summary naming no key. A count bound carries what the
 /// request named and the most it may be; a membership bound carries the key
 /// its part is on.
@@ -194,6 +194,15 @@ pub enum RequestBound {
     /// A count summary naming no key to break the matches down by.
     #[non_exhaustive]
     EmptySummary {},
+    /// A `get` whose `targets` list names none, or more than one request
+    /// holds.
+    #[non_exhaustive]
+    Targets {
+        /// How many targets the request named.
+        given: usize,
+        /// The most targets one request names.
+        ceiling: usize,
+    },
 }
 
 impl RequestBound {
@@ -230,6 +239,11 @@ impl RequestBound {
     pub const fn empty_summary() -> Self {
         RequestBound::EmptySummary {}
     }
+
+    /// A `targets` list of `given` targets, outside 1 to `ceiling`.
+    pub const fn targets(given: usize, ceiling: usize) -> Self {
+        RequestBound::Targets { given, ceiling }
+    }
 }
 
 /// A part of a request, as `request/part-not-taken` names the one an answer
@@ -252,6 +266,8 @@ pub enum RequestPart {
     Cursor,
     /// The page limit the request names.
     Limit,
+    /// The nested collection the request pages.
+    Collection,
     /// A part this build does not know.
     #[non_exhaustive]
     Unknown {
@@ -289,6 +305,8 @@ pub enum AnswerShape {
     Summary,
     /// One whole document's source, as `cat` returns it.
     Source,
+    /// One result for each of the `targets` a `get` lists.
+    Targets,
 }
 
 /// Why the store answered a read with no rows, as `host/read-failed` carries
@@ -571,18 +589,20 @@ pub enum ReasonCode {
     VaultMigrationRefused,
     /// `request/out-of-bound` — a count the request names on its own shape is
     /// outside the range that count's bound holds it to — a page limit
-    /// outside 1 to the maximum, too many values in one membership part, or a
-    /// summary's keys times its limit outside 1 to the most groups it shows —
-    /// or a membership part names no value, or a summary no key, at all. It
-    /// answers a store's refusal of each. The detail is which bound, the count
-    /// the request named and the most it may be where the bound is a range,
-    /// and the key a membership part is on.
+    /// outside 1 to the maximum, too many values in one membership part, a
+    /// summary's keys times its limit outside 1 to the most groups it shows, or
+    /// a `get`'s `targets` outside 1 to the most one request lists — or a
+    /// membership part names no value, or a summary no key, at all. It answers
+    /// a store's refusal of each. The detail is which bound, the count the
+    /// request named and the most it may be where the bound is a range, and
+    /// the key a membership part is on.
     #[serde(rename = "request/out-of-bound")]
     RequestOutOfBound,
     /// `request/part-not-taken` — the request carries a part the answer it
     /// asks for does not take: an anchor or a column on a collection page, a
     /// column on a section or a block, a cursor or a limit on anything but a
-    /// collection page, a cursor on a summary, which is not paged, or a part
+    /// collection page, a collection beside a list of `targets`, a cursor on a
+    /// summary, which is not paged, or a part
     /// this build does not know, which no answer takes. The detail is the
     /// part, and the answer that does not take it.
     #[serde(rename = "request/part-not-taken")]

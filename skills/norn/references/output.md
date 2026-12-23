@@ -4,7 +4,7 @@ The human table stays the default on terminals and pipes. Use `--format json` fo
 
 For `--format jsonl`, check the report shape.
 
-- A paged row listing emits one `{"type":"row",…}` line per result, followed by a single `{"type":"meta",…}` line. Even an empty page needs the metadata line. A missing final line means an incomplete stream.
+- A paged row listing, or a `get` of several targets, emits one `{"type":"row",…}` line per result, followed by a single `{"type":"meta",…}` line. Even an empty page needs the metadata line. A missing final line means an incomplete stream.
 - Other reports, including previews, token lists and registration lists, produce one JSON object on one line.
 
 Check the exit code and any unsatisfied filters. Keep continuation and warning data when extracting rows. Use the typed fields to distinguish absent, null and the literal string `"null"`.

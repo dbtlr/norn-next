@@ -1,16 +1,19 @@
 //! `get`: one document as a structured record, the section or block its
-//! target's anchor names, or one bounded page of one nested collection.
+//! target's anchor names, or one bounded page of one nested collection; or
+//! several documents, one result each.
 //!
 //! A target is written as a link writes one: `note`, `folder/note`,
-//! `note#Heading` or `note#^block`. A target naming several documents or
-//! none is the host's refusal, kept whole. This is a structured read, never
+//! `note#Heading` or `note#^block`. One target is sent as `target`, and one
+//! naming several documents or none is the host's refusal, kept whole. More
+//! are sent as `targets` in one request, and such a target is its own result
+//! beside the others. This is a structured read, never
 //! an exact Markdown export: a body cut to fit the row says so, with how many
 //! bytes the whole body has.
 use super::dispatch::Client;
 use super::find::{sized, token, unknown};
 use super::grammar::{PageRequest, Paging, Projection, resolution_target};
 use super::reads::SELECT_HELP;
-use super::reads::{self, continuation, field_text, notes};
+use super::reads::{self, continuation, field_text, notes, target_hint};
 use super::select::VaultOption;
 use super::usage;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
@@ -20,8 +23,9 @@ use norn_console::{
     literal_text, record, table,
 };
 use norn_wire::{
-    BodyText, CollectionPage, CollectionSelector, Content, DocumentRow, GetParams, GetReport,
-    VaultAddress, VaultAnswer, Verb,
+    Anchor, BlockRow, BodyText, CollectionPage, CollectionSelector, Content, DocumentPath,
+    DocumentRow, GetParams, GetReport, GetResult, GetTarget, HeadingRow, MAX_TARGETS,
+    ResolutionTarget, VaultAddress, VaultAnswer, Verb,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -32,10 +36,11 @@ type Answer = VaultAnswer<GetReport>;
 pub(super) struct Get {
     #[inputs(flatten)]
     vault: VaultOption,
-    /// The document, as a link names it: note, folder/note, note#Heading or
-    /// note#^block. Put a target that starts with a hyphen after --.
-    #[argument]
-    target: String,
+    /// One or more documents, as a link names them: note, folder/note,
+    /// note#Heading or note#^block. Put a target that starts with a hyphen
+    /// after --.
+    #[argument(name = "target", required)]
+    targets: Vec<String>,
     #[inputs(flatten)]
     projection: Projection,
     /// Page one nested collection instead of the record: links, headings,
@@ -48,7 +53,25 @@ pub(super) struct Get {
 
 impl Get {
     fn query(&self) -> Result<impl FnOnce(VaultAddress) -> GetParams + use<>, Error> {
-        let target = resolution_target(&self.target, "get")?;
+        let mut targets = self
+            .targets
+            .iter()
+            .map(|target| resolution_target(target, "get"))
+            .collect::<Result<Vec<_>, _>>()?;
+        if targets.len() > MAX_TARGETS {
+            return Err(usage(format!("Name at most {MAX_TARGETS} targets.")));
+        }
+        let several = targets.len() > 1;
+        if several && (self.collection.is_some() || self.paging.is_set()) {
+            return Err(usage(
+                "--collection, --limit and --cursor page one document. Name one target.",
+            ));
+        }
+        let target = if several {
+            GetTarget::Several(targets)
+        } else {
+            GetTarget::One(targets.pop().ok_or_else(|| usage("Name a target."))?)
+        };
         let columns = self.projection.columns()?;
         let collection = self
             .collection
@@ -68,7 +91,7 @@ impl Get {
         }
         let PageRequest { limit, after } = self.paging.page()?;
         Ok(move |vault| {
-            let mut params = GetParams::new(vault, target).with_columns(columns);
+            let mut params = GetParams::of(vault, target).with_columns(columns);
             if let Some(collection) = collection {
                 params = params.with_collection(collection);
             }
@@ -87,7 +110,9 @@ pub(super) fn command(client: Client) -> Command<Get, ValueResult<Answer>> {
     let help = HelpCommandFacts::new()
         .details(format!(
             "{SELECT_HELP} Omit --col to read the whole record. Use note#Heading for a \
-            section or note#^block for a block. Use --collection with --limit and \
+            section or note#^block for a block. Name up to {MAX_TARGETS} targets to read \
+            them together; a missing or ambiguous one keeps its place and exits 3. \
+            Use --collection with --limit and \
             --cursor to page through a collection. A truncated body or collection \
             shows its full size. Use cat for a whole file unchanged."
         ))
@@ -95,11 +120,12 @@ pub(super) fn command(client: Client) -> Command<Get, ValueResult<Answer>> {
             CommandExample::new("get --vault notes projects/plan"),
             CommandExample::new("get --vault notes 'plan#Next steps'"),
             CommandExample::new("get --vault notes plan --col status --col tags"),
+            CommandExample::new("get --vault notes plan budget timeline --col status"),
             CommandExample::new("get --vault notes plan --collection links --limit 20"),
             CommandExample::new("get --vault notes -- -draft"),
         ]);
     Command::new("get")
-        .description("Read one document, section, block or collection page.")
+        .description("Read documents, sections, blocks or a collection page.")
         .extend([HELP_COMMAND.value(help)])
         .inputs::<Get>()
         .result(norn_console::page_views(human, collection_rows))
@@ -121,9 +147,13 @@ pub(super) fn command(client: Client) -> Command<Get, ValueResult<Answer>> {
 }
 
 /// A collection page's rows; a known page may be empty, an unknown one has
-/// none. Any other shape is one record, not a page.
+/// none. Several targets answer a row each. Any other shape is one record, not
+/// a page.
 fn collection_rows(meta: &mut Value) -> Option<Value> {
     let report = &mut meta["report"];
+    if report["shape"] == "targets" {
+        return report.as_object_mut()?.remove("results");
+    }
     if report["shape"] != "collection" {
         return None;
     }
@@ -137,57 +167,136 @@ fn collection_rows(meta: &mut Value) -> Option<Value> {
 
 fn human(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
     let mut text = match &answer.report {
-        GetReport::Record { document, .. } => document_text(document, ctx)?,
+        GetReport::Record { document, .. } => document_text(document, Vec::new(), ctx)?,
         GetReport::Section {
             path,
             heading,
             body,
             ..
-        } => {
-            let heading = match heading {
-                Content::Known { value, .. } => {
-                    format!(
-                        "{} {}",
-                        "#".repeat(value.level.into()),
-                        literal(&value.text)
-                    )
-                }
-                Content::Unknown { reason, .. } => unknown(reason),
-                _ => String::new(),
-            };
-            let mut text = record(
-                "path",
-                &[("path", literal(path.as_str())), ("section", heading)],
-                ctx,
-            )?;
-            text.push_str(&body_text(body));
-            text
-        }
+        } => section_text(path, heading, body, Vec::new(), ctx)?,
         GetReport::Block {
             path, block, body, ..
-        } => {
-            let block = match block {
-                Content::Known { value, .. } => format!("^{}", literal(&value.id)),
-                Content::Unknown { reason, .. } => unknown(reason),
-                _ => String::new(),
-            };
-            let mut text = record(
-                "path",
-                &[("path", literal(path.as_str())), ("block", block)],
-                ctx,
-            )?;
-            text.push_str(&body_text(body));
-            text
-        }
+        } => block_text(path, block, body, Vec::new(), ctx)?,
         GetReport::Collection { path, page, .. } => collection_text(path.as_str(), page, ctx)?,
-        _ => "This build cannot show this answer. Use --format json.\n".to_owned(),
+        GetReport::Targets { results, .. } => results
+            .iter()
+            .map(|result| result_text(result, ctx))
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n"),
+        _ => UNSHOWN.to_owned(),
     };
     text.push_str(&notes(answer));
     Ok(text)
 }
 
-fn document_text(document: &DocumentRow, ctx: &ViewContext) -> Result<String, Error> {
-    let mut entries = vec![("path", literal(document.path.as_str()))];
+const UNSHOWN: &str = "This build cannot show this answer. Use --format json.\n";
+
+/// One of several targets' results: the target as it was asked for, above
+/// what a get of it alone shows, so a name that matched a document elsewhere
+/// is seen beside its path.
+fn result_text(result: &GetResult, ctx: &ViewContext) -> Result<String, Error> {
+    let asked = |target: &ResolutionTarget| vec![("target", literal(&target.to_string()))];
+    match result {
+        GetResult::Record {
+            target, document, ..
+        } => {
+            let part = match target.anchor().filter(|anchor| !anchor.is_empty()) {
+                Some(Anchor::Heading { .. }) => "section",
+                Some(Anchor::Block { .. }) => "block",
+                _ => return document_text(document, asked(target), ctx),
+            };
+            // The record of a place the document lacks is its path alone.
+            let mut entries = asked(target);
+            entries.push(("path", literal(document.path.as_str())));
+            entries.push((part, "(missing)".to_owned()));
+            record("path", &entries, ctx)
+        }
+        GetResult::Section {
+            target,
+            path,
+            heading,
+            body,
+            ..
+        } => section_text(path, heading, body, asked(target), ctx),
+        GetResult::Block {
+            target,
+            path,
+            block,
+            body,
+            ..
+        } => block_text(path, block, body, asked(target), ctx),
+        GetResult::Missing { target, .. } => {
+            let mut entries = asked(target);
+            entries.push(("path", "(no document matches)".to_owned()));
+            record("target", &entries, ctx)
+        }
+        GetResult::Ambiguous { target, head, .. } => {
+            let mut entries = asked(target);
+            entries.push((
+                "path",
+                format!(
+                    "(names {} documents) {}",
+                    head.total(),
+                    literal(&target_hint(head))
+                ),
+            ));
+            record("target", &entries, ctx)
+        }
+        _ => Ok(UNSHOWN.to_owned()),
+    }
+}
+
+/// Labeled values shown above a document's path.
+type Above = Vec<(&'static str, String)>;
+
+fn section_text(
+    path: &DocumentPath,
+    heading: &Content<HeadingRow>,
+    body: &Content<BodyText>,
+    mut entries: Above,
+    ctx: &ViewContext,
+) -> Result<String, Error> {
+    let heading = match heading {
+        Content::Known { value, .. } => {
+            format!(
+                "{} {}",
+                "#".repeat(value.level.into()),
+                literal(&value.text)
+            )
+        }
+        Content::Unknown { reason, .. } => unknown(reason),
+        _ => String::new(),
+    };
+    entries.extend([("path", literal(path.as_str())), ("section", heading)]);
+    let mut text = record("path", &entries, ctx)?;
+    text.push_str(&body_text(body));
+    Ok(text)
+}
+
+fn block_text(
+    path: &DocumentPath,
+    block: &Content<BlockRow>,
+    body: &Content<BodyText>,
+    mut entries: Above,
+    ctx: &ViewContext,
+) -> Result<String, Error> {
+    let block = match block {
+        Content::Known { value, .. } => format!("^{}", literal(&value.id)),
+        Content::Unknown { reason, .. } => unknown(reason),
+        _ => String::new(),
+    };
+    entries.extend([("path", literal(path.as_str())), ("block", block)]);
+    let mut text = record("path", &entries, ctx)?;
+    text.push_str(&body_text(body));
+    Ok(text)
+}
+
+fn document_text(
+    document: &DocumentRow,
+    mut entries: Above,
+    ctx: &ViewContext,
+) -> Result<String, Error> {
+    entries.push(("path", literal(document.path.as_str())));
     for (label, shown) in [
         ("content_hash", document.content_hash.as_ref().map(token)),
         (
@@ -391,13 +500,13 @@ fn capitalized(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use norn_wire::Column;
     use norn_wire::VaultName;
-    use norn_wire::{Column, ResolutionTarget};
 
     fn get(target: &str, col: &[&str], collection: Option<&str>, limit: Option<&str>) -> Get {
         Get {
             vault: VaultOption::default(),
-            target: target.to_owned(),
+            targets: target.split(' ').map(str::to_owned).collect(),
             projection: Projection {
                 col: col.iter().map(|word| (*word).to_owned()).collect(),
                 all_cols: false,
@@ -430,7 +539,16 @@ mod tests {
                 .with_collection(CollectionSelector::Links)
                 .with_limit(2)
         );
+        let hundred = vec!["a"; 100].join(" ");
+        assert_eq!(
+            get("plan budget#Q1", &[], None, None).query().unwrap()(address()),
+            GetParams::several(address(), [target("plan"), target("budget#Q1")])
+        );
+        assert!(get(&hundred, &[], None, None).query().is_ok());
         for (bad, expected) in [
+            (get("a b", &[], Some("tags"), None), "Name one target"),
+            (get("a b", &[], None, Some("2")), "Name one target"),
+            (get(&format!("{hundred} a"), &[], None, None), "at most 100"),
             (get("plan", &[], None, Some("2")), "--collection"),
             (
                 get("plan", &["status"], Some("tags"), None),

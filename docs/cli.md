@@ -163,6 +163,7 @@ norn --vault notes describe --facets folder
 norn --vault notes find --type note --col status --limit 20
 norn --vault notes get 'projects/plan#Next steps'
 norn --vault notes get projects/plan --collection links --limit 10
+norn --vault notes get projects/plan budget timeline --col status
 ```
 
 `describe --facets folder` lists the folders that directly hold a Markdown
@@ -302,6 +303,45 @@ cursor belongs to the note and collection that produced it, under any name
 for that note. For another note, or after a rename, the command exits 2 and
 names both paths. Run it again without `--cursor` to start from the first
 page.
+
+### Read several documents at once
+
+Name up to 100 targets to read them in one request, from one state of the
+vault:
+
+```sh
+norn --vault notes get projects/plan budget timeline --col status
+norn --vault notes get 'plan#Next steps' 'budget#Totals' 'log#^decision'
+```
+
+The answer has one result per target, in the order you named them. A target
+named twice is answered twice. Each result shows the target as you wrote it and
+the path it matched, so a short name that matched a note in another folder is
+visible. While a vault is first being indexed, a request for several targets
+waits until every note’s structure is indexed, where a single target can be
+answered sooner.
+
+A target that matches no note, or more than one, says so in its own place, and
+the other results are still returned. An ambiguous one lists its candidates.
+Either makes the command exit 3, even when every target failed, and so does a
+heading or block a note lacks. A single target that matches no note, or more
+than one, is refused instead, with exit 21 or 22.
+
+`--col` applies to every note. A note whose file Norn cannot open shows its
+fields as unknown with the reason, while a readable note without the field shows
+it as absent. A note that is not UTF-8 is not indexed, so its target matches no
+note. `validate` names it. A target naming a heading or a block takes no `--col`, so read those in
+a request without columns. `--collection`, `--limit` and `--cursor` page one
+note, and are refused with several targets (exit 2).
+
+Each body is cut at 64 KiB, as for one note. One answer holds at most 8 MiB of
+body text in all; past that, later bodies are cut further, to nothing if need
+be. A cut body always states its full size.
+
+In JSON the report has `"shape":"targets"` and a `results` list. Each entry
+carries its `target` and a `result` of `record`, `section`, `block`, `missing`
+or `ambiguous`. With one target the report keeps its single-document shape.
+JSON Lines writes one row line per result, then the metadata line.
 
 ### Print a whole document
 

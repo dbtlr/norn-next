@@ -347,7 +347,8 @@ where
 
     /// Answer a `get`: the one document `params.target` names in the vault
     /// it addresses, as its record, the section or block its anchor names, or
-    /// one page of one of its collections.
+    /// one page of one of its collections; or, for a list of targets, one
+    /// result each, all from the one snapshot this hold established.
     ///
     /// A section and a block are cut by `norn-text` from the body the
     /// snapshot holds of the document, so the text answered is the text the

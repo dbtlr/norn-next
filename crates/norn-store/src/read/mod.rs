@@ -41,8 +41,8 @@ pub use stems::{SimilarStems, SimilarStemsPlan, SimilarStemsWork, StemCandidate,
 
 use norn_wire::{
     AnswerShape, CandidateHead, CollectionSelector, Cursor, CursorOrderChanged, Direction,
-    GroupKey, Hint, OrderPair, PagedRows, RequestPart, ResolutionTarget, Rung, RungSet, Sort,
-    SortKey,
+    GroupKey, Hint, MAX_TARGETS, OrderPair, PagedRows, RequestPart, ResolutionTarget, Rung,
+    RungSet, Sort, SortKey,
 };
 
 use crate::count::CountStatement;
@@ -110,6 +110,8 @@ pub enum ReadBound {
     /// groups than a page of tallies does. One naming no key is refused as
     /// [`PageRefusal::EmptySummary`].
     SummaryGroups { keys: usize, limit: usize },
+    /// The targets a get lists: `1..=`[`MAX_TARGETS`].
+    Targets,
 }
 
 impl ReadBound {
@@ -118,6 +120,7 @@ impl ReadBound {
         match self {
             ReadBound::PageRows | ReadBound::SummaryGroups { .. } => MAX_PAGE,
             ReadBound::MembershipValues { .. } => IN_VALUES_CEILING,
+            ReadBound::Targets => MAX_TARGETS,
         }
     }
 }
@@ -428,7 +431,8 @@ pub enum PageRefusal {
     EmptyMembership { key: String },
     /// A count the request names is outside the range `bound` holds it to:
     /// `given` rows for a page, `given` values for the membership part on the
-    /// key the bound names, or `given` groups over a summary's keys.
+    /// key the bound names, `given` groups over a summary's keys, or `given`
+    /// targets of a get.
     OutOfBound { bound: ReadBound, given: usize },
     /// The request carries a part this build of the store does not know:
     /// `part` is [`RequestPart::Unknown`], naming it in words.
@@ -443,8 +447,8 @@ pub enum PageRefusal {
     UnknownRule { rule: String },
     /// The request carries `part`, which the answer it asks for — `answer` —
     /// does not take: an anchor or a column on a collection page, a column on
-    /// a section or a block, or a cursor or a limit on anything but a
-    /// collection page.
+    /// a section or a block, a cursor or a limit on anything but a collection
+    /// page, or a collection beside a list of targets.
     PartNotTaken {
         part: RequestPart,
         answer: AnswerShape,
@@ -528,6 +532,11 @@ impl std::fmt::Display for PageRefusal {
                     formatter,
                     "a count summary shows at most {} groups in all, and {limit} of each of {keys} \
                      keys is {given}; ask for fewer groups or name fewer keys",
+                    bound.ceiling()
+                ),
+                ReadBound::Targets => write!(
+                    formatter,
+                    "a get lists 1 to {} targets, and {given} were named",
                     bound.ceiling()
                 ),
             },
@@ -614,6 +623,7 @@ fn part_named(part: &RequestPart) -> &str {
         RequestPart::Column => "a column",
         RequestPart::Cursor => "a cursor",
         RequestPart::Limit => "a limit",
+        RequestPart::Collection => "a collection",
         RequestPart::Unknown { name, .. } => name,
         _ => "a part",
     }
@@ -627,6 +637,7 @@ fn part_noun(part: &RequestPart) -> &str {
         RequestPart::Column => "column",
         RequestPart::Cursor => "cursor",
         RequestPart::Limit => "limit",
+        RequestPart::Collection => "collection",
         RequestPart::Unknown { name, .. } => name,
         _ => "part",
     }
@@ -641,6 +652,7 @@ fn answer_named(answer: AnswerShape) -> &'static str {
         AnswerShape::Block => "a block",
         AnswerShape::Summary => "a summary",
         AnswerShape::Source => "a whole document",
+        AnswerShape::Targets => "a list of targets",
         _ => "this answer",
     }
 }

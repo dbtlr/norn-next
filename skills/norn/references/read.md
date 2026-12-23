@@ -10,13 +10,13 @@ MCP · `find`
 {"vault":{"by":"name","name":"notes"},"predicates":[{"op":"eq","key":"type","value":"note"}],"columns":[{"col":"field","key":"status"}],"limit":1}
 ```
 
-All predicates must match; `[]` matches all. Resolve `unsatisfied` (exit 3) before trusting results.
+Predicates all must match. Resolve `unsatisfied` (exit 3) first.
 
-Read `report.page.rows`; repeat with `report.page.next` as `after`/`--cursor` until null; check `moved`.
+Read `report.page.rows`; repeat with `report.page.next` as `after`/`--cursor` until null. Check `moved`.
 
 # Read with `get`
 
-Empty `columns`: find returns paths, get may be large. Disambiguate by path. Sections, blocks (`plan#^id`) and collections require it.
+Sections, blocks (`plan#^id`) and collections need empty `columns`. Otherwise empty can be large. Disambiguate by path.
 
 ```sh
 norn get --vault notes 'projects/plan#Next steps' --format json
@@ -28,6 +28,6 @@ MCP · `get`
 {"vault":{"by":"name","name":"notes"},"target":"projects/plan#Next steps","columns":[]}
 ```
 
-Guard writes: read `--col content_hash`, add `{"condition":"content_hash","path":PATH,"hash":HASH}` to `--condition`/`conditions`.
+Guard writes: read `--col content_hash`, add `{"condition":"content_hash","path":PATH,"hash":HASH}` to `conditions` (`--condition`).
 
-Check truncation: `byte_length` bytes, `total` items. Page links with `--collection links` (`"collection":"links"`).
+Truncation: `byte_length` bytes, `total` items. Page links: `--collection links`/`"collection":"links"`.

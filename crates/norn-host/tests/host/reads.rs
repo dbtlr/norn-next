@@ -952,6 +952,59 @@ fn find_validate_describe_get_and_unsatisfied_parts() {
         assert!(matches!(answered.answer.report, GetReport::Record { .. }));
     }
 
+    // Several targets on one hold: each place, and what each left out.
+    let texts = [
+        "zz-handbook#design notes",
+        "zz-twin#Heading",
+        "zz-handbook#^design",
+        "zz-nowhere",
+        "zz-handbook",
+        "zz-handbook#nowhere",
+    ];
+    let answered = host
+        .get(&GetParams::several(
+            address(vault.name()),
+            texts.map(a_target),
+        ))
+        .expect("a list answers whatever its targets name");
+    assert_read_from_its_snapshot(&answered.answer.reading, &vault);
+    assert_eq!(
+        answered.snapshot.statements_executed(),
+        1 + answered.work.statements,
+        "every target is read on the one snapshot"
+    );
+    assert_eq!(
+        answered.answer.unsatisfied,
+        [
+            Unsatisfied::ambiguous_target(a_target(texts[1])),
+            Unsatisfied::missing_target(a_target(texts[3])),
+            Unsatisfied::missing_section("nowhere").of_target(a_target(texts[5])),
+        ]
+    );
+    let GetReport::Targets { results, .. } = &answered.answer.report else {
+        panic!("expected one result per target");
+    };
+    let single = |at: usize| {
+        let mut report =
+            serde_json::to_value(got(&host, &vault, &getting(texts[at]))).expect("a report");
+        let report = report.as_object_mut().expect("an object");
+        report.remove("rule_sets");
+        let shape = report.remove("shape").expect("a shape");
+        report.insert("result".into(), shape);
+        report.insert("target".into(), texts[at].into());
+        serde_json::Value::Object(report.clone())
+    };
+    for at in [0, 2, 4] {
+        assert_eq!(
+            serde_json::to_value(&results[at]).expect("a result"),
+            single(at)
+        );
+    }
+    assert!(
+        matches!(&results[1], norn_wire::GetResult::Ambiguous { head: told, .. }
+        if told == head)
+    );
+
     let found_missing = host
         .find(
             &FindParams::new(address(vault.name()))
