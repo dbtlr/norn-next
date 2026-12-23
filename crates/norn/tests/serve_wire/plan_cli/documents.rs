@@ -1,4 +1,5 @@
 //! Exercise the document commands over the same verified host as the native requests.
+use super::super::read_cli::mcp;
 use super::*;
 use std::fs;
 
@@ -575,5 +576,56 @@ fn stdin_distinguishes_empty_text_from_invalid_utf8_and_a_terminal() {
         fs::read(root.join("alpha.md")).unwrap(),
         b"---\nstatus: draft\n---\n"
     );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// A preview through either interface holds exactly the bytes that applying
+/// it writes, with filtered tokens in the target, the defaults and the body.
+#[test]
+fn a_filtered_creation_previews_the_bytes_it_creates() {
+    let (fixture, served, port, bearer) = host("cli-new-filters", "");
+    let root = a_vault(&fixture, "notes");
+    fs::create_dir(root.join(".norn")).unwrap();
+    fs::write(
+        root.join(".norn/schema.yaml"),
+        r##"version: 1
+creatable:
+  note:
+    target: "notes/{{var.title | strip_date_prefix | slug}}-{{seq}}.md"
+    variables: [title]
+    frontmatter_defaults:
+      title: "{{var.title|strip_date_prefix|sentencecase}}"
+      meta: {shout: ["{{var.title|upper}}"]}
+    body: "# {{var.title | strip_date_prefix | titlecase}}\n{{var.title|unsep|lower}}\n"
+"##,
+    )
+    .unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let title = "2026-05-17-straße_{{var.title}}";
+    let created = "---\ntitle: Straße {{var.title}}\nmeta:\n  shout:\n    - 2026-05-17-STRASSE_{{VAR.TITLE}}\n---\n# Straße {{var.title}}\n2026 05 17 straße {{var.title}}\n";
+
+    let arguments = json!({"vault":address("notes"),"as":"note","variables":{"title":title}});
+    let previewed = mcp(port, &bearer, "new_preview", &arguments);
+    let plan = previewed["report"]["plan"].clone();
+    let operation = &plan["operations"][0]["fields"];
+    let at = operation["path"].as_str().unwrap().to_string();
+    assert_eq!(at, "notes/straße-var-title-1.md", "{previewed}");
+    let content = operation["content"].as_str().unwrap().to_string();
+
+    let var = format!("title={title}");
+    let shown = piped(
+        &fixture,
+        port,
+        "",
+        &["new", "--as", "note", "--var", &var, "--dry-run"],
+    );
+    assert_eq!(shown["report"]["plan"], plan);
+    assert!(!root.join("notes").exists());
+
+    let applied = mcp(port, &bearer, "apply", &json!({"plan":plan}));
+    assert_eq!(applied["report"]["outcome"], "applied", "{applied}");
+    let written = fs::read(root.join(&at)).unwrap();
+    assert_eq!(written, content.as_bytes());
+    assert_eq!(String::from_utf8(written).unwrap(), created);
     assert_eq!(served.terminate().0.code(), Some(0));
 }

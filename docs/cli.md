@@ -690,6 +690,8 @@ Give `new` a vault-relative path and the full document text. The host fills
 required defaults and refuses to overwrite an existing file. Omit the path
 to use a creation rule with `--as`, or omit both to capture in the inbox.
 These forms depend on the vault schema and take text as an optional body.
+[Creation templates](templates.md) describes the tokens and filters that
+creation rules, the inbox and schema rules use.
 
 ```sh
 norn --vault notes new projects/plan.md --content '# Plan' --dry-run

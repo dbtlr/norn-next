@@ -13,7 +13,19 @@
 //! - `{{path.NAME}}` — the path segment a schema rule's `match.path` capture
 //!   `<NAME>` took in the path of the document being filled.
 //!
-//! Any token may carry the one filter, `|slug`: `{{var.title|slug}}`.
+//! Any token may carry filters, each after a `|` and applied left to right:
+//! `{{var.title | strip_date_prefix | titlecase}}`. Spaces directly around a
+//! `|` mean nothing; spaces just inside the braces are refused. The filters:
+//!
+//! - `slug` — the text as a file-name slug: lowercased words joined by `-`.
+//! - `titlecase` — `-` and `_` read as spaces, each word's first character
+//!   uppercased, the rest of the word kept, words joined by one space.
+//! - `sentencecase` — `unsep`, all of it lowercased, then the first
+//!   character uppercased.
+//! - `lower`, `upper` — Unicode's full case mapping of the whole text.
+//! - `unsep` — each `-` and `_` as one space, nothing collapsed or trimmed.
+//! - `strip_date_prefix` — one leading `dddd-dd-dd-` of ASCII digits removed,
+//!   whether or not it is a day the calendar has.
 //!
 //! **The grammar is closed and refused at read.** A token or a filter this
 //! grammar does not name, a variable whose name is not an identifier, and a
@@ -67,11 +79,65 @@ pub(crate) enum Part {
     Token(Token),
 }
 
-/// One token: the value it stands for, and whether `|slug` is applied to it.
+/// One token: the value it stands for, and the filters applied to it in turn.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Token {
     pub(crate) slot: Slot,
-    pub(crate) slug: bool,
+    pub(crate) filters: Vec<Filter>,
+}
+
+/// One change a token's `|` makes to its value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Filter {
+    Slug,
+    Titlecase,
+    Sentencecase,
+    Lower,
+    Upper,
+    Unsep,
+    StripDatePrefix,
+}
+
+impl Filter {
+    /// Every filter, in the order a refusal lists them.
+    const ALL: [Filter; 7] = [
+        Filter::Slug,
+        Filter::Titlecase,
+        Filter::Sentencecase,
+        Filter::Lower,
+        Filter::Upper,
+        Filter::Unsep,
+        Filter::StripDatePrefix,
+    ];
+
+    /// The name the filter is written by.
+    const fn name(self) -> &'static str {
+        match self {
+            Filter::Slug => "slug",
+            Filter::Titlecase => "titlecase",
+            Filter::Sentencecase => "sentencecase",
+            Filter::Lower => "lower",
+            Filter::Upper => "upper",
+            Filter::Unsep => "unsep",
+            Filter::StripDatePrefix => "strip_date_prefix",
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        Filter::ALL.into_iter().find(|filter| filter.name() == name)
+    }
+
+    fn apply(self, text: &str) -> String {
+        match self {
+            Filter::Slug => slug(text),
+            Filter::Titlecase => titlecase(text),
+            Filter::Sentencecase => sentencecase(text),
+            Filter::Lower => text.to_lowercase(),
+            Filter::Upper => text.to_uppercase(),
+            Filter::Unsep => unsep(text),
+            Filter::StripDatePrefix => strip_date_prefix(text).to_string(),
+        }
+    }
 }
 
 /// The value a token stands for.
@@ -159,7 +225,7 @@ impl Template {
 
     /// The text this template fills to under `values`.
     ///
-    /// Every value is taken as it is, after its filter: a body or a
+    /// Every value is taken as it is, after its filters: a body or a
     /// frontmatter string holds whatever it is supplied. A variable `values`
     /// does not supply, and `{{seq}}` where it carries no sequence number, are
     /// refused.
@@ -177,7 +243,7 @@ impl Template {
         &self.parts
     }
 
-    fn tokens(&self) -> impl Iterator<Item = &Token> {
+    pub(crate) fn tokens(&self) -> impl Iterator<Item = &Token> {
         self.parts.iter().filter_map(|part| match part {
             Part::Token(token) => Some(token),
             Part::Literal(_) => None,
@@ -186,7 +252,13 @@ impl Template {
 }
 
 impl Token {
-    /// The value this token fills to under `values`, after its filter.
+    /// Whether the text this token fills holds a `:` from the clock: a time of
+    /// day that no filter slugs away.
+    pub(crate) fn writes_colon(&self) -> bool {
+        matches!(self.slot, Slot::Now | Slot::Time) && !self.filters.contains(&Filter::Slug)
+    }
+
+    /// The value this token fills to under `values`, after its filters.
     pub(crate) fn fill(&self, values: &TemplateValues) -> Result<String, FillError> {
         let value = match &self.slot {
             Slot::Seq => values.seq.ok_or(FillError::NoSeq)?.to_string(),
@@ -204,21 +276,34 @@ impl Token {
                 .map(str::to_string)
                 .ok_or_else(|| FillError::MissingCapture { name: name.clone() })?,
         };
-        Ok(if self.slug { slug(&value) } else { value })
+        Ok(self
+            .filters
+            .iter()
+            .fold(value, |value, filter| filter.apply(&value)))
     }
 
     /// Reads the text between a token's braces.
     fn read(inner: &str) -> Result<Self, TemplateError> {
-        let (name, slug) = match inner.split_once('|') {
-            None => (inner, false),
-            Some((name, "slug")) => (name, true),
-            Some((_, filter)) => {
-                return Err(TemplateError::UnknownFilter {
-                    token: inner.to_string(),
-                    filter: filter.to_string(),
-                });
+        let mut segments = inner.split('|');
+        let mut name = segments.next().expect("splitting yields a segment");
+        let mut filters = Vec::new();
+        let mut segments = segments.peekable();
+        if segments.peek().is_some() {
+            name = name.trim_end_matches(' ');
+        }
+        while let Some(segment) = segments.next() {
+            let mut written = segment.trim_start_matches(' ');
+            // Only a space beside a `|` is ignored, so the last filter keeps
+            // one before the closing braces and is refused for it.
+            if segments.peek().is_some() {
+                written = written.trim_end_matches(' ');
             }
-        };
+            let filter = Filter::named(written).ok_or_else(|| TemplateError::UnknownFilter {
+                token: inner.to_string(),
+                filter: written.to_string(),
+            })?;
+            filters.push(filter);
+        }
         let slot = match name {
             "seq" => Slot::Seq,
             "now" => Slot::Now,
@@ -244,11 +329,12 @@ impl Token {
                 }
             },
         };
-        Ok(Token { slot, slug })
+        Ok(Token { slot, filters })
     }
 }
 
-/// The token as it is written between its braces: `var.title|slug`.
+/// The token between its braces, its whole filter chain with it and no spaces:
+/// `var.title|strip_date_prefix|titlecase`.
 impl fmt::Display for Token {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.slot {
@@ -259,11 +345,53 @@ impl fmt::Display for Token {
             Slot::Time => formatter.write_str("time")?,
             Slot::Path(name) => write!(formatter, "path.{name}")?,
         }
-        if self.slug {
-            formatter.write_str("|slug")?;
+        for filter in &self.filters {
+            write!(formatter, "|{}", filter.name())?;
         }
         Ok(())
     }
+}
+
+/// `text` with `-` and `_` read as spaces, its words split on Unicode
+/// whitespace, each word's first character uppercased and the rest of it kept
+/// as written, joined by one space.
+fn titlecase(text: &str) -> String {
+    let words: Vec<String> = unsep(text).split_whitespace().map(capitalized).collect();
+    words.join(" ")
+}
+
+/// [`unsep`], the whole of it lowercased, then its first character
+/// uppercased. Lowercasing first is what reads a letter in its context: `ΟΣ`
+/// ends in a final sigma, and `İ` keeps the dot it lowercases to.
+fn sentencecase(text: &str) -> String {
+    capitalized(&unsep(text).to_lowercase())
+}
+
+/// `text` with its first character uppercased by the full mapping, and the
+/// rest as it is.
+fn capitalized(text: &str) -> String {
+    let mut characters = text.chars();
+    let Some(first) = characters.next() else {
+        return String::new();
+    };
+    first.to_uppercase().chain(characters).collect()
+}
+
+/// `text` with each `-` and `_` one space: no run collapsed, no end trimmed.
+fn unsep(text: &str) -> String {
+    text.replace(['-', '_'], " ")
+}
+
+/// `text` without one leading `dddd-dd-dd-` of ASCII digits. The digits are a
+/// shape, not a date: no calendar is asked.
+fn strip_date_prefix(text: &str) -> &str {
+    const SHAPE: &[u8] = b"dddd-dd-dd-";
+    let dated = text.len() >= SHAPE.len()
+        && text.bytes().zip(SHAPE).all(|(byte, &shape)| match shape {
+            b'd' => byte.is_ascii_digit(),
+            _ => byte == shape,
+        });
+    if dated { &text[SHAPE.len()..] } else { text }
 }
 
 /// `text` as a slug: normalized, lowercased, its words kept, and every run of
@@ -483,9 +611,10 @@ pub enum FillError {
     },
     /// A value would break the target's path.
     UnsafeValue {
-        /// The token, as written between its braces: `var.title|slug`.
+        /// The token between its braces, with its filters:
+        /// `var.title|slug`.
         token: String,
-        /// The value it filled to, after its filter.
+        /// The value it filled to, after its filters.
         value: String,
         /// How it would break the path.
         problem: UnsafeValue,
@@ -576,11 +705,12 @@ pub enum TemplateError {
         /// The text between the braces.
         token: String,
     },
-    /// A filter other than `slug`.
+    /// A filter the grammar does not name, or an empty one.
     UnknownFilter {
         /// The text between the braces.
         token: String,
-        /// The filter, as written after the `|`.
+        /// The filter, as written after its `|`, without the spaces around
+        /// the bar; empty where none is written.
         filter: String,
     },
     /// `{{var.NAME}}` with a name that is not an identifier.
@@ -606,10 +736,20 @@ impl fmt::Display for TemplateError {
                 formatter,
                 "holds `{{{{{token}}}}}`, and a token is `{{{{seq}}}}`, `{{{{var.NAME}}}}`, `{{{{now}}}}`, `{{{{date}}}}`, `{{{{time}}}}` or `{{{{path.NAME}}}}`"
             ),
-            TemplateError::UnknownFilter { token, filter } => write!(
-                formatter,
-                "holds `{{{{{token}}}}}`, whose filter `{filter}` is not one; the one filter is `slug`"
-            ),
+            TemplateError::UnknownFilter { token, filter } => {
+                write!(formatter, "holds `{{{{{token}}}}}`, ")?;
+                match filter.as_str() {
+                    "" => formatter.write_str("which has an empty filter")?,
+                    "slugify" => formatter
+                        .write_str("and the slug filter is spelled `slug`, not `slugify`")?,
+                    _ => write!(formatter, "whose filter `{filter}` is not one")?,
+                }
+                let filters: Vec<String> = Filter::ALL
+                    .iter()
+                    .map(|filter| format!("`{}`", filter.name()))
+                    .collect();
+                write!(formatter, "; the filters are {}", filters.join(", "))
+            }
             TemplateError::VariableName { name } => write!(
                 formatter,
                 "names the variable `{name}`, and a variable's name is an ASCII letter or `_` followed by letters, digits, `_` or `-`"

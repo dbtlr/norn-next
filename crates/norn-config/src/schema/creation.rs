@@ -13,7 +13,8 @@
 //! literal text and where its tokens stand, since a
 //! token's value is not known until a document is made. A target holds no `:`,
 //! which is not portable in a file name, so `{{now}}` and `{{time}}` stand in
-//! one only as `{{now|slug}}` and `{{time|slug}}`. `{{seq}}` stands only in a
+//! one only where their filter chain holds `slug`, the one filter that removes
+//! a `:`. `{{seq}}` stands only in a
 //! target, at most once, and only in its file name. A `{{var.NAME}}` anywhere
 //! in a rule names a variable the rule declares. A frontmatter default's key
 //! is the field name it lands as: not empty, not the merge key `<<`, and
@@ -24,7 +25,7 @@
 //!
 //! **What a token's value may be is judged when the rule is filled.** A value
 //! filled into a target that is empty, holds `/`, `\` or `:`, or is `.` or
-//! `..` is refused, after its filter, and the whole path the target fills to
+//! `..` is refused, after all its filters, and the whole path the target fills to
 //! is judged by the same document-path rules its literal text was, so a
 //! target fills to a path inside the vault that the store can hold, whatever
 //! it is supplied. A body and a frontmatter default hold
@@ -152,17 +153,7 @@ impl Target {
         if standing.contains(':') {
             return Err(CreationProblem::Colon);
         }
-        if let Some(token) = template.parts().iter().find_map(|part| match part {
-            Part::Token(Token {
-                slot: Slot::Now,
-                slug: false,
-            }) => Some("now"),
-            Part::Token(Token {
-                slot: Slot::Time,
-                slug: false,
-            }) => Some("time"),
-            _ => None,
-        }) {
+        if let Some(token) = template.tokens().find(|token| token.writes_colon()) {
             return Err(CreationProblem::ClockWithColon {
                 token: token.to_string(),
             });
@@ -192,7 +183,7 @@ impl Target {
 
     /// The vault-relative path the target fills to under `values`.
     ///
-    /// Every token's value is judged after its filter, and one that is
+    /// Every token's value is judged after its filters, and one that is
     /// empty, holds `/`, `\` or `:`, or is `.` or `..` is refused. The whole
     /// path it fills to is then judged as a document path, by the rules schema
     /// read judged the target's literal text by, so the path is one the store
@@ -213,7 +204,8 @@ impl Target {
     /// Where a numbered target's numbers go under `values`: the folder, and
     /// the file name's text before and after `{{seq}}`, every other token
     /// filled and judged as [`Target::fill`] judges it. `None` for a target
-    /// with no `{{seq}}`. The sequence number `values` carries is not read.
+    /// with no `{{seq}}`. The sequence number `values` carries is not read, and
+    /// no filter of `{{seq}}` changes a number's digits.
     pub fn seq_slot(&self, values: &TemplateValues) -> Result<Option<SeqSlot>, FillError> {
         let parts = self.template.parts();
         let Some(at) = parts
@@ -296,7 +288,7 @@ impl SeqSlot {
 /// `parts` of a target or a route filled under `values`, each token's value
 /// judged.
 ///
-/// A value is refused where it is empty after its filter, holds `/`, `\` or
+/// A value is refused where it is empty after its filters, holds `/`, `\` or
 /// `:`, or is `.` or `..`, so a value names no folder the target does not and
 /// writes no `:`. That is not enough to hold the whole path: a value stands
 /// beside literal text, and `.{{var.a}}` filled with `.` is the segment `..`.
@@ -490,10 +482,10 @@ pub enum CreationProblem {
     /// The target's literal text holds `:`, which is not portable in a file
     /// name: Windows reads it as a drive or a stream.
     Colon,
-    /// The target holds `{{now}}` or `{{time}}` without `|slug`, and each
-    /// writes the clock with a `:` in it.
+    /// The target holds `{{now}}` or `{{time}}` with no `slug` among its
+    /// filters, and each writes the clock with a `:` in it.
     ClockWithColon {
-        /// The token's name: `now` or `time`.
+        /// The token between its braces, with its filters: `now|upper`.
         token: String,
     },
     /// The target does not end in `.md`.

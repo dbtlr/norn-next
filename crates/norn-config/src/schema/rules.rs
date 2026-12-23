@@ -78,7 +78,8 @@
 //! **Templates.** A default and a route read the template grammar restricted
 //! to `{{now}}`, `{{date}}`, `{{time}}` and `{{path.<name>}}` for a capture
 //! the rule's own `match.path` defines; a route holds no `:`, as a creation
-//! rule's target holds none, so the clock tokens stand in one only slugged.
+//! rule's target holds none, so `{{now}}` and `{{time}}` stand in one only
+//! where their filter chain holds `slug`.
 //!
 //! # Rules judge themselves at schema read
 //!
@@ -557,7 +558,7 @@ impl Route {
     /// [`FillError::NoClock`].
     ///
     /// **Each value is judged as a creation rule's target judges one**: a
-    /// value empty after its filter, holding `/`, `\` or `:`, or that is `.`
+    /// value empty after its filters, holding `/`, `\` or `:`, or that is `.`
     /// or `..`, is refused as [`FillError::UnsafeValue`], so a capture
     /// spelled with a `:`, which a document path admits, never writes one
     /// into a route, whose own text holds none. The caller judges the whole
@@ -641,7 +642,7 @@ pub enum RuleProblem {
     Template(super::TemplateError),
     /// A default or route holds a token it does not admit.
     InadmissibleToken {
-        /// The token, as written between its braces.
+        /// The token between its braces, with its filters and no spaces.
         token: String,
     },
     /// A default or route reads a capture its rule's `match.path` does not
@@ -666,10 +667,10 @@ pub enum RuleProblem {
         /// The character.
         character: char,
     },
-    /// A route holds `{{now}}` or `{{time}}` without `|slug`, each of which
-    /// writes the clock with a `:` in it.
+    /// A route holds `{{now}}` or `{{time}}` with no `slug` among its filters,
+    /// each of which writes the clock with a `:` in it.
     RouteClockWithColon {
-        /// The token's name: `now` or `time`.
+        /// The token between its braces, with its filters: `now|upper`.
         token: String,
     },
     /// No document directly inside the route's folder could stand at any of
