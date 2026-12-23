@@ -699,6 +699,7 @@ pub(crate) fn page_refusal(refusal: PageRefusal) -> PageRefused {
                 ReadBound::SummaryGroups { keys, limit } => {
                     RequestBound::summary_groups(keys, limit, ceiling)
                 }
+                ReadBound::Targets => RequestBound::targets(given, ceiling),
             })
         }
         PageRefusal::UnknownPart { part } => ErrorDetail::part_not_taken(part, None),
@@ -2044,6 +2045,14 @@ mod page_refusal_tests {
                 },
                 ReasonCode::RequestOutOfBound,
                 ErrorDetail::out_of_bound(RequestBound::empty_membership("status")),
+            ),
+            (
+                PageRefusal::OutOfBound {
+                    bound: ReadBound::Targets,
+                    given: 101,
+                },
+                ReasonCode::RequestOutOfBound,
+                ErrorDetail::out_of_bound(RequestBound::targets(101, 100)),
             ),
             (
                 PageRefusal::OutOfBound {

@@ -105,9 +105,10 @@ pub fn find(params: &FindParams) -> Boundary {
         .fold(Boundary::Content, std::cmp::max)
 }
 
-/// Vault-wide Get admission. The host admits a target earlier once all its
+/// Vault-wide Get admission. The host admits one target earlier once all its
 /// candidates have content and the resolved document has committed structure.
-/// An undeclared Field projection still requires vault-wide Structure.
+/// An undeclared Field projection still requires vault-wide Structure, and so
+/// does a list of targets, which is admitted only where each of them is.
 pub fn get(params: &GetParams) -> Boundary {
     if params
         .columns
@@ -124,10 +125,15 @@ pub fn get(params: &GetParams) -> Boundary {
             | CollectionSelector::Tags
             | CollectionSelector::Findings,
         ) => Boundary::Structure,
-        None => match params.target.anchor() {
-            None | Some(Anchor::Heading { .. } | Anchor::Block { .. }) => Boundary::Structure,
-            _ => Boundary::Ready,
-        },
+        None => params
+            .target
+            .as_slice()
+            .iter()
+            .map(|target| match target.anchor() {
+                None | Some(Anchor::Heading { .. } | Anchor::Block { .. }) => Boundary::Structure,
+                _ => Boundary::Ready,
+            })
+            .fold(Boundary::Structure, std::cmp::max),
         _ => Boundary::Ready,
     }
 }
@@ -293,6 +299,11 @@ fn every_shape_has_one_step() {
             assert_eq!(get(&continued), Boundary::Structure);
         }
     }
+    let several = GetParams::several(
+        vault.clone(),
+        ["note", "note#heading", "other#^block"].map(|text| ResolutionTarget::new(text).unwrap()),
+    );
+    assert_eq!(get(&several), Boundary::Structure);
     let params = FindParams::new(vault.clone()).with_predicates([Predicate::matches("word")]);
     assert_eq!(find(&params), Boundary::FullTextComplete);
     let checked = ValidateParams::new(vault.clone());

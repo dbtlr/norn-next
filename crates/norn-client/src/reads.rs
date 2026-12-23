@@ -11,7 +11,8 @@ use loomcli_core::{Context, Error, ValueResult};
 use norn_console::literal;
 use norn_wire::{
     AnswerAdvisory, CandidateHead, ComparedBy, Cursor, ErrorDetail, FieldValue, GroupEntry, Moved,
-    RUNG_DEPTH, RungSkipReason, TransitionDirection, Unsatisfied, VaultAddress, VaultAnswer, Verb,
+    RUNG_DEPTH, ResolutionTarget, RungSkipReason, TransitionDirection, Unsatisfied, VaultAddress,
+    VaultAnswer, Verb,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -170,13 +171,25 @@ pub(crate) fn notes<T>(answer: &VaultAnswer<T>) -> String {
                 "The query {} contains no searchable word. Include a word or number.",
                 json!(query)
             ),
-            Unsatisfied::MissingSection { section, .. } => format!(
-                "No heading matches {}. Use get with --collection headings to list headings.",
-                json!(section)
+            Unsatisfied::MissingSection {
+                section, target, ..
+            } => format!(
+                "No heading matches {}{}. Use get with --collection headings to list headings.",
+                json!(section),
+                asked_as(target.as_ref())
             ),
-            Unsatisfied::MissingBlock { id, .. } => format!(
-                "No block matches {}. Use get with --collection blocks to list block IDs.",
-                json!(id)
+            Unsatisfied::MissingBlock { id, target, .. } => format!(
+                "No block matches {}{}. Use get with --collection blocks to list block IDs.",
+                json!(id),
+                asked_as(target.as_ref())
+            ),
+            Unsatisfied::MissingTarget { target, .. } => format!(
+                "No document matches {}. Check the name or use a full vault path.",
+                json!(target)
+            ),
+            Unsatisfied::AmbiguousTarget { target, .. } => format!(
+                "{} names more than one document. Use one of the paths its result lists.",
+                json!(target)
             ),
             Unsatisfied::ResolvesNotApplicable { target, .. } => format!(
                 "Only find resolves targets. Use find --resolves with {}.",
@@ -203,6 +216,14 @@ pub(crate) fn notes<T>(answer: &VaultAnswer<T>) -> String {
         text.push_str(&format!("Warning: {}\n", literal(&advisory_text(advisory))));
     }
     text
+}
+
+/// Which of several targets a missing part was asked for by, where the request
+/// named several.
+fn asked_as(target: Option<&ResolutionTarget>) -> String {
+    target.map_or_else(String::new, |target| {
+        format!(" for the target {}", json!(target))
+    })
 }
 
 fn advisory_text(advisory: &AnswerAdvisory) -> String {

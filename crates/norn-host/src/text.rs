@@ -43,8 +43,12 @@ impl DocumentText for TextLayer {
         })
     }
 
-    fn block(&self, body: &str, body_offset: usize, marker: u64) -> Range<usize> {
-        BodyScan::new(body).block_extent(in_body(marker, body_offset))
+    fn blocks(&self, body: &str, body_offset: usize, markers: &[u64]) -> Vec<Range<usize>> {
+        let scan = BodyScan::new(body);
+        markers
+            .iter()
+            .map(|marker| scan.block_extent(in_body(*marker, body_offset)))
+            .collect()
     }
 }
 

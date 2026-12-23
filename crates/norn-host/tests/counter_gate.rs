@@ -3870,7 +3870,7 @@ impl norn_store::DocumentText for NoText {
         unreachable!("a get of a whole record cuts no section")
     }
 
-    fn block(&self, _: &str, _: usize, _: u64) -> std::ops::Range<usize> {
+    fn blocks(&self, _: &str, _: usize, _: &[u64]) -> Vec<std::ops::Range<usize>> {
         unreachable!("a get of a whole record cuts no block")
     }
 }

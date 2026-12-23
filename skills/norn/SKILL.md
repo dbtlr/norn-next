@@ -18,18 +18,19 @@ MCP · `get`
 {"vault":{"by":"name","name":"notes"},"target":"projects/plan","columns":[{"col":"field","key":"status"}]}
 ```
 
-Check MCP `isError` and `structuredContent` or CLI exit and JSON. Read `report.document.fields.value` when known. Check `unsatisfied`, advisories, truncation and pagination before concluding.
+Check MCP `isError` and `structuredContent` or CLI exit and JSON. Read `report.document.fields.value` when known. Check `unsatisfied`, advisories, truncation and pagination first.
 
 Preview with MCP `_preview` tools (omit `mode`) or CLI `--dry-run --format json`. Direct operations like MCP `repair` or CLI `set --yes` replan and write immediately.
 
-Review paths and `report.forecast.links` warnings. After approval submit the exact document plan (`report.plan`) to `apply`. MCP control files use `expected`. Check `report.targets`, `report.links` and `incomplete_link_holders`. Inspect actual state after a lost reply. Never retry blindly.
+Review paths and `report.forecast.links` warnings. After approval submit the exact document plan (`report.plan`) to `apply`. MCP control files use `expected`. Check `report.targets`, `report.links` and `incomplete_link_holders`. After a lost reply inspect actual state. Never retry blindly.
 
 MCP `help` with `{}` lists topics to pass as `topic`.
 
-## Open only the guide the job needs
+## Open only the guide needed
 
 - [Find, page or read sections](references/read.md)
 - [Whole file](references/source.md)
+- [Several notes](references/several.md)
 - [Filters and columns](references/filters.md)
 - [Search, count and rules](references/discover.md)
 - Edit [text](references/edit.md) or [fields](references/set.md), then [apply](references/change.md)

@@ -220,8 +220,8 @@ use crate::validate::ValidateWork;
 
 pub use hydrate::{BODY_ROW_CEILING, FindWork, NESTED_ROW_CEILING, NestedRows};
 pub(crate) use hydrate::{
-    block_row, bounded_body, heading_row, identified_link, tag_row, wire_block, wire_heading,
-    wire_span,
+    block_row, bounded_body, head_within, heading_row, identified_link, tag_row, wire_block,
+    wire_heading, wire_span,
 };
 pub(crate) use statement::{
     DocumentColumns, ListedRanges, SpellingRange, compose_bare_directory,

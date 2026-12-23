@@ -587,6 +587,52 @@ impl LoadingProbe for FirstReadProbe {
     }
 }
 
+/// **A list of targets is admitted only when every one of them is**: it waits
+/// for vault-wide Structure even while the build has published one of its
+/// targets ready, and then answers each as Ready does but for its loading
+/// parts.
+#[test]
+fn a_list_of_targets_waits_until_every_target_is_admitted() {
+    let fixture = Fixture::new("early-several-targets");
+    let probe = Probe::new([
+        LoadingBoundary::StepComplete(Step::Names),
+        LoadingBoundary::CanonicalPage,
+        LoadingBoundary::RequestsDrained,
+        LoadingBoundary::StepComplete(Step::Structure),
+    ]);
+    let ops = fixture.ops(probe.clone());
+    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
+    let several = GetParams::several(address(), ["first", "doc01", "absent"].map(target));
+    let early = std::thread::scope(|scope| {
+        let _release = Release(&probe);
+        let _demand = host.demand(&name()).unwrap();
+        probe.wait(LoadingBoundary::StepComplete(Step::Names));
+        probe.release();
+        probe.wait(LoadingBoundary::CanonicalPage);
+        let one = spawn_get(scope, &host, get("first"));
+        let listed = spawn_get(scope, &host, several.clone());
+        waits(&host, 2);
+        probe.release();
+        probe.wait(LoadingBoundary::RequestsDrained);
+        one.recv_timeout(BUDGET.work()).unwrap().unwrap();
+        assert!(
+            matches!(listed.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "a list answered while only one of its targets was ready"
+        );
+        probe.release();
+        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
+        listed.recv_timeout(BUDGET.work()).unwrap().unwrap()
+    });
+    assert!(warming(&early.answer.reading.trust));
+    ready(&host);
+    let settled = host.get(&several).unwrap();
+    assert_eq!(early.answer.unsatisfied, settled.answer.unsatisfied);
+    assert_eq!(
+        json!(&early.answer.report),
+        relations_loading(json!(&settled.answer.report))
+    );
+}
+
 /// Contract item 18: a Get target the build pulled ahead and published ready
 /// is withdrawn by a fact that arrives while a live interest holds it.
 #[test]

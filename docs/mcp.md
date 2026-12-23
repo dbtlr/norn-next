@@ -258,7 +258,7 @@ The input schema lists the same choices. Pick one topic for the job.
 | Topic | Use it to |
 |---|---|
 | `select` | Identify a registered vault and use its name |
-| `read` | Read one field, a section or a whole file and detect truncation |
+| `read` | Read one field, a section, several notes or a whole file and detect truncation |
 | `filter` | Filter documents, check for partial answers and continue a page |
 | `repair` | Validate, preview a batch and submit an approved plan |
 | `edit` | Preview text or field changes and use `validate` to check links after applying |
@@ -320,6 +320,35 @@ A `cat` report carries `content_hash` as the bare token instead, for exactly
 the text beside it.
 [Guard a write with the content hash](cli.md#guard-a-write-with-the-content-hash)
 states what the token covers.
+
+### Read several documents
+
+`get` takes `targets`, a list of 1 to 100, in place of `target`. Give exactly
+one of the two:
+
+```json
+{"vault": {"by": "name", "name": "notes"}, "targets": ["projects/plan", "budget"],
+ "columns": [{"col": "field", "key": "status"}]}
+```
+
+`structuredContent.report` then has `"shape":"targets"` and one entry per
+target in `results`, in order, all read from one snapshot. A list of one
+answers in this shape too. Each entry carries its `target` and a `result`:
+
+| `result` | Beside it |
+|---|---|
+| `record` | `document`, whose `path` is the note the target matched |
+| `section`, `block` | `path`, the heading or block, and its `body` |
+| `missing` | Nothing: no note matches |
+| `ambiguous` | `head` with the first candidates and their total, and `hint` |
+
+A `missing` or `ambiguous` target is also listed in
+`structuredContent.unsatisfied`, and the call is not an error. A heading or
+block the note lacks is listed there with its `target`, and its place holds the
+note’s path alone. `collection`, `limit` and `after` page one document and are
+refused with `targets`.
+[Read several documents at once](cli.md#read-several-documents-at-once) states
+the limits.
 
 ### Read a whole file
 

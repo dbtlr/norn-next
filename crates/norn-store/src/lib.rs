@@ -75,7 +75,9 @@
 //!   the section or block its anchor names — read through the document reader
 //!   its caller hands it, since nothing here parses — or as one page of one
 //!   nested collection, and refused where the target names several documents
-//!   or none. [`Snapshot::get_plans`] explains what it ran.
+//!   or none. A list of targets answers one result each, a target naming
+//!   several documents or none in its own place. [`Snapshot::get_plans`]
+//!   explains what it ran.
 //! - [`Snapshot::held_links`] — the links one document holds, as derived,
 //!   beside the content hash they were derived from, read by its path
 //!   without its body. [`Snapshot::held_links_plans`] explains what it ran.
@@ -210,7 +212,8 @@ pub use find::{
     NESTED_ROW_CEILING, Nested, NestedRows, PageDirection,
 };
 pub use get::{
-    DocumentText, GET_STATEMENTS, GetPlan, GetStatement, GetWork, Gotten, HeldHeadings, SectionAt,
+    ANSWER_BODY_CEILING, DocumentText, GET_STATEMENTS, GetPlan, GetStatement, GetWork, Gotten,
+    HeldHeadings, SectionAt,
 };
 pub use hash::value_head;
 pub use health::resolution::{

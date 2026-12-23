@@ -3138,8 +3138,8 @@ impl norn_store::DocumentText for NoText {
         None
     }
 
-    fn block(&self, _: &str, _: usize, _: u64) -> std::ops::Range<usize> {
-        0..0
+    fn blocks(&self, _: &str, _: usize, _: &[u64]) -> Vec<std::ops::Range<usize>> {
+        Vec::new()
     }
 }
 

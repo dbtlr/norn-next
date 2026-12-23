@@ -773,6 +773,7 @@ mod schema {
             schema_of::<CollectionSelector>(),
             schema_of::<CollectionPage>(),
             schema_of::<GetReport>(),
+            schema_of::<norn_wire::GetResult>(),
             schema_of::<norn_wire::CatParams>(),
             schema_of::<norn_wire::CatReport>(),
             schema_of::<norn_wire::SourceRefusal>(),
@@ -3302,6 +3303,8 @@ mod round_trip {
             ErrorDetail::out_of_bound(RequestBound::empty_membership("type")),
             ErrorDetail::out_of_bound(RequestBound::summary_groups(3, 500, 1_024)),
             ErrorDetail::out_of_bound(RequestBound::empty_summary()),
+            ErrorDetail::out_of_bound(RequestBound::targets(0, 100)),
+            ErrorDetail::part_not_taken(RequestPart::Collection, Some(AnswerShape::Targets)),
             ErrorDetail::part_not_taken(RequestPart::Anchor, Some(AnswerShape::CollectionPage)),
             ErrorDetail::part_not_taken(RequestPart::Column, Some(AnswerShape::Section)),
             ErrorDetail::part_not_taken(RequestPart::Column, Some(AnswerShape::Block)),
@@ -3751,6 +3754,8 @@ mod round_trip {
             Unsatisfied::impossible_path("/etc/passwd"),
             Unsatisfied::missing_section("Design"),
             Unsatisfied::missing_block("a1"),
+            Unsatisfied::missing_target(target("nowhere")),
+            Unsatisfied::ambiguous_target(target("glossary")),
             Unsatisfied::resolves_not_applicable(target("norn/glossary")),
             Unsatisfied::query_names_no_word("-- !!"),
             Unsatisfied::links_to_ambiguous(
@@ -4138,6 +4143,13 @@ mod round_trip {
                 .into_iter()
                 .map(|page| GetReport::collection(path("notes/a.md"), page)),
         );
+        reports.push(GetReport::targets(
+            [norn_wire::GetResult::record(
+                target("a"),
+                whole_document_row(),
+            )],
+            [],
+        ));
         reports
     }
 
@@ -13084,5 +13096,195 @@ mod count_summary {
         let read: CountReport = serde_json::from_value(spelled).unwrap();
         assert_eq!(read, summary);
         assert!(read.page().is_none() && read.summary().is_some());
+    }
+}
+
+/// `get` of one target and of several: what each request and answer is on
+/// the wire.
+mod several_targets {
+    use norn_wire::{
+        AnswerShape, BlockRow, BodyText, Candidate, CandidateHead, Column, DocumentPath,
+        DocumentRow, ErrorDetail, GetParams, GetReport, GetResult, GetTarget, HeadingRow, Hint,
+        RequestBound, RequestPart, ResolutionTarget, Span, Unsatisfied, VaultAddress, VaultName,
+    };
+    use serde_json::json;
+
+    fn vault() -> VaultAddress {
+        VaultAddress::name(VaultName::new("notes").unwrap())
+    }
+
+    fn target(text: &str) -> ResolutionTarget {
+        ResolutionTarget::new(text).unwrap()
+    }
+
+    fn path(text: &str) -> DocumentPath {
+        DocumentPath::new(text).unwrap()
+    }
+
+    /// **A request of one target writes the bytes it always did**, and a list
+    /// writes `targets` in the same place.
+    #[test]
+    fn a_request_writes_exactly_one_of_target_and_targets() {
+        let one = GetParams::new(vault(), target("plan")).with_columns([Column::field("status")]);
+        assert_eq!(
+            serde_json::to_string(&one).unwrap(),
+            r#"{"vault":{"by":"name","name":"notes"},"target":"plan","columns":[{"col":"field","key":"status"}],"collection":null,"limit":null,"after":null}"#
+        );
+        assert_eq!(one.target.as_slice(), [target("plan")]);
+
+        let several = GetParams::several(vault(), [target("plan"), target("a/budget#Q1")]);
+        let written = serde_json::to_string(&several).unwrap();
+        assert_eq!(
+            written,
+            r#"{"vault":{"by":"name","name":"notes"},"targets":["plan","a/budget#Q1"],"columns":[],"collection":null,"limit":null,"after":null}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<GetParams>(&written).unwrap(),
+            several
+        );
+        let listed_one = GetParams::several(vault(), [target("plan")]);
+        assert!(matches!(&listed_one.target, GetTarget::Several(list) if list.len() == 1));
+        assert_ne!(listed_one, GetParams::new(vault(), target("plan")));
+    }
+
+    #[test]
+    fn a_request_naming_both_or_neither_is_refused_and_a_list_is_counted_by_the_host() {
+        let request = |keys: serde_json::Value| {
+            let mut body = json!({"vault":vault(),"columns":[]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(keys.as_object().unwrap().clone());
+            serde_json::from_value::<GetParams>(body)
+        };
+        for (keys, word) in [
+            (json!({"target":"a","targets":["b"]}), "not both"),
+            (json!({"target":"a","targets":[]}), "not both"),
+            (json!({}), "`target` or `targets`"),
+            (json!({"targets":null}), "null"),
+            (json!({"target":null}), "null"),
+            (json!({"targets":["a", ""]}), ""),
+        ] {
+            let error = request(keys.clone()).unwrap_err().to_string();
+            assert!(error.contains(word), "{keys}: {error}");
+        }
+        // The two bounds are the host's refusal, typed, so the reader keeps
+        // the list it was given.
+        assert!(request(json!({"targets":[]})).is_ok());
+        assert!(request(json!({"targets":vec!["a"; 101]})).is_ok());
+        assert_eq!(norn_wire::MAX_TARGETS, 100);
+        let bound = ErrorDetail::out_of_bound(RequestBound::targets(101, norn_wire::MAX_TARGETS));
+        assert_eq!(
+            serde_json::to_value(bound).unwrap()["bound"],
+            json!({"kind":"targets","given":101,"ceiling":100})
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorDetail::part_not_taken(
+                RequestPart::Collection,
+                Some(AnswerShape::Targets)
+            ))
+            .unwrap(),
+            json!({"code":"request/part-not-taken","part":{"kind":"collection"},"answer":"targets"})
+        );
+    }
+
+    #[test]
+    fn the_schema_advertises_the_two_keys_exactly_one_required() {
+        let schema = serde_json::to_value(schemars::schema_for!(GetParams)).unwrap();
+        let targets = &schema["properties"]["targets"];
+        assert_eq!(targets["minItems"], 1);
+        assert_eq!(targets["maxItems"], 100);
+        assert!(schema["properties"]["target"].is_object());
+        assert_eq!(
+            schema["oneOf"],
+            json!([{"required":["target"]},{"required":["targets"]}])
+        );
+        let required = schema["required"].as_array().unwrap();
+        assert!(
+            !required
+                .iter()
+                .any(|key| key == "target" || key == "targets")
+        );
+    }
+
+    #[test]
+    fn a_result_carries_the_target_asked_for_and_what_it_named() {
+        let head = CandidateHead::new(
+            [
+                Candidate::new(path("a/plan.md"), "a/plan"),
+                Candidate::new(path("b/plan.md"), "b/plan"),
+            ],
+            2,
+        )
+        .unwrap();
+        let report = GetReport::targets(
+            [
+                GetResult::record(target("budget"), DocumentRow::new(path("deep/budget.md"))),
+                GetResult::section(
+                    target("budget#Q1"),
+                    path("deep/budget.md"),
+                    HeadingRow::new(2, "Q1", "q1", Span::new(1, 1, 0)),
+                    BodyText::new("", 9).unwrap(),
+                ),
+                GetResult::block(
+                    target("budget#^b"),
+                    path("deep/budget.md"),
+                    BlockRow::new("b", None),
+                    BodyText::new("x", 1).unwrap(),
+                ),
+                GetResult::missing(target("gone")),
+                GetResult::ambiguous(target("plan"), head.clone(), Hint::resolves(target("plan"))),
+            ],
+            [],
+        );
+        let written = serde_json::to_value(&report).unwrap();
+        assert_eq!(written["shape"], "targets");
+        assert_eq!(written["rule_sets"], json!([]));
+        let results = written["results"].as_array().unwrap();
+        let tags: Vec<_> = results
+            .iter()
+            .map(|result| result["result"].as_str().unwrap())
+            .collect();
+        assert_eq!(tags, ["record", "section", "block", "missing", "ambiguous"]);
+        assert_eq!(results[0]["target"], "budget");
+        assert_eq!(results[0]["document"]["path"], "deep/budget.md");
+        assert_eq!(results[1]["path"], "deep/budget.md");
+        assert_eq!(results[3], json!({"result":"missing","target":"gone"}));
+        assert_eq!(results[4]["head"], serde_json::to_value(head).unwrap());
+        assert_eq!(
+            serde_json::from_value::<GetReport>(written).unwrap(),
+            report
+        );
+    }
+
+    /// **A part a single get reports keeps its bytes**; one of several
+    /// targets says which target it was.
+    #[test]
+    fn a_missing_part_names_its_target_only_among_several() {
+        assert_eq!(
+            serde_json::to_value(Unsatisfied::missing_section("Q1")).unwrap(),
+            json!({"part":"missing_section","section":"Q1"})
+        );
+        assert_eq!(
+            serde_json::to_value(Unsatisfied::missing_section("Q1").of_target(target("a#Q1")))
+                .unwrap(),
+            json!({"part":"missing_section","section":"Q1","target":"a#Q1"})
+        );
+        assert_eq!(
+            serde_json::to_value(Unsatisfied::missing_block("b")).unwrap(),
+            json!({"part":"missing_block","id":"b"})
+        );
+        assert_eq!(
+            serde_json::to_value(Unsatisfied::missing_block("b").of_target(target("a#^b")))
+                .unwrap(),
+            json!({"part":"missing_block","id":"b","target":"a#^b"})
+        );
+        assert_eq!(
+            serde_json::to_value(Unsatisfied::missing_target(target("a"))).unwrap(),
+            json!({"part":"missing_target","target":"a"})
+        );
+        assert_eq!(
+            serde_json::to_value(Unsatisfied::ambiguous_target(target("a"))).unwrap(),
+            json!({"part":"ambiguous_target","target":"a"})
+        );
     }
 }

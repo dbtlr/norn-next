@@ -130,12 +130,34 @@ pub enum Unsatisfied {
     MissingSection {
         /// The section the request named.
         section: String,
+        /// The target that named it, where the request listed `targets`.
+        /// Absent where the request names one document.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<ResolutionTarget>,
     },
     /// The request asked for a block the document does not define.
     #[non_exhaustive]
     MissingBlock {
         /// The block identifier the request named, without its `^`.
         id: String,
+        /// The target that named it, where the request listed `targets`.
+        /// Absent where the request names one document.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<ResolutionTarget>,
+    },
+    /// One of the request's `targets` resolves to no document. Its place in
+    /// the report says so too.
+    #[non_exhaustive]
+    MissingTarget {
+        /// The target the request named.
+        target: ResolutionTarget,
+    },
+    /// One of the request's `targets` resolves to more than one document. Its
+    /// place in the report carries the candidates.
+    #[non_exhaustive]
+    AmbiguousTarget {
+        /// The target the request named.
+        target: ResolutionTarget,
     },
     /// The request carried a resolution part on a verb that answers no
     /// resolution. It is meaningful on `find` alone; `count`, `validate` and
@@ -237,12 +259,40 @@ impl Unsatisfied {
     pub fn missing_section(section: impl Into<String>) -> Self {
         Unsatisfied::MissingSection {
             section: section.into(),
+            target: None,
         }
     }
 
     /// The document defines no block `id`.
     pub fn missing_block(id: impl Into<String>) -> Self {
-        Unsatisfied::MissingBlock { id: id.into() }
+        Unsatisfied::MissingBlock {
+            id: id.into(),
+            target: None,
+        }
+    }
+
+    /// `target`, one of the request's `targets`, resolves to no document.
+    pub const fn missing_target(target: ResolutionTarget) -> Self {
+        Unsatisfied::MissingTarget { target }
+    }
+
+    /// `target`, one of the request's `targets`, resolves to several
+    /// documents.
+    pub const fn ambiguous_target(target: ResolutionTarget) -> Self {
+        Unsatisfied::AmbiguousTarget { target }
+    }
+
+    /// The same missing section or block, said of `of`, one of the request's
+    /// `targets`. Any other part names what it is about already and is left
+    /// as it is.
+    #[must_use]
+    pub fn of_target(mut self, of: ResolutionTarget) -> Self {
+        if let Unsatisfied::MissingSection { target, .. }
+        | Unsatisfied::MissingBlock { target, .. } = &mut self
+        {
+            *target = Some(of);
+        }
+        self
     }
 
     /// This verb answers no resolution of `target`.
@@ -517,6 +567,12 @@ impl fmt::Display for Unsatisfied {
             quoted_list(f, near)?;
             f.write_str("}")
         };
+        let of_target = |f: &mut fmt::Formatter<'_>, target: Option<&ResolutionTarget>| {
+            if let Some(target) = target {
+                write!(f, ", target: {:?}", target.to_string())?;
+            }
+            f.write_str("}")
+        };
         match self {
             Unsatisfied::UnknownSortKey { key, did_you_mean } => {
                 keyed(f, "unknown_sort_key", key, did_you_mean)
@@ -546,10 +602,24 @@ impl fmt::Display for Unsatisfied {
             Unsatisfied::ImpossiblePath { path } => {
                 write!(f, "{{part: impossible_path, path: {path:?}}}")
             }
-            Unsatisfied::MissingSection { section } => {
-                write!(f, "{{part: missing_section, section: {section:?}}}")
+            Unsatisfied::MissingSection { section, target } => {
+                write!(f, "{{part: missing_section, section: {section:?}")?;
+                of_target(f, target.as_ref())
             }
-            Unsatisfied::MissingBlock { id } => write!(f, "{{part: missing_block, id: {id:?}}}"),
+            Unsatisfied::MissingBlock { id, target } => {
+                write!(f, "{{part: missing_block, id: {id:?}")?;
+                of_target(f, target.as_ref())
+            }
+            Unsatisfied::MissingTarget { target } => write!(
+                f,
+                "{{part: missing_target, target: {:?}}}",
+                target.to_string()
+            ),
+            Unsatisfied::AmbiguousTarget { target } => write!(
+                f,
+                "{{part: ambiguous_target, target: {:?}}}",
+                target.to_string()
+            ),
             Unsatisfied::ResolvesNotApplicable { target } => write!(
                 f,
                 "{{part: resolves_not_applicable, target: {:?}}}",
@@ -623,6 +693,18 @@ mod spelling_tests {
             (
                 Unsatisfied::missing_block("b1"),
                 r#"{part: missing_block, id: "b1"}"#,
+            ),
+            (
+                Unsatisfied::missing_section("Plan").of_target(target.clone()),
+                r#"{part: missing_section, section: "Plan", target: "Plan"}"#,
+            ),
+            (
+                Unsatisfied::missing_target(target.clone()),
+                r#"{part: missing_target, target: "Plan"}"#,
+            ),
+            (
+                Unsatisfied::ambiguous_target(target.clone()),
+                r#"{part: ambiguous_target, target: "Plan"}"#,
             ),
             (
                 Unsatisfied::resolves_not_applicable(target.clone()),
