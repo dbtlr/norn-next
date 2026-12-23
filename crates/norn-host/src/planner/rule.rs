@@ -49,6 +49,10 @@
 //! operation unresolved naming the token and the value, or the path it
 //! filled to.
 //!
+//! **The path first, then the text.** The target is filled, its number
+//! allocated, and only then is the rule's text filled, `{{title}}` reading
+//! the file name of that finished path.
+//!
 //! **The document's text** ([`composed`]): the rule's frontmatter defaults,
 //! each string scalar filled as a template and every type and order kept,
 //! then the caller's fields laid over them — a field the defaults hold keeps
@@ -533,6 +537,7 @@ fn composed_by_rule<V: VaultView>(
         Ok(path) => path,
         Err(detail) => return Ok(Err(cannot(detail))),
     };
+    let values = values.titled_by(&path);
     Ok(composed(rule, asked, &values)
         .map(|content| (path, content))
         .map_err(cannot))

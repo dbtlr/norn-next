@@ -427,9 +427,9 @@ fn inbox_target_constraints() {
 fn template_grammar_refusals_and_valid_tokens() {
     for (body, expected) in [
         (
-            "{{title}}",
+            "{{name}}",
             TemplateError::UnknownToken {
-                token: "title".to_string(),
+                token: "name".to_string(),
             },
         ),
         (
@@ -647,4 +647,48 @@ fn a_clock_token_stands_in_a_target_only_where_its_chain_slugs() {
     ] {
         VaultSchema::parse(&task_targeting(target)).expect(target);
     }
+}
+
+#[test]
+fn a_target_cannot_hold_the_title_it_would_name() {
+    let message = |at: &str| {
+        format!(
+            "`{at}` holds `{{{{title}}}}`, which is the file's own name, and a file cannot be named after its own name; a creation rule takes a title from the caller as `{{{{var.title}}}}`"
+        )
+    };
+    for (bytes, at, token) in [
+        (
+            task_targeting("{{title}}.md"),
+            "creatable.task.target",
+            "title",
+        ),
+        (
+            task_targeting("{{title|slug}}/x.md"),
+            "creatable.task.target",
+            "title|slug",
+        ),
+        (
+            b"version: 1\ninbox:\n  target: \"inbox/{{title}}-{{seq}}.md\"\n".to_vec(),
+            "inbox.target",
+            "title",
+        ),
+    ] {
+        let (refused_at, problem, said) = creation_refusal(&bytes);
+        assert_eq!(refused_at, at);
+        assert_eq!(
+            problem,
+            CreationProblem::TitleInTarget {
+                token: token.to_string()
+            }
+        );
+        if token == "title" {
+            assert_eq!(said, message(at));
+        }
+    }
+}
+
+#[test]
+fn the_unknown_token_refusal_lists_title() {
+    let (_, _, message) = creation_refusal(&task_with("    body: \"{{name}}\"\n"));
+    assert!(message.contains("`{{title}}`"), "{message}");
 }

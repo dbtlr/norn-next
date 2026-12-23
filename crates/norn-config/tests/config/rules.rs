@@ -635,6 +635,8 @@ fn rule_template_tokens_captures_and_creation_path_capture_refusal() {
         ("{{var.project}}", "var.project"),
         ("{{var.project|slug}}", "var.project|slug"),
         ("{{seq | upper|lower}}", "seq|upper|lower"),
+        ("{{title}}", "title"),
+        ("{{title | slug}}", "title|slug"),
     ] {
         let def = format!(
             "version: 1\nrules:\n  t: {{ required: {{ status: {{ default: 'x-{token}' }} }} }}\n"
@@ -1559,4 +1561,21 @@ fn rule_defaults_and_routes_read_filter_chains() {
             ..
         })))
     ));
+}
+
+#[test]
+fn the_refusal_of_a_title_in_a_rule_lists_what_is_allowed() {
+    for schema in [
+        "version: 1\nrules:\n  t: { required: { status: { default: '{{title}}' } } }\n",
+        "version: 1\nrules:\n  t: { allowed_paths: { paths: ['**'], route: 'a/{{title}}/' } }\n",
+    ] {
+        let error = VaultSchema::parse(schema.as_bytes()).expect_err("title is refused");
+        let message = error.to_string();
+        assert!(
+            message.ends_with(
+                "holds `{{title}}`, and a rule's default or route admits only `{{now}}`, `{{date}}`, `{{time}}` and `{{path.NAME}}`"
+            ),
+            "{message}"
+        );
+    }
 }

@@ -13,7 +13,8 @@ creatable:
 ```
 
 Tokens: `{{var.NAME}}` (declared), `{{seq}}` (target file name only),
-`{{now}}`, `{{date}}`, `{{time}}`. Schema rule defaults and routes take the
+`{{title}}` (the new file's name; body and defaults only; not
+`{{var.title}}`), `{{now}}`, `{{date}}`, `{{time}}`. Schema rule defaults and routes take the
 clock tokens and `{{path.NAME}}`.
 
 Filters apply left to right: `slug`, `titlecase`, `sentencecase`, `lower`,

@@ -398,7 +398,7 @@ fn rule_template(
                     RuleProblem::UndefinedCapture { name: name.clone() },
                 ));
             }
-            Slot::Seq | Slot::Var(_) => {
+            Slot::Seq | Slot::Var(_) | Slot::Title => {
                 return Err(refusal(
                     at_path,
                     RuleProblem::InadmissibleToken {

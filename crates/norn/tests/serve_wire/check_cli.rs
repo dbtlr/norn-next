@@ -510,7 +510,7 @@ fn serve_check_reads_template_filters_and_blocks_an_unknown_one() {
         std::fs::write(
             notes.join(".norn/schema.yaml"),
             format!(
-                "version: 1\ncreatable:\n  note:\n    target: \"{{{{var.title|slug}}}}.md\"\n    variables: [title]\n    body: \"{{{{var.title{filters}}}}}\"\n"
+                "version: 1\ncreatable:\n  note:\n    target: \"{{{{var.title|slug}}}}.md\"\n    variables: [title]\n    body: \"{{{{var.title{filters}}}}} {{{{title}}}}\"\n"
             ),
         )
         .unwrap();

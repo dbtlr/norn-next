@@ -16,7 +16,9 @@
 //! one only where their filter chain holds `slug`, the one filter that removes
 //! a `:`. `{{seq}}` stands only in a
 //! target, at most once, and only in its file name. A `{{var.NAME}}` anywhere
-//! in a rule names a variable the rule declares. A frontmatter default's key
+//! in a rule names a variable the rule declares. `{{title}}` stands only in a
+//! rule's body and frontmatter defaults, never in a target, since it is the
+//! file name the target gives. A frontmatter default's key
 //! is the field name it lands as: not empty, not the merge key `<<`, and
 //! holding no `{{`. The inbox's target carries `{{seq}}` and names no
 //! variable, since untyped capture is supplied nothing. No template of a
@@ -146,6 +148,11 @@ impl Target {
 
     /// `template` as a target, or the reason it is none.
     fn read(template: Template) -> Result<Self, CreationProblem> {
+        if let Some(token) = template.tokens().find(|token| token.slot == Slot::Title) {
+            return Err(CreationProblem::TitleInTarget {
+                token: token.to_string(),
+            });
+        }
         let standing = standing_in(&template);
         if let Some(problem) = PathProblem::of_document(&standing) {
             return Err(CreationProblem::Path(problem));
@@ -507,6 +514,11 @@ pub enum CreationProblem {
     },
     /// A template other than a target holds `{{seq}}`.
     SeqOutsideTarget,
+    /// A target holds `{{title}}`, the file name the target itself gives.
+    TitleInTarget {
+        /// The token between its braces, with its filters: `title|slug`.
+        token: String,
+    },
     /// The inbox's target holds no `{{seq}}`.
     InboxWithoutSeq,
     /// The inbox's target names a variable.
@@ -582,6 +594,10 @@ impl fmt::Display for CreationProblem {
             CreationProblem::SeqOutsideTarget => write!(
                 formatter,
                 "holds `{{{{seq}}}}`, which stands only in a target"
+            ),
+            CreationProblem::TitleInTarget { token } => write!(
+                formatter,
+                "holds `{{{{{token}}}}}`, which is the file's own name, and a file cannot be named after its own name; a creation rule takes a title from the caller as `{{{{var.title}}}}`"
             ),
             CreationProblem::InboxWithoutSeq => write!(
                 formatter,
