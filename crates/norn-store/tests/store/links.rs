@@ -863,6 +863,16 @@ impl norn_store::DocumentText for NoText {
         None
     }
 
+    fn sections(
+        &self,
+        _: &[norn_store::HeadingFact],
+        _: &str,
+        _: usize,
+        _: &[String],
+    ) -> Vec<norn_store::NamedSection> {
+        unreachable!("a get of a whole record cuts no section")
+    }
+
     fn blocks(&self, _: &str, _: usize, _: &[u64]) -> Vec<std::ops::Range<usize>> {
         Vec::new()
     }

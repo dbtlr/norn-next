@@ -1580,6 +1580,53 @@ fn a_requested_document_answers_before_content_ends() {
     assert!((1..=2).contains(&host.read_evidence().pull_ahead_requests));
 }
 
+/// **A get naming sections is admitted as an anchored get is**: its one
+/// target is pulled ahead and answered before the content step ends, holding
+/// what the Ready answer holds.
+#[test]
+fn a_get_of_named_sections_is_admitted_as_an_anchored_get_is() {
+    let fixture = Fixture::new("early-named-sections");
+    let probe = Probe::new([
+        LoadingBoundary::StepComplete(Step::Names),
+        LoadingBoundary::CanonicalPage,
+        LoadingBoundary::RequestsDrained,
+    ]);
+    let ops = fixture.ops(probe.clone());
+    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
+    let sectioned = get("first").with_sections(["First", "Gone"]);
+    let early = std::thread::scope(|scope| {
+        let _release = Release(&probe);
+        let _demand = host.demand(&name()).unwrap();
+        probe.wait(LoadingBoundary::StepComplete(Step::Names));
+        probe.release();
+        probe.wait(LoadingBoundary::CanonicalPage);
+        let answer = spawn_get(scope, &host, sectioned.clone());
+        waits(&host, 1);
+        probe.release();
+        probe.wait(LoadingBoundary::RequestsDrained);
+        let early = answer.recv_timeout(BUDGET.work()).unwrap().unwrap();
+        assert!(
+            !probe
+                .seen()
+                .contains(&LoadingBoundary::Published(Step::Content))
+        );
+        assert_eq!(
+            host.read_evidence().early_reads_served,
+            norn_host::EarlyReadsServed {
+                names: 1,
+                ..Default::default()
+            }
+        );
+        probe.release();
+        early
+    });
+    ready(&host);
+    assert!(warming(&early.answer.reading.trust));
+    let settled = host.get(&sectioned).unwrap();
+    assert_eq!(early.answer.unsatisfied, settled.answer.unsatisfied);
+    assert_eq!(json!(&early.answer.report), json!(&settled.answer.report));
+}
+
 /// Contract item 9: a by-name target ambiguous among provisional names answers
 /// ambiguous only once every candidate passed step 2; a byte-quarantined
 /// candidate leaves a unique answer; a class over one chunk, and a Get naming

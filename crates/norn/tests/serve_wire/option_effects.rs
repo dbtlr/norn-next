@@ -1167,6 +1167,7 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("stdin", &["piped_new_is_explicit_and_preserves_document_bytes"]),
     ("as", &["new_leaves_rule_expansion_and_inbox_capture_to_the_host"]),
     ("var", &["new_leaves_rule_expansion_and_inbox_capture_to_the_host"]),
+    ("section", &["named_sections_answer_alike_on_every_surface"]),
     ("set", &["direct_set_sends_one_write_and_keeps_text_and_json_distinct"]),
     ("set-json", &["direct_set_sends_one_write_and_keeps_text_and_json_distinct"]),
     ("push", &["direct_set_sends_one_write_and_keeps_text_and_json_distinct"]),

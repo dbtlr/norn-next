@@ -774,6 +774,7 @@ mod schema {
             schema_of::<CollectionPage>(),
             schema_of::<GetReport>(),
             schema_of::<norn_wire::GetResult>(),
+            schema_of::<norn_wire::SectionResult>(),
             schema_of::<norn_wire::CatParams>(),
             schema_of::<norn_wire::CatReport>(),
             schema_of::<norn_wire::SourceRefusal>(),
@@ -3304,6 +3305,8 @@ mod round_trip {
             ErrorDetail::out_of_bound(RequestBound::summary_groups(3, 500, 1_024)),
             ErrorDetail::out_of_bound(RequestBound::empty_summary()),
             ErrorDetail::out_of_bound(RequestBound::targets(0, 100)),
+            ErrorDetail::out_of_bound(RequestBound::sections(21, 20)),
+            ErrorDetail::part_not_taken(RequestPart::Section, Some(AnswerShape::Section)),
             ErrorDetail::part_not_taken(RequestPart::Collection, Some(AnswerShape::Targets)),
             ErrorDetail::part_not_taken(RequestPart::Anchor, Some(AnswerShape::CollectionPage)),
             ErrorDetail::part_not_taken(RequestPart::Column, Some(AnswerShape::Section)),
@@ -3753,6 +3756,7 @@ mod round_trip {
             Unsatisfied::malformed_query("design AND", "fts5: syntax error near \"\""),
             Unsatisfied::impossible_path("/etc/passwd"),
             Unsatisfied::missing_section("Design"),
+            Unsatisfied::ambiguous_section("Design", 2),
             Unsatisfied::missing_block("a1"),
             Unsatisfied::missing_target(target("nowhere")),
             Unsatisfied::ambiguous_target(target("glossary")),
@@ -4143,6 +4147,15 @@ mod round_trip {
                 .into_iter()
                 .map(|page| GetReport::collection(path("notes/a.md"), page)),
         );
+        reports.push(GetReport::record(whole_document_row(), []).with_sections([
+            norn_wire::SectionResult::section(
+                "Design",
+                heading_row(),
+                body("the section body", 16),
+            ),
+            norn_wire::SectionResult::missing("Gone"),
+            norn_wire::SectionResult::ambiguous("Day", 2),
+        ]));
         reports.push(GetReport::targets(
             [norn_wire::GetResult::record(
                 target("a"),
@@ -13105,7 +13118,8 @@ mod several_targets {
     use norn_wire::{
         AnswerShape, BlockRow, BodyText, Candidate, CandidateHead, Column, DocumentPath,
         DocumentRow, ErrorDetail, GetParams, GetReport, GetResult, GetTarget, HeadingRow, Hint,
-        RequestBound, RequestPart, ResolutionTarget, Span, Unsatisfied, VaultAddress, VaultName,
+        RequestBound, RequestPart, ResolutionTarget, SectionResult, Span, Unsatisfied,
+        VaultAddress, VaultName,
     };
     use serde_json::json;
 
@@ -13253,6 +13267,105 @@ mod several_targets {
         assert_eq!(
             serde_json::from_value::<GetReport>(written).unwrap(),
             report
+        );
+    }
+
+    /// **`sections` is written only where named**, so a request without it
+    /// keeps its bytes, and a request with it round-trips beside either key.
+    #[test]
+    fn sections_are_written_only_where_named_and_none_is_empty() {
+        let none = GetParams::new(vault(), target("plan")).with_sections(Vec::<String>::new());
+        assert_eq!(none, GetParams::new(vault(), target("plan")));
+        assert!(!serde_json::to_string(&none).unwrap().contains("sections"));
+
+        let named = GetParams::new(vault(), target("plan")).with_sections([
+            "Risks, open",
+            "Next steps",
+            "Next steps",
+        ]);
+        let written = serde_json::to_string(&named).unwrap();
+        assert_eq!(
+            written,
+            r#"{"vault":{"by":"name","name":"notes"},"target":"plan","columns":[],"sections":["Risks, open","Next steps","Next steps"],"collection":null,"limit":null,"after":null}"#
+        );
+        assert_eq!(serde_json::from_str::<GetParams>(&written).unwrap(), named);
+        let several = GetParams::several(vault(), [target("a"), target("b")]).with_sections(["x"]);
+        assert_eq!(
+            serde_json::from_str::<GetParams>(&serde_json::to_string(&several).unwrap()).unwrap(),
+            several
+        );
+
+        let request = |sections: serde_json::Value| {
+            serde_json::from_value::<GetParams>(
+                json!({"vault":vault(),"target":"a","columns":[],"sections":sections}),
+            )
+        };
+        assert_eq!(request(json!([])).unwrap().sections, Vec::<String>::new());
+        let error = request(json!(["a", ""])).unwrap_err().to_string();
+        assert!(error.contains("empty section"), "{error}");
+        assert!(request(json!(null)).is_err());
+        // Past the bound is the host's typed refusal, so the list is read.
+        assert_eq!(request(json!(vec!["a"; 21])).unwrap().sections.len(), 21);
+        assert_eq!(norn_wire::MAX_SECTIONS, 20);
+
+        let schema = serde_json::to_value(schemars::schema_for!(GetParams)).unwrap();
+        let sections = &schema["properties"]["sections"];
+        assert_eq!(sections["maxItems"], 20);
+        assert_eq!(sections["items"]["minLength"], 1);
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("sections"))
+        );
+    }
+
+    #[test]
+    fn a_record_carries_one_entry_for_each_section_named() {
+        let document = || DocumentRow::new(path("a.md"));
+        let entries = [
+            SectionResult::section(
+                "Q1",
+                HeadingRow::new(2, "Q1", "q1", Span::new(1, 1, 0)),
+                BodyText::new("x", 9).unwrap(),
+            ),
+            SectionResult::missing("Gone"),
+            SectionResult::ambiguous("Day", 2),
+        ];
+        let single =
+            serde_json::to_value(GetReport::record(document(), []).with_sections(entries.clone()))
+                .unwrap();
+        let listed =
+            serde_json::to_value(GetResult::record(target("a"), document()).with_sections(entries))
+                .unwrap();
+        for written in [&single, &listed] {
+            let sections = written["sections"].as_array().unwrap();
+            assert_eq!(sections[0]["result"], "section");
+            assert_eq!(sections[0]["section"], "Q1");
+            assert_eq!(sections[0]["heading"]["state"], "known");
+            assert_eq!(sections[0]["body"]["value"]["byte_length"], 9);
+            assert_eq!(sections[1], json!({"result":"missing","section":"Gone"}));
+            assert_eq!(
+                sections[2],
+                json!({"result":"ambiguous","section":"Day","total":2})
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<GetReport>(single.clone()).unwrap(),
+            serde_json::from_value::<GetReport>(single).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&GetReport::record(document(), [])).unwrap(),
+            r#"{"shape":"record","document":{"path":"a.md"},"rule_sets":[]}"#
+        );
+        assert_eq!(
+            serde_json::to_value(Unsatisfied::ambiguous_section("Day", 2)).unwrap(),
+            json!({"part":"ambiguous_section","section":"Day","total":2})
+        );
+        assert_eq!(
+            serde_json::to_value(Unsatisfied::ambiguous_section("Day", 2).of_target(target("a")))
+                .unwrap(),
+            json!({"part":"ambiguous_section","section":"Day","total":2,"target":"a"})
         );
     }
 

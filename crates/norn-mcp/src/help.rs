@@ -114,7 +114,8 @@ fn read() -> (String, Value) {
          bytes with byte_length and collection sizes with total for truncation. For several \
          notes send one get with a targets list in place of target. report.results holds \
          one entry per target in order, with its document.path. A missing or ambiguous \
-         target keeps its place there. For the \
+         target keeps its place there. To read headings by name, add a sections list: \
+         each record carries one entry a name, section, missing or ambiguous. For the \
          whole file unchanged call cat. report.text is its exact source and \
          report.content_hash guards a write."
             .into(),

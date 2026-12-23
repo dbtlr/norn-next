@@ -13,12 +13,12 @@ use std::sync::Arc;
 use norn_store::{
     BODY_ROW_CEILING, BlockFact, CANDIDATE_HEAD, ContentModel, DocumentFacts, DocumentText,
     FindStatement, FindingFacts, GET_STATEMENTS, GetPlan, GetStatement, GetWork, Gotten,
-    HeadingFact, LinkAnchor, LinkFact, LinkFamily, NESTED_ROW_CEILING, Nested, PageRefusal,
-    ReadStatement, SectionAt, Snapshot, SnapshotReader, Store, StoreError, StoredPathOrder,
-    TagFact, TagSource, TargetAmbiguity, Validation, induced_failure,
+    HeadingFact, LinkAnchor, LinkFact, LinkFamily, NESTED_ROW_CEILING, NamedSection, Nested,
+    PageRefusal, ReadStatement, SectionAt, Snapshot, SnapshotReader, Store, StoreError,
+    StoredPathOrder, TagFact, TagSource, TargetAmbiguity, Validation, induced_failure,
 };
 use norn_testkit::explain::{Access, PlanRow, QueryPlan};
-use norn_text::{BodyScan, Heading, SectionAddress, SourceSpan};
+use norn_text::{BodyScan, Heading, SectionAddress, SectionError, SourceSpan};
 use norn_wire::{
     AnswerShape, Candidate, CollectionPage, CollectionSelector, Column, Content, Cursor, CursorKey,
     Direction, DocumentRow, FindParams, FindingKind, FindingRow, GetParams, GetReport, Hint,
@@ -32,6 +32,7 @@ use crate::find::{failure_of, map, rows_of, string};
 
 use StoredPathOrder::{AsciiCaseInsensitive as Folding, Sensitive};
 
+mod sections;
 mod several;
 
 // ---- fixtures ----
@@ -74,6 +75,34 @@ impl DocumentText for Text {
             heading: span.heading,
             body: span.body_start..span.end,
         })
+    }
+
+    fn sections(
+        &self,
+        headings: &[HeadingFact],
+        body: &str,
+        body_offset: usize,
+        names: &[String],
+    ) -> Vec<NamedSection> {
+        let headings: Vec<Heading> = headings
+            .iter()
+            .map(|heading| text_heading(heading, body_offset))
+            .collect();
+        names
+            .iter()
+            .map(|name| {
+                match norn_text::resolve_section(&headings, body, SectionAddress::from(&**name)) {
+                    Ok(span) => NamedSection::One(SectionAt {
+                        heading: span.heading,
+                        body: span.body_start..span.end,
+                    }),
+                    Err(SectionError::HeadingAmbiguous { count, .. }) => {
+                        NamedSection::Ambiguous { total: count }
+                    }
+                    Err(_) => NamedSection::Missing,
+                }
+            })
+            .collect()
     }
 
     fn blocks(&self, body: &str, body_offset: usize, markers: &[u64]) -> Vec<Range<usize>> {
@@ -1072,6 +1101,7 @@ fn crowd_body() -> String {
 #[derive(Default)]
 struct Recording {
     handed: RefCell<Vec<Vec<HeadingFact>>>,
+    named: RefCell<Vec<Vec<String>>>,
     markers: RefCell<Vec<usize>>,
 }
 
@@ -1085,6 +1115,18 @@ impl DocumentText for Recording {
     ) -> Option<SectionAt> {
         self.handed.borrow_mut().push(headings.to_vec());
         Text.section(headings, body, body_offset, anchor)
+    }
+
+    fn sections(
+        &self,
+        headings: &[HeadingFact],
+        body: &str,
+        body_offset: usize,
+        names: &[String],
+    ) -> Vec<NamedSection> {
+        self.handed.borrow_mut().push(headings.to_vec());
+        self.named.borrow_mut().push(names.to_vec());
+        Text.sections(headings, body, body_offset, names)
     }
 
     fn blocks(&self, body: &str, body_offset: usize, markers: &[u64]) -> Vec<Range<usize>> {

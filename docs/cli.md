@@ -335,13 +335,48 @@ a request without columns. `--collection`, `--limit` and `--cursor` page one
 note, and are refused with several targets (exit 2).
 
 Each body is cut at 64 KiB, as for one note. One answer holds at most 8 MiB of
-body text in all; past that, later bodies are cut further, to nothing if need
-be. A cut body always states its full size.
+body text in all, `body` columns and named sections together, counted in the
+order of the results and then of the sections. Past that, later bodies are cut
+further, to nothing if need be. A cut body always states its full size.
 
 In JSON the report has `"shape":"targets"` and a `results` list. Each entry
 carries its `target` and a `result` of `record`, `section`, `block`, `missing`
 or `ambiguous`. With one target the report keeps its single-document shape.
 JSON Lines writes one row line per result, then the metadata line.
+
+### Read named sections
+
+Add `--section` to read the text under a heading in each note, beside the
+columns you name:
+
+```sh
+norn --vault notes get projects/plan budget --col status --section Risks --section "Next steps"
+```
+
+Each `--section` is one whole heading, taken as written, commas included. Repeat
+it for up to 20, with one note or several. Each note shows one entry per name, in
+your order. Without `--col`, a note shows its path and the sections alone.
+
+A name matches as the heading in `note#Name` does, and the section runs to the
+next heading at its level or above, nested headings included. There is one
+difference: where several headings match, the entry is `ambiguous` and says how
+many, while `note#Name` reads the first. To read a later one, use its slug, such
+as `day-1`, which `--collection headings --format json` lists. A heading whose
+own text is `day-1` is matched before that slug, so check the heading the answer
+shows.
+
+A missing or ambiguous heading is said in its own place, everything else is
+still returned, and the command exits 3. A note Norn cannot open shows each
+section as unknown with the reason. A target that matches no note, or several,
+behaves as above and carries no section entries.
+
+A request with `--section` takes no target naming a heading or a block, and no
+`--collection` (exit 2).
+
+In JSON a note's record carries `sections`, a list whose entries have the
+`section` name and a `result` of `section` (with `heading` and `body`),
+`missing` or `ambiguous` (with `total`). The list is left out when you name no
+section.
 
 ### Print a whole document
 

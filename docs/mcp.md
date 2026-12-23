@@ -350,6 +350,31 @@ refused with `targets`.
 [Read several documents at once](cli.md#read-several-documents-at-once) states
 the limits.
 
+### Read named sections
+
+`get` takes `sections`, a list of up to 20 headings to read in each note, with
+`target` or `targets`:
+
+```json
+{"vault": {"by": "name", "name": "notes"}, "targets": ["projects/plan", "budget"],
+ "columns": [{"col": "field", "key": "status"}], "sections": ["Risks", "Next steps"]}
+```
+
+Each record, in `report` or in a `results` entry, then carries `sections` with
+one entry per name, in order:
+
+| `result` | Beside `section`, the name you asked for |
+|---|---|
+| `section` | `heading` and `body` |
+| `missing` | Nothing: no heading matches |
+| `ambiguous` | `total`, how many headings match |
+
+With an empty `columns`, `document` holds the path alone. A missing or ambiguous
+heading is also listed in `structuredContent.unsatisfied`, and the call is not an
+error. A target naming a heading or a block, or a `collection`, is refused beside
+`sections`. [Read named sections](cli.md#read-named-sections) states how a name
+matches.
+
 ### Read a whole file
 
 `get` answers a structured record and can cut a long body. Call `cat` for one

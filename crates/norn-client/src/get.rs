@@ -9,6 +9,9 @@
 //! beside the others. This is a structured read, never
 //! an exact Markdown export: a body cut to fit the row says so, with how many
 //! bytes the whole body has.
+//!
+//! `--section NAME`, repeatable, reads headings by name beside each note's
+//! record, sent as `sections`.
 use super::dispatch::Client;
 use super::find::{sized, token, unknown};
 use super::grammar::{PageRequest, Paging, Projection, resolution_target};
@@ -24,8 +27,8 @@ use norn_console::{
 };
 use norn_wire::{
     Anchor, BlockRow, BodyText, CollectionPage, CollectionSelector, Content, DocumentPath,
-    DocumentRow, GetParams, GetReport, GetResult, GetTarget, HeadingRow, MAX_TARGETS,
-    ResolutionTarget, VaultAddress, VaultAnswer, Verb,
+    DocumentRow, GetParams, GetReport, GetResult, GetTarget, HeadingRow, MAX_SECTIONS, MAX_TARGETS,
+    ResolutionTarget, SectionResult, VaultAddress, VaultAnswer, Verb,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -43,6 +46,11 @@ pub(super) struct Get {
     targets: Vec<String>,
     #[inputs(flatten)]
     projection: Projection,
+    /// Read the section under this heading in each note, as note#Name names
+    /// it, taken whole, commas included. Repeat to read more. Without --col,
+    /// the record is the path and these.
+    #[option]
+    section: Vec<String>,
     /// Page one nested collection instead of the record: links, headings,
     /// blocks, tags or findings.
     #[option(validate = one_of(["links", "headings", "blocks", "tags", "findings"]))]
@@ -61,6 +69,13 @@ impl Get {
         if targets.len() > MAX_TARGETS {
             return Err(usage(format!("Name at most {MAX_TARGETS} targets.")));
         }
+        if self.section.len() > MAX_SECTIONS {
+            return Err(usage(format!("Name at most {MAX_SECTIONS} sections.")));
+        }
+        if self.section.iter().any(String::is_empty) {
+            return Err(usage("A --section names a heading, and one is empty."));
+        }
+        let sections = self.section.clone();
         let several = targets.len() > 1;
         if several && (self.collection.is_some() || self.paging.is_set()) {
             return Err(usage(
@@ -91,7 +106,9 @@ impl Get {
         }
         let PageRequest { limit, after } = self.paging.page()?;
         Ok(move |vault| {
-            let mut params = GetParams::of(vault, target).with_columns(columns);
+            let mut params = GetParams::of(vault, target)
+                .with_columns(columns)
+                .with_sections(sections);
             if let Some(collection) = collection {
                 params = params.with_collection(collection);
             }
@@ -112,6 +129,8 @@ pub(super) fn command(client: Client) -> Command<Get, ValueResult<Answer>> {
             "{SELECT_HELP} Omit --col to read the whole record. Use note#Heading for a \
             section or note#^block for a block. Name up to {MAX_TARGETS} targets to read \
             them together; a missing or ambiguous one keeps its place and exits 3. \
+            Read up to {MAX_SECTIONS} headings in each with --section; a missing or \
+            ambiguous one exits 3, where note#Heading takes the first match. \
             Use --collection with --limit and \
             --cursor to page through a collection. A truncated body or collection \
             shows its full size. Use cat for a whole file unchanged."
@@ -121,6 +140,7 @@ pub(super) fn command(client: Client) -> Command<Get, ValueResult<Answer>> {
             CommandExample::new("get --vault notes 'plan#Next steps'"),
             CommandExample::new("get --vault notes plan --col status --col tags"),
             CommandExample::new("get --vault notes plan budget timeline --col status"),
+            CommandExample::new("get --vault notes plan budget --section Risks"),
             CommandExample::new("get --vault notes plan --collection links --limit 20"),
             CommandExample::new("get --vault notes -- -draft"),
         ]);
@@ -167,7 +187,13 @@ fn collection_rows(meta: &mut Value) -> Option<Value> {
 
 fn human(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
     let mut text = match &answer.report {
-        GetReport::Record { document, .. } => document_text(document, Vec::new(), ctx)?,
+        GetReport::Record {
+            document, sections, ..
+        } => {
+            let mut text = document_text(document, Vec::new(), ctx)?;
+            text.push_str(&sections_text(sections));
+            text
+        }
         GetReport::Section {
             path,
             heading,
@@ -198,12 +224,19 @@ fn result_text(result: &GetResult, ctx: &ViewContext) -> Result<String, Error> {
     let asked = |target: &ResolutionTarget| vec![("target", literal(&target.to_string()))];
     match result {
         GetResult::Record {
-            target, document, ..
+            target,
+            document,
+            sections,
+            ..
         } => {
             let part = match target.anchor().filter(|anchor| !anchor.is_empty()) {
                 Some(Anchor::Heading { .. }) => "section",
                 Some(Anchor::Block { .. }) => "block",
-                _ => return document_text(document, asked(target), ctx),
+                _ => {
+                    let mut text = document_text(document, asked(target), ctx)?;
+                    text.push_str(&sections_text(sections));
+                    return Ok(text);
+                }
             };
             // The record of a place the document lacks is its path alone.
             let mut entries = asked(target);
@@ -256,7 +289,47 @@ fn section_text(
     mut entries: Above,
     ctx: &ViewContext,
 ) -> Result<String, Error> {
-    let heading = match heading {
+    let heading = heading_line(heading);
+    entries.extend([("path", literal(path.as_str())), ("section", heading)]);
+    let mut text = record("path", &entries, ctx)?;
+    text.push_str(&body_text(body));
+    Ok(text)
+}
+
+/// Each section under the name it was asked by: its heading and body, or
+/// why it has none, a cut body stating its full size.
+fn sections_text(sections: &[SectionResult]) -> String {
+    sections
+        .iter()
+        .map(|section| match section {
+            SectionResult::Section {
+                section,
+                heading,
+                body,
+                ..
+            } => {
+                let heading = heading_line(heading);
+                format!(
+                    "\nSection {}: {heading}{}",
+                    literal(section),
+                    body_text(body)
+                )
+            }
+            SectionResult::Missing { section, .. } => {
+                format!("\nSection {}: (missing)\n", literal(section))
+            }
+            SectionResult::Ambiguous { section, total, .. } => format!(
+                "\nSection {}: (ambiguous: {total} headings match)\n",
+                literal(section)
+            ),
+            _ => format!("\n{UNSHOWN}"),
+        })
+        .collect()
+}
+
+/// A heading as its document writes it, or why it is unknown.
+fn heading_line(heading: &Content<HeadingRow>) -> String {
+    match heading {
         Content::Known { value, .. } => {
             format!(
                 "{} {}",
@@ -266,11 +339,7 @@ fn section_text(
         }
         Content::Unknown { reason, .. } => unknown(reason),
         _ => String::new(),
-    };
-    entries.extend([("path", literal(path.as_str())), ("section", heading)]);
-    let mut text = record("path", &entries, ctx)?;
-    text.push_str(&body_text(body));
-    Ok(text)
+    }
 }
 
 fn block_text(
@@ -511,6 +580,7 @@ mod tests {
                 col: col.iter().map(|word| (*word).to_owned()).collect(),
                 all_cols: false,
             },
+            section: Vec::new(),
             collection: collection.map(str::to_owned),
             paging: Paging {
                 limit: limit.map(str::to_owned),
@@ -545,6 +615,17 @@ mod tests {
             GetParams::several(address(), [target("plan"), target("budget#Q1")])
         );
         assert!(get(&hundred, &[], None, None).query().is_ok());
+        let sectioned = |names: &[&str]| Get {
+            section: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..get("plan", &["status"], None, None)
+        };
+        assert_eq!(
+            sectioned(&["Risks, open", "Risks, open"]).query().unwrap()(address()),
+            GetParams::new(address(), target("plan"))
+                .with_columns([Column::field("status")])
+                .with_sections(["Risks, open", "Risks, open"])
+        );
+        assert!(sectioned(&["a"; 20]).query().is_ok());
         for (bad, expected) in [
             (get("a b", &[], Some("tags"), None), "Name one target"),
             (get("a b", &[], None, Some("2")), "Name one target"),
@@ -555,6 +636,8 @@ mod tests {
                 "--col or --collection",
             ),
             (get("", &[], None, None), "get"),
+            (sectioned(&["a"; 21]), "at most 20 sections"),
+            (sectioned(&["a", ""]), "empty"),
         ] {
             let Err(error) = bad.query() else {
                 panic!("{expected} accepted")

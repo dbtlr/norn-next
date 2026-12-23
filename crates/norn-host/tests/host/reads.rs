@@ -734,6 +734,74 @@ fn the_content_hash_column_reads_no_file() {
     assert_eq!(value.hex(), expected);
 }
 
+/// **The host's reader answers each named section as `note#Name` does**,
+/// telling a missing name and one two headings match, from the one snapshot.
+#[test]
+fn named_sections_answer_as_anchored_gets_through_the_hosts_reader() {
+    let (_sandbox, vault, host) = a_verb_vault(
+        "host-reads-sections",
+        &[(
+            "zz-sections.md",
+            "# Top\n\n## Now, then\none\n\n### Sub\ndeep\n\n## Day\nfirst\n\n## Day\nsecond\n",
+        )],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let names = ["Now, then", "top#sub", "day", "Gone", "day-1", "Now, then"];
+    let answered = host
+        .get(&GetParams::new(address(vault.name()), a_target("zz-sections")).with_sections(names))
+        .expect("a get of named sections");
+    assert_read_from_its_snapshot(&answered.answer.reading, &vault);
+    assert_eq!(
+        answered.snapshot.statements_executed(),
+        1 + answered.work.statements
+    );
+    assert_eq!(
+        answered.answer.unsatisfied,
+        [
+            Unsatisfied::ambiguous_section("day", 2),
+            Unsatisfied::missing_section("Gone"),
+        ]
+    );
+    let GetReport::Record {
+        document, sections, ..
+    } = &answered.answer.report
+    else {
+        panic!("a record");
+    };
+    assert_eq!(
+        document,
+        &norn_wire::DocumentRow::new(document.path.clone())
+    );
+    for (name, section) in names.iter().zip(sections) {
+        let anchored = host
+            .get(&GetParams::new(
+                address(vault.name()),
+                a_target(&format!("zz-sections#{name}")),
+            ))
+            .expect("an anchored get")
+            .answer
+            .report;
+        match (section, anchored) {
+            (
+                norn_wire::SectionResult::Section { heading, body, .. },
+                GetReport::Section {
+                    heading: own_heading,
+                    body: own_body,
+                    ..
+                },
+            ) => assert_eq!((heading, body), (&own_heading, &own_body), "{name}"),
+            (norn_wire::SectionResult::Ambiguous { total: 2, .. }, GetReport::Section { .. }) => {
+                assert_eq!(*name, "day");
+            }
+            (norn_wire::SectionResult::Missing { .. }, GetReport::Record { .. }) => {
+                assert_eq!(*name, "Gone");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    assert_eq!(sections.len(), names.len());
+}
+
 /// Core read verbs over one attached vault: find paging & cursor order guard,
 /// validate findings, describe facets, get record/section/block/collection,
 /// ambiguous & unknown get refusals, and unsatisfied parts across verbs.

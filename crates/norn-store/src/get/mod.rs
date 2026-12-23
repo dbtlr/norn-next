@@ -68,6 +68,16 @@
 //! ([`Unsatisfied::MissingSection`], [`Unsatisfied::MissingBlock`]) beside the
 //! record of the document's path alone, never the whole document.
 //!
+//! # Named sections answer beside a record
+//!
+//! A request's `sections` are read through the same reader and the same
+//! resolver as a heading anchor, one [`SectionResult`] for each name beside
+//! the record. **A name several headings match is ambiguous**, where a
+//! heading anchor takes the first. A document's headings and body are read
+//! once however many names there are, and the reader is handed all of them in
+//! one call. Without `columns` the record is the document's path alone. A
+//! request naming no section runs the statements it always ran.
+//!
 //! # A collection page is a keyset page by ordinal
 //!
 //! One nested collection — links, headings, block definitions or tags — is
@@ -105,8 +115,8 @@ use norn_db::EmittedPlan;
 use norn_db::rusqlite::Row;
 use norn_wire::{
     Anchor, AnswerShape, BlockRow, BodyText, CollectionPage, CollectionSelector, Content, Cursor,
-    CursorKey, DocumentRow, GetParams, GetReport, GetTarget, HeadingRow, Hint, Page, PagedRows,
-    RequestPart, ResolutionTarget, UnknownReason, Unsatisfied,
+    CursorKey, DocumentRow, GetParams, GetReport, GetTarget, HeadingRow, Hint, MAX_SECTIONS, Page,
+    PagedRows, RequestPart, ResolutionTarget, SectionResult, UnknownReason, Unsatisfied,
 };
 
 use crate::error::{self, StoreError};
@@ -118,13 +128,14 @@ use crate::find::{
     wire_heading,
 };
 use crate::read::{
-    Lookups, Naming, PageRefusal, ReadFilter, ReadStatement, Stepped, TargetAmbiguity,
+    Lookups, Naming, PageRefusal, ReadBound, ReadFilter, ReadStatement, Stepped, TargetAmbiguity,
     cursor_position, finding_base, page_limit, wire_path,
 };
 use crate::request::{Reading, stored_block, stored_heading};
 use crate::store::Snapshot;
 
 pub use several::ANSWER_BODY_CEILING;
+use several::BodyBudget;
 pub use statement::{GET_STATEMENTS, GetStatement};
 use statement::{Spelled, compose};
 
@@ -168,6 +179,23 @@ pub trait DocumentText {
         anchor: &str,
     ) -> Option<SectionAt>;
 
+    /// For each of `names`, in their order, the one section it matches among
+    /// `headings` in `body`, matched as [`DocumentText::section`] matches an
+    /// anchor, except that a name several headings match is
+    /// [`NamedSection::Ambiguous`].
+    ///
+    /// **An implementation passes over `headings` once to read them, however
+    /// many names it is handed**, then at most as often for each name as
+    /// [`DocumentText::section`] does for an anchor. A get hands one
+    /// document's names in one call.
+    fn sections(
+        &self,
+        headings: &[HeadingFact],
+        body: &str,
+        body_offset: usize,
+        names: &[String],
+    ) -> Vec<NamedSection>;
+
     /// For each of `markers`, in their order, the bytes of `body`, which
     /// begins at `body_offset` in the document, the block holds whose
     /// definition's `^` marker stands there in the document.
@@ -185,6 +213,17 @@ pub trait DocumentText {
 pub struct SectionAt {
     pub heading: usize,
     pub body: Range<usize>,
+}
+
+/// What one section name matches among a document's headings.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NamedSection {
+    /// The one section the name matches.
+    One(SectionAt),
+    /// No heading matches it.
+    Missing,
+    /// `total` headings match it.
+    Ambiguous { total: usize },
 }
 
 /// One collection's ordered rows and the cursor its next page continues from.
@@ -244,9 +283,11 @@ pub struct GetWork {
     pub vm_steps: u64,
     /// The heading rows the section lookup handed the document reader to
     /// match its anchor over: the named document's headings, each once for
-    /// each distinct heading anchor the get names on it. What the in-memory
-    /// match compares is bounded by this count times the passes [`DocumentText::section`] is held to. Zero where the get looks
-    /// up no section.
+    /// each distinct heading anchor the get names on it, and once for each
+    /// document whose `sections` are read, however many those name. What the
+    /// in-memory match compares is bounded by this count times the passes
+    /// [`DocumentText::section`] is held to, and for `sections` times the
+    /// names as well. Zero where the get looks up no section.
     pub anchor_headings: u64,
     /// The candidate rows the resolution of the links the get answers read:
     /// each one document a link's head names, at most
@@ -392,6 +433,9 @@ impl<'a> Shape<'a> {
     /// carries.
     fn of(params: &'a GetParams, target: &'a ResolutionTarget) -> Result<Self, PageRefusal> {
         if let Some(selector) = params.collection {
+            if !params.sections.is_empty() {
+                return not_taken(RequestPart::Section, AnswerShape::CollectionPage);
+            }
             if named_anchor(target).is_some() {
                 return not_taken(RequestPart::Anchor, AnswerShape::CollectionPage);
             }
@@ -408,6 +452,9 @@ impl<'a> Shape<'a> {
         if params.limit.is_some() {
             return not_taken(RequestPart::Limit, answer);
         }
+        if !params.sections.is_empty() && place != Place::Record {
+            return not_taken(RequestPart::Section, answer);
+        }
         match place {
             Place::Record => Ok(Shape::Record(record_projection(params)?)),
             _ if !params.columns.is_empty() => not_taken(RequestPart::Column, answer),
@@ -417,13 +464,24 @@ impl<'a> Shape<'a> {
     }
 }
 
-/// The columns a record of `params` carries: those it names, or every column
-/// where it names none.
+/// The columns a record of `params` carries: those it names, or, where it
+/// names none, every column, and the path alone beside named sections.
 fn record_projection(params: &GetParams) -> Result<Projection<'_>, PageRefusal> {
-    if params.columns.is_empty() {
+    if params.columns.is_empty() && params.sections.is_empty() {
         Ok(Projection::whole())
     } else {
         Projection::of(&params.columns)
+    }
+}
+
+/// The report that a named section was not answered, or `None` where it was.
+fn unanswered(section: &SectionResult) -> Option<Unsatisfied> {
+    match section {
+        SectionResult::Missing { section, .. } => Some(Unsatisfied::missing_section(section)),
+        SectionResult::Ambiguous { section, total, .. } => {
+            Some(Unsatisfied::ambiguous_section(section, *total))
+        }
+        _ => None,
     }
 }
 
@@ -649,6 +707,12 @@ impl Snapshot {
         text: &dyn DocumentText,
         lookups: &mut Lookups,
     ) -> Result<Gotten, PageRefusal> {
+        if params.sections.len() > MAX_SECTIONS {
+            return Err(PageRefusal::OutOfBound {
+                bound: ReadBound::Sections,
+                given: params.sections.len(),
+            });
+        }
         let started = self.counters().statements_executed();
         let mut work = GetWork::default();
         let (report, unsatisfied, snapshot) = match &params.target {
@@ -712,11 +776,23 @@ impl Snapshot {
                         &mut hydration,
                     )?;
                     work.link_candidates_read += hydration.link_candidates_read;
-                    let unsatisfied = self.resolve(unknown, declared, lookups)?;
-                    let document = rows.remove(0);
+                    let mut unsatisfied = self.resolve(unknown, declared, lookups)?;
+                    let mut document = rows.remove(0);
                     let rule_sets =
                         self.rule_sets(&mut lookups.ran, projected_findings([&document]))?;
-                    (GetReport::record(document, rule_sets), unsatisfied)
+                    let mut sections = if params.sections.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.named_sections(&named, &params.sections, text, lookups, work)?
+                    };
+                    let mut budget = BodyBudget::of_answer();
+                    budget.record(&mut document);
+                    budget.sections(&mut sections);
+                    unsatisfied.extend(sections.iter().filter_map(unanswered));
+                    (
+                        GetReport::record(document, rule_sets).with_sections(sections),
+                        unsatisfied,
+                    )
                 }
                 Shape::Section(anchor) => {
                     let source = &mut AnchorSource::default();
@@ -809,21 +885,7 @@ impl Snapshot {
         lookups: &mut Lookups,
         work: &mut GetWork,
     ) -> Result<PlaceAnswer, StoreError> {
-        let headings = match &mut source.headings {
-            Some(headings) => headings,
-            unread => unread.insert(
-                self.run_statement(
-                    &mut lookups.ran,
-                    compose(&Spelled::DocumentHeadings {
-                        document: named.document,
-                    }),
-                    stored_heading,
-                )
-                .map_err(|problem| error::sql("reading a document's headings", problem))?
-                .into_iter()
-                .collect::<Result<_, StoreError>>()?,
-            ),
-        };
+        let headings = self.held_headings_of(named.document, &mut source.headings, lookups)?;
         work.anchor_headings += headings.len() as u64;
         let Some(held) = self.held_body(named.document, &mut source.body, lookups)? else {
             return Ok((
@@ -835,18 +897,7 @@ impl Snapshot {
                 None,
             ));
         };
-        for heading in headings.iter() {
-            let at = held.offset(heading.span.byte_offset, "a heading's offset")?;
-            let body_at = held.offset(heading.body_offset, "a heading's body offset")?;
-            if body_at < at {
-                return Err(StoreError::Damaged {
-                    what: format!(
-                        "the store holds a heading at {} whose body starts before it, at {}",
-                        heading.span.byte_offset, heading.body_offset
-                    ),
-                });
-            }
-        }
+        check_headings(held, headings)?;
         let body = &held.text;
         let Some(at) = text.section(headings, body, held.start, anchor) else {
             return Ok((
@@ -854,21 +905,91 @@ impl Snapshot {
                 Some(Unsatisfied::missing_section(anchor)),
             ));
         };
-        let heading = headings
-            .get(at.heading)
-            .cloned()
-            .ok_or_else(|| outside("a heading index", at.heading))?;
-        let owned = body
-            .get(at.body.clone())
-            .ok_or_else(|| outside("a section's bytes", at.body.end))?;
+        let (heading, body) = section_at(headings, held, at)?;
         Ok((
             Answered::Section {
                 path: named.wire.clone(),
-                heading: wire_heading(heading).into(),
-                body: bounded_body(owned).into(),
+                heading: heading.into(),
+                body: body.into(),
             },
             None,
         ))
+    }
+
+    /// One entry for each of `names` in the named document, in their order.
+    /// The document's headings and body are read once and the reader handed
+    /// every name in one call.
+    fn named_sections(
+        &self,
+        named: &Named,
+        names: &[String],
+        text: &dyn DocumentText,
+        lookups: &mut Lookups,
+        work: &mut GetWork,
+    ) -> Result<Vec<SectionResult>, StoreError> {
+        let mut source = AnchorSource::default();
+        let headings = self.held_headings_of(named.document, &mut source.headings, lookups)?;
+        let Some(held) = self.held_body(named.document, &mut source.body, lookups)? else {
+            return Ok(names
+                .iter()
+                .map(|name| {
+                    SectionResult::section(
+                        name,
+                        Content::unknown(UnknownReason::Unreadable),
+                        Content::unknown(UnknownReason::Unreadable),
+                    )
+                })
+                .collect());
+        };
+        check_headings(held, headings)?;
+        work.anchor_headings += headings.len() as u64;
+        let found = text.sections(headings, &held.text, held.start, names);
+        if found.len() != names.len() {
+            return Err(StoreError::Damaged {
+                what: format!(
+                    "the document reader answered {} of {} section names",
+                    found.len(),
+                    names.len()
+                ),
+            });
+        }
+        names
+            .iter()
+            .zip(found)
+            .map(|(name, found)| match found {
+                NamedSection::One(at) => {
+                    let (heading, body) = section_at(headings, held, at)?;
+                    Ok(SectionResult::section(name, heading, body))
+                }
+                NamedSection::Missing => Ok(SectionResult::missing(name)),
+                NamedSection::Ambiguous { total } => {
+                    Ok(SectionResult::ambiguous(name, total as u64))
+                }
+            })
+            .collect()
+    }
+
+    /// The headings `source` holds of `document`, in document order, read into
+    /// it the first time.
+    fn held_headings_of<'s>(
+        &self,
+        document: i64,
+        source: &'s mut Option<Vec<HeadingFact>>,
+        lookups: &mut Lookups,
+    ) -> Result<&'s [HeadingFact], StoreError> {
+        Ok(match source {
+            Some(headings) => headings,
+            unread => unread.insert(
+                self.run_statement(
+                    &mut lookups.ran,
+                    compose(&Spelled::DocumentHeadings { document }),
+                    stored_heading,
+                )
+                .map_err(|problem| error::sql("reading a document's headings", problem))?
+                .into_iter()
+                .collect::<Result<_, StoreError>>()?,
+            ),
+        })
     }
 
     /// What each block of `ids` names in the named document answered, in their
@@ -1270,6 +1391,42 @@ fn class_hint(target: &ResolutionTarget) -> Hint {
     Hint::resolves(
         ResolutionTarget::new(target.address()).expect("a target's address is a target of its own"),
     )
+}
+
+/// Refuse stored headings whose offsets name no position in `held`, before a
+/// reader is handed them.
+fn check_headings(held: &HeldBody, headings: &[HeadingFact]) -> Result<(), StoreError> {
+    for heading in headings {
+        let at = held.offset(heading.span.byte_offset, "a heading's offset")?;
+        let body_at = held.offset(heading.body_offset, "a heading's body offset")?;
+        if body_at < at {
+            return Err(StoreError::Damaged {
+                what: format!(
+                    "the store holds a heading at {} whose body starts before it, at {}",
+                    heading.span.byte_offset, heading.body_offset
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The heading row and the body, cut to the row ceiling, of the section the
+/// reader found `at`.
+fn section_at(
+    headings: &[HeadingFact],
+    held: &HeldBody,
+    at: SectionAt,
+) -> Result<(HeadingRow, BodyText), StoreError> {
+    let heading = headings
+        .get(at.heading)
+        .cloned()
+        .ok_or_else(|| outside("a heading index", at.heading))?;
+    let owned = held
+        .text
+        .get(at.body.clone())
+        .ok_or_else(|| outside("a section's bytes", at.body.end))?;
+    Ok((wire_heading(heading), bounded_body(owned)))
 }
 
 /// One document's body and where it begins in the document, as the store

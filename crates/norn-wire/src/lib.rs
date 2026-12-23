@@ -65,7 +65,8 @@
 //! ranked,
 //! [`GetParams`], whose [`GetTarget`] names one document or up to
 //! [`MAX_TARGETS`], answering [`GetReport`] with one [`GetResult`] for each
-//! of several, [`CatParams`] answering [`CatReport`]
+//! of several, and one [`SectionResult`] for each section a record's request
+//! names, at most [`MAX_SECTIONS`], [`CatParams`] answering [`CatReport`]
 //! or refused for a [`SourceRefusal`], [`CountParams`] answering
 //! [`CountReport`] — a [`CountPage`] of [`Tally`]s, or a [`CountSummary`] of
 //! one [`KeySummary`] a key, with the [`DateSummary`] of a date field —
@@ -390,7 +391,7 @@
 //! [`MaintainerIdentity::unknown`];
 //! the constructor on each [`Column`], [`FieldValue`], [`SortKey`],
 //! [`GroupKey`], [`Hint`], [`CollectionPage`], [`GetReport`], [`GetResult`],
-//! [`ValidateReport`] and [`Facet`] variant,
+//! [`SectionResult`], [`ValidateReport`] and [`Facet`] variant,
 //! [`Span::new`], [`Collection::new`], [`BodyText::new`], [`LinkRow::new`],
 //! [`HeadingRow::new`],
 //! [`BlockRow::new`], [`TagRow::new`], [`DocumentRow::new`],
@@ -748,7 +749,8 @@ pub use read::describe::{
 };
 pub use read::find::{Direction, FindParams, FindReport, Sort, SortKey};
 pub use read::get::{
-    CollectionPage, CollectionSelector, GetParams, GetReport, GetResult, GetTarget, MAX_TARGETS,
+    CollectionPage, CollectionSelector, GetParams, GetReport, GetResult, GetTarget, MAX_SECTIONS,
+    MAX_TARGETS, SectionResult,
 };
 pub use read::search::{
     FusionMethod, Hit, HitExplanation, NoRetrievalRung, RUNG_DEPTH, RungContribution,
