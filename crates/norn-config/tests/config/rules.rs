@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use norn_config::schema::{
     CaseFold, CreationProblem, ElementProblem, FieldType, FillError, FillRefusal, ForbiddenFix,
     GlobProblem, PLACEMENT_CEILING, PathBindings, RuleProblem, RuleWork, RulesConflict, Shape,
-    TypedValue, UnsafeValue, VaultSchema, VaultSchemaError,
+    TemplateError, TypedValue, UnsafeValue, VaultSchema, VaultSchemaError,
 };
 use norn_wire::{AuthoredValue, PathProblem, Severity, ValueMap};
 
@@ -633,7 +633,8 @@ fn rule_template_tokens_captures_and_creation_path_capture_refusal() {
     for (token, spelled) in [
         ("{{seq}}", "seq"),
         ("{{var.project}}", "var.project"),
-        ("{{var.project|slug}}", "var.project"),
+        ("{{var.project|slug}}", "var.project|slug"),
+        ("{{seq | upper|lower}}", "seq|upper|lower"),
     ] {
         let def = format!(
             "version: 1\nrules:\n  t: {{ required: {{ status: {{ default: 'x-{token}' }} }} }}\n"
@@ -1480,4 +1481,82 @@ rules:
             },
         ]
     );
+}
+
+#[test]
+fn rule_defaults_and_routes_read_filter_chains() {
+    for (route, token) in [
+        ("log/{{now|upper}}/", "now|upper"),
+        ("log/{{time | unsep}}/", "time|unsep"),
+    ] {
+        let bytes = format!(
+            "version: 1\nrules:\n  t: {{ allowed_paths: {{ paths: ['**'], route: '{route}' }} }}\n"
+        );
+        assert_eq!(
+            rule_problem(bytes.as_bytes()).1,
+            RuleProblem::RouteClockWithColon {
+                token: token.to_string()
+            },
+            "{route}"
+        );
+    }
+    assert!(matches!(
+        rule_problem(
+            b"version: 1\nrules:\n  t: { required: { a: { default: '{{date|slugify}}' } } }\n"
+        )
+        .1,
+        RuleProblem::Template(TemplateError::UnknownFilter { .. })
+    ));
+
+    let schema = VaultSchema::parse(
+        b"version: 1\nrules:\n  r:\n    match: { path: '<area>/**' }\n    required:\n      area: { default: '{{path.area | unsep | titlecase}}' }\n      meta: { default: ['{{path.area|upper}}'] }\n    allowed_paths: { paths: ['*/tasks/**'], route: '{{path.area|strip_date_prefix|lower}}/tasks/' }\n",
+    )
+    .unwrap();
+    let rule = schema.rule("r").unwrap();
+    let path = "2026-05-17-My_Area/a.md";
+    let mut clock = || panic!("no clock");
+    let mut bindings = PathBindings::default();
+    let mut work = RuleWork::default();
+    for (field, expected) in [
+        ("area", AuthoredValue::string("2026 05 17 My Area")),
+        (
+            "meta",
+            AuthoredValue::list([AuthoredValue::string("2026-05-17-MY_AREA")]),
+        ),
+    ] {
+        let default = rule
+            .fill_default(
+                field,
+                path,
+                CaseFold::Exact,
+                &mut clock,
+                &mut bindings,
+                &mut work,
+            )
+            .unwrap();
+        assert!(matches!(default, Ok(value) if value == expected), "{field}");
+    }
+    assert!(matches!(
+        rule.fill_route(
+            path,
+            CaseFold::Exact,
+            &mut clock,
+            &mut bindings,
+            &mut work
+        ),
+        Some(Ok(folder)) if folder == "my_area/tasks/"
+    ));
+    assert!(matches!(
+        rule.fill_route(
+            "2026-05-17-/a.md",
+            CaseFold::Exact,
+            &mut clock,
+            &mut PathBindings::default(),
+            &mut work
+        ),
+        Some(Err(FillRefusal::Unfillable(FillError::UnsafeValue {
+            problem: UnsafeValue::Empty,
+            ..
+        })))
+    ));
 }

@@ -439,17 +439,57 @@ fn template_grammar_refusals_and_valid_tokens() {
             },
         ),
         (
-            "{{now|upper}}",
+            "{{now|nope}}",
             TemplateError::UnknownFilter {
-                token: "now|upper".to_string(),
-                filter: "upper".to_string(),
+                token: "now|nope".to_string(),
+                filter: "nope".to_string(),
             },
         ),
         (
-            "{{date|slug|slug}}",
+            "{{date|slug|slugify}}",
             TemplateError::UnknownFilter {
-                token: "date|slug|slug".to_string(),
-                filter: "slug|slug".to_string(),
+                token: "date|slug|slugify".to_string(),
+                filter: "slugify".to_string(),
+            },
+        ),
+        (
+            "{{var.project|}}",
+            TemplateError::UnknownFilter {
+                token: "var.project|".to_string(),
+                filter: String::new(),
+            },
+        ),
+        (
+            "{{var.project||slug}}",
+            TemplateError::UnknownFilter {
+                token: "var.project||slug".to_string(),
+                filter: String::new(),
+            },
+        ),
+        (
+            "{{var.project | | slug}}",
+            TemplateError::UnknownFilter {
+                token: "var.project | | slug".to_string(),
+                filter: String::new(),
+            },
+        ),
+        (
+            "{{var.project|upper }}",
+            TemplateError::UnknownFilter {
+                token: "var.project|upper ".to_string(),
+                filter: "upper ".to_string(),
+            },
+        ),
+        (
+            "{{var.project }}",
+            TemplateError::VariableName {
+                name: "project ".to_string(),
+            },
+        ),
+        (
+            "{{ var.project|slug}}",
+            TemplateError::UnknownToken {
+                token: " var.project|slug".to_string(),
             },
         ),
         (
@@ -552,4 +592,59 @@ fn frontmatter_defaults_keep_their_types_and_order() {
         ),
     ];
     assert_eq!(defaults.entries(), expected.as_slice());
+}
+
+#[test]
+fn filter_refusals_name_the_bad_filter_and_the_valid_ones() {
+    let valid = [
+        "slug",
+        "titlecase",
+        "sentencecase",
+        "lower",
+        "upper",
+        "unsep",
+        "strip_date_prefix",
+    ];
+    for (body, said) in [
+        ("{{var.project|nope}}", "`nope`"),
+        ("{{var.project|slugify}}", "`slug`, not `slugify`"),
+        ("{{var.project|}}", "empty filter"),
+        ("{{var.project||slug}}", "empty filter"),
+    ] {
+        let (_, _, message) = creation_refusal(&task_with(&format!("    body: \"{body}\"\n")));
+        assert!(message.contains(body), "{message}");
+        assert!(message.contains(said), "{message}");
+        for filter in valid {
+            assert!(message.contains(&format!("`{filter}`")), "{message}");
+        }
+    }
+}
+
+#[test]
+fn a_clock_token_stands_in_a_target_only_where_its_chain_slugs() {
+    for (target, token) in [
+        ("x/{{now|upper}}.md", "now|upper"),
+        ("x/{{time | unsep | titlecase}}.md", "time|unsep|titlecase"),
+        ("x/{{time|strip_date_prefix}}.md", "time|strip_date_prefix"),
+    ] {
+        let (_, problem, message) = creation_refusal(&task_targeting(target));
+        assert_eq!(
+            problem,
+            CreationProblem::ClockWithColon {
+                token: token.to_string()
+            },
+            "{target}"
+        );
+        assert!(
+            message.contains(&format!("{{{{{token}|slug}}}}")),
+            "{message}"
+        );
+    }
+    for target in [
+        "x/{{now|upper|slug}}.md",
+        "x/{{time|slug|upper}}.md",
+        "x/{{date|unsep}}.md",
+    ] {
+        VaultSchema::parse(&task_targeting(target)).expect(target);
+    }
 }

@@ -10,7 +10,7 @@ use serde_yaml::{Mapping, Value};
 use norn_wire::{AuthoredValue, FiniteFloat, PathProblem, Severity};
 
 use super::super::creation::DefaultValue;
-use super::super::template::{Part, Slot, Template, Token, is_identifier};
+use super::super::template::{Part, Slot, Template, is_identifier};
 use super::super::{
     DeclaredField, FieldType, GlobProblem, Pattern, VaultSchemaError, at, known_keys_only,
     section_error,
@@ -402,11 +402,7 @@ fn rule_template(
                 return Err(refusal(
                     at_path,
                     RuleProblem::InadmissibleToken {
-                        token: Token {
-                            slot: token.slot.clone(),
-                            slug: false,
-                        }
-                        .to_string(),
+                        token: token.to_string(),
                     },
                 ));
             }
@@ -576,17 +572,7 @@ fn read_route(
     {
         return Err(refusal(at_path, RuleProblem::RouteCharacter { character }));
     }
-    if let Some(token) = template.parts().iter().find_map(|part| match part {
-        Part::Token(Token {
-            slot: Slot::Now,
-            slug: false,
-        }) => Some("now"),
-        Part::Token(Token {
-            slot: Slot::Time,
-            slug: false,
-        }) => Some("time"),
-        _ => None,
-    }) {
+    if let Some(token) = template.tokens().find(|token| token.writes_colon()) {
         return Err(refusal(
             at_path,
             RuleProblem::RouteClockWithColon {

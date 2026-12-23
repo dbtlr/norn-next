@@ -1080,6 +1080,62 @@ fn create_by_rule_preview_clock_requires_and_pinned_schema() {
     assert!(!vault.path().join("elsewhere").exists());
 }
 
+/// A reload whose schema names a filter the grammar does not is refused, and
+/// the schema already active goes on filling its filtered templates.
+#[test]
+fn a_reload_with_an_unknown_template_filter_keeps_the_active_schema() {
+    let schema = |filter: &str| {
+        format!(
+            "version: 1\ncreatable:\n  note:\n    target: \"notes/{{{{var.title|slug}}}}.md\"\n    variables: [title]\n    body: \"# {{{{var.title | {filter}}}}}\\n\"\n"
+        )
+    };
+    let (_sandbox, vault, host) = a_schema_vault("verbs-filter-reload", &schema("titlecase"), &[]);
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let creating = || {
+        NewParams::for_subject(
+            address(&vault),
+            ApplyMode::Preview,
+            NewSubject::by_rule(
+                "note",
+                variables(&[("title", "my_note")]),
+                ValueMap::default(),
+                None,
+            ),
+        )
+    };
+    let expected = ("notes/my-note.md".to_string(), "# My Note\n".to_string());
+    assert_eq!(
+        the_create(&previewed(host.new_document(creating()))),
+        expected
+    );
+
+    std::fs::write(vault.path().join(".norn/schema.yaml"), schema("slugify"))
+        .expect("write the schema");
+    let mut refusal = None;
+    norn_testkit::wait::wait_until(
+        "the explicit reload to run",
+        attach::reload_budget(attach::READY_LIMIT),
+        || match host.reload(vault.name()) {
+            Err(norn_host::ReloadRefusal::Unavailable(standing)) => {
+                norn_testkit::wait::Observed::pending(format!("the entry stands at {standing:?}"))
+            }
+            answered => {
+                refusal = Some(answered.map(drop));
+                norn_testkit::wait::Observed::Met(())
+            }
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    let refusal = refusal
+        .expect("the reload ran")
+        .expect_err("the unknown filter is refused");
+    assert!(format!("{refusal:?}").contains("slugify"), "{refusal:?}");
+    assert_eq!(
+        the_create(&previewed(host.new_document(creating()))),
+        expected
+    );
+}
+
 /// Inbox capture numbering, verbatim bodies (unterminated, CRLF, leading fences,
 /// oversized fences), and refusal when rule or inbox is undeclared.
 #[test]

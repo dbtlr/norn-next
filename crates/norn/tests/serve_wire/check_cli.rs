@@ -490,6 +490,46 @@ fn serve_check_exits_by_its_verdict_and_creates_nothing() {
     );
 }
 
+/// A schema whose templates filter their tokens is one this build reads, and
+/// one naming a filter it does not is blocked as any unreadable schema is.
+#[test]
+fn serve_check_reads_template_filters_and_blocks_an_unknown_one() {
+    let fixture = Fixture::new("cli-check-filters");
+    let notes = a_vault(&fixture, "notes");
+    std::fs::create_dir_all(fixture.config_dir()).unwrap();
+    std::fs::write(
+        fixture.config_dir().join("registry.toml"),
+        format!(
+            "version = 1\n\n[vaults.notes]\nroot = {:?}\n",
+            notes.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(notes.join(".norn")).unwrap();
+    let write_schema = |filters: &str| {
+        std::fs::write(
+            notes.join(".norn/schema.yaml"),
+            format!(
+                "version: 1\ncreatable:\n  note:\n    target: \"{{{{var.title|slug}}}}.md\"\n    variables: [title]\n    body: \"{{{{var.title{filters}}}}}\"\n"
+            ),
+        )
+        .unwrap();
+    };
+
+    write_schema(" | strip_date_prefix | titlecase | sentencecase | lower | upper | unsep");
+    let out = check(&fixture, &["--format", "json"], 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verdict"], "ready", "{report}");
+
+    write_schema("|slugify");
+    let out = check(&fixture, &["--format", "json"], 9);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let finding = &report["registrations"][0]["findings"][0];
+    assert_eq!(finding["subject"], "schema", "{report}");
+    let message = finding["message"].as_str().unwrap();
+    assert!(message.contains("`slug`, not `slugify`"), "{finding}");
+}
+
 /// **The transition ledger is judged and never touched.** An absent ledger
 /// and a readable one leave the verdict alone; a ledger this build refuses
 /// blocks (exit 9) naming its path, and the ledger's bytes, like every other

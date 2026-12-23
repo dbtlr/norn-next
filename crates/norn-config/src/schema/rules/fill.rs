@@ -117,7 +117,7 @@ impl Rule {
     /// Filled as [`Rule::fill_default`] fills a default — captures bound,
     /// clock read, work tallied alike — and each value judged as a creation
     /// rule's target judges one: a capture
-    /// holding `:` or slugging to nothing fills no folder. The caller
+    /// holding `:` or filtered to nothing fills no folder. The caller
     /// judges the whole destination as a document path too.
     ///
     /// Read by repair's routes (`norn-host`'s

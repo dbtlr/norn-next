@@ -15,7 +15,7 @@
 //! places are [`SkipReason::Tie`], with each destination and the rule
 //! proposing it; a route reading a capture its rule's `match.path` binds
 //! several ways is [`SkipReason::AmbiguousCapture`], noting two of the
-//! bindings; a route filling to no folder — a capture holding `:` or slugging
+//! bindings; a route filling to no folder — a capture holding `:` or filtered
 //! to nothing — or to no document path is [`SkipReason::JudgeWouldRefuse`],
 //! noting why; and a route reading a clock that gives no reading is no skip:
 //! its move is left unresolved, naming the clock, as a default's set is.
