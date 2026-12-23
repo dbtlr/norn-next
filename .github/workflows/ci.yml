@@ -71,8 +71,9 @@ jobs:
   # `build and test (norn-host and norn-testkit)` is a required check in the `main` ruleset,
   # and the name predates the job's current packages: norn-host is tested in
   # `host-functional` below, once, with `induced-failure` on. The named packages and
-  # catch-all exclusions must match exactly. Each package's ordinary tests and
-  # doctests run in exactly one PR job; new crates join the catch-all automatically.
+  # catch-all exclusions must match exactly, so exactly one PR job holds each
+  # package's whole suite; new crates join the catch-all automatically. Focused
+  # steps in other jobs rerun some targets with more features.
   # norn-serve runs here beside norn-testkit. Its dev-dependencies on
   # norn-workspace-hack (with `unify`), norn-config (`test-support`), norn-fs
   # (`test-support`, `induced-failure`), and norn-store (`induced-failure`)
@@ -156,13 +157,15 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-  # Four crates declare an `induced-failure` feature, and the workspace test
-  # in the build job reaches three of them. norn-fs and norn-store each turn
+  # The workspace test in the build job turns `induced-failure` on in three of
+  # the six crates that declare it. norn-fs and norn-store each turn
   # their own on through a self dev-dependency, and norn-store forwards it to
   # norn-db, so their lockdown and environment suites already run there.
   # norn-host needs an explicit feature selection: it compiles the fault-seam
   # targets and exposes the accounts ordinary churn and rolling-heal cases
-  # assert over. Without it, those files or assertions would be absent.
+  # assert over. Without it, those files or assertions would be absent. norn
+  # needs one too, and reaches norn-serve's and norn-host's through its own: the
+  # steps after the host suite run its gated cases.
   #
   # This is the only PR job that runs norn-host's ordinary tests and doctests.
   # Every case the feature-off run executes also runs here (2,197 cases in both,
@@ -211,8 +214,9 @@ jobs:
       - name: Host functional suite
         run: .github/scripts/flake-tripwire.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-host --features induced-failure
       # The drain cases that hold a real `norn serve`'s apply at a write stage
-      # arm norn-fs's write seam, which only `norn`'s `induced-failure`
-      # feature compiles into the binary; without it they compile to nothing.
+      # arm norn-fs's write seam from the environment. `norn`'s
+      # `induced-failure` feature compiles them; without it they compile to
+      # nothing.
       # `norn-workspace-hack` and aligned dev-dependencies keep `-p norn` on
       # the same dependency feature set as `-p norn-host` above, so this step
       # reuses `norn-host`'s target-side units (`rusqlite` through `norn-host`)

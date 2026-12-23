@@ -96,6 +96,9 @@ jobs:
       - name: Soak target's ordinary cases
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn --features counters,induced-failure --test serve_soak
+      - name: Drain holds on a real host
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn --features induced-failure --test serve -- --exact serve_drain::sigterm_during_publication_answers_the_apply_unknown_with_its_plan serve_drain::sigterm_before_publication_answers_the_apply_not_run
       - name: Document
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: cargo doc --locked --workspace --no-deps --document-private-items
@@ -181,10 +184,12 @@ jobs:
           path: ${{ runner.temp }}/regression-identity.json
           if-no-files-found: error
 
-  # Four crates declare an `induced-failure` feature, and the workspace test in
-  # the full build job reaches three of them. norn-fs and norn-store each turn their
+  # The workspace test in the full build job turns `induced-failure` on in three
+  # of the six crates that declare it. norn-fs and norn-store each turn their
   # own on through a self dev-dependency, and norn-store forwards it to norn-db,
-  # so those crates' lockdown and environment suites run there already.
+  # so those crates' lockdown and environment suites run there already. The full
+  # build job's named steps run norn's gated cases, which turn it on in
+  # norn-serve and norn-host.
   # norn-host requires explicit activation. Without it, kill_recovery.rs
   # and the lockdown suite compile to zero tests. This job enables the
   # feature for that crate and follows the ordinary package run with explicit

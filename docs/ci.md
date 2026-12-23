@@ -16,8 +16,8 @@ runs everything except `norn-host`, `norn-testkit` and `norn-serve`.
 current package list, runs `-p norn-testkit -p norn-serve`. `host functional
 (induced-failure)` runs `-p norn-host --features induced-failure`. The catch-all uses
 `--workspace --exclude norn-host --exclude norn-testkit --exclude norn-serve`, so new
-crates join it. The package lists must match exactly, and every package's ordinary tests
-and doctests run on PRs in exactly one of the three jobs.
+crates join it. The package lists must match exactly, so exactly one of the three jobs
+holds each package's whole suite. Focused steps rerun some targets with more features.
 `norn-serve` runs in `build-host` beside `norn-testkit`, carrying `norn-workspace-hack`
 and the aligned dev-dependencies so the shard stays on the whole-workspace test feature
 set while `norn-testkit` itself stays lean for `norn-gate-steps` and the `architecture`
@@ -46,7 +46,8 @@ host functional job runs `norn-host` with `induced-failure` enabled, plus the
 focused `norn` drain-hold cases and every ordinary case of three `norn` targets,
 `serve_wire`, `serve_mcp` and `serve_soak`, with `counters,induced-failure`. A
 `norn` case gated on `induced-failure` in any other target needs its own step
-there: the build job compiles it to nothing.
+there and in `regression.yml`'s full build job, which runs the same cases
+nightly: a default-feature run compiles it to nothing.
 
 The four Linux build, lint and test PR jobs (`build`, `build-host`, `lint`, and
 `host-functional`) build the bundled SQLite (`libsqlite3-sys`) at opt-level 3 by
@@ -97,7 +98,8 @@ its build receipts.
 | Architecture | Actionlint and the workspace architecture boundary gate |
 
 `regression.yml` runs the complete nine-job matrix at 02:17 UTC daily and by
-manual dispatch. Its `full ` job names retain the build (including `serve_counters`),
+manual dispatch. Its `full ` job names retain the build (including `serve_counters` and
+`norn`'s `induced-failure` cases),
 induced-failure, full macOS platform, folding-counter, architecture, Linux counter,
 Linux memory (including `serve_memory`), and the two nightly performance jobs,
 current and serve.
