@@ -1,0 +1,8 @@
+{
+  "name": "norn-moment-data",
+  "private": true,
+  "description": "Generates the locale data and the known answers from Moment.js.",
+  "devDependencies": {
+    "moment": "2.31.0"
+  }
+}

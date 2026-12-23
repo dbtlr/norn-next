@@ -20,7 +20,11 @@ clock tokens and `{{path.NAME}}`.
 Filters apply left to right: `slug`, `titlecase`, `sentencecase`, `lower`,
 `upper`, `unsep` (`-`, `_` to spaces), `strip_date_prefix`.
 
-In targets and routes, `now` and `time` need `slug`. A filled value cannot be
+`{{date:FORMAT}}`, `{{time:FORMAT}}`: Moment.js formats, in root `locale:`
+(else the host's).
+
+In targets and routes, `now`, `time` and formats writing `:`, `/`, `\` or the
+offset `Z` (not `[Z]`) need `slug`. A filled value cannot be
 empty, `.`, `..`, or hold `/`, `\` or `:`.
 
 Run `norn vault reload` (MCP `vault_reload`), then preview:

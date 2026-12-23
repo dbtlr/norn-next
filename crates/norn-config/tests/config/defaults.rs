@@ -30,6 +30,7 @@ fn fill_counted(
         &frontmatter(entries),
         path,
         &mut || Ok(at()),
+        &mut || panic!("no format"),
         CaseFold::Exact,
         &mut work,
     );
@@ -258,6 +259,7 @@ rules:
                 calls += 1;
                 Err(NotALocalTimestamp)
             },
+            &mut || panic!("no format"),
             CaseFold::Exact,
             &mut RuleWork::default(),
         )
@@ -287,6 +289,7 @@ rules:
             readings += 1;
             Ok(at())
         },
+        &mut || panic!("no format"),
         CaseFold::Exact,
         &mut RuleWork::default(),
     );

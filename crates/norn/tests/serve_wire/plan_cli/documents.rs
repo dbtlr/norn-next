@@ -686,3 +686,102 @@ creatable:
     );
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// A host whose environment names `lang` as its locale.
+fn host_in(fixture: &Fixture, lang: &str) -> (Served, u16, String) {
+    let port = free_port();
+    let mut served = fixture.start_with(&["serve", "--port", &port.to_string()], |command| {
+        command.env("LANG", lang);
+    });
+    assert_eq!(served.listening_port(), port);
+    (served, port, fixture.default_bearer())
+}
+
+/// Formatted clock tokens preview alike through either interface and are
+/// written as previewed, under a schema naming a `locale` and under the
+/// host's, even where the host's locale changes before the apply.
+#[test]
+fn a_formatted_creation_previews_the_bytes_it_creates_in_its_locale() {
+    const GERMAN: [&str; 12] = [
+        "januar",
+        "februar",
+        "märz",
+        "april",
+        "mai",
+        "juni",
+        "juli",
+        "august",
+        "september",
+        "oktober",
+        "november",
+        "dezember",
+    ];
+    const FRENCH: [&str; 12] = [
+        "janvier",
+        "février",
+        "mars",
+        "avril",
+        "mai",
+        "juin",
+        "juillet",
+        "août",
+        "septembre",
+        "octobre",
+        "novembre",
+        "décembre",
+    ];
+    for (label, locale, months) in [
+        ("cli-new-host-locale", "", GERMAN),
+        ("cli-new-named-locale", "locale: fr\n", FRENCH),
+    ] {
+        let fixture = Fixture::new(label);
+        fixture.write_settings("");
+        let (served, port, bearer) = host_in(&fixture, "de_DE.UTF-8");
+        let root = a_vault(&fixture, "notes");
+        fs::create_dir(root.join(".norn")).unwrap();
+        fs::write(
+            root.join(".norn/schema.yaml"),
+            format!(
+                "version: 1\n{locale}creatable:\n  log:\n    target: \"log/{{{{date:MMMM | lower}}}}-{{{{var.by}}}}-{{{{time:HH:mm | slug}}}}.md\"\n    variables: [by]\n    frontmatter_defaults:\n      month: \"{{{{date:MMMM | lower}}}}\"\n    body: \"{{{{date:dddd, LL}}}} {{{{time:LTS}}}} {{{{time:x}}}}\\n\"\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+
+        let arguments = json!({"vault":address("notes"),"as":"log","variables":{"by":"mcp"}});
+        let by_mcp = mcp(port, &bearer, "new_preview", &arguments)["report"]["plan"].clone();
+        let shown = piped(
+            &fixture,
+            port,
+            "",
+            &["new", "--as", "log", "--var", "by=cli", "--dry-run"],
+        );
+        let by_cli = shown["report"]["plan"].clone();
+        assert!(!root.join("log").exists());
+        let written = |plan: &Value| {
+            let operation = &plan["operations"][0]["fields"];
+            (
+                operation["path"].as_str().unwrap().to_string(),
+                operation["content"].as_str().unwrap().to_string(),
+            )
+        };
+        let previews = [written(&by_mcp), written(&by_cli)];
+        let (at, content) = previews[0].clone();
+        let month = months
+            .iter()
+            .find(|month| at.starts_with(&format!("log/{month}-")))
+            .unwrap_or_else(|| panic!("{label}: {at}"));
+        assert!(
+            content.starts_with(&format!("---\nmonth: {month}\n---\n")),
+            "{label}: {content}"
+        );
+        assert_eq!(served.terminate().0.code(), Some(0));
+        let (served, port, bearer) = host_in(&fixture, "ja_JP.UTF-8");
+        for (plan, (at, content)) in [by_mcp, by_cli].into_iter().zip(previews) {
+            let applied = mcp(port, &bearer, "apply", &json!({"plan":plan}));
+            assert_eq!(applied["report"]["outcome"], "applied", "{applied}");
+            assert_eq!(fs::read(root.join(&at)).unwrap(), content.as_bytes());
+        }
+        assert_eq!(served.terminate().0.code(), Some(0));
+    }
+}

@@ -630,6 +630,12 @@ pub trait EntryOps: Send + Sync + 'static {
     ) -> Result<norn_config::schema::LocalTimestamp, norn_config::schema::NotALocalTimestamp> {
         crate::clock::local_now()
     }
+    /// The host's locale, which formats are written in under a schema naming
+    /// none: the machine's, unless a case sets another. Each call is one
+    /// reading.
+    fn local_locale(&self) -> norn_config::schema::Locale {
+        crate::locale::host_locale()
+    }
     /// The semantic engines these ops compose, where they compose them: what a
     /// search's vector rung is answered through.
     ///

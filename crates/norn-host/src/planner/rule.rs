@@ -30,16 +30,20 @@
 //! do not resolve.
 //!
 //! **One clock reading per plan.** The clock is read the first time a
-//! creation of the plan needs it — any creation by rule, whose target and
-//! templates may read it, and any creation where a rule default reading
-//! `{{now}}`, `{{date}}` or `{{time}}` is proposed for a field or compared
-//! with a filled value, even one that then turns out to conflict — and never
-//! for a plan whose creations need none, so a document created at a path
-//! where no default reading a clock token is proposed or compared never
+//! creation of the plan needs it — a creation by rule whose target, filled
+//! defaults or filled body read it, and any creation where a rule default
+//! reading a clock token is proposed for a field or compared with a filled
+//! value, even one that then turns out to conflict — and never for a plan
+//! whose creations need none, so a creation reading no clock token never
 //! depends on the clock; every template and every default of the plan fills
 //! from that one reading. A clock outside the
 //! years `{{date}}` can write leaves every creation of the plan that needs
 //! it unresolved, saying so.
+//!
+//! **One locale per plan.** A format is written in the schema's `locale`,
+//! else the host's, read the first time a format is filled and never for a
+//! plan that fills none. A resolved plan carries the filled text, so a locale
+//! changed since the preview changes nothing it lands.
 //!
 //! **What a caller supplies is judged against the rule.** Every variable the
 //! rule declares must be supplied, and none it does not declare may be: a
@@ -126,8 +130,8 @@ use std::ops::ControlFlow;
 use std::path::Path;
 
 use norn_config::schema::{
-    CaseFold, CreationRule, LocalTimestamp, NotALocalTimestamp, RuleDefaultsRefusal, RuleWork,
-    SeqSlot, Target, TemplateValues, VaultSchema,
+    CaseFold, CreationRule, RuleDefaultsRefusal, RuleWork, SeqSlot, Target, TemplateValues,
+    VaultSchema,
 };
 use norn_fs::NormalizedPath;
 use norn_text::{LineEnding, Mapping, opens_frontmatter, render_document};
@@ -171,7 +175,6 @@ pub(crate) fn expand<V: VaultView>(
                 fields,
                 body,
             } => {
-                let at = rules.clock.get();
                 let numbering = numbering.get_or_insert_with(|| Numbering::of(operations));
                 let asked = Asked {
                     rule: rule.as_deref(),
@@ -179,7 +182,7 @@ pub(crate) fn expand<V: VaultView>(
                     fields,
                     body: body.as_deref(),
                 };
-                match made(&asked, rules.schema, at, case, numbering, view)? {
+                match made(&asked, rules, case, numbering, view)? {
                     Ok((path, content)) => {
                         numbering.arrivals.push(path.as_str().to_string());
                         operations[position].kind = OperationKind::create_document(path, content);
@@ -190,8 +193,7 @@ pub(crate) fn expand<V: VaultView>(
                 }
             }
             OperationKind::CreateDocument { path, content } if defaults => {
-                let mut clock = || rules.clock.get();
-                match defaulted(path, content, rules.schema, &mut clock, case) {
+                match defaulted(path, content, rules, case) {
                     Ok(Some(filled)) => {
                         operations[position].kind =
                             OperationKind::create_document(path.clone(), filled);
@@ -235,10 +237,10 @@ fn states_rule_defaults(schema: &VaultSchema) -> bool {
 fn defaulted(
     path: &DocumentPath,
     content: &str,
-    schema: &VaultSchema,
-    clock: &mut dyn FnMut() -> Result<LocalTimestamp, NotALocalTimestamp>,
+    rules: &Rules<'_>,
     case: CaseFold,
 ) -> Result<Option<String>, UnresolvedReason> {
+    let schema = rules.schema;
     // A document at a validation-exempt path is not judged by the rules, so
     // it takes none of their defaults either: a template is written as sent.
     if schema.exempts(path.as_str(), case) {
@@ -248,7 +250,14 @@ fn defaulted(
         return Ok(None);
     };
     let mut work = RuleWork::default();
-    let filled = schema.fill_rule_defaults(&fields, path.as_str(), clock, case, &mut work);
+    let filled = schema.fill_rule_defaults(
+        &fields,
+        path.as_str(),
+        &mut || rules.clock.get(),
+        &mut || schema.effective_locale(|| rules.clock.locale()),
+        case,
+        &mut work,
+    );
     crate::evidence::count_rule_work(work);
     let filled = filled.map_err(refused_defaults)?;
     if filled.is_empty() {
@@ -448,24 +457,22 @@ struct Asked<'a> {
     body: Option<&'a str>,
 }
 
-/// The path and text of the document `asked` makes under `schema`, read at
-/// `at`, numbered by `numbering` past what `view` lists, the rule defaults
+/// The path and text of the document `asked` makes under `rules`, numbered by `numbering` past what `view` lists, the rule defaults
 /// filled beneath the caller's values and its creation rule's
 /// ([`defaulted`]), its rules' path globs comparing letters as `case` says;
 /// or why it makes none.
 fn made<V: VaultView>(
     asked: &Asked<'_>,
-    schema: &VaultSchema,
-    at: Result<LocalTimestamp, NotALocalTimestamp>,
+    rules: &Rules<'_>,
     case: CaseFold,
     numbering: &mut Numbering,
     view: &V,
 ) -> Result<Result<(DocumentPath, String), UnresolvedReason>, V::Error> {
-    let (path, content) = match composed_by_rule(asked, schema, at, numbering, view)? {
+    let (path, content) = match composed_by_rule(asked, rules, numbering, view)? {
         Ok(made) => made,
         Err(detail) => return Ok(Err(UnresolvedReason::no_longer_resolves(detail))),
     };
-    Ok(match defaulted(&path, &content, schema, &mut || at, case) {
+    Ok(match defaulted(&path, &content, rules, case) {
         Ok(Some(filled)) => Ok((path, filled)),
         Ok(None) => Ok((path, content)),
         Err(reason) => Err(reason),
@@ -474,15 +481,19 @@ fn made<V: VaultView>(
 
 /// The path and text of the document `asked` makes under `schema` before
 /// any rule default fills it — the caller's values over its creation rule's
-/// defaults — read at `at`, numbered by `numbering` past what `view` lists;
-/// or why it makes none, in words.
+/// defaults — numbered by `numbering` past what `view` lists; or why it makes
+/// none, in words.
+///
+/// **The clock and the locale are read only for what is filled**: the target,
+/// each frontmatter default no caller's field replaces, and the body where
+/// the caller sends none.
 fn composed_by_rule<V: VaultView>(
     asked: &Asked<'_>,
-    schema: &VaultSchema,
-    at: Result<LocalTimestamp, NotALocalTimestamp>,
+    rules: &Rules<'_>,
     numbering: &mut Numbering,
     view: &V,
 ) -> Result<Result<(DocumentPath, String), String>, V::Error> {
+    let schema = rules.schema;
     let (target, rule, named) = match asked.rule {
         Some(name) => match schema.creation_rule(name) {
             Some(rule) => (
@@ -520,10 +531,27 @@ fn composed_by_rule<V: VaultView>(
             "{named} declares the variable `{name}`, and no value is supplied for it"
         )));
     }
-    let Ok(at) = at else {
-        return Ok(Err(crate::clock::cannot_fill(&named)));
+    let replaced = |key: &str| asked.fields.entries().iter().any(|(held, _)| held == key);
+    let body = rule
+        .and_then(CreationRule::body)
+        .filter(|_| asked.body.is_none());
+    let mut templates = vec![target.template()];
+    if let Some(rule) = rule {
+        templates.extend(rule.frontmatter_default_templates(&replaced));
+    }
+    templates.extend(body);
+    let at = if templates.iter().any(|template| template.reads_clock()) {
+        let Ok(at) = rules.clock.get() else {
+            return Ok(Err(crate::clock::cannot_fill(&named)));
+        };
+        Some(at)
+    } else {
+        None
     };
-    let values = TemplateValues::new(supplied.iter().cloned().collect(), at);
+    let mut values = TemplateValues::reading(supplied.iter().cloned().collect(), at);
+    if templates.iter().any(|template| template.needs_locale()) {
+        values = values.with_locale(schema.effective_locale(|| rules.clock.locale()));
+    }
     let cannot = |detail: String| format!("{named} cannot make a document: {detail}");
     let values = match target.seq_slot(&values) {
         Err(error) => return Ok(Err(cannot(error.to_string()))),
@@ -559,7 +587,9 @@ fn composed(
     let mut frontmatter = Mapping::new();
     if let Some(rule) = rule {
         let defaults = rule
-            .fill_frontmatter_defaults(values)
+            .fill_frontmatter_defaults(values, &|key| {
+                asked.fields.entries().iter().any(|(held, _)| held == key)
+            })
             .map_err(|error| error.to_string())?;
         for (key, value) in defaults.entries() {
             frontmatter.insert(key.clone(), text_value(value));
@@ -655,6 +685,7 @@ pub(crate) mod testing {
 mod tests {
     use std::cell::Cell;
 
+    use norn_config::schema::{LocalTimestamp, Locale, NotALocalTimestamp};
     use norn_wire::{
         AuthoredPlan, AuthoredValue, DocumentPath, OperationKind, Predicate, RootIdentity,
         ValueMap, Variables, VaultAddress, VaultName,
@@ -721,10 +752,22 @@ inbox:
             reads.set(reads.get() + 1);
             at
         };
-        let reading = OneReading::of(&clock);
+        planned_with(vault, schema, operations, &OneReading::of(&clock))
+    }
+
+    /// `operations` planned over `vault` under `schema`, from `reading`.
+    fn planned_with<V: VaultView>(
+        vault: &V,
+        schema: &VaultSchema,
+        operations: Vec<Operation>,
+        reading: &OneReading<'_>,
+    ) -> Resolution
+    where
+        V::Error: std::fmt::Debug,
+    {
         let rules = Rules {
             schema,
-            clock: &reading,
+            clock: reading,
         };
         let links = (EmptyStore::new(), std::marker::PhantomData);
         let name = VaultName::new("notes").expect("a vault name");
@@ -1264,6 +1307,83 @@ creatable:
             oversized.contains(&norn_text::FRONTMATTER_MAX_BYTES.to_string()),
             "{oversized}"
         );
+    }
+
+    /// **A creation reads the clock and the locale only for what it fills**: a
+    /// target, default or body reading neither takes neither, and a default or
+    /// body the caller replaces does not count. A plan writing formats reads
+    /// each once.
+    #[test]
+    fn clock_and_locale_are_read_only_for_what_a_creation_fills() {
+        let schema = schema(
+            b"version: 1
+creatable:
+  plain:
+    target: \"plain/{{seq}}.md\"
+    variables: [title]
+    body: \"{{var.title}}\\n\"
+  stamped:
+    target: \"stamped/{{seq}}.md\"
+    frontmatter_defaults: { day: \"{{date:dddd}}\" }
+    body: \"{{time:LT}}\\n\"
+  dated:
+    target: \"dated/{{seq}}.md\"
+    frontmatter_defaults: { day: \"{{date}}\" }
+",
+        );
+        let planned = |operations: Vec<Operation>, at: Result<_, _>| {
+            let (clock_reads, locale_reads) = (Cell::new(0), Cell::new(0));
+            let clock = || {
+                clock_reads.set(clock_reads.get() + 1);
+                at
+            };
+            let locale = || {
+                locale_reads.set(locale_reads.get() + 1);
+                Locale::of_host("de_DE")
+            };
+            let reading = OneReading::new(&clock, &locale);
+            let resolution = planned_with(&MemoryVault::default(), &schema, operations, &reading);
+            (resolution, clock_reads.get(), locale_reads.get())
+        };
+        let made = |rule: &str, variables: &[(&str, &str)], sent: ValueMap, body: Option<&str>| {
+            by_rule(Some(rule), variables, sent, body)
+        };
+
+        // Nothing reads either, so an unreadable clock makes no difference.
+        let plain = made("plain", &[("title", "T")], ValueMap::default(), None);
+        let (resolution, clock, locale) = planned(vec![plain], Err(NotALocalTimestamp));
+        assert_eq!(the_create(&resolution), ("plain/1.md".into(), "T\n".into()));
+        assert_eq!((clock, locale), (0, 0));
+
+        // The caller replaces every template that reads them.
+        let replaced = made(
+            "stamped",
+            &[],
+            fields(vec![("day", AuthoredValue::string("mine"))]),
+            Some("B\n"),
+        );
+        let (resolution, clock, locale) = planned(vec![replaced], Err(NotALocalTimestamp));
+        assert_eq!(
+            the_create(&resolution),
+            ("stamped/1.md".into(), "---\nday: mine\n---\nB\n".into())
+        );
+        assert_eq!((clock, locale), (0, 0));
+
+        // An unformatted token reads the clock and no locale.
+        let dated = made("dated", &[], ValueMap::default(), None);
+        let (_, clock, locale) = planned(vec![dated], Ok(reading()));
+        assert_eq!((clock, locale), (1, 0));
+
+        // Formats read each once, however many creations write them.
+        let stamped = || made("stamped", &[], ValueMap::default(), None);
+        let (resolution, clock, locale) = planned(vec![stamped(), stamped()], Ok(reading()));
+        assert_eq!((clock, locale), (1, 1));
+        for kind in kinds(&resolution) {
+            let OperationKind::CreateDocument { content, .. } = kind else {
+                panic!("a create: {kind:?}");
+            };
+            assert_eq!(content, "---\nday: Donnerstag\n---\n09:30\n");
+        }
     }
 
     /// **The clock is read once per plan only when a template or proposed rule

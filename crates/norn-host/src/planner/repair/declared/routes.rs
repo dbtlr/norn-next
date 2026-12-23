@@ -268,8 +268,8 @@ fn proposed(
         reckoned.document.schema(),
         rules,
         repairing,
-        |rule, clock, bindings, work| {
-            rule.fill_route(at.as_str(), repairing.case, clock, bindings, work)
+        |rule, clock, locale, bindings, work| {
+            rule.fill_route(at.as_str(), repairing.case, clock, locale, bindings, work)
         },
     )
     .map_err(|unproposed| match unproposed {

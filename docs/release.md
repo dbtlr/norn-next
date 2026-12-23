@@ -382,6 +382,10 @@ untested. Every system needs:
   `/etc/zoneinfo`. A system without it, or a zone the database does not hold, reads as UTC.
   Install the system's time zone data (`tzdata` on Debian and Ubuntu; minimal containers
   often lack it). macOS ships it.
+- **Locale.** A format such as `{{date:MMMM}}` is written in the schema's `locale`, else in
+  the locale the server's environment names: `LC_ALL`, `LC_TIME` or `LANG`. A macOS
+  LaunchAgent has none of them, so the system's language and region setting decides there.
+  The locale words are built in; no system locale data is needed.
 
 The instrumented Linux evidence, the serving soak and the performance records, runs on
 glibc builds. It does not establish the performance of the musl archives.

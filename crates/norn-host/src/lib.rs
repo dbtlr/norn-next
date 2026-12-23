@@ -18,6 +18,7 @@ mod evidence;
 mod exclusion;
 mod init;
 mod lifecycle;
+mod locale;
 mod migrate;
 #[cfg(feature = "induced-failure")]
 pub mod migration_fixture;
@@ -92,6 +93,8 @@ pub use lifecycle::{
 };
 #[cfg(feature = "evidence")]
 pub use lifecycle::{HostEvidence, PerfReading};
+#[cfg(any(test, feature = "induced-failure"))]
+pub use locale::SetLocale;
 /// One vault's registration: the name it is served under, its root, and where
 /// its schema is read from.
 ///

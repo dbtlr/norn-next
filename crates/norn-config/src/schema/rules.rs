@@ -77,9 +77,10 @@
 //!
 //! **Templates.** A default and a route read the template grammar restricted
 //! to `{{now}}`, `{{date}}`, `{{time}}` and `{{path.<name>}}` for a capture
-//! the rule's own `match.path` defines; a route holds no `:`, as a creation
-//! rule's target holds none, so `{{now}}` and `{{time}}` stand in one only
-//! where their filter chain holds `slug`.
+//! the rule's own `match.path` defines, `{{date}}` and `{{time}}` formatted
+//! or not; a route holds no `:`, as a creation rule's target holds none, so
+//! `{{now}}`, `{{time}}` and a format writing `/`, `\` or `:` itself, or
+//! holding `Z`, stand in one only where their filter chain holds `slug`.
 //!
 //! # Rules judge themselves at schema read
 //!
@@ -199,6 +200,7 @@ pub(super) use placement::PlacementVerdicts;
 pub(super) use read::read_rules;
 
 use super::creation::DefaultValue;
+use super::moment::Locale;
 use super::template::{FillError, LocalTimestamp, Part, Template, TemplateValues};
 use super::{FieldType, Pattern, Shape, TypedValue, VaultSchema};
 
@@ -408,13 +410,14 @@ impl RuleDefault {
     /// Whether some string of the default holds a token, so what it fills to
     /// is fixed only when a document is.
     pub fn is_templated(&self) -> bool {
-        templates(&self.value).any(Template::is_templated)
+        self.value.templates().any(Template::is_templated)
     }
 
-    /// The default filled at `at`, each `{{path.<name>}}` from `captures`:
-    /// what the rule's match bound. `at` may be `None` for a default reading
-    /// no clock token; one reading the clock refuses it as
-    /// [`FillError::NoClock`].
+    /// The default filled at `at`, each format written in `locale`, each
+    /// `{{path.<name>}}` from `captures`: what the rule's match bound. `at`
+    /// may be `None` for a default reading no clock token, and `locale` for
+    /// one with no format; one that needs what is absent refuses as
+    /// [`FillError::NoClock`] or [`FillError::NoLocale`].
     ///
     /// Read through [`Rule::fill_default`], which binds the captures and
     /// reads the clock for the defaults fixpoint and for repair's declared
@@ -422,33 +425,41 @@ impl RuleDefault {
     pub fn fill(
         &self,
         at: Option<LocalTimestamp>,
+        locale: Option<Locale>,
         captures: Captures,
     ) -> Result<AuthoredValue, FillError> {
-        self.value
-            .fill(&TemplateValues::reading(BTreeMap::new(), at).with_captures(captures))
+        self.value.fill(&rule_values(at, locale, captures))
     }
 
     /// Whether the default reads a path capture, so filling it needs its
     /// rule's `match.path` bound uniquely in the document's path.
     fn reads_captures(&self) -> bool {
-        templates(&self.value).any(|template| template.path_captures().next().is_some())
+        self.value
+            .templates()
+            .any(|template| template.path_captures().next().is_some())
     }
 
     /// Whether the default reads the clock, so filling it needs a reading.
     fn reads_clock(&self) -> bool {
-        templates(&self.value).any(Template::reads_clock)
+        self.value.templates().any(Template::reads_clock)
+    }
+
+    /// Whether the default holds a format, so filling it needs a locale.
+    fn needs_locale(&self) -> bool {
+        self.value.templates().any(Template::needs_locale)
     }
 }
 
-/// Every template a default holds.
-fn templates(value: &DefaultValue) -> Box<dyn Iterator<Item = &Template> + '_> {
-    match value {
-        DefaultValue::Plain(_) => Box::new(std::iter::empty()),
-        DefaultValue::Text(template) => Box::new(std::iter::once(template)),
-        DefaultValue::List(items) => Box::new(items.iter().flat_map(templates)),
-        DefaultValue::Map(entries) => {
-            Box::new(entries.iter().flat_map(|(_, value)| templates(value)))
-        }
+/// What a schema rule's default or route is filled from.
+fn rule_values(
+    at: Option<LocalTimestamp>,
+    locale: Option<Locale>,
+    captures: Captures,
+) -> TemplateValues {
+    let values = TemplateValues::reading(BTreeMap::new(), at).with_captures(captures);
+    match locale {
+        Some(locale) => values.with_locale(locale),
+        None => values,
     }
 }
 
@@ -566,11 +577,13 @@ impl Route {
     ///
     /// Read through [`Rule::fill_route`], which fills a misplaced document's
     /// destination as [`Rule::fill_default`] fills a rule default.
-    fn fill(&self, at: Option<LocalTimestamp>, captures: Captures) -> Result<String, FillError> {
-        super::creation::fill_path(
-            self.template.parts(),
-            &TemplateValues::reading(BTreeMap::new(), at).with_captures(captures),
-        )
+    fn fill(
+        &self,
+        at: Option<LocalTimestamp>,
+        locale: Option<Locale>,
+        captures: Captures,
+    ) -> Result<String, FillError> {
+        super::creation::fill_path(self.template.parts(), &rule_values(at, locale, captures))
     }
 
     /// Whether the route reads a path capture, so filling it needs its
@@ -582,6 +595,11 @@ impl Route {
     /// Whether the route reads the clock, so filling it needs a reading.
     fn reads_clock(&self) -> bool {
         self.template.reads_clock()
+    }
+
+    /// Whether the route holds a format, so filling it needs a locale.
+    fn needs_locale(&self) -> bool {
+        self.template.needs_locale()
     }
 }
 
@@ -672,6 +690,14 @@ pub enum RuleProblem {
     RouteClockWithColon {
         /// The token between its braces, with its filters: `now|upper`.
         token: String,
+    },
+    /// A route holds a format that writes `/`, `\` or `:` at every fill,
+    /// with no `slug` among its filters.
+    RouteFormatNeverFills {
+        /// The token between its braces, with its format and filters.
+        token: String,
+        /// `Z`, the offset token, or the character its literal text writes.
+        holds: char,
     },
     /// No document directly inside the route's folder could stand at any of
     /// the rule's own allowed paths, under the route's own spelling.
@@ -780,6 +806,9 @@ impl fmt::Display for RuleProblem {
                 formatter,
                 "holds `{character}`, which is not portable in a folder name"
             ),
+            RuleProblem::RouteFormatNeverFills { token, holds } => {
+                super::creation::never_fills(formatter, token, *holds)
+            }
             RuleProblem::RouteClockWithColon { token } => write!(
                 formatter,
                 "holds `{{{{{token}}}}}`, which writes the clock with `:`, and `:` is not portable in a folder name; `{{{{{token}|slug}}}}` writes it without"

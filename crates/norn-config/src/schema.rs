@@ -4,9 +4,9 @@
 //! this module existed it was bytes: read, hashed, pinned, and opaque to every
 //! consumer. [`VaultSchema`] is the typed reading of those bytes — the declared
 //! fields with their types and shapes, the declared tag facet, the path rules,
-//! the schema rules that constrain the documents they select, and the creation
-//! rules and inbox that say how a new document is made — and it is what makes
-//! a declaration something
+//! the schema rules that constrain the documents they select, the creation
+//! rules and inbox that say how a new document is made, and the locale its
+//! dates are formatted in — and it is what makes a declaration something
 //! derivation and the read surface can act on.
 //!
 //! **The model is a pure function of the bytes, and its identity is the schema
@@ -20,6 +20,7 @@
 //!
 //! ```yaml
 //! version: 1
+//! locale: en-gb
 //! fields:
 //!   title:
 //!     type: text
@@ -165,6 +166,7 @@
 //! stated in [`rules`].
 
 pub mod creation;
+pub mod moment;
 pub mod rules;
 pub mod template;
 pub mod typed;
@@ -175,6 +177,7 @@ use std::fmt;
 use serde_yaml::Value;
 
 pub use creation::{CreationProblem, CreationRule, Inbox, SeqSlot, Target};
+pub use moment::Locale;
 use norn_wire::fold_tag;
 pub use norn_wire::{Binding, Captures, CaseFold, Pattern, PatternError};
 pub use rules::{
@@ -205,6 +208,7 @@ const ROOT_KEYS: &[&str] = &[
     "rules",
     "creatable",
     "inbox",
+    "locale",
 ];
 
 /// The keys one field's declaration holds.
@@ -227,6 +231,7 @@ pub struct VaultSchema {
     rules: BTreeMap<String, Rule>,
     creation_rules: BTreeMap<String, CreationRule>,
     inbox: Option<Inbox>,
+    locale: Option<Locale>,
     /// Rule judgment's memo of placement verdicts, which is no part of the
     /// model: see [`rules::PlacementVerdicts`].
     placement_verdicts: rules::PlacementVerdicts,
@@ -266,10 +271,23 @@ impl VaultSchema {
             rules,
             creation_rules: creation::read_creatable(&document)?,
             inbox: creation::read_inbox(&document)?,
+            locale: read_locale(&document)?,
             placement_verdicts: rules::PlacementVerdicts::default(),
         };
         rules::check_rules(&schema)?;
         Ok(schema)
+    }
+
+    /// The locale the schema names for formatted clock tokens, where it names
+    /// one.
+    pub fn locale(&self) -> Option<Locale> {
+        self.locale
+    }
+
+    /// The locale formats are written in under this schema: the one it names,
+    /// else the host's, which `host` is asked for only then.
+    pub fn effective_locale(&self, host: impl FnOnce() -> Locale) -> Locale {
+        self.locale.unwrap_or_else(host)
     }
 
     /// The declared fields, in key order.
@@ -638,6 +656,13 @@ pub enum VaultSchemaError {
         /// What is there instead.
         found: String,
     },
+    /// `locale` names no locale.
+    Locale {
+        /// The value, as written.
+        name: String,
+        /// A few names close to it, or common ones.
+        close: Vec<&'static str>,
+    },
     /// A key this grammar does not hold. A schema carrying one states
     /// something this build cannot act on, exactly as a later version does.
     UnknownKey {
@@ -793,6 +818,14 @@ impl fmt::Display for VaultSchemaError {
                 },
                 known.join(", ")
             ),
+            VaultSchemaError::Locale { name, close } => {
+                let close: Vec<String> = close.iter().map(|name| format!("`{name}`")).collect();
+                write!(
+                    formatter,
+                    "`locale` is `{name}`, which is no locale name; names are Moment's, written with `-`, such as {}",
+                    close.join(", ")
+                )
+            }
             VaultSchemaError::Creation { at, problem } => write!(formatter, "`{at}` {problem}"),
             VaultSchemaError::Glob { at, glob, problem } => {
                 write!(formatter, "`{at}` holds the glob `{glob}`, which {problem}")
@@ -926,6 +959,22 @@ fn read_version(document: &serde_yaml::Mapping) -> Result<(), VaultSchemaError> 
         });
     }
     Ok(())
+}
+
+/// Reads the `locale` key: one of Moment's locale names, with no fallback.
+fn read_locale(document: &serde_yaml::Mapping) -> Result<Option<Locale>, VaultSchemaError> {
+    let Some(value) = at(document, "locale") else {
+        return Ok(None);
+    };
+    let name = value
+        .as_str()
+        .ok_or_else(|| section_error("locale", "a locale name", value))?;
+    Locale::named(name)
+        .map(Some)
+        .ok_or_else(|| VaultSchemaError::Locale {
+            name: name.to_string(),
+            close: Locale::close_to(name),
+        })
 }
 
 fn read_fields(

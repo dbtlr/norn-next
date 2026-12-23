@@ -29,6 +29,8 @@ mod fd_budget;
 mod folders;
 mod init;
 mod link_fields;
+#[cfg(feature = "induced-failure")]
+mod locales;
 mod migrate;
 mod obsidian_parity;
 #[cfg(feature = "induced-failure")]
