@@ -302,6 +302,39 @@ for that note. For another note, or after a rename, the command exits 2 and
 names both paths. Run it again without `--cursor` to start from the first
 page.
 
+### Guard a write with the content hash
+
+Ask `find` or `get` for the `content_hash` column, then require that token
+when you write. The write is refused if the file changed after the read.
+
+```sh
+norn --vault notes get projects/plan --col content_hash --format json
+```
+
+The token is `sha256:` and 64 lowercase hex digits, the SHA-256 of the
+file’s exact bytes. It covers frontmatter, body and line endings, whatever
+other columns you ask for and however much of the body a row shows. It comes
+from the index the row came from, so a file that changed since it was
+indexed refuses too. Pass it as a condition on any document change, with the
+document’s full path. Put the token you read where this example has its
+placeholder value:
+
+```sh
+norn set --vault notes projects/plan.md --set status=done --dry-run \
+  --condition '{"condition":"content_hash","path":"projects/plan.md","hash":"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}'
+```
+
+When the write is refused, read the document again and decide whether your
+change still applies.
+
+A row for a document Norn can’t read says `unknown` with its reason instead
+of a token. `find`, `get` and `search` return the hash only when you name the
+column or pass `--all-cols`. A frontmatter field named `content_hash` stays
+available as `--col field:content_hash`.
+
+Hashes from the earlier Norn line are BLAKE3. They aren’t interchangeable
+with these tokens, so read a new one before you guard a write.
+
 ## Search documents
 
 `search` ranks documents by relevance to a plain-text query. A bare search

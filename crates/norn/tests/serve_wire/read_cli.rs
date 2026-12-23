@@ -4,6 +4,8 @@ use super::cli::cli;
 use super::*;
 use norn_testkit::process::{Outcome, Run, RunStatus};
 
+#[path = "read_cli/content_hash.rs"]
+mod content_hash;
 #[path = "read_cli/count.rs"]
 mod count;
 #[path = "read_cli/on_day.rs"]
@@ -175,7 +177,7 @@ fn find_get_describe_and_count_match_the_native_and_mcp_answers() {
             json!({"vault":notes,"predicates":[{"op":"eq","key":"status","value":"-x"},
                 {"op":"matches","query":"Dash"}],"sort":null,
                 "columns":[{"col":"fields"},{"col":"body"},{"col":"links"},{"col":"headings"},
-                    {"col":"blocks"},{"col":"tags"},{"col":"findings"}],
+                    {"col":"blocks"},{"col":"tags"},{"col":"findings"},{"col":"content_hash"}],
                 "limit":null,"after":null}),
         ),
         (

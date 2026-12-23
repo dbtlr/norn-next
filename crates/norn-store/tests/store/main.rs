@@ -16,6 +16,7 @@ mod broken;
 mod common;
 
 mod construction;
+mod content_hash;
 mod count;
 mod counters;
 mod death_prune;

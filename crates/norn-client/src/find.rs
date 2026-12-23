@@ -13,7 +13,9 @@ use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{
     Column as View, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
 };
-use norn_wire::{Column, Content, DocumentRow, FindParams, FindReport, VaultAddress, Verb};
+use norn_wire::{
+    Column, Content, ContentHash, DocumentRow, FindParams, FindReport, VaultAddress, Verb,
+};
 use serde::Serialize;
 
 #[derive(Inputs)]
@@ -123,6 +125,7 @@ pub(crate) fn cell(row: &DocumentRow, label: &str) -> String {
         };
     }
     match label {
+        "content_hash" => row.content_hash.as_ref().map_or_else(String::new, token),
         "fields" => match &row.fields {
             Some(Content::Known { value, .. }) => value
                 .iter()
@@ -148,6 +151,16 @@ pub(crate) fn cell(row: &DocumentRow, label: &str) -> String {
         "blocks" => sized(row.blocks.as_ref(), |c| (c.items.len(), c.total)),
         "tags" => sized(row.tags.as_ref(), |c| (c.items.len(), c.total)),
         _ => sized(row.findings.as_ref(), |c| (c.items.len(), c.total)),
+    }
+}
+
+/// A row's content hash, printed whole so it can be copied into a write's
+/// condition.
+pub(crate) fn token(hash: &Content<ContentHash>) -> String {
+    match hash {
+        Content::Known { value, .. } => value.to_string(),
+        Content::Unknown { reason, .. } => unknown(reason),
+        _ => String::new(),
     }
 }
 

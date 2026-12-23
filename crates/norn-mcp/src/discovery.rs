@@ -192,7 +192,7 @@ fn read_or_registry_description(verb: Verb) -> String {
             r#"List registrations with `{}`. Use a listed name for `vault`, e.g. `{"by":"name","name":"notes"}`."#
         }
         Verb::Get => {
-            r#"Read one field with `{"vault":{"by":"name","name":"notes"},"target":"alpha.md","columns":[{"col":"field","key":"status"}]}`. An empty `columns` array requests the whole record. Check body text bytes against `byte_length` for truncation."#
+            r#"Read one field with `{"vault":{"by":"name","name":"notes"},"target":"alpha.md","columns":[{"col":"field","key":"status"}]}`. An empty `columns` array requests the whole record. `{"col":"content_hash"}` returns the token a `content_hash` condition takes. Check body text bytes against `byte_length` for truncation."#
         }
         Verb::Find => {
             r#"List paths matching all predicates, e.g. `{"vault":{"by":"name","name":"notes"},"predicates":[],"columns":[],"limit":1}`."#

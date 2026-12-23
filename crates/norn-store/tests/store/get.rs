@@ -52,7 +52,7 @@ fn ignoring(globs: &[&str]) -> ContentModel {
 /// which is private to the host, across the test boundary: `norn-text`'s one
 /// section resolver, taking the first heading an anchor matches, and its one
 /// block reading.
-struct Text;
+pub(crate) struct Text;
 
 impl DocumentText for Text {
     fn section(
