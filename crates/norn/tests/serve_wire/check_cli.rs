@@ -530,6 +530,46 @@ fn serve_check_reads_template_filters_and_blocks_an_unknown_one() {
     assert!(message.contains("`slug`, not `slugify`"), "{finding}");
 }
 
+/// A schema writing formats in a named locale is one this build reads, and one
+/// naming a locale it does not know is blocked as any unreadable schema is.
+#[test]
+fn serve_check_reads_template_formats_and_blocks_an_unknown_locale() {
+    let fixture = Fixture::new("cli-check-locale");
+    let notes = a_vault(&fixture, "notes");
+    std::fs::create_dir_all(fixture.config_dir()).unwrap();
+    std::fs::write(
+        fixture.config_dir().join("registry.toml"),
+        format!(
+            "version = 1\n\n[vaults.notes]\nroot = {:?}\n",
+            notes.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(notes.join(".norn")).unwrap();
+    let write_schema = |locale: &str| {
+        std::fs::write(
+            notes.join(".norn/schema.yaml"),
+            format!(
+                "version: 1\nlocale: {locale}\ncreatable:\n  log:\n    target: \"{{{{date:YYYY-MM-DD}}}}.md\"\n    body: \"{{{{time:LT}}}}\"\n"
+            ),
+        )
+        .unwrap();
+    };
+
+    write_schema("en-GB");
+    let out = check(&fixture, &["--format", "json"], 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["verdict"], "ready", "{report}");
+
+    write_schema("en_GB");
+    let out = check(&fixture, &["--format", "json"], 9);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let finding = &report["registrations"][0]["findings"][0];
+    assert_eq!(finding["subject"], "schema", "{report}");
+    let message = finding["message"].as_str().unwrap();
+    assert!(message.contains("`en-gb`"), "{finding}");
+}
+
 /// **The transition ledger is judged and never touched.** An absent ledger
 /// and a readable one leave the verdict alone; a ledger this build refuses
 /// blocks (exit 9) naming its path, and the ledger's bytes, like every other

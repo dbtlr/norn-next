@@ -14,8 +14,9 @@
 //! token's value is not known until a document is made. A target holds no `:`,
 //! which is not portable in a file name, so `{{now}}` and `{{time}}` stand in
 //! one only where their filter chain holds `slug`, the one filter that removes
-//! a `:`. `{{seq}}` stands only in a
-//! target, at most once, and only in its file name. A `{{var.NAME}}` anywhere
+//! a `:`. A formatted token stands in one unless its format writes `/`, `\`
+//! or `:` itself, or holds `Z`, and no filter slugs it. `{{seq}}` stands only
+//! in a target, at most once, and only in its file name. A `{{var.NAME}}` anywhere
 //! in a rule names a variable the rule declares. `{{title}}` stands only in a
 //! rule's body and frontmatter defaults, never in a target, since it is the
 //! file name the target gives. A frontmatter default's key
@@ -100,12 +101,39 @@ impl CreationRule {
 
     /// The frontmatter a document the rule makes starts with, filled under
     /// `values`: every string scalar, however deep, filled as a template,
-    /// and every other value, every key and every order kept as written.
+    /// and every other value, every key and every order kept as written. A
+    /// key `replaced` names holds null instead, its place kept for the value
+    /// a caller supplies, and its default is not filled.
     pub fn fill_frontmatter_defaults(
         &self,
         values: &TemplateValues,
+        replaced: &dyn Fn(&str) -> bool,
     ) -> Result<ValueMap, FillError> {
-        fill_map(&self.frontmatter_defaults, values)
+        let filled = self
+            .frontmatter_defaults
+            .iter()
+            .map(|(key, value)| {
+                let value = if replaced(key) {
+                    AuthoredValue::Null
+                } else {
+                    value.fill(values)?
+                };
+                Ok((key.clone(), value))
+            })
+            .collect::<Result<Vec<_>, FillError>>()?;
+        Ok(ValueMap::new(filled).expect("a YAML mapping holds each key once"))
+    }
+
+    /// Every template [`CreationRule::fill_frontmatter_defaults`] fills under
+    /// `replaced`: what says whether filling them reads the clock or a locale.
+    pub fn frontmatter_default_templates<'a>(
+        &'a self,
+        replaced: &'a dyn Fn(&str) -> bool,
+    ) -> impl Iterator<Item = &'a Template> {
+        self.frontmatter_defaults
+            .iter()
+            .filter(|(key, _)| !replaced(key))
+            .flat_map(|(_, value)| value.templates())
     }
 }
 
@@ -163,6 +191,15 @@ impl Target {
         if let Some(token) = template.tokens().find(|token| token.writes_colon()) {
             return Err(CreationProblem::ClockWithColon {
                 token: token.to_string(),
+            });
+        }
+        if let Some((token, holds)) = template
+            .tokens()
+            .find_map(|token| Some((token, token.format_unfit_for_path()?)))
+        {
+            return Err(CreationProblem::FormatNeverFills {
+                token: token.to_string(),
+                holds,
             });
         }
         let segments = segments(&template);
@@ -420,6 +457,18 @@ impl DefaultValue {
         }
     }
 
+    /// Every template the value holds.
+    pub(crate) fn templates(&self) -> Box<dyn Iterator<Item = &Template> + '_> {
+        match self {
+            DefaultValue::Plain(_) => Box::new(std::iter::empty()),
+            DefaultValue::Text(template) => Box::new(std::iter::once(template)),
+            DefaultValue::List(items) => Box::new(items.iter().flat_map(Self::templates)),
+            DefaultValue::Map(entries) => {
+                Box::new(entries.iter().flat_map(|(_, value)| value.templates()))
+            }
+        }
+    }
+
     /// The value filled under `values`: a string as its template fills, and
     /// every other value as written.
     pub(crate) fn fill(&self, values: &TemplateValues) -> Result<AuthoredValue, FillError> {
@@ -495,6 +544,14 @@ pub enum CreationProblem {
         /// The token between its braces, with its filters: `now|upper`.
         token: String,
     },
+    /// The target holds a format that writes `/`, `\` or `:` at every fill,
+    /// with no `slug` among its filters.
+    FormatNeverFills {
+        /// The token between its braces, with its format and filters.
+        token: String,
+        /// `Z`, the offset token, or the character its literal text writes.
+        holds: char,
+    },
     /// The target does not end in `.md`.
     NotMarkdown,
     /// The target's file name is `.md` alone.
@@ -564,6 +621,9 @@ impl fmt::Display for CreationProblem {
                 formatter,
                 "holds `{{{{{token}}}}}`, which writes the clock with `:`, and `:` is not portable in a file name; `{{{{{token}|slug}}}}` writes it without"
             ),
+            CreationProblem::FormatNeverFills { token, holds } => {
+                never_fills(formatter, token, *holds)
+            }
             CreationProblem::NotMarkdown => write!(
                 formatter,
                 "does not end in `.md`, and a target names a Markdown document"
@@ -613,6 +673,22 @@ impl fmt::Display for CreationProblem {
             ),
         }
     }
+}
+
+/// Why a format in a target or a route can never fill, and what to write.
+pub(super) fn never_fills(
+    formatter: &mut fmt::Formatter<'_>,
+    token: &str,
+    holds: char,
+) -> fmt::Result {
+    let writes = match holds {
+        'Z' => "the offset `Z`, which holds `:`".to_string(),
+        other => format!("a literal `{other}`"),
+    };
+    write!(
+        formatter,
+        "holds `{{{{{token}}}}}`, whose format writes {writes}, which no file or folder name holds; write separate tokens, such as `{{{{date:YYYY}}}}/{{{{date:MM}}}}`, or add the `slug` filter"
+    )
 }
 
 fn refusal(at: impl Into<String>, problem: CreationProblem) -> VaultSchemaError {

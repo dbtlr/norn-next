@@ -34,10 +34,88 @@ This previews `notes/<today>-release-plan.md`, with the title
 | `{{now}}` | The local time when the change is planned, as `2026-10-01T19:00:00+02:00` |
 | `{{date}}` | The local day, as `2026-10-01` |
 | `{{time}}` | The local hour and minute, as `19:00` |
+| `{{date:FORMAT}}`, `{{time:FORMAT}}` | The same instant, written under a [format](#date-and-time-formats) |
 | `{{path.NAME}}` | The path segment a schema rule's `match.path` captured as `<NAME>` |
 
 A value you supply is used as text. A value holding `{{` is not read as a
 template. A template has no way to write a literal `{{`.
+
+## Date and time formats
+
+Add a format after a `:` to choose how the date and time are written, as in
+`{{date:dddd, D MMMM YYYY}}`. Formats are those of Moment.js, which Obsidian
+uses. `date` and `time` mean the same here: either takes date and time
+elements. `{{now}}` takes no format.
+
+| Element | Writes | Example |
+| --- | --- | --- |
+| `YYYY`, `YY` | Year | `2026`, `26` |
+| `M`, `MM`, `MMM`, `MMMM` | Month | `10`, `10`, `Oct`, `October` |
+| `D`, `DD`, `Do` | Day of the month | `1`, `01`, `1st` |
+| `ddd`, `dddd` | Weekday | `Thu`, `Thursday` |
+| `ww`, `WW` | Week of the year: the locale's, ISO 8601's | `40`, `40` |
+| `gggg`, `GGGG` | The year of that week | `2026` |
+| `HH`, `h`, `A` | Hour: 24-hour, 12-hour, AM or PM | `19`, `7`, `PM` |
+| `mm`, `ss`, `SSS` | Minute, second, millisecond | `00`, `05`, `045` |
+| `ZZ`, `Z` | Offset from UTC | `+0200`, `+02:00` |
+| `L`, `LL`, `LT` | The locale's date and time styles | `10/01/2026`, `October 1, 2026`, `7:00 PM` |
+
+[Moment's format list](https://momentjs.com/docs/#/displaying/format/) holds
+the elements Moment documents. Moment also reads a few it does not list there,
+such as `hmm` and `YYYYY`, and so does Norn. `z` and `zz` write nothing. A
+letter that is no element stands as written.
+
+Put text in brackets to keep it as it is: `{{date:[Week] WW}}` gives
+`Week 40`. A `[` that is never closed is ordinary text. A format ends at the
+first `|` outside brackets, where its filters start; write `[|]` for a bar.
+`}}` always ends the token, inside brackets too. Spaces in a format are kept,
+except those directly before a filter's `|`. An empty format makes the schema
+invalid.
+
+A target or a route refuses a format that writes `/`, `\` or `:` itself, or
+that holds `Z`, unless `slug` is among its filters. For folders, use separate
+tokens: `{{date:YYYY}}/{{date:MM}}`. A localized style such as `L` or `LT` is
+checked when the document is made, because the locale decides what it writes.
+
+### Locale
+
+Names, ordinals, week numbers, localized styles and digits depend on the
+locale. Name one in the schema with any Moment locale name, such as `en-gb`,
+`de` or `pt-br`, in any letter case:
+
+```yaml
+version: 1
+locale: en-gb
+creatable:
+  log:
+    target: "log/{{date:GGGG}}/{{date:[week]-WW}}.md"
+    body: "# {{date:dddd, LL}}\n"
+```
+
+`en-US` means `en`. An unknown name makes the schema invalid.
+
+Without `locale`, Norn takes the host's locale name: the first of `LC_ALL`,
+`LC_TIME` and `LANG` that is set and not empty, else on macOS the system's
+language and region. It then finds that name among Moment's locales, much as
+Moment does. A name Moment lacks gives `en`, and so do `C`, `POSIX` and no name
+at all. Moment's match can use another script than the host does: `sr_RS` gives
+Latin, `uz_UZ` gives Cyrillic and `ku_TR` gives Arabic script. Name `sr-cyrl`,
+`uz-latn` or `ku-kmr` in the schema for the other one. Two hosts can create
+different names from one schema, so set `locale` for a shared vault. A
+previewed plan keeps its path and content even if the host's locale changes
+before you apply it.
+
+### Move formats from Norn 0.48.3
+
+Formats now follow Moment and the locale. 0.48.3 always wrote English names and
+the digits 0 to 9, whatever the host's language. To keep them on every host, set
+`locale: en`. Without it, `{{date:MMMM}}` writes `Dezember` on a German host, and
+some locales write even `{{date:YYYY-MM-DD}}` in their own digits.
+
+In 0.48.3, `Do` wrote the day followed by `o`; here it writes an ordinal, such as
+`23rd`. For the old text, write `D[o]`. `{{now}}` had no seconds or offset; for
+the old form, write `{{date:YYYY-MM-DDTHH:mm}}`. Preview each rule that has a
+format before you rely on it.
 
 ## The file name as a title
 
@@ -81,11 +159,14 @@ name. In a creation rule's target, use `{{var.title}}`.
 | Inbox `target` | `seq`, `now`, `date`, `time` |
 | Schema rule `required` defaults and `allowed_paths.route` | `now`, `date`, `time`, `path` |
 
+Where `date` and `time` may stand, so may their formatted forms.
+
 Field names are not templates. `{{seq}}` stands at most once, in the file
 name of a target. The inbox target must hold it.
 
-A target and a route cannot hold `:`. Use `{{now}}` and `{{time}}` there
-only with `slug` among their filters, such as `{{time | slug}}`.
+A target and a route cannot hold `:`. Use `{{now}}` and an unformatted
+`{{time}}` there only with `slug` among their filters, such as
+`{{time | slug}}`. A format such as `{{time:HHmm}}` writes no `:`.
 
 A value filled into a target or a route is checked after all its filters. It
 is refused if it is empty, is `.` or `..`, or holds `/`, `\` or `:`.
@@ -120,6 +201,11 @@ are not allowed.
 
 An unknown or empty filter makes the schema invalid. A reload then keeps the
 schema already in use.
+
+An earlier Norn build that reads `.norn/schema.yaml` but not these filters,
+formats, `{{title}}` or the `locale` key refuses a schema that uses them, and
+changes nothing. Remove them from the schema before you go back to such a build.
+Norn 0.48.3 reads `.norn/config.yaml` instead, so this schema has no effect there.
 
 ## Move from older templates
 

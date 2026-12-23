@@ -390,7 +390,7 @@ fn rule_template(
             continue;
         };
         match &token.slot {
-            Slot::Now | Slot::Date | Slot::Time => {}
+            Slot::Now | Slot::Date | Slot::Time | Slot::Clock { .. } => {}
             Slot::Path(name) if captures.contains(name) => {}
             Slot::Path(name) => {
                 return Err(refusal(
@@ -577,6 +577,18 @@ fn read_route(
             at_path,
             RuleProblem::RouteClockWithColon {
                 token: token.to_string(),
+            },
+        ));
+    }
+    if let Some((token, holds)) = template
+        .tokens()
+        .find_map(|token| Some((token, token.format_unfit_for_path()?)))
+    {
+        return Err(refusal(
+            at_path,
+            RuleProblem::RouteFormatNeverFills {
+                token: token.to_string(),
+                holds,
             },
         ));
     }

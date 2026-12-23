@@ -174,8 +174,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use norn_config::schema::{
-    FillError, FillRefusal, LocalTimestamp, NotALocalTimestamp, PathBindings, Rule, RuleWork,
-    VaultSchema,
+    FillError, FillRefusal, LocalTimestamp, Locale, NotALocalTimestamp, PathBindings, Rule,
+    RuleWork, VaultSchema,
 };
 use norn_wire::{
     AuthoredValue, Captures, Citation, CitedFinding, Confidence, DocumentPath, FindingKind,
@@ -1607,6 +1607,7 @@ fn proposed<'s, T>(
     fill: impl Fn(
         &'s Rule,
         &mut dyn FnMut() -> Result<LocalTimestamp, NotALocalTimestamp>,
+        &mut dyn FnMut() -> Locale,
         &mut PathBindings<'s>,
         &mut RuleWork,
     ) -> Option<Result<T, FillRefusal>>,
@@ -1625,6 +1626,7 @@ fn proposed<'s, T>(
                 clocked = true;
                 repairing.clock.get()
             },
+            &mut || schema.effective_locale(|| repairing.clock.locale()),
             &mut bindings,
             &mut work,
         );
@@ -1671,8 +1673,16 @@ impl Composing<'_> {
             self.document.schema(),
             rules,
             repairing,
-            |rule, clock, bindings, work| {
-                rule.fill_default(self.field, at, repairing.case, clock, bindings, work)
+            |rule, clock, locale, bindings, work| {
+                rule.fill_default(
+                    self.field,
+                    at,
+                    repairing.case,
+                    clock,
+                    locale,
+                    bindings,
+                    work,
+                )
             },
         ) {
             Ok(proposals) => proposals,

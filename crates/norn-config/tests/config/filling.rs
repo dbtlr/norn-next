@@ -314,7 +314,7 @@ creatable:
     let filled = schema
         .creation_rule("task")
         .unwrap()
-        .fill_frontmatter_defaults(&values(&[("project", "Norn Core")]))
+        .fill_frontmatter_defaults(&values(&[("project", "Norn Core")]), &|_| false)
         .unwrap();
     let AuthoredValue::Map(expected) = map(vec![
         ("status", AuthoredValue::string("todo")),
@@ -352,7 +352,7 @@ creatable:
         missing_var
             .creation_rule("task")
             .unwrap()
-            .fill_frontmatter_defaults(&values(&[])),
+            .fill_frontmatter_defaults(&values(&[]), &|_| false),
         Err(FillError::MissingVariable {
             name: "who".to_string()
         })
@@ -361,7 +361,7 @@ creatable:
         task("t/{{seq}}.md")
             .creation_rule("task")
             .unwrap()
-            .fill_frontmatter_defaults(&values(&[])),
+            .fill_frontmatter_defaults(&values(&[]), &|_| false),
         Ok(ValueMap::default())
     );
 
@@ -375,7 +375,7 @@ creatable:
     let fill = || {
         (
             rule.target().fill(&vals),
-            rule.fill_frontmatter_defaults(&vals),
+            rule.fill_frontmatter_defaults(&vals, &|_| false),
             rule.body().map(|b| b.fill(&vals)),
         )
     };
@@ -670,7 +670,7 @@ inbox:
         rule.target().fill(&vals).as_ref().map(DocumentPath::as_str),
         Ok("My Note/2026-10-01t19-00-05-02-00-4.md")
     );
-    let defaults = rule.fill_frontmatter_defaults(&vals).unwrap();
+    let defaults = rule.fill_frontmatter_defaults(&vals, &|_| false).unwrap();
     assert_eq!(
         defaults.entries(),
         [
@@ -794,7 +794,9 @@ creatable:
     assert_eq!(path.as_str(), "tasks/spring-title.md");
     let vals = values(&supplied).titled_by(&path);
     assert_eq!(
-        rule.fill_frontmatter_defaults(&vals).unwrap().entries(),
+        rule.fill_frontmatter_defaults(&vals, &|_| false)
+            .unwrap()
+            .entries(),
         [
             ("id".to_string(), AuthoredValue::string("spring-title")),
             (

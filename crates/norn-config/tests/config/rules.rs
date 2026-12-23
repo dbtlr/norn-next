@@ -858,6 +858,7 @@ fn route_validation_case_weight_and_capture_filling() {
                 path,
                 CaseFold::Exact,
                 &mut || panic!("no clock"),
+                &mut || panic!("no format"),
                 &mut PathBindings::default(),
                 &mut RuleWork::default(),
             )
@@ -1231,6 +1232,7 @@ rules:
                 &frontmatter(entries),
                 path,
                 &mut || unreachable!(),
+                &mut || panic!("no format"),
                 CaseFold::Exact,
                 &mut RuleWork::default(),
             )
@@ -1532,6 +1534,7 @@ fn rule_defaults_and_routes_read_filter_chains() {
                 path,
                 CaseFold::Exact,
                 &mut clock,
+                &mut || panic!("no format"),
                 &mut bindings,
                 &mut work,
             )
@@ -1543,6 +1546,7 @@ fn rule_defaults_and_routes_read_filter_chains() {
             path,
             CaseFold::Exact,
             &mut clock,
+            &mut || panic!("no format"),
             &mut bindings,
             &mut work
         ),
@@ -1553,6 +1557,7 @@ fn rule_defaults_and_routes_read_filter_chains() {
             "2026-05-17-/a.md",
             CaseFold::Exact,
             &mut clock,
+            &mut || panic!("no format"),
             &mut PathBindings::default(),
             &mut work
         ),

@@ -8,6 +8,7 @@ use std::fmt;
 use norn_wire::{AuthoredValue, Captures, CaseFold, ValueMap};
 
 use super::super::VaultSchema;
+use super::super::moment::Locale;
 use super::super::template::{LocalTimestamp, NotALocalTimestamp};
 use super::{FillRefusal, PathBindings, Rule, RuleWork, named, value_in};
 
@@ -195,6 +196,7 @@ impl VaultSchema {
         frontmatter: &ValueMap,
         path: &str,
         clock: &mut dyn FnMut() -> Result<LocalTimestamp, NotALocalTimestamp>,
+        locale: &mut dyn FnMut() -> Locale,
         case: CaseFold,
         work: &mut RuleWork,
     ) -> Result<Vec<(String, AuthoredValue)>, RuleDefaultsRefusal> {
@@ -226,7 +228,7 @@ impl VaultSchema {
                     if default.is_none() || value_in(&composed, field).is_some() {
                         continue;
                     }
-                    let value = fill(rule, field, path, at, case, &mut bindings, work)?;
+                    let value = fill(rule, field, path, at, locale, case, &mut bindings, work)?;
                     propose(proposed.entry(field).or_default(), value, &rule.name);
                 }
             }
@@ -263,7 +265,7 @@ impl VaultSchema {
                         rules: Vec::new(),
                     }]
                 });
-                let proposal = fill(rule, field, path, at, case, &mut bindings, work)?;
+                let proposal = fill(rule, field, path, at, locale, case, &mut bindings, work)?;
                 propose(candidates, proposal, &rule.name);
             }
         }
@@ -300,16 +302,19 @@ impl Reading<'_> {
 /// The default `rule` declares for `field`, filled for a document at `path`
 /// by the one way a rule's default is filled ([`Rule::fill_default`]),
 /// refused as the fixpoint refuses it.
+#[allow(clippy::too_many_arguments)] // One fill's whole context, as `Rule::read` takes it.
 fn fill<'s>(
     rule: &'s Rule,
     field: &str,
     path: &str,
     at: &mut Reading<'_>,
+    locale: &mut dyn FnMut() -> Locale,
     case: CaseFold,
     bindings: &mut PathBindings<'s>,
     work: &mut RuleWork,
 ) -> Result<AuthoredValue, RuleDefaultsRefusal> {
-    rule.fill_default(field, path, case, &mut || at.taken(), bindings, work)
+    let clock = &mut || at.taken();
+    rule.fill_default(field, path, case, clock, locale, bindings, work)
         .expect("the fixpoint fills a field its rule declares a default for")
         .map_err(|refusal| match refusal {
             FillRefusal::AmbiguousCapture { bindings } => RuleDefaultsRefusal::AmbiguousCapture {

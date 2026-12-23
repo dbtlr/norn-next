@@ -1,6 +1,6 @@
 //! The template grammar creation rules and schema rules are written in.
 //!
-//! A template is text with tokens in it, and a token is one of seven values
+//! A template is text with tokens in it, and a token is one of these values
 //! written between `{{` and `}}`:
 //!
 //! - `{{seq}}` — the document's sequence number, a plain integer.
@@ -13,6 +13,12 @@
 //!   local offset: `2026-10-01T19:00:00+02:00`.
 //! - `{{date}}` — the local calendar day of that instant: `2026-10-01`.
 //! - `{{time}}` — the local hour and minute of that instant: `19:00`.
+//! - `{{date:FORMAT}}`, `{{time:FORMAT}}` — that instant as Moment.js writes
+//!   it under `FORMAT` in one locale ([`super::moment`]). The two names mean
+//!   the same: either takes date and time elements. The format runs from the
+//!   first `:` to the first `|` outside a closed `[...]`, or to the token's
+//!   end; every space in it is text but those before a filter's `|`. `}}`
+//!   ends a token wherever it stands, brackets included.
 //! - `{{path.NAME}}` — the path segment a schema rule's `match.path` capture
 //!   `<NAME>` took in the path of the document being filled.
 //!
@@ -31,11 +37,12 @@
 //!   whether or not it is a day the calendar has.
 //!
 //! **The grammar is closed and refused at read.** A token or a filter this
-//! grammar does not name, a variable whose name is not an identifier, and a
-//! `{{` with no `}}` after it are refusals when the schema is read, so a
-//! template that reads is one every fill understands. There is no escape for
-//! a literal `{{`, and no configurable format: a template means one text for
-//! one set of values.
+//! grammar does not name, a variable whose name is not an identifier, an empty
+//! format, a format on `{{now}}`, and a `{{` with no `}}` after it are
+//! refusals when the schema is read, so a template that reads is one every
+//! fill understands. There is no escape for a literal `{{`. Any non-empty text
+//! is a format, as in Moment, so a template means one text for one set of
+//! values and one locale.
 //!
 //! **Parsing is all this module does at schema read.** Where a token may stand
 //! — `{{seq}}` only in a target's file name, `{{title}}` only in a creation
@@ -50,7 +57,8 @@
 //! [`Template::fill`] turns a template into text from a [`TemplateValues`]:
 //! the variables a caller supplied, one [`LocalTimestamp`], the sequence
 //! number where one is allocated, the document's title where its path is
-//! known, and the path captures where a schema rule's match bound them. **The
+//! known, the path captures where a schema rule's match bound them, and the
+//! locale where a format needs one. **The
 //! title is read from the finished path**, so a caller fills the target first
 //! and hands the path back ([`TemplateValues::titled_by`]); the stem is that
 //! path's text, with no case or Unicode change. **A fill reads no clock.** The caller reads
@@ -68,6 +76,8 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
 use norn_wire::PathProblem;
+
+use super::moment::{self, Locale};
 
 /// A template's text, read into the literal runs and tokens it is made of.
 ///
@@ -156,7 +166,28 @@ pub(crate) enum Slot {
     Now,
     Date,
     Time,
+    /// `{{date:FORMAT}}` or `{{time:FORMAT}}`.
+    Clock {
+        name: ClockName,
+        format: String,
+    },
     Path(String),
+}
+
+/// The name a formatted clock token is written by. Both format alike.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClockName {
+    Date,
+    Time,
+}
+
+impl ClockName {
+    const fn as_str(self) -> &'static str {
+        match self {
+            ClockName::Date => "date",
+            ClockName::Time => "time",
+        }
+    }
 }
 
 impl Template {
@@ -218,10 +249,21 @@ impl Template {
     }
 
     /// Whether a token of the template reads the clock: `{{now}}`,
-    /// `{{date}}` or `{{time}}`.
+    /// `{{date}}` or `{{time}}`, formatted or not.
     pub fn reads_clock(&self) -> bool {
+        self.tokens().any(|token| {
+            matches!(
+                token.slot,
+                Slot::Now | Slot::Date | Slot::Time | Slot::Clock { .. }
+            )
+        })
+    }
+
+    /// Whether a token of the template has a format, which is written in a
+    /// locale: its words, its week rule, or the digits it maps.
+    pub fn needs_locale(&self) -> bool {
         self.tokens()
-            .any(|token| matches!(token.slot, Slot::Now | Slot::Date | Slot::Time))
+            .any(|token| matches!(token.slot, Slot::Clock { .. }))
     }
 
     /// How many `{{seq}}` tokens the template holds.
@@ -266,6 +308,26 @@ impl Token {
         matches!(self.slot, Slot::Now | Slot::Time) && !self.filters.contains(&Filter::Slug)
     }
 
+    /// What the format's own text writes that no path can hold, where no
+    /// `slug` takes it out: the `Z` token, whose offset holds `:`, or a
+    /// literal `/`, `\` or `:`. A localized format is the locale's to write,
+    /// so it is judged when it fills.
+    pub(crate) fn format_unfit_for_path(&self) -> Option<char> {
+        let Slot::Clock { format, .. } = &self.slot else {
+            return None;
+        };
+        if self.filters.contains(&Filter::Slug) {
+            return None;
+        }
+        if moment::holds_offset_token(format) {
+            return Some('Z');
+        }
+        let own = moment::own_text(format);
+        ['/', '\\', ':']
+            .into_iter()
+            .find(|character| own.contains(*character))
+    }
+
     /// The value this token fills to under `values`, after its filters.
     pub(crate) fn fill(&self, values: &TemplateValues) -> Result<String, FillError> {
         let value = match &self.slot {
@@ -279,6 +341,11 @@ impl Token {
             Slot::Now => values.clock()?.rfc3339(),
             Slot::Date => values.clock()?.date(),
             Slot::Time => values.clock()?.time(),
+            Slot::Clock { format, .. } => moment::format(
+                format,
+                values.clock()?,
+                values.locale.ok_or(FillError::NoLocale)?,
+            ),
             Slot::Path(name) => values
                 .captures
                 .get(name)
@@ -293,26 +360,48 @@ impl Token {
 
     /// Reads the text between a token's braces.
     fn read(inner: &str) -> Result<Self, TemplateError> {
-        let mut segments = inner.split('|');
-        let mut name = segments.next().expect("splitting yields a segment");
-        let mut filters = Vec::new();
-        let mut segments = segments.peekable();
-        if segments.peek().is_some() {
-            name = name.trim_end_matches(' ');
-        }
-        while let Some(segment) = segments.next() {
-            let mut written = segment.trim_start_matches(' ');
-            // Only a space beside a `|` is ignored, so the last filter keeps
-            // one before the closing braces and is refused for it.
-            if segments.peek().is_some() {
-                written = written.trim_end_matches(' ');
-            }
-            let filter = Filter::named(written).ok_or_else(|| TemplateError::UnknownFilter {
+        if inner.starts_with("now:") {
+            return Err(TemplateError::NowFormat {
                 token: inner.to_string(),
-                filter: written.to_string(),
-            })?;
-            filters.push(filter);
+            });
         }
+        let formatted = [ClockName::Date, ClockName::Time]
+            .into_iter()
+            .find_map(|name| Some((name, inner.strip_prefix(name.as_str())?.strip_prefix(':')?)));
+        if let Some((name, rest)) = formatted {
+            let (mut format, chain) = match moment::format_end(rest) {
+                Some(bar) => (&rest[..bar], Some(&rest[bar + 1..])),
+                None => (rest, None),
+            };
+            if chain.is_some() {
+                format = format.trim_end_matches(' ');
+            }
+            if format.is_empty() {
+                return Err(TemplateError::EmptyFormat {
+                    token: inner.to_string(),
+                });
+            }
+            let slot = Slot::Clock {
+                name,
+                format: format.to_string(),
+            };
+            let filters = match chain {
+                Some(chain) => Token::read_filters(inner, chain)?,
+                None => Vec::new(),
+            };
+            return Ok(Token { slot, filters });
+        }
+        let (mut name, chain) = match inner.split_once('|') {
+            Some((name, chain)) => (name, Some(chain)),
+            None => (inner, None),
+        };
+        let filters = match chain {
+            Some(chain) => {
+                name = name.trim_end_matches(' ');
+                Token::read_filters(inner, chain)?
+            }
+            None => Vec::new(),
+        };
         let slot = match name {
             "seq" => Slot::Seq,
             "title" => Slot::Title,
@@ -341,10 +430,32 @@ impl Token {
         };
         Ok(Token { slot, filters })
     }
+
+    /// The filters of `chain`, the text after the first `|` of the token
+    /// `inner`.
+    fn read_filters(inner: &str, chain: &str) -> Result<Vec<Filter>, TemplateError> {
+        let mut filters = Vec::new();
+        let mut segments = chain.split('|').peekable();
+        while let Some(segment) = segments.next() {
+            let mut written = segment.trim_start_matches(' ');
+            // Only a space beside a `|` is ignored, so the last filter keeps
+            // one before the closing braces and is refused for it.
+            if segments.peek().is_some() {
+                written = written.trim_end_matches(' ');
+            }
+            let filter = Filter::named(written).ok_or_else(|| TemplateError::UnknownFilter {
+                token: inner.to_string(),
+                filter: written.to_string(),
+            })?;
+            filters.push(filter);
+        }
+        Ok(filters)
+    }
 }
 
-/// The token between its braces, its whole filter chain with it and no spaces:
-/// `var.title|strip_date_prefix|titlecase`.
+/// The token between its braces, its format and whole filter chain with it and
+/// no spaces around a `|`: `var.title|strip_date_prefix|titlecase`,
+/// `date:MMMM YYYY|lower`.
 impl fmt::Display for Token {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.slot {
@@ -354,6 +465,7 @@ impl fmt::Display for Token {
             Slot::Now => formatter.write_str("now")?,
             Slot::Date => formatter.write_str("date")?,
             Slot::Time => formatter.write_str("time")?,
+            Slot::Clock { name, format } => write!(formatter, "{}:{format}", name.as_str())?,
             Slot::Path(name) => write!(formatter, "path.{name}")?,
         }
         for filter in &self.filters {
@@ -452,7 +564,7 @@ pub(crate) fn is_identifier(name: &str) -> bool {
 }
 
 /// One clock reading in the local zone: the calendar day, the time to the
-/// second, and the offset from UTC that zone stood at.
+/// millisecond, and the offset from UTC that zone stood at.
 ///
 /// It is a reading, not a clock. The host reads the clock once for a request
 /// and builds one of these; every template a plan fills, and every `today` the
@@ -460,9 +572,13 @@ pub(crate) fn is_identifier(name: &str) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalTimestamp {
     day: CalendarDay,
+    year: u16,
+    month: u8,
+    day_of_month: u8,
     hour: u8,
     minute: u8,
     second: u8,
+    millisecond: u16,
     offset_minutes: i16,
 }
 
@@ -481,6 +597,7 @@ impl LocalTimestamp {
         second: u8,
         offset_minutes: i16,
     ) -> Result<Self, NotALocalTimestamp> {
+        let day_of_month = day;
         let day = CalendarDay::new(year.into(), month.into(), day.into());
         let in_clock = hour < 24 && minute < 60 && second < 60;
         let in_offset = offset_minutes.unsigned_abs() < 24 * 60;
@@ -489,11 +606,46 @@ impl LocalTimestamp {
         };
         Ok(LocalTimestamp {
             day,
+            year: u16::try_from(year).map_err(|_| NotALocalTimestamp)?,
+            month,
+            day_of_month,
             hour,
             minute,
             second,
+            millisecond: 0,
             offset_minutes,
         })
+    }
+
+    /// The same reading, `millisecond` into its second; a reading is made at
+    /// none. A millisecond past 999 is refused.
+    pub fn with_millisecond(self, millisecond: u16) -> Result<Self, NotALocalTimestamp> {
+        if millisecond > 999 {
+            return Err(NotALocalTimestamp);
+        }
+        Ok(LocalTimestamp {
+            millisecond,
+            ..self
+        })
+    }
+
+    /// The year, month and day of the month.
+    pub(super) fn parts(self) -> (i32, i32, i32) {
+        (
+            self.year.into(),
+            self.month.into(),
+            self.day_of_month.into(),
+        )
+    }
+
+    /// The hour, minute, second and millisecond.
+    pub(super) fn clock_parts(self) -> (u8, u8, u8, u16) {
+        (self.hour, self.minute, self.second, self.millisecond)
+    }
+
+    /// The offset in minutes east of UTC.
+    pub(super) fn offset_minutes(self) -> i16 {
+        self.offset_minutes
     }
 
     /// The calendar day in the local zone.
@@ -545,8 +697,8 @@ impl std::error::Error for NotALocalTimestamp {}
 
 /// What a template is filled from: the variables a caller supplied, one
 /// clock reading, the sequence number where one is allocated, the title of a
-/// document whose path is known, and the path captures where a schema rule's
-/// match bound them.
+/// document whose path is known, the path captures where a schema rule's
+/// match bound them, and the locale a format is written in.
 #[derive(Clone, Debug)]
 pub struct TemplateValues {
     variables: BTreeMap<String, String>,
@@ -554,6 +706,7 @@ pub struct TemplateValues {
     seq: Option<u64>,
     title: Option<String>,
     captures: Captures,
+    locale: Option<Locale>,
 }
 
 impl TemplateValues {
@@ -566,14 +719,23 @@ impl TemplateValues {
     /// `variables` by name, read at `at` — `None` for values a template
     /// reading no clock token is filled from — with no sequence number and no
     /// title.
-    pub(crate) fn reading(variables: BTreeMap<String, String>, at: Option<LocalTimestamp>) -> Self {
+    pub fn reading(variables: BTreeMap<String, String>, at: Option<LocalTimestamp>) -> Self {
         TemplateValues {
             variables,
             at,
             seq: None,
             title: None,
             captures: Captures::default(),
+            locale: None,
         }
+    }
+
+    /// The same values, with formats written in `locale`: the plan's one
+    /// effective locale.
+    #[must_use]
+    pub fn with_locale(mut self, locale: Locale) -> Self {
+        self.locale = Some(locale);
+        self
     }
 
     /// The clock reading, or why a clock token cannot fill.
@@ -631,6 +793,10 @@ pub enum FillError {
     /// supplied. A clock reading is supplied wherever a template reading
     /// the clock is filled, so this is a caller that did not supply one.
     NoClock,
+    /// A formatted clock token is filled with no locale supplied. A locale is
+    /// supplied wherever a template with a format is filled, so this is a
+    /// caller that did not supply one.
+    NoLocale,
     /// A token reads a path capture no value is supplied for. A schema read
     /// already holds every capture a rule's template reads to one its own
     /// `match.path` binds, so this is a caller that did not supply the
@@ -689,6 +855,9 @@ impl fmt::Display for FillError {
             FillError::NoClock => {
                 formatter.write_str("a clock token is filled with no clock reading")
             }
+            FillError::NoLocale => {
+                formatter.write_str("a formatted clock token is filled with no locale")
+            }
             FillError::MissingCapture { name } => {
                 write!(
                     formatter,
@@ -746,6 +915,16 @@ pub enum TemplateError {
         /// the bar; empty where none is written.
         filter: String,
     },
+    /// `{{date:}}` or `{{time:}}`, a format with nothing in it.
+    EmptyFormat {
+        /// The text between the braces.
+        token: String,
+    },
+    /// `{{now:...}}`, which takes no format.
+    NowFormat {
+        /// The text between the braces.
+        token: String,
+    },
     /// `{{var.NAME}}` with a name that is not an identifier.
     VariableName {
         /// The name, as written.
@@ -783,6 +962,14 @@ impl fmt::Display for TemplateError {
                     .collect();
                 write!(formatter, "; the filters are {}", filters.join(", "))
             }
+            TemplateError::EmptyFormat { token } => write!(
+                formatter,
+                "holds `{{{{{token}}}}}`, whose format is empty; write one, such as `{{{{date:YYYY-MM}}}}`, or leave the `:` out"
+            ),
+            TemplateError::NowFormat { token } => write!(
+                formatter,
+                "holds `{{{{{token}}}}}`, and `{{{{now}}}}` takes no format; `{{{{date:FORMAT}}}}` writes the same instant under one"
+            ),
             TemplateError::VariableName { name } => write!(
                 formatter,
                 "names the variable `{name}`, and a variable's name is an ASCII letter or `_` followed by letters, digits, `_` or `-`"

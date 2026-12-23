@@ -1180,7 +1180,8 @@ where
         // the selection's `today` on a first page. A continuation selects by
         // the day its cursor recorded.
         let clock = || self.ops().local_now();
-        let reading = OneReading::of(&clock);
+        let locale = || self.ops().local_locale();
+        let reading = OneReading::new(&clock, &locale);
         let dated = self.dated_by(params, &reading)?;
         let params = dated.params.as_ref();
         self.planning_on_hold(name, params.vault.clone(), |ground, snapshot, refused| {
@@ -1333,6 +1334,7 @@ where
     /// the gate is given back, as an apply's planning asks it.
     pub(crate) fn preview(&self, name: &VaultName, plan: PlanDocument) -> ApplyAnswer {
         let clock = || self.ops().local_now();
+        let locale = || self.ops().local_locale();
         let (reading, report) =
             self.planning_on_hold(name, plan.vault().clone(), |ground, snapshot, answered| {
                 match plan {
@@ -1341,9 +1343,14 @@ where
                     // the plan it answers goes through the same checks a
                     // resolved plan's does.
                     PlanDocument::Operations(authored) => {
-                        let resolution =
-                            resolve_on(authored, ground, name, snapshot, &OneReading::of(&clock))
-                                .map_err(answered)?;
+                        let resolution = resolve_on(
+                            authored,
+                            ground,
+                            name,
+                            snapshot,
+                            &OneReading::new(&clock, &locale),
+                        )
+                        .map_err(answered)?;
                         let resolution = fully_resolved(resolution)?;
                         preview_resolved(
                             resolution.plan,

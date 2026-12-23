@@ -11,7 +11,7 @@
 
 use jiff::Timestamp;
 use jiff::tz::{Offset, TimeZone};
-use norn_config::schema::{LocalTimestamp, NotALocalTimestamp};
+use norn_config::schema::{LocalTimestamp, Locale, NotALocalTimestamp};
 
 /// Now, in the system's time zone, or the refusal of a system clock set
 /// outside the years 0 to 9999, which `{{date}}` cannot write.
@@ -26,8 +26,9 @@ use norn_config::schema::{LocalTimestamp, NotALocalTimestamp};
 /// repair whose filters ask for `today` on their first page
 /// ([`crate::today`]), and a plan whose `where` targets ask for it or whose
 /// creations or repairs fill from it. The planner's expansion of each creation (`crate::planner::rule`) reads
-/// it the first time a creation by rule, or a rule default reading a clock
-/// token that is proposed for a field or compared with a filled value, asks,
+/// it the first time a creation by rule whose templates read a clock token, or
+/// a rule default reading one that is proposed for a field or compared with a
+/// filled value, asks,
 /// and a repair (`crate::planner::repair`) the first time a rule default or a
 /// route it fills reads a clock token; every template, default and route of
 /// the plan fills from that one reading ([`OneReading`]).
@@ -85,18 +86,49 @@ pub(crate) fn cannot_fill(named: &str) -> String {
 /// clock — a filter's `today`, a repair's rule defaults and the creations a
 /// plan expands — reads the same instant, and a request nothing of which asks
 /// takes none.
+///
+/// **The host's locale is read the same way** ([`crate::locale`]): the first
+/// time a format of a schema naming no `locale` is filled, and never for a
+/// plan with none, so one plan writes every format in one locale.
 pub(crate) struct OneReading<'c> {
     clock: &'c dyn Fn() -> Result<LocalTimestamp, NotALocalTimestamp>,
     read: std::cell::Cell<Option<Result<LocalTimestamp, NotALocalTimestamp>>>,
+    locale: &'c dyn Fn() -> Locale,
+    read_locale: std::cell::Cell<Option<Locale>>,
 }
 
 impl<'c> OneReading<'c> {
-    /// A reading not yet taken from `clock`.
-    pub(crate) fn of(clock: &'c dyn Fn() -> Result<LocalTimestamp, NotALocalTimestamp>) -> Self {
+    /// A reading not yet taken from `clock`, and a locale not yet taken from
+    /// `locale`.
+    pub(crate) fn new(
+        clock: &'c dyn Fn() -> Result<LocalTimestamp, NotALocalTimestamp>,
+        locale: &'c dyn Fn() -> Locale,
+    ) -> Self {
         OneReading {
             clock,
             read: std::cell::Cell::new(None),
+            locale,
+            read_locale: std::cell::Cell::new(None),
         }
+    }
+
+    /// A reading from `clock` for a case whose plan writes no format: reading
+    /// the locale fails it.
+    #[cfg(test)]
+    pub(crate) fn of(clock: &'c dyn Fn() -> Result<LocalTimestamp, NotALocalTimestamp>) -> Self {
+        OneReading::new(clock, &|| {
+            panic!("a plan writing no format read the locale")
+        })
+    }
+
+    /// The host's locale, read now where it is not yet.
+    pub(crate) fn locale(&self) -> Locale {
+        if let Some(read) = self.read_locale.get() {
+            return read;
+        }
+        let read = (self.locale)();
+        self.read_locale.set(Some(read));
+        read
     }
 
     /// The reading, taken now where none is yet.
@@ -132,6 +164,7 @@ fn reading(instant: Timestamp, zone: &TimeZone) -> Result<LocalTimestamp, NotALo
     let at_minutes = Offset::from_seconds(stated * 60).map_err(|_| NotALocalTimestamp)?;
     let local = instant.to_zoned(TimeZone::fixed(at_minutes));
     let part = |value: i8| u8::try_from(value).map_err(|_| NotALocalTimestamp);
+    let millisecond = u16::try_from(local.millisecond()).map_err(|_| NotALocalTimestamp)?;
     LocalTimestamp::new(
         local.year().into(),
         part(local.month())?,
@@ -140,7 +173,8 @@ fn reading(instant: Timestamp, zone: &TimeZone) -> Result<LocalTimestamp, NotALo
         part(local.minute())?,
         part(local.second())?,
         offset_minutes,
-    )
+    )?
+    .with_millisecond(millisecond)
 }
 
 #[cfg(test)]

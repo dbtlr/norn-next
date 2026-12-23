@@ -231,7 +231,8 @@ impl<O: EntryOps> Host<O> {
         params: &'p P,
     ) -> Result<Dated<'p, P>, ErrorEnvelope> {
         let clock = || self.ops().local_now();
-        self.dated_by(params, &OneReading::of(&clock))
+        let locale = || self.ops().local_locale();
+        self.dated_by(params, &OneReading::new(&clock, &locale))
     }
 
     /// [`dated`] off `clock`, a reading the request's other work shares.

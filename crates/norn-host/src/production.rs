@@ -374,6 +374,9 @@ pub struct ProductionEntryOps {
     /// The clock a case set in place of the machine's.
     #[cfg(any(test, feature = "induced-failure"))]
     set_clock: Option<crate::clock::SetClock>,
+    /// The locale a case set in place of the machine's.
+    #[cfg(any(test, feature = "induced-failure"))]
+    set_locale: Option<crate::locale::SetLocale>,
 }
 
 /// The build identity a host is given where its composition names none: the
@@ -929,6 +932,8 @@ impl ProductionEntryOps {
             interrupt_before_activation: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "induced-failure"))]
             set_clock: None,
+            #[cfg(any(test, feature = "induced-failure"))]
+            set_locale: None,
         }
     }
 
@@ -938,6 +943,15 @@ impl ProductionEntryOps {
     #[must_use]
     pub fn with_clock(mut self, clock: crate::clock::SetClock) -> Self {
         self.set_clock = Some(clock);
+        self
+    }
+
+    /// Read the host's locale off `locale` rather than the machine's, so a
+    /// case can stand a host in a language and change it.
+    #[cfg(any(test, feature = "induced-failure"))]
+    #[must_use]
+    pub fn with_locale(mut self, locale: crate::locale::SetLocale) -> Self {
+        self.set_locale = Some(locale);
         self
     }
 
@@ -2960,6 +2974,7 @@ impl EntryOps for ProductionEntryOps {
         }
         rolling::controls_changed(attachment)?;
         let clock = || self.local_now();
+        let locale = || self.local_locale();
         let ended = apply_over(
             name,
             attachment,
@@ -2967,7 +2982,7 @@ impl EntryOps for ProductionEntryOps {
             progress,
             reporter,
             &self.evidence,
-            &OneReading::of(&clock),
+            &OneReading::new(&clock, &locale),
         );
         // Any answered apply may have committed lane-1 work: publication,
         // or confirmation of another writer's completed targets, even when
@@ -3132,6 +3147,14 @@ impl EntryOps for ProductionEntryOps {
         match &self.set_clock {
             Some(clock) => Ok(clock.read()),
             None => crate::clock::local_now(),
+        }
+    }
+
+    #[cfg(any(test, feature = "induced-failure"))]
+    fn local_locale(&self) -> norn_config::schema::Locale {
+        match &self.set_locale {
+            Some(locale) => locale.read(),
+            None => crate::locale::host_locale(),
         }
     }
 

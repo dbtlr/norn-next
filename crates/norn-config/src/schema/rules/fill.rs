@@ -12,6 +12,7 @@ use std::fmt;
 
 use norn_wire::{AuthoredValue, Binding, Captures, CaseFold};
 
+use super::super::moment::Locale;
 use super::super::template::{FillError, LocalTimestamp, NotALocalTimestamp};
 use super::{Rule, RuleWork};
 
@@ -34,8 +35,8 @@ pub enum FillRefusal {
     },
     /// It reads the clock, which gives no reading a template can fill.
     NoClockReading(NotALocalTimestamp),
-    /// It fills to no value: a route's capture that cannot stand in a path
-    /// segment ([`FillError::UnsafeValue`]). Schema read holds a default's
+    /// It fills to no value: a route's capture or localized format that cannot
+    /// stand in a path segment ([`FillError::UnsafeValue`]). Schema read holds a default's
     /// tokens to the clock's and its own rule's captures, so a default never
     /// fills to none.
     Unfillable(FillError),
@@ -76,7 +77,8 @@ impl Rule {
     ///
     /// A `{{path.<name>}}` is read from what the rule's own `match.path` binds
     /// in `path` (its letters compared as `case` says), a clock token from
-    /// `clock`, which is called only for a default reading one. The clock is
+    /// `clock`, which is called only for a default reading one, and a format's
+    /// locale from `locale`, called only for a default with one. The clock is
     /// asked before the path is bound, so a clock giving no reading refuses
     /// the default even where its capture is bound several ways.
     ///
@@ -87,16 +89,19 @@ impl Rule {
     /// Read by the defaults fixpoint ([`VaultSchema::fill_rule_defaults`](crate::schema::VaultSchema::fill_rule_defaults))
     /// and by repair's declared fix (`norn-host`'s `planner::repair::declared`),
     /// which fills one selected field's default the same way.
+    #[allow(clippy::too_many_arguments)] // One fill's whole context, as `Rule::read` takes it.
     pub fn fill_default<'s>(
         &'s self,
         field: &str,
         path: &str,
         case: CaseFold,
         clock: &mut dyn FnMut() -> Result<LocalTimestamp, NotALocalTimestamp>,
+        locale: &mut dyn FnMut() -> Locale,
         bindings: &mut PathBindings<'s>,
         work: &mut RuleWork,
     ) -> Option<Result<AuthoredValue, FillRefusal>> {
         let default = self.required.get(field)?.as_ref()?;
+        let locale = default.needs_locale().then(locale);
         Some(
             self.read(
                 default.reads_clock(),
@@ -107,7 +112,11 @@ impl Rule {
                 bindings,
                 work,
             )
-            .and_then(|(at, captures)| default.fill(at, captures).map_err(FillRefusal::Unfillable)),
+            .and_then(|(at, captures)| {
+                default
+                    .fill(at, locale, captures)
+                    .map_err(FillRefusal::Unfillable)
+            }),
         )
     }
 
@@ -123,15 +132,18 @@ impl Rule {
     /// Read by repair's routes (`norn-host`'s
     /// `planner::repair::declared::routes`), which move a misplaced document
     /// into the folder this fills, the document's file name after it.
+    #[allow(clippy::too_many_arguments)] // One fill's whole context, as `Rule::read` takes it.
     pub fn fill_route<'s>(
         &'s self,
         path: &str,
         case: CaseFold,
         clock: &mut dyn FnMut() -> Result<LocalTimestamp, NotALocalTimestamp>,
+        locale: &mut dyn FnMut() -> Locale,
         bindings: &mut PathBindings<'s>,
         work: &mut RuleWork,
     ) -> Option<Result<String, FillRefusal>> {
         let route = self.allowed_paths.as_ref()?.route.as_ref()?;
+        let locale = route.needs_locale().then(locale);
         Some(
             self.read(
                 route.reads_clock(),
@@ -142,7 +154,11 @@ impl Rule {
                 bindings,
                 work,
             )
-            .and_then(|(at, captures)| route.fill(at, captures).map_err(FillRefusal::Unfillable)),
+            .and_then(|(at, captures)| {
+                route
+                    .fill(at, locale, captures)
+                    .map_err(FillRefusal::Unfillable)
+            }),
         )
     }
 

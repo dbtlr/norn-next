@@ -91,5 +91,7 @@ test-support = []
 # architecture gate reads and discards them.
 [dev-dependencies]
 norn-config = { path = ".", features = ["test-support"] }
+# Reads the formatter's known answers.
+serde_json = { workspace = true }
 norn-testkit = { path = "../norn-testkit", features = ["store-induced-failure"] }
 norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }
