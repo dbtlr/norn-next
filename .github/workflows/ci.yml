@@ -71,8 +71,9 @@ jobs:
   # `build and test (norn-host and norn-testkit)` is a required check in the `main` ruleset,
   # and the name predates the job's current packages: norn-host is tested in
   # `host-functional` below, once, with `induced-failure` on. The named packages and
-  # catch-all exclusions must match exactly. Each package's ordinary tests and
-  # doctests run in exactly one PR job; new crates join the catch-all automatically.
+  # catch-all exclusions must match exactly, so exactly one PR job holds each
+  # package's whole suite; new crates join the catch-all automatically. Focused
+  # steps in other jobs rerun some targets with more features.
   # norn-serve runs here beside norn-testkit. Its dev-dependencies on
   # norn-workspace-hack (with `unify`), norn-config (`test-support`), norn-fs
   # (`test-support`, `induced-failure`), and norn-store (`induced-failure`)
@@ -147,10 +148,6 @@ jobs:
         run: cargo clippy --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace --all-targets --features norn/counters -- -D warnings
       - name: Counters route unit tests
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-serve --features counters --lib -- --exact http::tests::the_counters_route_answers_the_token_counters_behind_the_bearer http::tests::the_counters_route_answers_the_runtimes_alive_tasks http::tests::wire::every_wire_answer_carries_the_host_time_under_the_counters_feature
-      - name: Wire counter bars
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters --test serve_wire
-      - name: MCP counter bars
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters --test serve_mcp
       # rustdoc is its own compiler pass: a public doc that links a private
       # item, or an intra-doc link that resolves to nothing, is a warning only
       # this pass sees, and no lint above reads it. Denied here so the doc
@@ -160,13 +157,15 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-  # Four crates declare an `induced-failure` feature, and the workspace test
-  # in the build job reaches three of them. norn-fs and norn-store each turn
+  # The workspace test in the build job turns `induced-failure` on in three of
+  # the six crates that declare it. norn-fs and norn-store each turn
   # their own on through a self dev-dependency, and norn-store forwards it to
   # norn-db, so their lockdown and environment suites already run there.
   # norn-host needs an explicit feature selection: it compiles the fault-seam
   # targets and exposes the accounts ordinary churn and rolling-heal cases
-  # assert over. Without it, those files or assertions would be absent.
+  # assert over. Without it, those files or assertions would be absent. norn
+  # needs one too, and reaches norn-serve's and norn-host's through its own: the
+  # steps after the host suite run its gated cases.
   #
   # This is the only PR job that runs norn-host's ordinary tests and doctests.
   # Every case the feature-off run executes also runs here (2,197 cases in both,
@@ -215,18 +214,32 @@ jobs:
       - name: Host functional suite
         run: .github/scripts/flake-tripwire.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-host --features induced-failure
       # The drain cases that hold a real `norn serve`'s apply at a write stage
-      # arm norn-fs's write seam, which only `norn`'s `induced-failure`
-      # feature compiles into the binary; without it they compile to nothing.
+      # arm norn-fs's write seam from the environment. `norn`'s
+      # `induced-failure` feature compiles them; without it they compile to
+      # nothing.
       # `norn-workspace-hack` and aligned dev-dependencies keep `-p norn` on
       # the same dependency feature set as `-p norn-host` above, so this step
       # reuses `norn-host`'s target-side units (`rusqlite` through `norn-host`)
       # and compiles only what `norn` adds to the graph (`norn-mcp`,
       # `norn-client`, `norn-console`, their third-party dependencies and
       # host-side build copies, plus `norn-serve` and `norn`). The rest of the
-      # package's tests run in the build job; `test-suite.sh` rejects a
+      # `serve` target runs in the build job; `test-suite.sh` rejects a
       # selection that executes no case.
       - name: Drain holds on a real host
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features induced-failure --test serve -- --exact serve_drain::sigterm_during_publication_answers_the_apply_unknown_with_its_plan serve_drain::sigterm_before_publication_answers_the_apply_not_run
+      # The wire and MCP suites gate their counter bars on `counters` and their
+      # lost-answer, interrupted-write and recovery cases on `induced-failure`.
+      # With both on, each suite runs every case it holds, so a case gated on
+      # either feature cannot sit in a target no lane runs in full. The
+      # default-feature run of both suites is in the build job.
+      - name: Wire suite with counters and faults
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters,induced-failure --test serve_wire
+      - name: MCP suite with counters and faults
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters,induced-failure --test serve_mcp
+      # The soak target compiles only with both features on, and serve-soak.yml
+      # adopts its ignored case alone. Its ordinary case runs here.
+      - name: Soak target's ordinary cases
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters,induced-failure --test serve_soak
 
   # A targeted second-architecture gate. The three Linux test jobs above cover
   # the full workspace on x86_64; this job holds contracts whose answers can
