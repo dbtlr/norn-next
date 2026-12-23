@@ -43,7 +43,10 @@ affecting `cargo build --workspace` or shipped libraries, while aligned
 dev-dependencies (`norn-config/test-support`, `norn-fs/{induced-failure,test-support}`,
 and `norn-testkit/store-induced-failure`) align the internal dev features. The
 host functional job runs `norn-host` with `induced-failure` enabled, plus the
-focused `norn` drain-hold cases.
+focused `norn` drain-hold cases and every ordinary case of three `norn` targets,
+`serve_wire`, `serve_mcp` and `serve_soak`, with `counters,induced-failure`. A
+`norn` case gated on `induced-failure` in any other target needs its own step
+there: the build job compiles it to nothing.
 
 The four Linux build, lint and test PR jobs (`build`, `build-host`, `lint`, and
 `host-functional`) build the bundled SQLite (`libsqlite3-sys`) at opt-level 3 by
@@ -88,8 +91,8 @@ its build receipts.
 |---|---|
 | Build and test | Default tests and doctests except norn-host, norn-testkit and norn-serve, followed by shipped-graph `cargo build --workspace` (SQLite opt-level 3, line-tables-only, mold) |
 | Build and test (norn-host and norn-testkit) | Default norn-testkit and norn-serve tests and doctests (SQLite opt-level 3, line-tables-only, mold) |
-| Lint and document | Format, clippy across default/shipped/induced-failure/counters contexts, performance-harness, release-driver (including the release evidence verifier) and dogfood-sampler unit tests, wire/MCP counter bars and counters-route unit tests, denied-warning rustdoc (SQLite opt-level 3, line-tables-only, mold) |
-| Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness and drain holds (SQLite opt-level 3, line-tables-only, mold) |
+| Lint and document | Format, clippy across default/shipped/induced-failure/counters contexts, performance-harness, release-driver (including the release evidence verifier) and dogfood-sampler unit tests, counters-route unit tests, denied-warning rustdoc (SQLite opt-level 3, line-tables-only, mold) |
+| Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness, plus `norn`'s drain holds and its wire, MCP and ordinary soak-target cases with `counters,induced-failure` (SQLite opt-level 3, line-tables-only, mold) |
 | macOS platform | Embedding determinism, filesystem contracts, release authentication (the norn-trust suite beside the bootstrap verifier), measuring launcher, early reads, provisional registration, Obsidian parity, exact case-rename and unreadable-document/subtree cases, BSD port probe, folding-root spelling bar (line-tables-only via `RUSTFLAGS`) |
 | Architecture | Actionlint and the workspace architecture boundary gate |
 

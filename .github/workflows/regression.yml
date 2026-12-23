@@ -87,12 +87,15 @@ jobs:
       - name: Counters route unit tests
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn-serve --features counters --lib -- --exact http::tests::the_counters_route_answers_the_token_counters_behind_the_bearer http::tests::the_counters_route_answers_the_runtimes_alive_tasks http::tests::wire::every_wire_answer_carries_the_host_time_under_the_counters_feature
-      - name: Wire counter bars
+      - name: Wire suite with counters and faults
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn --features counters --test serve_wire
-      - name: MCP counter bars
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn --features counters,induced-failure --test serve_wire
+      - name: MCP suite with counters and faults
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn --features counters --test serve_mcp
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn --features counters,induced-failure --test serve_mcp
+      - name: Soak target's ordinary cases
+        if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --no-fail-fast -p norn --features counters,induced-failure --test serve_soak
       - name: Document
         if: ${{ !cancelled() && steps.identity.outcome == 'success' }}
         run: cargo doc --locked --workspace --no-deps --document-private-items

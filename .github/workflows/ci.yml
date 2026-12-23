@@ -147,10 +147,6 @@ jobs:
         run: cargo clippy --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 --workspace --all-targets --features norn/counters -- -D warnings
       - name: Counters route unit tests
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-serve --features counters --lib -- --exact http::tests::the_counters_route_answers_the_token_counters_behind_the_bearer http::tests::the_counters_route_answers_the_runtimes_alive_tasks http::tests::wire::every_wire_answer_carries_the_host_time_under_the_counters_feature
-      - name: Wire counter bars
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters --test serve_wire
-      - name: MCP counter bars
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters --test serve_mcp
       # rustdoc is its own compiler pass: a public doc that links a private
       # item, or an intra-doc link that resolves to nothing, is a warning only
       # this pass sees, and no lint above reads it. Denied here so the doc
@@ -223,10 +219,23 @@ jobs:
       # and compiles only what `norn` adds to the graph (`norn-mcp`,
       # `norn-client`, `norn-console`, their third-party dependencies and
       # host-side build copies, plus `norn-serve` and `norn`). The rest of the
-      # package's tests run in the build job; `test-suite.sh` rejects a
+      # `serve` target runs in the build job; `test-suite.sh` rejects a
       # selection that executes no case.
       - name: Drain holds on a real host
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features induced-failure --test serve -- --exact serve_drain::sigterm_during_publication_answers_the_apply_unknown_with_its_plan serve_drain::sigterm_before_publication_answers_the_apply_not_run
+      # The wire and MCP suites gate their counter bars on `counters` and their
+      # lost-answer, interrupted-write and recovery cases on `induced-failure`.
+      # With both on, each suite runs every case it holds, so a case gated on
+      # either feature cannot sit in a target no lane runs in full. The
+      # default-feature run of both suites is in the build job.
+      - name: Wire suite with counters and faults
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters,induced-failure --test serve_wire
+      - name: MCP suite with counters and faults
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters,induced-failure --test serve_mcp
+      # The soak target compiles only with both features on, and serve-soak.yml
+      # adopts its ignored case alone. Its ordinary case runs here.
+      - name: Soak target's ordinary cases
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters,induced-failure --test serve_soak
 
   # A targeted second-architecture gate. The three Linux test jobs above cover
   # the full workspace on x86_64; this job holds contracts whose answers can
