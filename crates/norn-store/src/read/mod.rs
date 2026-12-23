@@ -41,8 +41,8 @@ pub use stems::{SimilarStems, SimilarStemsPlan, SimilarStemsWork, StemCandidate,
 
 use norn_wire::{
     AnswerShape, CandidateHead, CollectionSelector, Cursor, CursorOrderChanged, Direction,
-    GroupKey, Hint, MAX_TARGETS, OrderPair, PagedRows, RequestPart, ResolutionTarget, Rung,
-    RungSet, Sort, SortKey,
+    GroupKey, Hint, MAX_SECTIONS, MAX_TARGETS, OrderPair, PagedRows, RequestPart, ResolutionTarget,
+    Rung, RungSet, Sort, SortKey,
 };
 
 use crate::count::CountStatement;
@@ -112,6 +112,8 @@ pub enum ReadBound {
     SummaryGroups { keys: usize, limit: usize },
     /// The targets a get lists: `1..=`[`MAX_TARGETS`].
     Targets,
+    /// The sections a get names: at most [`MAX_SECTIONS`].
+    Sections,
 }
 
 impl ReadBound {
@@ -121,6 +123,7 @@ impl ReadBound {
             ReadBound::PageRows | ReadBound::SummaryGroups { .. } => MAX_PAGE,
             ReadBound::MembershipValues { .. } => IN_VALUES_CEILING,
             ReadBound::Targets => MAX_TARGETS,
+            ReadBound::Sections => MAX_SECTIONS,
         }
     }
 }
@@ -432,7 +435,7 @@ pub enum PageRefusal {
     /// A count the request names is outside the range `bound` holds it to:
     /// `given` rows for a page, `given` values for the membership part on the
     /// key the bound names, `given` groups over a summary's keys, or `given`
-    /// targets of a get.
+    /// targets or sections of a get.
     OutOfBound { bound: ReadBound, given: usize },
     /// The request carries a part this build of the store does not know:
     /// `part` is [`RequestPart::Unknown`], naming it in words.
@@ -448,7 +451,8 @@ pub enum PageRefusal {
     /// The request carries `part`, which the answer it asks for — `answer` —
     /// does not take: an anchor or a column on a collection page, a column on
     /// a section or a block, a cursor or a limit on anything but a collection
-    /// page, or a collection beside a list of targets.
+    /// page, a collection beside a list of targets, or `sections` beside an
+    /// anchored target or a collection.
     PartNotTaken {
         part: RequestPart,
         answer: AnswerShape,
@@ -539,6 +543,11 @@ impl std::fmt::Display for PageRefusal {
                     "a get lists 1 to {} targets, and {given} were named",
                     bound.ceiling()
                 ),
+                ReadBound::Sections => write!(
+                    formatter,
+                    "a get names at most {} sections, and {given} were named",
+                    bound.ceiling()
+                ),
             },
             PageRefusal::UnknownPart { part } => {
                 write!(formatter, "this store does not know {}", part_named(part))
@@ -624,6 +633,7 @@ fn part_named(part: &RequestPart) -> &str {
         RequestPart::Cursor => "a cursor",
         RequestPart::Limit => "a limit",
         RequestPart::Collection => "a collection",
+        RequestPart::Section => "a named section",
         RequestPart::Unknown { name, .. } => name,
         _ => "a part",
     }
@@ -638,6 +648,7 @@ fn part_noun(part: &RequestPart) -> &str {
         RequestPart::Cursor => "cursor",
         RequestPart::Limit => "limit",
         RequestPart::Collection => "collection",
+        RequestPart::Section => "named section",
         RequestPart::Unknown { name, .. } => name,
         _ => "part",
     }

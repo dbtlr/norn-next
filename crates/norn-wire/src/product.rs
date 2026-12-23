@@ -135,6 +135,19 @@ pub enum Unsatisfied {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<ResolutionTarget>,
     },
+    /// The request asked for a section by name, and several headings of the
+    /// document match it.
+    #[non_exhaustive]
+    AmbiguousSection {
+        /// The section the request named.
+        section: String,
+        /// How many headings match it.
+        total: u64,
+        /// The target that named the document, where the request listed
+        /// `targets`. Absent where the request names one document.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<ResolutionTarget>,
+    },
     /// The request asked for a block the document does not define.
     #[non_exhaustive]
     MissingBlock {
@@ -263,6 +276,15 @@ impl Unsatisfied {
         }
     }
 
+    /// `total` headings of the document match `section`.
+    pub fn ambiguous_section(section: impl Into<String>, total: u64) -> Self {
+        Unsatisfied::AmbiguousSection {
+            section: section.into(),
+            total,
+            target: None,
+        }
+    }
+
     /// The document defines no block `id`.
     pub fn missing_block(id: impl Into<String>) -> Self {
         Unsatisfied::MissingBlock {
@@ -288,6 +310,7 @@ impl Unsatisfied {
     #[must_use]
     pub fn of_target(mut self, of: ResolutionTarget) -> Self {
         if let Unsatisfied::MissingSection { target, .. }
+        | Unsatisfied::AmbiguousSection { target, .. }
         | Unsatisfied::MissingBlock { target, .. } = &mut self
         {
             *target = Some(of);
@@ -606,6 +629,17 @@ impl fmt::Display for Unsatisfied {
                 write!(f, "{{part: missing_section, section: {section:?}")?;
                 of_target(f, target.as_ref())
             }
+            Unsatisfied::AmbiguousSection {
+                section,
+                total,
+                target,
+            } => {
+                write!(
+                    f,
+                    "{{part: ambiguous_section, section: {section:?}, total: {total}"
+                )?;
+                of_target(f, target.as_ref())
+            }
             Unsatisfied::MissingBlock { id, target } => {
                 write!(f, "{{part: missing_block, id: {id:?}")?;
                 of_target(f, target.as_ref())
@@ -689,6 +723,10 @@ mod spelling_tests {
             (
                 Unsatisfied::missing_section("Plan"),
                 r#"{part: missing_section, section: "Plan"}"#,
+            ),
+            (
+                Unsatisfied::ambiguous_section("Plan", 2).of_target(target.clone()),
+                r#"{part: ambiguous_section, section: "Plan", total: 2, target: "Plan"}"#,
             ),
             (
                 Unsatisfied::missing_block("b1"),

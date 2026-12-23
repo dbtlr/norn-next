@@ -323,18 +323,12 @@ fn a_hundred_long_bodies_are_each_cut_only_at_the_row_ceiling() {
 
 /// A reader that rewrites two documents of the vault the first time a get
 /// hands it one.
-struct Rewriting<'v> {
-    store: RefCell<Option<&'v mut Store>>,
+pub(super) struct Rewriting<'v> {
+    pub(super) store: RefCell<Option<&'v mut Store>>,
 }
 
-impl DocumentText for Rewriting<'_> {
-    fn section(
-        &self,
-        headings: &[HeadingFact],
-        body: &str,
-        body_offset: usize,
-        anchor: &str,
-    ) -> Option<SectionAt> {
+impl Rewriting<'_> {
+    fn commit_once(&self) {
         if let Some(store) = self.store.borrow_mut().take() {
             store
                 .begin_request()
@@ -347,7 +341,30 @@ impl DocumentText for Rewriting<'_> {
                 )
                 .expect("a commit while a get runs");
         }
+    }
+}
+
+impl DocumentText for Rewriting<'_> {
+    fn section(
+        &self,
+        headings: &[HeadingFact],
+        body: &str,
+        body_offset: usize,
+        anchor: &str,
+    ) -> Option<SectionAt> {
+        self.commit_once();
         Text.section(headings, body, body_offset, anchor)
+    }
+
+    fn sections(
+        &self,
+        headings: &[HeadingFact],
+        body: &str,
+        body_offset: usize,
+        names: &[String],
+    ) -> Vec<NamedSection> {
+        self.commit_once();
+        Text.sections(headings, body, body_offset, names)
     }
 
     fn blocks(&self, body: &str, body_offset: usize, markers: &[u64]) -> Vec<Range<usize>> {

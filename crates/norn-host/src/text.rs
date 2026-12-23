@@ -14,8 +14,10 @@
 
 use std::ops::Range;
 
-use norn_store::{DocumentText, HeadingFact, SectionAt};
-use norn_text::{BodyScan, Heading, SectionAddress, SourceSpan};
+use norn_store::{DocumentText, HeadingFact, NamedSection, SectionAt};
+use norn_text::{
+    BodyScan, Duplicates, Heading, SectionAddress, SectionError, SectionSpan, SourceSpan,
+};
 
 /// `norn-text`'s reading of a document's text, as a get reads it.
 pub(crate) struct TextLayer;
@@ -31,16 +33,41 @@ impl DocumentText for TextLayer {
         body_offset: usize,
         anchor: &str,
     ) -> Option<SectionAt> {
-        let headings: Vec<Heading> = headings
-            .iter()
-            .map(|heading| text_heading(heading, body_offset))
-            .collect();
+        let headings = text_headings(headings, body_offset);
         let span =
             norn_text::resolve_section(&headings, body, SectionAddress::first(anchor)).ok()?;
-        Some(SectionAt {
-            heading: span.heading,
-            body: span.body_start..span.end,
-        })
+        Some(section_at(span))
+    }
+
+    /// One pass over `headings` converting each, then the at most four
+    /// `norn_text::resolve_section` makes over those for each name.
+    fn sections(
+        &self,
+        headings: &[HeadingFact],
+        body: &str,
+        body_offset: usize,
+        names: &[String],
+    ) -> Vec<NamedSection> {
+        let headings = text_headings(headings, body_offset);
+        names
+            .iter()
+            .map(|name| {
+                let address = SectionAddress {
+                    heading: name,
+                    duplicates: Duplicates::Refuse,
+                };
+                match norn_text::resolve_section(&headings, body, address) {
+                    Ok(span) => NamedSection::One(section_at(span)),
+                    Err(SectionError::HeadingAmbiguous { count, .. }) => {
+                        NamedSection::Ambiguous { total: count }
+                    }
+                    Err(
+                        SectionError::HeadingNotFound { .. }
+                        | SectionError::OccurrenceOutOfRange { .. },
+                    ) => NamedSection::Missing,
+                }
+            })
+            .collect()
     }
 
     fn blocks(&self, body: &str, body_offset: usize, markers: &[u64]) -> Vec<Range<usize>> {
@@ -50,6 +77,22 @@ impl DocumentText for TextLayer {
             .map(|marker| scan.block_extent(in_body(*marker, body_offset)))
             .collect()
     }
+}
+
+/// The heading a resolved span opened and the bytes below it that it owns.
+fn section_at(span: SectionSpan) -> SectionAt {
+    SectionAt {
+        heading: span.heading,
+        body: span.body_start..span.end,
+    }
+}
+
+/// The `norn-text` headings the stored headings were derived from.
+fn text_headings(headings: &[HeadingFact], body_offset: usize) -> Vec<Heading> {
+    headings
+        .iter()
+        .map(|heading| text_heading(heading, body_offset))
+        .collect()
 }
 
 /// The `norn-text` heading a stored heading was derived from, its offsets

@@ -16,7 +16,7 @@ Read `report.page.rows`; repeat with `report.page.next` as `after`/`--cursor` un
 
 # Read with `get`
 
-Sections, blocks (`plan#^id`) and collections need empty `columns`. Otherwise empty can be large. Disambiguate by path.
+`#` targets and collections need empty `columns`; [`sections`](several.md) don’t. Empty can be large. Disambiguate by path.
 
 ```sh
 norn get --vault notes 'projects/plan#Next steps' --format json

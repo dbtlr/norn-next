@@ -13,35 +13,40 @@
 //! body is parsed once for all its blocks, and one document's body is held at
 //! a time. A target named twice is read once
 //! and answered twice.
+//!
+//! **Named sections are read once for each document**, as the results reach
+//! it, and cut to what the answer's body budget has left as they are placed.
+//! Each document's cut sections are kept for a target that names it again, so
+//! a get holds at most twice the section text it sends, beside one document's
+//! sections before their cut.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use norn_wire::{
     AnswerShape, BodyText, Content, DocumentRow, GetParams, GetReport, GetResult, MAX_TARGETS,
-    RequestPart, ResolutionTarget, Unsatisfied,
+    RequestPart, ResolutionTarget, SectionResult, Unsatisfied,
 };
 
 use super::{
     AnchorSource, Answered, DocumentText, GetWork, Named, Place, PlaceAnswer, Resolved, class_hint,
-    not_taken, record_projection,
+    not_taken, record_projection, unanswered,
 };
 use crate::fields::ContentModel;
 use crate::find::{FindWork, FoundKey, Projection, head_within};
 use crate::read::{Lookups, PageRefusal, ReadBound, projected_findings};
 use crate::store::Snapshot;
 
-/// The most bytes of body text one answer of several targets holds, over every
-/// record, section and block in it.
+/// The most bytes of body text one answer holds, over every record, section
+/// and block in it and every section it carries beside a record.
 ///
-/// Once the results before a body have used it up, that body is cut further
-/// than its own [`crate::BODY_ROW_CEILING`], to nothing if need be, and still
-/// says how long it is.
-///
-/// **No request reaches it yet**: a target answers one body, and
-/// [`MAX_TARGETS`] of them at the row ceiling come to 6.25 MiB. It is what
-/// bounds a get that answers several sections of each document, so it stands
-/// before an answer can outgrow it, and this module's tests hold it.
+/// Bodies draw on it in the order of the results, a record's `body` column
+/// before its sections and its sections in their order. Once those before a
+/// body have used it up, that body is cut further than its own
+/// [`crate::BODY_ROW_CEILING`], to nothing if need be, and still says how long
+/// it is. One body a target comes to 6.25 MiB at most, so it is named
+/// sections that reach it: [`MAX_TARGETS`] targets may carry
+/// [`norn_wire::MAX_SECTIONS`] bodies each.
 pub const ANSWER_BODY_CEILING: usize = 8 * 1024 * 1024;
 
 /// The places `params` asks about, one per target, and the columns its records
@@ -74,6 +79,7 @@ fn asked<'a>(
         .iter()
         .map(|target| match Place::of(target)? {
             Place::Record => Ok(Place::Record),
+            place if !params.sections.is_empty() => not_taken(RequestPart::Section, place.answer()),
             place if params.columns.is_empty() => Ok(place),
             place => not_taken(RequestPart::Column, place.answer()),
         })
@@ -127,6 +133,9 @@ impl Snapshot {
         let anchored = self.anchored(&named, text, lookups, work)?;
 
         let mut results = Vec::with_capacity(targets.len());
+        let mut budget = BodyBudget::of_answer();
+        // Each document's sections as its first result carries them.
+        let mut sections: HashMap<i64, Vec<SectionResult>> = HashMap::new();
         for (target, place) in targets.iter().zip(&places) {
             let own = target.clone();
             let named = match &names[target.address()] {
@@ -143,7 +152,7 @@ impl Snapshot {
                     continue;
                 }
             };
-            results.push(match place {
+            let mut result = match place {
                 Place::Record => GetResult::record(own, rows[&named.document].clone()),
                 _ => {
                     let (answered, missing) = anchored[&(named.document, *place)].clone();
@@ -160,9 +169,29 @@ impl Snapshot {
                         }
                     }
                 }
-            });
+            };
+            budget.result(&mut result);
+            if !params.sections.is_empty() {
+                let mut own_sections = match sections.get(&named.document) {
+                    Some(read) => read.clone(),
+                    None => self.named_sections(named, &params.sections, text, lookups, work)?,
+                };
+                budget.sections(&mut own_sections);
+                unsatisfied.extend(
+                    own_sections
+                        .iter()
+                        .filter_map(unanswered)
+                        .map(|part| part.of_target(target.clone())),
+                );
+                // A later cut of a head is the cut of the whole, so what is
+                // kept for a repeat is what this result holds.
+                sections
+                    .entry(named.document)
+                    .or_insert_with(|| own_sections.clone());
+                result = result.with_sections(own_sections);
+            }
+            results.push(result);
         }
-        hold_bodies_within(&mut results, ANSWER_BODY_CEILING);
         Ok((
             GetReport::targets(results, rule_sets),
             unsatisfied,
@@ -252,25 +281,56 @@ impl Snapshot {
     }
 }
 
-/// Cut the bodies of `results`, in their order, so that all of them hold at
-/// most `ceiling` bytes of text. A body cut here keeps the whole body's length
-/// beside what is left of it.
-fn hold_bodies_within(results: &mut [GetResult], ceiling: usize) {
-    let mut left = ceiling;
-    for result in results {
-        let body = match result {
-            GetResult::Record { document, .. } => document.body.as_mut(),
-            GetResult::Section { body, .. } | GetResult::Block { body, .. } => Some(body),
-            _ => None,
+/// What is left of an answer's [`ANSWER_BODY_CEILING`], spent on each body in
+/// the order the answer carries it. A body cut here keeps the whole body's
+/// length beside what is left of it.
+pub(super) struct BodyBudget {
+    left: usize,
+}
+
+impl BodyBudget {
+    /// The budget of one answer.
+    pub(super) const fn of_answer() -> Self {
+        BodyBudget {
+            left: ANSWER_BODY_CEILING,
+        }
+    }
+
+    /// Cut `body` to what is left, and spend what it keeps.
+    fn hold(&mut self, body: &mut Content<BodyText>) {
+        let Content::Known { value, .. } = body else {
+            return;
         };
-        let Some(Content::Known { value, .. }) = body else {
-            continue;
-        };
-        if value.text().len() > left {
-            *value = BodyText::new(head_within(value.text(), left), value.byte_length())
+        if value.text().len() > self.left {
+            *value = BodyText::new(head_within(value.text(), self.left), value.byte_length())
                 .expect("a head of a head is never longer than the whole");
         }
-        left -= value.text().len();
+        self.left -= value.text().len();
+    }
+
+    /// The body a record's `body` column carries.
+    pub(super) fn record(&mut self, document: &mut DocumentRow) {
+        if let Some(body) = &mut document.body {
+            self.hold(body);
+        }
+    }
+
+    /// The bodies of `sections`, in their order.
+    pub(super) fn sections(&mut self, sections: &mut [SectionResult]) {
+        for section in sections {
+            if let SectionResult::Section { body, .. } = section {
+                self.hold(body);
+            }
+        }
+    }
+
+    /// The one body a result carries of its own.
+    fn result(&mut self, result: &mut GetResult) {
+        match result {
+            GetResult::Record { document, .. } => self.record(document),
+            GetResult::Section { body, .. } | GetResult::Block { body, .. } => self.hold(body),
+            _ => {}
+        }
     }
 }
 
@@ -280,6 +340,14 @@ mod tests {
 
     use super::*;
     use crate::find::BODY_ROW_CEILING;
+
+    /// Spend a budget of `ceiling` bytes over `results`, in their order.
+    fn hold_bodies_within(results: &mut [GetResult], ceiling: usize) {
+        let mut budget = BodyBudget { left: ceiling };
+        for result in results {
+            budget.result(result);
+        }
+    }
 
     fn record(text: &str, whole: u64) -> GetResult {
         let mut document = DocumentRow::new(DocumentPath::new("a.md").unwrap());

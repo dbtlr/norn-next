@@ -27,6 +27,13 @@
 //! others, and the answer reports it as an unsatisfied part. A list of one
 //! answers in this shape too: the shape follows the key the request wrote,
 //! never how many it named.
+//!
+//! **Named sections answer beside a record.** A request's `sections` names
+//! headings to read in each note it answers as a record: the record carries
+//! one [`SectionResult`] for each name, in the request's order and with a
+//! repeated name repeated. Without `columns` the record's `document` is the
+//! note's path alone. A request naming no section writes no key for them, in
+//! the request or the answer.
 
 use std::borrow::Cow;
 
@@ -46,6 +53,9 @@ use crate::target::ResolutionTarget;
 
 /// The most targets one `get` names in its `targets` list.
 pub const MAX_TARGETS: usize = 100;
+
+/// The most section names one `get` carries in `sections`.
+pub const MAX_SECTIONS: usize = 20;
 
 /// Which nested collection of one document a request pages.
 ///
@@ -186,6 +196,10 @@ pub enum GetReport {
     Record {
         /// The document's row.
         document: DocumentRow,
+        /// One entry for each of the request's `sections`, in its order;
+        /// left out where it names none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sections: Vec<SectionResult>,
         /// Every rule set the row's findings column cites, each once, in the
         /// order of its identity; empty where it projects no findings or none
         /// cites a set.
@@ -239,7 +253,9 @@ pub enum GetReport {
 /// `document`, whose `path` is the document the target named, or the section
 /// or block with its `path`. A target naming no document is
 /// `{"result":"missing","target":"gone"}`, and one naming several is
-/// `"ambiguous"`, with the `head` and `hint` its own refusal carries.
+/// `"ambiguous"`, with the `head` and `hint` its own refusal carries. A
+/// record carries `sections` where the request names any; a missing or
+/// ambiguous target carries none.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -252,6 +268,10 @@ pub enum GetResult {
         target: ResolutionTarget,
         /// The document's row.
         document: DocumentRow,
+        /// One entry for each of the request's `sections`, in its order;
+        /// left out where it names none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sections: Vec<SectionResult>,
     },
     /// The section the target's heading anchor named.
     #[non_exhaustive]
@@ -296,10 +316,92 @@ pub enum GetResult {
     },
 }
 
+/// What one of a request's `sections` named in one note.
+///
+/// On the wire an entry is an object tagged `result`, carrying the `section`
+/// as the request named it: `"section"` with its `heading` and `body`,
+/// `"missing"`, or `"ambiguous"` with how many headings match. A name matches
+/// as the heading anchor of `note#Name` does, except that a `get` of
+/// `note#Name` takes the first of several matching headings.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SectionResult {
+    /// The one section the name matches.
+    #[non_exhaustive]
+    Section {
+        /// The name the request asked for.
+        section: String,
+        /// The heading that opens it, or why it is unknown.
+        heading: Content<HeadingRow>,
+        /// The section body, as a `get` of `note#Name` answers it, or why it
+        /// is unknown.
+        body: Content<BodyText>,
+    },
+    /// No heading of the note matches the name.
+    #[non_exhaustive]
+    Missing {
+        /// The name the request asked for.
+        section: String,
+    },
+    /// Several headings of the note match the name.
+    #[non_exhaustive]
+    Ambiguous {
+        /// The name the request asked for.
+        section: String,
+        /// How many headings match it.
+        total: u64,
+    },
+}
+
+impl SectionResult {
+    /// `section` names the one section `heading` opens, holding `body`.
+    pub fn section(
+        section: impl Into<String>,
+        heading: impl Into<Content<HeadingRow>>,
+        body: impl Into<Content<BodyText>>,
+    ) -> Self {
+        SectionResult::Section {
+            section: section.into(),
+            heading: heading.into(),
+            body: body.into(),
+        }
+    }
+
+    /// No heading matches `section`.
+    pub fn missing(section: impl Into<String>) -> Self {
+        SectionResult::Missing {
+            section: section.into(),
+        }
+    }
+
+    /// `total` headings match `section`.
+    pub fn ambiguous(section: impl Into<String>, total: u64) -> Self {
+        SectionResult::Ambiguous {
+            section: section.into(),
+            total,
+        }
+    }
+}
+
 impl GetResult {
     /// `target` named the document whose row is `document`.
     pub const fn record(target: ResolutionTarget, document: DocumentRow) -> Self {
-        GetResult::Record { target, document }
+        GetResult::Record {
+            target,
+            document,
+            sections: Vec::new(),
+        }
+    }
+
+    /// A record result carrying `named` as its sections. Any other result
+    /// carries none and is returned as it is.
+    #[must_use]
+    pub fn with_sections(mut self, named: impl IntoIterator<Item = SectionResult>) -> Self {
+        if let GetResult::Record { sections, .. } = &mut self {
+            *sections = named.into_iter().collect();
+        }
+        self
     }
 
     /// `target` named the section `heading` opens in the document at `path`.
@@ -348,8 +450,19 @@ impl GetReport {
     pub fn record(document: DocumentRow, rule_sets: impl IntoIterator<Item = RuleSet>) -> Self {
         GetReport::Record {
             document,
+            sections: Vec::new(),
             rule_sets: rule_sets.into_iter().collect(),
         }
+    }
+
+    /// A record report carrying `named` as its sections. Any other report
+    /// carries none and is returned as it is.
+    #[must_use]
+    pub fn with_sections(mut self, named: impl IntoIterator<Item = SectionResult>) -> Self {
+        if let GetReport::Record { sections, .. } = &mut self {
+            *sections = named.into_iter().collect();
+        }
+        self
     }
 
     /// The section `heading` opens in the document at `path`, holding `body`.
@@ -493,8 +606,15 @@ pub struct GetParams {
     #[serde(flatten)]
     pub target: GetTarget,
     /// The columns each record carries. Empty answers the whole record under
-    /// the per-row ceiling.
+    /// the per-row ceiling, or the path alone where `sections` names any.
     pub columns: Vec<Column>,
+    /// Headings to read by name in each note, at most 20, each
+    /// answered beside the note's record in this order. Without `columns` the
+    /// record is the path alone. Left out where empty. A request with them
+    /// takes no anchored target and no `collection`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_SECTIONS), inner(length(min = 1)))]
+    pub sections: Vec<String>,
     /// The one nested collection to page instead of answering a record.
     /// `null` answers a record, a section or a block. A list of `targets`
     /// takes none, and neither `limit` nor `after`.
@@ -527,6 +647,7 @@ impl GetParams {
             vault,
             target,
             columns: Vec::new(),
+            sections: Vec::new(),
             collection: None,
             limit: None,
             after: None,
@@ -537,6 +658,13 @@ impl GetParams {
     #[must_use]
     pub fn with_columns(mut self, columns: impl IntoIterator<Item = Column>) -> Self {
         self.columns = columns.into_iter().collect();
+        self
+    }
+
+    /// The request reading the sections `names` in each note.
+    #[must_use]
+    pub fn with_sections<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.sections = names.into_iter().map(Into::into).collect();
         self
     }
 
@@ -573,9 +701,21 @@ struct GetKeys {
     #[serde(default, deserialize_with = "written")]
     targets: Option<Vec<ResolutionTarget>>,
     columns: Vec<Column>,
+    #[serde(default, deserialize_with = "section_names")]
+    sections: Vec<String>,
     collection: Option<CollectionSelector>,
     limit: Option<u32>,
     after: Option<Cursor>,
+}
+
+/// The `sections` a request writes, none of them empty. How many is the
+/// store's refusal, typed, so the list is read whole.
+fn section_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let names = Vec::<String>::deserialize(deserializer)?;
+    if names.iter().any(String::is_empty) {
+        return Err(D::Error::custom("a `get` request names no empty section"));
+    }
+    Ok(names)
 }
 
 impl<'de> Deserialize<'de> for GetParams {
@@ -585,6 +725,7 @@ impl<'de> Deserialize<'de> for GetParams {
             target,
             targets,
             columns,
+            sections,
             collection,
             limit,
             after,
@@ -593,6 +734,7 @@ impl<'de> Deserialize<'de> for GetParams {
             vault,
             target: GetTarget::from_keys(target, targets).map_err(D::Error::custom)?,
             columns,
+            sections,
             collection,
             limit,
             after,

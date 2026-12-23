@@ -178,6 +178,17 @@ pub(crate) fn notes<T>(answer: &VaultAnswer<T>) -> String {
                 json!(section),
                 asked_as(target.as_ref())
             ),
+            Unsatisfied::AmbiguousSection {
+                section,
+                total,
+                target,
+                ..
+            } => format!(
+                "{total} headings match {}{}. note#Heading reads the first. To name a later \
+                one, use its slug from --collection headings --format json.",
+                json!(section),
+                asked_as(target.as_ref())
+            ),
             Unsatisfied::MissingBlock { id, target, .. } => format!(
                 "No block matches {}{}. Use get with --collection blocks to list block IDs.",
                 json!(id),

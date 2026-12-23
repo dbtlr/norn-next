@@ -213,7 +213,7 @@ pub use find::{
 };
 pub use get::{
     ANSWER_BODY_CEILING, DocumentText, GET_STATEMENTS, GetPlan, GetStatement, GetWork, Gotten,
-    HeldHeadings, SectionAt,
+    HeldHeadings, NamedSection, SectionAt,
 };
 pub use hash::value_head;
 pub use health::resolution::{

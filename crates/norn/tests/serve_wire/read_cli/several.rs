@@ -7,7 +7,7 @@ use super::*;
 
 /// `plan` in two folders, a note matched in another folder, one without the
 /// field, one the host cannot read, and one of two headings of one text.
-fn served(label: &str) -> (Fixture, Served, u16, String) {
+pub(super) fn served(label: &str) -> (Fixture, Served, u16, String) {
     let (fixture, served, port, bearer) = host(label, "");
     let root = fixture.sandbox.work_dir().join("notes");
     for (path, text) in [
@@ -47,7 +47,7 @@ fn body(targets: &[&str], columns: Value) -> Value {
 }
 
 /// `norn get` of `args` in `format`, exiting `code`.
-fn got(fixture: &Fixture, port: u16, format: &str, args: &[&str], code: i32) -> Outcome {
+pub(super) fn got(fixture: &Fixture, port: u16, format: &str, args: &[&str], code: i32) -> Outcome {
     let mut argv = vec!["--vault", "notes", "--format", format, "get"];
     argv.extend_from_slice(args);
     cli(fixture, port, &argv, code)
