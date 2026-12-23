@@ -146,7 +146,13 @@ fn find_explains_mixed_date_offsets_and_keeps_the_advisory_in_machine_output() {
         json["advisories"],
         json!([{"advisory": "mixed_offset", "key": "due", "compared_by": "sort"}])
     );
-    assert_eq!(from_lines(&machine("jsonl"), &["report", "page"]).0, json);
+    // The host can finish settling the vault between the two reads.
+    let but_trust = |mut answer: Value| {
+        answer["reading"]["trust"].take();
+        answer
+    };
+    let lines = from_lines(&machine("jsonl"), &["report", "page"]).0;
+    assert_eq!(but_trust(lines), but_trust(json));
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
