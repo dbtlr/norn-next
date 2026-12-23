@@ -961,6 +961,133 @@ mod ceremony {
         );
     }
 
+    /// SQLite deletes a write-ahead log it finds beside an empty main file, so
+    /// an inspection refuses that arrangement, however often it is asked.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging files no open leaves.
+    fn an_at_rest_inspection_refuses_an_empty_database_beside_its_companions() {
+        for log in [&b"wal-bytes"[..], b""] {
+            let scratch = Scratch::new("at-rest-empty-main");
+            let database = scratch.database();
+            std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+            for (suffix, bytes) in [("", &b""[..]), ("-wal", log), ("-shm", b"")] {
+                let mut name = database.as_os_str().to_os_string();
+                name.push(suffix);
+                std::fs::write(PathBuf::from(name), bytes).unwrap();
+            }
+            let before = files_at(&database);
+            for _ in 0..2 {
+                let result =
+                    norn_db::inspect_at_rest(&database, &schema(), &TrialClient::new(Answer::Keep));
+                assert_eq!(files_at(&database), before, "{result:?}");
+                let Err(TrialError::Db(DbError::Lifecycle { path, message, .. })) = result else {
+                    panic!("an empty database beside its companions was judged: {result:?}");
+                };
+                assert_eq!(path, database);
+                assert!(message.contains("main file is empty"), "{message}");
+                assert!(message.contains("restore a complete copy"), "{message}");
+            }
+        }
+    }
+
+    /// The last writer closes after the inspection saw both companion files.
+    /// The writer holds the lock its own close takes, so the inspection waits
+    /// for it with that look behind it; the close then removes both files, and
+    /// the inspection judges the closed database without making either again.
+    #[test]
+    fn an_at_rest_inspection_recreates_nothing_a_closing_writer_removed() {
+        let scratch = Scratch::new("at-rest-closing");
+        let database = scratch.database();
+        let (writer, _) = open(&database, Answer::Keep).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE;
+                 INSERT INTO notes (path) VALUES ('unsaved.md');",
+            )
+            .unwrap();
+        let held = files_at(&database);
+        assert!(held[1].is_some() && held[2].is_some());
+
+        let judged = std::thread::scope(|scope| {
+            let inspection = scope.spawn(|| {
+                norn_db::inspect_at_rest(&database, &schema(), &TrialClient::new(Answer::Keep))
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(
+                !inspection.is_finished(),
+                "the inspection did not wait for the writer"
+            );
+            drop(writer);
+            inspection.join().unwrap()
+        });
+        let after = files_at(&database);
+        assert!(
+            after[1].is_none() && after[2].is_none(),
+            "a companion file outlived the writer: {judged:?}"
+        );
+        assert_eq!(judged.unwrap(), norn_db::AtRest::Kept);
+        assert_eq!(
+            norn_db::inspect_at_rest(&database, &schema(), &TrialClient::new(Answer::Keep))
+                .unwrap(),
+            norn_db::AtRest::Kept
+        );
+        assert_eq!(files_at(&database), after);
+    }
+
+    /// A writer that closes while an inspection is reading finds a reader
+    /// there, so it leaves its complete pair for the next open, as it would
+    /// for any reader. The inspection moves none of it, then or later.
+    #[test]
+    fn an_at_rest_inspection_leaves_the_pair_of_a_writer_that_closed_beside_it() {
+        struct Closing {
+            writer: Cell<Option<Connection>>,
+        }
+        impl Client for Closing {
+            type Error = TrialError;
+
+            fn record(&self, _transaction: &Connection) -> Result<(), TrialError> {
+                unreachable!("an inspection creates nothing")
+            }
+
+            fn adopt(
+                &self,
+                _connection: &Connection,
+                _path: &Path,
+            ) -> Result<Adoption, TrialError> {
+                drop(self.writer.take());
+                Ok(Adoption::Keep)
+            }
+        }
+
+        let scratch = Scratch::new("at-rest-closed-beside");
+        let database = scratch.database();
+        let (writer, _) = open(&database, Answer::Keep).unwrap();
+        let held = files_at(&database);
+        assert!(held[1].as_ref().is_some_and(|log| !log.is_empty()));
+        let client = Closing {
+            writer: Cell::new(Some(writer)),
+        };
+        assert_eq!(
+            norn_db::inspect_at_rest(&database, &schema(), &client).unwrap(),
+            norn_db::AtRest::Kept
+        );
+        let left = files_at(&database);
+        assert_eq!(left[..2], held[..2], "the database or its log moved");
+        assert!(left[2].is_some());
+        for _ in 0..2 {
+            assert_eq!(
+                norn_db::inspect_at_rest(&database, &schema(), &TrialClient::new(Answer::Keep))
+                    .unwrap(),
+                norn_db::AtRest::Kept
+            );
+            assert_eq!(files_at(&database), left);
+        }
+        assert_eq!(
+            open(&database, Answer::Keep).unwrap().1,
+            OpenOutcome::Reused
+        );
+    }
+
     /// A file that is not a database is the damage an open would rebuild over,
     /// and the inspection says so without rebuilding it; a write-ahead log
     /// with content and no shared-memory file is refused rather than read

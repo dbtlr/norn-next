@@ -27,6 +27,8 @@ none of these questions.
 
 Run the candidate binary’s `norn serve --check` before switching versions.
 It uses its own readers without activating or modifying the installation.
+Its database reads go through a file layer that can neither create nor
+delete a file, so a host stopping beside the check cannot make it write.
 Rebuilding the main index loses no authored work. Discarding an enabled
 engine’s existing embeddings calls for a decision. If the risk cannot be
 assessed because a database is unreadable, the check blocks the switch.
