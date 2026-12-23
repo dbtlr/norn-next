@@ -23,6 +23,7 @@ use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 
 mod alias;
 mod apply;
+mod cat;
 mod check;
 mod completions;
 mod connect;
@@ -537,6 +538,7 @@ pub fn run(
         .command(find::command(client()))
         .command(search::command(client()))
         .command(get::command(client()))
+        .command(cat::command(client()))
         .command(count::command(client()))
         .command(validate::command(client()))
         .command(describe::command(client()))

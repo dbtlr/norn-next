@@ -94,6 +94,7 @@ use crate::plan::outcome::{
 };
 use crate::plan::root::RootIdentity;
 use crate::product::Unsatisfied;
+use crate::read::cat::SourceRefusal;
 use crate::read::validate::RuleSet;
 use crate::reading::Rung;
 use crate::reload::{ControlFile, ReloadFailure};
@@ -286,6 +287,8 @@ pub enum AnswerShape {
     Block,
     /// A `validate` or `count` summary: one answer, unpaged.
     Summary,
+    /// One whole document's source, as `cat` returns it.
+    Source,
 }
 
 /// Why the store answered a read with no rows, as `host/read-failed` carries
@@ -744,6 +747,11 @@ pub enum ReasonCode {
     /// discarded and nothing started. The detail is the vault and why.
     #[serde(rename = "vault/rebuild-refused")]
     VaultRebuildRefused,
+    /// `vault/source-refused` — the target names a place in the vault whose
+    /// file `cat` cannot return whole as text. No part of it is returned. The
+    /// detail is the document's path and why.
+    #[serde(rename = "vault/source-refused")]
+    VaultSourceRefused,
 }
 
 impl ReasonCode {
@@ -753,7 +761,7 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 56] = [
+    pub const ALL: [ReasonCode; 57] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
@@ -810,6 +818,7 @@ impl ReasonCode {
         ReasonCode::ServeReportStale,
         ReasonCode::ServeHostUnprepared,
         ReasonCode::VaultRebuildRefused,
+        ReasonCode::VaultSourceRefused,
     ];
 }
 
@@ -1415,6 +1424,16 @@ pub enum ErrorDetail {
         /// Why the rebuild was refused.
         refused: RebuildRefusal,
     },
+    /// The detail of `vault/source-refused`: the document and why its source
+    /// was not returned.
+    #[serde(rename = "vault/source-refused")]
+    #[non_exhaustive]
+    SourceRefused {
+        /// The document's path in the vault.
+        path: DocumentPath,
+        /// Why its source was not returned.
+        reason: SourceRefusal,
+    },
 }
 
 impl ErrorDetail {
@@ -1798,6 +1817,12 @@ impl ErrorDetail {
         ErrorDetail::RebuildRefused { name, refused }
     }
 
+    /// The detail of `vault/source-refused`, for the document at `path` and
+    /// the `reason` its source was not returned.
+    pub const fn source_refused(path: DocumentPath, reason: SourceRefusal) -> Self {
+        ErrorDetail::SourceRefused { path, reason }
+    }
+
     /// The detail of `serve/host-unprepared`, for the running `build`.
     pub fn host_unprepared(build: impl Into<String>) -> Self {
         ErrorDetail::HostUnprepared {
@@ -1864,6 +1889,7 @@ impl ErrorDetail {
             ErrorDetail::ReportStale { .. } => ReasonCode::ServeReportStale,
             ErrorDetail::HostUnprepared { .. } => ReasonCode::ServeHostUnprepared,
             ErrorDetail::RebuildRefused { .. } => ReasonCode::VaultRebuildRefused,
+            ErrorDetail::SourceRefused { .. } => ReasonCode::VaultSourceRefused,
         }
     }
 }
@@ -2071,6 +2097,7 @@ pub(crate) mod tests {
             ReasonCode::ServeReportStale => "serve/report-stale",
             ReasonCode::ServeHostUnprepared => "serve/host-unprepared",
             ReasonCode::VaultRebuildRefused => "vault/rebuild-refused",
+            ReasonCode::VaultSourceRefused => "vault/source-refused",
         }
     }
 
@@ -2230,6 +2257,10 @@ pub(crate) mod tests {
                 ErrorDetail::report_stale("the report was made for another build")
             }
             ReasonCode::ServeHostUnprepared => ErrorDetail::host_unprepared("0.1.0+abc"),
+            ReasonCode::VaultSourceRefused => ErrorDetail::source_refused(
+                DocumentPath::new("notes/a.md").expect("a legal path"),
+                SourceRefusal::missing(),
+            ),
             ReasonCode::VaultRebuildRefused => ErrorDetail::rebuild_refused(
                 a_name(),
                 RebuildRefusal::regeneration_unavailable("the embedding model is not installed"),

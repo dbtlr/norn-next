@@ -194,6 +194,9 @@ fn read_or_registry_description(verb: Verb) -> String {
         Verb::Get => {
             r#"Read one field with `{"vault":{"by":"name","name":"notes"},"target":"alpha.md","columns":[{"col":"field","key":"status"}]}`. An empty `columns` array requests the whole record. `{"col":"content_hash"}` returns the token a `content_hash` condition takes. Check body text bytes against `byte_length` for truncation."#
         }
+        Verb::Cat => {
+            r#"Return one whole document exactly as its file holds it, e.g. `{"vault":{"by":"name","name":"notes"},"target":"alpha.md"}`. Read the source from `structuredContent.report.text`. `report.content_hash` is the hash of exactly that text, for a `content_hash` condition. The file is read now, so it can be newer than the index. A file over 8 MiB, not UTF-8 or seen changing is refused, never cut to fit. An in-place save that pauses part-way can still be read part-written; a write guarded by that hash is refused once it completes. Use `get` for fields or a section."#
+        }
         Verb::Find => {
             r#"List paths matching all predicates, e.g. `{"vault":{"by":"name","name":"notes"},"predicates":[],"columns":[],"limit":1}`."#
         }

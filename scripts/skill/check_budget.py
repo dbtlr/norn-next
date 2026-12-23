@@ -16,6 +16,7 @@ TASK_LIMIT = 1_500
 # needing several guides here, including any intermediate or recovery steps.
 WORKFLOWS = {
     "find then edit": ["read.md", "edit.md", "change.md", "validate.md"],
+    "read a whole file then edit": ["source.md", "edit.md", "change.md", "validate.md"],
     "bulk edit": ["filters.md", "set.md", "change.md", "validate.md"],
     "find then move": ["read.md", "files.md"],
     "search then read": ["discover.md", "read.md"],

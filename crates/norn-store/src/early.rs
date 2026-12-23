@@ -242,6 +242,7 @@ fn every_shape_has_one_step() {
         (Verb::Get, Boundary::Structure),
         (Verb::Validate, Boundary::Relations),
         (Verb::Search, Boundary::FullTextComplete),
+        (Verb::Cat, Boundary::Ready),
         (Verb::Count, Boundary::Ready),
         (Verb::Describe, Boundary::Ready),
         (Verb::Apply, Boundary::Ready),

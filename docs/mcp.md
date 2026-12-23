@@ -237,7 +237,7 @@ Also:
 
 ## The tools
 
-`tools/list` returns all 36 tools in one page. Every served verb has a tool
+`tools/list` returns all 37 tools in one page. Every served verb has a tool
 except the four native-only verbs `token_add`, `token_list`, `token_revoke`
 and `transition_prepare`. The host prepares the list once at startup. It is
 the same for every caller and changes only when the host restarts. Under
@@ -258,7 +258,7 @@ The input schema lists the same choices. Pick one topic for the job.
 | Topic | Use it to |
 |---|---|
 | `select` | Identify a registered vault and use its name |
-| `read` | Read one field or section and detect truncation |
+| `read` | Read one field, a section or a whole file and detect truncation |
 | `filter` | Filter documents, check for partial answers and continue a page |
 | `repair` | Validate, preview a batch and submit an approved plan |
 | `edit` | Preview text or field changes and use `validate` to check links after applying |
@@ -316,8 +316,37 @@ write tool:
 ```
 
 The write is refused if the file’s bytes changed since that row was indexed.
+A `cat` report carries `content_hash` as the bare token instead, for exactly
+the text beside it.
 [Guard a write with the content hash](cli.md#guard-a-write-with-the-content-hash)
 states what the token covers.
+
+### Read a whole file
+
+`get` answers a structured record and can cut a long body. Call `cat` for one
+whole document exactly as its file holds it:
+
+```json
+{"vault": {"by": "name", "name": "notes"}, "target": "projects/plan"}
+```
+
+`structuredContent.report` holds `path`, `text` and `content_hash`. Once the
+JSON is decoded, `text` is the file byte for byte, line endings included, and
+the hash is of exactly that text. The text block carries the same JSON, as for
+every tool. The file is read when the call arrives, so it can be newer than
+the index.
+
+A file over 8 MiB, one that is not UTF-8 and one the vault excludes are
+refused with `vault/source-refused` and a `reason`, never cut to fit. So is a
+file Norn sees changing. Norn waits out a save in progress, but a save made in
+place that pauses part-way can still be read part-written. `content_hash` is
+of the text returned, so a write guarded by it is refused once the save
+completes.
+[Print a whole document](cli.md#print-a-whole-document) lists every reason.
+Neither the host nor the `norn mcp` bridge bounds an answer below that: a file
+at the limit made only of control characters, the costliest text to spell in
+JSON, is about 104 MiB as a tool result. Your client may set a lower limit of
+its own. Compare the text’s hash with `content_hash` if it could.
 
 ### Preview a move and apply the reviewed plan
 
@@ -373,7 +402,7 @@ which tools a caller may see.
 
 | Group | Tools | `readOnlyHint` | `destructiveHint` |
 |---|---|---|---|
-| `read` | `help`, `find`, `search`, `get`, `count`, `validate`, `describe`, `vault_list`, `vault_resolve`, `vault_status`, `doctor_registry`, and every `_preview` tool | true | not set |
+| `read` | `help`, `find`, `search`, `get`, `cat`, `count`, `validate`, `describe`, `vault_list`, `vault_resolve`, `vault_status`, `doctor_registry`, and every `_preview` tool | true | not set |
 | `write` | `new` | false | false (it only creates) |
 | `write` | `apply`, `set`, `edit`, `move`, `delete`, `rewrite_wikilink`, `repair` | false | true |
 | `admin` | `vault_register`, `vault_reload`, `init` | false | false |

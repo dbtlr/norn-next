@@ -4,8 +4,8 @@ use norn_wire::{
     AnswerShape, Candidate, CandidateHead, ControlFile, CursorOrderChanged, DocumentPath, Forecast,
     Hint, InterruptionCause, MaintainerIdentity, MigrationRefusal, NameSet, NotReady, Operation,
     OperationKind, PagedRows, PlanFault, ReadFailure, ReasonCode, RefusedCheck, ReloadFailure,
-    RequestBound, RequestPart, ResolutionTarget, ResolvedPlan, RootIdentity, Rung, Unsatisfied,
-    UntrustedReason, VaultAddress, VaultName, WarmingPhase, WatcherLossCause,
+    RequestBound, RequestPart, ResolutionTarget, ResolvedPlan, RootIdentity, Rung, SourceRefusal,
+    Unsatisfied, UntrustedReason, VaultAddress, VaultName, WarmingPhase, WatcherLossCause,
 };
 use std::io::{Read, Write};
 
@@ -21,6 +21,10 @@ fn names() -> NameSet {
 
 fn path() -> DocumentPath {
     DocumentPath::new("notes/a.md").unwrap()
+}
+
+fn source_refused(reason: SourceRefusal) -> ErrorDetail {
+    ErrorDetail::source_refused(path(), reason)
 }
 
 fn target() -> ResolutionTarget {
@@ -240,6 +244,19 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
         (
             ErrorDetail::part_not_taken(RequestPart::Cursor, Some(AnswerShape::Summary)),
             S::BAD_REQUEST,
+        ),
+        (source_refused(SourceRefusal::missing()), S::NOT_FOUND),
+        (
+            source_refused(SourceRefusal::not_utf8(3)),
+            S::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            source_refused(SourceRefusal::too_large(9, 8)),
+            S::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            source_refused(SourceRefusal::changed()),
+            S::SERVICE_UNAVAILABLE,
         ),
         (
             ErrorDetail::cursor_not_taken(PagedRows::Tally, PagedRows::Document),

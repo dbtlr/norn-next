@@ -111,12 +111,19 @@ fn read() -> (String, Value) {
          content_hash column and pass it in a content_hash condition. Check isError, then \
          structuredContent.unsatisfied and advisories. Nonempty unsatisfied means a partial \
          answer. Check report.document.fields.state before using fields.value. Compare text \
-         bytes with byte_length and collection sizes with total for truncation."
+         bytes with byte_length and collection sizes with total for truncation. For the \
+         whole file unchanged call cat. report.text is its exact source and \
+         report.content_hash guards a write."
             .into(),
-        json!([{"name":"get","arguments":{
-            "vault":{"by":"name","name":"notes"},"target":"projects/plan",
-            "columns":[{"col":"field","key":"status"}]
-        }}]),
+        json!([
+            {"name":"get","arguments":{
+                "vault":{"by":"name","name":"notes"},"target":"projects/plan",
+                "columns":[{"col":"field","key":"status"}]
+            }},
+            {"name":"cat","arguments":{
+                "vault":{"by":"name","name":"notes"},"target":"projects/plan"
+            }}
+        ]),
     )
 }
 

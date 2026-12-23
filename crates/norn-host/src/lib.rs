@@ -8,6 +8,7 @@
 
 mod applier;
 mod apply;
+mod cat;
 #[cfg(test)]
 mod child_gate;
 mod clock;
@@ -38,6 +39,7 @@ mod transition;
 mod verification;
 
 pub use apply::PlanGround;
+pub use cat::SOURCE_CEILING;
 pub use compatibility::{check_installation, check_installation_with_identities};
 pub use derivation::DERIVATION_VERSION;
 pub use evidence::{

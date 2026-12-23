@@ -470,6 +470,29 @@ impl Snapshot {
         self.run_get(params, declared, text, &mut Lookups::default())
     }
 
+    /// The one document `target` names, by its path alone, and what resolving
+    /// it read: the resolution a get of `target` answers from, refused as
+    /// that get refuses a target naming several documents or none. The
+    /// target's anchor is not read.
+    pub fn document_named(
+        &self,
+        target: &ResolutionTarget,
+        declared: &ContentModel,
+    ) -> Result<(norn_wire::DocumentPath, GetWork), PageRefusal> {
+        let started = self.counters().statements_executed();
+        let mut lookups = Lookups::default();
+        self.declaration_pinned(declared, &mut lookups)?;
+        let named = self.named(target, declared, &mut lookups)?;
+        let mut work = GetWork {
+            statements: self.counters().statements_executed() - started,
+            ..GetWork::default()
+        };
+        for ran in &lookups.ran {
+            work.add(ran.stepped);
+        }
+        Ok((named.wire, work))
+    }
+
     /// Every statement [`Snapshot::get`] runs for `params`, in the order it
     /// runs them, each with the plan SQLite reported for it.
     ///

@@ -2712,3 +2712,37 @@ fn a_relations_loading_get_withholds_only_resolution_and_findings() {
         assert_eq!(loading.report, vault.get(&params).report);
     }
 }
+
+/// **A document's name alone is a get's own resolution of its target**: the
+/// same document, the same refusals, one class read, and work that follows
+/// the target rather than the vault.
+#[test]
+fn a_document_is_named_as_a_get_names_it_and_nothing_else_is_read() {
+    let small = paged_vault("named-small", 0);
+    let large = paged_vault("named-large", 120);
+    let naming = |vault: &Vault, text: &str| {
+        vault
+            .snapshot()
+            .document_named(&target(text), &declared())
+            .map(|(path, work)| (path.as_str().to_owned(), work))
+    };
+    for text in ["paged", "paged.md", "/paged.md", "paged#Heading 3"] {
+        let (path, work) = naming(&small, text).expect("one document");
+        assert_eq!(path, "paged.md", "{text}");
+        assert_eq!(naming(&large, text).expect("one document").1, work);
+        assert!(work.statements > 0);
+        assert!(
+            work.statements < small.get(&getting("paged")).work.statements,
+            "naming a document read more than its name"
+        );
+    }
+    for text in ["twin", "no-such-document", "../paged"] {
+        assert_eq!(
+            naming(&small, text)
+                .expect_err("a refused target")
+                .to_string(),
+            small.refusal(&getting(text)).to_string(),
+            "{text}"
+        );
+    }
+}

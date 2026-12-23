@@ -15,6 +15,7 @@ mod attach;
 mod baselines;
 
 mod applies;
+mod cat;
 mod churn;
 mod coverage;
 mod derivation;

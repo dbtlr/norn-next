@@ -127,8 +127,8 @@ pub use path::{
     canonical_spelling, canonical_spelling_through_links,
 };
 pub use read::{
-    Opened, PathKind, ReadAndHash, StreamedHash, read_and_hash, read_if_present_and_hash,
-    read_optional_and_hash, stream_optional_and_hash,
+    Opened, PathKind, ReadAndHash, StreamedHash, WholeRead, read_and_hash,
+    read_if_present_and_hash, read_optional_and_hash, read_whole_within, stream_optional_and_hash,
 };
 pub use refusal::Refusal;
 pub use shadow::{

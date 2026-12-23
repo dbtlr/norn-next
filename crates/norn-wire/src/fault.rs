@@ -8,13 +8,18 @@
 //! disagree about whether a failure is worth asking again.
 //!
 //! **The class follows from the code and the detail together.** Most codes
-//! carry one class whatever their detail. Four do not: an untrusted entry is
+//! carry one class whatever their detail. Six do not: an untrusted entry is
 //! worth asking about again when its watcher or store is being rebuilt, and is
 //! not when the environment refused it or its schema does not read; a failed
 //! read is retryable when shared count storage was busy and is a defect when
 //! the declaration was not the pinned one; a registration withheld across a
 //! version change is a conflict while only an approval is missing and an
-//! operator matter when the build is blocked; and an apply that did not run takes
+//! operator matter when the build is blocked; a refused rebuild is a conflict
+//! while an approval is missing or stale and an operator matter when it is
+//! blocked or cannot regenerate; a document whose source was refused
+//! is worth asking for again when it changed under the read, is missing when
+//! nothing the vault holds stands at its path, is too large past the limit and is
+//! an operator matter when the file itself is what refuses; and an apply that did not run takes
 //! the class of the cause that kept it from running. So the class is decided
 //! here, by a match over [`ErrorDetail`] — which carries exactly one variant
 //! per code — and over the detail enums the class depends on, with no wildcard
@@ -31,6 +36,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorDetail, ErrorEnvelope, ReadFailure};
+use crate::read::cat::SourceRefusal;
 use crate::transition::TransitionWithheld;
 use crate::trust::UntrustedReason;
 use crate::vault::rebuild::RebuildRefusal;
@@ -52,7 +58,7 @@ pub enum FaultClass {
     /// The request meets state the caller can change, or must re-plan or
     /// re-choose against.
     Conflict,
-    /// The request is over a size bound.
+    /// The request, or the document it asks for whole, is over a size bound.
     TooLarge,
     /// Asking again, with the same request, may succeed.
     Unavailable,
@@ -153,6 +159,7 @@ impl ErrorDetail {
             | ErrorDetail::HostUnprepared { .. } => FaultClass::Operator,
             ErrorDetail::TransitionWithheld { withheld, .. } => transition_withheld_class(withheld),
             ErrorDetail::RebuildRefused { refused, .. } => rebuild_refused_class(refused),
+            ErrorDetail::SourceRefused { reason, .. } => source_refused_class(reason),
             ErrorDetail::EngineFailed { .. } => FaultClass::Defect,
             ErrorDetail::EntryUntrusted { reason } => untrusted_class(reason),
             ErrorDetail::ReadFailed { failure, .. } => read_failure_class(failure),
@@ -200,6 +207,21 @@ fn rebuild_refused_class(refused: &RebuildRefusal) -> FaultClass {
     }
 }
 
+fn source_refused_class(reason: &SourceRefusal) -> FaultClass {
+    match reason {
+        // The vault holds no document there, whatever the index still says.
+        SourceRefusal::Excluded {} | SourceRefusal::Missing {} | SourceRefusal::NotAFile {} => {
+            FaultClass::Missing
+        }
+        // The file, or who may read it, is what must change.
+        SourceRefusal::PermissionDenied {}
+        | SourceRefusal::Unreadable { .. }
+        | SourceRefusal::NotUtf8 { .. } => FaultClass::Operator,
+        SourceRefusal::TooLarge { .. } => FaultClass::TooLarge,
+        SourceRefusal::Changed {} => FaultClass::Unavailable,
+    }
+}
+
 fn read_failure_class(failure: &ReadFailure) -> FaultClass {
     match failure {
         ReadFailure::CountCursorExpired {} => FaultClass::Conflict,
@@ -230,7 +252,7 @@ mod tests {
     /// `fault_class`, for the
     /// codes whose class does not depend on their detail. The match carries
     /// no wildcard, so a code minted without a row here does not compile; the
-    /// four whose class depends on the detail answer `None` and are walked
+    /// six whose class depends on the detail answer `None` and are walked
     /// variant by variant below.
     fn stated(code: &ReasonCode) -> Option<FaultClass> {
         use FaultClass::*;
@@ -289,7 +311,8 @@ mod tests {
             | ReasonCode::HostReadFailed
             | ReasonCode::HostApplyNotRun
             | ReasonCode::VaultTransitionWithheld
-            | ReasonCode::VaultRebuildRefused => return None,
+            | ReasonCode::VaultRebuildRefused
+            | ReasonCode::VaultSourceRefused => return None,
         })
     }
 

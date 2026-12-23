@@ -17,10 +17,11 @@ const GUIDE: &str = "docs/cli.md";
 /// The root help's order of commands: the contract's job grouping. Read,
 /// change documents, set up and diagnose, registrations, host and bridge,
 /// credentials.
-const ROOT_ORDER: [&str; 25] = [
+const ROOT_ORDER: [&str; 26] = [
     "find",
     "search",
     "get",
+    "cat",
     "count",
     "validate",
     "describe",
@@ -331,12 +332,13 @@ fn skill_vault(root: &Path) {
 /// example meet the state it assumes: a vault is registered before it is
 /// read, and nothing is unregistered or revoked before its use. `serve` is
 /// the host every one of them runs against.
-const RUN_ORDER: [&str; 31] = [
+const RUN_ORDER: [&str; 32] = [
     "vault register",
     "vault set",
     "find",
     "search",
     "get",
+    "cat",
     "count",
     "validate",
     "describe",

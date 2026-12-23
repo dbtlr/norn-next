@@ -89,7 +89,7 @@ pub(super) fn command(client: Client) -> Command<Get, ValueResult<Answer>> {
             "{SELECT_HELP} Omit --col to read the whole record. Use note#Heading for a \
             section or note#^block for a block. Use --collection with --limit and \
             --cursor to page through a collection. A truncated body or collection \
-            shows its full size."
+            shows its full size. Use cat for a whole file unchanged."
         ))
         .examples([
             CommandExample::new("get --vault notes projects/plan"),

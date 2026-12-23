@@ -34,7 +34,7 @@ mod messages {
         static PREPARED: std::sync::OnceLock<PreparedToolLists> = std::sync::OnceLock::new();
         PREPARED.get_or_init(|| {
             let list = ToolList::derive(Verb::ALL).unwrap();
-            assert_eq!(list.tools.len(), 36);
+            assert_eq!(list.tools.len(), 37);
             list.prepare("0.0.0+test")
         })
     }
@@ -591,7 +591,7 @@ mod messages {
             LEGACY,
             "ListToolsResult",
         );
-        assert_eq!(result["tools"].as_array().unwrap().len(), 36);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 37);
         assert!(result.get("nextCursor").is_none());
         // `params` may be absent on a 2025-era request.
         let bare = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
@@ -604,7 +604,7 @@ mod messages {
             MODERN,
             "ListToolsResult",
         );
-        assert_eq!(result["tools"].as_array().unwrap().len(), 36);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 37);
         assert_eq!(result["ttlMs"], 300_000);
         assert_eq!(result["cacheScope"], "public");
     }
@@ -1032,7 +1032,7 @@ mod tools {
     #[test]
     fn both_prepared_results_validate_and_every_input_schema_compiles() {
         let list = ToolList::derive(Verb::ALL).unwrap();
-        assert_eq!(list.tools.len(), 36);
+        assert_eq!(list.tools.len(), 37);
         let prepared = list.prepare("0.0.0+test");
         for (revision, bytes) in [
             ("2025-11-25", prepared.legacy_body),
@@ -1149,6 +1149,26 @@ mod tools {
                 "{}",
                 tool.name
             );
+        }
+    }
+
+    /// `cat`'s own description says where the text is, what guards a write and
+    /// what is refused rather than cut, since a client may load it alone.
+    #[test]
+    fn cat_guidance_names_the_text_its_hash_and_its_refusals() {
+        for (tool, _, mode) in super::wire_tools(&ToolList::derive([Verb::Cat]).unwrap()) {
+            assert_eq!(tool.name, "cat");
+            assert!(mode.is_none());
+            for part in [
+                "structuredContent.report.text",
+                "content_hash",
+                "newer than the index",
+                "8 MiB",
+                "UTF-8",
+                "`get`",
+            ] {
+                assert!(tool.description.contains(part), "{part}");
+            }
         }
     }
 
@@ -1495,14 +1515,14 @@ mod tools {
                     .as_array()
                     .unwrap()
                     .len(),
-                36
+                37
             );
             assert_eq!(
                 serde_json::from_slice::<Value>(&prepared.modern_body).unwrap()["tools"]
                     .as_array()
                     .unwrap()
                     .len(),
-                36
+                37
             );
         }
     }
@@ -1553,6 +1573,13 @@ mod tools {
             }
             Verb::Get => {
                 return serde_json::to_value(GetParams::new(
+                    vault,
+                    ResolutionTarget::new("a").unwrap(),
+                ))
+                .unwrap();
+            }
+            Verb::Cat => {
+                return serde_json::to_value(norn_wire::CatParams::new(
                     vault,
                     ResolutionTarget::new("a").unwrap(),
                 ))
@@ -1795,6 +1822,7 @@ mod tools {
                 Verb::Find => parse_equal::<FindParams>(&body, native),
                 Verb::Search => parse_equal::<SearchParams>(&body, native),
                 Verb::Get => parse_equal::<GetParams>(&body, native),
+                Verb::Cat => parse_equal::<norn_wire::CatParams>(&body, native),
                 Verb::Count => parse_equal::<CountParams>(&body, native),
                 Verb::Validate => parse_equal::<ValidateParams>(&body, native),
                 Verb::Describe => parse_equal::<DescribeParams>(&body, native),
@@ -1927,7 +1955,7 @@ mod tools {
             prepared.legacy_body.len(),
             prepared.modern_body.len()
         );
-        assert_eq!(list.tools.len(), 36);
+        assert_eq!(list.tools.len(), 37);
     }
 
     #[test]
@@ -1938,10 +1966,9 @@ mod tools {
                 ("read", None)
             } else {
                 match tool.name.as_str() {
-                    "help" | "find" | "search" | "get" | "count" | "validate" | "describe"
-                    | "vault_list" | "vault_resolve" | "vault_status" | "doctor_registry" => {
-                        ("read", None)
-                    }
+                    "help" | "find" | "search" | "get" | "cat" | "count" | "validate"
+                    | "describe" | "vault_list" | "vault_resolve" | "vault_status"
+                    | "doctor_registry" => ("read", None),
                     "new" => ("write", Some(false)),
                     "set" | "edit" | "move" | "delete" | "rewrite_wikilink" | "repair"
                     | "apply" => ("write", Some(true)),

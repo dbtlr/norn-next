@@ -154,7 +154,8 @@ the vault again.
 
 Select a registered vault by name or run inside one. `-C DIR` selects the
 vault containing `DIR`. Use `describe` to inspect the available fields,
-`find` to list matching documents, and `get` to read a document or section.
+`find` to list matching documents, `get` to read a document’s fields, a
+section or a block, and `cat` to print [a whole file](#print-a-whole-document).
 
 ```sh
 norn --vault notes describe --facets observed_field
@@ -302,6 +303,76 @@ for that note. For another note, or after a rename, the command exits 2 and
 names both paths. Run it again without `--cursor` to start from the first
 page.
 
+### Print a whole document
+
+`cat` prints one document exactly as its file holds it, comments, line
+endings and a missing final newline included:
+
+```sh
+norn --vault notes cat projects/plan
+norn --vault notes cat projects/plan > plan.md
+```
+
+It takes the place of `get --format markdown` in the earlier Norn line. `get`
+stays a structured read, whose body can be cut to fit a row.
+
+Name the document as you would for `get`. A target naming a heading or a
+block is refused (exit 2), because `get` reads those. Standard output holds
+the file’s bytes and nothing else, so the command takes no `--format`, and
+messages go to standard error. Printed to a terminal, control characters in
+the document reach the terminal unchanged.
+
+The vault’s index decides which document the name means. The text then comes
+from the file as it stands when the command runs, so it can be newer than
+what `find` and `get` answer. While a vault is first being indexed, `cat`
+waits for it to be ready.
+
+`cat` prints no hash. To [guard a later write](#guard-a-write-with-the-content-hash)
+with the text it printed, make the token from those bytes: `sha256:` and
+their SHA-256 in lowercase hex.
+
+```sh
+norn --vault notes cat projects/plan > plan.md
+echo "sha256:$(sha256sum < plan.md | cut -d' ' -f1)"
+```
+
+On macOS, use `shasum -a 256` in place of `sha256sum`. The write is then
+refused unless the file still holds exactly the bytes you printed. Don’t pair
+`cat` with a token from `get --col content_hash`: that token is the hash of
+the indexed file, read at another moment, so it can match text `cat` never
+showed you.
+
+`cat` waits out a save in progress. It reads the file once it has stood
+unchanged for 50 ms, or 200 ms if it is empty, and refuses it as `changed` if
+the wait would pass half a second. A program that saves in place and pauses
+part-way for longer than the 50 or 200 ms can still have its file printed
+part-written. A token made from the printed bytes then refuses your write
+once the save completes.
+
+Norn never shortens a document to fit. When it can’t print one, standard output
+stays empty and the error is `vault/source-refused` with one of these reasons:
+
+| Reason | Exit | What it means |
+|---|---|---|
+| `excluded` | 21 | `paths.exclude` keeps the place out of the vault. |
+| `missing` | 21 | The document is in the index and its file is gone. |
+| `not_a_file` | 21 | A symbolic link, a folder or a special file stands at its path. |
+| `too_large` | 23 | The file is over 8 MiB (8,388,608 bytes). The error gives its size and the limit. |
+| `changed` | 24 | The file was still changing after the wait, or changed while it was read. Run the command again. |
+| `permission_denied` | 25 | The host may not read the file. |
+| `unreadable` | 25 | Reading the file failed. |
+| `not_utf8` | 25 | The file is not UTF-8 text, so it can’t be returned exactly. |
+
+A name that matches no document is `vault/unknown-target` (exit 21), as for
+`get`. To learn why the index holds no document at a path, give the path from
+the vault root, such as `archive/old.md`. A file there that is excluded,
+unreadable, over the limit or not UTF-8 is refused with that reason; anything
+else stays `vault/unknown-target`. Put a slash first, as in `/archive/old.md`,
+when a document of the same name stands in another folder: without the slash
+the name matches that document, and `cat` prints it. `missing` and
+`not_a_file` are reported only for a document the index still holds. A
+document under `paths.validation_exempt` prints like any other.
+
 ### Guard a write with the content hash
 
 Ask `find` or `get` for the `content_hash` column, then require that token
@@ -315,9 +386,9 @@ The token is `sha256:` and 64 lowercase hex digits, the SHA-256 of the
 file’s exact bytes. It covers frontmatter, body and line endings, whatever
 other columns you ask for and however much of the body a row shows. It comes
 from the index the row came from, so a file that changed since it was
-indexed refuses too. Pass it as a condition on any document change, with the
-document’s full path. Put the token you read where this example has its
-placeholder value:
+indexed refuses too. Pass it as a condition on `new`, `set`, `edit`, `move`,
+`delete` or `rewrite-wikilink`, with the document’s full path. Put the token
+you read where this example has its placeholder value:
 
 ```sh
 norn set --vault notes projects/plan.md --set status=done --dry-run \
@@ -326,6 +397,9 @@ norn set --vault notes projects/plan.md --set status=done --dry-run \
 
 When the write is refused, read the document again and decide whether your
 change still applies.
+
+Over MCP and the native route, a `cat` report carries the same token for
+exactly the text it returns. It comes from the file, not the index.
 
 A row for a document Norn can’t read says `unknown` with its reason instead
 of a token. `find`, `get` and `search` return the hash only when you name the
