@@ -1,11 +1,14 @@
 //! The template grammar creation rules and schema rules are written in.
 //!
-//! A template is text with tokens in it, and a token is one of six values
+//! A template is text with tokens in it, and a token is one of seven values
 //! written between `{{` and `}}`:
 //!
 //! - `{{seq}}` — the document's sequence number, a plain integer.
 //! - `{{var.NAME}}` — a variable the rule declares, supplied when a document
 //!   is made.
+//! - `{{title}}` — the name of the file the document is written to, without
+//!   its folders and its final extension: `notes/v1.2.md` is `v1.2`. It is
+//!   not `{{var.title}}`, a variable like any other.
 //! - `{{now}}` — the instant of making, in RFC 3339 to the second with the
 //!   local offset: `2026-10-01T19:00:00+02:00`.
 //! - `{{date}}` — the local calendar day of that instant: `2026-10-01`.
@@ -35,7 +38,8 @@
 //! one set of values.
 //!
 //! **Parsing is all this module does at schema read.** Where a token may stand
-//! — `{{seq}}` only in a target's file name, a variable only where the rule
+//! — `{{seq}}` only in a target's file name, `{{title}}` only in a creation
+//! rule's body and frontmatter defaults, a variable only where the rule
 //! declares it, a path capture only in a schema rule's default or route and
 //! only where its own `match.path` captures it — is the creation rule's or the
 //! schema rule's to judge, because it depends on which part of which rule the
@@ -45,8 +49,11 @@
 //!
 //! [`Template::fill`] turns a template into text from a [`TemplateValues`]:
 //! the variables a caller supplied, one [`LocalTimestamp`], the sequence
-//! number where one is allocated, and the path captures where a schema rule's
-//! match bound them. **A fill reads no clock.** The caller reads
+//! number where one is allocated, the document's title where its path is
+//! known, and the path captures where a schema rule's match bound them. **The
+//! title is read from the finished path**, so a caller fills the target first
+//! and hands the path back ([`TemplateValues::titled_by`]); the stem is that
+//! path's text, with no case or Unicode change. **A fill reads no clock.** The caller reads
 //! the clock once and hands the reading over, so every template one plan
 //! fills states the same instant, and the same values fill the same text on
 //! every machine. A fill here never refuses for what a value holds; what a
@@ -55,7 +62,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use norn_wire::{CalendarDay, Captures};
+use norn_wire::{CalendarDay, Captures, DocumentPath, leaf_stem};
 
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -145,6 +152,7 @@ impl Filter {
 pub(crate) enum Slot {
     Seq,
     Var(String),
+    Title,
     Now,
     Date,
     Time,
@@ -227,8 +235,8 @@ impl Template {
     ///
     /// Every value is taken as it is, after its filters: a body or a
     /// frontmatter string holds whatever it is supplied. A variable `values`
-    /// does not supply, and `{{seq}}` where it carries no sequence number, are
-    /// refused.
+    /// does not supply, `{{seq}}` where it carries no sequence number, and
+    /// `{{title}}` where it carries no title, are refused.
     pub fn fill(&self, values: &TemplateValues) -> Result<String, FillError> {
         self.parts.iter().try_fold(String::new(), |mut text, part| {
             match part {
@@ -267,6 +275,7 @@ impl Token {
                 .get(name)
                 .cloned()
                 .ok_or_else(|| FillError::MissingVariable { name: name.clone() })?,
+            Slot::Title => values.title.clone().ok_or(FillError::NoTitle)?,
             Slot::Now => values.clock()?.rfc3339(),
             Slot::Date => values.clock()?.date(),
             Slot::Time => values.clock()?.time(),
@@ -306,6 +315,7 @@ impl Token {
         }
         let slot = match name {
             "seq" => Slot::Seq,
+            "title" => Slot::Title,
             "now" => Slot::Now,
             "date" => Slot::Date,
             "time" => Slot::Time,
@@ -340,6 +350,7 @@ impl fmt::Display for Token {
         match &self.slot {
             Slot::Seq => formatter.write_str("seq")?,
             Slot::Var(name) => write!(formatter, "var.{name}")?,
+            Slot::Title => formatter.write_str("title")?,
             Slot::Now => formatter.write_str("now")?,
             Slot::Date => formatter.write_str("date")?,
             Slot::Time => formatter.write_str("time")?,
@@ -533,29 +544,34 @@ impl fmt::Display for NotALocalTimestamp {
 impl std::error::Error for NotALocalTimestamp {}
 
 /// What a template is filled from: the variables a caller supplied, one
-/// clock reading, the sequence number where one is allocated, and the path
-/// captures where a schema rule's match bound them.
+/// clock reading, the sequence number where one is allocated, the title of a
+/// document whose path is known, and the path captures where a schema rule's
+/// match bound them.
 #[derive(Clone, Debug)]
 pub struct TemplateValues {
     variables: BTreeMap<String, String>,
     at: Option<LocalTimestamp>,
     seq: Option<u64>,
+    title: Option<String>,
     captures: Captures,
 }
 
 impl TemplateValues {
-    /// `variables` by name, read at `at`, with no sequence number.
+    /// `variables` by name, read at `at`, with no sequence number and no
+    /// title.
     pub fn new(variables: BTreeMap<String, String>, at: LocalTimestamp) -> Self {
         TemplateValues::reading(variables, Some(at))
     }
 
     /// `variables` by name, read at `at` — `None` for values a template
-    /// reading no clock token is filled from — with no sequence number.
+    /// reading no clock token is filled from — with no sequence number and no
+    /// title.
     pub(crate) fn reading(variables: BTreeMap<String, String>, at: Option<LocalTimestamp>) -> Self {
         TemplateValues {
             variables,
             at,
             seq: None,
+            title: None,
             captures: Captures::default(),
         }
     }
@@ -580,6 +596,16 @@ impl TemplateValues {
         self
     }
 
+    /// The same values, titled by the file name of `path`, the finished path
+    /// of the document being filled: what `{{title}}` stands for.
+    #[must_use]
+    pub fn titled_by(mut self, path: &DocumentPath) -> Self {
+        let path = path.as_str();
+        let file_name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+        self.title = Some(leaf_stem(file_name).to_string());
+        self
+    }
+
     pub(crate) fn seq(&self) -> Option<u64> {
         self.seq
     }
@@ -597,6 +623,10 @@ pub enum FillError {
     },
     /// `{{seq}}` is filled with no sequence number supplied.
     NoSeq,
+    /// `{{title}}` is filled with no document path to take it from. A schema
+    /// read holds `{{title}}` to the templates filled after a document's path
+    /// is, so this is a caller that did not supply it.
+    NoTitle,
     /// `{{now}}`, `{{date}}` or `{{time}}` is filled with no clock reading
     /// supplied. A clock reading is supplied wherever a template reading
     /// the clock is filled, so this is a caller that did not supply one.
@@ -653,6 +683,9 @@ impl fmt::Display for FillError {
                 write!(formatter, "no value is supplied for the variable `{name}`")
             }
             FillError::NoSeq => formatter.write_str("`{{seq}}` is filled with no sequence number"),
+            FillError::NoTitle => {
+                formatter.write_str("`{{title}}` is filled with no document path")
+            }
             FillError::NoClock => {
                 formatter.write_str("a clock token is filled with no clock reading")
             }
@@ -734,7 +767,7 @@ impl fmt::Display for TemplateError {
             ),
             TemplateError::UnknownToken { token } => write!(
                 formatter,
-                "holds `{{{{{token}}}}}`, and a token is `{{{{seq}}}}`, `{{{{var.NAME}}}}`, `{{{{now}}}}`, `{{{{date}}}}`, `{{{{time}}}}` or `{{{{path.NAME}}}}`"
+                "holds `{{{{{token}}}}}`, and a token is `{{{{seq}}}}`, `{{{{var.NAME}}}}`, `{{{{title}}}}`, `{{{{now}}}}`, `{{{{date}}}}`, `{{{{time}}}}` or `{{{{path.NAME}}}}`"
             ),
             TemplateError::UnknownFilter { token, filter } => {
                 write!(formatter, "holds `{{{{{token}}}}}`, ")?;

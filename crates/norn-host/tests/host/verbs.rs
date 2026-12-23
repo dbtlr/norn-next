@@ -1080,6 +1080,95 @@ fn create_by_rule_preview_clock_requires_and_pinned_schema() {
     assert!(!vault.path().join("elsewhere").exists());
 }
 
+/// **`{{title}}` is the file name the creation takes**, after the target's
+/// filters and its number, so two creations of one rule in one plan each read
+/// their own, and `{{var.title}}` stays what the caller supplied. A body and a
+/// `title` field the caller sends still stand.
+#[test]
+fn create_by_rule_fills_title_from_the_final_file_name() {
+    let schema = "version: 1
+creatable:
+  task:
+    target: \"tasks/task-{{seq}}.md\"
+    variables: [title]
+    frontmatter_defaults:
+      title: \"{{title}}\"
+      meta: {of: [\"{{title|upper}}\"]}
+    body: \"# {{var.title}} ({{title}})\\n\"
+  filtered:
+    target: \"notes/{{var.title | slug}}.md\"
+    variables: [title]
+    body: \"{{title}}\\n\"
+  dotted:
+    target: \"notes/v1.2.md\"
+    body: \"{{title|upper}}\\n\"
+";
+    let (_sandbox, vault, host) =
+        a_schema_vault("verbs-title-token", schema, &[("tasks/task-41.md", "41\n")]);
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let creating = |rule: &str, supplied: &[(&str, &str)]| {
+        Operation::new(OperationKind::create_by_rule(
+            Some(rule.to_string()),
+            variables(supplied),
+            ValueMap::default(),
+            None,
+        ))
+    };
+    let plan = AuthoredPlan::new(
+        address(&vault),
+        vec![
+            creating("task", &[("title", "Spring Launch")]),
+            creating("task", &[("title", "{{title}}")]),
+            creating("filtered", &[("title", "\u{c9}t\u{e9} Stra\u{df}e")]),
+            creating("dotted", &[]),
+        ],
+    );
+    let (landed, _, targets) = applied(host.apply(ApplyParams::new(
+        ApplyMode::Apply,
+        PlanDocument::operations(plan),
+    )));
+    assert_eq!(landed.operations.len(), 4);
+    assert_eq!(
+        targets,
+        wrote(&[
+            "notes/v1.2.md",
+            "notes/\u{e9}t\u{e9}-stra\u{df}e.md",
+            "tasks/task-42.md",
+            "tasks/task-43.md",
+        ])
+    );
+    assert_eq!(
+        read(&vault, "tasks/task-42.md"),
+        "---\ntitle: task-42\nmeta:\n  of:\n    - TASK-42\n---\n# Spring Launch (task-42)\n"
+    );
+    assert_eq!(
+        read(&vault, "tasks/task-43.md"),
+        "---\ntitle: task-43\nmeta:\n  of:\n    - TASK-43\n---\n# {{title}} (task-43)\n"
+    );
+    assert_eq!(
+        read(&vault, "notes/\u{e9}t\u{e9}-stra\u{df}e.md"),
+        "\u{e9}t\u{e9}-stra\u{df}e\n"
+    );
+    assert_eq!(read(&vault, "notes/v1.2.md"), "V1.2\n");
+
+    let sent = NewParams::for_subject(
+        address(&vault),
+        ApplyMode::Preview,
+        NewSubject::by_rule(
+            "task",
+            variables(&[("title", "Spring Launch")]),
+            fields(vec![("title", AuthoredValue::string("{{title}}"))]),
+            Some("Mine: {{title}}\n".to_string()),
+        ),
+    );
+    let (_, content) = the_create(&previewed(host.new_document(sent)));
+    assert!(
+        content.starts_with("---\ntitle: '{{title}}'\n")
+            && content.ends_with("---\nMine: {{title}}\n"),
+        "{content}"
+    );
+}
+
 /// A reload whose schema names a filter the grammar does not is refused, and
 /// the schema already active goes on filling its filtered templates.
 #[test]

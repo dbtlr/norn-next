@@ -629,3 +629,60 @@ creatable:
     assert_eq!(String::from_utf8(written).unwrap(), created);
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// `{{title}}` is the numbered file's name and `{{var.title}}` the supplied
+/// title, previewed alike through either interface and written as previewed.
+#[test]
+fn a_creation_titled_by_its_file_name_previews_the_bytes_it_creates() {
+    let (fixture, served, port, bearer) = host("cli-new-title", "");
+    let root = a_vault(&fixture, "notes");
+    fs::create_dir(root.join(".norn")).unwrap();
+    fs::write(
+        root.join(".norn/schema.yaml"),
+        r##"version: 1
+creatable:
+  task:
+    target: "tasks/task-{{seq}}.md"
+    variables: [title]
+    frontmatter_defaults: {id: "{{title}}", title: "{{var.title}}"}
+    body: "# {{var.title}}\n\nFile: {{title}}\n"
+"##,
+    )
+    .unwrap();
+    fs::create_dir(root.join("tasks")).unwrap();
+    fs::write(root.join("tasks/task-41.md"), "41\n").unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let created = "---\nid: task-42\ntitle: Spring Launch\n---\n# Spring Launch\n\nFile: task-42\n";
+
+    let arguments =
+        json!({"vault":address("notes"),"as":"task","variables":{"title":"Spring Launch"}});
+    let previewed = mcp(port, &bearer, "new_preview", &arguments);
+    let plan = previewed["report"]["plan"].clone();
+    let operation = &plan["operations"][0]["fields"];
+    assert_eq!(operation["path"], "tasks/task-42.md", "{previewed}");
+    assert_eq!(operation["content"], created, "{previewed}");
+
+    let shown = piped(
+        &fixture,
+        port,
+        "",
+        &[
+            "new",
+            "--as",
+            "task",
+            "--var",
+            "title=Spring Launch",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(shown["report"]["plan"], plan);
+    assert!(!root.join("tasks/task-42.md").exists());
+
+    let applied = mcp(port, &bearer, "apply", &json!({"plan":plan}));
+    assert_eq!(applied["report"]["outcome"], "applied", "{applied}");
+    assert_eq!(
+        fs::read(root.join("tasks/task-42.md")).unwrap(),
+        created.as_bytes()
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

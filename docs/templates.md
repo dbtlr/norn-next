@@ -30,6 +30,7 @@ This previews `notes/<today>-release-plan.md`, with the title
 | --- | --- |
 | `{{var.NAME}}` | A variable the creation rule declares in `variables` |
 | `{{seq}}` | The next sequence number |
+| `{{title}}` | The new file's name, without its folder and last extension |
 | `{{now}}` | The local time when the change is planned, as `2026-10-01T19:00:00+02:00` |
 | `{{date}}` | The local day, as `2026-10-01` |
 | `{{time}}` | The local hour and minute, as `19:00` |
@@ -38,12 +39,45 @@ This previews `notes/<today>-release-plan.md`, with the title
 A value you supply is used as text. A value holding `{{` is not read as a
 template. A template has no way to write a literal `{{`.
 
+## The file name as a title
+
+`{{title}}` is the name of the file Norn creates. Norn fills the target path
+first, with its filters and sequence number, then fills the rest. Only the
+last extension is dropped, so `notes/v1.2.md` gives `v1.2`. The name keeps its
+case and characters.
+
+```yaml
+version: 1
+creatable:
+  task:
+    target: "tasks/task-{{seq}}.md"
+    variables: [title]
+    frontmatter_defaults:
+      id: "{{title}}"
+      title: "{{var.title}}"
+    body: "# {{var.title}}\n\nFile: {{title}}\n"
+```
+
+With the title `Spring Launch` and `tasks/task-41.md` as the highest task, the
+new file is `tasks/task-42.md`. `{{var.title}}` renders `Spring Launch` and
+`{{title}}` renders `task-42`.
+
+The two names differ:
+
+- `{{title}}` is the file name. It needs no entry in `variables`.
+- `{{var.title}}` is a variable the rule declares and you supply.
+- `title` as a frontmatter field is an ordinary field. It holds what its
+  template or your `--set` gives it.
+
+A target cannot hold `{{title}}`, because a file cannot be named after its own
+name. In a creation rule's target, use `{{var.title}}`.
+
 ## Where tokens may stand
 
 | Template | Tokens it may hold |
 | --- | --- |
 | Creation rule `target` | `var`, `seq`, `now`, `date`, `time` |
-| Creation rule `frontmatter_defaults` strings and `body` | `var`, `now`, `date`, `time` |
+| Creation rule `frontmatter_defaults` strings and `body` | `var`, `title`, `now`, `date`, `time` |
 | Inbox `target` | `seq`, `now`, `date`, `time` |
 | Schema rule `required` defaults and `allowed_paths.route` | `now`, `date`, `time`, `path` |
 
@@ -86,6 +120,13 @@ are not allowed.
 
 An unknown or empty filter makes the schema invalid. A reload then keeps the
 schema already in use.
+
+## Move from older templates
+
+In older Norn releases, `{{title}}` in a creation rule's target or body was the
+title you typed. In `frontmatter_defaults` it was already the file name. Now it
+is the file name everywhere it is allowed. Where you want the typed title, write
+`{{var.title}}` and add `title` to the rule's `variables`.
 
 ## Move from `slugify`
 

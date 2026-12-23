@@ -733,3 +733,89 @@ fn a_filtered_value_that_empties_or_breaks_a_target_is_refused_with_its_chain() 
         );
     }
 }
+
+/// Values for a document written at `path`: what `{{title}}` is read from.
+fn titled(variables: &[(&str, &str)], path: &str) -> TemplateValues {
+    values(variables).titled_by(&DocumentPath::new(path).expect("a document path"))
+}
+
+#[test]
+fn title_is_the_file_name_without_its_folder_and_final_extension() {
+    for (path, expected) in [
+        ("tasks/task-42.md", "task-42"),
+        ("task-42.md", "task-42"),
+        ("notes/v1.2.md", "v1.2"),
+        ("a.b/c/.hidden.md", ".hidden"),
+        (
+            "notes/Stra\u{df}e \u{c9}t\u{e9}.md",
+            "Stra\u{df}e \u{c9}t\u{e9}",
+        ),
+        ("notes/cafe\u{301}.md", "cafe\u{301}"),
+    ] {
+        assert_eq!(
+            filled("{{title}}", &titled(&[], path)).as_deref(),
+            Ok(expected),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        filled(
+            "{{title|unsep|upper}} {{title | strip_date_prefix | titlecase}}",
+            &titled(&[], "notes/2026-05-17-my_note.md")
+        )
+        .as_deref(),
+        Ok("2026 05 17 MY NOTE My Note")
+    );
+    assert_eq!(filled("{{title}}", &values(&[])), Err(FillError::NoTitle));
+}
+
+#[test]
+fn title_fills_bodies_and_nested_defaults_beside_the_variable_of_that_name() {
+    let schema = VaultSchema::parse(
+        b"version: 1
+creatable:
+  task:
+    target: \"tasks/{{var.title | slug}}.md\"
+    variables: [title]
+    frontmatter_defaults:
+      id: \"{{title}}\"
+      meta:
+        seen: [\"{{title|upper}} is {{var.title}}\"]
+    body: \"# {{var.title}} ({{title}})\"
+  bare:
+    target: \"bare.md\"
+    body: \"{{title}}\"
+",
+    )
+    .expect("title stands in a body and every default");
+    let rule = schema.creation_rule("task").unwrap();
+    let supplied = [("title", "Spring {{title}}")];
+    let path = rule.target().fill(&values(&supplied)).unwrap();
+    assert_eq!(path.as_str(), "tasks/spring-title.md");
+    let vals = values(&supplied).titled_by(&path);
+    assert_eq!(
+        rule.fill_frontmatter_defaults(&vals).unwrap().entries(),
+        [
+            ("id".to_string(), AuthoredValue::string("spring-title")),
+            (
+                "meta".to_string(),
+                map(vec![(
+                    "seen",
+                    AuthoredValue::list([AuthoredValue::string(
+                        "SPRING-TITLE is Spring {{title}}"
+                    )])
+                )])
+            ),
+        ]
+    );
+    assert_eq!(
+        rule.body().map(|body| body.fill(&vals)),
+        Some(Ok("# Spring {{title}} (spring-title)".to_string()))
+    );
+    let bare = schema.creation_rule("bare").unwrap();
+    assert!(bare.variables().is_empty());
+    assert_eq!(
+        bare.body().map(|body| body.fill(&titled(&[], "bare.md"))),
+        Some(Ok("bare".to_string()))
+    );
+}
