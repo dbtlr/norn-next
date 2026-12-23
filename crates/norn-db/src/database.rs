@@ -1158,10 +1158,12 @@ pub(crate) fn connect_at_rest(path: &Path) -> Result<Option<Connection>, DbError
 ///
 /// Where no shared-memory file stands, no connection is writing, so the
 /// database is opened immutable, which takes no lock and reads no log. A
-/// complete pair is opened with `readonly_shm`, so shared memory is never
-/// written: a host serving the database is joined as a reader, and the
-/// remnant a crashed host left is read through a wal-index SQLite builds in
-/// memory. What neither can judge truthfully is refused: a filled log without
+/// complete pair is opened with `readonly_shm`, so another process's shared
+/// memory is never written: a host serving the database is joined as a reader,
+/// and the remnant a crashed host left is read through a wal-index SQLite
+/// builds in memory. Inside the process that serves the database, SQLite
+/// shares that process's own mapping instead, and the inspection sets a read
+/// mark in it as any reader there does. What neither can judge truthfully is refused: a filled log without
 /// shared memory needs a writable open to recover its pages, shared memory
 /// without a log has lost whatever the log held, and an empty main file says
 /// nothing about the log beside it.

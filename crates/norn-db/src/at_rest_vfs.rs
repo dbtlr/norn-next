@@ -1,5 +1,5 @@
 //! The file layer an at-rest inspection opens through: SQLite's own, unable
-//! to create or delete a named file.
+//! to create or delete the database, its log or its journal.
 //!
 //! SQLite opens a write-ahead log with its create flag set whatever the
 //! connection's flags say, and deletes one it finds beside an empty database.
@@ -8,6 +8,10 @@
 //! every named file opens read-only and only if it stands, and no file is
 //! deleted. Reading, locking and shared memory are SQLite's own, so an
 //! inspection still meets other connections as any reader does.
+//!
+//! **Shared memory is not held here.** SQLite opens `-shm` without asking this
+//! layer, and would create it. The `readonly_shm` or `immutable` parameter an
+//! open carries is what prevents that, so an open needs both.
 //!
 //! **This is the crate's one module allowed `unsafe`.** SQLite takes a file
 //! layer only as a C structure of function pointers.
@@ -43,8 +47,9 @@ pub(crate) fn register() -> Result<(), c_int> {
         if default.is_null() {
             return Err(ffi::SQLITE_ERROR);
         }
-        // SAFETY: non-null and valid, as above. The structure is plain data,
-        // and nothing in this workspace changes a registered one.
+        // SAFETY: non-null and valid, as above, and plain data. The one write
+        // to it this workspace causes is to its `pNext`, by the registration
+        // below, which runs after this copy and replaces the copy's own.
         let mut layer = unsafe { *default };
         let Some(open) = layer.xOpen else {
             return Err(ffi::SQLITE_ERROR);

@@ -300,7 +300,8 @@ pub enum AtRest {
     Rebuilt(RebuildReason),
 }
 
-/// Judge the database at `path` as [`open`] would, and change nothing.
+/// Judge the database at `path` as [`open`] would, and change nothing but, in
+/// the process that serves it, the read mark any reader there sets.
 ///
 /// The mechanics verdict and the client's own run in the order an open runs
 /// them, over a connection that only reads and can neither create nor delete

@@ -1036,7 +1036,8 @@ mod ceremony {
 
     /// A writer that closes while an inspection is reading finds a reader
     /// there, so it leaves its complete pair for the next open, as it would
-    /// for any reader. The inspection moves none of it, then or later.
+    /// for any reader. The inspection leaves the database and its log as they
+    /// were, and a later one leaves shared memory too.
     #[test]
     fn an_at_rest_inspection_leaves_the_pair_of_a_writer_that_closed_beside_it() {
         struct Closing {
