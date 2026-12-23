@@ -536,7 +536,7 @@ impl std::fmt::Display for PageRefusal {
             }
             PageRefusal::AmbiguousTarget(ambiguity) => write!(
                 formatter,
-                "`{}` names {} documents, and a get answers about one",
+                "`{}` names {} documents, and this read answers about one",
                 ambiguity.target,
                 ambiguity.head.total()
             ),
@@ -640,6 +640,7 @@ fn answer_named(answer: AnswerShape) -> &'static str {
         AnswerShape::Section => "a section",
         AnswerShape::Block => "a block",
         AnswerShape::Summary => "a summary",
+        AnswerShape::Source => "a whole document",
         _ => "this answer",
     }
 }

@@ -208,6 +208,8 @@ pub enum Verb {
     Search,
     /// One document, addressed by a resolution target.
     Get,
+    /// One whole document exactly as its file holds it.
+    Cat,
     /// How many documents match, grouped by a key where one is asked for.
     Count,
     /// The findings standing over a vault.
@@ -290,6 +292,7 @@ impl Verb {
             Self::Find => VerbEffect::Reads,
             Self::Search => VerbEffect::Reads,
             Self::Get => VerbEffect::Reads,
+            Self::Cat => VerbEffect::Reads,
             Self::Count => VerbEffect::Reads,
             Self::Validate => VerbEffect::Reads,
             Self::Describe => VerbEffect::Reads,
@@ -325,6 +328,7 @@ impl Verb {
             Self::Find => false,
             Self::Search => false,
             Self::Get => false,
+            Self::Cat => false,
             Self::Count => false,
             Self::Validate => false,
             Self::Describe => false,
@@ -360,6 +364,7 @@ impl Verb {
             Self::Find => "Documents matching a conjunction of predicates, in a stated order.",
             Self::Search => "Ranked hits for a query, answered from the vault's search ladder.",
             Self::Get => "One document, addressed by a resolution target.",
+            Self::Cat => "One whole document exactly as its file holds it.",
             Self::Count => "How many documents match, grouped by a key where one is asked for.",
             Self::Validate => "The findings standing over a vault.",
             Self::Describe => "What a vault declares about itself and what its documents carry.",
@@ -411,6 +416,7 @@ impl Verb {
             Self::Find => schemars::schema_for!(crate::FindParams),
             Self::Search => schemars::schema_for!(crate::SearchParams),
             Self::Get => schemars::schema_for!(crate::GetParams),
+            Self::Cat => schemars::schema_for!(crate::CatParams),
             Self::Count => schemars::schema_for!(crate::CountParams),
             Self::Validate => schemars::schema_for!(crate::ValidateParams),
             Self::Describe => schemars::schema_for!(crate::DescribeParams),
@@ -445,10 +451,11 @@ impl Verb {
     /// Reading a verb back and enumerating the registry both walk this list,
     /// so a variant absent here is unreadable and unadvertisable — the schema
     /// suite holds this list equal to the enum itself.
-    pub const ALL: [Verb; 29] = [
+    pub const ALL: [Verb; 30] = [
         Verb::Find,
         Verb::Search,
         Verb::Get,
+        Verb::Cat,
         Verb::Count,
         Verb::Validate,
         Verb::Describe,
@@ -483,6 +490,7 @@ impl Verb {
             Verb::Find => "find",
             Verb::Search => "search",
             Verb::Get => "get",
+            Verb::Cat => "cat",
             Verb::Count => "count",
             Verb::Validate => "validate",
             Verb::Describe => "describe",
@@ -527,6 +535,7 @@ impl Verb {
             Verb::Find
             | Verb::Search
             | Verb::Get
+            | Verb::Cat
             | Verb::Count
             | Verb::Validate
             | Verb::Describe

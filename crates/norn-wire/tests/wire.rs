@@ -2,10 +2,10 @@
 
 mod verbs {
     use norn_wire::{
-        Addressing, ApplyReport, CountReport, DescribeReport, DoctorRegistryReport, FindReport,
-        GetReport, InitReport, ListReport, MigrateReport, RebuildReport, RegisterReport,
-        ReloadReport, ResolveReport, SearchReport, StatusReport, TokenAddReport, TokenListReport,
-        TokenRevokeReport, UnregisterReport, ValidateReport, VaultSetReport, Verb,
+        Addressing, ApplyReport, CatReport, CountReport, DescribeReport, DoctorRegistryReport,
+        FindReport, GetReport, InitReport, ListReport, MigrateReport, RebuildReport,
+        RegisterReport, ReloadReport, ResolveReport, SearchReport, StatusReport, TokenAddReport,
+        TokenListReport, TokenRevokeReport, UnregisterReport, ValidateReport, VaultSetReport, Verb,
     };
     use serde_json::Value;
     use std::collections::BTreeSet;
@@ -79,6 +79,15 @@ mod verbs {
                 report_rows: None,
                 params: serde_json::to_value(Verb::Get.params_schema()).unwrap(),
                 report: schema_of::<GetReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::Cat,
+                params_type: "CatParams",
+                report_type: "CatReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::Cat.params_schema()).unwrap(),
+                report: schema_of::<CatReport>(),
             },
             Spelling {
                 vault_at: VaultAt::Params,
@@ -764,6 +773,9 @@ mod schema {
             schema_of::<CollectionSelector>(),
             schema_of::<CollectionPage>(),
             schema_of::<GetReport>(),
+            schema_of::<norn_wire::CatParams>(),
+            schema_of::<norn_wire::CatReport>(),
+            schema_of::<norn_wire::SourceRefusal>(),
             schema_of::<GroupKey>(),
             schema_of::<GroupEntry>(),
             schema_of::<Tally>(),
@@ -1262,6 +1274,7 @@ mod schema {
                     "serve/report-stale",
                     "serve/host-unprepared",
                     "vault/rebuild-refused",
+                    "vault/source-refused",
                 ])
             );
         }
@@ -1334,6 +1347,7 @@ mod schema {
                     "serve/report-stale",
                     "serve/host-unprepared",
                     "vault/rebuild-refused",
+                    "vault/source-refused",
                 ])
             );
         }
@@ -3163,6 +3177,7 @@ mod round_trip {
             ReasonCode::ServeReportStale,
             ReasonCode::ServeHostUnprepared,
             ReasonCode::VaultRebuildRefused,
+            ReasonCode::VaultSourceRefused,
         ]
     }
 
@@ -3265,6 +3280,7 @@ mod round_trip {
                 Hint::resolves(target("glossary")),
             ),
             ErrorDetail::unknown_target(target("glossary")),
+            ErrorDetail::source_refused(path("notes/a.md"), norn_wire::SourceRefusal::changed()),
             ErrorDetail::reload_busy(),
             ErrorDetail::cursor_order_changed(CursorOrderChanged::new(
                 "fp-1",
@@ -3291,6 +3307,7 @@ mod round_trip {
             ErrorDetail::part_not_taken(RequestPart::Column, Some(AnswerShape::Block)),
             ErrorDetail::part_not_taken(RequestPart::Limit, Some(AnswerShape::Record)),
             ErrorDetail::part_not_taken(RequestPart::Cursor, Some(AnswerShape::Summary)),
+            ErrorDetail::part_not_taken(RequestPart::Anchor, Some(AnswerShape::Source)),
             ErrorDetail::part_not_taken(RequestPart::unknown("a sort key"), None),
             ErrorDetail::unsatisfied(unsatisfied_parts()),
             ErrorDetail::unsatisfied(vec![Unsatisfied::unknown_predicate_key("stauts", vec![])]),
@@ -6357,6 +6374,15 @@ mod round_trip {
                     .with_after(cursors().remove(0)),
             );
             round_trip(&GetParams::new(vault.clone(), target("glossary")));
+            round_trip(&norn_wire::CatParams::new(
+                vault.clone(),
+                target("glossary"),
+            ));
+            round_trip(&norn_wire::CatReport::new(
+                path("notes/a.md"),
+                norn_wire::ContentHash::new(format!("sha256:{}", "0a".repeat(32))).unwrap(),
+                "\u{feff}---\r\n# c\r\n---\r\n\0caf\u{e9} \u{2028}no final newline",
+            ));
             round_trip(
                 &GetParams::new(vault.clone(), target("glossary#Design"))
                     .with_columns(columns())
@@ -7328,6 +7354,61 @@ mod round_trip {
                 r#"{"code":"vault/root-unavailable","name":"notes","root":"/vaults/notes"}"#
             );
             assert_eq!(detail.fault_class(), norn_wire::FaultClass::Operator);
+        }
+        // a_source_refusal_names_the_document_and_why_its_text_is_withheld
+        {
+            use norn_wire::{FaultClass, SourceRefusal};
+            for (reason, spelled, class) in [
+                (
+                    SourceRefusal::excluded(),
+                    r#"{"kind":"excluded"}"#,
+                    FaultClass::Missing,
+                ),
+                (
+                    SourceRefusal::missing(),
+                    r#"{"kind":"missing"}"#,
+                    FaultClass::Missing,
+                ),
+                (
+                    SourceRefusal::not_a_file(),
+                    r#"{"kind":"not_a_file"}"#,
+                    FaultClass::Missing,
+                ),
+                (
+                    SourceRefusal::permission_denied(),
+                    r#"{"kind":"permission_denied"}"#,
+                    FaultClass::Operator,
+                ),
+                (
+                    SourceRefusal::unreadable("an input/output error"),
+                    r#"{"kind":"unreadable","detail":"an input/output error"}"#,
+                    FaultClass::Operator,
+                ),
+                (
+                    SourceRefusal::not_utf8(7),
+                    r#"{"kind":"not_utf8","valid_up_to":7}"#,
+                    FaultClass::Operator,
+                ),
+                (
+                    SourceRefusal::too_large(8_388_609, 8_388_608),
+                    r#"{"kind":"too_large","bytes":8388609,"limit":8388608}"#,
+                    FaultClass::TooLarge,
+                ),
+                (
+                    SourceRefusal::changed(),
+                    r#"{"kind":"changed"}"#,
+                    FaultClass::Unavailable,
+                ),
+            ] {
+                let detail = ErrorDetail::source_refused(path("notes/a.md"), reason);
+                assert_eq!(
+                    wire(&detail),
+                    format!(
+                        r#"{{"code":"vault/source-refused","path":"notes/a.md","reason":{spelled}}}"#
+                    )
+                );
+                assert_eq!(detail.fault_class(), class, "{spelled}");
+            }
         }
         // a_collision_refuses_a_list_that_names_fewer_than_two_vaults
         {

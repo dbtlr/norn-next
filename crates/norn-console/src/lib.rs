@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! Presentation policy shared by commands. All output goes through Loom.
+//! Presentation policy shared by commands. All output goes through Loom, but
+//! for a document's source ([`source`]), which no view may touch.
 
 mod process;
 pub use process::{options, options_with_argv};
@@ -7,6 +8,8 @@ pub use process::{options, options_with_argv};
 pub use loomcli_plugins::help::extension::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 pub use loomcli_plugins::help::help;
 pub use loomcli_plugins::interaction::interaction;
+
+use std::io::{self, Write};
 
 use loomcli_core::{
     Activation, Context, Error, Failure, FatalError, MiddlewareContext, Next, NoOptions, Out,
@@ -30,6 +33,19 @@ pub fn literal(value: &str) -> String {
 /// escaped so none is resolved, and no newline added.
 pub fn generated_text() -> View<String> {
     View::new(|text: &String, _context: &ViewContext| escape(text))
+}
+
+/// Write a document's source on stdout: its bytes and nothing else, flushed.
+///
+/// **No view stands between them.** Every Loom view renders under the
+/// destination's terminal policy, which may rewrite a control sequence, and a
+/// message gains a newline it lacks, so the one output that promises exact
+/// bytes writes them itself.
+#[allow(clippy::disallowed_methods)] // The one stdout write that no view may rewrite.
+pub fn source(text: &str) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(text.as_bytes())?;
+    stdout.flush()
 }
 
 /// Whether the terminal can show this word without replacing any characters.

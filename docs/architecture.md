@@ -95,6 +95,16 @@ could return the wrong section. Account for changes already observed when
 a read arrives, then answer as soon as its inputs are trustworthy. Waiting
 for the entire vault to go quiet could starve every reader.
 
+One read answers from the file: a request for a document’s exact source.
+The index names the document, since only a document of the vault may be
+read, and the text and its hash then come from the disk together. Nothing
+rebuilds a source from indexed parts, because the parts no longer hold the
+author’s formatting. The answer can be newer than the snapshot that named it,
+so it says which bytes it is. A file seen changing is refused, and a save in
+progress is waited out for a short, bounded time. An in-place save that
+pauses part-way for longer can still be read part-written. The hash is of the
+text returned, so a write guarded by it is refused once the save completes.
+
 A bulk edit can select documents from the index. Before publishing it,
 check the actual targets and the assumptions the plan depends on. A new
 backlink can change the safety of a deletion even when the target’s bytes

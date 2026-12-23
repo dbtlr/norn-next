@@ -4,6 +4,8 @@ use super::cli::cli;
 use super::*;
 use norn_testkit::process::{Outcome, Run, RunStatus};
 
+#[path = "read_cli/cat.rs"]
+mod cat;
 #[path = "read_cli/content_hash.rs"]
 mod content_hash;
 #[path = "read_cli/count.rs"]

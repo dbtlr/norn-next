@@ -11,11 +11,11 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use norn_wire::{
-    ApplyParams, CountParams, DeleteParams, DescribeParams, DoctorRegistryParams, EditParams,
-    FindParams, GetParams, InitParams, ListParams, MigrateParams, MoveParams, NewParams,
-    RegisterParams, ReloadParams, RepairParams, ResolveParams, RewriteWikilinkParams, SearchParams,
-    SetParams, StatusParams, TokenAddParams, TokenListParams, TokenRevokeParams, TransitionRequest,
-    UnregisterParams, ValidateParams, VaultSetParams, Verb,
+    ApplyParams, CatParams, CountParams, DeleteParams, DescribeParams, DoctorRegistryParams,
+    EditParams, FindParams, GetParams, InitParams, ListParams, MigrateParams, MoveParams,
+    NewParams, RegisterParams, ReloadParams, RepairParams, ResolveParams, RewriteWikilinkParams,
+    SearchParams, SetParams, StatusParams, TokenAddParams, TokenListParams, TokenRevokeParams,
+    TransitionRequest, UnregisterParams, ValidateParams, VaultSetParams, Verb,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -187,6 +187,7 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
         (Verb::Find, value(&FindParams::new(typed()))),
         (Verb::Search, value(&SearchParams::new(typed(), "alpha"))),
         (Verb::Get, value(&GetParams::new(typed(), target("alpha")))),
+        (Verb::Cat, value(&CatParams::new(typed(), target("alpha")))),
         (Verb::Count, value(&CountParams::new(typed()))),
         (Verb::Validate, value(&ValidateParams::new(typed()))),
         (Verb::Describe, value(&DescribeParams::new(typed()))),
@@ -195,6 +196,7 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
             Verb::Find => call::<FindParams>(port, &bearer, verb, &body),
             Verb::Search => call::<SearchParams>(port, &bearer, verb, &body),
             Verb::Get => call::<GetParams>(port, &bearer, verb, &body),
+            Verb::Cat => call::<CatParams>(port, &bearer, verb, &body),
             Verb::Count => call::<CountParams>(port, &bearer, verb, &body),
             Verb::Validate => call::<ValidateParams>(port, &bearer, verb, &body),
             _ => call::<DescribeParams>(port, &bearer, verb, &body),

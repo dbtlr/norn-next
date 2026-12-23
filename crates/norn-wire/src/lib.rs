@@ -58,12 +58,13 @@
 //! lowercase [`hex`] codec a token's secret, a bearer, a nonce and a MAC are
 //! written in is here too.
 //!
-//! The six read verbs are spelled here as one params type and one report type
+//! The seven read verbs are spelled here as one params type and one report type
 //! each: [`FindParams`] answering [`FindReport`], [`SearchParams`] answering
 //! [`SearchReport`] over the [`RungSelection`] it asks for, declaring the
 //! [`LadderDeclaration`] of [`RungReport`]s it ran beside the [`Hit`]s it
 //! ranked,
-//! [`GetParams`] answering [`GetReport`], [`CountParams`] answering
+//! [`GetParams`] answering [`GetReport`], [`CatParams`] answering [`CatReport`]
+//! or refused for a [`SourceRefusal`], [`CountParams`] answering
 //! [`CountReport`] — a [`CountPage`] of [`Tally`]s, or a [`CountSummary`] of
 //! one [`KeySummary`] a key, with the [`DateSummary`] of a date field —
 //! [`ValidateParams`] answering
@@ -733,6 +734,7 @@ pub use plan::value::{
 pub use plan::write_target::WriteTarget;
 pub use predicate::Predicate;
 pub use product::{AnswerAdvisory, ComparedBy, RungSkipReason, Unsatisfied, VaultAnswer};
+pub use read::cat::{CatParams, CatReport, SourceRefusal};
 pub use read::count::{
     CountPage, CountParams, CountReport, CountSummary, DateSummary, GroupEntry, GroupKey,
     KeySummary, Tally,

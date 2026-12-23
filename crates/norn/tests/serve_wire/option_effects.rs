@@ -733,8 +733,9 @@ fn help_lists_the_same_options_short_and_long_and_describes_a_shared_option_once
 /// `vault list` and `vault resolve` read the registry, the token commands
 /// act on the installation's credentials, and the service commands run the
 /// channel's one host.
-const TAKES_VAULT: [&str; 21] = [
+const TAKES_VAULT: [&str; 22] = [
     "apply",
+    "cat",
     "count",
     "delete",
     "describe",

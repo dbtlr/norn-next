@@ -53,7 +53,7 @@ use std::time::Instant;
 
 use norn_host::{Host, HostError, PendingApply, ProductionEntryOps};
 use norn_wire::{
-    Addressing, ApplyMode, ApplyParams, CountParams, DeleteParams, DescribeParams,
+    Addressing, ApplyMode, ApplyParams, CatParams, CountParams, DeleteParams, DescribeParams,
     DoctorRegistryParams, EditParams, ErrorEnvelope, FindParams, GetParams, InitParams, ListParams,
     MigrateParams, MoveParams, NewParams, RebuildParams, RegisterParams, ReloadParams,
     RepairParams, ResolveParams, RewriteWikilinkParams, SearchParams, SetParams, StatusParams,
@@ -114,6 +114,7 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
         Verb::Find
         | Verb::Search
         | Verb::Get
+        | Verb::Cat
         | Verb::Count
         | Verb::Validate
         | Verb::Describe
@@ -271,6 +272,9 @@ pub(crate) fn dispatch(
         }),
         Verb::Get => call(body, |params: GetParams| {
             answered_for(&params.vault, host.get(&params))
+        }),
+        Verb::Cat => call(body, |params: CatParams| {
+            answered_for(&params.vault, host.cat(&params))
         }),
         Verb::Count => call(body, |params: CountParams| {
             answered_for(&params.vault, host.count(&params))
@@ -789,6 +793,7 @@ mod report_tests {
             Verb::Find => read(ServedHost::find),
             Verb::Search => read(ServedHost::search),
             Verb::Get => read(ServedHost::get),
+            Verb::Cat => read(ServedHost::cat),
             Verb::Count => read(ServedHost::count),
             Verb::Validate => read(ServedHost::validate),
             Verb::Describe => read(ServedHost::describe),

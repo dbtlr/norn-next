@@ -444,6 +444,14 @@ fn every_served_mcp_tool_is_enrolled() {
         .unwrap(),
     );
     answered(
+        "cat",
+        serde_json::to_value(norn_wire::CatParams::new(
+            typed_notes(),
+            norn_wire::ResolutionTarget::new("alpha").unwrap(),
+        ))
+        .unwrap(),
+    );
+    answered(
         "count",
         serde_json::to_value(norn_wire::CountParams::new(typed_notes())).unwrap(),
     );

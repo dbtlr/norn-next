@@ -144,6 +144,17 @@ impl PlanGround {
     /// at its path, and the refusal a read carries once the entry's watcher
     /// reports the root's coverage lost where nothing does.
     pub(crate) fn standing(&self, name: &VaultName) -> Result<(), ErrorEnvelope> {
+        self.standing_for_a_read(name)
+            .map_err(|refused| match refused.code() {
+                norn_wire::ReasonCode::VaultRootChanged => refused,
+                _ => not_run(refused, None),
+            })
+    }
+
+    /// [`PlanGround::standing`], a root that is not there or cannot be read
+    /// answered as a read is refused for it: no plan was asked for, so none is
+    /// said not to have run.
+    pub(crate) fn standing_for_a_read(&self, name: &VaultName) -> Result<(), ErrorEnvelope> {
         match norn_fs::path_identity(&self.root) {
             Ok(Some(now)) if now == self.identity => Ok(()),
             Ok(Some(now)) => Err(ErrorEnvelope::new(
@@ -153,14 +164,11 @@ impl PlanGround {
                     RootIdentity::from_device_and_inode(now.dev, now.ino),
                 ),
             )),
-            Ok(None) => Err(not_run(
-                ReadRefusal::NotServing(Demand::State(TrustState::untrusted(watcher_lost(
-                    WatchError::CoverageLost(self.root.clone()),
-                ))))
-                .answer(name),
-                None,
-            )),
-            Err(refusal) => Err(unreadable(name, refusal)),
+            Ok(None) => Err(ReadRefusal::NotServing(Demand::State(TrustState::untrusted(
+                watcher_lost(WatchError::CoverageLost(self.root.clone())),
+            )))
+            .answer(name)),
+            Err(refusal) => Err(vault_unreadable(name, refusal)),
         }
     }
 }
@@ -916,13 +924,16 @@ pub(crate) fn fully_resolved(resolution: Resolution) -> Result<Resolution, Error
 /// a read carries once the entry's own walk meets the same failure — trust
 /// withdrawn for the environment's refusal, in the environment's words.
 pub(crate) fn unreadable(name: &VaultName, error: impl std::fmt::Display) -> ErrorEnvelope {
-    not_run(
-        ReadRefusal::NotServing(Demand::State(TrustState::untrusted(
-            UntrustedReason::environmental_refusal(error.to_string()),
-        )))
-        .answer(name),
-        None,
-    )
+    not_run(vault_unreadable(name, error), None)
+}
+
+/// The refusal a read carries over a vault the machine would not let the host
+/// read: trust withdrawn for the environment's refusal, in its words.
+pub(crate) fn vault_unreadable(name: &VaultName, error: impl std::fmt::Display) -> ErrorEnvelope {
+    ReadRefusal::NotServing(Demand::State(TrustState::untrusted(
+        UntrustedReason::environmental_refusal(error.to_string()),
+    )))
+    .answer(name)
 }
 
 /// The answer to a plan one of whose documents the machine would not let the

@@ -78,7 +78,9 @@ pub struct ReadTally {
     /// frontier entry it is about to classify, a directory entry whose kind the
     /// stream did not report, the re-stat that pages an entry, the target of
     /// a symbolic link it is classifying, and the `fstat` of a file the walk
-    /// opened for its content, which reads that file's size and mtime.
+    /// opened for its content, which reads that file's size and mtime. A whole
+    /// read within a limit takes two more, the `fstat`s before and after it
+    /// that say whether its file stood still.
     ///
     /// Deliberately outside: the registry's classification of served roots,
     /// the normalization probes under path handling, and every stat the shadow,

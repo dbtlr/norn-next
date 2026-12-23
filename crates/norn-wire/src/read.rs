@@ -28,12 +28,17 @@
 //! columns, because a tally is not a document; `validate` runs no rule at
 //! request time and emits no plan. Each params type says so where a reader of
 //! that verb will look, rather than leaving the partition to be inferred from
-//! six types side by side.
+//! the types side by side.
+//!
+//! **`cat` answers a file, where every other read answers the index.** It
+//! resolves its target over the index as `get` does and returns the source
+//! the disk holds, uncut, so it projects no columns, pages nothing and has no
+//! ceiling to report a cut under: what it cannot carry uncut it refuses.
 //!
 //! **Links are never a verb.** A link is reached three ways and each of them
 //! is a shape that already exists: `links_to` is a
 //! [`Predicate`](crate::Predicate), links are a [`Column`](crate::Column) on a
-//! document row, and link health is a finding family. A seventh verb for them
+//! document row, and link health is a finding family. A verb for them
 //! would be a fourth way to ask one question.
 //!
 //! **`limit` bounds the rows a page carries and nothing else.** Whichever row
@@ -46,6 +51,7 @@
 //! row reports its cut through
 //! [`BodyText::byte_length`](crate::BodyText::byte_length) the same way.
 
+pub(crate) mod cat;
 pub(crate) mod count;
 pub(crate) mod describe;
 pub(crate) mod find;
