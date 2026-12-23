@@ -1065,72 +1065,150 @@ pub fn remove_database(path: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
+/// How many times an at-rest inspection looks at files that keep changing.
+const AT_REST_LOOKS: usize = 5;
+
+/// How long an at-rest inspection leaves a closing writer between two looks.
+/// A close removes its two companion files one straight after the other.
+const AT_REST_PAUSE: Duration = Duration::from_millis(50);
+
+/// What stands at a database's name and beside it, as far as it decides how an
+/// at-rest inspection opens it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Standing {
+    main: FileStanding,
+    log: FileStanding,
+    shared: FileStanding,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FileStanding {
+    Absent,
+    Empty,
+    Filled,
+}
+
+/// Look at the database at `path` and its two write-ahead companions.
+#[allow(clippy::disallowed_methods)] // The substrate seam: the stats of its own files.
+fn standing(path: &Path) -> Result<Standing, DbError> {
+    let look = |candidate: &Path| match std::fs::symlink_metadata(candidate) {
+        Ok(metadata) if candidate == path && !metadata.is_file() => {
+            Err(at_rest(path, "the name holds something that is not a file"))
+        }
+        Ok(metadata) if metadata.len() == 0 => Ok(FileStanding::Empty),
+        Ok(_) => Ok(FileStanding::Filled),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(FileStanding::Absent),
+        Err(error) => Err(at_rest(path, error.to_string())),
+    };
+    Ok(Standing {
+        main: look(path)?,
+        shared: look(&sidecar(path, "-shm"))?,
+        log: look(&sidecar(path, "-wal"))?,
+    })
+}
+
+const AT_REST: &str = "inspecting the database at rest";
+
+fn at_rest(path: &Path, message: impl Into<String>) -> DbError {
+    DbError::Lifecycle {
+        operation: AT_REST,
+        path: path.to_path_buf(),
+        message: message.into(),
+    }
+}
+
 /// A connection over the database at `path` that reads it as it stands and
-/// creates nothing, or `None` where nothing stands at the name.
+/// changes no file, or `None` where nothing stands at the name.
 ///
-/// **Nothing appears beside the file.** A read-only open of a database in
-/// write-ahead logging makes the `-wal` and `-shm` files where they are
-/// missing, so where no shared-memory file stands the database is opened
-/// immutable: no lock is taken and no file is made, which is sound because a
-/// database without a shared-memory file has no connection writing it. A
-/// shared-memory file that stands is opened with `readonly_shm`, so it is
-/// never written: a host serving the database is joined as a reader, and the
-/// remnant a crashed host left, which no connection holds, is read through a
-/// wal-index SQLite builds in memory instead of rebuilding it into the file.
-/// Refuse shared memory without a log before opening SQLite: even with
-/// `readonly_shm`, it would create the missing log. An existing empty log
-/// needs no such write. Conversely, a nonempty log without shared memory
-/// needs a writable open to recover its pages, so refuse that case too.
+/// **SQLite cannot create or delete a file here.** Every open goes through
+/// [`crate::at_rest_vfs`], because a read-only connection still creates a
+/// missing log and deletes one beside an empty database. How the database
+/// opens follows what stands beside it ([`open_standing`]).
+///
+/// **A writer may close between the look and the first read.** Its close
+/// removes both companions, so a read that expected them fails, and a look
+/// taken between the two removals finds an incomplete pair. A refusal
+/// therefore stands only once a second look finds the same files; otherwise
+/// the inspection starts again from the new look, a bounded number of times.
+/// The connection returned has made its first read: over a complete pair it
+/// holds the shared lock that keeps a closing writer from removing either.
 ///
 /// The connection is sealed as every read-only connection is: it can only
 /// read rows.
-#[allow(clippy::disallowed_methods)] // The substrate seam: this is the one place a SQLite connection is opened, and the stats of its own files.
 pub(crate) fn connect_at_rest(path: &Path) -> Result<Option<Connection>, DbError> {
-    const OPERATION: &str = "inspecting the database at rest";
-    refuse_a_name_that_is_not_a_file(OPERATION, path)?;
-    let lifecycle = |message: String| DbError::Lifecycle {
-        operation: OPERATION,
-        path: path.to_path_buf(),
-        message,
-    };
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => {
-            return Err(lifecycle(
-                "the name holds something that is not a file".into(),
-            ));
+    refuse_a_name_that_is_not_a_file(AT_REST, path)?;
+    let mut seen = standing(path)?;
+    let mut looks = 1;
+    loop {
+        let refusal = match open_standing(path, seen) {
+            Ok(connection) => return Ok(connection),
+            Err(refusal) => refusal,
+        };
+        std::thread::sleep(AT_REST_PAUSE);
+        let now = standing(path)?;
+        if now == seen || looks == AT_REST_LOOKS {
+            return Err(refusal);
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(lifecycle(error.to_string())),
+        seen = now;
+        looks += 1;
     }
-    let present = |suffix: &str| match std::fs::symlink_metadata(sidecar(path, suffix)) {
-        Ok(metadata) => Ok(Some(metadata.len())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(lifecycle(error.to_string())),
-    };
-    let shared = present("-shm")?;
-    let log = present("-wal")?;
-    let uri = match (shared, log) {
-        (Some(_), None) => {
-            return Err(lifecycle(
+}
+
+/// Open the database at `path` as `seen` calls for, and make its first read.
+///
+/// Where no shared-memory file stands, no connection is writing, so the
+/// database is opened immutable, which takes no lock and reads no log. A
+/// complete pair is opened with `readonly_shm`, so another process's shared
+/// memory is never written: a host serving the database is joined as a reader,
+/// and the remnant a crashed host left is read through a wal-index SQLite
+/// builds in memory. Inside the process that serves the database, SQLite
+/// shares that process's own mapping instead, and the inspection sets a read
+/// mark in it as any reader there does. What neither can judge truthfully is refused: a filled log without
+/// shared memory needs a writable open to recover its pages, shared memory
+/// without a log has lost whatever the log held, and an empty main file says
+/// nothing about the log beside it.
+#[allow(clippy::disallowed_methods)] // The substrate seam: this is the one place a SQLite connection is opened.
+fn open_standing(path: &Path, seen: Standing) -> Result<Option<Connection>, DbError> {
+    use FileStanding::{Absent, Empty, Filled};
+    let parameter = match (seen.main, seen.shared, seen.log) {
+        (Absent, _, _) => return Ok(None),
+        (_, Empty | Filled, Absent) => {
+            return Err(at_rest(
+                path,
                 "the database has a shared-memory file (-shm) but no write-ahead log (-wal). \
-                 To recover, restore a complete copy taken after a clean shutdown"
-                    .into(),
+                 To recover, restore a complete copy taken after a clean shutdown",
             ));
         }
-        (Some(_), Some(_)) => format!("{}?readonly_shm=1", uri_filename(path)),
-        (None, None | Some(0)) => format!("{}?immutable=1", uri_filename(path)),
-        (None, Some(_)) => {
-            return Err(lifecycle(
+        (Empty, Empty | Filled, Empty | Filled) => {
+            return Err(at_rest(
+                path,
+                "the database's main file is empty beside a write-ahead log (-wal) and a \
+                 shared-memory file (-shm), so what the log holds is unknown. To recover, \
+                 restore a complete copy taken after a clean shutdown",
+            ));
+        }
+        (Filled, Empty | Filled, Empty | Filled) => "readonly_shm=1",
+        (_, Absent, Absent | Empty) => "immutable=1",
+        (_, Absent, Filled) => {
+            return Err(at_rest(
+                path,
                 "the database has a write-ahead log and no shared-memory file, which only a \
-                 writable open recovers"
-                    .into(),
+                 writable open recovers",
             ));
         }
     };
-    let connection =
-        Connection::open_with_flags(uri, READ_ONLY_FLAGS.union(OpenFlags::SQLITE_OPEN_URI))
-            .map_err(|error| lifecycle(error.to_string()))?;
+    crate::at_rest_vfs::register().map_err(|code| {
+        at_rest(
+            path,
+            format!("SQLite refused the read-only file layer (code {code})"),
+        )
+    })?;
+    let connection = Connection::open_with_flags_and_vfs(
+        format!("{}?{parameter}", uri_filename(path)),
+        READ_ONLY_FLAGS.union(OpenFlags::SQLITE_OPEN_URI),
+        crate::at_rest_vfs::NAME,
+    )
+    .map_err(|error| at_rest(path, error.to_string()))?;
     connection
         .busy_timeout(BUSY_TIMEOUT)
         .map_err(|error| error::sql("setting the busy timeout", error))?;
@@ -1140,7 +1218,12 @@ pub(crate) fn connect_at_rest(path: &Path) -> Result<Option<Connection>, DbError
     connection
         .authorizer(Some(refuse_everything_but_reading))
         .map_err(|error| error::sql("sealing the read-only connection", error))?;
-    Ok(Some(connection))
+    match connection.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(())) {
+        Ok(()) => Ok(Some(connection)),
+        // Damage is the caller's verdict, which it takes by its own read.
+        Err(error) if error::is_damaged(&error) => Ok(Some(connection)),
+        Err(error) => Err(at_rest(path, error.to_string())),
+    }
 }
 
 /// Current byte length of `path`'s write-ahead log (`-wal`), or `0` if absent

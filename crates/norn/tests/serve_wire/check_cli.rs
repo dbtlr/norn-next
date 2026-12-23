@@ -229,6 +229,189 @@ fn serve_check_blocks_shared_memory_without_a_log_for_each_database() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// The bytes at `database` and at each file SQLite keeps beside it, `None`
+/// where nothing stands.
+fn database_files(database: &Path) -> [Option<Vec<u8>>; 4] {
+    ["", "-wal", "-shm", "-journal"].map(|suffix| {
+        let mut name = database.as_os_str().to_os_string();
+        name.push(suffix);
+        std::fs::read(name).ok()
+    })
+}
+
+/// The sidecar at `path`, held open by the engine's own open.
+fn engine_at(path: &Path) -> norn_semantic::Engine {
+    norn_semantic::Engine::open(path, std::sync::Arc::new(norn_embed::StubEmbedder::new())).unwrap()
+}
+
+/// A served vault with the engine enabled, and its store and sidecar, each
+/// open in a process of its own: the host holds the store, and this one the
+/// sidecar.
+fn a_vault_with_an_engine(
+    label: &str,
+) -> (
+    Fixture,
+    Served,
+    norn_semantic::Engine,
+    u16,
+    [(&'static str, PathBuf); 2],
+) {
+    let (fixture, served, port, bearer) = host(label, "");
+    let root = a_vault(&fixture, "notes");
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    std::fs::write(
+        root.join(".norn/config.toml"),
+        "[engine.semantic]\nenabled = true\n",
+    )
+    .unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let find = ["find", "--vault", "notes", "--format", "json"];
+    cli(&fixture, port, &find, 0);
+    let derived = fixture
+        .dirs()
+        .derived_dir(&norn_wire::VaultName::new("notes").unwrap());
+    let databases = [
+        ("store", derived.join("store.sqlite3")),
+        ("sidecar", derived.join("semantic.sqlite3")),
+    ];
+    let engine = engine_at(&databases[1].1);
+    support::eventually("the check to find both databases compatible", || {
+        let out = Run::new(&fixture.sandbox, &fixture.binary)
+            .args(["serve", "--check", "--format", "json"])
+            .wait()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["registrations"][0]["compatibility"] == "compatible"
+            && report["registrations"][0]["work"] == json!([])
+    });
+    (fixture, served, engine, port, databases)
+}
+
+/// Two checks in a row reach one verdict over each arrangement of files at
+/// rest, and every file keeps its presence and its bytes, shared memory
+/// included: a clean close, what a crash leaves, and an empty main file
+/// beside both companions, whose log SQLite would delete.
+#[test]
+fn serve_check_keeps_every_byte_of_a_database_at_rest() {
+    let (fixture, served, engine, _, databases) = a_vault_with_an_engine("cli-check-at-rest");
+    let live = databases
+        .each_ref()
+        .map(|(_, database)| database_files(database));
+    drop(engine);
+    assert_eq!(served.terminate().0.code(), Some(0));
+    let closed = databases
+        .each_ref()
+        .map(|(_, database)| database_files(database));
+    for files in &closed {
+        assert!(files[0].is_some() && files[1].is_none() && files[2].is_none());
+    }
+    let twice = |arrangement: &str, exit: i32| -> Value {
+        let before = databases
+            .each_ref()
+            .map(|(_, database)| database_files(database));
+        let tree_before = tree(fixture.sandbox.root());
+        let [first, second] = [(); 2].map(|()| {
+            let out = check(&fixture, &["--format", "json"], exit);
+            let after = databases
+                .each_ref()
+                .map(|(_, database)| database_files(database));
+            assert!(before == after, "{arrangement}: a database file changed");
+            assert_eq!(
+                changed(&tree_before, &tree(fixture.sandbox.root())),
+                Vec::<PathBuf>::new(),
+                "{arrangement}"
+            );
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        });
+        assert_eq!(first, second, "{arrangement}");
+        first["registrations"][0].clone()
+    };
+    let put = |database: &Path, files: &[Option<Vec<u8>>; 4]| {
+        for (suffix, bytes) in ["", "-wal", "-shm", "-journal"].iter().zip(files) {
+            let mut name = database.as_os_str().to_os_string();
+            name.push(suffix);
+            match bytes {
+                Some(bytes) => std::fs::write(name, bytes).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(name);
+                }
+            }
+        }
+    };
+
+    assert_eq!(twice("closed", 0)["compatibility"], "compatible");
+    for (index, (subject, database)) in databases.iter().enumerate() {
+        assert!(live[index][1].is_some() && live[index][2].is_some());
+        put(database, &live[index]);
+        let judged = twice(&format!("{subject} after a crash"), 0);
+        assert_eq!(judged["compatibility"], "compatible", "{judged}");
+
+        let mut emptied = live[index].clone();
+        emptied[0] = Some(Vec::new());
+        emptied[1] = Some(b"wal-bytes".to_vec());
+        put(database, &emptied);
+        let judged = twice(&format!("{subject} with an empty main file"), 9);
+        assert_eq!(judged["compatibility"], "blocked", "{judged}");
+        let finding = &judged["findings"][0];
+        assert_eq!(finding["subject"], *subject, "{judged}");
+        assert_eq!(finding["path"], database.to_str().unwrap());
+        let message = finding["message"].as_str().unwrap();
+        assert!(message.contains("main file is empty"), "{message}");
+        assert!(message.contains("restore a complete copy"), "{message}");
+        put(database, &closed[index]);
+    }
+}
+
+/// A host that stops while a check runs closes its databases under the check.
+/// Whichever ends first, the check reaches the verdict of a healthy vault,
+/// and each database is left closed or, where the check was still reading it,
+/// with its complete pair: never one companion without the other, which is
+/// what a check that made or removed a file would leave.
+#[test]
+fn serve_check_adds_nothing_beside_a_host_that_is_stopping() {
+    let (fixture, served, engine, port, databases) = a_vault_with_an_engine("cli-check-stopping");
+    let mut running = Some((served, engine));
+    for delay_ms in [0, 5, 15, 40] {
+        let (host, engine) = running
+            .take()
+            .unwrap_or_else(|| (fixture.serve_on(port).0, engine_at(&databases[1].1)));
+        cli(
+            &fixture,
+            port,
+            &["find", "--vault", "notes", "--format", "json"],
+            0,
+        );
+        let out = Run::new(&fixture.sandbox, &fixture.binary)
+            .args(["serve", "--check", "--format", "json"])
+            .wait_controlled(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                drop(engine);
+                assert_eq!(host.terminate().0.code(), Some(0));
+            })
+            .unwrap();
+        assert_eq!(
+            out.status,
+            RunStatus::Exited(0),
+            "{delay_ms} ms: {} {}",
+            out.stdout_text(),
+            out.stderr_text()
+        );
+        for (subject, database) in &databases {
+            let left = database_files(database);
+            assert_eq!(
+                left[1].is_some(),
+                left[2].is_some(),
+                "{delay_ms} ms: the {subject} was left half a pair"
+            );
+            check(&fixture, &[], 0);
+            assert!(
+                database_files(database) == left,
+                "{delay_ms} ms: a later check changed the {subject}"
+            );
+        }
+    }
+}
+
 /// With no host, a check starts none and writes nothing: no token is
 /// minted, no lock, log, data directory or store appears. Its exit status is
 /// its verdict — ready, a decision for an offline root, blocked over a

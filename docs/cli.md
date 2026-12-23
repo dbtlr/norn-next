@@ -942,6 +942,12 @@ Each registration gets one class:
   directory, or derived state cannot be read. Each finding names the path and
   the remedy.
 
+A host can stop while the check runs. The check then judges the closed
+databases. If the host closes a database while the check is reading it, SQLite
+leaves that database's `-wal` and `-shm` files in place, as it does beside any
+reader. No data is lost, and the next host to open the database clears them
+when it stops.
+
 A missing `.norn/schema.yaml` or `.norn/config.toml` is the empty default and
 no finding. A refused `[engine.semantic]` section is a warning, because the
 vault still serves with the engine off. Vault config keys this build does not read

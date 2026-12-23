@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! The mechanics of running a SQLite database, and nothing about what one
 //! holds.
 //!
@@ -39,8 +39,8 @@
 //!   adopt or rebuild; with [`Schema`], what a client hands it, and [`Client`],
 //!   the three hooks it calls back into.
 //! - [`inspect_at_rest`] — what [`open`] would do with a database, judged
-//!   over a connection that only reads and makes no file, for a check that
-//!   must change nothing.
+//!   over a connection that only reads and can neither create nor delete a
+//!   file, for a check that must change nothing.
 //! - [`meta`] — the pinned scalars an open reads before it trusts anything
 //!   else, the mechanics keys among them, and the read and write of one.
 //! - [`digest`] and [`schema_digest`] — which statement list produced this
@@ -68,6 +68,7 @@
 
 pub use rusqlite;
 
+mod at_rest_vfs;
 mod ceremony;
 mod database;
 mod error;

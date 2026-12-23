@@ -300,11 +300,12 @@ pub enum AtRest {
     Rebuilt(RebuildReason),
 }
 
-/// Judge the database at `path` as [`open`] would, and change nothing.
+/// Judge the database at `path` as [`open`] would, and change nothing but, in
+/// the process that serves it, the read mark any reader there sets.
 ///
 /// The mechanics verdict and the client's own run in the order an open runs
-/// them, over a connection that only reads and makes no file beside the
-/// database (`connect_at_rest`), so a database a host is serving is read as a
+/// them, over a connection that only reads and can neither create nor delete
+/// a file (`connect_at_rest`), so a database a host is serving is read as a
 /// reader reads it and one at rest stays byte for byte as it was. A file that
 /// is not a database is [`AtRest::Rebuilt`] as damage, as an open meets it;
 /// an environment that refuses the reading is the error, never a verdict.

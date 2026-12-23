@@ -26224,7 +26224,10 @@ rules:
             let dirs = ConfigDirs::new(f.root.join("config"), f.root.join("data")).unwrap();
             let engines = crate::semantic::SemanticEngines::new(dirs.clone());
             let mut policy = ProductionPolicy::new(64, 64).unwrap();
-            policy.rolling_period = Duration::from_millis(200);
+            // The legs are read after the first pass is seen to end, so the
+            // period is also how long that reading has before a second pass
+            // adds legs of its own.
+            policy.rolling_period = Duration::from_secs(3);
             let ops = ProductionEntryOps::new(dirs, policy).with_semantic(Arc::clone(&engines));
             let name = f.registration().name;
             let host = crate::Host::new(
