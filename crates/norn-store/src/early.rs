@@ -72,7 +72,10 @@ pub fn predicate(value: &Predicate) -> Boundary {
 /// Earliest complete projection, withholding relation parts until Relations.
 pub fn column(value: &Column) -> Boundary {
     match value {
-        Column::Path { .. } | Column::Field { .. } | Column::Fields { .. } => Boundary::Content,
+        Column::Path { .. }
+        | Column::Field { .. }
+        | Column::Fields { .. }
+        | Column::ContentHash { .. } => Boundary::Content,
         Column::Body { .. }
         | Column::Links { .. }
         | Column::Headings { .. }
@@ -221,6 +224,7 @@ fn every_shape_has_one_step() {
         (Column::path(), Boundary::Content),
         (Column::field("k"), Boundary::Content),
         (Column::fields(), Boundary::Content),
+        (Column::content_hash(), Boundary::Content),
         (Column::body(), Boundary::Structure),
         (Column::links(), Boundary::Structure),
         (Column::headings(), Boundary::Structure),

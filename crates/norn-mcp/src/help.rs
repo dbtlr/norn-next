@@ -107,7 +107,8 @@ fn read() -> (String, Value) {
     (
         "Replace notes with the selected name. Request only needed columns. Empty columns \
          can return a large record. For a section use a target like projects/plan#Next steps \
-         with empty columns. On ambiguity give the full path. Check isError, then \
+         with empty columns. On ambiguity give the full path. To guard a write, read the \
+         content_hash column and pass it in a content_hash condition. Check isError, then \
          structuredContent.unsatisfied and advisories. Nonempty unsatisfied means a partial \
          answer. Check report.document.fields.state before using fields.value. Compare text \
          bytes with byte_length and collection sizes with total for truncation."

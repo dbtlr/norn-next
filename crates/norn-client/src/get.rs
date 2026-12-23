@@ -7,7 +7,7 @@
 //! an exact Markdown export: a body cut to fit the row says so, with how many
 //! bytes the whole body has.
 use super::dispatch::Client;
-use super::find::{sized, unknown};
+use super::find::{sized, token, unknown};
 use super::grammar::{PageRequest, Paging, Projection, resolution_target};
 use super::reads::SELECT_HELP;
 use super::reads::{self, continuation, field_text, notes};
@@ -189,6 +189,7 @@ fn human(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
 fn document_text(document: &DocumentRow, ctx: &ViewContext) -> Result<String, Error> {
     let mut entries = vec![("path", literal(document.path.as_str()))];
     for (label, shown) in [
+        ("content_hash", document.content_hash.as_ref().map(token)),
         (
             "links",
             document

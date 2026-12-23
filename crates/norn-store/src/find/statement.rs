@@ -919,11 +919,15 @@ pub(crate) struct DocumentColumns {
     pub(crate) frontmatter: bool,
     /// The head of the body, and the whole body's length in bytes.
     pub(crate) body: bool,
+    /// The content hash, which a page's keys already carry: read here only
+    /// for keys that do not.
+    pub(crate) content_hash: bool,
 }
 
 /// [`FindStatement::HydrateDocuments`]: the rows `ids` name, each as its id,
-/// its frontmatter projection, at most `body_ceiling` bytes of its body, and
-/// the whole body's length in bytes — a column the projection does not name
+/// its frontmatter projection, at most `body_ceiling` bytes of its body,
+/// the whole body's length in bytes, whether it is unreadable, and its content
+/// hash — a column the projection does not name
 /// selected as `NULL`, so its value is never handed back.
 ///
 /// The body's head is cut in bytes and may end inside a character; the reader
@@ -957,9 +961,14 @@ pub(crate) fn compose_documents(
     } else {
         ("NULL".to_string(), "NULL".to_string())
     };
+    let hash = if columns.content_hash {
+        "d.content_hash"
+    } else {
+        "NULL"
+    };
     (
         format!(
-            "SELECT d.id, {frontmatter}, {head}, {length}, d.content_hash IS NULL FROM documents AS d
+            "SELECT d.id, {frontmatter}, {head}, {length}, d.content_hash IS NULL, {hash} FROM documents AS d
              WHERE {filter}"
         ),
         binder.into_values(),

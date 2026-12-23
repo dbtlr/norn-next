@@ -700,6 +700,40 @@ fn a_count_that_meets_damage_is_untrusted_and_the_entry_rebuilds() {
     assert_ne!(answered.answer.reading.epoch.to_string(), damaged_epoch);
 }
 
+/// **The content hash comes from the indexed row**: asking for it opens no
+/// file, costs a find no statement and reads no body for a get.
+#[test]
+fn the_content_hash_column_reads_no_file() {
+    let (_sandbox, vault, host) = a_verb_vault("host-reads-content-hash", &[]);
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let found = FindParams::new(address(vault.name())).with_limit(1000);
+    let hashed = found.clone().with_columns([Column::content_hash()]);
+    let gotten = GetParams::new(address(vault.name()), a_target("zz-corpus/zz-crlf"))
+        .with_columns([Column::content_hash()]);
+
+    let without = host.find(&found).expect("find answers");
+    let window = ReadWindow::open();
+    let with = host.find(&hashed).expect("find answers");
+    let got = host.get(&gotten).expect("get answers");
+    assert_eq!(
+        window.finish(),
+        ReadTally::default(),
+        "a read through norn-fs"
+    );
+
+    assert_eq!(with.work.statements, without.work.statements);
+    assert_eq!(with.work.documents_hydrated, 0);
+    let bytes = std::fs::read(vault.path().join("zz-corpus/zz-crlf.md")).expect("the file");
+    let expected = norn_fs::ContentHash::of(&bytes).to_hex();
+    let GetReport::Record { document, .. } = got.answer.report else {
+        panic!("a record");
+    };
+    let Some(norn_wire::Content::Known { value, .. }) = document.content_hash else {
+        panic!("a known hash, got {:?}", document.content_hash);
+    };
+    assert_eq!(value.hex(), expected);
+}
+
 /// Core read verbs over one attached vault: find paging & cursor order guard,
 /// validate findings, describe facets, get record/section/block/collection,
 /// ambiguous & unknown get refusals, and unsatisfied parts across verbs.

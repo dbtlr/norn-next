@@ -304,6 +304,21 @@ preview sets a field to `1.0` and you change it to `1`, the operation
 no longer matches the previewed transition. Norn refuses the plan and
 writes nothing.
 
+### Guard a write with a read
+
+Add `{"col":"content_hash"}` to the `columns` of `find` or `get`. Each row
+then carries `content_hash` as `{"state":"known","value":"sha256:…"}`, or
+`unknown` with its reason. Pass the value unchanged in the `conditions` of a
+write tool:
+
+```json
+{"condition":"content_hash","path":"projects/plan.md","hash":"sha256:…"}
+```
+
+The write is refused if the file’s bytes changed since that row was indexed.
+[Guard a write with the content hash](cli.md#guard-a-write-with-the-content-hash)
+states what the token covers.
+
 ### Preview a move and apply the reviewed plan
 
 For the [reading list example](../README.md#what-else-changes-when-i-move-an-article),

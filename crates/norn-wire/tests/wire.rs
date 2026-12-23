@@ -3805,6 +3805,7 @@ mod round_trip {
             Column::tags(),
             Column::findings(),
             Column::fields(),
+            Column::content_hash(),
         ]
     }
 
@@ -9380,6 +9381,28 @@ mod round_trip {
                 serde_json::from_str(r#"{"path":"notes/a.md"}"#).expect("a row projecting nothing");
             assert_eq!(read, bare);
             assert_eq!(read.body, None);
+        }
+        // the_content_hash_column_is_the_plan_conditions_hash_or_an_explicit_unknown
+        {
+            use norn_wire::{Content, ContentHash, UnknownReason};
+
+            assert_eq!(wire(&Column::content_hash()), r#"{"col":"content_hash"}"#);
+            let hash = ContentHash::from_sha256([0xab; 32]);
+            let row = DocumentRow::new(path("notes/a.md")).with_content_hash(hash.clone());
+            assert_eq!(
+                wire(&row),
+                format!(
+                    r#"{{"path":"notes/a.md","content_hash":{{"state":"known","value":"{hash}"}}}}"#
+                )
+            );
+            round_trip(&row);
+            let broken = DocumentRow::new(path("locked.md"))
+                .with_content_hash(Content::unknown(UnknownReason::Unreadable));
+            assert_eq!(
+                wire(&broken),
+                r#"{"path":"locked.md","content_hash":{"state":"unknown","reason":"unreadable"}}"#
+            );
+            round_trip(&broken);
         }
         // a_present_null_is_not_an_absent_field
         {

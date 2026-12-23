@@ -34,8 +34,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use norn_db::rusqlite::Row;
 use norn_wire::{
-    BlockRow, BodyText, Collection, Content, DocumentRow, FieldValue, FindingRow, HeadingRow,
-    LinkRow, TagRow, TotalBelowHead, UnknownReason,
+    BlockRow, BodyText, Collection, Content, ContentHash, DocumentRow, FieldValue, FindingRow,
+    HeadingRow, LinkRow, TagRow, TotalBelowHead, UnknownReason,
 };
 
 use super::statement::{
@@ -186,6 +186,7 @@ struct DocumentColumnsRead {
     frontmatter: Option<String>,
     body_head: Option<Vec<u8>>,
     body_length: Option<u64>,
+    content_hash: Option<String>,
 }
 
 /// One nested collection's head for each document, each item beside its
@@ -211,14 +212,17 @@ impl Snapshot {
         record: &mut Vec<Ran>,
     ) -> Result<Vec<DocumentRow>, StoreError> {
         let ids: Vec<i64> = keys.iter().map(FoundKey::document).collect();
+        // A page's keys carry the hash its statement read; a named Get's or a
+        // search's do not.
         let columns = DocumentColumns {
             frontmatter: projection.all_fields || !fields.is_empty(),
             body: projection.body,
+            content_hash: projection.content_hash && keys.iter().any(|key| key.held.is_none()),
         };
         // A key from a named Get carries no content state. Nested columns
         // need it, and so do findings read while relations load: a broken
         // document's findings stay known then.
-        let owes_state = keys.iter().any(|key| key.unreadable.is_none());
+        let owes_state = keys.iter().any(|key| key.held.is_none());
         let needs_state = owes_state
             && (!projection.nested.is_empty()
                 || (self.relations_loading && findings_under.is_some()));
@@ -239,8 +243,14 @@ impl Snapshot {
             })?;
             let mut row = DocumentRow::new(path);
             let mut own = read.remove(&key.document()).unwrap_or_default();
-            own.unreadable = key.unreadable.unwrap_or(own.unreadable);
+            if let Some(held) = &key.held {
+                own.unreadable = held.is_none();
+                own.content_hash.clone_from(held);
+            }
             unreadable.push(own.unreadable);
+            if projection.content_hash {
+                row = row.with_content_hash(wire_content_hash(own.content_hash.as_deref())?);
+            }
             if projection.names_fields() && own.unreadable {
                 row = row.with_fields(Content::unknown(UnknownReason::Unreadable));
             } else if projection.names_fields() {
@@ -457,6 +467,7 @@ impl Snapshot {
                     row.get::<_, i64>(0)?,
                     DocumentColumnsRead {
                         unreadable: row.get(4)?,
+                        content_hash: row.get(5)?,
                         frontmatter: row.get(1)?,
                         body_head: row.get(2)?,
                         body_length: row.get(3)?,
@@ -655,4 +666,17 @@ pub(crate) fn block_row(row: &Row<'_>) -> Reading<BlockRow> {
 /// A stored block definition as the wire's row carries it.
 pub(crate) fn wire_block(block: BlockFact) -> BlockRow {
     BlockRow::new(block.block_id, block.span.map(wire_span))
+}
+
+/// The wire's reading of the hash a document row holds, unknown where it holds
+/// none, which is an unreadable document's.
+fn wire_content_hash(held: Option<&str>) -> Result<Content<ContentHash>, StoreError> {
+    let Some(held) = held else {
+        return Ok(Content::unknown(UnknownReason::Unreadable));
+    };
+    ContentHash::new(format!("sha256:{held}"))
+        .map(Content::known)
+        .map_err(|_| StoreError::Damaged {
+            what: format!("`documents.content_hash` holds no SHA-256 digest: `{held}`"),
+        })
 }

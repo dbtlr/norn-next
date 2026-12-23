@@ -377,8 +377,8 @@ fn word<'a>(text: &'a str, built_ins: &[&str], option: &str) -> Result<Word<'a>,
 #[inputs(option_set)]
 pub(crate) struct Projection {
     /// Add a column: path, fields, body, links, headings, blocks, tags,
-    /// findings, or a frontmatter field (field:NAME for a field with one of
-    /// those names). Repeat to add columns.
+    /// findings, content_hash, or a frontmatter field (field:NAME for a field
+    /// with one of those names). Repeat to add columns.
     #[option]
     pub(crate) col: Vec<String>,
     /// Project every column.
@@ -386,8 +386,16 @@ pub(crate) struct Projection {
     pub(crate) all_cols: bool,
 }
 
-pub(crate) const COLUMNS: [&str; 8] = [
-    "path", "fields", "body", "links", "headings", "blocks", "tags", "findings",
+pub(crate) const COLUMNS: [&str; 9] = [
+    "path",
+    "fields",
+    "body",
+    "links",
+    "headings",
+    "blocks",
+    "tags",
+    "findings",
+    "content_hash",
 ];
 
 impl Projection {
@@ -405,6 +413,7 @@ impl Projection {
                 Column::blocks(),
                 Column::tags(),
                 Column::findings(),
+                Column::content_hash(),
             ]);
         }
         self.col
@@ -419,7 +428,8 @@ impl Projection {
                     Word::BuiltIn("headings") => Column::headings(),
                     Word::BuiltIn("blocks") => Column::blocks(),
                     Word::BuiltIn("tags") => Column::tags(),
-                    Word::BuiltIn(_) => Column::findings(),
+                    Word::BuiltIn("findings") => Column::findings(),
+                    Word::BuiltIn(_) => Column::content_hash(),
                 })
             })
             .collect()
@@ -935,7 +945,16 @@ pub(crate) mod tests {
     #[test]
     fn columns_name_built_ins_fields_and_escaped_fields() {
         let projection = Projection {
-            col: words(&["status", "body", "field:body", "links", "path", "fields"]),
+            col: words(&[
+                "status",
+                "body",
+                "field:body",
+                "links",
+                "path",
+                "fields",
+                "content_hash",
+                "field:content_hash",
+            ]),
             all_cols: false,
         };
         assert_eq!(
@@ -947,13 +966,16 @@ pub(crate) mod tests {
                 Column::links(),
                 Column::path(),
                 Column::fields(),
+                Column::content_hash(),
+                Column::field("content_hash"),
             ]
         );
         let all = Projection {
             col: vec![],
             all_cols: true,
         };
-        assert_eq!(all.columns().unwrap().len(), 7);
+        assert_eq!(all.columns().unwrap().len(), 8);
+        assert!(all.columns().unwrap().contains(&Column::content_hash()));
         assert!(!all.columns().unwrap().contains(&Column::path()));
         let both = Projection {
             col: words(&["status"]),

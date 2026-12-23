@@ -77,6 +77,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
+use crate::ContentHash;
 use crate::address::IllegalPath;
 use crate::finding_row::{CandidateHead, FindingRow};
 use crate::target::Anchor;
@@ -224,6 +225,10 @@ pub enum Column {
     Findings {},
     /// Every frontmatter field the document carries, as one map.
     Fields {},
+    /// The hash of the document's whole file, as the plan `content_hash`
+    /// condition takes it. A frontmatter field of that name is asked for as a
+    /// `field` column.
+    ContentHash {},
 }
 
 impl Column {
@@ -270,6 +275,11 @@ impl Column {
     /// Every frontmatter field the document carries.
     pub const fn fields() -> Self {
         Column::Fields {}
+    }
+
+    /// The hash of the document's whole file.
+    pub const fn content_hash() -> Self {
+        Column::ContentHash {}
     }
 }
 
@@ -1209,6 +1219,10 @@ impl<T> From<T> for Content<T> {
 pub struct DocumentRow {
     /// Where the document stands in its vault.
     pub path: DocumentPath,
+    /// The SHA-256 of the whole file as the row was indexed from it,
+    /// frontmatter and line endings included, whatever else the row carries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<Content<ContentHash>>,
     /// Every frontmatter field the document carries, by key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Content<BTreeMap<String, FieldValue>>>,
@@ -1241,6 +1255,7 @@ impl DocumentRow {
     pub const fn new(path: DocumentPath) -> Self {
         DocumentRow {
             path,
+            content_hash: None,
             fields: None,
             body: None,
             links: None,
@@ -1249,6 +1264,13 @@ impl DocumentRow {
             tags: None,
             findings: None,
         }
+    }
+
+    /// The row with its whole-file hash projected.
+    #[must_use]
+    pub fn with_content_hash(mut self, hash: impl Into<Content<ContentHash>>) -> Self {
+        self.content_hash = Some(hash.into());
+        self
     }
 
     /// The row with its frontmatter fields projected.

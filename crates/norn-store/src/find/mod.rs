@@ -244,14 +244,6 @@ pub(crate) struct FindPosition {
     pub(crate) path: String,
 }
 
-/// A key a page statement handed back, with the content hash its document was
-/// indexed under.
-#[derive(Clone, Debug)]
-pub(crate) struct PagedKey {
-    key: FoundKey,
-    content_hash: Option<String>,
-}
-
 /// One document a page found.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FoundKey {
@@ -259,8 +251,10 @@ pub(crate) struct FoundKey {
     document: i64,
     path: String,
     sort: Option<String>,
-    // Pages already read the hash; a named Get still owes its content state.
-    unreadable: Option<bool>,
+    /// The content hash the page read, `Some(None)` for an unreadable
+    /// document, and `None` for a key no page read it for, which hydration
+    /// then reads.
+    held: Option<Option<String>>,
 }
 
 impl FoundKey {
@@ -272,7 +266,7 @@ impl FoundKey {
             document,
             path,
             sort: None,
-            unreadable: None,
+            held: None,
         }
     }
 
@@ -440,11 +434,14 @@ pub(crate) struct Projection<'a> {
     pub(crate) nested: Vec<Nested>,
     /// The findings standing over the document.
     pub(crate) findings: bool,
+    /// The hash of the whole file, which only a request naming it asks for.
+    pub(crate) content_hash: bool,
 }
 
 impl<'a> Projection<'a> {
-    /// Every column a row can carry: every field, the body, each nested
-    /// collection a find projects, and the findings.
+    /// What a get naming no column answers: every field, the body, each
+    /// nested collection a find projects, and the findings. The content hash
+    /// is carried only where named.
     pub(crate) fn whole() -> Self {
         Projection {
             all_fields: true,
@@ -452,6 +449,7 @@ impl<'a> Projection<'a> {
             body: true,
             nested: Nested::ALL.to_vec(),
             findings: true,
+            content_hash: false,
         }
     }
 
@@ -464,6 +462,7 @@ impl<'a> Projection<'a> {
             body: false,
             nested: Vec::new(),
             findings: false,
+            content_hash: false,
         };
         let mut nested = BTreeSet::new();
         for column in columns {
@@ -489,6 +488,7 @@ impl<'a> Projection<'a> {
                     nested.insert(3);
                 }
                 Column::Findings {} => projection.findings = true,
+                Column::ContentHash {} => projection.content_hash = true,
                 _ => {
                     return Err(PageRefusal::UnknownPart {
                         part: RequestPart::unknown("a column"),
@@ -760,10 +760,8 @@ impl Snapshot {
             let _timing = norn_db::profiling::span("read.find.page");
             self.page_keys(&compiled, limit, resume.as_ref(), lookups, &mut work)?
         };
-        let (keys, content_hashes): (Vec<FoundKey>, Vec<Option<String>>) = paged
-            .into_iter()
-            .map(|paged| (paged.key, paged.content_hash))
-            .unzip();
+        let keys = paged;
+        let content_hashes = keys.iter().map(|key| key.held.clone().flatten()).collect();
         let order = compiled.field_order();
         let snapshot = self.reading_facts(order, lookups)?;
         let next = next.map(|at| {
@@ -989,7 +987,7 @@ impl Snapshot {
         at: Option<&FindPosition>,
         lookups: &mut Lookups,
         work: &mut FindWork,
-    ) -> Result<(Vec<PagedKey>, Option<FindPosition>), StoreError> {
+    ) -> Result<(Vec<FoundKey>, Option<FindPosition>), StoreError> {
         let sections = if compiled.matches_nothing {
             Vec::new()
         } else {
@@ -1015,10 +1013,7 @@ impl Snapshot {
         let page = driven.into_page(limit);
         work.keys_read = page.read;
         work.page_stepped(page.stepped);
-        Ok((
-            page.rows,
-            page.next.as_ref().map(|paged| paged.key.position()),
-        ))
+        Ok((page.rows, page.next.as_ref().map(FoundKey::position)))
     }
 
     /// The path of the document `offset` documents past `after` in the
@@ -1056,20 +1051,17 @@ impl Snapshot {
             .read_keys(record, Ran::new(statement, composed))?
             .into_iter()
             .next()
-            .map(|paged| paged.key.path))
+            .map(|key| key.path))
     }
 
     /// Run one page section.
-    fn read_keys(&self, record: &mut Vec<Ran>, section: Ran) -> Result<Vec<PagedKey>, StoreError> {
+    fn read_keys(&self, record: &mut Vec<Ran>, section: Ran) -> Result<Vec<FoundKey>, StoreError> {
         self.run_statement(record, section, |row| {
-            Ok(PagedKey {
-                key: FoundKey {
-                    document: row.get(0)?,
-                    path: row.get(1)?,
-                    sort: row.get(2)?,
-                    unreadable: Some(row.get::<_, Option<String>>(3)?.is_none()),
-                },
-                content_hash: row.get(3)?,
+            Ok(FoundKey {
+                document: row.get(0)?,
+                path: row.get(1)?,
+                sort: row.get(2)?,
+                held: Some(row.get(3)?),
             })
         })
         .map_err(|problem| error::sql("reading a page of found documents", problem))
@@ -1190,7 +1182,7 @@ impl FindPages<'_> {
 
 impl Paged for FindPages<'_> {
     type Section = FindSection;
-    type Row = PagedKey;
+    type Row = FoundKey;
     type Bound = FindPosition;
 
     fn read(
@@ -1201,7 +1193,7 @@ impl Paged for FindPages<'_> {
         driver: Driver,
         until: Option<&FindPosition>,
         rows: usize,
-    ) -> Result<Vec<PagedKey>, StoreError> {
+    ) -> Result<Vec<FoundKey>, StoreError> {
         let composed = self.compose(section, &self.compiled.filters, driver, until, rows, 0);
         let read = Ran::new(section.statement, composed).narrowed_by(self.compiled.filter_shapes());
         snapshot.read_keys(record, read)
@@ -1229,7 +1221,7 @@ impl Paged for FindPages<'_> {
                     .read_keys(record, Ran::new(statement, composed))?
                     .into_iter()
                     .next()
-                    .map(|paged| paged.key.position()))
+                    .map(|key| key.position()))
             }
         }
     }
@@ -1238,8 +1230,8 @@ impl Paged for FindPages<'_> {
         FindSection::resumed(section.statement, bound)
     }
 
-    fn place(&self, row: &PagedKey) -> FindPosition {
-        row.key.position()
+    fn place(&self, row: &FoundKey) -> FindPosition {
+        row.position()
     }
 
     fn reach(&self, section: &FindSection) -> Reach {
