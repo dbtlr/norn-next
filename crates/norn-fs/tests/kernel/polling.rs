@@ -10,6 +10,25 @@ use std::time::{Duration, Instant, SystemTime};
 use norn_testkit::scratch::Scratch;
 use notify::{Config, Event, PollWatcher, RecursiveMode, Watcher};
 
+/// A watcher whose poll loop has finished the scan it makes as it starts.
+///
+/// That scan answers no poll. Left to run after the first watch it could
+/// complete the first tick, and every later tick would then be completed by the
+/// scan before its own, leaving one still running while a test makes its next
+/// edit.
+fn started_watcher(tx: mpsc::Sender<notify::Result<Event>>, config: Config) -> PollWatcher {
+    let watcher = PollWatcher::new(tx, config).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watcher.scans() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the poll loop starts within five seconds"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    watcher
+}
+
 // An external directory supplies a completion event without reading file content.
 // Taking the counter's lock after that event waits for the entire tick to finish.
 fn tick(
@@ -71,13 +90,12 @@ fn unchanged_poll_ticks_read_no_content_and_stat_changes_are_reported() {
     }
     let target = vault.join("0.md");
     let (tx, events) = mpsc::channel();
-    let mut watcher = PollWatcher::new(
+    let mut watcher = started_watcher(
         tx,
         Config::default()
             .with_manual_polling()
             .with_compare_contents(true),
-    )
-    .unwrap();
+    );
     watcher.watch(&vault, RecursiveMode::Recursive).unwrap();
     watcher.watch(&clock, RecursiveMode::NonRecursive).unwrap();
     assert!(
@@ -188,14 +206,13 @@ fn an_entry_gone_before_its_stat_is_skipped_but_a_missing_root_is_reported() {
     fs::write(vault.join("note.md"), b"note").unwrap();
     std::os::unix::fs::symlink(scratch.join("missing"), vault.join("dangling")).unwrap();
     let (tx, events) = mpsc::channel();
-    let mut watcher = PollWatcher::new(
+    let mut watcher = started_watcher(
         tx,
         Config::default()
             .with_manual_polling()
             .with_compare_contents(true)
             .with_follow_symlinks(true),
-    )
-    .unwrap();
+    );
     watcher.watch(&vault, RecursiveMode::Recursive).unwrap();
     watcher.watch(&clock, RecursiveMode::NonRecursive).unwrap();
 
@@ -235,13 +252,12 @@ fn a_polled_vault_with_a_denied_subdirectory_stays_live() {
     }
 
     let (tx, events) = mpsc::channel();
-    let mut watcher = PollWatcher::new(
+    let mut watcher = started_watcher(
         tx,
         Config::default()
             .with_manual_polling()
             .with_compare_contents(true),
-    )
-    .unwrap();
+    );
     watcher.watch(&vault, RecursiveMode::Recursive).unwrap();
     watcher.watch(&clock, RecursiveMode::NonRecursive).unwrap();
     for number in 0..2 {
@@ -365,13 +381,12 @@ fn a_change_to_size_mtime_or_inode_alone_is_reported_on_a_whole_second_volume() 
     fs::create_dir(&vault).unwrap();
     fs::create_dir(&clock).unwrap();
     let (tx, events) = mpsc::channel();
-    let mut watcher = PollWatcher::new(
+    let mut watcher = started_watcher(
         tx,
         Config::default()
             .with_manual_polling()
             .with_compare_contents(true),
-    )
-    .unwrap();
+    );
     watcher.watch(&vault, RecursiveMode::Recursive).unwrap();
     watcher.watch(&clock, RecursiveMode::NonRecursive).unwrap();
     let mut ticks = 0..;
