@@ -1433,30 +1433,40 @@ fn dot_led_paths_refused_block_tags_and_unread_frontmatter() {
         ),
     ];
     let at = || FindParams::new(address(vault.name()));
-    for judged in [
-        at().with_predicates([Predicate::missing("created")]),
-        at().with_sort(Sort::new(SortKey::field("created"), Direction::Ascending)),
-    ] {
-        let found = host
-            .find(&judged.with_columns([Column::findings()]).with_limit(1000))
-            .expect("find answers");
-        for (path, kind) in unread {
-            let row = found
-                .answer
-                .report
-                .page
-                .rows
+    let sorted = at().with_sort(Sort::new(SortKey::field("created"), Direction::Ascending));
+    let found = host
+        .find(&sorted.with_columns([Column::findings()]).with_limit(1000))
+        .expect("find answers");
+    for (path, kind) in unread {
+        let row = found
+            .answer
+            .report
+            .page
+            .rows
+            .iter()
+            .find(|row| row.path.as_str() == path)
+            .expect("unread document present");
+        assert!(
+            attach::known(row.findings.as_ref().expect("findings"))
+                .items
                 .iter()
-                .find(|row| row.path.as_str() == path)
-                .expect("unread document present");
-            assert!(
-                attach::known(row.findings.as_ref().expect("findings"))
-                    .items
-                    .iter()
-                    .any(|finding| finding.kind == kind)
-            );
-        }
+                .any(|finding| finding.kind == kind)
+        );
     }
+    // Its fields are unknown, so none is missing.
+    let missing = host
+        .find(
+            &at()
+                .with_predicates([Predicate::missing("created")])
+                .with_limit(1000),
+        )
+        .expect("find answers");
+    let missing = paths_of(&missing.answer.report);
+    assert!(
+        unread
+            .iter()
+            .all(|(path, _)| !missing.iter().any(|at| at == path))
+    );
     for (path, kind) in unread {
         let found = host
             .find(&at().with_predicates([Predicate::has_finding(kind)]))

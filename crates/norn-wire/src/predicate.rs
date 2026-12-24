@@ -59,7 +59,8 @@ pub enum Predicate {
         /// The value the key must hold, as text.
         value: String,
     },
-    /// A readable document holds no value for `key` equal to `value`.
+    /// A document whose fields are known holds no value for `key` equal to
+    /// `value`.
     #[non_exhaustive]
     NotEq {
         /// The frontmatter key.
@@ -85,8 +86,8 @@ pub enum Predicate {
         /// The frontmatter key.
         key: String,
     },
-    /// A readable document holds no value for `key` but null: it omits the
-    /// key or holds null at it.
+    /// A document whose fields are known holds no value for `key` but null: it
+    /// omits the key or holds null at it.
     #[non_exhaustive]
     Missing {
         /// The frontmatter key.

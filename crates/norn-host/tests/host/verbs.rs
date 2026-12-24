@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use norn_testkit::process::Sandbox;
 use norn_wire::{
     AppliedTarget, ApplyMode, ApplyParams, ApplyReport, AuthorCondition, AuthoredPlan,
-    AuthoredValue, ChangesetOutcome, DeleteParams, DocumentEdit, DocumentPath, EditParams,
-    ErrorDetail, ErrorEnvelope, ExpectedField, FieldChange, FilePath, FindParams, FindingKind,
-    FolderPath, LinkAdvisory, LinkFamily, LinkKey, LinkRewrite, MoveParams, MoveSubject, NewParams,
-    NewSubject, Operation, OperationKind, PlanDocument, Predicate, ReasonCode, RefusedCheck,
-    ResolutionTarget, ResolvedPlan, RewriteWikilinkParams, SetParams, TargetResult,
-    UnresolvedReason, ValueMap, Variables, VaultAddress, WriteTarget,
+    AuthoredValue, ChangesetOutcome, CountParams, DeleteParams, DocumentEdit, DocumentPath,
+    EditParams, ErrorDetail, ErrorEnvelope, ExpectedField, FieldChange, FilePath, FindParams,
+    FindingKind, FolderPath, GroupEntry, GroupKey, LinkAdvisory, LinkFamily, LinkKey, LinkRewrite,
+    MoveParams, MoveSubject, NewParams, NewSubject, Operation, OperationKind, PlanDocument,
+    Predicate, ReasonCode, RefusedCheck, ResolutionTarget, ResolvedPlan, RewriteWikilinkParams,
+    SetParams, Tally, TargetResult, UnresolvedReason, ValueMap, Variables, VaultAddress,
+    WriteTarget,
 };
 
 use crate::attach;
@@ -676,6 +677,71 @@ fn a_set_where_pushes_once_to_a_document_holding_the_matched_value_twice() {
         read(&vault, "twice.md"),
         "---\nwords: [x, x]\nlog: [once]\n---\n"
     );
+}
+
+/// **A note whose frontmatter block did not read is selected by no absence and
+/// no inequality, so a change selecting by one lands on the others and leaves
+/// it as written.** Its fields are unknown, whether the block is not
+/// well-formed, never closes or is past the bound that is read; a count puts it
+/// in no group; and a change naming its path is refused.
+#[test]
+fn a_set_where_missing_passes_over_the_notes_whose_frontmatter_did_not_read() {
+    let too_large = format!("---\nstatus: open\nlong: {}\n---\n", "x".repeat(20_000));
+    let unread = [
+        ("unread/large.md", too_large.as_str()),
+        (
+            "unread/syntax.md",
+            "---\nkind: [unclosed\nstatus: open\n---\n",
+        ),
+        ("unread/unclosed.md", "---\nstatus: open\n"),
+    ];
+    let mut files = vec![
+        ("unread/absent.md", "---\nkind: note\n---\n"),
+        ("unread/bare.md", "A body.\n"),
+        ("unread/empty.md", "---\n---\n"),
+        ("unread/open.md", "---\nstatus: open\n---\n"),
+    ];
+    files.extend(unread);
+    let (_sandbox, vault) = a_vault("host-verbs-set-where-unread", &files);
+    let host = vault.host();
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let within = |part: Predicate| vec![Predicate::path("unread/**"), part];
+    let missing = ["unread/absent.md", "unread/bare.md", "unread/empty.md"];
+    for part in [
+        Predicate::missing("status"),
+        Predicate::not_equal_to("status", "open"),
+    ] {
+        assert_eq!(found(&host, &vault, within(part)), missing);
+    }
+    let by_status = CountParams::new(address(&vault))
+        .with_by([GroupKey::field("status")])
+        .with_predicates([Predicate::path("unread/**")]);
+    let counted = host.count(&by_status).expect("a count").answer.report;
+    assert_eq!(
+        counted.page().expect("a page of tallies").rows,
+        [
+            Tally::new([GroupEntry::missing()], 3),
+            Tally::new([GroupEntry::value("open")], 1),
+        ]
+    );
+
+    let status = || vec![FieldChange::set("status", AuthoredValue::string("new"))];
+    let landed = applied(host.set(SetParams::new(
+        address(&vault),
+        ApplyMode::Apply,
+        WriteTarget::matching(within(Predicate::missing("status"))),
+        status(),
+    )));
+    assert_eq!(landed.2, wrote(&missing));
+    for (at, written) in unread {
+        assert_eq!(read(&vault, at), written, "{at}");
+        refused(host.set(SetParams::new(
+            address(&vault),
+            ApplyMode::Apply,
+            WriteTarget::path(path(at)),
+            status(),
+        )));
+    }
 }
 
 #[test]

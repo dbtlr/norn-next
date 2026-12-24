@@ -1233,6 +1233,7 @@ impl Snapshot {
                         members,
                         after: None,
                         filters: &conjunction.filters,
+                        unknown_fields: None,
                         driver,
                         by_document: false,
                         past: None,

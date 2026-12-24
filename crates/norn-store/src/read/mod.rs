@@ -61,7 +61,9 @@ pub(crate) use answer_order::{AnswerSeek, Term, answer_ordering, answer_place, a
 pub(crate) use conjunction::{Conjunction, KeyPlace, Part, Report, ResolvesPart, predicate_key};
 pub use drive::MATCHED_DRIVE_FACTOR;
 pub(crate) use drive::{Driver, Paged, Settled};
-pub(crate) use filter::{Binder, Filter, PathPart, Reach, shows_held};
+pub(crate) use filter::{
+    Binder, Filter, PathPart, Reach, fields_known, fields_known_on, listed, shows_held,
+};
 pub use filter::{MERGED_SOURCE_VALUES, NULL_SKIP_CEILING, READ_FILTERS, ReadFilter};
 pub use finding::FindingLink;
 pub(crate) use finding::{

@@ -19,12 +19,12 @@
 //! groups**: the tallies of a page can sum past the documents the conjunction
 //! matches.
 //!
-//! **A readable document holding no value to group by stands in one of two
-//! special groups** ([`GroupEntry`]). It is **missing** where it omits the key
-//! or holds null at it, which is what a `missing` part keeps. The test of one
-//! document for a held key is spelled once for the two; a part read as a set
-//! spells the same rule over the key's own rows. It has **no usable value** where it holds the
-//! key as anything else: a map, an empty sequence, a sequence of only nulls,
+//! **A document whose fields are known and hold no value to group by stands in
+//! one of two special groups** ([`GroupEntry`]). It is **missing** where it
+//! omits the key or holds null at it, which is what a `missing` part keeps. The
+//! test of one document for a held key is spelled once for the two; a part read
+//! as a set spells the same rule over the key's own rows. It has **no usable
+//! value** where it holds the key as anything else: a map, an empty sequence, a sequence of only nulls,
 //! sequences and maps, and — under a key the declaration gives a typed order —
 //! no value that reads as the declared type. A document holding any value
 //! under the key is in that value's group and in neither of these. **A tag
@@ -35,7 +35,10 @@
 //! **Broken content is unknown, never missing.** A broken document belongs to
 //! no field or tag group, a special one included, in any tuple position.
 //! Ungrouped counts include it when their predicates require only its path or
-//! nothing.
+//! nothing. A document whose frontmatter block alone did not read has unknown
+//! fields: it belongs to no field group, a special one included, and not to the
+//! missing group of a tag, since the block may list one. The tags its body
+//! writes are known and group it.
 //!
 //! **A key with a typed order groups by typed equality.** Where the
 //! declaration gives the key a typed order, a group is the values sharing one
@@ -877,6 +880,7 @@ impl Paged for CountPages<'_> {
             members: self.members,
             after: section.after.as_deref(),
             filters: self.filters,
+            unknown_fields: None,
             driver,
             by_document: false,
             past: section.past.as_deref(),
@@ -911,6 +915,7 @@ impl Paged for CountPages<'_> {
             members: self.members,
             after: section.after.as_deref(),
             filters: &[],
+            unknown_fields: None,
             driver: Driver::Walked,
             by_document: false,
             past: section.past.as_deref(),

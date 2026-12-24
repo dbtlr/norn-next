@@ -18,7 +18,11 @@
 //! valued section an ordinary count reads ([`CountStatement::ValuedLead`]):
 //! from the matched documents where a part drives, and from a walk of every
 //! document where each part only excludes, so a part is tested once a document
-//! and not once for every value a list holds.
+//! and not once for every value a list holds. Every key then walks every
+//! document, and a part needing a document's fields known would seek the row of
+//! each one holding no projection in every walk. One walk before them learns
+//! which documents' fields are unknown ([`CountStatement::UnknownFields`]), and
+//! the others test against those.
 //!
 //! **No statement's groups are held.** They are streamed in their order past a
 //! heap of the limit ([`Largest`]), so a key with a group per document costs
@@ -36,13 +40,14 @@ use norn_wire::{CountParams, CountSummary, DateSummary, GroupEntry, GroupKey, Ke
 
 use super::statement::{
     Member, STANDING_COLUMNS, Tallies, compose_ranked, compose_standings, compose_tallies,
+    compose_unknown_fields,
 };
 use super::{CountStatement, CountWork};
 use crate::error::{self, StoreError};
 use crate::fields::ContentModel;
 use crate::read::{
     Conjunction, Driver, Filter, Lookups, PageRefusal, Ran, ReadBound, StatementFailure,
-    StreamFailure,
+    StreamFailure, listed,
 };
 use crate::store::Snapshot;
 
@@ -154,6 +159,15 @@ impl Largest {
     }
 }
 
+/// The documents a summary's statements read.
+struct Matched<'a> {
+    filters: &'a [Filter],
+    driver: Driver,
+    /// The documents whose fields are unknown, where the summary learned them
+    /// ([`Snapshot::unknown_fields`]).
+    unknown_fields: Option<String>,
+}
+
 /// The value groups of one key: the largest, how many more, and, for a dated
 /// key holding any, the labels of the first and the last in its order.
 #[derive(Default)]
@@ -188,22 +202,27 @@ impl Snapshot {
             .collect();
         let ran_before = lookups.ran.len();
         let filters = &conjunction.filters;
-        let (driver, total, standings) = if conjunction.matches_nothing {
+        let (matched, total, standings) = if conjunction.matches_nothing {
             (None, 0, vec![Standing::default(); keyed.len()])
         } else {
             let parts: Vec<&Filter> = filters.iter().collect();
             let driver = self.matched_driver(&parts, crate::DEFAULT_PAGE, &mut lookups.ran)?;
-            let (total, standings) = self.standings(&keyed, filters, driver, lookups)?;
-            (Some(driver), total, standings)
+            let matched = Matched {
+                filters,
+                driver,
+                unknown_fields: self.unknown_fields(filters, driver, &mut lookups.ran)?,
+            };
+            let (total, standings) = self.standings(&keyed, &matched, lookups)?;
+            (Some(matched), total, standings)
         };
         #[cfg(feature = "induced-failure")]
         crate::faults::before_summary_groups();
         let mut keys = Vec::with_capacity(keyed.len());
         for ((by, (member, dated)), standing) in asked.by.into_iter().zip(&keyed).zip(standings) {
-            let values = match driver {
-                Some(driver) => {
+            let values = match &matched {
+                Some(matched) => {
                     let keyed = (member, *dated);
-                    self.largest_values(keyed, filters, driver, asked.groups, lookups, work)?
+                    self.largest_values(keyed, matched, asked.groups, lookups, work)?
                 }
                 None => Values::default(),
             };
@@ -230,21 +249,47 @@ impl Snapshot {
         Ok(CountSummary::new(total, keys))
     }
 
-    /// How many documents `filters` match, and where they stand under each of
+    /// The documents whose fields are unknown, as the JSON array a statement
+    /// binds, where a part of `filters` has every statement of a summary ask it
+    /// of every document. `None` where no part does, or where `driver` reads the
+    /// documents a part keeps, whose own rows answer at their cost alone.
+    fn unknown_fields(
+        &self,
+        filters: &[Filter],
+        driver: Driver,
+        record: &mut Vec<Ran>,
+    ) -> Result<Option<String>, StoreError> {
+        let asked = filters
+            .iter()
+            .any(|filter| filter.shape().needs_known_fields());
+        if !asked || driver != Driver::Walked {
+            return Ok(None);
+        }
+        let walk = Ran::new(CountStatement::UnknownFields, compose_unknown_fields());
+        self.run_statement(record, walk, |row| row.get(0))
+            .map(|unknown: Vec<i64>| Some(listed(&unknown)))
+            .map_err(|problem| error::sql("reading which documents have unknown fields", problem))
+    }
+
+    /// How many documents are `matched`, and where they stand under each of
     /// `keyed`.
     fn standings(
         &self,
         keyed: &[(Member<'_>, bool)],
-        filters: &[Filter],
-        driver: Driver,
+        matched: &Matched<'_>,
         lookups: &mut Lookups,
     ) -> Result<(u64, Vec<Standing>), StoreError> {
+        let Matched {
+            filters,
+            driver,
+            unknown_fields,
+        } = matched;
         let mut total = 0;
         let mut standings = Vec::with_capacity(keyed.len());
         for walked in keyed.chunks(STANDING_KEYS) {
             let walk = Ran::new(
                 CountStatement::Standings,
-                compose_standings(walked, filters, driver),
+                compose_standings(walked, filters, unknown_fields.as_deref(), *driver),
             )
             .narrowed_by(filters.iter().map(Filter::shape).collect());
             let read = self
@@ -283,12 +328,14 @@ impl Snapshot {
     fn largest_values(
         &self,
         (member, dated): (&Member<'_>, bool),
-        filters: &[Filter],
-        driver: Driver,
+        matched: &Matched<'_>,
         limit: usize,
         lookups: &mut Lookups,
         work: &mut CountWork,
     ) -> Result<Values, StoreError> {
+        let &Matched {
+            filters, driver, ..
+        } = matched;
         let shapes = || filters.iter().map(Filter::shape).collect();
         let walked = driver == Driver::Walked && filters.is_empty();
         let source = if walked {
@@ -305,6 +352,7 @@ impl Snapshot {
                     members: std::slice::from_ref(member),
                     after: None,
                     filters,
+                    unknown_fields: matched.unknown_fields.as_deref(),
                     driver,
                     by_document: true,
                     past: None,
