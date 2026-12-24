@@ -10,6 +10,10 @@
 //! The compatibility check reads the recorded observations rather than a copy
 //! of them, so it holds whatever the expectations drift to.
 //!
+//! Cases no observation backs stand apart, in `documented/cases.json`, over a
+//! small vault of their own. Each says whether Obsidian's documentation states
+//! it, norn extends the documentation to it, or norn chose it.
+//!
 //! The observations were taken on the baseline tree with the recorded input
 //! delta applied, so the probe is installed as a person installs it — through
 //! `install.json`'s renames to the decomposed names a checkout cannot keep —
@@ -548,5 +552,139 @@ fn norns_rename_keeps_authored_forms_and_resolves_to_obsidians_target() {
         let answer = answer_of(link, &source, &BTreeMap::new());
         assert_eq!(answer, healthy(new.as_str()));
         compatible(&answer, &observations[id]).unwrap_or_else(|why| panic!("{id}: {why}"));
+    }
+}
+
+// ---- the cases Obsidian's documentation states ----
+
+/// A sandboxed vault holding the files `documented/cases.json` carries.
+fn documented_vault(label: &str, documented: &Value) -> (Sandbox, PathBuf, attach::Vault) {
+    let sandbox = Sandbox::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label).expect("a sandbox");
+    let root = sandbox.work_dir().join("attached");
+    let vault_root = root.join("vault");
+    std::fs::create_dir_all(vault_root.join(".norn")).expect("create the vault's schema folder");
+    std::fs::write(vault_root.join(".norn/schema.yaml"), attach::SCHEMA)
+        .expect("write the vault schema");
+    for (name, text) in documented["files"].as_object().expect("a `files` object") {
+        std::fs::write(vault_root.join(name), text.as_str().expect("a file's text"))
+            .expect("write a documented file");
+    }
+    let vault = attach::Vault::adopt(&root);
+    (sandbox, vault_root, vault)
+}
+
+/// The one link titled `title` that the document at `source` holds.
+fn link_titled(
+    host: &attach::ServingHost,
+    address: &VaultAddress,
+    source: &str,
+    title: &str,
+) -> LinkRow {
+    let mut named = links_of(host, address, source)
+        .into_iter()
+        .filter(|link| link.title.as_deref() == Some(title));
+    let (Some(link), None) = (named.next(), named.next()) else {
+        panic!("not one link titled `{title}` in `{source}`");
+    };
+    link
+}
+
+/// **A bar escaped for a table cell separates a wikilink's title.** Each
+/// documented link names what it names without the escape, and a link that is
+/// broken, or whose heading is missing, is reported under its real address.
+#[test]
+fn norn_reads_the_escaped_bar_of_a_table_as_obsidian_documents_it() {
+    let documented = read_json(&fixture().join("documented/cases.json"));
+    let (_sandbox, _, vault) = documented_vault("host-obsidian-documented", &documented);
+    let host = vault.host();
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let address = VaultAddress::name(vault.name().clone());
+    let anchor_missing = missing_anchor_spans(&host, &address);
+
+    let cases = documented["cases"].as_array().expect("a `cases` array");
+    assert_eq!(cases.len(), 5);
+    for case in cases {
+        let (id, source) = (text_of(case, "id"), text_of(case, "source"));
+        assert!(
+            text_of(&documented["files"], &source).contains(&text_of(case, "link")),
+            "{id}: its source does not hold its link"
+        );
+        let link = link_titled(&host, &address, &source, &text_of(case, "title"));
+        assert_eq!(
+            answer_of(&link, &source, &anchor_missing),
+            healthy(&text_of(case, "opens")),
+            "{id}"
+        );
+    }
+
+    let targets = |params: ValidateParams| -> Vec<(FindingKind, String)> {
+        let answered = host.validate(&params).expect("a validate is answered");
+        let ValidateReport::Findings { page, .. } = answered.answer.report else {
+            panic!("a validate answered no findings page");
+        };
+        page.rows
+            .into_iter()
+            .map(|row| (row.kind, row.target.expect("a link finding's target")))
+            .collect()
+    };
+    let broken = (FindingKind::Broken, "Nowhere".to_string());
+    let missing = (
+        FindingKind::MissingHeading,
+        "Basic formatting syntax#Nope".to_string(),
+    );
+    let all = targets(ValidateParams::new(address.clone()));
+    assert_eq!(all.len(), 2);
+    assert!(all.contains(&broken) && all.contains(&missing), "{all:?}");
+    for (asked, selected) in [
+        ("Nowhere", vec![broken.clone()]),
+        ("[[Nowhere\\|broken]]", vec![broken]),
+        ("Nowhere\\", vec![]),
+        ("Basic formatting syntax", vec![missing.clone()]),
+        ("Basic formatting syntax#Nope", vec![missing]),
+    ] {
+        assert_eq!(
+            targets(ValidateParams::new(address.clone()).with_targets([asked])),
+            selected,
+            "--target {asked}"
+        );
+    }
+}
+
+/// A move respells the address of each link to the note and leaves every other
+/// byte of the table: the escaped bar, the title and the cells.
+#[test]
+fn norns_move_keeps_the_escaped_bar_of_a_table() {
+    use norn_wire::{
+        ApplyMode, ApplyParams, ApplyReport, AuthoredPlan, DocumentPath, Operation, OperationKind,
+        PlanDocument,
+    };
+    let documented = read_json(&fixture().join("documented/cases.json"));
+    let (_sandbox, vault_root, vault) = documented_vault("host-obsidian-table-move", &documented);
+    let host = vault.host();
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let plan = AuthoredPlan::new(
+        VaultAddress::name(vault.name().clone()),
+        vec![Operation::new(OperationKind::move_document(
+            DocumentPath::new("Basic formatting syntax.md").expect("a path"),
+            DocumentPath::new("Markdown basics.md").expect("a path"),
+        ))],
+    );
+    let report = host
+        .apply(ApplyParams::new(
+            ApplyMode::Apply,
+            PlanDocument::operations(plan),
+        ))
+        .expect("move admitted")
+        .wait()
+        .expect("move answered")
+        .report;
+    assert!(matches!(report, ApplyReport::Applied { .. }), "{report:?}");
+    for source in ["Table.md", "Prose.md"] {
+        assert_eq!(
+            std::fs::read_to_string(vault_root.join(source)).expect("the holder"),
+            text_of(&documented["files"], source)
+                .replace("[[Basic formatting syntax", "[[Markdown basics"),
+            "{source}"
+        );
     }
 }

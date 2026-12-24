@@ -770,3 +770,41 @@ fn links_sharing_brackets_rewrite_cleanly_while_nested_stems_refuse() {
         .collect();
     assert_eq!(at, ["[t]([[b]])", "[[b]]"]);
 }
+
+/// A rewrite writes over the address alone, so the `\|` a table cell needs
+/// stands as written and the row keeps its cells.
+#[test]
+fn an_escaped_bar_survives_every_address_rewrite() {
+    let table = |name: &str| {
+        format!(
+            "| a | b |\n| --- | --- |\n\
+             | [[{name}\\|text]] | [[{name}#Heading\\|text]] |\n\
+             | [[ {name} \\| text ]] | ![[{name}#^block\\|200]] |\n"
+        )
+    };
+    let out = rewrite(&table("Old"), LinkFamily::Wikilink, "Old", "dir/New note");
+    assert_eq!(out.text, table("dir/New note"));
+    assert_eq!(out.rewritten, 4);
+    assert!(out.skipped.is_empty());
+
+    // A heading and a Markdown link's text read the token with the bar
+    // unescaped, and the read-back follows them.
+    for source in [
+        "# See [[Old\\|text]]\n",
+        "[see [[Old\\|text]] here](d.md)\n",
+        "[[Old\\|text]](d.md)\n",
+    ] {
+        let out = rewrite(source, LinkFamily::Wikilink, "Old", "New");
+        assert_eq!(out.text, source.replace("Old", "New"));
+        assert_eq!(out.rewritten, 1, "{source:?}");
+    }
+}
+
+/// A bar would take a backslash ending the name before it as its escape, so
+/// such a name is refused rather than written into a table's cell.
+#[test]
+fn a_target_ending_in_a_backslash_is_refused() {
+    for source in ["[[a|text]]\n", "| [[a\\|text]] | b |\n", "[[a]]\n"] {
+        assert_skipped_as_unrepresentable(source, LinkFamily::Wikilink, "x\\");
+    }
+}

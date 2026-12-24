@@ -49,3 +49,20 @@ The observations are manual external-application observations of Obsidian, not a
 Cross-platform behavior and unobserved link-writing combinations remain outside its verified coverage.
 
 `crates/norn-host/tests/host/obsidian_parity.rs` asserts norn's answer for each recorded case against an authored expectation, and checks that expectation for compatibility with these observations.
+
+## Documented cases
+
+[documented/cases.json](documented/cases.json) holds cases that no observation backs. Obsidian’s documentation states some, and Norn extends it or chooses for the others.
+It names the page, the date it was read and what the page states. It holds its own small vault, which the probe does not install.
+Each case states its basis:
+
+- `documented`: the page shows this form. [Vertical bars in tables](https://obsidian.md/help/advanced-syntax) writes an alias and an image size inside a table as `[[note\|text]]` and `![[image.jpg\|200]]`.
+- `extended`: the same escape on a link to a heading or a block. The page states the rule for aliases and shows no example with either.
+- `chosen`: Norn’s choice where neither the documentation nor a recorded observation says what Obsidian does.
+
+The chosen case is `[[note\|text]]` outside a table, which Norn also reads as a link to `note`.
+No document in a vault can have a backslash in its path, so the other reading, a link to `note\`, could only be broken.
+If Obsidian does read it that way, Norn misses a broken link.
+A heading can end in a backslash. An aliased link to it, `[[note#Path C:\|text]]`, is then reported as a missing heading, and must be written `[[note#Path C:\\|text]]`.
+With the other choice, Norn could report a link Obsidian opens as broken and repair away an escape its author wrote.
+An observation of this form should replace the choice.

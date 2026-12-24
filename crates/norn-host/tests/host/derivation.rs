@@ -60,8 +60,8 @@ use norn_wire::{FindingKind, LinkAddressKind, ValidateParams, ValidateReport, Va
 /// The digest the corpus derives to, and the derivation version it was taken
 /// under.
 const PINNED: (DerivationVersion, &str) = (
-    DerivationVersion::new(21),
-    "682641fcbd4c41f50b02ee17341fe500fcc9c5fd6db52c0e2627f5cae2665084",
+    DerivationVersion::new(22),
+    "41ee49dc08ea9a55153ab9a859708781a64670f40a071cc84119b8a76ed91bc2",
 );
 
 /// The vault schema the main corpus is derived under: a field of every
@@ -289,6 +289,15 @@ fn corpus() -> Vec<(&'static str, Vec<u8>)> {
         // two twins, and naming a document that holds neither the heading
         // nor the block its anchor names.
         ("health/Links.md", LINK_HEALTH.as_bytes().to_vec()),
+        // Links written as a table cell writes them, with the bar before the
+        // title escaped: a note, a heading, a block, an embed and one that
+        // names nothing.
+        (
+            "health/table.md",
+            b"| a | b |\n| - | - |\n| [[Notes\\|note]] | [[anchored#Anchored\\|heading]] |\n\
+              | [[anchored#^held\\|block]] | ![[pic.png\\|200]] |\n| [[nowhere tabled\\|gone]] | |\n"
+                .to_vec(),
+        ),
         ("twins/one/twin.md", b"# One twin\n".to_vec()),
         ("twins/two/twin.md", b"# The other twin\n".to_vec()),
         // A third twin under the ignored `archive/**`, which the class
@@ -903,6 +912,23 @@ fn assert_the_corpus_exercises_every_fact(rows: &DerivedRows) {
         "the exempt template originated a finding"
     );
     assert!(!document("Glossary.md").validation_exempt);
+
+    let tabled = document("health/table.md");
+    assert_eq!(
+        tabled
+            .links
+            .iter()
+            .map(|link| (link.fact.target.as_str(), link.fact.title.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("Notes", Some("note")),
+            ("anchored", Some("heading")),
+            ("anchored", Some("block")),
+            ("pic.png", Some("200")),
+            ("nowhere tabled", Some("gone")),
+        ],
+        "a table's escaped bar is not exercised"
+    );
 
     let glossary = document("Glossary.md");
     let levels: BTreeSet<u8> = glossary

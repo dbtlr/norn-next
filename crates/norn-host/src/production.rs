@@ -19839,6 +19839,63 @@ rules:
         ops.detach(&name, attachment);
     }
 
+    /// **An index that read a table's escaped bar into its links is rebuilt.**
+    /// The derivation before the escape was read held `[[target\|x]]` as a
+    /// link to `target\` and filed it as broken. No byte of the note changed
+    /// since, so only the derivation version corrects the row.
+    #[test]
+    fn an_index_holding_an_escaped_bar_in_a_target_is_rebuilt_without_it() {
+        const NOTE: &str = "| a |\n|---|\n| [[target\\|x]] |\n| [[gone\\|y]] |\n";
+        let f = Fixture::new("attach-escaped-bar");
+        fs::write(f.vault().join("note.md"), NOTE).unwrap();
+        fs::write(f.vault().join("target.md"), "# Here\n").unwrap();
+        let (ops, name) = f.ops(64);
+        let policy = ProductionPolicy::new(64, 2).unwrap();
+        let progress = ProgressReporter::disconnected();
+
+        // The rows this build derives, with the note's target and the finding
+        // about it as the earlier one wrote them, recorded as its own.
+        let attachment = ops.attach(&f.registration(), &progress).unwrap();
+        ops.detach(&name, attachment);
+        let mut stale = Store::open(
+            dirs_store(&f, &name),
+            proven_order(&f),
+            crate::DERIVATION_VERSION,
+        )
+        .unwrap();
+        for sql in [
+            "UPDATE links SET target = target || '\\'",
+            "UPDATE findings SET target = target || '\\' WHERE kind = 'link/broken'",
+            "UPDATE meta SET value = '21' WHERE key = 'derivation_version'",
+        ] {
+            norn_store::induced_failure::execute_out_of_band(&mut stale, sql).unwrap();
+        }
+        let targets = |store: &mut Store| -> Vec<Option<String>> {
+            findings_at(store, "note.md")
+                .into_iter()
+                .map(|finding| finding.target)
+                .collect()
+        };
+        assert_eq!(targets(&mut stale), [Some("gone\\".to_string())]);
+        drop(stale);
+
+        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+        assert!(
+            matches!(
+                attachment.store.open_outcome(),
+                OpenOutcome::RebuiltFromZero(RebuildReason::Client { .. })
+            ),
+            "{:?}",
+            attachment.store.open_outcome()
+        );
+        assert_eq!(targets(&mut attachment.store), [Some("gone".to_string())]);
+        assert_eq!(
+            derived_vault(&mut attachment.store, f.vault().as_path()),
+            from_scratch(&f, "attach-escaped-bar-oracle", policy)
+        );
+        ops.detach(&name, attachment);
+    }
+
     /// **A recovery whose coverage proves another order than its store was
     /// derived under derives nothing into that store, and owes rung 3**, which
     /// discards it and derives the vault again under the order the coverage

@@ -2,6 +2,7 @@
 //! of its family whose address it is, respelled to its own target — the pure
 //! text half of a link cascade. See [`Document::rewrite_links`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
@@ -240,6 +241,13 @@ impl Document<'_> {
                 Some(RewriteSkip::LinkNotRewritable)
             } else if to.contains(['\r', '\n'])
                 || (link.family == LinkFamily::Markdown && to.contains('|'))
+                // A title's bar directly after the anchor would take the
+                // backslash as its escape.
+                || (link.family == LinkFamily::Wikilink
+                    && to.ends_with('\\')
+                    && fragment.as_ref().is_some_and(|range| {
+                        link.raw[range.end..].starts_with(['|', '\\'])
+                    }))
             {
                 Some(RewriteSkip::Unrepresentable)
             } else if link.span.is_none() {
@@ -535,8 +543,8 @@ impl Document<'_> {
     /// # Rewritten, or skipped with a reason
     ///
     /// Only a link's stem bytes change, so everything else it was written
-    /// with — an embed marker, a title, an anchor, padding, a protocol, a
-    /// Markdown destination's angle brackets — survives byte for byte, and so
+    /// with — an embed marker, a title and its `|` or `\|`, an anchor, padding,
+    /// a protocol, a Markdown destination's angle brackets — survives byte for byte, and so
     /// does every byte outside the links rewritten. A rewrite never changes
     /// how a link is addressed, except that `vault://` may become `/` for
     /// its rooted repair. Any other protocol change is
@@ -1284,7 +1292,7 @@ struct RespelledStem<'t> {
     to: &'t str,
     anchor: bool,
     unvault: bool,
-    read_as: Option<(&'t str, &'t str)>,
+    read_as: Option<(Cow<'t, str>, Cow<'t, str>)>,
 }
 
 impl<'t> Respelling<'t> {
@@ -1333,13 +1341,25 @@ impl<'t> Respelling<'t> {
     /// link beginning at the same byte — `[[a]](b)`, `shares_brackets` — and
     /// the two share the outer brackets: the text holds the token inside
     /// them, `[a]`. An embed shares them the same way with an image
-    /// beginning at its `!` — `![[a]](b)` — and reads as `[a]` too.
-    fn read_as(link: &'t Link, new: &'t str, shares_brackets: bool) -> Option<(&'t str, &'t str)> {
+    /// beginning at its `!` — `![[a]](b)` — and reads as `[a]` too. The parse
+    /// resolves the escape of a `\|`, so the text holds a plain bar there.
+    fn read_as(
+        link: &'t Link,
+        new: &'t str,
+        shares_brackets: bool,
+    ) -> Option<(Cow<'t, str>, Cow<'t, str>)> {
+        fn flattened(token: &str) -> Cow<'_, str> {
+            if token.contains("\\|") {
+                Cow::Owned(token.replace("\\|", "|"))
+            } else {
+                Cow::Borrowed(token)
+            }
+        }
         if link.family == LinkFamily::Markdown {
             return None;
         }
         if !shares_brackets {
-            return Some((&link.raw, new));
+            return Some((flattened(&link.raw), flattened(new)));
         }
         // The outer brackets the two share are the Markdown construct's own:
         // an embed's `!` precedes them (the image `![[a]](b)` begins at the
@@ -1348,7 +1368,7 @@ impl<'t> Respelling<'t> {
             let opened = token.strip_prefix('!').unwrap_or(token);
             opened.get(1..opened.len().checked_sub(1)?)
         }
-        Some((inside(&link.raw)?, inside(new)?))
+        Some((flattened(inside(&link.raw)?), flattened(inside(new)?)))
     }
 
     /// The target the link of `family` whose token begins at `at` is
@@ -1414,7 +1434,7 @@ impl<'t> Respelling<'t> {
             let Some((old, new)) = &self.stems.get(place).read_as else {
                 continue;
             };
-            let found = rest.find(old)?;
+            let found = rest.find(old.as_ref())?;
             expected.push_str(&rest[..found]);
             expected.push_str(new);
             rest = &rest[found + old.len()..];
